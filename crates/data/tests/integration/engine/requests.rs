@@ -1200,6 +1200,2939 @@ fn test_update_subscriptions_request_after_stop_keeps_time_bar_timer_stopped(
     assert_eq!(clock.borrow().timer_count(), 1);
 }
 
+const SEC: u64 = 1_000_000_000;
+// Aligned to a 15-minute boundary, and halfway through a 2-minute interval
+const BOUNDARY: u64 = 1_700_000_100 * SEC;
+
+// Bar type spec, open, close, volume, and `ts_event` and `ts_init` in seconds from `BOUNDARY`
+type ExpectedBar = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    i64,
+    i64,
+);
+
+fn boundary_ts(secs: i64) -> u64 {
+    BOUNDARY.saturating_add_signed(secs * SEC as i64)
+}
+
+fn boundary_bars(instrument_id: InstrumentId, expected: &[ExpectedBar]) -> Vec<Bar> {
+    expected
+        .iter()
+        .map(|(spec, open, close, volume, ts_event, ts_init)| {
+            let open = Price::from(*open);
+            let close = Price::from(*close);
+            Bar::new(
+                BarType::from(format!("{instrument_id}-{spec}").as_str()),
+                open,
+                close,
+                open,
+                close,
+                Quantity::from(*volume),
+                UnixNanos::from(boundary_ts(*ts_event)),
+                UnixNanos::from(boundary_ts(*ts_init)),
+            )
+        })
+        .collect()
+}
+
+fn make_boundary_trade(instrument_id: InstrumentId, price: &str, size: &str, ts: u64) -> TradeTick {
+    TradeTick::new(
+        instrument_id,
+        Price::from(price),
+        Quantity::from(size),
+        AggressorSide::Buy,
+        TradeId::new(ts.to_string()),
+        UnixNanos::from(ts),
+        UnixNanos::from(ts),
+    )
+}
+
+struct ClosedBeforeLive {
+    config: DataEngineConfig,
+    bar_types: &'static [&'static str],
+    subscribe_after_request: bool,
+    start: i64,
+    // Price, size, and seconds from `BOUNDARY`
+    warmup: &'static [(&'static str, &'static str, i64)],
+    cached: &'static [ExpectedBar],
+    until: i64,
+    live: &'static [ExpectedBar],
+}
+
+#[rstest]
+#[case::composite_subscribed_before_response(ClosedBeforeLive {
+        config: DataEngineConfig { time_bars_build_with_no_updates: false, ..Default::default() },
+        bar_types: &["5-MINUTE-LAST-INTERNAL@1-MINUTE-INTERNAL", "1-MINUTE-LAST-INTERNAL"],
+        subscribe_after_request: false,
+        start: 5,
+        warmup: &[("0.65000", "1000", -30)],
+        cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 0, 0),
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 0, 0),
+    ],
+        until: 300,
+        live: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60),
+        ("5-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 300, 300),
+    ],
+})]
+#[case::composite_subscribed_after_request(ClosedBeforeLive {
+        config: DataEngineConfig { time_bars_build_with_no_updates: false, ..Default::default() },
+        bar_types: &["5-MINUTE-LAST-INTERNAL@1-MINUTE-INTERNAL", "1-MINUTE-LAST-INTERNAL"],
+        subscribe_after_request: true,
+        start: 5,
+        warmup: &[("0.65000", "1000", -30)],
+        cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 0, 0),
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 0, 0),
+    ],
+        until: 300,
+        live: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60),
+        ("5-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 300, 300),
+    ],
+})]
+#[case::three_levels_subscribed_after_request(ClosedBeforeLive {
+        config: DataEngineConfig { time_bars_build_with_no_updates: false, ..Default::default() },
+        bar_types: &[
+        "15-MINUTE-LAST-INTERNAL@5-MINUTE-INTERNAL",
+        "5-MINUTE-LAST-INTERNAL@1-MINUTE-INTERNAL",
+        "1-MINUTE-LAST-INTERNAL",
+    ],
+        subscribe_after_request: true,
+        start: 5,
+        warmup: &[("0.65000", "1000", -30)],
+        cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 0, 0),
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 0, 0),
+        ("15-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 0, 0),
+    ],
+        until: 900,
+        live: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60),
+        ("5-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 300, 300),
+        ("15-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 900, 900),
+    ],
+})]
+#[case::source_close_in_earlier_composite_interval(ClosedBeforeLive {
+        config: DataEngineConfig { time_bars_build_with_no_updates: false, ..Default::default() },
+        bar_types: &["2-MINUTE-LAST-INTERNAL", "5-MINUTE-LAST-INTERNAL@2-MINUTE-INTERNAL"],
+        subscribe_after_request: false,
+        start: 305,
+        warmup: &[("0.65000", "1000", -30)],
+        cached: &[
+        ("2-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 60, 60),
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 300, 300),
+    ],
+        until: 600,
+        live: &[
+        ("2-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 420, 420),
+        ("5-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 600, 600),
+    ],
+})]
+#[case::right_open_timestamp_on_open(ClosedBeforeLive {
+        config: DataEngineConfig {
+        time_bars_build_with_no_updates: false,
+        time_bars_timestamp_on_close: false,
+        time_bars_interval_type: RightOpen,
+        ..Default::default()
+    },
+        bar_types: &["1-MINUTE-LAST-INTERNAL", "5-MINUTE-LAST-INTERNAL@1-MINUTE-INTERNAL"],
+        subscribe_after_request: false,
+        start: 5,
+        warmup: &[("0.65000", "1000", -30)],
+        cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", -60, 0),
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", -300, 0),
+    ],
+        until: 300,
+        live: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 0, 60),
+        ("5-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 0, 300),
+    ],
+})]
+#[case::past_delayed_close(ClosedBeforeLive {
+        config: DataEngineConfig {
+        time_bars_build_with_no_updates: false,
+        time_bars_build_delay: 1_000_000,
+        ..Default::default()
+    },
+        bar_types: &["1-MINUTE-LAST-INTERNAL"],
+        subscribe_after_request: false,
+        start: 5,
+        warmup: &[("0.65000", "1000", -30)],
+        cached: &[("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 1, 1)],
+        until: 61,
+        live: &[("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 61, 61)],
+})]
+#[case::close_at_live_start(ClosedBeforeLive {
+        config: DataEngineConfig { time_bars_build_with_no_updates: false, ..Default::default() },
+        bar_types: &["1-MINUTE-LAST-INTERNAL", "5-MINUTE-LAST-INTERNAL@1-MINUTE-INTERNAL"],
+        subscribe_after_request: false,
+        start: 0,
+        warmup: &[("0.65000", "1000", -30)],
+        cached: &[],
+        until: 300,
+        live: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 0, 0),
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 0, 0),
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60),
+        ("5-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 300, 300),
+    ],
+})]
+#[case::delayed_close_after_live_start(ClosedBeforeLive {
+        config: DataEngineConfig {
+        time_bars_build_with_no_updates: false,
+        time_bars_build_delay: 1_000_000,
+        ..Default::default()
+    },
+        bar_types: &["1-MINUTE-LAST-INTERNAL"],
+        subscribe_after_request: false,
+        start: 0,
+        warmup: &[("0.65000", "1000", -30)],
+        cached: &[],
+        until: 61,
+        live: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 1, 1),
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 61, 61),
+    ],
+})]
+#[case::skip_first_non_full_bar(ClosedBeforeLive {
+        config: DataEngineConfig {
+        time_bars_build_with_no_updates: false,
+        time_bars_skip_first_non_full_bar: true,
+        ..Default::default()
+    },
+        bar_types: &["1-MINUTE-LAST-INTERNAL"],
+        subscribe_after_request: false,
+        start: 5,
+        warmup: &[("0.65000", "1000", -90), ("0.65010", "2000", -30)],
+        cached: &[("1-MINUTE-LAST-INTERNAL", "0.65010", "0.65010", "2000", 0, 0)],
+        until: 60,
+        live: &[("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60)],
+})]
+#[case::skip_first_non_full_bar_over_partial_interval(ClosedBeforeLive {
+        config: DataEngineConfig {
+        time_bars_build_with_no_updates: false,
+        time_bars_skip_first_non_full_bar: true,
+        ..Default::default()
+    },
+        bar_types: &["1-MINUTE-LAST-INTERNAL"],
+        subscribe_after_request: false,
+        start: 5,
+        warmup: &[("0.65000", "1000", -30)],
+        cached: &[],
+        until: 60,
+        live: &[("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60)],
+})]
+fn test_update_subscriptions_request_caches_intervals_closed_before_live(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] case: ClosedBeforeLive,
+) {
+    let ClosedBeforeLive {
+        config,
+        bar_types,
+        subscribe_after_request,
+        start,
+        warmup,
+        cached,
+        until,
+        live,
+    } = case;
+    let _ = stub_msgbus;
+    let now = UnixNanos::from(boundary_ts(start));
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    clock.borrow_mut().set_time(now);
+    let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
+
+    let instrument_id = audusd_sim.id;
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+
+    let mut data_engine = DataEngine::new(
+        Rc::<RefCell<VirtualClock>>::clone(&clock),
+        Rc::clone(&cache),
+        Some(config),
+    );
+    let recorder: Rc<RefCell<Vec<DataCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        Rc::new(RefCell::new(VirtualClock::new())),
+        Rc::clone(&cache),
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+
+    let bar_types: Vec<BarType> = bar_types
+        .iter()
+        .map(|spec| BarType::from(format!("{instrument_id}-{spec}").as_str()))
+        .collect();
+    let (handler, published) = get_typed_message_saving_handler::<Bar>(None);
+
+    for bar_type in &bar_types {
+        let topic = switchboard::get_bars_topic(bar_type.standard());
+        msgbus::subscribe_bars(topic.into(), handler.clone(), None);
+    }
+
+    let request_id = UUID4::new();
+    let params: Params = serde_json::from_value(json!({
+        "bar_types": bar_types.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "update_subscriptions": true,
+    }))
+    .unwrap();
+    data_engine.execute(DataCommand::Request(RequestCommand::Trades(
+        RequestTrades::new(
+            instrument_id,
+            None,
+            None,
+            None,
+            Some(client_id),
+            request_id,
+            now,
+            Some(params.clone()),
+        ),
+    )));
+
+    let subscribe = |data_engine: &mut DataEngine| {
+        for bar_type in &bar_types {
+            data_engine.execute(DataCommand::Subscribe(SubscribeCommand::Bars(
+                SubscribeBars::new(
+                    *bar_type,
+                    Some(client_id),
+                    Some(venue),
+                    UUID4::new(),
+                    now,
+                    None,
+                    None,
+                ),
+            )));
+        }
+    };
+
+    if !subscribe_after_request {
+        subscribe(&mut data_engine);
+    }
+
+    let trades: Vec<TradeTick> = warmup
+        .iter()
+        .map(|(price, size, secs)| {
+            make_boundary_trade(instrument_id, price, size, boundary_ts(*secs))
+        })
+        .collect();
+    data_engine.response(DataResponse::Trades(TradesResponse::new(
+        request_id,
+        client_id,
+        instrument_id,
+        trades,
+        None,
+        None,
+        now,
+        Some(params),
+    )));
+
+    if subscribe_after_request {
+        subscribe(&mut data_engine);
+    }
+
+    let mut cached_at_start: Vec<Bar> = bar_types
+        .iter()
+        .flat_map(|bar_type| {
+            let cache = cache.borrow();
+            let mut series = cache.bars(&bar_type.standard()).unwrap_or_default();
+            series.reverse();
+            series
+        })
+        .collect();
+    cached_at_start.sort_by_key(|bar| (bar.ts_init, bar.bar_type.spec().step));
+    let published_at_start = published.get_messages();
+
+    let live_ts = boundary_ts(start + 5);
+    advance_clock_and_dispatch(&clock, live_ts - now.as_u64());
+    data_engine.process_data(Data::Trade(make_boundary_trade(
+        instrument_id,
+        "0.65020",
+        "3000",
+        live_ts,
+    )));
+    advance_clock_and_dispatch(&clock, boundary_ts(until) - live_ts);
+
+    assert_eq!(cached_at_start, boundary_bars(instrument_id, cached));
+    assert_eq!(published_at_start, Vec::<Bar>::new());
+    assert_eq!(published.get_messages(), boundary_bars(instrument_id, live));
+}
+
+#[rstest]
+#[case::self_reference(
+    &["1-MINUTE-LAST-INTERNAL@1-MINUTE-INTERNAL"],
+    "1-MINUTE-LAST-INTERNAL@1-MINUTE-INTERNAL"
+)]
+#[case::mutual_reference(
+    &[
+        "2-MINUTE-LAST-INTERNAL@1-MINUTE-INTERNAL",
+        "1-MINUTE-LAST-INTERNAL@2-MINUTE-INTERNAL",
+    ],
+    "2-MINUTE-LAST-INTERNAL@1-MINUTE-INTERNAL"
+)]
+#[case::mutual_reference_through_tick_bars(
+    &[
+        "1-MINUTE-LAST-INTERNAL@1-TICK-INTERNAL",
+        "1-TICK-LAST-INTERNAL@1-MINUTE-INTERNAL",
+    ],
+    "1-MINUTE-LAST-INTERNAL@1-TICK-INTERNAL"
+)]
+#[case::tick_bars_behind_time_bar(
+    &[
+        "5-MINUTE-LAST-INTERNAL@1-TICK-INTERNAL",
+        "1-TICK-LAST-INTERNAL@2-TICK-INTERNAL",
+        "2-TICK-LAST-INTERNAL@1-TICK-INTERNAL",
+    ],
+    "1-TICK-LAST-INTERNAL@2-TICK-INTERNAL"
+)]
+fn test_update_subscriptions_request_rejects_circular_bar_types(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] bar_types: &[&str],
+    #[case] rejected: &str,
+) {
+    let _ = stub_msgbus;
+    let now = UnixNanos::from(boundary_ts(5));
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    clock.borrow_mut().set_time(now);
+    let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
+
+    let instrument_id = audusd_sim.id;
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+
+    let mut data_engine = DataEngine::new(
+        Rc::<RefCell<VirtualClock>>::clone(&clock),
+        Rc::clone(&cache),
+        None,
+    );
+    let recorder: Rc<RefCell<Vec<DataCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        Rc::new(RefCell::new(VirtualClock::new())),
+        Rc::clone(&cache),
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+
+    let bar_types: Vec<BarType> = bar_types
+        .iter()
+        .map(|spec| BarType::from(format!("{instrument_id}-{spec}").as_str()))
+        .collect();
+    let params: Params = serde_json::from_value(json!({
+        "bar_types": bar_types.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "update_subscriptions": true,
+    }))
+    .unwrap();
+    let error = data_engine
+        .execute_request(RequestCommand::Trades(RequestTrades::new(
+            instrument_id,
+            None,
+            None,
+            None,
+            Some(client_id),
+            UUID4::new(),
+            now,
+            Some(params),
+        )))
+        .unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        format!("Cannot request {instrument_id}-{rejected}: its source bar types form a circle"),
+    );
+    assert!(recorder.borrow().is_empty());
+
+    // Live subscriptions can still form the circle
+    for bar_type in &bar_types {
+        data_engine.execute(DataCommand::Subscribe(SubscribeCommand::Bars(
+            SubscribeBars::new(
+                *bar_type,
+                Some(client_id),
+                Some(venue),
+                UUID4::new(),
+                now,
+                None,
+                None,
+            ),
+        )));
+    }
+
+    let time_bars = bar_types
+        .iter()
+        .filter(|bar_type| bar_type.spec().is_time_aggregated())
+        .count();
+    assert_eq!(clock.borrow().timer_count(), time_bars);
+}
+
+#[derive(Clone, Copy)]
+enum LiveStep {
+    Respond,
+    // Delivers the warmup data while the request stays in flight
+    RespondPartial,
+    RespondEmpty,
+    Fail,
+    Subscribe(usize),
+    SubscribeUnrequested,
+    Unsubscribe(usize),
+    Stop,
+    Start,
+    Trade(&'static str, &'static str),
+    // Runs the timers due at this time with the five-minute one ahead of its source
+    FireFiveMinuteFirst,
+}
+
+#[derive(Clone, Copy)]
+enum Route {
+    Client,
+    // The time-range pipeline, which sends its own child request to the client
+    Pipeline,
+    // The same pipeline with one 100 second duration, which a window without data uses up
+    ShortPipeline,
+    // The short pipeline with `point_data`, whose windows query one time each
+    PointPipeline,
+    // A registered catalog holding these trades, given like the warmup data
+    #[cfg(feature = "streaming")]
+    Catalog(&'static [(&'static str, &'static str, i64)]),
+}
+
+struct WarmupToLive {
+    config: DataEngineConfig,
+    bar_types: &'static [&'static str],
+    route: Route,
+    // Seconds from `BOUNDARY`
+    requested: i64,
+    end: Option<i64>,
+    // Price, size, and seconds from `BOUNDARY`
+    warmup: &'static [(&'static str, &'static str, i64)],
+    // Seconds from `BOUNDARY`
+    steps: &'static [(i64, LiveStep)],
+    until: i64,
+    // Grouped by bar type in `bar_types` order
+    cached: &'static [ExpectedBar],
+    published: &'static [ExpectedBar],
+}
+
+fn coverage_config(skip_first_non_full_bar: bool) -> DataEngineConfig {
+    DataEngineConfig {
+        time_bars_build_with_no_updates: false,
+        time_bars_skip_first_non_full_bar: skip_first_non_full_bar,
+        ..Default::default()
+    }
+}
+
+const MINUTE_BARS: &[&str] = &["1-MINUTE-LAST-INTERNAL"];
+const MINUTE_CHAIN: &[&str] = &[
+    "1-MINUTE-LAST-INTERNAL",
+    "5-MINUTE-LAST-INTERNAL@1-MINUTE-INTERNAL",
+];
+const MINUTE_TICK_CHAIN: &[&str] = &[
+    "1-MINUTE-LAST-INTERNAL",
+    "2-TICK-LAST-INTERNAL@1-MINUTE-INTERNAL",
+];
+const GAP_AFTER_WARMUP_BARS: &[(&str, &str, i64)] = &[
+    ("0.65000", "1000", -150),
+    ("0.65000", "2000", -90),
+    ("0.65000", "1000", -50),
+];
+
+#[rstest]
+#[case::discards_interval_history_stops_short_of(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: MINUTE_CHAIN,
+    route: Route::Client,
+    requested: -10,
+    end: Some(-20),
+    warmup: &[("0.65000", "1000", -30)],
+    steps: &[
+        (-10, LiveStep::Respond),
+        (5, LiveStep::Subscribe(0)),
+        (5, LiveStep::Subscribe(1)),
+        (10, LiveStep::Trade("0.65020", "3000")),
+    ],
+    until: 300,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60),
+        ("5-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 300, 300),
+    ],
+    published: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60),
+        ("5-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 300, 300),
+    ],
+})]
+#[case::keeps_interval_history_ends_on(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: MINUTE_BARS,
+    route: Route::Client,
+    requested: 10,
+    end: Some(0),
+    warmup: &[("0.65000", "1000", -30)],
+    steps: &[
+        (10, LiveStep::Respond),
+        (10, LiveStep::Subscribe(0)),
+        (20, LiveStep::Trade("0.65020", "3000")),
+    ],
+    until: 60,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 0, 0),
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60),
+    ],
+    published: &[("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60)],
+})]
+#[case::history_reaches_last_delivered_item(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: MINUTE_BARS,
+    route: Route::Client,
+    requested: 10,
+    end: Some(-20),
+    warmup: &[("0.65000", "1000", -30), ("0.65010", "2000", 0)],
+    steps: &[(10, LiveStep::Respond), (10, LiveStep::Subscribe(0))],
+    until: 60,
+    cached: &[("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65010", "3000", 0, 0)],
+    published: &[],
+})]
+#[case::discards_interval_closing_on_live_start(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: MINUTE_BARS,
+    route: Route::Client,
+    requested: -10,
+    end: Some(-20),
+    warmup: &[("0.65000", "1000", -30)],
+    steps: &[
+        (-10, LiveStep::Respond),
+        (0, LiveStep::Subscribe(0)),
+        (10, LiveStep::Trade("0.65020", "3000")),
+    ],
+    until: 60,
+    cached: &[("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60)],
+    published: &[("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60)],
+})]
+#[case::builds_no_flat_bar_for_missed_interval(WarmupToLive {
+    config: DataEngineConfig::default(),
+    bar_types: MINUTE_BARS,
+    route: Route::Client,
+    requested: -10,
+    end: Some(-20),
+    warmup: &[("0.65000", "1000", -90)],
+    steps: &[
+        (-10, LiveStep::Respond),
+        (0, LiveStep::Subscribe(0)),
+        (10, LiveStep::Trade("0.65020", "3000")),
+    ],
+    until: 60,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", -60, -60),
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60),
+    ],
+    published: &[("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60)],
+})]
+#[case::publishes_interval_spanning_gap(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: MINUTE_BARS,
+    route: Route::Client,
+    requested: -30,
+    end: Some(-40),
+    warmup: &[("0.65000", "1000", -50)],
+    steps: &[
+        (-30, LiveStep::Respond),
+        (-20, LiveStep::Subscribe(0)),
+        (-10, LiveStep::Trade("0.65020", "3000")),
+    ],
+    until: 0,
+    cached: &[("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65020", "4000", 0, 0)],
+    published: &[("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65020", "4000", 0, 0)],
+})]
+#[case::publishes_covered_interval_after_warmup_bar(WarmupToLive {
+    config: coverage_config(true),
+    bar_types: MINUTE_BARS,
+    route: Route::Client,
+    requested: -30,
+    end: Some(-40),
+    warmup: GAP_AFTER_WARMUP_BARS,
+    steps: &[
+        (-30, LiveStep::Respond),
+        (-20, LiveStep::Subscribe(0)),
+        (-10, LiveStep::Trade("0.65020", "3000")),
+        (10, LiveStep::Trade("0.65030", "4000")),
+    ],
+    until: 60,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "2000", -60, -60),
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65020", "4000", 0, 0),
+        ("1-MINUTE-LAST-INTERNAL", "0.65030", "0.65030", "4000", 60, 60),
+    ],
+    published: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65020", "4000", 0, 0),
+        ("1-MINUTE-LAST-INTERNAL", "0.65030", "0.65030", "4000", 60, 60),
+    ],
+})]
+#[case::discards_interval_while_replaying_held_data(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: MINUTE_BARS,
+    route: Route::Client,
+    requested: -30,
+    end: Some(-40),
+    warmup: &[("0.65000", "1000", -50)],
+    steps: &[
+        (5, LiveStep::Subscribe(0)),
+        (70, LiveStep::Trade("0.65020", "3000")),
+        (80, LiveStep::Respond),
+    ],
+    until: 120,
+    cached: &[("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 120, 120)],
+    published: &[("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 120, 120)],
+})]
+#[case::counts_quiet_interval_history_covers_as_tracked(WarmupToLive {
+    config: coverage_config(true),
+    bar_types: MINUTE_BARS,
+    route: Route::Client,
+    requested: 5,
+    end: None,
+    warmup: &[("0.65000", "1000", -90)],
+    steps: &[
+        (5, LiveStep::Subscribe(0)),
+        (5, LiveStep::Respond),
+        (10, LiveStep::Trade("0.65020", "3000")),
+    ],
+    until: 60,
+    cached: &[("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60)],
+    published: &[("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60)],
+})]
+#[case::counts_quiet_interval_from_pipeline_as_tracked(WarmupToLive {
+    config: coverage_config(true),
+    bar_types: MINUTE_BARS,
+    route: Route::Pipeline,
+    requested: 5,
+    end: None,
+    warmup: &[("0.65000", "1000", -90)],
+    steps: &[
+        (8, LiveStep::Subscribe(0)),
+        (8, LiveStep::Respond),
+        (10, LiveStep::Trade("0.65020", "3000")),
+    ],
+    until: 60,
+    cached: &[("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60)],
+    published: &[("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60)],
+})]
+#[case::holds_deferred_close_while_request_replays(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: MINUTE_BARS,
+    route: Route::Client,
+    requested: 305,
+    end: None,
+    warmup: &[("0.65000", "1000", 300)],
+    steps: &[
+        (305, LiveStep::RespondPartial),
+        (305, LiveStep::SubscribeUnrequested),
+        (305, LiveStep::Respond),
+    ],
+    until: 305,
+    cached: &[("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "2000", 300, 300)],
+    published: &[],
+})]
+#[case::open_ended_response_reaches_in_flight_subscription(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: MINUTE_BARS,
+    route: Route::Client,
+    requested: -10,
+    end: None,
+    warmup: &[("0.65000", "1000", -30)],
+    steps: &[
+        (5, LiveStep::Subscribe(0)),
+        (20, LiveStep::Respond),
+        (30, LiveStep::Trade("0.65020", "3000")),
+    ],
+    until: 60,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 0, 0),
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60),
+    ],
+    published: &[("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60)],
+})]
+#[case::open_ended_response_stops_before_later_subscription(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: MINUTE_BARS,
+    route: Route::Client,
+    requested: -10,
+    end: None,
+    warmup: &[("0.65000", "1000", -30)],
+    steps: &[
+        (-10, LiveStep::Respond),
+        (5, LiveStep::Subscribe(0)),
+        (10, LiveStep::Trade("0.65020", "3000")),
+    ],
+    until: 60,
+    cached: &[("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60)],
+    published: &[("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60)],
+})]
+#[case::failed_request_reaches_last_delivered_item(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: MINUTE_BARS,
+    route: Route::Client,
+    requested: 5,
+    end: None,
+    warmup: &[("0.65000", "1000", -30)],
+    steps: &[
+        (5, LiveStep::Subscribe(0)),
+        (5, LiveStep::Fail),
+        (10, LiveStep::Trade("0.65020", "3000")),
+    ],
+    until: 60,
+    cached: &[("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60)],
+    published: &[("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60)],
+})]
+#[case::failed_pipeline_request_reaches_last_delivered_item(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: MINUTE_BARS,
+    route: Route::Pipeline,
+    requested: 5,
+    end: None,
+    warmup: &[("0.65000", "1000", -30)],
+    steps: &[
+        (5, LiveStep::Subscribe(0)),
+        (5, LiveStep::Fail),
+        (10, LiveStep::Trade("0.65020", "3000")),
+    ],
+    until: 60,
+    cached: &[("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60)],
+    published: &[("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60)],
+})]
+#[case::discards_late_source_interval_before_live_dependent(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: MINUTE_CHAIN,
+    route: Route::Client,
+    requested: 5,
+    end: None,
+    warmup: &[("0.65000", "1000", 2)],
+    steps: &[
+        (5, LiveStep::Respond),
+        (5, LiveStep::Subscribe(1)),
+        (400, LiveStep::Subscribe(0)),
+        (405, LiveStep::Trade("0.65020", "3000")),
+    ],
+    until: 600,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 420, 420),
+        ("5-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 600, 600),
+    ],
+    published: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 420, 420),
+        ("5-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 600, 600),
+    ],
+})]
+#[case::keeps_late_warmup_bar_from_live_dependent(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: MINUTE_CHAIN,
+    route: Route::Client,
+    requested: 60,
+    end: None,
+    warmup: &[("0.65000", "1000", 2)],
+    steps: &[
+        (60, LiveStep::Respond),
+        (60, LiveStep::Subscribe(1)),
+        (400, LiveStep::Subscribe(0)),
+        (405, LiveStep::Trade("0.65020", "3000")),
+    ],
+    until: 600,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 60, 60),
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 420, 420),
+        ("5-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 600, 600),
+    ],
+    published: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 420, 420),
+        ("5-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 600, 600),
+    ],
+})]
+#[case::passes_covered_warmup_bar_to_live_dependent(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: MINUTE_CHAIN,
+    route: Route::Client,
+    requested: 60,
+    end: None,
+    warmup: &[("0.65000", "1000", 2)],
+    steps: &[
+        (60, LiveStep::Respond),
+        (60, LiveStep::Subscribe(1)),
+        (100, LiveStep::Subscribe(0)),
+        (105, LiveStep::Trade("0.65020", "3000")),
+    ],
+    until: 300,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 60, 60),
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 120, 120),
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65020", "4000", 300, 300),
+    ],
+    published: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 120, 120),
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65020", "4000", 300, 300),
+    ],
+})]
+#[case::keeps_warmup_bar_closing_at_open_from_live_dependent(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: MINUTE_CHAIN,
+    route: Route::Client,
+    requested: 300,
+    end: None,
+    warmup: &[("0.65000", "1000", 270)],
+    steps: &[
+        (300, LiveStep::Respond),
+        (300, LiveStep::Subscribe(1)),
+        (310, LiveStep::Subscribe(0)),
+        (315, LiveStep::Trade("0.65020", "3000")),
+    ],
+    until: 600,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 300, 300),
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 360, 360),
+        ("5-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 600, 600),
+    ],
+    published: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 360, 360),
+        ("5-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 600, 600),
+    ],
+})]
+#[case::passes_late_warmup_bar_to_live_tick_dependent(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: MINUTE_TICK_CHAIN,
+    route: Route::Client,
+    requested: 60,
+    end: None,
+    warmup: &[("0.65000", "1000", 2)],
+    steps: &[
+        (60, LiveStep::Respond),
+        (60, LiveStep::Subscribe(1)),
+        (400, LiveStep::Subscribe(0)),
+        (405, LiveStep::Trade("0.65010", "2000")),
+        (465, LiveStep::Trade("0.65020", "3000")),
+    ],
+    until: 480,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 60, 60),
+        ("1-MINUTE-LAST-INTERNAL", "0.65010", "0.65010", "2000", 420, 420),
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 480, 480),
+        ("2-TICK-LAST-INTERNAL", "0.65000", "0.65010", "3000", 420, 420),
+    ],
+    published: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65010", "0.65010", "2000", 420, 420),
+        ("2-TICK-LAST-INTERNAL", "0.65000", "0.65010", "3000", 420, 420),
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 480, 480),
+    ],
+})]
+#[case::discards_interval_pipeline_stops_short_of(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: MINUTE_BARS,
+    route: Route::Pipeline,
+    requested: -30,
+    end: None,
+    warmup: &[("0.65000", "1000", -40)],
+    steps: &[
+        (5, LiveStep::Subscribe(0)),
+        (10, LiveStep::Respond),
+        (20, LiveStep::Trade("0.65020", "3000")),
+    ],
+    until: 60,
+    cached: &[("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60)],
+    published: &[("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60)],
+})]
+#[case::skips_interval_pipeline_stops_short_of(WarmupToLive {
+    config: coverage_config(true),
+    bar_types: MINUTE_BARS,
+    route: Route::Pipeline,
+    requested: -30,
+    end: None,
+    warmup: &[("0.65000", "1000", -40)],
+    steps: &[
+        (65, LiveStep::Subscribe(0)),
+        (80, LiveStep::Respond),
+        (90, LiveStep::Trade("0.65020", "3000")),
+        (150, LiveStep::Trade("0.65030", "4000")),
+    ],
+    until: 180,
+    cached: &[("1-MINUTE-LAST-INTERNAL", "0.65030", "0.65030", "4000", 180, 180)],
+    published: &[("1-MINUTE-LAST-INTERNAL", "0.65030", "0.65030", "4000", 180, 180)],
+})]
+#[case::keeps_source_interval_for_dependent_subscribed_alone(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: MINUTE_CHAIN,
+    route: Route::Client,
+    requested: -1,
+    end: None,
+    warmup: &[("0.65000", "1000", -90), ("0.65010", "2000", -30)],
+    steps: &[(1, LiveStep::Subscribe(1)), (5, LiveStep::Respond)],
+    until: 5,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", -60, -60),
+        ("1-MINUTE-LAST-INTERNAL", "0.65010", "0.65010", "2000", 0, 0),
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65010", "3000", 0, 0),
+    ],
+    published: &[],
+})]
+#[case::keeps_late_warmup_bar_from_unsubscribed_dependent(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: &[
+        "1-MINUTE-LAST-INTERNAL",
+        "1-TICK-LAST-INTERNAL@1-MINUTE-INTERNAL",
+    ],
+    route: Route::Client,
+    requested: 60,
+    end: None,
+    warmup: &[("0.65000", "1000", 2)],
+    steps: &[
+        (60, LiveStep::Respond),
+        (60, LiveStep::Subscribe(1)),
+        (100, LiveStep::Unsubscribe(1)),
+        (400, LiveStep::Subscribe(0)),
+        (405, LiveStep::Trade("0.65020", "3000")),
+    ],
+    until: 420,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 60, 60),
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 420, 420),
+    ],
+    published: &[("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 420, 420)],
+})]
+#[case::caches_gap_spanning_interval_closing_before_completion(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: MINUTE_BARS,
+    route: Route::Client,
+    requested: -30,
+    end: Some(-40),
+    warmup: &[("0.65000", "1000", -50)],
+    steps: &[
+        (-20, LiveStep::Subscribe(0)),
+        (-10, LiveStep::Trade("0.65020", "3000")),
+        (10, LiveStep::Respond),
+    ],
+    until: 10,
+    cached: &[("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65020", "4000", 0, 0)],
+    published: &[],
+})]
+#[case::publishes_covered_interval_after_plain_response(WarmupToLive {
+    config: coverage_config(true),
+    bar_types: MINUTE_BARS,
+    route: Route::Client,
+    requested: 5,
+    end: None,
+    warmup: &[("0.65000", "1000", -90), ("0.65010", "2000", -30)],
+    steps: &[
+        (5, LiveStep::Respond),
+        (20, LiveStep::Subscribe(0)),
+        (30, LiveStep::Trade("0.65020", "3000")),
+    ],
+    until: 60,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65010", "0.65010", "2000", 0, 0),
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60),
+    ],
+    published: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60),
+    ],
+})]
+#[case::publishes_covered_interval_after_pipeline(WarmupToLive {
+    config: coverage_config(true),
+    bar_types: MINUTE_BARS,
+    route: Route::Pipeline,
+    requested: 5,
+    end: None,
+    warmup: &[("0.65000", "1000", -90), ("0.65010", "2000", -30)],
+    steps: &[
+        (5, LiveStep::Respond),
+        (20, LiveStep::Subscribe(0)),
+        (30, LiveStep::Trade("0.65020", "3000")),
+    ],
+    until: 60,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65010", "0.65010", "2000", 0, 0),
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60),
+    ],
+    published: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60),
+    ],
+})]
+#[case::publishes_covered_interval_with_end_at_request(WarmupToLive {
+    config: coverage_config(true),
+    bar_types: MINUTE_BARS,
+    route: Route::Client,
+    requested: 5,
+    end: Some(5),
+    warmup: &[("0.65000", "1000", -90), ("0.65010", "2000", -30)],
+    steps: &[
+        (5, LiveStep::Respond),
+        (20, LiveStep::Subscribe(0)),
+        (30, LiveStep::Trade("0.65020", "3000")),
+    ],
+    until: 60,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65010", "0.65010", "2000", 0, 0),
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60),
+    ],
+    published: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60),
+    ],
+})]
+#[case::publishes_covered_interval_with_end_before_request(WarmupToLive {
+    config: coverage_config(true),
+    bar_types: MINUTE_BARS,
+    route: Route::Client,
+    requested: 5,
+    end: Some(4),
+    warmup: &[("0.65000", "1000", -90), ("0.65010", "2000", -30)],
+    steps: &[
+        (5, LiveStep::Respond),
+        (20, LiveStep::Subscribe(0)),
+        (30, LiveStep::Trade("0.65020", "3000")),
+    ],
+    until: 60,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65010", "0.65010", "2000", 0, 0),
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60),
+    ],
+    published: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60),
+    ],
+})]
+#[case::publishes_interval_history_ends_at_open_of(WarmupToLive {
+    config: coverage_config(true),
+    bar_types: MINUTE_BARS,
+    route: Route::Client,
+    requested: 5,
+    end: Some(0),
+    warmup: &[("0.65000", "1000", -90), ("0.65010", "2000", -30)],
+    steps: &[
+        (5, LiveStep::Respond),
+        (20, LiveStep::Subscribe(0)),
+        (30, LiveStep::Trade("0.65020", "3000")),
+    ],
+    until: 60,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65010", "0.65010", "2000", 0, 0),
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60),
+    ],
+    published: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60),
+    ],
+})]
+#[case::skips_interval_history_ends_just_before(WarmupToLive {
+    config: coverage_config(true),
+    bar_types: MINUTE_BARS,
+    route: Route::Client,
+    requested: 5,
+    end: Some(-1),
+    warmup: &[("0.65000", "1000", -90), ("0.65010", "2000", -30)],
+    steps: &[
+        (5, LiveStep::Respond),
+        (20, LiveStep::Subscribe(0)),
+        (30, LiveStep::Trade("0.65020", "3000")),
+        (70, LiveStep::Trade("0.65030", "4000")),
+    ],
+    until: 120,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65030", "0.65030", "4000", 120, 120),
+    ],
+    published: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65030", "0.65030", "4000", 120, 120),
+    ],
+})]
+#[case::skips_partial_interval_after_response_while_stopped(WarmupToLive {
+    config: coverage_config(true),
+    bar_types: MINUTE_BARS,
+    route: Route::Client,
+    requested: 5,
+    end: None,
+    warmup: &[("0.65000", "1000", 2)],
+    steps: &[
+        (5, LiveStep::Subscribe(0)),
+        (10, LiveStep::Stop),
+        (20, LiveStep::Respond),
+        (70, LiveStep::Start),
+        (80, LiveStep::Trade("0.65020", "3000")),
+        (130, LiveStep::Trade("0.65030", "4000")),
+    ],
+    until: 180,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65030", "0.65030", "4000", 180, 180),
+    ],
+    published: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65030", "0.65030", "4000", 180, 180),
+    ],
+})]
+#[case::skips_partial_interval_after_response_before_stop(WarmupToLive {
+    config: coverage_config(true),
+    bar_types: MINUTE_BARS,
+    route: Route::Client,
+    requested: 5,
+    end: None,
+    warmup: &[("0.65000", "1000", 2)],
+    steps: &[
+        (5, LiveStep::Subscribe(0)),
+        (5, LiveStep::Respond),
+        (10, LiveStep::Stop),
+        (70, LiveStep::Start),
+        (80, LiveStep::Trade("0.65020", "3000")),
+        (130, LiveStep::Trade("0.65030", "4000")),
+    ],
+    until: 180,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65030", "0.65030", "4000", 180, 180),
+    ],
+    published: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65030", "0.65030", "4000", 180, 180),
+    ],
+})]
+#[case::skips_partial_chain_intervals_after_response_while_stopped(WarmupToLive {
+    config: coverage_config(true),
+    bar_types: MINUTE_CHAIN,
+    route: Route::Client,
+    requested: 5,
+    end: None,
+    warmup: &[("0.65000", "1000", 2)],
+    steps: &[
+        (5, LiveStep::Subscribe(0)),
+        (5, LiveStep::Subscribe(1)),
+        (10, LiveStep::Stop),
+        (20, LiveStep::Respond),
+        (70, LiveStep::Start),
+        (80, LiveStep::Trade("0.65020", "3000")),
+        (310, LiveStep::Trade("0.65030", "4000")),
+    ],
+    until: 600,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65030", "0.65030", "4000", 360, 360),
+        ("5-MINUTE-LAST-INTERNAL", "0.65030", "0.65030", "4000", 600, 600),
+    ],
+    published: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65030", "0.65030", "4000", 360, 360),
+        ("5-MINUTE-LAST-INTERNAL", "0.65030", "0.65030", "4000", 600, 600),
+    ],
+})]
+#[case::keeps_dependent_interval_its_source_was_live_for(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: MINUTE_CHAIN,
+    route: Route::Client,
+    requested: 5,
+    end: Some(5),
+    warmup: &[("0.65000", "1000", -30)],
+    steps: &[
+        (5, LiveStep::Subscribe(0)),
+        (10, LiveStep::Trade("0.65000", "1000")),
+        (310, LiveStep::Subscribe(1)),
+        (320, LiveStep::Respond),
+    ],
+    until: 320,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 0, 0),
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 60, 60),
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 0, 0),
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 300, 300),
+    ],
+    published: &[],
+})]
+#[case::keeps_dependent_interval_behind_tick_bars(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: &[
+        "1-MINUTE-LAST-INTERNAL",
+        "1-TICK-LAST-INTERNAL@1-MINUTE-INTERNAL",
+        "5-MINUTE-LAST-INTERNAL@1-TICK-INTERNAL",
+    ],
+    route: Route::Client,
+    requested: 5,
+    end: Some(5),
+    warmup: &[("0.65000", "1000", -30)],
+    steps: &[
+        (5, LiveStep::Subscribe(0)),
+        (10, LiveStep::Trade("0.65000", "1000")),
+        (310, LiveStep::Subscribe(2)),
+        (320, LiveStep::Respond),
+    ],
+    until: 320,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 0, 0),
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 60, 60),
+        ("1-TICK-LAST-INTERNAL", "0.65000", "0.65000", "1000", 0, 0),
+        ("1-TICK-LAST-INTERNAL", "0.65000", "0.65000", "1000", 60, 60),
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 0, 0),
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 300, 300),
+    ],
+    published: &[],
+})]
+#[case::keeps_dependent_interval_behind_volume_bars(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: &[
+        "1-MINUTE-LAST-INTERNAL",
+        "1000-VOLUME-LAST-INTERNAL@1-MINUTE-INTERNAL",
+        "5-MINUTE-LAST-INTERNAL@1000-VOLUME-INTERNAL",
+    ],
+    route: Route::Client,
+    requested: 5,
+    end: Some(5),
+    warmup: &[("0.65000", "1000", -30)],
+    steps: &[
+        (5, LiveStep::Subscribe(0)),
+        (10, LiveStep::Trade("0.65000", "1000")),
+        (310, LiveStep::Subscribe(2)),
+        (320, LiveStep::Respond),
+    ],
+    until: 320,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 0, 0),
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 60, 60),
+        ("1000-VOLUME-LAST-INTERNAL", "0.65000", "0.65000", "1000", 0, 0),
+        ("1000-VOLUME-LAST-INTERNAL", "0.65000", "0.65000", "1000", 60, 60),
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 0, 0),
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 300, 300),
+    ],
+    published: &[],
+})]
+#[case::keeps_dependent_interval_behind_value_bars(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: &[
+        "1-MINUTE-LAST-INTERNAL",
+        "650-VALUE-LAST-INTERNAL@1-MINUTE-INTERNAL",
+        "5-MINUTE-LAST-INTERNAL@650-VALUE-INTERNAL",
+    ],
+    route: Route::Client,
+    requested: 5,
+    end: Some(5),
+    warmup: &[("0.65000", "1000", -30)],
+    steps: &[
+        (5, LiveStep::Subscribe(0)),
+        (10, LiveStep::Trade("0.65000", "1000")),
+        (310, LiveStep::Subscribe(2)),
+        (320, LiveStep::Respond),
+    ],
+    until: 320,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 0, 0),
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 60, 60),
+        ("650-VALUE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 0, 0),
+        ("650-VALUE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 60, 60),
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 0, 0),
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 300, 300),
+    ],
+    published: &[],
+})]
+#[case::keeps_interval_two_levels_above_live_source(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: &[
+        "1-MINUTE-LAST-INTERNAL",
+        "5-MINUTE-LAST-INTERNAL@1-MINUTE-INTERNAL",
+        "15-MINUTE-LAST-INTERNAL@5-MINUTE-INTERNAL",
+    ],
+    route: Route::Client,
+    requested: 5,
+    end: Some(5),
+    warmup: &[("0.65000", "1000", -30)],
+    steps: &[
+        (5, LiveStep::Subscribe(0)),
+        (10, LiveStep::Trade("0.65000", "1000")),
+        (910, LiveStep::Subscribe(2)),
+        (920, LiveStep::Respond),
+    ],
+    until: 920,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 0, 0),
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 60, 60),
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 0, 0),
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 300, 300),
+        ("15-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 0, 0),
+        ("15-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 900, 900),
+    ],
+    published: &[],
+})]
+#[case::discards_dependent_interval_closed_before_source_live(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: MINUTE_CHAIN,
+    route: Route::Client,
+    requested: 5,
+    end: Some(5),
+    warmup: &[("0.65000", "1000", -30)],
+    steps: &[
+        (310, LiveStep::Subscribe(0)),
+        (320, LiveStep::Subscribe(1)),
+        (330, LiveStep::Respond),
+    ],
+    until: 330,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 0, 0),
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 0, 0),
+    ],
+    published: &[],
+})]
+#[case::history_reaches_at_most_an_end_after_request(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: MINUTE_BARS,
+    route: Route::Client,
+    requested: 5,
+    end: Some(10),
+    warmup: &[("0.65000", "1000", -30), ("0.65010", "2000", 2)],
+    steps: &[
+        (70, LiveStep::Subscribe(0)),
+        (80, LiveStep::Trade("0.65020", "3000")),
+        (90, LiveStep::Respond),
+    ],
+    until: 120,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 0, 0),
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 120, 120),
+    ],
+    published: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 120, 120),
+    ],
+})]
+#[case::history_reaches_only_requested_windows(WarmupToLive {
+    config: coverage_config(true),
+    bar_types: MINUTE_BARS,
+    route: Route::ShortPipeline,
+    requested: 305,
+    end: None,
+    warmup: &[("0.65000", "1000", -150), ("0.65000", "1000", -110)],
+    steps: &[
+        (305, LiveStep::Respond),
+        (305, LiveStep::RespondEmpty),
+        (305, LiveStep::Subscribe(0)),
+        (320, LiveStep::Trade("0.65020", "3000")),
+        (370, LiveStep::Trade("0.65030", "4000")),
+    ],
+    until: 420,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", -60, -60),
+        ("1-MINUTE-LAST-INTERNAL", "0.65030", "0.65030", "4000", 420, 420),
+    ],
+    published: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65030", "0.65030", "4000", 420, 420),
+    ],
+})]
+#[case::keeps_dependent_interval_of_tick_bars_alone(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: &[
+        "1-TICK-LAST-INTERNAL",
+        "5-MINUTE-LAST-INTERNAL@1-TICK-INTERNAL",
+    ],
+    route: Route::Client,
+    requested: 5,
+    end: Some(5),
+    warmup: &[("0.65000", "1000", -30)],
+    steps: &[
+        (5, LiveStep::Subscribe(0)),
+        (10, LiveStep::Trade("0.65000", "1000")),
+        (310, LiveStep::Subscribe(1)),
+        (320, LiveStep::Respond),
+    ],
+    until: 320,
+    cached: &[
+        ("1-TICK-LAST-INTERNAL", "0.65000", "0.65000", "1000", -30, -30),
+        ("1-TICK-LAST-INTERNAL", "0.65000", "0.65000", "1000", 10, 10),
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 0, 0),
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 300, 300),
+    ],
+    published: &[],
+})]
+#[case::keeps_dependent_interval_of_volume_bars_alone(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: &[
+        "1000-VOLUME-LAST-INTERNAL",
+        "5-MINUTE-LAST-INTERNAL@1000-VOLUME-INTERNAL",
+    ],
+    route: Route::Client,
+    requested: 5,
+    end: Some(5),
+    warmup: &[("0.65000", "1000", -30)],
+    steps: &[
+        (5, LiveStep::Subscribe(0)),
+        (10, LiveStep::Trade("0.65000", "1000")),
+        (310, LiveStep::Subscribe(1)),
+        (320, LiveStep::Respond),
+    ],
+    until: 320,
+    cached: &[
+        ("1000-VOLUME-LAST-INTERNAL", "0.65000", "0.65000", "1000", -30, -30),
+        ("1000-VOLUME-LAST-INTERNAL", "0.65000", "0.65000", "1000", 10, 10),
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 0, 0),
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 300, 300),
+    ],
+    published: &[],
+})]
+#[case::keeps_dependent_interval_of_value_bars_alone(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: &[
+        "650-VALUE-LAST-INTERNAL",
+        "5-MINUTE-LAST-INTERNAL@650-VALUE-INTERNAL",
+    ],
+    route: Route::Client,
+    requested: 5,
+    end: Some(5),
+    warmup: &[("0.65000", "1000", -30)],
+    steps: &[
+        (5, LiveStep::Subscribe(0)),
+        (10, LiveStep::Trade("0.65000", "1000")),
+        (310, LiveStep::Subscribe(1)),
+        (320, LiveStep::Respond),
+    ],
+    until: 320,
+    cached: &[
+        ("650-VALUE-LAST-INTERNAL", "0.65000", "0.65000", "1000", -30, -30),
+        ("650-VALUE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 10, 10),
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 0, 0),
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 300, 300),
+    ],
+    published: &[],
+})]
+#[case::history_reaches_only_queried_points(WarmupToLive {
+    config: coverage_config(true),
+    bar_types: MINUTE_BARS,
+    route: Route::PointPipeline,
+    requested: -30,
+    end: None,
+    warmup: &[("0.65000", "1000", -200)],
+    steps: &[
+        (-30, LiveStep::Respond),
+        (-30, LiveStep::RespondEmpty),
+        (-30, LiveStep::Subscribe(0)),
+        (-20, LiveStep::Trade("0.65020", "3000")),
+        (10, LiveStep::Trade("0.65030", "4000")),
+    ],
+    until: 60,
+    cached: &[("1-MINUTE-LAST-INTERNAL", "0.65030", "0.65030", "4000", 60, 60)],
+    published: &[("1-MINUTE-LAST-INTERNAL", "0.65030", "0.65030", "4000", 60, 60)],
+})]
+// Warmup on 14 November, a restart on the 15th, and the two-day close on the 16th
+#[case::keeps_warmup_grid_across_restart(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: &["2-DAY-LAST-INTERNAL"],
+    route: Route::Client,
+    requested: 0,
+    end: None,
+    warmup: &[("0.65000", "1000", -30)],
+    steps: &[
+        (0, LiveStep::Respond),
+        (0, LiveStep::Subscribe(0)),
+        (10, LiveStep::Stop),
+        (6_400, LiveStep::Start),
+        (6_500, LiveStep::Trade("0.65020", "3000")),
+    ],
+    until: 92_700,
+    cached: &[("2-DAY-LAST-INTERNAL", "0.65000", "0.65020", "4000", 92_700, 92_700)],
+    published: &[("2-DAY-LAST-INTERNAL", "0.65000", "0.65020", "4000", 92_700, 92_700)],
+})]
+#[case::keeps_discarded_source_data_in_dependent(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: MINUTE_CHAIN,
+    route: Route::Client,
+    requested: 30,
+    end: None,
+    warmup: &[("0.65000", "1000", -150), ("0.65010", "2000", -90), ("0.65020", "3000", 10)],
+    steps: &[
+        (30, LiveStep::Respond),
+        (70, LiveStep::Subscribe(0)),
+        (70, LiveStep::Subscribe(1)),
+        (80, LiveStep::Trade("0.65030", "4000")),
+    ],
+    until: 300,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", -120, -120),
+        ("1-MINUTE-LAST-INTERNAL", "0.65010", "0.65010", "2000", -60, -60),
+        ("1-MINUTE-LAST-INTERNAL", "0.65030", "0.65030", "4000", 120, 120),
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65010", "3000", 0, 0),
+        ("5-MINUTE-LAST-INTERNAL", "0.65020", "0.65030", "7000", 300, 300),
+    ],
+    published: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65030", "0.65030", "4000", 120, 120),
+        ("5-MINUTE-LAST-INTERNAL", "0.65020", "0.65030", "7000", 300, 300),
+    ],
+})]
+#[case::keeps_discarded_source_data_in_dependent_subscribed_first(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: MINUTE_CHAIN,
+    route: Route::Client,
+    requested: 30,
+    end: None,
+    warmup: &[("0.65000", "1000", -150), ("0.65010", "2000", -90), ("0.65020", "3000", 10)],
+    steps: &[
+        (30, LiveStep::Respond),
+        (70, LiveStep::Subscribe(1)),
+        (70, LiveStep::Subscribe(0)),
+        (80, LiveStep::Trade("0.65030", "4000")),
+    ],
+    until: 300,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", -120, -120),
+        ("1-MINUTE-LAST-INTERNAL", "0.65010", "0.65010", "2000", -60, -60),
+        ("1-MINUTE-LAST-INTERNAL", "0.65030", "0.65030", "4000", 120, 120),
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65010", "3000", 0, 0),
+        ("5-MINUTE-LAST-INTERNAL", "0.65020", "0.65030", "7000", 300, 300),
+    ],
+    published: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65030", "0.65030", "4000", 120, 120),
+        ("5-MINUTE-LAST-INTERNAL", "0.65020", "0.65030", "7000", 300, 300),
+    ],
+})]
+#[case::keeps_discarded_source_data_behind_tick_bars(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: &[
+        "1-MINUTE-LAST-INTERNAL",
+        "1-TICK-LAST-INTERNAL@1-MINUTE-INTERNAL",
+        "5-MINUTE-LAST-INTERNAL@1-TICK-INTERNAL",
+    ],
+    route: Route::Client,
+    requested: 30,
+    end: None,
+    warmup: &[("0.65000", "1000", -150), ("0.65010", "2000", -90), ("0.65020", "3000", 10)],
+    steps: &[
+        (30, LiveStep::Respond),
+        (70, LiveStep::Subscribe(0)),
+        (70, LiveStep::Subscribe(1)),
+        (70, LiveStep::Subscribe(2)),
+        (80, LiveStep::Trade("0.65030", "4000")),
+    ],
+    until: 300,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", -120, -120),
+        ("1-MINUTE-LAST-INTERNAL", "0.65010", "0.65010", "2000", -60, -60),
+        ("1-MINUTE-LAST-INTERNAL", "0.65030", "0.65030", "4000", 120, 120),
+        ("1-TICK-LAST-INTERNAL", "0.65000", "0.65000", "1000", -120, -120),
+        ("1-TICK-LAST-INTERNAL", "0.65010", "0.65010", "2000", -60, -60),
+        ("1-TICK-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60),
+        ("1-TICK-LAST-INTERNAL", "0.65030", "0.65030", "4000", 120, 120),
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65010", "3000", 0, 0),
+        ("5-MINUTE-LAST-INTERNAL", "0.65020", "0.65030", "7000", 300, 300),
+    ],
+    published: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65030", "0.65030", "4000", 120, 120),
+        ("1-TICK-LAST-INTERNAL", "0.65030", "0.65030", "4000", 120, 120),
+        ("5-MINUTE-LAST-INTERNAL", "0.65020", "0.65030", "7000", 300, 300),
+    ],
+})]
+#[case::discards_dependent_interval_closing_before_live(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: MINUTE_CHAIN,
+    route: Route::Client,
+    requested: 30,
+    end: None,
+    warmup: &[("0.65000", "1000", -150), ("0.65010", "2000", -90), ("0.65020", "3000", 10)],
+    steps: &[
+        (30, LiveStep::Respond),
+        (310, LiveStep::Subscribe(0)),
+        (310, LiveStep::Subscribe(1)),
+        (320, LiveStep::Trade("0.65030", "4000")),
+    ],
+    until: 600,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", -120, -120),
+        ("1-MINUTE-LAST-INTERNAL", "0.65010", "0.65010", "2000", -60, -60),
+        ("1-MINUTE-LAST-INTERNAL", "0.65030", "0.65030", "4000", 360, 360),
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65010", "3000", 0, 0),
+        ("5-MINUTE-LAST-INTERNAL", "0.65030", "0.65030", "4000", 600, 600),
+    ],
+    published: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65030", "0.65030", "4000", 360, 360),
+        ("5-MINUTE-LAST-INTERNAL", "0.65030", "0.65030", "4000", 600, 600),
+    ],
+})]
+#[case::skips_partial_interval_after_warmup_bar_while_stopped(WarmupToLive {
+    config: coverage_config(true),
+    bar_types: MINUTE_BARS,
+    route: Route::Client,
+    requested: 5,
+    end: None,
+    warmup: &[("0.65000", "1000", -150), ("0.65010", "2000", -90), ("0.65020", "3000", 2)],
+    steps: &[
+        (5, LiveStep::Subscribe(0)),
+        (10, LiveStep::Stop),
+        (20, LiveStep::Respond),
+        (70, LiveStep::Start),
+        (80, LiveStep::Trade("0.65030", "4000")),
+        (130, LiveStep::Trade("0.65040", "5000")),
+    ],
+    until: 180,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65010", "0.65010", "2000", -60, -60),
+        ("1-MINUTE-LAST-INTERNAL", "0.65040", "0.65040", "5000", 180, 180),
+    ],
+    published: &[("1-MINUTE-LAST-INTERNAL", "0.65040", "0.65040", "5000", 180, 180)],
+})]
+#[case::skips_partial_interval_of_subscription_to_stopped_engine(WarmupToLive {
+    config: coverage_config(true),
+    bar_types: MINUTE_BARS,
+    route: Route::Client,
+    requested: 5,
+    end: None,
+    warmup: &[("0.65000", "1000", -150), ("0.65010", "2000", -90), ("0.65020", "3000", 2)],
+    steps: &[
+        (5, LiveStep::Respond),
+        (10, LiveStep::Stop),
+        (20, LiveStep::Subscribe(0)),
+        (70, LiveStep::Start),
+        (80, LiveStep::Trade("0.65030", "4000")),
+        (130, LiveStep::Trade("0.65040", "5000")),
+    ],
+    until: 180,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65010", "0.65010", "2000", -60, -60),
+        ("1-MINUTE-LAST-INTERNAL", "0.65040", "0.65040", "5000", 180, 180),
+    ],
+    published: &[("1-MINUTE-LAST-INTERNAL", "0.65040", "0.65040", "5000", 180, 180)],
+})]
+#[case::keeps_interval_left_open_by_restart_after_warmup_bar(WarmupToLive {
+    config: coverage_config(true),
+    bar_types: MINUTE_BARS,
+    route: Route::Client,
+    requested: 5,
+    end: None,
+    warmup: &[("0.65000", "1000", -150), ("0.65010", "2000", -90), ("0.65020", "3000", 2)],
+    steps: &[
+        (5, LiveStep::Respond),
+        (5, LiveStep::Subscribe(0)),
+        (10, LiveStep::Stop),
+        (70, LiveStep::Start),
+        (80, LiveStep::Trade("0.65030", "4000")),
+    ],
+    until: 120,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65010", "0.65010", "2000", -60, -60),
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65030", "7000", 120, 120),
+    ],
+    published: &[("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65030", "7000", 120, 120)],
+})]
+#[case::keeps_data_around_delayed_close_on_stopped_engine(WarmupToLive {
+    config: DataEngineConfig { time_bars_build_delay: 10_000_000, ..coverage_config(false) },
+    bar_types: MINUTE_BARS,
+    route: Route::Client,
+    requested: 30,
+    end: None,
+    warmup: &[("0.65000", "1000", 20)],
+    steps: &[
+        (30, LiveStep::Subscribe(0)),
+        (35, LiveStep::Stop),
+        (65, LiveStep::Respond),
+        (66, LiveStep::Start),
+        (68, LiveStep::Trade("0.65010", "2000")),
+        (80, LiveStep::Trade("0.65020", "3000")),
+    ],
+    until: 140,
+    cached: &[("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65020", "6000", 130, 130)],
+    published: &[("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65020", "6000", 130, 130)],
+})]
+#[case::publishes_delayed_close_after_warmup_on_running_engine(WarmupToLive {
+    config: DataEngineConfig { time_bars_build_delay: 10_000_000, ..coverage_config(false) },
+    bar_types: MINUTE_BARS,
+    route: Route::Client,
+    requested: 30,
+    end: None,
+    warmup: &[("0.65000", "1000", 20)],
+    steps: &[(30, LiveStep::Subscribe(0)), (65, LiveStep::Respond)],
+    until: 80,
+    cached: &[("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 70, 70)],
+    published: &[("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 70, 70)],
+})]
+#[case::skips_first_live_bar_after_empty_response(WarmupToLive {
+    config: coverage_config(true),
+    bar_types: MINUTE_BARS,
+    route: Route::Client,
+    requested: 5,
+    end: None,
+    warmup: &[],
+    steps: &[
+        (5, LiveStep::Subscribe(0)),
+        (10, LiveStep::RespondEmpty),
+        (30, LiveStep::Trade("0.65000", "1000")),
+        (70, LiveStep::Trade("0.65020", "3000")),
+    ],
+    until: 120,
+    cached: &[("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 120, 120)],
+    published: &[("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 120, 120)],
+})]
+#[case::keeps_discarded_source_data_in_live_dependent(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: MINUTE_CHAIN,
+    route: Route::Client,
+    requested: 5,
+    end: None,
+    warmup: &[("0.65000", "1000", 2)],
+    steps: &[
+        (5, LiveStep::Respond),
+        (5, LiveStep::Subscribe(1)),
+        (200, LiveStep::Subscribe(0)),
+        (250, LiveStep::Trade("0.65020", "3000")),
+    ],
+    until: 300,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 300, 300),
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65020", "4000", 300, 300),
+    ],
+    published: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 300, 300),
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65020", "4000", 300, 300),
+    ],
+})]
+#[case::discards_dependent_behind_tick_bars_closing_before_live(WarmupToLive {
+    config: coverage_config(false),
+    bar_types: &[
+        "1-MINUTE-LAST-INTERNAL",
+        "1-TICK-LAST-INTERNAL@1-MINUTE-INTERNAL",
+        "5-MINUTE-LAST-INTERNAL@1-TICK-INTERNAL",
+    ],
+    route: Route::Client,
+    requested: -10,
+    end: Some(-20),
+    warmup: &[("0.65000", "1000", -30)],
+    steps: &[
+        (-10, LiveStep::Respond),
+        (5, LiveStep::Subscribe(0)),
+        (10, LiveStep::Trade("0.65020", "3000")),
+    ],
+    until: 300,
+    cached: &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60),
+        ("1-TICK-LAST-INTERNAL", "0.65000", "0.65000", "1000", 0, 0),
+    ],
+    published: &[("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60)],
+})]
+fn test_update_subscriptions_request_history_coverage(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] case: WarmupToLive,
+) {
+    let _ = stub_msgbus;
+    assert_warmup_to_live(&case, audusd_sim, client_id, venue);
+}
+
+#[cfg(feature = "streaming")]
+#[rstest]
+#[case::client_leg_only(
+    &[],
+    &[("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60)],
+)]
+#[case::catalog_and_client_legs(
+    &[("0.65000", "1000", -100)],
+    &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", -60, -60),
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 60, 60),
+    ],
+)]
+fn test_update_subscriptions_request_history_from_catalog_ends_at_request(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] stored: &'static [(&'static str, &'static str, i64)],
+    #[case] cached: &'static [ExpectedBar],
+) {
+    let _ = stub_msgbus;
+    let case = WarmupToLive {
+        config: coverage_config(false),
+        bar_types: MINUTE_BARS,
+        route: Route::Catalog(stored),
+        requested: -30,
+        end: None,
+        warmup: &[("0.65010", "2000", -40)],
+        steps: &[
+            (5, LiveStep::Subscribe(0)),
+            (10, LiveStep::Respond),
+            (20, LiveStep::Trade("0.65020", "3000")),
+        ],
+        until: 60,
+        cached,
+        published: &[(
+            "1-MINUTE-LAST-INTERNAL",
+            "0.65020",
+            "0.65020",
+            "3000",
+            60,
+            60,
+        )],
+    };
+
+    assert_warmup_to_live(&case, audusd_sim, client_id, venue);
+}
+
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_update_subscriptions_request_publishes_covered_interval_after_catalog(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let case = WarmupToLive {
+        config: coverage_config(true),
+        bar_types: MINUTE_BARS,
+        route: Route::Catalog(&[("0.65000", "1000", -90)]),
+        requested: 5,
+        end: None,
+        warmup: &[("0.65010", "2000", -30)],
+        steps: &[
+            (5, LiveStep::Respond),
+            (20, LiveStep::Subscribe(0)),
+            (30, LiveStep::Trade("0.65020", "3000")),
+        ],
+        until: 60,
+        cached: &[
+            ("1-MINUTE-LAST-INTERNAL", "0.65010", "0.65010", "2000", 0, 0),
+            (
+                "1-MINUTE-LAST-INTERNAL",
+                "0.65020",
+                "0.65020",
+                "3000",
+                60,
+                60,
+            ),
+        ],
+        published: &[(
+            "1-MINUTE-LAST-INTERNAL",
+            "0.65020",
+            "0.65020",
+            "3000",
+            60,
+            60,
+        )],
+    };
+
+    assert_warmup_to_live(&case, audusd_sim, client_id, venue);
+}
+
+// Without a client, what the catalog lacks is not fetched. Each file starts at its first trade, so
+// the time since the epoch is missing for both instruments, but only the second one stops short of
+// the request. With durations, the first window is missing for both
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_update_subscriptions_request_withholds_coverage_for_unfetched_end(
+    audusd_sim: CurrencyPair,
+    gbpusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    #[values(&[0], &[1], &[0, 1])] members: &[usize],
+    #[values(None, Some(&[][..]), Some(&[60, 60][..]))] durations: Option<&[u64]>,
+) {
+    let _ = stub_msgbus;
+    let requested = UnixNanos::from(boundary_ts(5));
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    clock.borrow_mut().set_time(requested);
+    let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
+
+    let instrument_ids = [audusd_sim.id, gbpusd_sim.id];
+
+    for instrument in [audusd_sim, gbpusd_sim] {
+        cache
+            .borrow_mut()
+            .add_instrument(InstrumentAny::CurrencyPair(instrument))
+            .unwrap();
+    }
+
+    let mut data_engine = DataEngine::new(
+        Rc::<RefCell<VirtualClock>>::clone(&clock),
+        Rc::clone(&cache),
+        Some(coverage_config(false)),
+    );
+
+    let catalog_dir = CatalogTempDir::new("unfetched-instrument");
+    let catalog = ParquetDataCatalog::builder()
+        .uri(catalog_dir.path())
+        .build()
+        .unwrap();
+
+    for (instrument_id, trades, covered) in [
+        (
+            instrument_ids[0],
+            [("0.65000", "1000", -90), ("0.65010", "2000", -30)],
+            5,
+        ),
+        (
+            instrument_ids[1],
+            [("0.80000", "3000", -90), ("0.80010", "4000", -50)],
+            -50,
+        ),
+    ] {
+        let trades = trades.map(|(price, size, secs)| {
+            make_boundary_trade(instrument_id, price, size, boundary_ts(secs))
+        });
+        catalog
+            .write_to_parquet(
+                &trades,
+                Some(UnixNanos::from(boundary_ts(-90))),
+                Some(UnixNanos::from(boundary_ts(covered))),
+                None,
+            )
+            .unwrap();
+    }
+
+    data_engine.register_catalog(Box::new(catalog), None);
+
+    let bar_types: Vec<BarType> = members
+        .iter()
+        .map(|&i| BarType::from(format!("{}-1-MINUTE-LAST-INTERNAL", instrument_ids[i]).as_str()))
+        .collect();
+    let mut params = json!({
+        "bar_types": bar_types.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "update_subscriptions": true,
+    });
+    let mut start = None;
+
+    if let Some(durations) = durations {
+        params["time_range_generator"] = json!("");
+
+        if !durations.is_empty() {
+            params["durations_seconds"] = json!(durations);
+            start = Some(UnixNanos::from(boundary_ts(-180)).to_datetime_utc());
+        }
+    }
+
+    data_engine.execute(DataCommand::Request(RequestCommand::Trades(
+        RequestTrades::new(
+            members
+                .iter()
+                .map(|&i| instrument_ids[i])
+                .collect::<Vec<_>>(),
+            start,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            requested,
+            Some(serde_json::from_value(params).unwrap()),
+        ),
+    )));
+
+    advance_clock_and_dispatch(&clock, 5 * SEC);
+
+    for &bar_type in &bar_types {
+        data_engine.execute(DataCommand::Subscribe(SubscribeCommand::Bars(
+            SubscribeBars::new(
+                bar_type,
+                None,
+                Some(bar_type.instrument_id().venue),
+                UUID4::new(),
+                requested,
+                None,
+                None,
+            ),
+        )));
+    }
+
+    advance_clock_and_dispatch(&clock, 50 * SEC);
+
+    let cached: Vec<Vec<Bar>> = bar_types
+        .iter()
+        .map(|bar_type| {
+            let mut series = cache.borrow().bars(bar_type).unwrap_or_default();
+            series.reverse();
+            series
+        })
+        .collect();
+    let complete: [&[ExpectedBar]; 2] = [
+        &[
+            (
+                "1-MINUTE-LAST-INTERNAL",
+                "0.65000",
+                "0.65000",
+                "1000",
+                -60,
+                -60,
+            ),
+            ("1-MINUTE-LAST-INTERNAL", "0.65010", "0.65010", "2000", 0, 0),
+        ],
+        &[(
+            "1-MINUTE-LAST-INTERNAL",
+            "0.80000",
+            "0.80000",
+            "3000",
+            -60,
+            -60,
+        )],
+    ];
+    let expected: Vec<Vec<Bar>> = members
+        .iter()
+        .map(|&i| boundary_bars(instrument_ids[i], complete[i]))
+        .collect();
+    assert_eq!(cached, expected);
+}
+
+#[rstest]
+fn test_update_subscriptions_request_failed_for_one_instrument_claims_no_coverage(
+    audusd_sim: CurrencyPair,
+    gbpusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let requested = UnixNanos::from(boundary_ts(5));
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    clock.borrow_mut().set_time(requested);
+    let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
+
+    let instrument_ids = [audusd_sim.id, gbpusd_sim.id];
+
+    for instrument in [audusd_sim, gbpusd_sim] {
+        cache
+            .borrow_mut()
+            .add_instrument(InstrumentAny::CurrencyPair(instrument))
+            .unwrap();
+    }
+
+    let mut data_engine = DataEngine::new(
+        Rc::<RefCell<VirtualClock>>::clone(&clock),
+        Rc::clone(&cache),
+        Some(coverage_config(false)),
+    );
+    let recorder: Rc<RefCell<Vec<DataCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        Rc::new(RefCell::new(VirtualClock::new())),
+        Rc::clone(&cache),
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+
+    let bar_types =
+        instrument_ids.map(|id| BarType::from(format!("{id}-1-MINUTE-LAST-INTERNAL").as_str()));
+    let params: Params = serde_json::from_value(json!({
+        "bar_types": bar_types.map(|bar_type| bar_type.to_string()),
+        "update_subscriptions": true,
+    }))
+    .unwrap();
+    let request_id = UUID4::new();
+    data_engine.execute(DataCommand::Request(RequestCommand::Trades(
+        RequestTrades::new(
+            instrument_ids.to_vec(),
+            None,
+            None,
+            None,
+            Some(client_id),
+            request_id,
+            requested,
+            Some(params.clone()),
+        ),
+    )));
+
+    advance_clock_and_dispatch(&clock, 5 * SEC);
+
+    for bar_type in bar_types {
+        data_engine.execute(DataCommand::Subscribe(SubscribeCommand::Bars(
+            SubscribeBars::new(
+                bar_type,
+                Some(client_id),
+                Some(venue),
+                UUID4::new(),
+                requested,
+                None,
+                None,
+            ),
+        )));
+    }
+
+    // The second instrument stops at its first trade, the first one goes on
+    let trades = vec![
+        make_boundary_trade(instrument_ids[1], "0.80000", "4000", boundary_ts(-50)),
+        make_boundary_trade(instrument_ids[0], "0.65000", "1000", boundary_ts(-30)),
+        make_boundary_trade(instrument_ids[0], "0.65010", "2000", boundary_ts(2)),
+    ];
+    data_engine.request_failed(DataRequestFailed {
+        request_id,
+        reason: "Request timed out".to_owned(),
+        response: Some(DataResponse::Trades(TradesResponse::new(
+            request_id,
+            client_id,
+            instrument_ids.to_vec(),
+            trades,
+            None,
+            None,
+            requested,
+            Some(params),
+        ))),
+    });
+    advance_clock_and_dispatch(&clock, 50 * SEC);
+
+    let cached = bar_types.map(|bar_type| {
+        let mut series = cache.borrow().bars(&bar_type).unwrap_or_default();
+        series.reverse();
+        series
+    });
+    let expected = boundary_bars(
+        instrument_ids[0],
+        &[
+            ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 0, 0),
+            (
+                "1-MINUTE-LAST-INTERNAL",
+                "0.65010",
+                "0.65010",
+                "2000",
+                60,
+                60,
+            ),
+        ],
+    );
+    assert_eq!(cached, [expected, Vec::new()]);
+}
+
+#[rstest]
+#[case::tick(
+    &[
+        "5-MINUTE-LAST-INTERNAL@1-TICK-INTERNAL",
+        "1-TICK-LAST-INTERNAL@1-MINUTE-INTERNAL",
+        "1-MINUTE-LAST-INTERNAL",
+    ],
+    &[
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 300, 300),
+        ("1-TICK-LAST-INTERNAL", "0.65000", "0.65000", "1000", 300, 300),
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 300, 300),
+    ]
+)]
+#[case::volume(
+    &[
+        "5-MINUTE-LAST-INTERNAL@1000-VOLUME-INTERNAL",
+        "1000-VOLUME-LAST-INTERNAL@1-MINUTE-INTERNAL",
+        "1-MINUTE-LAST-INTERNAL",
+    ],
+    &[
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 300, 300),
+        ("1000-VOLUME-LAST-INTERNAL", "0.65000", "0.65000", "1000", 300, 300),
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 300, 300),
+    ]
+)]
+#[case::value(
+    &[
+        "5-MINUTE-LAST-INTERNAL@650-VALUE-INTERNAL",
+        "650-VALUE-LAST-INTERNAL@1-MINUTE-INTERNAL",
+        "1-MINUTE-LAST-INTERNAL",
+    ],
+    &[
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 300, 300),
+        ("650-VALUE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 300, 300),
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 300, 300),
+    ]
+)]
+fn test_update_subscriptions_request_closes_time_source_behind_other_bars(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] bar_types: &'static [&'static str],
+    #[case] cached: &'static [ExpectedBar],
+    #[values(
+        &[(305, LiveStep::Respond), (305, LiveStep::Subscribe(0))],
+        &[
+            (305, LiveStep::Respond),
+            (305, LiveStep::Subscribe(0)),
+            (305, LiveStep::Subscribe(1)),
+            (305, LiveStep::Subscribe(2)),
+        ]
+    )]
+    steps: &'static [(i64, LiveStep)],
+) {
+    let _ = stub_msgbus;
+    let case = WarmupToLive {
+        config: coverage_config(false),
+        bar_types,
+        route: Route::Client,
+        requested: 305,
+        end: None,
+        warmup: &[("0.65000", "1000", 270)],
+        steps,
+        until: 305,
+        cached,
+        published: &[],
+    };
+
+    assert_warmup_to_live(&case, audusd_sim, client_id, venue);
+}
+
+// One source bar completes three volume bars at the five-minute close
+#[rstest]
+#[case::closed_going_live(305, &[("0.65000", "3000", 270)], 0)]
+#[case::closed_by_later_data(335, &[("0.65000", "3000", 270), ("0.65000", "1000", 330)], 0)]
+#[case::closed_behind_unsubscribed_dependent(305, &[("0.65000", "3000", 270)], 2)]
+fn test_update_subscriptions_request_keeps_same_time_warmup_bars_together(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] requested: i64,
+    #[case] warmup: &'static [(&'static str, &'static str, i64)],
+    #[case] subscribed: usize,
+) {
+    let _ = stub_msgbus;
+    let case = WarmupToLive {
+        config: coverage_config(false),
+        bar_types: &[
+            "5-MINUTE-LAST-INTERNAL@1000-VOLUME-INTERNAL",
+            "1000-VOLUME-LAST-INTERNAL@1-MINUTE-INTERNAL",
+            "1-MINUTE-LAST-INTERNAL",
+        ],
+        route: Route::Client,
+        requested,
+        end: None,
+        warmup,
+        steps: vec![
+            (requested, LiveStep::Respond),
+            (requested, LiveStep::Subscribe(subscribed)),
+        ]
+        .leak(),
+        until: requested,
+        cached: &[
+            (
+                "5-MINUTE-LAST-INTERNAL",
+                "0.65000",
+                "0.65000",
+                "3000",
+                300,
+                300,
+            ),
+            (
+                "1000-VOLUME-LAST-INTERNAL",
+                "0.65000",
+                "0.65000",
+                "1000",
+                300,
+                300,
+            ),
+            (
+                "1000-VOLUME-LAST-INTERNAL",
+                "0.65000",
+                "0.65000",
+                "1000",
+                300,
+                300,
+            ),
+            (
+                "1000-VOLUME-LAST-INTERNAL",
+                "0.65000",
+                "0.65000",
+                "1000",
+                300,
+                300,
+            ),
+            (
+                "1-MINUTE-LAST-INTERNAL",
+                "0.65000",
+                "0.65000",
+                "3000",
+                300,
+                300,
+            ),
+        ],
+        published: &[],
+    };
+
+    assert_warmup_to_live(&case, audusd_sim, client_id, venue);
+}
+
+// The ten-minute bar defers only once the five-minute bar it depends on closes
+#[rstest]
+fn test_update_subscriptions_request_closes_every_deferred_warmup_interval(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let case = WarmupToLive {
+        config: coverage_config(false),
+        bar_types: &[
+            "10-MINUTE-LAST-INTERNAL@1-TICK-INTERNAL",
+            "1-TICK-LAST-INTERNAL@5-MINUTE-INTERNAL",
+            "5-MINUTE-LAST-INTERNAL@1000-VOLUME-INTERNAL",
+            "1000-VOLUME-LAST-INTERNAL@1-MINUTE-INTERNAL",
+            "1-MINUTE-LAST-INTERNAL",
+        ],
+        route: Route::Client,
+        requested: 305,
+        end: None,
+        warmup: &[("0.65000", "1000", 270)],
+        steps: &[(305, LiveStep::Respond), (305, LiveStep::Subscribe(4))],
+        until: 305,
+        cached: &[
+            (
+                "10-MINUTE-LAST-INTERNAL",
+                "0.65000",
+                "0.65000",
+                "1000",
+                300,
+                300,
+            ),
+            (
+                "1-TICK-LAST-INTERNAL",
+                "0.65000",
+                "0.65000",
+                "1000",
+                300,
+                300,
+            ),
+            (
+                "5-MINUTE-LAST-INTERNAL",
+                "0.65000",
+                "0.65000",
+                "1000",
+                300,
+                300,
+            ),
+            (
+                "1000-VOLUME-LAST-INTERNAL",
+                "0.65000",
+                "0.65000",
+                "1000",
+                300,
+                300,
+            ),
+            (
+                "1-MINUTE-LAST-INTERNAL",
+                "0.65000",
+                "0.65000",
+                "1000",
+                300,
+                300,
+            ),
+        ],
+        published: &[],
+    };
+
+    assert_warmup_to_live(&case, audusd_sim, client_id, venue);
+}
+
+#[rstest]
+#[case::tick(
+    &[
+        "5-MINUTE-LAST-INTERNAL@1-TICK-INTERNAL",
+        "1-TICK-LAST-INTERNAL@1-MINUTE-INTERNAL",
+        "1-MINUTE-LAST-INTERNAL",
+    ],
+    &[
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65020", "4000", 300, 300),
+        ("1-TICK-LAST-INTERNAL", "0.65000", "0.65000", "1000", 240, 240),
+        ("1-TICK-LAST-INTERNAL", "0.65020", "0.65020", "3000", 300, 300),
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 240, 240),
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 300, 300),
+    ],
+    &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 300, 300),
+        ("1-TICK-LAST-INTERNAL", "0.65020", "0.65020", "3000", 300, 300),
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65020", "4000", 300, 300),
+    ]
+)]
+// One source bar completes three volume bars at the five-minute close
+#[case::volume(
+    &[
+        "5-MINUTE-LAST-INTERNAL@1000-VOLUME-INTERNAL",
+        "1000-VOLUME-LAST-INTERNAL@1-MINUTE-INTERNAL",
+        "1-MINUTE-LAST-INTERNAL",
+    ],
+    &[
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65020", "4000", 300, 300),
+        ("1000-VOLUME-LAST-INTERNAL", "0.65000", "0.65000", "1000", 240, 240),
+        ("1000-VOLUME-LAST-INTERNAL", "0.65020", "0.65020", "1000", 300, 300),
+        ("1000-VOLUME-LAST-INTERNAL", "0.65020", "0.65020", "1000", 300, 300),
+        ("1000-VOLUME-LAST-INTERNAL", "0.65020", "0.65020", "1000", 300, 300),
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", 240, 240),
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 300, 300),
+    ],
+    &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 300, 300),
+        ("1000-VOLUME-LAST-INTERNAL", "0.65020", "0.65020", "1000", 300, 300),
+        ("1000-VOLUME-LAST-INTERNAL", "0.65020", "0.65020", "1000", 300, 300),
+        ("1000-VOLUME-LAST-INTERNAL", "0.65020", "0.65020", "1000", 300, 300),
+        ("5-MINUTE-LAST-INTERNAL", "0.65000", "0.65020", "4000", 300, 300),
+    ]
+)]
+fn test_update_subscriptions_request_closes_time_source_behind_other_bars_live(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] bar_types: &'static [&'static str],
+    #[case] cached: &'static [ExpectedBar],
+    #[case] published: &'static [ExpectedBar],
+) {
+    let _ = stub_msgbus;
+    let case = WarmupToLive {
+        config: coverage_config(false),
+        bar_types,
+        route: Route::Client,
+        requested: 250,
+        end: None,
+        warmup: &[("0.65000", "1000", 220)],
+        steps: &[
+            (250, LiveStep::Respond),
+            (250, LiveStep::Subscribe(0)),
+            (250, LiveStep::Subscribe(1)),
+            (250, LiveStep::Subscribe(2)),
+            (255, LiveStep::Trade("0.65020", "3000")),
+            (300, LiveStep::FireFiveMinuteFirst),
+        ],
+        until: 300,
+        cached,
+        published,
+    };
+
+    assert_warmup_to_live(&case, audusd_sim, client_id, venue);
+}
+
+#[rstest]
+#[case::nothing_replayed(None, true)]
+#[case::middle_replayed(Some("1-TICK-LAST-INTERNAL"), false)]
+#[case::source_replayed(Some("1-MINUTE-LAST-INTERNAL"), false)]
+fn test_right_open_time_bar_behind_other_bars_closes_before_data(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] replayed: Option<&str>,
+    #[case] closes_before_data: bool,
+) {
+    let _ = stub_msgbus;
+    let now = UnixNanos::from(boundary_ts(5));
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    clock.borrow_mut().set_time(now);
+    let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
+
+    let instrument_id = audusd_sim.id;
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+
+    let config = DataEngineConfig {
+        time_bars_interval_type: RightOpen,
+        ..Default::default()
+    };
+    let mut data_engine = DataEngine::new(
+        Rc::<RefCell<VirtualClock>>::clone(&clock),
+        Rc::clone(&cache),
+        Some(config),
+    );
+    let recorder: Rc<RefCell<Vec<DataCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        Rc::new(RefCell::new(VirtualClock::new())),
+        Rc::clone(&cache),
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+
+    let bar_types: Vec<BarType> = [
+        "5-MINUTE-LAST-INTERNAL@1-TICK-INTERNAL",
+        "1-TICK-LAST-INTERNAL@1-MINUTE-INTERNAL",
+        "1-MINUTE-LAST-INTERNAL",
+    ]
+    .iter()
+    .map(|spec| BarType::from(format!("{instrument_id}-{spec}").as_str()))
+    .collect();
+
+    for bar_type in &bar_types {
+        data_engine.execute(DataCommand::Subscribe(SubscribeCommand::Bars(
+            SubscribeBars::new(
+                *bar_type,
+                Some(client_id),
+                Some(venue),
+                UUID4::new(),
+                now,
+                None,
+                None,
+            ),
+        )));
+    }
+
+    let replayed = replayed.map(|spec| BarType::from(format!("{instrument_id}-{spec}").as_str()));
+    let close = UnixNanos::from(boundary_ts(300));
+    let events = clock.borrow_mut().advance_time(close, true);
+    let five_minute = format!("{instrument_id}-5-MINUTE-LAST-INTERNAL");
+    let handler = clock
+        .borrow()
+        .match_handlers(events)
+        .into_iter()
+        .find(|handler| {
+            handler.event.ts_event == close && handler.event.name.ends_with(&five_minute)
+        })
+        .unwrap();
+
+    assert_eq!(
+        data_engine.is_time_bar_close_before_data(&handler, |bar_type| Some(bar_type) == replayed),
+        closes_before_data,
+    );
+}
+
+// Runs a warmup request with `update_subscriptions` through `case` and asserts the bars
+fn assert_warmup_to_live(
+    case: &WarmupToLive,
+    audusd_sim: CurrencyPair,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let requested = UnixNanos::from(boundary_ts(case.requested));
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    clock.borrow_mut().set_time(requested);
+    let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
+
+    let instrument_id = audusd_sim.id;
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+
+    let mut data_engine = DataEngine::new(
+        Rc::<RefCell<VirtualClock>>::clone(&clock),
+        Rc::clone(&cache),
+        Some(case.config.clone()),
+    );
+    let recorder: Rc<RefCell<Vec<DataCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        Rc::new(RefCell::new(VirtualClock::new())),
+        Rc::clone(&cache),
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+
+    let bar_types: Vec<BarType> = case
+        .bar_types
+        .iter()
+        .map(|spec| BarType::from(format!("{instrument_id}-{spec}").as_str()))
+        .collect();
+    let (handler, published) = get_typed_message_saving_handler::<Bar>(None);
+
+    for bar_type in &bar_types {
+        let topic = switchboard::get_bars_topic(bar_type.standard());
+        // Records each bar before any aggregator reacts to it
+        msgbus::subscribe_bars(topic.into(), handler.clone(), Some(10));
+    }
+
+    #[cfg(feature = "streaming")]
+    let _catalog_dir = match case.route {
+        Route::Catalog(stored) => Some(register_trade_catalog(
+            &mut data_engine,
+            instrument_id,
+            stored,
+        )),
+        Route::Client | Route::Pipeline | Route::ShortPipeline | Route::PointPipeline => None,
+    };
+
+    let mut params = json!({
+        "bar_types": bar_types.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "update_subscriptions": true,
+    });
+
+    let duration = match case.route {
+        Route::Pipeline => Some(1_000),
+        Route::ShortPipeline | Route::PointPipeline => Some(100),
+        _ => None,
+    };
+
+    if let Some(duration) = duration {
+        params["time_range_generator"] = json!("");
+        params["durations_seconds"] = json!([duration]);
+        params["point_data"] = json!(matches!(case.route, Route::PointPipeline));
+    }
+
+    let params: Params = serde_json::from_value(params).unwrap();
+    let request_id = UUID4::new();
+    data_engine.execute(DataCommand::Request(RequestCommand::Trades(
+        RequestTrades::new(
+            instrument_id,
+            duration.map(|_| UnixNanos::from(boundary_ts(-200)).to_datetime_utc()),
+            case.end
+                .map(|secs| UnixNanos::from(boundary_ts(secs)).to_datetime_utc()),
+            None,
+            Some(client_id),
+            request_id,
+            requested,
+            Some(params.clone()),
+        ),
+    )));
+
+    // A pipeline waits on its latest child request
+    let response_id = || {
+        if matches!(case.route, Route::Client) {
+            return request_id;
+        }
+
+        recorder
+            .borrow()
+            .iter()
+            .rev()
+            .find_map(|command| match command {
+                DataCommand::Request(RequestCommand::Trades(child)) => Some(child.request_id),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let advance = |secs: i64| {
+        let now = clock.borrow().timestamp_ns().as_u64();
+        advance_clock_and_dispatch(&clock, boundary_ts(secs) - now);
+    };
+    // The command carries no time, the engine dates the subscription by its own clock
+    let subscribe = |data_engine: &mut DataEngine, bar_type: BarType| {
+        data_engine.execute(DataCommand::Subscribe(SubscribeCommand::Bars(
+            SubscribeBars::new(
+                bar_type,
+                Some(client_id),
+                Some(venue),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ),
+        )));
+    };
+
+    for (at, step) in case.steps {
+        if !matches!(step, LiveStep::FireFiveMinuteFirst) {
+            advance(*at);
+        }
+
+        let now = UnixNanos::from(boundary_ts(*at));
+        let respond = |warmup: &[(&str, &str, i64)]| {
+            let trades: Vec<TradeTick> = warmup
+                .iter()
+                .map(|(price, size, secs)| {
+                    make_boundary_trade(instrument_id, price, size, boundary_ts(*secs))
+                })
+                .collect();
+            DataResponse::Trades(TradesResponse::new(
+                response_id(),
+                client_id,
+                instrument_id,
+                trades,
+                None,
+                None,
+                now,
+                Some(params.clone()),
+            ))
+        };
+
+        match *step {
+            LiveStep::FireFiveMinuteFirst => {
+                let events = clock.borrow_mut().advance_time(now, true);
+                let mut handlers = clock.borrow().match_handlers(events);
+                handlers.sort_by_key(|handler| !handler.event.name.contains("-5-MINUTE-"));
+
+                for handler in handlers {
+                    handler.run();
+                }
+            }
+            LiveStep::Respond => data_engine.response(respond(case.warmup)),
+            LiveStep::RespondPartial => {
+                let partial = DataResponseEnvelope::new(respond(case.warmup), false, None);
+                data_engine.response_envelope(partial);
+            }
+            LiveStep::RespondEmpty => data_engine.response(respond(&[])),
+            LiveStep::Fail => data_engine.request_failed(DataRequestFailed {
+                request_id: response_id(),
+                reason: "Request timed out".to_owned(),
+                response: Some(respond(case.warmup)),
+            }),
+            LiveStep::Subscribe(index) => subscribe(&mut data_engine, bar_types[index]),
+            LiveStep::SubscribeUnrequested => subscribe(
+                &mut data_engine,
+                BarType::from(format!("{instrument_id}-1-MINUTE-BID-INTERNAL").as_str()),
+            ),
+            LiveStep::Unsubscribe(index) => {
+                // The engine keeps an aggregator while its topic has other subscribers
+                let topic = switchboard::get_bars_topic(bar_types[index].standard());
+                msgbus::unsubscribe_bars(topic.into(), &handler);
+                data_engine.execute(DataCommand::Unsubscribe(UnsubscribeCommand::Bars(
+                    UnsubscribeBars::new(
+                        bar_types[index],
+                        Some(client_id),
+                        Some(venue),
+                        UUID4::new(),
+                        now,
+                        None,
+                        None,
+                    ),
+                )));
+                msgbus::subscribe_bars(topic.into(), handler.clone(), Some(10));
+            }
+            LiveStep::Stop => data_engine.stop(),
+            LiveStep::Start => data_engine.start(),
+            LiveStep::Trade(price, size) => {
+                data_engine.process_data(Data::Trade(make_boundary_trade(
+                    instrument_id,
+                    price,
+                    size,
+                    now.as_u64(),
+                )));
+            }
+        }
+    }
+    advance(case.until);
+
+    let cached: Vec<Bar> = bar_types
+        .iter()
+        .flat_map(|bar_type| {
+            let cache = cache.borrow();
+            let mut series = cache.bars(&bar_type.standard()).unwrap_or_default();
+            series.reverse();
+            series
+        })
+        .collect();
+
+    assert_eq!(cached, boundary_bars(instrument_id, case.cached));
+    assert_eq!(
+        published.get_messages(),
+        boundary_bars(instrument_id, case.published)
+    );
+}
+
+#[cfg(feature = "streaming")]
+fn register_trade_catalog(
+    data_engine: &mut DataEngine,
+    instrument_id: InstrumentId,
+    stored: &[(&str, &str, i64)],
+) -> CatalogTempDir {
+    let catalog_dir = CatalogTempDir::new("warmup-to-live");
+    let catalog = ParquetDataCatalog::builder()
+        .uri(catalog_dir.path())
+        .build()
+        .unwrap();
+    let trades: Vec<TradeTick> = stored
+        .iter()
+        .map(|(price, size, secs)| {
+            make_boundary_trade(instrument_id, price, size, boundary_ts(*secs))
+        })
+        .collect();
+
+    // The file covers all time up to its last trade, so the client serves what follows
+    if let Some(last) = trades.last() {
+        catalog
+            .write_to_parquet(
+                &trades,
+                Some(UnixNanos::default()),
+                Some(last.ts_init),
+                None,
+            )
+            .unwrap();
+    }
+
+    data_engine.register_catalog(Box::new(catalog), None);
+    catalog_dir
+}
+
+#[rstest]
+#[case::merges_into_next_bar(
+    false,
+    &[
+        ("1-MINUTE-LAST-INTERNAL", "0.65000", "0.65000", "1000", -60, -60),
+        ("1-MINUTE-LAST-INTERNAL", "0.65010", "0.65020", "5000", 60, 60),
+        ("1-MINUTE-LAST-INTERNAL", "0.65030", "0.65030", "4000", 120, 120),
+    ],
+)]
+#[case::skips_partial_interval_again(
+    true,
+    &[("1-MINUTE-LAST-INTERNAL", "0.65030", "0.65030", "4000", 120, 120)],
+)]
+fn test_engine_start_keeps_interval_left_open_by_stop(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] skip_first_non_full_bar: bool,
+    #[case] expected: &[ExpectedBar],
+) {
+    let _ = stub_msgbus;
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    clock
+        .borrow_mut()
+        .set_time(UnixNanos::from(boundary_ts(-100)));
+    let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
+
+    let instrument_id = audusd_sim.id;
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+
+    let config = DataEngineConfig {
+        time_bars_build_with_no_updates: false,
+        time_bars_skip_first_non_full_bar: skip_first_non_full_bar,
+        ..Default::default()
+    };
+    let mut data_engine = DataEngine::new(
+        Rc::<RefCell<VirtualClock>>::clone(&clock),
+        Rc::clone(&cache),
+        Some(config),
+    );
+    let recorder: Rc<RefCell<Vec<DataCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        Rc::new(RefCell::new(VirtualClock::new())),
+        Rc::clone(&cache),
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+
+    let bar_type = BarType::from(format!("{instrument_id}-1-MINUTE-LAST-INTERNAL").as_str());
+    let (handler, published) = get_typed_message_saving_handler::<Bar>(None);
+    let topic = switchboard::get_bars_topic(bar_type);
+    msgbus::subscribe_bars(topic.into(), handler, None);
+    data_engine.execute(DataCommand::Subscribe(SubscribeCommand::Bars(
+        SubscribeBars::new(
+            bar_type,
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ),
+    )));
+
+    let trade = |data_engine: &mut DataEngine, price: &str, size: &str, secs: i64| {
+        let ts = boundary_ts(secs);
+        let now = clock.borrow().timestamp_ns().as_u64();
+        advance_clock_and_dispatch(&clock, ts - now);
+        data_engine.process_data(Data::Trade(make_boundary_trade(
+            instrument_id,
+            price,
+            size,
+            ts,
+        )));
+    };
+    trade(&mut data_engine, "0.65000", "1000", -90);
+    trade(&mut data_engine, "0.65010", "2000", -30);
+
+    data_engine.stop();
+    clock.borrow_mut().set_time(UnixNanos::from(boundary_ts(5)));
+    let published_before_start = published.get_messages();
+    data_engine.start();
+    let published_at_start = published.get_messages();
+
+    trade(&mut data_engine, "0.65020", "3000", 10);
+    trade(&mut data_engine, "0.65030", "4000", 70);
+    advance_clock_and_dispatch(&clock, 50 * SEC);
+
+    let expected = boundary_bars(instrument_id, expected);
+    assert_eq!(published_at_start, published_before_start);
+    assert_eq!(published.get_messages(), expected);
+}
+
 #[rstest]
 #[case::live_subscription_retained(false)]
 #[case::live_subscription_released(true)]

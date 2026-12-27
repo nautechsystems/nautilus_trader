@@ -492,6 +492,14 @@ impl DataEngine {
             .get_client(client_id.as_ref(), venue.as_ref())
             .is_some();
 
+        self.record_unfetched(
+            &req,
+            !has_client
+                && missing_intervals
+                    .iter()
+                    .any(|&(_, end)| end == end_ns.as_u64()),
+        );
+
         if !has_client {
             missing_intervals.clear();
         }
@@ -543,6 +551,7 @@ impl DataEngine {
 
         for id in ids {
             let mut member = with_request_instrument_ids(&parent, vec![id]);
+            self.record_unfetched(&member, false);
             let key = request_identifier(&member).expect("single quote or trade identifier");
             let mut missing = full.clone();
             if !skip_catalog
@@ -573,6 +582,10 @@ impl DataEngine {
                 .get_client(client_id.as_ref(), venue.as_ref())
                 .is_none()
             {
+                if end == end_ns.as_u64() {
+                    self.record_unfetched(&member, true);
+                }
+
                 continue;
             }
 
@@ -583,6 +596,39 @@ impl DataEngine {
         }
 
         self.dispatch_request_plan(parent, plan)
+    }
+
+    // Records whether the instruments of `req` lack data which no client can fetch at the end of the
+    // window being dispatched, so that the last window of a time-range request decides
+    fn record_unfetched(&mut self, req: &RequestCommand, unfetched: bool) {
+        let ids = match req {
+            RequestCommand::Quotes(cmd) => cmd.instrument_ids.clone(),
+            RequestCommand::Trades(cmd) => cmd.instrument_ids.clone(),
+            RequestCommand::Bars(cmd) => cmd
+                .bar_types
+                .iter()
+                .map(|bar_type| bar_type.instrument_id())
+                .collect(),
+            _ => return,
+        };
+
+        // A time-range pipeline keeps its aggregators under the parent request
+        let request_id = self
+            .time_range_pipeline_parent_request_id
+            .get(req.request_id())
+            .unwrap_or(req.request_id());
+
+        let Some(aggregation) = self.request_bar_aggregations.get_mut(request_id) else {
+            return;
+        };
+
+        for id in ids {
+            if unfetched {
+                aggregation.unfetched.insert(id);
+            } else {
+                aggregation.unfetched.remove(&id);
+            }
+        }
     }
 
     fn catalog_coverage_for_request(
@@ -633,6 +679,7 @@ impl DataEngine {
         plan: Vec<RequestLeg>,
     ) -> anyhow::Result<()> {
         let parent_id = *parent.request_id();
+        self.cap_request_history(&parent_id);
 
         if plan.is_empty() {
             let now = self.clock.borrow().timestamp_ns();
