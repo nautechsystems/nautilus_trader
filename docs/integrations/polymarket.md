@@ -450,7 +450,7 @@ administration process per wallet. Before authorizing a session:
   explicitly. The client does not read environment variables itself.
 - Generate and securely store the session keypair separately. Pass only its public address to the
   authorization method.
-- Confirm that no [position operation](#submission-coordination) batch for the wallet can still execute.
+- Confirm that no batch for the wallet from [any submitter](#submission-coordination) can still execute.
 
 The Python example reads credentials from the administration process's environment and passes them
 into the client:
@@ -518,6 +518,11 @@ request and idempotency key and rejects a different mutation until the pending o
 Keep the client alive until the operation resolves: pending requests are held in memory.
 Unresolved-outcome errors include the idempotency key and any known transaction ID for diagnosis.
 
+If a change is rejected or fails, its signed batch may still execute. The client refuses a new authorization
+until the wallet nonce advances past that batch. If the nonce does not advance,
+[reconcile outstanding batches](#reconcile-before-retrying), then authorize from a new client. A rejected or failed
+change does not block a revocation.
+
 :::warning
 Signed session-key batches have a **600-second deadline**. If an unaccepted request expires, retrying cannot
 create a fresh batch, and the client remains blocked. Reconcile the registry and Relayer outcome
@@ -583,7 +588,7 @@ before switching credentials: **a new session does not inherit visibility into a
 
 If a key may be exposed, revoke it immediately, using a new administration client if the current one is blocked by an
 unresolved change. Repeat the revocation if it fails. For a routine revocation, first confirm that no
-[position operation](#submission-coordination) batch for the wallet can still execute.
+batch for the wallet from [any submitter](#submission-coordination) can still execute.
 
 To revoke a key, use the administration client created above, from an async function:
 
@@ -771,8 +776,8 @@ execute.
 Do not restart and blindly retry an unknown submission. A process restart clears local submission state but
 does not cancel a signed transaction. Use a single submitting process per wallet. Coordination does not extend
 across processes, external wallet tools, or `PolymarketSessionKeyClient`. Do not start a session-key change or a
-position operation while a batch signed for the other can still execute: both can sign the same nonce, and at most
-one of those batches can execute. Exception: do not wait to
+position operation while the other is in progress or its signed batch can still execute: both can sign the same
+nonce, and at most one of those batches can execute. Exception: do not wait to
 [revoke a session key that may be exposed](#revoke-or-rotate-access).
 :::
 
@@ -804,8 +809,9 @@ retained record, preventing safe recovery without further evidence.
    wallet's next nonce, a new position operation can sign a competing batch even after the original operation executed.
    Resume only after confirming from finalized state that each batch executed or can no longer execute. The session-key
    client does not log its batches. If a [session-key change](#recover-an-interrupted-operation) did not confirm, its
-   batch can no longer execute once a finalized block timestamp is more than 600 seconds after submissions stopped,
-   provided the contract [enforces the signed deadline](#expiry-checks).
+   batch can no longer execute once a finalized block timestamp is more than 600 seconds after the latest time that
+   the signing host's clock showed before submissions stopped, provided the contract
+   [enforces the signed deadline](#expiry-checks).
 1. **Establish whether the operation executed.** Find the submission record and any Relayer
    transaction ID. Match the intended wallet, target, and calldata against finalized on-chain
    transaction receipts and effects. A successful HTTP response, a Relayer failure, or an advanced
