@@ -184,6 +184,46 @@ impl OKXInstrumentDefinitionError {
     }
 }
 
+pub(crate) struct InstrumentMetadata {
+    pub(crate) symbol: Ustr,
+    pub(crate) ts_init: UnixNanos,
+    code: Option<u64>,
+    currencies: Vec<Ustr>,
+}
+
+impl InstrumentMetadata {
+    pub(crate) fn new(row: &OKXInstrument, ts_init: UnixNanos) -> Option<Self> {
+        (row.inst_id_code.is_some() || !row.trade_quote_ccy_list.is_empty()).then(|| Self {
+            symbol: row.inst_id,
+            ts_init,
+            code: row.inst_id_code,
+            currencies: row.trade_quote_ccy_list.clone(),
+        })
+    }
+}
+
+pub(crate) fn parse_instrument_batch(
+    rows: &[OKXInstrument],
+    ts_init: UnixNanos,
+    mut on_instrument: impl FnMut(&OKXInstrument, InstrumentAny),
+) -> Vec<String> {
+    let mut failures = Vec::new();
+
+    for row in rows {
+        if row.state == OKXInstrumentStatus::Preopen {
+            continue;
+        }
+
+        match parse_instrument_any(row, None, None, ts_init) {
+            Ok(Some(instrument)) => on_instrument(row, instrument),
+            Ok(None) => {}
+            Err(e) => failures.push(format!("Failed to parse instrument {}: {e}", row.inst_id)),
+        }
+    }
+
+    failures
+}
+
 fn unmatched_instrument_error(requested: InstrumentId, received: Option<Ustr>) -> anyhow::Error {
     match received {
         Some(symbol) => {
@@ -2712,9 +2752,28 @@ impl OKXHttpClient {
         instrument_type: OKXInstrumentType,
         instrument_family: Option<String>,
     ) -> anyhow::Result<(Vec<InstrumentAny>, Vec<(Ustr, u64)>)> {
-        let (instruments, inst_id_codes, parse_failures) = self
-            .request_instruments_with_parse_failures(instrument_type, instrument_family, true)
-            .await?;
+        let ts_init = self.generate_ts_init();
+        let mut rows = Vec::new();
+        self.fetch_instrument_batches(instrument_type, instrument_family, |mut batch| {
+            rows.append(&mut batch);
+        })
+        .await?;
+
+        let mut instruments = Vec::new();
+        let parse_failures =
+            parse_instrument_batch(&rows, ts_init, |_, instrument| instruments.push(instrument));
+        let inst_id_codes: Vec<_> = rows
+            .iter()
+            .filter_map(|row| row.inst_id_code.map(|code| (row.inst_id, code)))
+            .collect();
+        self.apply_trade_quote_ccy_lists(
+            rows.iter()
+                .filter(|row| !row.trade_quote_ccy_list.is_empty())
+                .map(|row| (row.inst_id, row.trade_quote_ccy_list.clone())),
+            false,
+        );
+        self.inst_id_codes
+            .rcu(|codes| codes.extend(inst_id_codes.iter().copied()));
 
         for failure in parse_failures {
             log::warn!("{failure}");
@@ -2723,22 +2782,20 @@ impl OKXHttpClient {
         Ok((instruments, inst_id_codes))
     }
 
-    pub(crate) async fn request_instruments_with_parse_failures(
+    pub(crate) async fn fetch_instrument_batches(
         &self,
         instrument_type: OKXInstrumentType,
         instrument_family: Option<String>,
-        cache_metadata: bool,
-    ) -> anyhow::Result<(Vec<InstrumentAny>, Vec<(Ustr, u64)>, Vec<String>)> {
+        mut on_batch: impl FnMut(Vec<OKXInstrument>),
+    ) -> anyhow::Result<()> {
         if instrument_type == OKXInstrumentType::Option && instrument_family.is_none() {
             anyhow::bail!(
                 "option instruments require instrument_family (OKX instFamily), for example BTC-USD"
             );
         }
 
-        let ts_init = self.generate_ts_init();
-
-        let resp = if instrument_type == OKXInstrumentType::Events {
-            let series_ids = if let Some(series_id) = instrument_family.clone() {
+        if instrument_type == OKXInstrumentType::Events {
+            let series_ids = if let Some(series_id) = instrument_family {
                 vec![series_id]
             } else {
                 self.inner
@@ -2750,79 +2807,37 @@ impl OKXHttpClient {
                     .collect()
             };
 
-            let mut event_instruments = Vec::new();
-
             for series_id in series_ids {
                 let mut params = GetInstrumentsParamsBuilder::default();
                 params.inst_type(OKXInstrumentType::Events);
                 params.series_id(series_id);
                 let params = params.build().map_err(|e| anyhow::anyhow!(e))?;
-                let mut page = self
+                let batch = self
                     .inner
                     .get_instruments(params)
                     .await
                     .map_err(|e| anyhow::anyhow!(e))?;
-                event_instruments.append(&mut page);
+                on_batch(batch);
             }
-
-            event_instruments
         } else {
             let mut params = GetInstrumentsParamsBuilder::default();
             params.inst_type(instrument_type);
-            if let Some(family) = instrument_family.clone() {
+
+            if let Some(family) = instrument_family {
                 params.inst_family(family);
             }
 
             let params = params.build().map_err(|e| anyhow::anyhow!(e))?;
 
-            self.inner
+            let batch = self
+                .inner
                 .get_instruments(params)
                 .await
-                .map_err(|e| anyhow::anyhow!(e))?
-        };
-
-        let mut instruments: Vec<InstrumentAny> = Vec::new();
-        let mut inst_id_codes: Vec<(Ustr, u64)> = Vec::new();
-        let mut parse_failures: Vec<String> = Vec::new();
-
-        for inst in &resp {
-            // Collect inst_id_code mappings for WebSocket order operations
-            if let Some(code) = inst.inst_id_code {
-                inst_id_codes.push((inst.inst_id, code));
-            }
-
-            // Skip pre-open instruments which have incomplete/empty field values
-            // Keep suspended instruments as they have valid metadata and may return to live
-            if inst.state == OKXInstrumentStatus::Preopen {
-                continue;
-            }
-
-            match parse_instrument_any(inst, None, None, ts_init) {
-                Ok(Some(instrument_any)) => {
-                    instruments.push(instrument_any);
-                }
-                Ok(None) => {
-                    // Unsupported instrument type, skip silently
-                }
-                Err(e) => {
-                    parse_failures
-                        .push(format!("Failed to parse instrument {}: {e}", inst.inst_id));
-                }
-            }
+                .map_err(|e| anyhow::anyhow!(e))?;
+            on_batch(batch);
         }
 
-        if cache_metadata {
-            self.apply_trade_quote_ccy_lists(
-                resp.iter()
-                    .filter(|inst| !inst.trade_quote_ccy_list.is_empty())
-                    .map(|inst| (inst.inst_id, inst.trade_quote_ccy_list.clone())),
-                false,
-            );
-            self.inst_id_codes
-                .rcu(|codes| codes.extend(inst_id_codes.iter().copied()));
-        }
-
-        Ok((instruments, inst_id_codes, parse_failures))
+        Ok(())
     }
 
     /// Requests spread instruments from OKX.
@@ -2887,7 +2902,12 @@ impl OKXHttpClient {
         &self,
         instrument_id: InstrumentId,
     ) -> anyhow::Result<InstrumentAny> {
-        let instrument = self.fetch_instrument(instrument_id, None, true).await?;
+        let instrument = self
+            .fetch_instrument(instrument_id, None, |_, row| {
+                self.cache_instrument_metadata(row);
+            })
+            .await?;
+
         Ok(self.cache_latest_instrument_with(&instrument, merge_event_series_definition))
     }
 
@@ -2921,7 +2941,7 @@ impl OKXHttpClient {
         &self,
         instrument_id: InstrumentId,
         instrument_families: Option<&[String]>,
-        cache_metadata: bool,
+        on_metadata: impl FnOnce(UnixNanos, &OKXInstrument),
     ) -> anyhow::Result<InstrumentAny> {
         let symbol = instrument_id.symbol.as_str();
         if self.is_spread(instrument_id) {
@@ -2965,9 +2985,7 @@ impl OKXHttpClient {
             "Instrument {instrument_id} filtered out by instrument_families config"
         );
 
-        if cache_metadata {
-            self.cache_instrument_metadata(&raw_inst);
-        }
+        on_metadata(ts_init, &raw_inst);
 
         // Skip pre-open instruments which have incomplete/empty field values
         if raw_inst.state == OKXInstrumentStatus::Preopen {
@@ -3001,6 +3019,33 @@ impl OKXHttpClient {
 
         if let Some(code) = instrument.inst_id_code {
             self.inst_id_codes.insert(instrument.inst_id, code);
+        }
+    }
+
+    pub(crate) fn cache_requested_instrument_metadata(
+        &self,
+        entries: impl Iterator<Item = InstrumentMetadata>,
+    ) {
+        let mut codes = Vec::new();
+        let mut currencies = Vec::new();
+
+        for entry in entries {
+            if let Some(code) = entry.code {
+                codes.push((entry.symbol, code));
+            }
+
+            if !entry.currencies.is_empty() {
+                currencies.push((entry.symbol, entry.currencies));
+            }
+        }
+
+        if !currencies.is_empty() {
+            self.apply_trade_quote_ccy_lists(currencies, false);
+        }
+
+        if !codes.is_empty() {
+            self.inst_id_codes
+                .rcu(|map| map.extend(codes.iter().copied()));
         }
     }
 

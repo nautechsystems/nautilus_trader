@@ -65,6 +65,7 @@ use nautilus_model::{
     identifiers::{ClientId, InstrumentId, Venue},
     instruments::{Instrument, InstrumentAny},
 };
+use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
 
 use crate::{
@@ -94,7 +95,10 @@ use crate::{
     },
     config::OKXDataClientConfig,
     http::{
-        client::{OKXHistoryCoverage, OKXHttpClient, OKXInstrumentDefinitionError},
+        client::{
+            InstrumentMetadata, OKXHistoryCoverage, OKXHttpClient, OKXInstrumentDefinitionError,
+            parse_instrument_batch,
+        },
         query::GetSpreadsParams,
     },
     websocket::{
@@ -126,6 +130,7 @@ pub struct OKXDataClient {
     session_established: AtomicBool,
     transports_started: bool,
     tasks: TaskGroup,
+    instrument_requests: TaskGroup,
     data_sender: EventSender<DataEvent>,
     // Shared instrument cache keyed by raw symbol so stream tasks, reconciliation,
     // and request paths all read and write one source of truth
@@ -269,6 +274,7 @@ impl OKXDataClient {
             session_established: AtomicBool::new(false),
             transports_started: false,
             tasks: TaskGroup::new(),
+            instrument_requests: TaskGroup::new(),
             data_sender,
             instruments_by_symbol: Arc::new(AtomicMap::new()),
             instrument_update_lock: Arc::new(parking_lot::Mutex::default()),
@@ -565,6 +571,7 @@ impl OKXDataClient {
         {
             let _guard = self.instrument_update_lock.lock();
             self.tasks.begin_shutdown();
+            self.instrument_requests.begin_shutdown();
         }
 
         self.session_established.store(false, Ordering::Release);
@@ -1327,6 +1334,8 @@ impl OKXDataClient {
         if self.transports_started
             || !self.tasks.is_empty()
             || !self.tasks.is_open()
+            || !self.instrument_requests.is_empty()
+            || !self.instrument_requests.is_open()
             || self
                 .ws_public
                 .as_ref()
@@ -1343,6 +1352,12 @@ impl OKXDataClient {
             self.tasks
                 .start_generation()
                 .context("failed to start OKX data task generation")?;
+        }
+
+        if !self.instrument_requests.is_open() {
+            self.instrument_requests
+                .start_generation()
+                .context("failed to start OKX instrument request generation")?;
         }
 
         self.transports_started = true;
@@ -1616,7 +1631,10 @@ impl OKXDataClient {
             ws.request_close().await;
         }
 
-        let task_result = terminate_tasks(&self.tasks, "OKX data client").await;
+        let (task_result, request_result) = tokio::join!(
+            terminate_tasks(&self.tasks, "OKX data client"),
+            terminate_tasks(&self.instrument_requests, "OKX instrument request"),
+        );
 
         let public_result = if let Some(ref mut ws) = self.ws_public {
             ws.close().await.context("failed to close public websocket")
@@ -1642,15 +1660,10 @@ impl OKXDataClient {
         self.session_established.store(false, Ordering::Release);
 
         let mut errors = Vec::new();
-        if let Err(e) = task_result {
-            errors.push(e.to_string());
-        }
-
-        if let Err(e) = public_result {
-            errors.push(e.to_string());
-        }
-
-        if let Err(e) = business_result {
+        for e in [task_result, request_result, public_result, business_result]
+            .into_iter()
+            .filter_map(Result::err)
+        {
             errors.push(e.to_string());
         }
 
@@ -1719,6 +1732,86 @@ fn request_failure(request_id: UUID4, error: &anyhow::Error) -> DataEvent {
         reason: format!("{error:#}"),
         response: None,
     })
+}
+
+struct InstrumentRequestCompletion {
+    sender: EventSender<DataEvent>,
+    request_id: UUID4,
+    pending: AtomicBool,
+}
+
+impl InstrumentRequestCompletion {
+    fn spawn<F>(
+        tasks: &TaskSpawner,
+        sender: EventSender<DataEvent>,
+        request_id: UUID4,
+        request: impl FnOnce(CancellationToken, Arc<Self>) -> F,
+    ) -> anyhow::Result<()>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let completion = Arc::new(Self {
+            sender,
+            request_id,
+            pending: AtomicBool::new(true),
+        });
+
+        let future = request(tasks.cancellation_token(), Arc::clone(&completion));
+
+        let admission = tasks.spawn(future);
+
+        // Keep the completion alive until admission decides whether the task owes a response
+        if admission.is_err() {
+            completion.pending.store(false, Ordering::Relaxed);
+        }
+
+        admission?;
+        Ok(())
+    }
+
+    fn complete(&self, result: Result<DataResponse, DataRequestFailed>) {
+        if !self.pending.swap(false, Ordering::Relaxed) {
+            return;
+        }
+
+        let event = match result {
+            Ok(response) => completed_response(response),
+            Err(failure) => DataEvent::RequestFailed(failure),
+        };
+
+        if let Err(e) = self.sender.send(event) {
+            log::error!(
+                "Failed to complete OKX instrument request {}: {e}",
+                self.request_id
+            );
+        }
+    }
+
+    fn cancelled(&self, response: Option<DataResponse>, previous: &[String]) -> DataRequestFailed {
+        let mut reason = "OKX instrument request cancelled".to_string();
+        if !previous.is_empty() {
+            reason.push_str("; ");
+            reason.push_str(&previous.join("; "));
+        }
+
+        self.failure(reason, response)
+    }
+
+    fn failure(&self, reason: String, response: Option<DataResponse>) -> DataRequestFailed {
+        DataRequestFailed {
+            request_id: self.request_id,
+            reason,
+            response,
+        }
+    }
+}
+
+impl Drop for InstrumentRequestCompletion {
+    fn drop(&mut self) {
+        if *self.pending.get_mut() {
+            self.complete(Err(self.cancelled(None, &[])));
+        }
+    }
 }
 
 fn dispatch_parsed_data(
@@ -1854,12 +1947,20 @@ fn apply_instrument_definitions(
 
 fn apply_instrument_response(
     fetched: &mut [InstrumentAny],
+    metadata: impl IntoIterator<Item = InstrumentMetadata>,
     instruments_by_symbol: &AtomicMap<Ustr, InstrumentAny>,
     http: &OKXHttpClient,
     ws_public: Option<&OKXWebSocketClient>,
     ws_business: Option<&OKXWebSocketClient>,
     sender: &EventSender<DataEvent>,
 ) {
+    let current = instruments_by_symbol.load();
+    http.cache_requested_instrument_metadata(metadata.into_iter().filter(|entry| {
+        current
+            .get(&entry.symbol)
+            .is_none_or(|cached| cached.ts_init() <= entry.ts_init)
+    }));
+
     apply_instrument_definitions(
         fetched,
         instruments_by_symbol,
@@ -2086,22 +2187,25 @@ impl DataClient for OKXDataClient {
     }
 
     async fn connect(&mut self) -> anyhow::Result<()> {
-        if self.is_connected() && self.tasks.is_open() {
+        if self.is_connected() && self.tasks.is_open() && self.instrument_requests.is_open() {
             return Ok(());
         }
 
         let ws_public = self.ws_public.clone();
         let ws_business = self.ws_business.clone();
+        let update_lock = self.instrument_update_lock.clone();
+        let setup_guard =
+            TaskGroupGuard::new(&[&self.tasks, &self.instrument_requests], move || {
+                drop(update_lock.lock());
 
-        let setup_guard = TaskGroupGuard::new(&[&self.tasks], move || {
-            if let Some(ws) = ws_public {
-                ws.begin_shutdown();
-            }
+                if let Some(ws) = ws_public {
+                    ws.begin_shutdown();
+                }
 
-            if let Some(ws) = ws_business {
-                ws.begin_shutdown();
-            }
-        });
+                if let Some(ws) = ws_business {
+                    ws.begin_shutdown();
+                }
+            });
 
         if let Err(e) = self.connect_session().await {
             if let Err(teardown_error) = self.teardown_transports().await {
@@ -2120,9 +2224,15 @@ impl DataClient for OKXDataClient {
     }
 
     async fn disconnect(&mut self) -> anyhow::Result<()> {
+        {
+            let _guard = self.instrument_update_lock.lock();
+            self.instrument_requests.begin_shutdown();
+        }
+
         if self.is_disconnected()
             && !self.transports_started
             && self.tasks.is_empty()
+            && self.instrument_requests.is_empty()
             && self.ws_public.as_ref().is_none_or(|ws| !ws.has_task())
             && self.ws_business.as_ref().is_none_or(|ws| !ws.has_task())
         {
@@ -2695,282 +2805,257 @@ impl DataClient for OKXDataClient {
     }
 
     fn request_instruments(&self, request: RequestInstruments) -> anyhow::Result<()> {
+        let tasks = self.instrument_requests.spawner()?;
         let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
         let instruments_cache = self.instruments_by_symbol.clone();
         let update_lock = self.instrument_update_lock.clone();
-        let cancel = self.tasks.cancellation_token();
         let ws_public = self.ws_public.clone();
         let ws_business = self.ws_business.clone();
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
         let venue = self.venue();
-        let start = request.start;
-        let end = request.end;
-        let params = request.params;
-        let clock = self.clock;
-        let start_nanos = datetime_to_unix_nanos(start);
-        let end_nanos = datetime_to_unix_nanos(end);
+        let start = datetime_to_unix_nanos(request.start);
+        let end = datetime_to_unix_nanos(request.end);
         let publish = request.start.is_none() && request.end.is_none();
         let instrument_types = configured_instrument_types(&self.config).to_vec();
         let contract_types = self.config.contract_types.clone();
         let instrument_families = self.config.instrument_families.clone();
         let load_spreads = self.config.load_spreads;
+        let params = request.params;
+        let clock = self.clock;
 
-        self.spawn_task(async move {
-            let mut all_instruments = Vec::new();
-            let mut failures = Vec::new();
+        InstrumentRequestCompletion::spawn(
+            &tasks,
+            self.data_sender.clone(),
+            request_id,
+            |cancel, completion| async move {
+                let mut instruments = Vec::new();
+                let mut failures = Vec::new();
+                let mut metadata = Vec::new();
 
-            for inst_type in instrument_types {
-                let Some(families) = resolve_instrument_families(&instrument_families, inst_type)
-                else {
-                    continue;
+                let in_scope = |instrument: &InstrumentAny| {
+                    contract_filter_with_config_types(contract_types.as_ref(), instrument)
                 };
 
-                if families.is_empty() {
-                    match http
-                        .request_instruments_with_parse_failures(inst_type, None, publish)
-                        .await
-                    {
-                        Ok((instruments, _inst_id_codes, parse_failures)) => {
-                            failures.extend(parse_failures);
+                let fetch = async {
+                    for inst_type in instrument_types {
+                        let Some(families) =
+                            resolve_instrument_families(&instrument_families, inst_type)
+                        else {
+                            continue;
+                        };
 
-                            for instrument in instruments {
-                                if !contract_filter_with_config_types(
-                                    contract_types.as_ref(),
-                                    &instrument,
-                                ) {
-                                    continue;
-                                }
+                        let unfiltered = families.is_empty().then_some(None);
+                        for family in families.into_iter().map(Some).chain(unfiltered) {
+                            let ts_init = clock.get_time_ns();
 
-                                all_instruments.push(instrument);
-                            }
-                        }
-                        Err(e) => {
-                            failures.push(format!(
-                                "Failed to fetch instruments for {inst_type:?}: {e:#}"
-                            ));
-                        }
-                    }
-                } else {
-                    for family in families {
-                        match http
-                            .request_instruments_with_parse_failures(
-                                inst_type,
-                                Some(family.clone()),
-                                publish,
-                            )
-                            .await
-                        {
-                            Ok((instruments, _inst_id_codes, parse_failures)) => {
-                                failures.extend(parse_failures);
+                            let result = http
+                                .fetch_instrument_batches(inst_type, family.clone(), |rows| {
+                                    let parse_failures = parse_instrument_batch(
+                                        &rows,
+                                        ts_init,
+                                        |row, instrument| {
+                                            if !in_scope(&instrument) {
+                                                return;
+                                            }
 
-                                for instrument in instruments {
-                                    if !contract_filter_with_config_types(
-                                        contract_types.as_ref(),
-                                        &instrument,
-                                    ) {
-                                        continue;
-                                    }
+                                            instruments.push(instrument);
 
-                                    all_instruments.push(instrument);
-                                }
-                            }
-                            Err(e) => {
+                                            if publish {
+                                                let entry = InstrumentMetadata::new(row, ts_init);
+                                                metadata.extend(entry);
+                                            }
+                                        },
+                                    );
+
+                                    failures.extend(parse_failures);
+                                })
+                                .await;
+
+                            if let Err(e) = result {
+                                let scope = family.map_or_else(
+                                    || format!("{inst_type:?}"),
+                                    |family| format!("{inst_type:?} family {family}"),
+                                );
                                 failures.push(format!(
-                                    "Failed to fetch instruments for {inst_type:?} family {family}: {e:#}"
+                                    "Failed to fetch instruments for {scope}: {e:#}"
                                 ));
                             }
                         }
                     }
-                }
-            }
 
-            if load_spreads {
-                match http
-                    .request_spread_instruments_with_parse_failures(GetSpreadsParams {
-                        state: Some("live".to_string()),
-                        ..Default::default()
-                    })
-                    .await
-                {
-                    Ok((instruments, parse_failures)) => {
-                        failures.extend(parse_failures);
-
-                        for instrument in instruments {
-                            if !contract_filter_with_config_types(
-                                contract_types.as_ref(),
-                                &instrument,
-                            ) {
-                                continue;
+                    if load_spreads {
+                        match http
+                            .request_spread_instruments_with_parse_failures(GetSpreadsParams {
+                                state: Some("live".to_string()),
+                                ..Default::default()
+                            })
+                            .await
+                        {
+                            Ok((definitions, parse_failures)) => {
+                                let definitions = definitions.into_iter().filter(in_scope);
+                                instruments.extend(definitions);
+                                failures.extend(parse_failures);
                             }
-
-                            all_instruments.push(instrument);
+                            Err(e) => {
+                                failures
+                                    .push(format!("Failed to fetch OKX spread instruments: {e:#}"));
+                            }
                         }
                     }
-                    Err(e) => {
-                        failures.push(format!("Failed to fetch OKX spread instruments: {e:#}"));
-                    }
+                };
+
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {}
+                    () = fetch => {}
                 }
-            }
 
-            let _update_guard = update_lock.lock();
+                let _update_guard = update_lock.lock();
+                let cancelled = cancel.is_cancelled();
 
-            if cancel.is_cancelled() {
-                return;
-            }
+                // The engine applies unbounded failure payloads to its live cache
+                if cancelled && ((start.is_none() && end.is_none()) || instruments.is_empty()) {
+                    completion.complete(Err(completion.cancelled(None, &failures)));
+                    return;
+                }
 
-            if publish {
-                apply_instrument_response(
-                    &mut all_instruments,
-                    &instruments_cache,
-                    &http,
-                    ws_public.as_ref(),
-                    ws_business.as_ref(),
-                    &sender,
-                );
-            }
+                if publish {
+                    apply_instrument_response(
+                        &mut instruments,
+                        metadata,
+                        &instruments_cache,
+                        &http,
+                        ws_public.as_ref(),
+                        ws_business.as_ref(),
+                        &completion.sender,
+                    );
+                }
 
-            let response = DataResponse::Instruments(InstrumentsResponse::new(
-                request_id,
-                client_id,
-                venue,
-                all_instruments,
-                start_nanos,
-                end_nanos,
-                clock.get_time_ns(),
-                params,
-            ));
-
-            let event = if failures.is_empty() {
-                completed_response(response)
-            } else {
-                DataEvent::RequestFailed(DataRequestFailed {
+                let response = DataResponse::Instruments(InstrumentsResponse::new(
                     request_id,
-                    reason: failures.join("; "),
-                    response: Some(response),
-                })
-            };
+                    client_id,
+                    venue,
+                    instruments,
+                    start,
+                    end,
+                    clock.get_time_ns(),
+                    params,
+                ));
 
-            if let Err(e) = sender.send(event) {
-                log::error!("Failed to send instruments response: {e}");
-            }
-        });
+                let result = if cancelled {
+                    Err(completion.cancelled(Some(response), &failures))
+                } else if failures.is_empty() {
+                    Ok(response)
+                } else {
+                    Err(completion.failure(failures.join("; "), Some(response)))
+                };
 
-        Ok(())
+                completion.complete(result);
+            },
+        )
     }
 
     fn request_instrument(&self, request: RequestInstrument) -> anyhow::Result<()> {
         let instrument_id = request.single_instrument_id()?;
-
+        let tasks = self.instrument_requests.spawner()?;
         let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
         let instruments = self.instruments_by_symbol.clone();
         let update_lock = self.instrument_update_lock.clone();
-        let cancel = self.tasks.cancellation_token();
         let ws_public = self.ws_public.clone();
         let ws_business = self.ws_business.clone();
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
-        let start = request.start;
-        let end = request.end;
-        let params = request.params;
-        let clock = self.clock;
-        let start_nanos = datetime_to_unix_nanos(start);
-        let end_nanos = datetime_to_unix_nanos(end);
+        let start = datetime_to_unix_nanos(request.start);
+        let end = datetime_to_unix_nanos(request.end);
         let publish = request.start.is_none() && request.end.is_none();
         let instrument_types = configured_instrument_types(&self.config).to_vec();
         let contract_types = self.config.contract_types.clone();
         let instrument_families = self.config.instrument_families.clone();
         let load_spreads = self.config.load_spreads;
+        let params = request.params;
+        let clock = self.clock;
 
-        self.spawn_task(async move {
-            let mut instrument = match http
-                .fetch_instrument(instrument_id, instrument_families.as_deref(), publish)
-                .await
-                .context("fetch instrument from API")
-            {
-                Ok(instrument) => instrument,
-                Err(e) => {
+        InstrumentRequestCompletion::spawn(
+            &tasks,
+            self.data_sender.clone(),
+            request_id,
+            |cancel, completion| async move {
+                let mut metadata = None;
+
+                let fetch = http.fetch_instrument(
+                    instrument_id,
+                    instrument_families.as_deref(),
+                    |ts_init, row| {
+                        if publish {
+                            metadata = InstrumentMetadata::new(row, ts_init);
+                        }
+                    },
+                );
+
+                let fetched = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => None,
+                    result = fetch => Some(result.context("fetch instrument from API")),
+                };
+
+                let _update_guard = update_lock.lock();
+
+                let Some(fetched) = fetched.filter(|_| !cancel.is_cancelled()) else {
+                    completion.complete(Err(completion.cancelled(None, &[])));
+                    return;
+                };
+
+                let result = fetched.and_then(|mut instrument| {
+                    validate_requested_instrument(
+                        instrument_id,
+                        &instrument,
+                        &instrument_types,
+                        contract_types.as_ref(),
+                        load_spreads,
+                    )?;
+
+                    merge_requested_event_series(
+                        &mut instrument,
+                        &instruments,
+                        instrument_families.as_deref(),
+                    );
+
+                    if publish {
+                        apply_instrument_response(
+                            std::slice::from_mut(&mut instrument),
+                            metadata,
+                            &instruments,
+                            &http,
+                            ws_public.as_ref(),
+                            ws_business.as_ref(),
+                            &completion.sender,
+                        );
+                    }
+
+                    Ok(DataResponse::Instrument(Box::new(InstrumentResponse::new(
+                        request_id,
+                        client_id,
+                        instrument.id(),
+                        instrument,
+                        start,
+                        end,
+                        clock.get_time_ns(),
+                        params,
+                    ))))
+                });
+
+                completion.complete(result.map_err(|e| {
                     if e.downcast_ref::<OKXInstrumentDefinitionError>().is_some() {
                         log::warn!("Instrument request skipped: {e:?}");
                     } else {
                         log::error!("Instrument request failed: {e:?}");
                     }
 
-                    if let Err(e) = sender.send(request_failure(request_id, &e)) {
-                        log::error!("Failed to send instrument request failure: {e}");
-                    }
-
-                    return;
-                }
-            };
-
-            let rejection = instrument_filter_rejection(
-                instrument_id,
-                &instrument,
-                &instrument_types,
-                contract_types.as_ref(),
-                load_spreads,
-            );
-
-            let _update_guard = update_lock.lock();
-
-            if cancel.is_cancelled() {
-                return;
-            }
-
-            if let Some(reason) = rejection {
-                log::error!("{reason}");
-
-                let event = DataEvent::RequestFailed(DataRequestFailed {
-                    request_id,
-                    reason,
-                    response: None,
-                });
-
-                if let Err(e) = sender.send(event) {
-                    log::error!("Failed to send instrument request failure: {e}");
-                }
-
-                return;
-            }
-
-            if instrument_families.as_ref().is_none_or(Vec::is_empty)
-                && matches!(&instrument, InstrumentAny::BinaryOption(option) if option.description.is_none())
-                && let Some(cached) = instruments.load().get(&instrument.raw_symbol().inner())
-            {
-                merge_event_series_definition(&mut instrument, cached);
-            }
-
-            if publish {
-                apply_instrument_response(
-                    std::slice::from_mut(&mut instrument),
-                    &instruments,
-                    &http,
-                    ws_public.as_ref(),
-                    ws_business.as_ref(),
-                    &sender,
-                );
-            }
-
-            let response = DataResponse::Instrument(Box::new(InstrumentResponse::new(
-                request_id,
-                client_id,
-                instrument.id(),
-                instrument,
-                start_nanos,
-                end_nanos,
-                clock.get_time_ns(),
-                params,
-            )));
-
-            if let Err(e) = sender.send(completed_response(response)) {
-                log::error!("Failed to send instrument response: {e}");
-            }
-        });
-
-        Ok(())
+                    completion.failure(format!("{e:#}"), None)
+                }));
+            },
+        )
     }
 
     fn request_book_snapshot(&self, request: RequestBookSnapshot) -> anyhow::Result<()> {
@@ -3222,35 +3307,44 @@ impl DataClient for OKXDataClient {
     }
 }
 
-fn instrument_filter_rejection(
+fn validate_requested_instrument(
     instrument_id: InstrumentId,
     instrument: &InstrumentAny,
     instrument_types: &[OKXInstrumentType],
     contract_types: Option<&Vec<OKXContractType>>,
     load_spreads: bool,
-) -> Option<String> {
+) -> anyhow::Result<()> {
     if instrument.is_spread() {
-        if !load_spreads {
-            return Some(format!(
-                "Instrument {instrument_id} is a spread but load_spreads is false"
-            ));
-        }
+        anyhow::ensure!(
+            load_spreads,
+            "Instrument {instrument_id} is a spread but load_spreads is false"
+        );
     } else {
         let inst_type = okx_instrument_type_from_symbol(instrument.id().symbol.as_str());
-        if !instrument_types.contains(&inst_type) {
-            return Some(format!(
-                "Instrument {instrument_id} type {inst_type:?} not in configured types {instrument_types:?}"
-            ));
-        }
+        anyhow::ensure!(
+            instrument_types.contains(&inst_type),
+            "Instrument {instrument_id} type {inst_type:?} not in configured types {instrument_types:?}"
+        );
     }
 
-    if !contract_filter_with_config_types(contract_types, instrument) {
-        return Some(format!(
-            "Instrument {instrument_id} filtered out by contract_types config"
-        ));
-    }
+    anyhow::ensure!(
+        contract_filter_with_config_types(contract_types, instrument),
+        "Instrument {instrument_id} filtered out by contract_types config"
+    );
+    Ok(())
+}
 
-    None
+fn merge_requested_event_series(
+    instrument: &mut InstrumentAny,
+    instruments: &AtomicMap<Ustr, InstrumentAny>,
+    instrument_families: Option<&[String]>,
+) {
+    if instrument_families.is_none_or(<[String]>::is_empty)
+        && matches!(instrument, InstrumentAny::BinaryOption(option) if option.description.is_none())
+        && let Some(cached) = instruments.load().get(&instrument.raw_symbol().inner())
+    {
+        merge_event_series_definition(instrument, cached);
+    }
 }
 
 /// Resolves the set of [`OKXGreeksType`] conventions for an option greeks subscription.
@@ -6106,6 +6200,8 @@ mod tests {
         let id = initial.id();
         let mut stale_row = initial_row.clone();
         stale_row["tickSz"] = json!("1");
+        stale_row["instIdCode"] = json!(39476);
+        stale_row["tradeQuoteCcyList"] = json!(["USDC"]);
         let mut rows = vec![stale_row];
 
         let fresh_row = fixtures["data"][1].clone();
@@ -6305,11 +6401,14 @@ mod tests {
         }
 
         assert_instrument_request_caches(&client, id, Some(&newer));
+        let symbol = id.symbol.inner();
+        assert_eq!(client.http_client.inst_id_code(&symbol), None);
+        assert_eq!(client.http_client.trade_quote_ccy_list(&symbol), None);
         assert_eq!(node.kernel().data_engine().response_count(), 1);
         assert!(responses.try_recv().is_err());
         assert!(publications.try_recv().is_err());
         wait_until_async(
-            || async { client.tasks.all_finished() },
+            || async { client.instrument_requests.all_finished() },
             Duration::from_secs(2),
         )
         .await;
@@ -7341,69 +7440,485 @@ mod tests {
         assert!(client.tasks.is_empty());
     }
 
+    #[rstest]
+    #[case::stop("stop")]
+    #[case::disconnect("disconnect")]
+    #[case::reset("reset")]
     #[tokio::test]
-    async fn reset_prevents_in_flight_request_from_publishing() {
-        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    async fn shutdown_completes_gated_instrument_requests(#[case] boundary: &str) {
+        let (mut client, mut receiver, state, gate) = gated_spot_instrument_requests().await;
+
+        let instrument_id = InstrumentId::from("BTC-USD.OKX");
+        let single_id = UUID4::new();
+        let bulk_id = UUID4::new();
+
+        let request_single = |request_id| {
+            RequestInstrument::new(
+                instrument_id,
+                None,
+                None,
+                Some(*OKX_CLIENT_ID),
+                request_id,
+                UnixNanos::default(),
+                None,
+            )
+        };
+
+        let request_bulk = |request_id| {
+            RequestInstruments::new(
+                None,
+                None,
+                Some(*OKX_CLIENT_ID),
+                None,
+                request_id,
+                UnixNanos::default(),
+                None,
+            )
+        };
+
+        client
+            .request_instrument(request_single(single_id))
+            .unwrap();
+        client.request_instruments(request_bulk(bulk_id)).unwrap();
+        wait_until_async(
+            || async { state.instrument_queries.lock().await.len() == 2 },
+            Duration::from_secs(2),
+        )
+        .await;
+
+        match boundary {
+            "stop" => client.stop().unwrap(),
+            "disconnect" => client.disconnect().await.unwrap(),
+            "reset" => client.reset().unwrap(),
+            _ => unreachable!(),
+        }
+
+        assert!(
+            client
+                .request_instrument(request_single(UUID4::new()))
+                .is_err()
+        );
+        assert!(
+            client
+                .request_instruments(request_bulk(UUID4::new()))
+                .is_err()
+        );
+
+        let mut completed = AHashSet::new();
+
+        for _ in 0..2 {
+            let event = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+                .await
+                .unwrap();
+
+            let Some(DataEvent::RequestFailed(failure)) = event else {
+                panic!("expected cancellation before HTTP completed, was {event:?}");
+            };
+
+            completed.insert(failure.request_id);
+            assert_eq!(failure.reason, "OKX instrument request cancelled");
+            assert!(failure.response.is_none());
+        }
+
+        gate.add_permits(2);
+        client.disconnect().await.unwrap();
+
+        assert_eq!(completed, AHashSet::from_iter([single_id, bulk_id]));
+        assert_eq!(state.instrument_queries.lock().await.len(), 2);
+        assert!(client.instrument_requests.is_empty());
+        assert_instrument_request_caches(&client, instrument_id, None);
+        let symbol = instrument_id.symbol.inner();
+        assert_eq!(client.http_client.inst_id_code(&symbol), None);
+        assert_eq!(client.http_client.trade_quote_ccy_list(&symbol), None);
+        assert_eq!(
+            receiver.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty,
+        );
+    }
+
+    #[rstest]
+    #[case::single(false)]
+    #[case::bulk(true)]
+    #[tokio::test]
+    async fn instrument_request_completed_before_stop_stays_successful(#[case] bulk: bool) {
+        let (mut client, mut receiver, state, gate) = gated_spot_instrument_requests().await;
+
+        let request_id = UUID4::new();
+        let instrument_id = InstrumentId::from("BTC-USD.OKX");
+        let client_id = ClientId::from("OKX-DATA-REQUEST");
+        let params = Params::new([("purpose".to_string(), json!("completion"))].into());
+
+        if bulk {
+            client
+                .request_instruments(RequestInstruments::new(
+                    None,
+                    None,
+                    Some(client_id),
+                    None,
+                    request_id,
+                    UnixNanos::default(),
+                    Some(params.clone()),
+                ))
+                .unwrap();
+        } else {
+            client
+                .request_instrument(RequestInstrument::new(
+                    instrument_id,
+                    None,
+                    None,
+                    Some(client_id),
+                    request_id,
+                    UnixNanos::default(),
+                    Some(params.clone()),
+                ))
+                .unwrap();
+        }
+
+        wait_until_async(
+            || async { state.instrument_queries.lock().await.len() == 1 },
+            Duration::from_secs(2),
+        )
+        .await;
+        gate.add_permits(1);
+
+        let (publication, completion) = tokio::time::timeout(Duration::from_secs(2), async {
+            (receiver.recv().await, receiver.recv().await)
+        })
+        .await
+        .unwrap();
+
+        client.stop().unwrap();
+        client.disconnect().await.unwrap();
+
+        let Some(DataEvent::Data(Data::Instrument(published))) = publication else {
+            panic!("expected live definition, was {publication:?}");
+        };
+
+        let Some(DataEvent::ResponseEnvelope(envelope)) = completion else {
+            panic!("expected success before stop, was {completion:?}");
+        };
+
+        let response = envelope.response().unwrap();
+        let definition = match response {
+            DataResponse::Instrument(response) if !bulk => {
+                assert_eq!(response.instrument_id, instrument_id);
+                &response.data
+            }
+            DataResponse::Instruments(response) if bulk => {
+                assert_eq!(response.venue, instrument_id.venue);
+
+                let [definition] = response.data.as_slice() else {
+                    panic!("expected one instrument");
+                };
+
+                definition
+            }
+            _ => panic!("unexpected response {response:?}"),
+        };
+
+        assert_eq!(definition.id(), instrument_id);
+        assert_eq!(definition.price_increment(), Price::from("0.1"));
+        assert_eq!(definition.size_increment(), Quantity::from("0.00000001"));
+        assert_eq!(published.ts_init(), definition.ts_init());
+        assert!(published.same_definition(definition));
+        assert_eq!(response.correlation_id(), &request_id);
+        assert_eq!(response.client_id(), &client_id);
+        assert_eq!((response.start(), response.end()), (None, None));
+        assert_eq!(response.params(), Some(&params));
+        assert_eq!(envelope.correlation_id(), &request_id);
+        assert!(envelope.completed());
+        assert_eq!(envelope.failure_reason(), None);
+        assert_instrument_request_caches(&client, instrument_id, Some(definition));
+        let symbol = instrument_id.symbol.inner();
+        assert_eq!(client.http_client.inst_id_code(&symbol), Some(839));
+        assert_eq!(
+            client.http_client.trade_quote_ccy_list(&symbol),
+            Some(vec![Ustr::from("USDC"), Ustr::from("USD")]),
+        );
+        assert_eq!(
+            receiver.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty,
+        );
+    }
+
+    #[rstest]
+    #[case::bounded(Some("2020-01-01T00:00:00Z"), true)]
+    #[case::unbounded(None, false)]
+    #[case::out_of_range(Some("1960-01-01T00:00:00Z"), false)]
+    #[tokio::test]
+    async fn cancelled_instrument_request_keeps_only_cache_safe_rows(
+        #[case] start: Option<&str>,
+        #[case] partial: bool,
+    ) {
+        let _node_guard = LIVE_NODE_LOCK.lock().await;
+
+        let node = LiveNode::build(
+            "OKX cancelled instrument request".to_string(),
+            Some(LiveNodeConfig {
+                logging: LoggerConfig {
+                    bypass_logging: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+
+        let cache = node.kernel().cache();
+
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let series = test_payload("http_get_event_contract_series.json");
+        let first = series["data"][0]["seriesId"].as_str().unwrap();
+        let second = series["data"][1]["seriesId"].as_str().unwrap();
+        let mut page = test_payload("http_get_instruments_events.json");
+        page["data"][0]["seriesId"] = json!(first);
+        page["data"][0]["tradeQuoteCcyList"] = json!(["USDC"]);
 
         let state = RefreshServerState {
+            event_series_payloads: HashMap::from([(first.to_string(), page)]),
             gate_instruments: Some(Arc::clone(&gate)),
-            ..spot_refresh_state()
+            ..Default::default()
         };
 
         let addr = start_refresh_server(state.clone()).await;
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         replace_data_event_sender(sender);
 
-        let config = OKXDataClientConfig {
-            instrument_types: vec![OKXInstrumentType::Spot],
-            base_url_http: Some(format!("http://{addr}")),
-            http_timeout_secs: 5,
-            max_retries: 0,
-            retry_delay_initial_ms: 1,
-            retry_delay_max_ms: 1,
-            ..OKXDataClientConfig::default()
+        let mut client = OKXDataClient::new(
+            *OKX_CLIENT_ID,
+            OKXDataClientConfig {
+                instrument_types: vec![OKXInstrumentType::Events],
+                base_url_http: Some(format!("http://{addr}")),
+                http_timeout_secs: 5,
+                max_retries: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let request_id = UUID4::new();
+        let client_id = ClientId::from("OKX-REQUESTER");
+        let instrument_id = InstrumentId::from("BTC-UPDOWN-5MIN-261226-2235-2240.OKX");
+        let start = start.map(|value| value.parse().unwrap());
+        let params = Params::new([("purpose".to_string(), json!("partial"))].into());
+        client
+            .request_instruments(RequestInstruments::new(
+                start,
+                None,
+                Some(client_id),
+                None,
+                request_id,
+                UnixNanos::default(),
+                Some(params.clone()),
+            ))
+            .unwrap();
+        wait_until_async(
+            || async { state.instrument_queries.lock().await.len() == 2 },
+            Duration::from_secs(2),
+        )
+        .await;
+        client.reset().unwrap();
+
+        let event = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+            .await
+            .unwrap();
+
+        let Some(DataEvent::RequestFailed(failure)) = event else {
+            panic!("expected cancellation with gated HTTP, was {event:?}");
         };
 
-        let mut client = OKXDataClient::new(*OKX_CLIENT_ID, config).expect("data client");
+        gate.add_permits(1);
+        client.disconnect().await.unwrap();
 
-        let request = RequestInstruments::new(
-            None,
-            None,
-            Some(*OKX_CLIENT_ID),
-            None,
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
+        AsyncRunner::handle_data_event(DataEvent::RequestFailed(failure.clone()));
+        assert!(cache.borrow().instrument(&instrument_id).is_none());
+        assert_eq!(failure.request_id, request_id);
+        assert_eq!(failure.reason, "OKX instrument request cancelled");
+
+        match failure.response {
+            Some(DataResponse::Instruments(response)) if partial => {
+                assert_eq!(response.correlation_id, request_id);
+                assert_eq!(response.client_id, client_id);
+                assert_eq!(response.venue, instrument_id.venue);
+                assert_eq!(response.start, datetime_to_unix_nanos(start));
+                assert_eq!(response.end, None);
+                assert_eq!(response.params, Some(params));
+
+                let [instrument] = response.data.as_slice() else {
+                    panic!("expected one collected definition");
+                };
+
+                assert_eq!(instrument.id(), instrument_id);
+                assert_eq!(instrument.price_increment(), Price::from("0.001"));
+                assert_eq!(instrument.size_increment(), Quantity::from("0.1"));
+            }
+            None if !partial => {}
+            response => panic!("unexpected cancellation payload {response:?}"),
+        }
+
+        assert_instrument_request_caches(&client, instrument_id, None);
+        let symbol = instrument_id.symbol.inner();
+        assert_eq!(client.http_client.inst_id_code(&symbol), None);
+        assert_eq!(client.http_client.trade_quote_ccy_list(&symbol), None);
+        assert_eq!(
+            receiver.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty,
         );
+        let queries = state.instrument_queries.lock().await;
+        assert_eq!(
+            queries
+                .iter()
+                .map(|query| query.get("seriesId").map(String::as_str))
+                .collect::<Vec<_>>(),
+            [Some(first), Some(second)],
+        );
+    }
+
+    async fn gated_spot_instrument_requests() -> (
+        OKXDataClient,
+        tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+        RefreshServerState,
+        Arc<tokio::sync::Semaphore>,
+    ) {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut row = test_payload("http_get_instruments_spot.json")["data"][0].clone();
+        row["instIdCode"] = json!(839);
+        row["tradeQuoteCcyList"] = json!(["USDC", "USD"]);
+
+        let state = RefreshServerState {
+            instruments_payload: Arc::new(tokio::sync::Mutex::new(
+                json!({"code": "0", "msg": "", "data": [row]}),
+            )),
+            gate_instruments: Some(Arc::clone(&gate)),
+            ..Default::default()
+        };
+
+        let addr = start_refresh_server(state.clone()).await;
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        replace_data_event_sender(sender);
+
+        let client = OKXDataClient::new(
+            *OKX_CLIENT_ID,
+            OKXDataClientConfig {
+                base_url_http: Some(format!("http://{addr}")),
+                http_timeout_secs: 5,
+                max_retries: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        (client, receiver, state, gate)
+    }
+
+    #[tokio::test]
+    async fn bulk_request_only_caches_metadata_for_usable_definitions() {
+        let (mut client, mut receiver, state, gate) = gated_spot_instrument_requests().await;
+        state.instruments_payload.lock().await["data"][0]["state"] = json!("preopen");
+        let instrument_id = InstrumentId::from("BTC-USD.OKX");
+        let symbol = instrument_id.symbol.inner();
+        let request_id = UUID4::new();
 
         client
-            .request_instruments(request)
-            .expect("request instruments");
-        wait_until_async(
-            || {
-                let state = state.clone();
-                async move { !state.instrument_queries.lock().await.is_empty() }
-            },
-            Duration::from_secs(1),
-        )
-        .await;
-
-        client.reset().expect("reset");
-        wait_until_async(
-            || async { client.tasks.all_finished() },
-            Duration::from_secs(1),
-        )
-        .await;
+            .request_instruments(RequestInstruments::new(
+                None,
+                None,
+                Some(*OKX_CLIENT_ID),
+                None,
+                request_id,
+                UnixNanos::default(),
+                None,
+            ))
+            .unwrap();
         gate.add_permits(1);
-
-        assert!(client.instruments_by_symbol.load().is_empty());
-        assert!(matches!(
-            receiver.try_recv(),
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-        ));
-        terminate_tasks(&client.tasks, "test data client")
+        let event = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
             .await
-            .expect("data task terminated");
+            .unwrap();
+
+        let Some(DataEvent::ResponseEnvelope(envelope)) = event else {
+            panic!("expected an empty successful reply, was {event:?}");
+        };
+
+        let Some(DataResponse::Instruments(response)) = envelope.response() else {
+            panic!("expected an instruments payload, was {envelope:?}");
+        };
+
+        assert_eq!(response.correlation_id, request_id);
+        assert_eq!(response.client_id, *OKX_CLIENT_ID);
+        assert_eq!(response.venue, instrument_id.venue);
+        assert_eq!(response.data, vec![]);
+        assert!(envelope.completed());
+        assert_eq!(envelope.failure_reason(), None);
+        assert_eq!(client.http_client.inst_id_code(&symbol), None);
+        assert_eq!(client.http_client.trade_quote_ccy_list(&symbol), None);
+        assert_instrument_request_caches(&client, instrument_id, None);
+
+        gate.add_permits(1);
+        let (instruments, codes) = client
+            .http_client
+            .request_instruments(OKXInstrumentType::Spot, None)
+            .await
+            .unwrap();
+        client.disconnect().await.unwrap();
+
+        assert_eq!(instruments, vec![]);
+        assert_eq!(codes, [(symbol, 839)]);
+        assert_eq!(client.http_client.inst_id_code(&symbol), Some(839));
+        assert_eq!(
+            client.http_client.trade_quote_ccy_list(&symbol),
+            Some(vec![Ustr::from("USDC"), Ustr::from("USD")]),
+        );
+        assert_eq!(
+            receiver.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty,
+        );
+    }
+
+    #[rstest]
+    #[case::stale_spawner(false)]
+    #[case::forced_abort(true)]
+    #[tokio::test]
+    async fn instrument_request_guard_owns_only_admitted_work(#[case] accepted: bool) {
+        let tasks = TaskGroup::new();
+        let spawner = tasks.spawner().unwrap();
+
+        if !accepted {
+            tasks.begin_shutdown();
+        }
+
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let request_id = UUID4::new();
+
+        let admission = InstrumentRequestCompletion::spawn(
+            &spawner,
+            sender.into(),
+            request_id,
+            |_, completion| async move {
+                let _completion = completion;
+                std::future::pending::<()>().await;
+            },
+        );
+
+        assert_eq!(admission.is_ok(), accepted);
+        tasks.abort();
+        terminate_tasks(&tasks, "test instrument request")
+            .await
+            .unwrap();
+
+        if accepted {
+            let DataEvent::RequestFailed(failure) = receiver.try_recv().unwrap() else {
+                panic!("expected a forced cancellation");
+            };
+
+            assert_eq!(failure.request_id, request_id);
+            assert_eq!(failure.reason, "OKX instrument request cancelled");
+            assert!(failure.response.is_none());
+        }
+
+        assert_eq!(
+            receiver.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Disconnected,
+        );
     }
 
     #[tokio::test]
@@ -7521,7 +8036,7 @@ mod tests {
     async fn reset_drains_old_generation_before_reconnect() {
         let state = spot_refresh_state();
         let addr = start_refresh_server(state).await;
-        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         replace_data_event_sender(sender);
 
         let config = OKXDataClientConfig {
@@ -7540,14 +8055,39 @@ mod tests {
         };
 
         let mut client = OKXDataClient::new(*OKX_CLIENT_ID, config).expect("data client");
+        let request_id = UUID4::new();
 
+        let request = RequestInstrument::new(
+            InstrumentId::from("BTC-USD.OKX"),
+            None,
+            None,
+            Some(*OKX_CLIENT_ID),
+            request_id,
+            UnixNanos::default(),
+            None,
+        );
+
+        client.disconnect().await.expect("idle disconnect");
+        assert!(client.request_instrument(request.clone()).is_err());
         client.connect().await.expect("initial connect");
         client.reset().expect("reset");
         client.connect().await.expect("reconnect after reset");
+        assert_eq!(instrument_events(&mut receiver).len(), 5);
+        client.request_instrument(request).unwrap();
+        let (published, completion) = route_instrument_updates_before_response(&mut receiver).await;
+        assert!(published.is_empty());
+        assert!(
+            matches!(completion, DataEvent::ResponseEnvelope(ref e) if e.correlation_id() == &request_id),
+            "{completion:?}",
+        );
 
         assert_eq!(client.tasks.len(), 3);
         assert!(!client.tasks.all_finished());
         client.disconnect().await.expect("disconnect");
+        assert_eq!(
+            receiver.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty,
+        );
     }
 
     #[tokio::test]

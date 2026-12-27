@@ -1689,6 +1689,12 @@ which would drop every definition.
 If `load_spreads`, `instrument_types`, `instrument_families`, or `contract_types` excludes the requested
 instrument, the data client's `request_instrument` emits `DataRequestFailed` with the reason and no definition.
 
+Stopping, disconnecting, resetting, or disposing of the data client cancels pending instrument requests.
+While the data event receiver is open, the client emits one `DataRequestFailed` per canceled request with
+its original request ID and cancellation reason. A canceled `request_instruments` call can include
+definitions it already fetched when a valid `start` or `end` sets a response time bound. The data client
+rejects new instrument requests until it reconnects.
+
 Each data type has its own page limits:
 
 - **Trades**: `GET /api/v5/market/history-trades` returns up to 100 trades a page. The adapter walks back
