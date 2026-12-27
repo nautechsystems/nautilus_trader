@@ -41,18 +41,25 @@ pub(crate) fn validate_order(instrument: &InstrumentAny, order: &dyn Order) -> a
         unsupported_type
     );
 
-    anyhow::ensure!(
-        !matches!(instrument, InstrumentAny::CryptoOptionSpread(_))
-            || order_type == OrderType::Limit,
-        unsupported_type
-    );
+    let supported = match instrument {
+        InstrumentAny::CryptoOption(_) => {
+            matches!(order_type, OrderType::Market | OrderType::Limit)
+        }
+        InstrumentAny::CryptoOptionSpread(_) => order_type == OrderType::Limit,
+        _ => true,
+    };
 
-    if matches!(instrument, InstrumentAny::CurrencyPair(_)) {
-        anyhow::ensure!(
-            order.time_in_force() != TimeInForce::Gtd,
-            "Deribit spot instruments do not support good_til_day"
-        );
+    anyhow::ensure!(supported, unsupported_type);
+
+    if !matches!(instrument, InstrumentAny::CurrencyPair(_)) {
+        return validate_order_qty(instrument, order);
     }
+
+    let time_in_force = order.time_in_force();
+    anyhow::ensure!(
+        time_in_force != TimeInForce::Gtd,
+        "Deribit spot instruments do not support good_til_day"
+    );
 
     let routed_spot = is_routed_spot(instrument);
     anyhow::ensure!(
@@ -66,29 +73,34 @@ pub(crate) fn validate_order(instrument: &InstrumentAny, order: &dyn Order) -> a
 
     validate_order_qty(instrument, order)?;
 
+    anyhow::ensure!(
+        !routed_spot
+            || matches!(
+                time_in_force,
+                TimeInForce::Gtc | TimeInForce::Ioc | TimeInForce::Fok
+            ),
+        "Deribit routed spot does not support time in force {time_in_force}"
+    );
+    anyhow::ensure!(
+        time_in_force != TimeInForce::Fok || !is_market_style_order(order_type),
+        OrderDeniedReason::UnsupportedTimeInForce(time_in_force)
+    );
+    anyhow::ensure!(
+        !order.is_reduce_only(),
+        OrderDeniedReason::UnsupportedReduceOnly
+    );
+
     if !routed_spot {
         return Ok(());
     }
 
-    anyhow::ensure!(
-        matches!(
-            order.time_in_force(),
-            TimeInForce::Gtc | TimeInForce::Ioc | TimeInForce::Fok
-        ),
-        "Deribit routed spot does not support time in force {}",
-        order.time_in_force()
-    );
-    anyhow::ensure!(
-        !order.is_reduce_only(),
-        "Deribit routed spot does not support reduce_only"
-    );
     anyhow::ensure!(
         order.contingency_type().is_none()
             && order.linked_order_ids().is_none_or(|ids| ids.is_empty()),
         "Deribit routed spot does not support linked orders"
     );
 
-    if order.order_type() == OrderType::StopLimit {
+    if order_type == OrderType::StopLimit {
         anyhow::ensure!(
             matches!(
                 order.trigger_type(),
@@ -137,6 +149,13 @@ fn is_routed_spot(instrument: &InstrumentAny) -> bool {
         && instrument
             .info()
             .is_some_and(|info| info.contains_key(IS_CBE_ROUTED) || info.contains_key(IS_CSR))
+}
+
+pub(crate) fn is_market_style_order(order_type: OrderType) -> bool {
+    matches!(
+        order_type,
+        OrderType::Market | OrderType::StopMarket | OrderType::MarketIfTouched
+    )
 }
 
 #[cfg(test)]
@@ -295,7 +314,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case("reduce_only", "Deribit routed spot does not support reduce_only")]
+    #[case("reduce_only", "UNSUPPORTED_REDUCE_ONLY")]
     #[case("iceberg", "VALIDATION_FAILED: Deribit does not support display_qty")]
     #[case("hidden", "VALIDATION_FAILED: Deribit does not support display_qty")]
     #[case(
@@ -373,7 +392,7 @@ mod tests {
     #[case(OrderType::Limit, TimeInForce::Ioc, true)]
     #[case(OrderType::Market, TimeInForce::Ioc, true)]
     #[case(OrderType::Limit, TimeInForce::Fok, true)]
-    #[case(OrderType::Market, TimeInForce::Fok, true)]
+    #[case(OrderType::Market, TimeInForce::Fok, false)]
     #[case(OrderType::Limit, TimeInForce::Gtd, false)]
     #[case(OrderType::Limit, TimeInForce::Day, false)]
     #[case(OrderType::Market, TimeInForce::Day, false)]
@@ -408,7 +427,6 @@ mod tests {
             .quantity(Quantity::from("0.0042"))
             .trigger_price(Price::from("46000.50"))
             .trigger_type(TriggerType::MarkPrice)
-            .reduce_only(true)
             .build();
 
         assert_eq!(

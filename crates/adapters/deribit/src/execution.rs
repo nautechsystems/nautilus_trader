@@ -78,7 +78,7 @@ use serde::Serialize;
 
 use crate::{
     common::{
-        capabilities::validate_order,
+        capabilities::{is_market_style_order, validate_order},
         consts::{DERIBIT_VENUE, DERIBIT_WS_HEARTBEAT_SECS},
         enums::{DeribitProductType, resolve_trigger_type},
     },
@@ -366,11 +366,7 @@ impl DeribitExecutionClient {
         }
         .to_string();
 
-        let time_in_force = if matches!(
-            order.order_type(),
-            OrderType::Market | OrderType::StopMarket | OrderType::MarketIfTouched
-        ) {
-            // Deribit rejects `time_in_force` on market-style order types
+        let time_in_force = if is_market_style_order(order.order_type()) {
             None
         } else {
             Some(
@@ -2622,7 +2618,6 @@ mod tests {
         types::{Currency, Money, Price, Quantity},
     };
     use rstest::rstest;
-    use ustr::Ustr;
 
     use super::*;
     use crate::{
@@ -2834,15 +2829,17 @@ mod tests {
     #[case(OrderType::Limit, TimeInForce::Gtc, true)]
     #[case(OrderType::Limit, TimeInForce::Ioc, false)]
     #[case(OrderType::Limit, TimeInForce::Fok, false)]
+    #[case(OrderType::Market, TimeInForce::Gtc, false)]
     #[case(OrderType::Market, TimeInForce::Ioc, false)]
     #[case(OrderType::StopLimit, TimeInForce::Gtc, false)]
-    fn routed_spot_supported_order_params(
+    fn spot_supported_order_params(
         #[case] order_type: OrderType,
         #[case] tif: TimeInForce,
         #[case] post_only: bool,
+        #[values(false, true)] routed: bool,
     ) {
         let (client, _, _) = submission_test_rig(TimeInForce::Gtc);
-        let instrument = routed_spot_instrument();
+        let instrument = spot_instrument(routed);
         client.http_client.cache_instruments(&[instrument]);
         let order = OrderTestBuilder::new(order_type)
             .instrument_id(InstrumentId::from("BTC_USDC.DERIBIT"))
@@ -2870,18 +2867,22 @@ mod tests {
             }
         );
         assert_eq!(params.price, order.price().map(|price| price.as_decimal()));
+
+        let expected_tif = if order_type == OrderType::Market {
+            None
+        } else {
+            Some(match tif {
+                TimeInForce::Gtc => "good_til_cancelled",
+                TimeInForce::Ioc => "immediate_or_cancel",
+                TimeInForce::Fok => "fill_or_kill",
+                _ => unreachable!(),
+            })
+        };
+
+        let wire = serde_json::to_value(&params).unwrap();
         assert_eq!(
-            params.time_in_force.as_deref(),
-            if order_type == OrderType::Market {
-                None
-            } else {
-                Some(match tif {
-                    TimeInForce::Gtc => "good_til_cancelled",
-                    TimeInForce::Ioc => "immediate_or_cancel",
-                    TimeInForce::Fok => "fill_or_kill",
-                    _ => unreachable!(),
-                })
-            }
+            wire.get("time_in_force").cloned(),
+            expected_tif.map(serde_json::Value::from)
         );
         assert_eq!(params.post_only, post_only.then_some(true));
         assert_eq!(params.reject_post_only, post_only.then_some(true));
@@ -2907,11 +2908,7 @@ mod tests {
     #[case(false)]
     fn all_spot_rejects_gtd(#[case] routed: bool) {
         let (client, _, _) = submission_test_rig(TimeInForce::Gtc);
-        let mut instrument = routed_spot_instrument();
-        if !routed && let InstrumentAny::CurrencyPair(pair) = &mut instrument {
-            pair.info = None;
-        }
-
+        let instrument = spot_instrument(routed);
         client.http_client.cache_instruments(&[instrument]);
         let order = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(InstrumentId::from("BTC_USDC.DERIBIT"))
@@ -2940,6 +2937,62 @@ mod tests {
         let params = client.build_order_params(&order).unwrap();
 
         assert_eq!(params.time_in_force.as_deref(), Some("good_til_day"));
+    }
+
+    #[rstest]
+    #[case(OrderType::Market, None)]
+    #[case(OrderType::StopMarket, None)]
+    #[case(OrderType::MarketIfTouched, None)]
+    #[case(OrderType::Limit, Some("fill_or_kill"))]
+    fn derivatives_preserve_order_params(#[case] order_type: OrderType, #[case] tif: Option<&str>) {
+        let (client, _, _) = submission_test_rig(TimeInForce::Gtc);
+        let order = OrderTestBuilder::new(order_type)
+            .instrument_id(InstrumentId::from("BTC-PERPETUAL.DERIBIT"))
+            .quantity(Quantity::from("20"))
+            .price(Price::from("51000"))
+            .trigger_price(Price::from("52000"))
+            .trigger_type(TriggerType::LastPrice)
+            .time_in_force(TimeInForce::Fok)
+            .reduce_only(true)
+            .build();
+        let params = client.build_order_params(&order).unwrap();
+        let wire = serde_json::to_value(&params).unwrap();
+
+        assert_eq!(
+            wire.get("time_in_force").cloned(),
+            tif.map(serde_json::Value::from)
+        );
+        assert_eq!(wire["reduce_only"], true);
+    }
+
+    #[rstest]
+    #[case(OrderType::Market, TimeInForce::Gtc, "market", None)]
+    #[case(OrderType::Limit, TimeInForce::Fok, "limit", Some("fill_or_kill"))]
+    fn option_supported_order_params(
+        #[case] order_type: OrderType,
+        #[case] tif: TimeInForce,
+        #[case] expected_order_type: &str,
+        #[case] expected_tif: Option<&str>,
+        crypto_option_btc_deribit: CryptoOption,
+    ) {
+        let (client, _, _) = submission_test_rig(TimeInForce::Gtc);
+        let instrument_id = crypto_option_btc_deribit.id();
+        let instrument = InstrumentAny::CryptoOption(crypto_option_btc_deribit);
+        client.http_client.cache_instruments(&[instrument]);
+        let order = OrderTestBuilder::new(order_type)
+            .instrument_id(instrument_id)
+            .quantity(Quantity::from("0.7"))
+            .price(Price::from("0.023"))
+            .time_in_force(tif)
+            .build();
+        let params = client.build_order_params(&order).unwrap();
+        let wire = serde_json::to_value(&params).unwrap();
+
+        assert_eq!(wire["type"], expected_order_type);
+        assert_eq!(
+            wire.get("time_in_force").cloned(),
+            expected_tif.map(serde_json::Value::from)
+        );
     }
 
     #[rstest]
@@ -3020,41 +3073,107 @@ mod tests {
     }
 
     #[rstest]
-    #[case::single(false)]
-    #[case::list(true)]
-    fn option_combo_stop_fails_before_submission(#[case] batch: bool) {
+    #[case::ordinary_market_fok(
+        spot_instrument(false),
+        OrderType::Market,
+        TimeInForce::Fok,
+        false,
+        "UNSUPPORTED_TIME_IN_FORCE: FOK"
+    )]
+    #[case::ordinary_stop_market_fok(
+        spot_instrument(false),
+        OrderType::StopMarket,
+        TimeInForce::Fok,
+        false,
+        "UNSUPPORTED_TIME_IN_FORCE: FOK"
+    )]
+    #[case::ordinary_market_if_touched_fok(
+        spot_instrument(false),
+        OrderType::MarketIfTouched,
+        TimeInForce::Fok,
+        false,
+        "UNSUPPORTED_TIME_IN_FORCE: FOK"
+    )]
+    #[case::routed_market_fok(
+        spot_instrument(true),
+        OrderType::Market,
+        TimeInForce::Fok,
+        false,
+        "UNSUPPORTED_TIME_IN_FORCE: FOK"
+    )]
+    #[case::ordinary_reduce_only(
+        spot_instrument(false),
+        OrderType::Limit,
+        TimeInForce::Gtc,
+        true,
+        "UNSUPPORTED_REDUCE_ONLY"
+    )]
+    #[case::routed_reduce_only(
+        spot_instrument(true),
+        OrderType::Limit,
+        TimeInForce::Gtc,
+        true,
+        "UNSUPPORTED_REDUCE_ONLY"
+    )]
+    #[case::option_stop_market(crypto_option_btc_deribit::default().into(), OrderType::StopMarket, TimeInForce::Gtc, false, "UNSUPPORTED_ORDER_TYPE: STOP_MARKET")]
+    #[case::option_stop_limit(crypto_option_btc_deribit::default().into(), OrderType::StopLimit, TimeInForce::Gtc, false, "UNSUPPORTED_ORDER_TYPE: STOP_LIMIT")]
+    #[case::option_market_if_touched(crypto_option_btc_deribit::default().into(), OrderType::MarketIfTouched, TimeInForce::Gtc, false, "UNSUPPORTED_ORDER_TYPE: MARKET_IF_TOUCHED")]
+    #[case::option_limit_if_touched(crypto_option_btc_deribit::default().into(), OrderType::LimitIfTouched, TimeInForce::Gtc, false, "UNSUPPORTED_ORDER_TYPE: LIMIT_IF_TOUCHED")]
+    #[case::combo_market(
+        option_combo_instrument(),
+        OrderType::Market,
+        TimeInForce::Gtc,
+        false,
+        "UNSUPPORTED_ORDER_TYPE: MARKET"
+    )]
+    #[case::combo_stop(
+        option_combo_instrument(),
+        OrderType::StopMarket,
+        TimeInForce::Gtc,
+        false,
+        "UNSUPPORTED_ORDER_TYPE: STOP_MARKET"
+    )]
+    fn instrument_order_denial_precedes_submission(
+        #[case] instrument: InstrumentAny,
+        #[case] order_type: OrderType,
+        #[case] tif: TimeInForce,
+        #[case] reduce_only: bool,
+        #[case] expected_reason: &str,
+        #[values(false, true)] batch: bool,
+    ) {
         let (mut client, _, cache) = submission_test_rig(TimeInForce::Gtc);
-        let response: DeribitJsonRpcResponse<Vec<DeribitInstrument>> = serde_json::from_str(
-            include_str!("../test_data/http_get_instruments_option_combo.json"),
-        )
-        .unwrap();
-        let instrument = parse_deribit_instrument_any(
-            &response.result.unwrap()[0],
-            UnixNanos::default(),
-            UnixNanos::default(),
-        )
-        .unwrap()
-        .unwrap();
         let instrument_id = instrument.id();
+        let price = instrument.price_increment();
         client.http_client.cache_instruments(&[instrument]);
-        let limit = OrderTestBuilder::new(OrderType::Limit)
-            .instrument_id(instrument_id)
-            .client_order_id(ClientOrderId::from("O-COMBO-LIMIT"))
-            .quantity(Quantity::from("1"))
-            .price(Price::from("0.02"))
-            .build();
-        let stop = OrderTestBuilder::new(OrderType::StopMarket)
-            .instrument_id(instrument_id)
-            .client_order_id(ClientOrderId::from("O-COMBO-STOP"))
-            .quantity(Quantity::from("1"))
-            .trigger_price(Price::from("0.03"))
-            .trigger_type(TriggerType::LastPrice)
-            .build();
+
+        let build_order = |client_order_id, order_type, tif, reduce_only| {
+            OrderTestBuilder::new(order_type)
+                .trader_id(TraderId::from("TESTER-001"))
+                .strategy_id(StrategyId::from("S-001"))
+                .instrument_id(instrument_id)
+                .client_order_id(client_order_id)
+                .quantity(Quantity::from("1"))
+                .price(price)
+                .trigger_price(price)
+                .trigger_type(TriggerType::LastPrice)
+                .time_in_force(tif)
+                .reduce_only(reduce_only)
+                .build()
+        };
+
+        let offending_id = ClientOrderId::from("O-UNSUPPORTED");
+        let offending = build_order(offending_id, order_type, tif, reduce_only);
 
         let orders = if batch {
-            vec![limit.clone(), stop]
+            let supported = build_order(
+                ClientOrderId::from("O-SUPPORTED"),
+                OrderType::Limit,
+                TimeInForce::Gtc,
+                false,
+            );
+            vec![supported, offending]
         } else {
-            vec![stop]
+            vec![offending]
         };
 
         for order in &orders {
@@ -3067,85 +3186,28 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
         client.emitter.set_sender(tx);
 
-        let limit_params = client.build_order_params(&limit).unwrap();
         submit_test_orders(&client, &orders, batch).unwrap();
 
-        let denials: Vec<_> = orders
-            .iter()
-            .map(|_| {
-                let event = rx.try_recv().unwrap();
+        for order in &orders {
+            let event = rx.try_recv().unwrap();
 
-                let ExecutionEvent::Order(OrderEventAny::Denied(denied)) = event else {
-                    panic!("Expected OrderDenied, was {event:?}");
-                };
+            let ExecutionEvent::Order(OrderEventAny::Denied(denied)) = event else {
+                panic!("Expected OrderDenied, was {event:?}");
+            };
 
-                (denied.client_order_id, denied.reason)
-            })
-            .collect();
+            let reason = if order.client_order_id() == offending_id {
+                expected_reason
+            } else {
+                "ORDER_LIST_DENIED: submit-list-001"
+            };
 
-        let stop_denial = (
-            ClientOrderId::from("O-COMBO-STOP"),
-            Ustr::from("UNSUPPORTED_ORDER_TYPE: STOP_MARKET"),
-        );
+            assert_eq!(denied.client_order_id, order.client_order_id());
+            assert_eq!(denied.trader_id, order.trader_id());
+            assert_eq!(denied.strategy_id, order.strategy_id());
+            assert_eq!(denied.instrument_id, instrument_id);
+            assert_eq!(denied.reason, reason);
+        }
 
-        let expected = if batch {
-            vec![
-                (
-                    limit.client_order_id(),
-                    Ustr::from("ORDER_LIST_DENIED: submit-list-001"),
-                ),
-                stop_denial,
-            ]
-        } else {
-            vec![stop_denial]
-        };
-
-        assert_eq!(limit_params.order_type, "limit");
-        assert_eq!(denials, expected);
-        assert_eq!(
-            rx.try_recv().unwrap_err(),
-            tokio::sync::mpsc::error::TryRecvError::Empty
-        );
-        assert!(client.pending_tasks.is_empty());
-    }
-
-    #[rstest]
-    #[case(false)]
-    #[case(true)]
-    #[tokio::test]
-    async fn routed_spot_rejection_precedes_submission(#[case] batch: bool) {
-        let (mut client, _, cache) = submission_test_rig(TimeInForce::Gtc);
-        let instrument = routed_spot_instrument();
-        client.http_client.cache_instruments(&[instrument]);
-
-        let orders = (0..2)
-            .map(|index| {
-                let order = OrderTestBuilder::new(OrderType::Limit)
-                    .trader_id(TraderId::from("TESTER-001"))
-                    .strategy_id(StrategyId::from("S-001"))
-                    .instrument_id(InstrumentId::from("BTC_USDC.DERIBIT"))
-                    .client_order_id(ClientOrderId::new(format!("routed-{index}")))
-                    .quantity(Quantity::from("0.0042"))
-                    .price(Price::from("45000.25"))
-                    .reduce_only(!batch || index == 1)
-                    .build();
-                cache
-                    .borrow_mut()
-                    .add_order(order.clone(), None, None, false)
-                    .unwrap();
-                order
-            })
-            .collect::<Vec<_>>();
-
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
-        client.emitter.set_sender(tx);
-
-        let error = submit_test_orders(&client, &orders, batch).unwrap_err();
-
-        assert_eq!(
-            error.to_string(),
-            "Deribit routed spot does not support reduce_only"
-        );
         assert_eq!(client.pending_tasks.len(), 0);
         assert_eq!(
             rx.try_recv().unwrap_err(),
@@ -3162,6 +3224,30 @@ mod tests {
                 OrderStatus::Initialized
             );
         }
+    }
+
+    fn spot_instrument(routed: bool) -> InstrumentAny {
+        let mut instrument = routed_spot_instrument();
+        if !routed && let InstrumentAny::CurrencyPair(pair) = &mut instrument {
+            pair.info = None;
+        }
+
+        instrument
+    }
+
+    fn option_combo_instrument() -> InstrumentAny {
+        let response: DeribitJsonRpcResponse<Vec<DeribitInstrument>> = serde_json::from_str(
+            include_str!("../test_data/http_get_instruments_option_combo.json"),
+        )
+        .unwrap();
+
+        parse_deribit_instrument_any(
+            &response.result.unwrap()[0],
+            UnixNanos::default(),
+            UnixNanos::default(),
+        )
+        .unwrap()
+        .unwrap()
     }
 
     fn dispatch_test_rig() -> (
