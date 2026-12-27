@@ -169,7 +169,6 @@ pub struct BarBuilder {
     size_precision: u8,
     initialized: bool,
     ts_last: UnixNanos,
-    count: usize,
     updates_applied: u64,
     last_close: Option<Price>,
     open: Option<Price>,
@@ -177,6 +176,7 @@ pub struct BarBuilder {
     low: Option<Price>,
     close: Option<Price>,
     volume: Quantity,
+    count: usize,
     adjustment_spread: Price,
     adjustment_ratio: f64,
     adjustment_active: bool,
@@ -205,7 +205,6 @@ impl BarBuilder {
             size_precision,
             initialized: false,
             ts_last: UnixNanos::default(),
-            count: 0,
             updates_applied: 0,
             last_close: None,
             open: None,
@@ -213,6 +212,7 @@ impl BarBuilder {
             low: None,
             close: None,
             volume: Quantity::zero(size_precision),
+            count: 0,
             adjustment_spread: Price::zero(0),
             adjustment_ratio: 1.0,
             adjustment_active: false,
@@ -347,29 +347,7 @@ impl BarBuilder {
         }
 
         let price = self.apply_adjustment_to_price(price);
-
-        if self.open.is_none() {
-            self.open = Some(price);
-            self.high = Some(price);
-            self.low = Some(price);
-            self.initialized = true;
-        } else {
-            if price > self.high.unwrap() {
-                self.high = Some(price);
-            }
-
-            if price < self.low.unwrap() {
-                self.low = Some(price);
-            }
-        }
-
-        self.close = Some(price);
-        self.volume = self.volume.add(size);
-        self.count += 1;
-        self.updates_applied += 1;
-        self.ts_last = ts_init;
-
-        debug_assert!(self.high >= self.low, "OHLC invariant violated: high < low");
+        self.accumulate([price; 4], size, ts_init);
     }
 
     /// Updates the builder state with a completed bar, its volume, and the bar init timestamp.
@@ -385,27 +363,34 @@ impl BarBuilder {
             return; // Not applicable
         }
 
-        let bar_open = self.apply_adjustment_to_price(bar.open);
-        let bar_high = self.apply_adjustment_to_price(bar.high);
-        let bar_low = self.apply_adjustment_to_price(bar.low);
-        let bar_close = self.apply_adjustment_to_price(bar.close);
+        let prices = [bar.open, bar.high, bar.low, bar.close]
+            .map(|price| self.apply_adjustment_to_price(price));
+        self.accumulate(prices, volume, ts_init);
+    }
 
+    #[inline]
+    fn accumulate(
+        &mut self,
+        [open, high, low, close]: [Price; 4],
+        volume: Quantity,
+        ts_init: UnixNanos,
+    ) {
         if self.open.is_none() {
-            self.open = Some(bar_open);
-            self.high = Some(bar_high);
-            self.low = Some(bar_low);
+            self.open = Some(open);
+            self.high = Some(high);
+            self.low = Some(low);
             self.initialized = true;
         } else {
-            if bar_high > self.high.unwrap() {
-                self.high = Some(bar_high);
+            if high > self.high.expect("An open bar has a high") {
+                self.high = Some(high);
             }
 
-            if bar_low < self.low.unwrap() {
-                self.low = Some(bar_low);
+            if low < self.low.expect("An open bar has a low") {
+                self.low = Some(low);
             }
         }
 
-        self.close = Some(bar_close);
+        self.close = Some(close);
         self.volume = self.volume.add(volume);
         self.count += 1;
         self.updates_applied += 1;
@@ -825,6 +810,31 @@ impl VolumeBarAggregator {
             step: step_as_quantity(bar_type.spec().step.get(), size_precision),
         }
     }
+
+    fn aggregate_volume(&mut self, volume: Quantity, update: impl Fn(&mut BarBuilder, Quantity)) {
+        let mut remaining = volume;
+        let step = self.step;
+
+        while remaining.non_zero() {
+            debug_assert!(
+                self.core.builder.volume < step,
+                "builder volume must stay below the step threshold between emissions"
+            );
+
+            let mut volume_diff = step - self.core.builder.volume;
+            volume_diff.precision = volume.precision;
+
+            if remaining < volume_diff {
+                update(&mut self.core.builder, remaining);
+                break;
+            }
+
+            update(&mut self.core.builder, volume_diff);
+
+            self.core.build_now_and_send();
+            remaining = remaining - volume_diff;
+        }
+    }
 }
 
 impl BarAggregator for VolumeBarAggregator {
@@ -841,28 +851,9 @@ impl BarAggregator for VolumeBarAggregator {
             return;
         }
 
-        let mut size_update = size;
-        let step = self.step;
-
-        while size_update.non_zero() {
-            debug_assert!(
-                self.core.builder.volume < step,
-                "builder volume must stay below the step threshold between emissions"
-            );
-
-            let mut size_diff = step - self.core.builder.volume;
-            size_diff.precision = size.precision;
-
-            if size_update < size_diff {
-                self.core.builder.update(price, size_update, ts_init);
-                break;
-            }
-
-            self.core.builder.update(price, size_diff, ts_init);
-
-            self.core.build_now_and_send();
-            size_update = size_update - size_diff;
-        }
+        self.aggregate_volume(size, |builder, volume| {
+            builder.update(price, volume, ts_init);
+        });
     }
 
     fn update_bar(&mut self, bar: Bar, volume: Quantity, ts_init: UnixNanos) {
@@ -870,28 +861,9 @@ impl BarAggregator for VolumeBarAggregator {
             return;
         }
 
-        let mut volume_update = volume;
-        let step = self.step;
-
-        while volume_update.non_zero() {
-            debug_assert!(
-                self.core.builder.volume < step,
-                "builder volume must stay below the step threshold between emissions"
-            );
-
-            let mut volume_diff = step - self.core.builder.volume;
-            volume_diff.precision = volume.precision;
-
-            if volume_update < volume_diff {
-                self.core.builder.update_bar(bar, volume_update, ts_init);
-                break;
-            }
-
-            self.core.builder.update_bar(bar, volume_diff, ts_init);
-
-            self.core.build_now_and_send();
-            volume_update = volume_update - volume_diff;
-        }
+        self.aggregate_volume(volume, |builder, volume| {
+            builder.update_bar(bar, volume, ts_init);
+        });
     }
 }
 
@@ -1127,6 +1099,53 @@ impl ValueBarAggregator {
     pub const fn get_cumulative_value(&self) -> Decimal {
         self.cum_value
     }
+
+    fn aggregate_value(
+        &mut self,
+        price: Decimal,
+        volume: Quantity,
+        update: impl Fn(&mut BarBuilder, Quantity),
+    ) {
+        let step_value = Decimal::from(self.core.builder.bar_type.spec().step.get());
+        let precision = volume.precision;
+        let mut remaining = volume.as_decimal();
+        while remaining > Decimal::ZERO {
+            // cum_value < step_value holds between emissions, so a zero value_update
+            // (zero price) always falls into the accumulate branch below and the
+            // division cannot see a zero divisor.
+            debug_assert!(self.cum_value < step_value);
+            let value_update = price * remaining;
+            if self.cum_value + value_update < step_value {
+                self.cum_value += value_update;
+                update(
+                    &mut self.core.builder,
+                    quantity_from_decimal(remaining, precision),
+                );
+                break;
+            }
+
+            let value_diff = step_value - self.cum_value;
+            let mut volume_diff = remaining * (value_diff / value_update);
+
+            // Clamp to minimum representable size to avoid zero-volume bars
+            if is_below_min_size_decimal(volume_diff, precision) {
+                if is_below_min_size_decimal(remaining, precision) {
+                    break;
+                }
+
+                volume_diff = min_size_decimal(precision);
+            }
+
+            // Subtract the representable quantity actually applied, not the ideal
+            // fraction, so rounding does not leak volume from the accounting
+            let applied = quantity_from_decimal(volume_diff, precision);
+            update(&mut self.core.builder, applied);
+
+            self.core.build_now_and_send();
+            self.cum_value = Decimal::ZERO;
+            remaining -= applied.as_decimal();
+        }
+    }
 }
 
 impl BarAggregator for ValueBarAggregator {
@@ -1143,55 +1162,15 @@ impl BarAggregator for ValueBarAggregator {
             return;
         }
 
-        let step_value = Decimal::from(self.core.builder.bar_type.spec().step.get());
-        let price_value = price.as_decimal();
-        let mut size_update = size.as_decimal();
-
-        while size_update > Decimal::ZERO {
-            // cum_value < step_value holds between emissions, so a zero value_update
-            // (zero price) always falls into the accumulate branch below and the
-            // division cannot see a zero divisor.
-            debug_assert!(self.cum_value < step_value);
-            let value_update = price_value * size_update;
-
-            if self.cum_value + value_update < step_value {
-                self.cum_value += value_update;
-                self.core.builder.update(
-                    price,
-                    quantity_from_decimal(size_update, size.precision),
-                    ts_init,
-                );
-                break;
-            }
-
-            let value_diff = step_value - self.cum_value;
-            let mut size_diff = size_update * (value_diff / value_update);
-
-            // Clamp to minimum representable size to avoid zero-volume bars
-            if is_below_min_size_decimal(size_diff, size.precision) {
-                if is_below_min_size_decimal(size_update, size.precision) {
-                    break;
-                }
-                size_diff = min_size_decimal(size.precision);
-            }
-
-            // Subtract the representable quantity actually applied, not the ideal
-            // fraction, so rounding does not leak volume from the accounting
-            let applied = quantity_from_decimal(size_diff, size.precision);
-            self.core.builder.update(price, applied, ts_init);
-
-            self.core.build_now_and_send();
-            self.cum_value = Decimal::ZERO;
-            size_update -= applied.as_decimal();
-        }
+        self.aggregate_value(price.as_decimal(), size, |builder, volume| {
+            builder.update(price, volume, ts_init);
+        });
     }
 
     fn update_bar(&mut self, bar: Bar, volume: Quantity, ts_init: UnixNanos) {
         if self.core.is_stale(ts_init) || !self.core.builder.accepts_bar_precision(&bar, volume) {
             return;
         }
-
-        let step_value = Decimal::from(self.core.builder.bar_type.spec().step.get());
 
         let precision = if bar.instrument_id().is_synthetic() {
             bar.close.precision
@@ -1203,43 +1182,10 @@ impl BarAggregator for ValueBarAggregator {
             ((bar.high.as_decimal() + bar.low.as_decimal() + bar.close.as_decimal())
                 / Decimal::from(3))
             .round_dp(u32::from(precision));
-        let mut volume_update = volume.as_decimal();
 
-        while volume_update > Decimal::ZERO {
-            // See `update` for why a zero divisor cannot occur here.
-            debug_assert!(self.cum_value < step_value);
-            let value_update = average_price * volume_update;
-
-            if self.cum_value + value_update < step_value {
-                self.cum_value += value_update;
-                self.core.builder.update_bar(
-                    bar,
-                    quantity_from_decimal(volume_update, volume.precision),
-                    ts_init,
-                );
-                break;
-            }
-
-            let value_diff = step_value - self.cum_value;
-            let mut volume_diff = volume_update * (value_diff / value_update);
-
-            // Clamp to minimum representable size to avoid zero-volume bars
-            if is_below_min_size_decimal(volume_diff, volume.precision) {
-                if is_below_min_size_decimal(volume_update, volume.precision) {
-                    break;
-                }
-                volume_diff = min_size_decimal(volume.precision);
-            }
-
-            // Subtract the representable quantity actually applied, not the ideal
-            // fraction, so rounding does not leak volume from the accounting
-            let applied = quantity_from_decimal(volume_diff, volume.precision);
-            self.core.builder.update_bar(bar, applied, ts_init);
-
-            self.core.build_now_and_send();
-            self.cum_value = Decimal::ZERO;
-            volume_update -= applied.as_decimal();
-        }
+        self.aggregate_value(average_price, volume, |builder, volume| {
+            builder.update_bar(bar, volume, ts_init);
+        });
     }
 }
 
@@ -1267,6 +1213,44 @@ impl ValueImbalanceBarAggregator {
             core: BarAggregatorCore::new(bar_type, price_precision, size_precision, handler),
             imbalance_value: Decimal::ZERO,
             step_value: Decimal::from(bar_type.spec().step.get()),
+        }
+    }
+
+    fn apply_chunk(
+        &mut self,
+        trade: TradeTick,
+        mut value_chunk: Decimal,
+        size_remaining: Decimal,
+        side_sign: Decimal,
+    ) -> Option<Decimal> {
+        let precision = trade.size.precision;
+        let price_value = trade.price.as_decimal();
+        let mut size_chunk = value_chunk / price_value;
+        if is_below_min_size_decimal(size_chunk, precision) {
+            if is_below_min_size_decimal(size_remaining, precision) {
+                return None;
+            }
+
+            size_chunk = min_size_decimal(precision);
+            value_chunk = price_value * size_chunk;
+        }
+
+        // Account for ideal notional unless clamped, but conserve the representable volume
+        let applied = quantity_from_decimal(size_chunk, precision);
+        self.core
+            .builder
+            .update(trade.price, applied, trade.ts_init);
+        self.imbalance_value += side_sign * value_chunk;
+
+        self.build_if_complete();
+
+        Some(applied.as_decimal())
+    }
+
+    fn build_if_complete(&mut self) {
+        if self.imbalance_value.abs() >= self.step_value {
+            self.core.build_now_and_send();
+            self.imbalance_value = Decimal::ZERO;
         }
     }
 }
@@ -1349,47 +1333,6 @@ impl BarAggregator for ValueImbalanceBarAggregator {
 
     fn update_bar(&mut self, bar: Bar, volume: Quantity, ts_init: UnixNanos) {
         self.core.builder.update_bar(bar, volume, ts_init);
-    }
-}
-
-impl ValueImbalanceBarAggregator {
-    fn apply_chunk(
-        &mut self,
-        trade: TradeTick,
-        mut value_chunk: Decimal,
-        size_remaining: Decimal,
-        side_sign: Decimal,
-    ) -> Option<Decimal> {
-        let precision = trade.size.precision;
-        let price_value = trade.price.as_decimal();
-        let mut size_chunk = value_chunk / price_value;
-
-        if is_below_min_size_decimal(size_chunk, precision) {
-            if is_below_min_size_decimal(size_remaining, precision) {
-                return None;
-            }
-
-            size_chunk = min_size_decimal(precision);
-            value_chunk = price_value * size_chunk;
-        }
-
-        // Account for ideal notional unless clamped, but conserve the representable volume
-        let applied = quantity_from_decimal(size_chunk, precision);
-        self.core
-            .builder
-            .update(trade.price, applied, trade.ts_init);
-        self.imbalance_value += side_sign * value_chunk;
-
-        self.build_if_complete();
-
-        Some(applied.as_decimal())
-    }
-
-    fn build_if_complete(&mut self) {
-        if self.imbalance_value.abs() >= self.step_value {
-            self.core.build_now_and_send();
-            self.imbalance_value = Decimal::ZERO;
-        }
     }
 }
 
@@ -1556,52 +1499,7 @@ impl RenkoBarAggregator {
             last_close: None,
         }
     }
-}
 
-impl BarAggregator for RenkoBarAggregator {
-    impl_core_bar_aggregator! {
-        fn bar_forming(&self) -> Option<Bar> {
-            let builder = &self.core.builder;
-            let open = self.last_close?;
-            let close = builder.close?;
-            let prices = [open, open.max(close), open.min(close), close];
-            Some(builder.bar(prices, builder.ts_last, builder.ts_last))
-        }
-    }
-
-    /// Apply the given update to the aggregator.
-    ///
-    /// For Renko bars, we check if the price movement from the last close
-    /// is greater than or equal to the brick size. If so, we create new bars.
-    fn update(&mut self, price: Price, size: Quantity, ts_init: UnixNanos) {
-        if self.core.is_stale(ts_init)
-            || !self
-                .core
-                .builder
-                .accepts_update_precision(price.precision, size.precision)
-        {
-            return;
-        }
-
-        // Always update the builder with the current tick
-        self.core.builder.update(price, size, ts_init);
-        let price = self.core.builder.apply_adjustment_to_price(price);
-        self.build_bricks(price, ts_init);
-    }
-
-    fn update_bar(&mut self, bar: Bar, volume: Quantity, ts_init: UnixNanos) {
-        if self.core.is_stale(ts_init) || !self.core.builder.accepts_bar_precision(&bar, volume) {
-            return;
-        }
-
-        // Always update the builder with the current bar
-        self.core.builder.update_bar(bar, volume, ts_init);
-        let close = self.core.builder.apply_adjustment_to_price(bar.close);
-        self.build_bricks(close, ts_init);
-    }
-}
-
-impl RenkoBarAggregator {
     fn build_bricks(&mut self, price: Price, ts_init: UnixNanos) {
         let Some(last_close) = self.last_close else {
             self.last_close = Some(price);
@@ -1658,41 +1556,84 @@ impl RenkoBarAggregator {
     }
 }
 
+impl BarAggregator for RenkoBarAggregator {
+    impl_core_bar_aggregator! {
+        fn bar_forming(&self) -> Option<Bar> {
+            let builder = &self.core.builder;
+            let open = self.last_close?;
+            let close = builder.close?;
+            let prices = [open, open.max(close), open.min(close), close];
+            Some(builder.bar(prices, builder.ts_last, builder.ts_last))
+        }
+    }
+
+    /// Apply the given update to the aggregator.
+    ///
+    /// For Renko bars, we check if the price movement from the last close
+    /// is greater than or equal to the brick size. If so, we create new bars.
+    fn update(&mut self, price: Price, size: Quantity, ts_init: UnixNanos) {
+        if self.core.is_stale(ts_init)
+            || !self
+                .core
+                .builder
+                .accepts_update_precision(price.precision, size.precision)
+        {
+            return;
+        }
+
+        // Always update the builder with the current tick
+        self.core.builder.update(price, size, ts_init);
+        let price = self.core.builder.apply_adjustment_to_price(price);
+        self.build_bricks(price, ts_init);
+    }
+
+    fn update_bar(&mut self, bar: Bar, volume: Quantity, ts_init: UnixNanos) {
+        if self.core.is_stale(ts_init) || !self.core.builder.accepts_bar_precision(&bar, volume) {
+            return;
+        }
+
+        // Always update the builder with the current bar
+        self.core.builder.update_bar(bar, volume, ts_init);
+        let close = self.core.builder.apply_adjustment_to_price(bar.close);
+        self.build_bricks(close, ts_init);
+    }
+}
+
 /// Provides a means of building time bars aggregated from quote and trades.
 ///
 /// At each aggregation time interval, a bar is created and sent to the handler.
 pub struct TimeBarAggregator {
     core: BarAggregatorCore,
     clock: Rc<RefCell<dyn Clock>>,
+    interval_ns: DurationNanos,
     build_with_no_updates: bool,
     timestamp_on_close: bool,
     is_left_open: bool,
-    aggregates_ticks: bool,
-    stored_open_ns: UnixNanos,
+    time_bars_origin_offset: Option<SignedDuration>,
+    time_zone: TimeZone,
+    bar_build_delay: u64,
+    calendar_origin: Option<Date>,
+    warmup_origin: Option<Date>,
     timer_name: String,
     timer_active: Rc<Cell<bool>>,
     timer_callback: Option<Weak<dyn Fn(TimeEvent)>>,
-    timer_source: Option<BarAggregatorWeak>,
-    warmup_source: Option<BarAggregatorWeak>,
-    warmup_dependents: Vec<BarAggregatorWeak>,
-    warmup_time_dependents: Vec<BarAggregatorWeak>,
-    interval_ns: DurationNanos,
+    aggregator_weak: Option<BarAggregatorWeak>,
+    stored_open_ns: UnixNanos,
     last_close_ns: Option<UnixNanos>,
     next_close_ns: UnixNanos,
-    first_close_ns: UnixNanos,
-    bar_build_delay: u64,
-    time_bars_origin_offset: Option<SignedDuration>,
-    calendar_origin: Option<Date>,
-    warmup_origin: Option<Date>,
-    time_zone: TimeZone,
     skip_first_non_full_bar: bool,
+    first_close_ns: UnixNanos,
     skip_gap_bar: bool,
-    history_end_ns: Option<UnixNanos>,
-    live_start_ns: Option<UnixNanos>,
+    aggregates_ticks: bool,
+    timer_source: Option<BarAggregatorWeak>,
     pub historical_mode: bool,
     historical_events: Vec<TimeEvent>,
     historical_event_at_ts_init: Option<TimeEvent>,
-    aggregator_weak: Option<BarAggregatorWeak>,
+    history_end_ns: Option<UnixNanos>,
+    live_start_ns: Option<UnixNanos>,
+    warmup_source: Option<BarAggregatorWeak>,
+    warmup_dependents: Vec<BarAggregatorWeak>,
+    warmup_time_dependents: Vec<BarAggregatorWeak>,
 }
 
 impl Debug for TimeBarAggregator {
@@ -1742,39 +1683,40 @@ impl TimeBarAggregator {
         };
 
         let core = BarAggregatorCore::new(bar_type, price_precision, size_precision, handler);
+        let timer_name = format!("{TIME_BAR_TIMER_PREFIX}{}", core.builder.bar_type);
 
         Self {
+            core,
             clock,
+            interval_ns: get_bar_interval_ns(&bar_type),
             build_with_no_updates,
             timestamp_on_close,
             is_left_open,
-            aggregates_ticks: !bar_type.is_composite(),
-            stored_open_ns: UnixNanos::default(),
-            timer_name: format!("{TIME_BAR_TIMER_PREFIX}{}", core.builder.bar_type),
-            timer_active: Rc::new(Cell::new(false)),
-            timer_callback: None,
-            timer_source: None,
-            warmup_source: None,
-            warmup_dependents: Vec::new(),
-            warmup_time_dependents: Vec::new(),
-            interval_ns: get_bar_interval_ns(&bar_type),
-            last_close_ns: None,
-            core,
-            next_close_ns: UnixNanos::default(),
-            first_close_ns: UnixNanos::default(),
-            bar_build_delay,
             time_bars_origin_offset,
+            time_zone,
+            bar_build_delay,
             calendar_origin: None,
             warmup_origin: None,
-            time_zone,
+            timer_name,
+            timer_active: Rc::new(Cell::new(false)),
+            timer_callback: None,
+            aggregator_weak: None,
+            stored_open_ns: UnixNanos::default(),
+            last_close_ns: None,
+            next_close_ns: UnixNanos::default(),
             skip_first_non_full_bar,
+            first_close_ns: UnixNanos::default(),
             skip_gap_bar: skip_first_non_full_bar,
-            history_end_ns: None,
-            live_start_ns: None,
+            aggregates_ticks: !bar_type.is_composite(),
+            timer_source: None,
             historical_mode: false,
             historical_events: Vec::new(),
             historical_event_at_ts_init: None,
-            aggregator_weak: None,
+            history_end_ns: None,
+            live_start_ns: None,
+            warmup_source: None,
+            warmup_dependents: Vec::new(),
+            warmup_time_dependents: Vec::new(),
         }
     }
 
@@ -1885,23 +1827,11 @@ impl TimeBarAggregator {
             self.stored_open_ns = first_close_ns.saturating_sub(self.interval_ns);
         }
 
-        // An interval already being tracked is no more partial than when tracking began, and
-        // request history also tracks the later intervals it had no data to advance into
-        let is_tracked = prior_pending.is_some_and(|pending| {
-            pending == first_close_ns
-                || (pending < first_close_ns
-                    && !self.historical_mode
-                    && self.history_end_ns.is_some())
-        });
-
-        if self.skip_first_non_full_bar && !is_tracked {
-            self.first_close_ns = if starts_on_close {
-                start_time_ns
-            } else {
-                first_close_ns
-            };
-        }
-
+        self.set_first_partial_close(
+            prior_pending,
+            first_close_ns,
+            starts_on_close.then_some(start_time_ns),
+        );
         self.remember_timer_callback();
 
         self.next_close_ns = if uses_calendar_timer {
@@ -1951,6 +1881,24 @@ impl TimeBarAggregator {
                 Self::dispatch_timer(&agg, &event);
             }
         }))
+    }
+
+    fn set_first_partial_close(
+        &mut self,
+        prior_pending: Option<UnixNanos>,
+        first_close: UnixNanos,
+        close_at_start: Option<UnixNanos>,
+    ) {
+        // An interval already being tracked is no more partial than when tracking began, and
+        // request history also tracks the later intervals it had no data to advance into.
+        let is_tracked = prior_pending.is_some_and(|pending| {
+            pending == first_close
+                || (pending < first_close && !self.historical_mode && self.history_end_ns.is_some())
+        });
+
+        if self.skip_first_non_full_bar && !is_tracked {
+            self.first_close_ns = close_at_start.unwrap_or(first_close);
+        }
     }
 
     fn remember_timer_callback(&mut self) {
@@ -2760,41 +2708,37 @@ fn round_raw_spread_price(
 /// Historical mode: defers timer event at `ts_init` until after the update.
 pub struct SpreadQuoteAggregator {
     spread_instrument_id: InstrumentId,
-    leg_ids: Vec<InstrumentId>,
-    ratios: Vec<i64>,
+    legs: Vec<SpreadLeg>,
     is_futures_spread: bool,
-    price_precision: u8,
-    size_precision: u8,
-    price_step: Option<i128>,
-    size_step: Option<QuantityRaw>,
     last_quotes: AHashMap<InstrumentId, QuoteTick>,
-    mid_prices: Vec<f64>,
-    vegas: Vec<f64>,
-    bid_ask_spreads: Vec<f64>,
+    max_quote_age_ns: Option<u64>,
+    has_update: bool,
     handler: Box<dyn FnMut(QuoteTick)>,
+    quote_build_error: Option<String>,
+    is_running: bool,
     clock: Rc<RefCell<dyn Clock>>,
-    historical_mode: bool,
     update_interval_seconds: Option<u64>,
     quote_build_delay: u64,
-    has_update: bool,
-    quote_build_error: Option<String>,
     timer_name: String,
+    aggregator_weak: Option<Weak<RefCell<Self>>>,
+    historical_mode: bool,
     historical_event_at_ts_init: Option<TimeEvent>,
     vega_provider: Option<Box<dyn VegaProvider>>,
     disable_vega_pricing: bool,
     vega_pricing_timeout_seconds: u64,
     vega_pricing_timeout_deadline: UnixNanos,
+    price_precision: u8,
+    size_precision: u8,
+    price_step: Option<i128>,
+    size_step: Option<QuantityRaw>,
     price_rounder: Option<Box<dyn SpreadPriceRounder>>,
-    max_quote_age_ns: Option<u64>,
-    is_running: bool,
-    aggregator_weak: Option<Weak<RefCell<Self>>>,
 }
 
 impl Debug for SpreadQuoteAggregator {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct(stringify!(SpreadQuoteAggregator))
             .field("spread_instrument_id", &self.spread_instrument_id)
-            .field("n_legs", &self.leg_ids.len())
+            .field("n_legs", &self.legs.len())
             .field("is_futures_spread", &self.is_futures_spread)
             .field("update_interval_seconds", &self.update_interval_seconds)
             .finish()
@@ -2825,18 +2769,45 @@ impl SpreadQuoteAggregator {
         price_rounder: Option<Box<dyn SpreadPriceRounder>>,
     ) -> Self {
         assert!(legs.len() >= 2, "Spread must have more than one leg");
-        let n_legs = legs.len();
-        let leg_ids: Vec<InstrumentId> = legs.iter().map(|(id, _)| *id).collect();
-        let ratios: Vec<i64> = legs.iter().map(|(_, r)| *r).collect();
-        for &r in &ratios {
-            assert!(r != 0, "Ratio cannot be zero");
-        }
+
+        let legs = legs
+            .iter()
+            .map(|&(instrument_id, ratio)| {
+                assert!(ratio != 0, "Ratio cannot be zero");
+
+                SpreadLeg {
+                    instrument_id,
+                    ratio,
+                    mid_price: 0.0,
+                    bid_ask_spread: 0.0,
+                    vega: 0.0,
+                }
+            })
+            .collect();
+
         let timer_name = format!("SPREAD_QUOTE_{spread_instrument_id}");
+
         Self {
             spread_instrument_id,
-            leg_ids,
-            ratios,
+            legs,
             is_futures_spread,
+            last_quotes: AHashMap::new(),
+            max_quote_age_ns: None,
+            has_update: false,
+            handler,
+            quote_build_error: None,
+            is_running: false,
+            clock,
+            update_interval_seconds,
+            quote_build_delay,
+            timer_name,
+            aggregator_weak: None,
+            historical_mode,
+            historical_event_at_ts_init: None,
+            vega_provider,
+            disable_vega_pricing,
+            vega_pricing_timeout_seconds,
+            vega_pricing_timeout_deadline: UnixNanos::default(),
             price_precision,
             size_precision,
             price_step: FIXED_PRECISION
@@ -2845,27 +2816,7 @@ impl SpreadQuoteAggregator {
             size_step: FIXED_PRECISION
                 .checked_sub(size_precision)
                 .map(|digits| QuantityRaw::pow(10, u32::from(digits))),
-            last_quotes: AHashMap::new(),
-            mid_prices: vec![0.0; n_legs],
-            vegas: vec![0.0; n_legs],
-            bid_ask_spreads: vec![0.0; n_legs],
-            handler,
-            clock,
-            historical_mode,
-            update_interval_seconds,
-            quote_build_delay,
-            has_update: false,
-            quote_build_error: None,
-            timer_name,
-            historical_event_at_ts_init: None,
-            vega_provider,
-            disable_vega_pricing,
-            vega_pricing_timeout_seconds,
-            vega_pricing_timeout_deadline: UnixNanos::default(),
             price_rounder,
-            max_quote_age_ns: None,
-            is_running: false,
-            aggregator_weak: None,
         }
     }
 
@@ -2978,9 +2929,7 @@ impl SpreadQuoteAggregator {
 
     /// Called when the timer fires (live mode). Builds and sends a spread quote using the timer event timestamp.
     pub fn on_timer_fire(&mut self, ts_event: UnixNanos) {
-        if self.last_quotes.len() == self.leg_ids.len() {
-            self.build_and_send_quote(ts_event);
-        }
+        self.build_and_send_quote(ts_event);
     }
 
     /// Stops the timer when in timer-driven mode.
@@ -3006,7 +2955,7 @@ impl SpreadQuoteAggregator {
         self.last_quotes.insert(tick.instrument_id, tick);
         self.has_update = true;
 
-        if self.update_interval_seconds.is_none() && self.last_quotes.len() == self.leg_ids.len() {
+        if self.update_interval_seconds.is_none() {
             self.build_and_send_quote(ts_init);
         }
     }
@@ -3025,9 +2974,7 @@ impl SpreadQuoteAggregator {
             return;
         };
 
-        if self.last_quotes.len() == self.leg_ids.len() {
-            self.build_and_send_quote(event.ts_event);
-        }
+        self.build_and_send_quote(event.ts_event);
     }
 
     /// Advances the historical clock and collects timer events. Events at `ts_init` are
@@ -3047,7 +2994,7 @@ impl SpreadQuoteAggregator {
             self.start_timer(None);
         }
 
-        if self.last_quotes.len() == self.leg_ids.len()
+        if self.last_quotes.len() == self.legs.len()
             && let Some(ref event) = self.historical_event_at_ts_init
             && event.ts_event < ts_init
         {
@@ -3068,7 +3015,7 @@ impl SpreadQuoteAggregator {
         for event in events {
             if event.ts_event == ts_init {
                 self.historical_event_at_ts_init = Some(event);
-            } else if self.last_quotes.len() == self.leg_ids.len() {
+            } else {
                 self.build_and_send_quote(event.ts_event);
             }
         }
@@ -3076,15 +3023,15 @@ impl SpreadQuoteAggregator {
 
     /// Builds and sends one spread quote.
     fn build_and_send_quote(&mut self, ts_event: UnixNanos) {
-        if !self.has_update {
+        if self.last_quotes.len() != self.legs.len() || !self.has_update {
             return;
         }
 
         if let Some(max_age) = self.max_quote_age_ns
             && self
-                .leg_ids
+                .legs
                 .iter()
-                .filter_map(|id| self.last_quotes.get(id))
+                .filter_map(|leg| self.last_quotes.get(&leg.instrument_id))
                 .any(|quote| ts_event.as_u64().saturating_sub(quote.ts_init.as_u64()) > max_age)
         {
             return;
@@ -3124,11 +3071,11 @@ impl SpreadQuoteAggregator {
         let sizes = self.update_leg_prices_and_sizes()?;
 
         if use_vega_pricing {
-            for (idx, &leg_id) in self.leg_ids.iter().enumerate() {
-                self.vegas[idx] = self
+            for leg in &mut self.legs {
+                leg.vega = self
                     .vega_provider
                     .as_ref()
-                    .and_then(|vp| vp.vega_for_leg(leg_id))
+                    .and_then(|vp| vp.vega_for_leg(leg.instrument_id))
                     .filter(|vega| vega.is_finite())
                     .unwrap_or_default();
             }
@@ -3148,7 +3095,9 @@ impl SpreadQuoteAggregator {
         let mut bid_size = QuantityRaw::MAX;
         let mut ask_size = QuantityRaw::MAX;
 
-        for (idx, (&leg_id, &ratio)) in self.leg_ids.iter().zip(&self.ratios).enumerate() {
+        for leg in &mut self.legs {
+            let leg_id = leg.instrument_id;
+            let ratio = leg.ratio;
             let tick = self
                 .last_quotes
                 .get(&leg_id)
@@ -3187,8 +3136,8 @@ impl SpreadQuoteAggregator {
             if !self.is_futures_spread {
                 let ask_price = tick.ask_price.as_f64();
                 let bid_price = tick.bid_price.as_f64();
-                self.mid_prices[idx] = f64::midpoint(ask_price, bid_price);
-                self.bid_ask_spreads[idx] = ask_price - bid_price;
+                leg.mid_price = f64::midpoint(ask_price, bid_price);
+                leg.bid_ask_spread = ask_price - bid_price;
             }
         }
 
@@ -3199,43 +3148,42 @@ impl SpreadQuoteAggregator {
         &mut self,
         ts_event: UnixNanos,
     ) -> anyhow::Result<(Price, Price)> {
-        if self.vegas.contains(&0.0) {
+        if self.legs.iter().any(|leg| leg.vega == 0.0) {
             return self.fallback_vega_pricing(ts_event);
         }
 
-        let (vega_multiplier_sum, mid_multiplier_sum, vega_multiplier_count) =
-            (0..self.leg_ids.len())
-                .filter_map(|i| {
-                    let multiplier = self.bid_ask_spreads[i] / self.vegas[i];
-                    (multiplier != 0.0).then(|| {
-                        let mid_multiplier = self.mid_prices[i] / self.vegas[i];
-                        (multiplier.abs(), mid_multiplier.abs())
-                    })
+        let (vega_multiplier_sum, mid_multiplier_sum, vega_multiplier_count) = self
+            .legs
+            .iter()
+            .filter_map(|leg| {
+                let multiplier = leg.bid_ask_spread / leg.vega;
+                (multiplier != 0.0).then(|| {
+                    let mid_multiplier = leg.mid_price / leg.vega;
+                    (multiplier.abs(), mid_multiplier.abs())
                 })
-                .fold(
-                    (0.0, 0.0, 0_usize),
-                    |(sum, mid_sum, count), (multiplier, mid_multiplier)| {
-                        (sum + multiplier, mid_sum + mid_multiplier, count + 1)
-                    },
-                );
+            })
+            .fold(
+                (0.0, 0.0, 0_usize),
+                |(sum, mid_sum, count), (multiplier, mid_multiplier)| {
+                    (sum + multiplier, mid_sum + mid_multiplier, count + 1)
+                },
+            );
 
         if vega_multiplier_count == 0 {
             return self.fallback_vega_pricing(ts_event);
         }
         let vega_multiplier = vega_multiplier_sum / vega_multiplier_count as f64;
         let spread_vega = self
-            .vegas
+            .legs
             .iter()
-            .zip(self.ratios.iter())
-            .map(|(v, r)| v * (*r as f64))
+            .map(|leg| leg.vega * leg.ratio as f64)
             .sum::<f64>()
             .abs();
         let bid_ask_spread = spread_vega * vega_multiplier;
         let spread_mid_price: f64 = self
-            .mid_prices
+            .legs
             .iter()
-            .zip(self.ratios.iter())
-            .map(|(m, r)| m * (*r as f64))
+            .map(|leg| leg.mid_price * leg.ratio as f64)
             .sum();
         let bid = spread_mid_price - bid_ask_spread * 0.5;
         let ask = spread_mid_price + bid_ask_spread * 0.5;
@@ -3245,22 +3193,30 @@ impl SpreadQuoteAggregator {
 
         // Floating-point error in the sums above must not move an on-grid price by a tick.
         // The error of a leg's `ask - bid` scales with its mid price and is divided by its vega.
-        // An allowance of at most a quarter step keeps float spacing within 1/64 of the step, so
-        // adding it cannot cross the rounded bid and ask. A larger allowance is not applied.
         let gross_price: f64 = self
-            .mid_prices
+            .legs
             .iter()
-            .zip(self.ratios.iter())
-            .map(|(m, r)| (m * (*r as f64)).abs())
+            .map(|leg| (leg.mid_price * leg.ratio as f64).abs())
             .sum();
         let gross_vega: f64 = self
-            .vegas
+            .legs
             .iter()
-            .zip(self.ratios.iter())
-            .map(|(v, r)| (v * (*r as f64)).abs())
+            .map(|leg| (leg.vega * leg.ratio as f64).abs())
             .sum();
         let mid_multiplier = mid_multiplier_sum / vega_multiplier_count as f64;
         let error_scale = gross_price + gross_vega * (vega_multiplier + mid_multiplier);
+
+        self.round_vega_prices(bid, ask, error_scale)
+    }
+
+    fn round_vega_prices(
+        &self,
+        bid: f64,
+        ask: f64,
+        error_scale: f64,
+    ) -> anyhow::Result<(Price, Price)> {
+        // An allowance of at most a quarter step keeps float spacing within 1/64 of the step, so
+        // adding it cannot cross the rounded bid and ask. A larger allowance is not applied.
         let price_step = 10_f64.powi(-i32::from(self.price_precision));
         let allowance = VEGA_PRICE_ERROR_ULPS * f64::EPSILON * error_scale;
         let allowance = if allowance <= price_step * 0.25 {
@@ -3317,8 +3273,9 @@ impl SpreadQuoteAggregator {
         let mut bid = NetPriceSum::default();
         let mut ask = NetPriceSum::default();
 
-        for (leg_id, &ratio) in self.leg_ids.iter().zip(&self.ratios) {
-            let quote = &self.last_quotes[leg_id];
+        for leg in &self.legs {
+            let quote = &self.last_quotes[&leg.instrument_id];
+            let ratio = leg.ratio;
             let (leg_bid, leg_ask) = if ratio > 0 {
                 (quote.bid_price, quote.ask_price)
             } else {
@@ -3380,6 +3337,14 @@ impl SpreadQuoteAggregator {
             ts_event,
         )
     }
+}
+
+struct SpreadLeg {
+    instrument_id: InstrumentId,
+    ratio: i64,
+    mid_price: f64,
+    bid_ask_spread: f64,
+    vega: f64,
 }
 
 // Accumulate raw products directly, splitting only when an intermediate product or sum
@@ -4448,6 +4413,89 @@ mod tests {
             aggregator.bar_forming(),
             Some(Bar::new(bar_type, price, price, price, price, size, ts, ts))
         );
+    }
+
+    #[rstest]
+    fn test_volume_bar_aggregator_splits_source_bar(equity_aapl: Equity) {
+        let bar_type = BarType::new(
+            equity_aapl.id(),
+            BarSpecification::new(3, BarAggregation::Volume, PriceType::Last),
+            AggregationSource::Internal,
+        );
+
+        let source_type = BarType::new(
+            equity_aapl.id(),
+            BarSpecification::new(1, BarAggregation::Minute, PriceType::Last),
+            AggregationSource::External,
+        );
+
+        let (handler, record) = recording_handler();
+
+        let mut aggregator = VolumeBarAggregator::new(
+            bar_type,
+            equity_aapl.price_precision(),
+            equity_aapl.size_precision(),
+            record,
+        );
+
+        let first_price = Price::from("104.00");
+        aggregator.update(first_price, Quantity::from(1), UnixNanos::from(1_000));
+
+        let ts = UnixNanos::from(2_000);
+
+        let source = Bar::new(
+            source_type,
+            Price::from("102.00"),
+            Price::from("110.00"),
+            Price::from("98.00"),
+            Price::from("106.00"),
+            Quantity::from("7.25"),
+            UnixNanos::from(1_999),
+            ts,
+        );
+
+        aggregator.handle_bar(source);
+
+        let second = Bar::new(
+            bar_type,
+            source.open,
+            source.high,
+            source.low,
+            source.close,
+            Quantity::from("3.00"),
+            ts,
+            ts,
+        );
+
+        let bars = handler.lock();
+        let forming = aggregator.bar_forming().unwrap();
+
+        assert_eq!(
+            *bars,
+            [
+                Bar {
+                    open: first_price,
+                    ..second
+                },
+                second
+            ]
+        );
+        assert_eq!(
+            forming,
+            Bar {
+                volume: Quantity::from("2.25"),
+                ..second
+            }
+        );
+        assert_eq!(
+            [
+                bars[0].volume.precision,
+                bars[1].volume.precision,
+                forming.volume.precision
+            ],
+            [2; 3]
+        );
+        assert_eq!(aggregator.updates_applied(), 4);
     }
 
     #[rstest]
