@@ -351,11 +351,14 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::signing::{
-        curve::{ORDER, SCALAR_BYTES},
-        field::Fp5,
-        fixtures::{ECDSA_ORACLE_JSON, SYNTHETIC_ECDSA_SECRET, hex_to_array},
-        schnorr::Signature,
+    use crate::{
+        common::enums::{LighterDeployment, LighterEnvironment},
+        signing::{
+            curve::{ORDER, SCALAR_BYTES},
+            field::Fp5,
+            fixtures::{ECDSA_ORACLE_JSON, SYNTHETIC_ECDSA_SECRET, hex_to_array},
+            schnorr::Signature,
+        },
     };
 
     fn fixed_sk() -> PrivateKey {
@@ -378,9 +381,19 @@ mod tests {
     }
 
     #[rstest]
-    fn ecdsa_auth_token_matches_sdk() {
+    #[case(LighterDeployment::Lighter)]
+    #[case(LighterDeployment::Robinhood)]
+    fn ecdsa_auth_token_matches_sdk(#[case] deployment: LighterDeployment) {
         let vector: serde_json::Value = serde_json::from_str(ECDSA_ORACLE_JSON).unwrap();
-        let credential = Credential::new(5, SYNTHETIC_ECDSA_SECRET, 12_345).unwrap();
+        let credential = Credential::resolve_for_deployment(
+            Some(SYNTHETIC_ECDSA_SECRET.to_string()),
+            Some(12_345),
+            Some(5),
+            deployment,
+            LighterEnvironment::Mainnet,
+        )
+        .unwrap()
+        .unwrap();
         let deadline = 1_800_000_000;
         let token = build_auth_token_for_at(&credential, deadline - 60, deadline).unwrap();
 

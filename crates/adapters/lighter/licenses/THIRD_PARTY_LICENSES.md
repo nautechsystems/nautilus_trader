@@ -54,8 +54,11 @@ and oracle fixtures Lighter requires for L2 transaction signing.
     - `test_data/signing_ecdsa_oracle.json` and `test_data/signing_order_attributes_oracle.json`
       use the `lighter-sdk` 1.3.2 signer. The source distribution has SHA-256
       `a3bfe1435b4bd2f929f3f3e7551361bae8713b4ada03e64e8ee2ba6be6963b0a`.
-    - The derived address comes from a `lighter-go` test at revision
+    - The Core address in `test_data/signing_ecdsa_oracle.json` comes from a `lighter-go` test at revision
       `b1223ce99731ece71137cfaa21c210a8f38e31f0`.
+    - The credential and execution tests use the Core and Robinhood Chain addresses from
+      `signer/ecdsa_key_manager_test.go` in `lighter-go` v1.0.17 at revision
+      `b4939100eb9193381c6345f04fdbe5d17ac7803c` as expected values.
   - Attribution: contributors to `elliottech/lighter-go` and `elliottech/lighter-python`.
   - License: Apache License 2.0 for the public Go and Python SDK repositories.
   - Sources: <https://github.com/elliottech/lighter-go>,

@@ -8,6 +8,15 @@
    :member-order: bysource
 ```
 
+## Execution credentials
+
+`LighterExecutionClientConfig` accepts registered ECDSA and Schnorr API keys on Lighter Core and
+Robinhood Chain. Select the `deployment` and `environment` where you registered the account and key.
+See [account and API key setup](https://nautilustrader.io/docs/nightly/integrations/lighter/#account-and-api-key-setup)
+for slot selection and migration from Schnorr, and
+[ECDSA verification](https://nautilustrader.io/docs/nightly/integrations/lighter/#ecdsa-verification)
+for startup validation.
+
 ## Constants
 
 ```{eval-rst}

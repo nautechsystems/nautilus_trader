@@ -1302,6 +1302,7 @@ impl LighterHttpClient {
 
     /// Verifies that the venue registered the configured ECDSA key at its account and slot.
     ///
+    /// The client endpoint must match the credential's deployment and environment.
     /// Absent and Schnorr credentials require no metadata request.
     ///
     /// # Errors
@@ -1315,9 +1316,12 @@ impl LighterHttpClient {
             return Ok(());
         };
 
-        let Some(expected) = credential.ecdsa_address() else {
+        let Some(ecdsa) = credential.ecdsa_key() else {
             return Ok(());
         };
+
+        let deployment = ecdsa.deployment();
+        let expected = ecdsa.address();
 
         let account_index = credential.account_index();
         let api_key_index = credential.api_key_index();
@@ -1346,7 +1350,7 @@ impl LighterHttpClient {
                 .strip_prefix("0x")
                 .and_then(|address| hex::decode_array(address).ok())
                 == Some(expected),
-            "Lighter ECDSA API key address does not match the configured private key"
+            "Lighter ECDSA API key address does not match the configured private key for deployment {deployment}"
         );
         Ok(())
     }

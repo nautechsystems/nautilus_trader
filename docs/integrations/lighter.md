@@ -6,7 +6,7 @@ sequencing. The adapter supports both Lighter and its Robinhood Chain deployment
 
 The `nautilus-lighter` crate provides Rust data and execution clients, typed REST and WebSocket
 models, and native L2 signing. The adapter accepts ECDSA and Schnorr API keys on Lighter Core
-(the `Lighter` deployment) and requires Schnorr keys on Robinhood Chain.
+(the `Lighter` deployment) and Robinhood Chain.
 
 :::warning[Signing safety]
 Do not create NautilusTrader instances with Python `os.fork()` or the `multiprocessing` `fork` start
@@ -362,6 +362,7 @@ the adapter never infers deployment behavior from that ID.
 
 URL overrides for private gateways or local test fixtures affect only transport, preserving deployment
 signing, settlement currency, and attribution. They also preserve the selected credential namespace.
+Use REST and WebSocket URLs for the same deployment and environment as the credentials.
 Both configs default to mainnet; set `environment` explicitly for testnet.
 
 The data client appends `readonly=true` to its WebSocket URL. This query parameter does not prevent
@@ -418,13 +419,13 @@ Fund the account on the deployment you plan to use before registering an API key
 
   After a successful request, allow about a minute for the account to appear in the
   [account lookup](#find-the-account-index). If the request fails, check the lookup before retrying.
-  Once the account appears, [create an ECDSA key](#create-an-ecdsa-key-on-lighter-core). See
+  Once the account appears, [create an ECDSA key](#create-an-ecdsa-key). See
   [Lighter's faucet instructions](https://docs.lighter.xyz/developers/binary-options/deploy-tutorial#id-1.-install-and-configure).
 - **Robinhood Testnet.** Connect your wallet in the [Robinhood Testnet app](https://rhctestnet.lighter.xyz).
   If you need a funded test account, ask Lighter for the Robinhood Testnet funding steps through the
   channels in its [developer guide](https://docs.lighter.xyz/developers/readme). Once the account shows
   available test USDG, use the Robinhood Testnet REST URL for the [account lookup](#find-the-account-index)
-  and [create a Schnorr key](#create-a-schnorr-key) for that account.
+  and [create an ECDSA key](#create-an-ecdsa-key) for that account.
 
 A Core Testnet hard reset clears accounts, balances, and keys. After a reset, repeat funding, account
 lookup, and key registration. See
@@ -458,17 +459,23 @@ Check the [tester defaults](#examples) before running an example.
 
 ### Choose an API key type
 
-Use ECDSA for new Lighter Core keys. The adapter also accepts legacy Schnorr keys on Core and requires
-Schnorr on Robinhood Chain.
+Use ECDSA for new keys on Lighter Core and Robinhood Chain. The adapter also accepts legacy Schnorr
+keys on both deployments.
 
 :::warning
-Lighter announced Schnorr deprecation for January 15, 2027, on both deployments. Migrate existing
-Core keys to ECDSA before that date. Lighter offers ECDSA on Robinhood Chain, and Robinhood
-execution in NautilusTrader depends on Lighter accepting Schnorr until the adapter supports ECDSA
-there. See [Lighter's deprecation announcement](https://t.me/lighter_api_updates/220).
+Migrate Schnorr keys before January 15, 2027, the deprecation date for both deployments. Lighter
+leaves the cutoff time and time zone unspecified, along with how it will handle in-flight Schnorr
+transactions and whether it will accept existing Schnorr-signed API auth tokens after the cutoff.
+See [Lighter's deprecation announcement](https://t.me/lighter_api_updates/220).
 :::
 
-If you already have a supported key on your selected account, skip to [configuration](#configure-and-verify-the-key).
+Existing read-only tokens remain valid until their own expiry. A read-only token grants only `read.*`
+scopes for either one account or the master account and its subaccounts. Lighter leaves creation of
+new read-only tokens with Schnorr-signed auth after the cutoff unspecified. See
+[read-only authentication](https://docs.lighter.xyz/developers/integration-guides/api-keys#read-only-authentication).
+
+If your selected account already has a registered ECDSA key, skip to
+[configuration](#configure-and-verify-the-key).
 
 Use an unused API key index in `[4, 254]` when registering a key. Lighter reserves `[0, 3]` for its
 apps, and Robinhood also reserves `157`. To list occupied slots, use `api_key_index=255` in the
@@ -476,31 +483,39 @@ apps, and Robinhood also reserves `157`. To list occupied slots, use `api_key_in
 the previous key. See
 [Lighter API keys](https://docs.lighter.xyz/developers/integration-guides/api-keys).
 
-### Create an ECDSA key on Lighter Core
+### Create an ECDSA key
 
-On the selected account's API key page, choose **Generate API Key**. The Core app generates an ECDSA
-key by default. Approve registration with the account's L1 wallet. Save the generated L2 API private
-key and its slot index before closing the dialog. Lighter does not display the private key again.
+- **Web app**. Open the selected account's API key page and choose **Generate API Key**. The Core app
+  defaults to ECDSA. If the app offers a key type choice, select ECDSA. Approve registration with the
+  account's L1 wallet. Save the generated L2 API private key and its slot before closing the dialog.
+  Lighter does not display the private key again. Use the SDK if the app offers no ECDSA registration.
+- **Python SDK**. Use `lighter-sdk` 1.3.3 or later and follow the
+  [Python SDK example](https://docs.lighter.xyz/developers/integration-guides/ecdsa-api-keys#python-and-go).
+  Generate a key with `lighter.create_api_key()` and initialize `SignerClient` with that private key at
+  the chosen slot. Call `change_api_key()` with the new public key, the slot, and the account owner's L1
+  key. Use the REST URL and L2 signing chain ID for the selected
+  [deployment and environment](#deployments-and-environments).
+- **Smart-contract wallet or multisig**. Follow Lighter's
+  [on-chain registration procedure](https://docs.lighter.xyz/developers/integration-guides/ecdsa-api-keys#on-chain-smart-contract-wallets-multi-sig).
 
-For programmatic registration, follow Lighter's
-[Python SDK example](https://docs.lighter.xyz/developers/integration-guides/ecdsa-api-keys#python-and-go).
-Use `lighter-sdk` 1.3.2 or later. Generate a fresh key with `lighter.create_api_key()`, initialize
-`SignerClient` with that private key at the chosen slot, and call `change_api_key()` with the new
-public key, the slot, and the account owner's L1 key. Use the REST URL and L2 signing chain ID
-for the selected [deployment and environment](#deployments-and-environments).
-For a smart-contract wallet or multisig, use Lighter's
-[on-chain registration procedure](https://docs.lighter.xyz/developers/integration-guides/ecdsa-api-keys#on-chain-smart-contract-wallets-multi-sig).
+### Migrate a Schnorr key
+
+1. List the keys on each deployment and environment you use with `api_key_index=255` in the
+   [key lookup](#configure-and-verify-the-key). A `key_type` of `0` indicates Schnorr and `1` indicates
+   ECDSA. If a record omits `key_type`, verify the key locally before replacing it.
+1. Register a new ECDSA key at an unused index. Reapply any key restrictions to the new slot.
+   Lighter does not carry restrictions over from the old slot.
+1. Wait for `/apikeys` to return the new ECDSA address at that slot. Change the private key and API key
+   index together, then restart the client. The client fetches the nonce for the new slot at startup.
+1. Revoke the old key after all clients using it have switched. Follow
+   [Lighter's migration procedure](https://docs.lighter.xyz/developers/integration-guides/ecdsa-api-keys#switching-key-types).
 
 ### Create a Schnorr key
 
-On Robinhood Chain, choose **Generate API Key** on the selected account's API key page. Select Schnorr
-by turning off **ECDSA** when the app offers that option. Approve registration with the account's L1
-wallet. Save the 80-hex-digit L2 API private key and its slot index before closing the dialog. See
-[Robinhood API keys](https://docs.lighter.xyz/developers/robinhood-chain/overview#api-keys).
-
-To generate a Schnorr key programmatically on either deployment, follow the same SDK registration
-steps with `lighter.create_schnorr_api_key()` as the generator. The SDK selects the registration
-transaction type from the generated public key. See
+Before January 15, 2027, you can generate a legacy key where the web app offers the **ECDSA** toggle.
+Turn it off, approve registration with the account's L1 wallet, and save the API private key with 80 hex
+digits (40 bytes) and its slot. To generate a legacy key programmatically, use `lighter.create_schnorr_api_key()`.
+The SDK selects the registration transaction type from the generated public key. See
 [Lighter's key-type guidance](https://docs.lighter.xyz/developers/integration-guides/ecdsa-api-keys#using-the-sdks).
 
 ### Configure and verify the key
@@ -523,17 +538,17 @@ transaction type from the generated public key. See
      --data-urlencode "api_key_index=${LIGHTER_SETUP_API_KEY_INDEX}"
    ```
 
-Success returns `"code": 200` and a row with the selected indexes. For ECDSA, check that
-`key_type` is `1`. The `public_key` contains a
-[Lighter-derived address](https://docs.lighter.xyz/developers/integration-guides/ecdsa-api-keys#how-the-api-shows-ecdsa-keys).
-The lookup returns only public metadata. See [API credentials](#api-credentials) for the ECDSA
-startup check.
+The unauthenticated lookup returns public metadata. Success returns `"code": 200` and a row with the
+selected indexes.
 
-For Schnorr on Core or Robinhood Chain, `key_type` is `0` when present. Verify the key using Lighter's
-Python SDK. Initialize `SignerClient` with the
-selected REST URL, L2 signing chain ID, account index, and `api_private_keys={api_key_index: private_key}`
-using the same L2 API private key configured in Nautilus. Call `check_client()` locally. A return
-value of `None` confirms that the derived Schnorr public key matches `public_key` at the selected slot.
+- **ECDSA**. Check for `key_type: 1` and the expected `0x` address in `public_key`, ignoring the case of
+  its hex digits. Core uses `LIGHTER_L2_ECDSA_V1` and Robinhood Chain uses `LIGHTER_RH_ECDSA_V1` in both
+  environments. See [Lighter's address derivation](https://docs.lighter.xyz/developers/integration-guides/ecdsa-api-keys#how-the-api-shows-ecdsa-keys)
+  or use the [adapter's verification](#ecdsa-verification).
+- **Schnorr**. Check for `key_type: 0` when the field is present. In the Python SDK, initialize
+  `SignerClient` with the selected REST URL, L2 signing chain ID, account index, and
+  `api_private_keys={api_key_index: private_key}` using your configured L2 API key. Call `check_client()`
+  locally. A return value of `None` means the derived Schnorr public key matches `public_key` at that slot.
 
 :::warning
 Lighter API keys authorize trading, private account access, and some withdrawal operations. Store
@@ -2032,13 +2047,7 @@ Signing requires three credentials:
   Do not use `[0, 3]` or `255`. `255` is an `apikeys` query sentinel, not a signing key.
 - API private key: registered L2 API private key in hex, with or without a `0x` prefix. The adapter
   accepts secp256k1 ECDSA keys with 64 hex digits (32 bytes) and ECgFp5 Schnorr keys with 80 hex
-  digits (40 bytes) on Lighter Core mainnet and testnet. On Robinhood Chain it requires Schnorr keys.
-
-For ECDSA credentials, the execution client checks that `/apikeys` identifies the configured slot
-as ECDSA and returns the address derived from the local key. The check runs at startup, before
-authenticated reports requested while disconnected, and before standalone tools use the key.
-A missing or mismatched slot stops the operation before authentication. See the
-[Lighter ECDSA key guide](https://docs.lighter.xyz/developers/integration-guides/ecdsa-api-keys).
+  digits (40 bytes) on mainnet and testnet for both deployments.
 
 Config values take precedence. Missing fields or empty or whitespace-only private keys fall back to the
 environment variable for the selected `deployment` and `environment`.
@@ -2057,6 +2066,28 @@ books, trades, bars, and funding use public endpoints without credentials.
 The data config accepts credential fields for compatibility, but the client does not parse or use them.
 Malformed credentials do not prevent public data startup. The Rust `has_credentials()` methods on both configs
 and the data client check field presence, including environment fallback; they do not validate credentials.
+
+### ECDSA verification
+
+The execution client verifies that `/apikeys` lists the configured account and slot with `key_type: 1`
+and the address derived for the selected deployment. It checks at startup and before authenticated
+reports requested while disconnected. A missing or mismatched slot stops the operation before
+authentication. [Emergency account cleanup](#emergency-account-cleanup) and the Core-only integrator
+revocation and trade probe tools also verify the key before use.
+
+For direct Rust HTTP calls, use `Credential::resolve_for_deployment` to select the deployment and
+environment. Pass the corresponding REST URL to `LighterHttpClient::new`. The HTTP client defaults to
+a Core URL when you omit the URL. `Credential::new` and `Credential::resolve` use the Core address domain.
+Call `client.verify_ecdsa_api_key(Some(&credential)).await?` before creating an auth token or signing a
+transaction.
+
+### ECDSA signing format
+
+Transactions use EIP-191 over the raw 40-byte transaction hash, which includes the L2 signing chain
+ID. Auth tokens use EIP-191 over the ASCII `deadline:account_index:api_key_index` message.
+Both use compact 64-byte low-S `r || s` signatures without a recovery byte. Auth tokens encode the
+signature as hex without `0x`. See
+[Lighter's signing specification](https://docs.lighter.xyz/developers/integration-guides/ecdsa-api-keys#signing-without-the-sdk).
 
 ## Configuration
 
