@@ -384,7 +384,7 @@ axum = { version = "0.8.9", default-features = false, features = [
   "query",
   "ws",
 ] }
-criterion = { package = "codspeed-criterion-compat", version = "5.0.3", default-features = false, features = [
+criterion = { package = "codspeed-criterion-compat", version = "6.2.0", default-features = false, features = [
   "cargo_bench_support",
 ] }
 cucumber = "0.23.0"
@@ -408,7 +408,7 @@ pyo3-stub-gen = { path = "crates/pyo3-stubgen/src/metadata" }
 # Tools (for cargo install, used by Makefile and CI)
 # -----------------------------------------------------------------------------
 [workspace.metadata.tools]
-cargo-codspeed = "6.1.0"
+cargo-codspeed = "6.2.0"
 cbindgen = "0.29.4"
 flamegraph = "0.6.15"
 lychee = "0.24.2"

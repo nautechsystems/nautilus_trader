@@ -58,6 +58,7 @@ Released on TBD (UTC).
 - Improved test coverage for Hyperliquid compact `l2` depth-only stream recovery
 - Standardized the location of OKX algo order acknowledgment models
 - Upgraded `cargo-binstall` tool to v1.31.0
+- Upgraded `cargo-codspeed` tool to v6.2.0
 - Upgraded `cargo-nextest` tool to v0.9.154
 - Upgraded `cargo-vet` tool to v0.10.5
 - Upgraded `osv-scanner` tool to v2.8.1
@@ -69,6 +70,7 @@ Released on TBD (UTC).
 - Upgraded `shellcheck-py` pre-commit hook to v0.12.0.1
 - Upgraded `uv` pre-commit hook to v0.14.0
 - Upgraded `alloy` crate to v2.9.1
+- Upgraded `codspeed-criterion-compat` crate to v6.2.0
 - Upgraded `databento` crate to v0.66.0
 - Upgraded `libc` crate to v0.2.192
 - Upgraded `object_store` crate to v0.14.3

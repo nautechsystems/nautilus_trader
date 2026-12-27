@@ -656,17 +656,17 @@
       "published": "2026-05-28T19:07:33.005301Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "codspeed-criterion-compat-walltime@5.0.3": {
-      "published": "2026-10-14T08:59:58.614944Z",
-      "verified_at": "2026-10-19T22:11:10Z"
+    "codspeed-criterion-compat-walltime@6.2.0": {
+      "published": "2026-12-18T13:16:00.109569Z",
+      "verified_at": "2026-12-27T21:03:42Z"
     },
-    "codspeed-criterion-compat@5.0.3": {
-      "published": "2026-10-14T09:00:03.682696Z",
-      "verified_at": "2026-10-19T22:11:10Z"
+    "codspeed-criterion-compat@6.2.0": {
+      "published": "2026-12-18T13:16:16.038251Z",
+      "verified_at": "2026-12-27T21:03:42Z"
     },
-    "codspeed@5.0.3": {
-      "published": "2026-10-14T08:59:26.110331Z",
-      "verified_at": "2026-10-19T22:11:10Z"
+    "codspeed@6.2.0": {
+      "published": "2026-12-18T13:15:48.650216Z",
+      "verified_at": "2026-12-27T21:03:42Z"
     },
     "colorchoice@1.0.6": {
       "published": "2026-12-02T19:20:26.015183Z",
@@ -1843,10 +1843,6 @@
     "naive-timer@0.2.0": {
       "published": "2021-08-08T06:50:02.080021Z",
       "verified_at": "2026-09-13T06:09:27Z"
-    },
-    "nix@0.31.4": {
-      "published": "2026-11-17T00:20:01.322894Z",
-      "verified_at": "2026-11-21T23:02:06Z"
     },
     "nix@0.32.0": {
       "published": "2026-11-14T19:28:01.519938Z",

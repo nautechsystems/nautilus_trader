@@ -2984,6 +2984,13 @@ criteria = "safe-to-run"
 delta = "5.0.2 -> 5.0.3"
 notes = "Adds an RAII guard around existing benchmark start and stop hooks. No new filesystem, process, network, credential, or unsafe behavior."
 
+[[audits.codspeed]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-run"
+delta = "5.0.3 -> 6.2.0"
+importable = false
+notes = "Adds process isolation, which re-executes the current benchmark binary with its own arguments and an environment filter, plus round timestamps and URI path normalization. Bundled C sources are unchanged. The optional telemetry feature and its OpenTelemetry exporter are disabled and were not reviewed."
+
 [[audits.codspeed-criterion-compat]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-run"
@@ -2996,6 +3003,13 @@ criteria = "safe-to-run"
 delta = "5.0.2 -> 5.0.3"
 notes = "Published changes only synchronize package and exact CodSpeed dependency versions. Runtime source and build script are unchanged."
 
+[[audits.codspeed-criterion-compat]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-run"
+delta = "5.0.3 -> 6.2.0"
+importable = false
+notes = "Runs each benchmark through the CodSpeed process isolation layer and removes a duplicate iter_batched setup call. The telemetry feature is disabled. No new unsafe code."
+
 [[audits.codspeed-criterion-compat-walltime]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-run"
@@ -3007,6 +3021,12 @@ who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-run"
 delta = "5.0.2 -> 5.0.3"
 notes = "Uses the CodSpeed marker guard for ordinary benchmarks and adds markers around synchronous and asynchronous manual rounds. No new unsafe code or ambient capabilities."
+
+[[audits.codspeed-criterion-compat-walltime]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-run"
+delta = "5.0.3 -> 6.2.0"
+notes = "Initializes the instrument hooks before the batched timing loops start. No new unsafe code or ambient capabilities."
 
 [[audits.combine]]
 who = "Nautech Systems <info@nautechsystems.io>"
