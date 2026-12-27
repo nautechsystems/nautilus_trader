@@ -518,9 +518,11 @@ Keep the client alive until the operation resolves: pending requests are held in
 Unresolved-outcome errors include the idempotency key and any known transaction ID for diagnosis.
 
 :::warning
-Signed batches have a **600-second deadline**. If an unaccepted request expires, retrying cannot
+Signed session-key batches have a **600-second deadline**. If an unaccepted request expires, retrying cannot
 create a fresh batch, and the client remains blocked. Reconcile the registry and Relayer outcome
 before creating a new client. The same reconciliation is required after a process restart.
+In both cases, also [reconcile outstanding batches](#reconcile-before-retrying) from other submitters: a new
+change can sign the same nonce. Position client batches have a longer default deadline of 1,800 seconds.
 :::
 
 ### Configure session trading
@@ -762,8 +764,9 @@ execute.
 :::warning
 Do not restart and blindly retry an unknown submission. A process restart clears local submission state but
 does not cancel a signed transaction. Use a single submitting process per wallet. Coordination does not extend
-across processes, external wallet tools, or `PolymarketSessionKeyClient`. Avoid overlapping session-key changes with
-unresolved position operations: both can sign the same nonce, and at most one of those batches can execute.
+across processes, external wallet tools, or `PolymarketSessionKeyClient`. Do not start a session-key change or a
+position operation while a batch signed for the other can still execute: both can sign the same nonce, and at most
+one of those batches can execute.
 :::
 
 ### Recover an unknown submission
@@ -789,12 +792,20 @@ retained record, preventing safe recovery without further evidence.
 #### Reconcile before retrying
 
 1. **Stop submissions.** Include other processes and external wallet tools using the wallet.
+1. **Reconcile outstanding batches for the wallet across all submitters before resuming operations.** Stopping a
+   submitter, such as a separate session-key process, does not cancel a batch it already signed. If that batch uses the
+   wallet's next nonce, a new position operation can sign a competing batch even after the original operation executed.
+   Resume only after confirming from finalized state that each batch executed or can no longer execute. The session-key
+   client does not log its batches. If a [session-key change](#recover-an-interrupted-operation) did not confirm, its
+   batch can no longer execute once a finalized block timestamp is more than 600 seconds after submissions stopped,
+   provided the contract [enforces the signed deadline](#expiry-checks).
 1. **Establish whether the operation executed.** Find the submission record and any Relayer
    transaction ID. Match the intended wallet, target, and calldata against finalized on-chain
    transaction receipts and effects. A successful HTTP response, a Relayer failure, or an advanced
    nonce alone does not establish whether the intended operation executed. If it executed, do not
    repeat it; once the finalized nonce is also above the reserved nonce, the batch can no longer execute and a restart
-   safely unblocks the wallet. Before any restart, resolve any other submission or session-key change in the process.
+   unblocks the wallet. Before any restart, resolve any other submission or session-key change in the process, for any
+   wallet, because a restart clears their state.
 1. **Keep the wallet blocked while execution remains unknown.** To reconcile by expiry, perform all
    the [expiry checks](#expiry-checks) below. If the nonce advanced, inspect the transaction that
    consumed it instead of assuming failure.
