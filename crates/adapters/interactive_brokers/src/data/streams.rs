@@ -3240,6 +3240,51 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::bid(true)]
+    #[case::ask(false)]
+    fn test_zero_price_size_clears_quote_side(#[case] bid: bool) {
+        let mut cache = QuoteCache::new();
+        let mut update = |is_bid, price, size| {
+            let tick = TickPriceSize {
+                price_tick_type: if is_bid { TickType::Bid } else { TickType::Ask },
+                price,
+                attributes: TickAttribute::default(),
+                size_tick_type: if is_bid {
+                    TickType::BidSize
+                } else {
+                    TickType::AskSize
+                },
+                size,
+            };
+            super::update_quote_from_price_size_tick(
+                &mut cache,
+                instrument_id(),
+                &tick,
+                IbPriceConverter::new(2),
+                0,
+                UnixNanos::new(1),
+                UnixNanos::new(1),
+            )
+        };
+
+        assert!(update(true, -2.0, 7.0).is_none());
+        assert!(update(false, 2.0, 9.0).is_some());
+        assert!(update(bid, 0.0, 0.0).is_none());
+        let other_price = if bid { 3.0 } else { -3.0 };
+        assert!(update(!bid, other_price, 8.0).is_none());
+
+        // Zero with positive size is a valid spread price
+        let quote = update(bid, 0.0, 4.0).unwrap();
+        if bid {
+            assert_eq!(quote.bid_price, Price::from("0.00"));
+            assert_eq!(quote.bid_size, Quantity::from("4"));
+        } else {
+            assert_eq!(quote.ask_price, Price::from("0.00"));
+            assert_eq!(quote.ask_size, Quantity::from("4"));
+        }
+    }
+
     #[tokio::test]
     async fn test_quote_sentinel_clears_side_and_suppresses_emission() {
         let instrument_id = instrument_id();

@@ -27,14 +27,15 @@ use nautilus_model::{
 
 use super::{convert::IbPriceConverter, parse::is_representable_size};
 
-/// IB publishes price -1 when a side has no quote; a zero or negative price
-/// with genuine size is a legitimate value for spreads. The paired zero-size
-/// sentinel is handled by the size updates, which clear the side.
-// IB sends -1 without a size for a side that has no quote; -1 with a size is a real
-// price, such as a spread's bid
+/// IB sends -1 without positive size for a missing price. A spread can trade at -1.
 pub(crate) fn is_sentinel_price(price: f64, size: Option<f64>) -> bool {
     !price.is_finite()
         || ((price + 1.0).abs() < f64::EPSILON && !size.is_some_and(|size| size > 0.0))
+}
+
+// A combined quote tick can clear a side before a separate size update arrives
+fn is_missing_quote(prices: IbPriceConverter, price: f64, size: Option<f64>) -> bool {
+    (price == 0.0 && size == Some(0.0)) || prices.is_sentinel(price, size)
 }
 
 fn checked_quantity(size: f64, precision: u8) -> Option<Quantity> {
@@ -116,7 +117,7 @@ impl QuoteCache {
         ts_event: UnixNanos,
         ts_init: UnixNanos,
     ) -> Option<QuoteTick> {
-        if prices.is_sentinel(price, size) {
+        if is_missing_quote(prices, price, size) {
             if let Some(cached) = self.quotes.get_mut(&instrument_id) {
                 cached.bid_price = None;
                 cached.bid_size = None;
@@ -153,7 +154,7 @@ impl QuoteCache {
         ts_event: UnixNanos,
         ts_init: UnixNanos,
     ) -> Option<QuoteTick> {
-        if prices.is_sentinel(price, size) {
+        if is_missing_quote(prices, price, size) {
             if let Some(cached) = self.quotes.get_mut(&instrument_id) {
                 cached.ask_price = None;
                 cached.ask_size = None;
