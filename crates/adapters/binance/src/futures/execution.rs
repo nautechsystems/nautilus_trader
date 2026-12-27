@@ -5122,7 +5122,7 @@ struct OpenOrderStatusReport {
     clippy::too_many_arguments,
     reason = "the converter receives one cohesive set of report conversion inputs"
 )]
-fn create_algo_order_status_report(
+pub(crate) fn create_algo_order_status_report(
     result: &BinanceFuturesAlgoOrderQueryResult,
     account_id: AccountId,
     instrument_id: InstrumentId,

@@ -22,17 +22,20 @@
 
 use std::{sync::Arc, time::Duration};
 
+use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use dashmap::DashMap;
+use futures_util::future::join_all;
 #[cfg(test)]
 use nautilus_core::string::secret::REDACTED;
-use nautilus_core::string::secret::SecretString;
+use nautilus_core::{UnixNanos, string::secret::SecretString};
 use nautilus_live::{
     SocketControlFactory,
     task::{TaskJoinOutcome, TaskSlot, finish_task},
 };
 use nautilus_model::{
-    identifiers::{InstrumentId, PositionId},
+    enums::OrderType,
+    identifiers::{ClientOrderId, InstrumentId},
     instruments::Instrument,
     reports::OrderStatusReport,
 };
@@ -49,14 +52,24 @@ use super::{
 };
 use crate::{
     common::{
-        consts::BINANCE_WS_HEARTBEAT_SECS,
+        consts::{
+            BINANCE_NAUTILUS_FUTURES_BROKER_ID, BINANCE_NO_SUCH_ORDER_CODE,
+            BINANCE_WS_HEARTBEAT_SECS,
+        },
+        dispatch::OrderUpdate,
+        encoder::encode_broker_id,
         enums::{BinanceEnvironment, BinanceProductType},
-        symbol::format_instrument_id,
+        symbol::{format_binance_symbol, format_instrument_id},
         urls::get_futures_user_stream_url,
     },
     futures::{
         conversions::with_reduce_only_limit,
-        http::{client::BinanceFuturesHttpClient, query::BinanceOpenOrdersParamsBuilder},
+        execution::create_algo_order_status_report,
+        http::{
+            client::{BinanceFuturesHttpClient, is_algo_order_type},
+            error::BinanceFuturesHttpError,
+            query::{BinanceOpenOrdersParamsBuilder, BinanceOrderQueryParamsBuilder},
+        },
     },
 };
 
@@ -65,6 +78,12 @@ const RECOVERY_RETRY_INITIAL_MS: u64 = 1_000;
 
 /// Upper bound on the recovery retry backoff.
 const RECOVERY_RETRY_MAX_MS: u64 = 30_000;
+
+/// Queries for an order the old stream closed, until REST shows it closed too.
+const CLOSED_ORDER_QUERY_ATTEMPTS: u32 = 3;
+
+/// Delay between those queries, in milliseconds.
+const CLOSED_ORDER_QUERY_DELAY_MS: u64 = 500;
 
 /// Parameters needed to construct a fresh user data WebSocket client.
 #[derive(Clone)]
@@ -213,12 +232,11 @@ where
 
     close_recovery_listen_key(ctx).await?;
 
-    // Create the new listenKey and emit the REST snapshot first, using only
-    // the HTTP client. The old stream is still live during this window, so
-    // its events continue to flow through the old dispatcher. If the
-    // snapshot fails we bail out before touching ws_client / ws_task, so
-    // recover_with_retry can retry cleanly without orphaning a connected
-    // socket that has no dispatcher attached.
+    // Connect the replacement stream before querying, so a fill lands in the
+    // snapshot, in the buffered stream, or in both, but never in neither. The
+    // old stream keeps dispatching during this window. If the snapshot fails
+    // we bail out before touching ws_client / ws_task and drop the new socket,
+    // so recover_with_retry can retry cleanly.
     let response = ctx
         .http_client
         .create_listen_key()
@@ -227,11 +245,11 @@ where
     let new_listen_key = response.into_listen_key();
     *ctx.recovery_listen_key.write() = Some(new_listen_key.clone());
 
-    emit_open_order_reports(ctx).await?;
-
     let new_ws =
         build_and_connect_user_stream(&ctx.ws_build_params, new_listen_key.expose_secret()).await?;
     let new_stream = new_ws.stream();
+
+    let snapshot = request_open_order_snapshot(ctx).await?;
 
     let old_ws = ctx.ws_client.lock().take();
     if let Some(mut old_ws) = old_ws {
@@ -261,6 +279,10 @@ where
             }
         }
     }
+
+    // Emit before dispatching the replacement stream, so its events follow the reports
+    let missing = request_missing_order_reports(ctx, &snapshot).await;
+    emit_recovered_reports(ctx, snapshot, missing);
 
     let mut new_task = TaskSlot::new();
     new_task
@@ -297,21 +319,44 @@ async fn close_recovery_listen_key(ctx: &RecoveryCtx) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Emits `OrderStatusReport`s for every open order and open algo order on the
-/// venue so the engine can repair any order state missed during the rotation
-/// window. Uses the Arc-backed HTTP instruments cache for precision lookups,
-/// which does not require `&self` access.
-///
-/// This does not cover orders that filled or canceled during the rotation
-/// gap, because `query_open_orders` returns open orders only. The engine's
-/// periodic open-order reconciliation is expected to repair that state.
+/// Tracked order state just before the open orders were queried.
+struct TrackedOrder {
+    instrument_id: InstrumentId,
+    order_type: OrderType,
+    update: Option<OrderUpdate>,
+}
+
+/// Open orders at the venue, with the orders tracked just before they were queried.
+struct OpenOrderSnapshot {
+    tracked: AHashMap<ClientOrderId, TrackedOrder>,
+    reports: Vec<OrderStatusReport>,
+}
+
+/// Requests `OrderStatusReport`s for every open order and open algo order on
+/// the venue. Uses the Arc-backed HTTP instruments cache for precision
+/// lookups, which does not require `&self` access.
 ///
 /// # Errors
 ///
 /// Returns an error if both REST queries fail or a returned open order cannot
 /// be resolved, so `recover_with_retry` schedules another attempt instead of
 /// silently leaving the gap unrepaired.
-async fn emit_open_order_reports(ctx: &RecoveryCtx) -> anyhow::Result<()> {
+async fn request_open_order_snapshot(ctx: &RecoveryCtx) -> anyhow::Result<OpenOrderSnapshot> {
+    // Snapshot before querying so an order submitted meanwhile is not taken as gone
+    let state = &ctx.dispatch_ctx.dispatch_state;
+    let tracked = state
+        .order_identities
+        .iter()
+        .map(|entry| {
+            let order = TrackedOrder {
+                instrument_id: entry.instrument_id,
+                order_type: entry.order_type,
+                update: state.current_order_update(entry.key()),
+            };
+            (*entry.key(), order)
+        })
+        .collect();
+
     let params = BinanceOpenOrdersParamsBuilder::default()
         .build()
         .map_err(|e| anyhow::anyhow!("{e}"))
@@ -321,23 +366,8 @@ async fn emit_open_order_reports(ctx: &RecoveryCtx) -> anyhow::Result<()> {
     let algo_orders_result = ctx.http_client.query_open_algo_orders(None).await;
 
     let ts_init = ctx.dispatch_ctx.clock.get_time_ns();
-    let instruments = ctx.http_client.instruments_cache();
     let product_type = ctx.dispatch_ctx.product_type;
-    let precision_for_symbol = |symbol: &ustr::Ustr| {
-        let id = format_instrument_id(symbol, product_type);
-        ctx.http_client.instrument_reconciliation(&id).map_or_else(
-            || resolve_precision(&instruments, symbol, product_type),
-            |instrument| {
-                Ok((
-                    id,
-                    instrument.price_precision(),
-                    instrument.size_precision(),
-                ))
-            },
-        )
-    };
-
-    let mut emitted = 0_usize;
+    let mut reports = Vec::new();
 
     let open_ok = match open_orders_result {
         Ok(orders) => {
@@ -345,7 +375,7 @@ async fn emit_open_order_reports(ctx: &RecoveryCtx) -> anyhow::Result<()> {
                 let symbol_ustr = order.symbol;
 
                 let (instrument_id, price_precision, size_precision) =
-                    precision_for_symbol(&symbol_ustr).with_context(|| {
+                    precision_for_symbol(ctx, &symbol_ustr).with_context(|| {
                         format!(
                             "failed to resolve open order {} during recovery reconcile",
                             order.symbol
@@ -373,8 +403,7 @@ async fn emit_open_order_reports(ctx: &RecoveryCtx) -> anyhow::Result<()> {
                             order.reduce_only == Some(true),
                             order.position_side,
                         );
-                        emit_order_report(ctx, report, venue_position_id);
-                        emitted += 1;
+                        reports.push(with_venue_position_id(report, venue_position_id));
                     }
                     Err(e) => {
                         log::warn!(
@@ -398,7 +427,7 @@ async fn emit_open_order_reports(ctx: &RecoveryCtx) -> anyhow::Result<()> {
                 let symbol_ustr = algo_order.symbol;
 
                 let (instrument_id, price_precision, size_precision) =
-                    precision_for_symbol(&symbol_ustr).with_context(|| {
+                    precision_for_symbol(ctx, &symbol_ustr).with_context(|| {
                         format!(
                             "failed to resolve open algo order {} during recovery reconcile",
                             algo_order.symbol
@@ -419,8 +448,7 @@ async fn emit_open_order_reports(ctx: &RecoveryCtx) -> anyhow::Result<()> {
                     ts_init,
                 ) {
                     Ok(report) => {
-                        emit_order_report(ctx, report, venue_position_id);
-                        emitted += 1;
+                        reports.push(with_venue_position_id(report, venue_position_id));
                     }
                     Err(e) => {
                         log::warn!(
@@ -442,30 +470,212 @@ async fn emit_open_order_reports(ctx: &RecoveryCtx) -> anyhow::Result<()> {
         anyhow::bail!("recovery reconcile failed: both REST queries returned errors");
     }
 
-    log::info!("Recovery reconcile emitted {emitted} OrderStatusReport(s)");
-    Ok(())
+    Ok(OpenOrderSnapshot { tracked, reports })
 }
 
-fn emit_order_report(
+/// Requests a report for each tracked order missing from the open lists (filled
+/// or canceled during the gap), since the open lists cannot show them. Orders
+/// closed by the old stream since the snapshot are queried too, since that
+/// stream does not repeat the trades lost in the gap.
+///
+/// A failed query is logged rather than returned, so it does not rerun the
+/// whole recovery.
+async fn request_missing_order_reports(
     ctx: &RecoveryCtx,
-    report: OrderStatusReport,
-    venue_position_id: Option<PositionId>,
-) {
-    if let Some(client_order_id) = report.client_order_id
-        && ctx
-            .dispatch_ctx
-            .dispatch_state
-            .order_identities
-            .contains_key(&client_order_id)
-    {
-        ctx.dispatch_ctx
-            .dispatch_state
-            .insert_accepted(client_order_id);
+    snapshot: &OpenOrderSnapshot,
+) -> Vec<OrderStatusReport> {
+    let ts_init = ctx.dispatch_ctx.clock.get_time_ns();
+    let identities = &ctx.dispatch_ctx.dispatch_state.order_identities;
+    let listed: AHashSet<ClientOrderId> = snapshot
+        .reports
+        .iter()
+        .filter_map(|report| report.client_order_id)
+        .collect();
+
+    let queries = snapshot
+        .tracked
+        .iter()
+        .filter(|(id, _)| !listed.contains(*id) || !identities.contains_key(*id))
+        .map(|(&client_order_id, order)| async move {
+            let mut result = query_order_report(ctx, client_order_id, order, ts_init).await;
+
+            if !identities.contains_key(&client_order_id) {
+                for _ in 1..CLOSED_ORDER_QUERY_ATTEMPTS {
+                    if is_closed_report(&result) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(CLOSED_ORDER_QUERY_DELAY_MS)).await;
+                    result = query_order_report(ctx, client_order_id, order, ts_init).await;
+                }
+
+                if !is_closed_report(&result) {
+                    log::warn!(
+                        "Venue did not report closed order {client_order_id} as closed during recovery reconcile, fills may be missing"
+                    );
+                }
+            }
+
+            match result {
+                Ok(None) => {
+                    log::debug!("Order {client_order_id} not found during recovery reconcile");
+                    None
+                }
+                Ok(report) => report,
+                Err(e) => {
+                    log::error!(
+                        "Failed to query order {client_order_id} during recovery reconcile, state may be stale: {e:#}"
+                    );
+                    None
+                }
+            }
+        });
+
+    join_all(queries).await.into_iter().flatten().collect()
+}
+
+fn is_closed_report(result: &anyhow::Result<Option<OrderStatusReport>>) -> bool {
+    matches!(result, Ok(Some(report)) if report.order_status.is_closed())
+}
+
+/// Queries one tracked order by client order ID. Returns `None` when the venue
+/// does not know it, e.g. a submit still in flight.
+async fn query_order_report(
+    ctx: &RecoveryCtx,
+    client_order_id: ClientOrderId,
+    order: &TrackedOrder,
+    ts_init: UnixNanos,
+) -> anyhow::Result<Option<OrderStatusReport>> {
+    let dispatch = &ctx.dispatch_ctx;
+    let instrument_id = order.instrument_id;
+    let symbol = ustr::Ustr::from(&format_binance_symbol(&instrument_id));
+    let (_, price_precision, size_precision) = precision_for_symbol(ctx, &symbol)?;
+
+    if is_algo_order_type(order.order_type) {
+        let result = ctx
+            .http_client
+            .query_algo_order_with_history(instrument_id, Some(client_order_id), None)
+            .await?;
+        return result
+            .map(|result| {
+                create_algo_order_status_report(
+                    &result,
+                    dispatch.account_id,
+                    instrument_id,
+                    price_precision,
+                    size_precision,
+                    dispatch.treat_expired_as_canceled,
+                    dispatch.use_position_ids,
+                    ts_init,
+                )
+            })
+            .transpose();
     }
 
-    ctx.dispatch_ctx
-        .emitter
-        .send_order_status_report(with_venue_position_id(report, venue_position_id));
+    let params = BinanceOrderQueryParamsBuilder::default()
+        .symbol(symbol.as_str())
+        .orig_client_order_id(encode_broker_id(
+            &client_order_id,
+            BINANCE_NAUTILUS_FUTURES_BROKER_ID,
+        ))
+        .build()
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    let order = match ctx.http_client.query_order(&params).await {
+        Ok(order) => order,
+        Err(BinanceFuturesHttpError::BinanceError {
+            code: BINANCE_NO_SUCH_ORDER_CODE,
+            ..
+        }) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let venue_position_id = make_venue_position_id(
+        dispatch.use_position_ids,
+        instrument_id,
+        order.position_side,
+    )?;
+    let report = order.to_order_status_report(
+        dispatch.account_id,
+        instrument_id,
+        price_precision,
+        size_precision,
+        dispatch.treat_expired_as_canceled,
+        ts_init,
+    )?;
+    let report = with_reduce_only_limit(
+        report,
+        dispatch.product_type,
+        order.reduce_only == Some(true),
+        order.position_side,
+    );
+    Ok(Some(with_venue_position_id(report, venue_position_id)))
+}
+
+/// Emits recovered reports in venue time order and stops tracking closed orders.
+fn emit_recovered_reports(
+    ctx: &RecoveryCtx,
+    snapshot: OpenOrderSnapshot,
+    missing: Vec<OrderStatusReport>,
+) {
+    let state = &ctx.dispatch_ctx.dispatch_state;
+    let mut reports = snapshot.reports;
+    reports.extend(missing);
+    reports.sort_by_key(|report| (report.ts_last, report.ts_accepted, report.venue_order_id));
+    let mut emitted = 0_usize;
+
+    for mut report in reports {
+        if let Some(client_order_id) = report.client_order_id {
+            if state.order_identities.contains_key(&client_order_id) {
+                state.insert_accepted(client_order_id);
+            } else if snapshot.tracked.contains_key(&client_order_id)
+                && !report.order_status.is_closed()
+            {
+                log::debug!("Skipping stale recovery report for closed order {client_order_id}");
+                continue;
+            }
+
+            if report.order_status.is_closed() {
+                state.cleanup_terminal_with_venue_order(
+                    client_order_id,
+                    report.instrument_id,
+                    report.venue_order_id,
+                );
+                ctx.dispatch_ctx.triggered_algo_ids.remove(&client_order_id);
+            } else if let Some(order) = snapshot.tracked.get(&client_order_id)
+                && let Some(update) = state.current_order_update(&client_order_id)
+                && order.update != Some(update)
+                && update.quantity >= report.filled_qty
+            {
+                // Keep an amendment confirmed after the snapshot, the report may predate it
+                report.quantity = update.quantity;
+                report.price = report.price.map(|_| update.price);
+                report.trigger_price = update.trigger_price.or(report.trigger_price);
+            }
+        }
+
+        state.record_recovered_fill(&report);
+        ctx.dispatch_ctx.emitter.send_order_status_report(report);
+        emitted += 1;
+    }
+
+    log::info!("Recovery reconcile emitted {emitted} OrderStatusReport(s)");
+}
+
+fn precision_for_symbol(
+    ctx: &RecoveryCtx,
+    symbol: &ustr::Ustr,
+) -> anyhow::Result<(InstrumentId, u8, u8)> {
+    let product_type = ctx.dispatch_ctx.product_type;
+    let id = format_instrument_id(symbol, product_type);
+    ctx.http_client.instrument_reconciliation(&id).map_or_else(
+        || resolve_precision(&ctx.http_client.instruments_cache(), symbol, product_type),
+        |instrument| {
+            Ok((
+                id,
+                instrument.price_precision(),
+                instrument.size_precision(),
+            ))
+        },
+    )
 }
 
 fn resolve_precision(
@@ -491,8 +701,10 @@ fn resolve_precision(
 #[cfg(test)]
 mod tests {
     use std::{
+        cell::RefCell,
+        rc::Rc,
         str::FromStr,
-        sync::atomic::{AtomicUsize, Ordering},
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
     use axum::{
@@ -506,20 +718,28 @@ mod tests {
         routing::{get, post},
     };
     use nautilus_common::{
-        cache::fifo::FifoCache,
+        cache::{Cache, fifo::FifoCache},
+        clock::VirtualClock,
         messages::{ExecutionEvent, ExecutionReport},
+        testing::wait_until_async,
     };
     use nautilus_core::{AtomicSet, time::get_atomic_clock_realtime};
+    use nautilus_execution::engine::ExecutionEngine;
     use nautilus_live::ExecutionEventEmitter;
     use nautilus_model::{
-        enums::{AccountType, OrderSide, OrderType},
-        identifiers::{AccountId, ClientOrderId, InstrumentId, PositionId, StrategyId, TraderId},
+        accounts::MarginAccount,
+        enums::{AccountType, OrderSide, OrderStatus, OrderType},
+        events::account::stubs::margin_account_state,
+        identifiers::{
+            AccountId, ClientOrderId, InstrumentId, PositionId, StrategyId, TraderId, VenueOrderId,
+        },
         instruments::stubs::crypto_perpetual_ethusdt,
+        orders::{Order, OrderTestBuilder, stubs::TestOrderEventStubs},
         types::{Currency, Price, Quantity},
     };
     use rstest::rstest;
     use rust_decimal::Decimal;
-    use serde_json::json;
+    use serde_json::{Value, json};
     use tokio::task::JoinHandle;
     use ustr::Ustr;
 
@@ -530,10 +750,13 @@ mod tests {
             dispatch::{OrderIdentity, WsDispatchState},
             enums::{BinanceContractStatus, BinanceTradingStatus},
         },
-        futures::http::{
-            client::BinanceFuturesInstrument,
-            error::BinanceFuturesHttpError,
-            models::{BinanceFuturesCoinSymbol, BinanceFuturesUsdSymbol},
+        futures::{
+            http::{
+                client::BinanceFuturesInstrument,
+                error::BinanceFuturesHttpError,
+                models::{BinanceFuturesCoinSymbol, BinanceFuturesUsdSymbol},
+            },
+            websocket::streams::dispatch::dispatch_user_stream_message,
         },
     };
 
@@ -1001,7 +1224,7 @@ mod tests {
         let (base_url, server_task) = start_recovery_server(mode).await;
         let (context, mut event_rx) = recovery_context(base_url);
 
-        let error = emit_open_order_reports(&context).await.unwrap_err();
+        let error = request_open_order_snapshot(&context).await.err().unwrap();
         let event = event_rx.try_recv();
         server_task.abort();
 
@@ -1068,7 +1291,9 @@ mod tests {
             },
         );
 
-        emit_open_order_reports(&context).await.unwrap();
+        let snapshot = request_open_order_snapshot(&context).await.unwrap();
+        let missing = request_missing_order_reports(&context, &snapshot).await;
+        emit_recovered_reports(&context, snapshot, missing);
         let event = event_rx.try_recv().unwrap();
         server_task.abort();
 
@@ -1098,12 +1323,888 @@ mod tests {
             start_recovery_server(RecoveryServerMode::FailedQueries).await;
         let (context, _event_rx) = recovery_context(base_url);
 
-        let error = emit_open_order_reports(&context).await.unwrap_err();
+        let error = request_open_order_snapshot(&context).await.err().unwrap();
         server_task.abort();
 
         assert_eq!(
             error.to_string(),
             "recovery reconcile failed: both REST queries returned errors"
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_recovery_reconcile_queries_tracked_orders_missing_from_open_lists(
+        #[values(false, true)] open_orders_fail: bool,
+    ) {
+        let filled_id = ClientOrderId::from("O-FILLED");
+        let filled_venue_id = encode_broker_id(&filled_id, BINANCE_NAUTILUS_FUTURES_BROKER_ID);
+        let order = move |uri: Uri| {
+            let filled_venue_id = filled_venue_id.clone();
+            async move {
+                let query = uri.query().unwrap_or_default();
+                if !query.contains(&format!("origClientOrderId={filled_venue_id}")) {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"code": -2013, "msg": "Order does not exist."})),
+                    )
+                        .into_response();
+                }
+                Json(json!({
+                    "symbol": "ETHUSDT",
+                    "orderId": 7,
+                    "clientOrderId": filled_venue_id,
+                    "origQty": "1",
+                    "executedQty": "1",
+                    "avgPrice": "1",
+                    "price": "1",
+                    "status": "FILLED",
+                    "timeInForce": "GTC",
+                    "type": "LIMIT",
+                    "side": "BUY",
+                    "positionSide": "BOTH",
+                    "reduceOnly": true
+                }))
+                .into_response()
+            }
+        };
+        let app = Router::new()
+            .route(
+                "/fapi/v1/openOrders",
+                get(move || async move {
+                    if open_orders_fail {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"code": -1, "msg": "test query failure"})),
+                        )
+                            .into_response();
+                    }
+                    Json(json!([])).into_response()
+                }),
+            )
+            .route("/fapi/v1/openAlgoOrders", get(|| async { Json(json!([])) }))
+            .route("/fapi/v1/order", get(order));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (context, mut event_rx) = recovery_context(format!("http://{address}"));
+
+        let instrument_id = InstrumentId::from("ETHUSDT-PERP.BINANCE");
+        let mut definition = crypto_perpetual_ethusdt();
+        definition.id = instrument_id;
+        context
+            .http_client
+            .cache_reconciliation_instrument(definition.into());
+        // One order filled during the gap, one submit the venue has not seen yet
+        for client_order_id in [filled_id, ClientOrderId::from("O-INFLIGHT")] {
+            context.dispatch_ctx.dispatch_state.order_identities.insert(
+                client_order_id,
+                OrderIdentity {
+                    instrument_id,
+                    strategy_id: StrategyId::from("RECOVERY-001"),
+                    order_side: OrderSide::Buy,
+                    order_type: OrderType::Limit,
+                    price: None,
+                    quantity: Quantity::from(1),
+                    is_quote_quantity: false,
+                    venue_position_id: None,
+                },
+            );
+        }
+
+        let snapshot = request_open_order_snapshot(&context).await.unwrap();
+        let missing = request_missing_order_reports(&context, &snapshot).await;
+        emit_recovered_reports(&context, snapshot, missing);
+        let event = event_rx.try_recv().unwrap();
+        let extra = event_rx.try_recv();
+        server_task.abort();
+
+        let ExecutionEvent::Report(ExecutionReport::Order(report)) = event else {
+            panic!("Expected recovery order status report, was {event:?}");
+        };
+        assert_eq!(report.client_order_id, Some(filled_id));
+        assert_eq!(report.order_status, OrderStatus::Filled);
+        assert_eq!(report.filled_qty, report.quantity);
+        assert!(report.reduce_only);
+        assert!(extra.is_err(), "unexpected extra event: {extra:?}");
+    }
+
+    /// Mock venue whose order state can change when the replacement stream subscribes.
+    struct GapVenue {
+        open_at_connect: Value,
+        open: Value,
+        orders: Vec<Value>,
+        /// Answers to the first order queries, null for an unknown order.
+        stale_orders: Vec<Value>,
+        algo_orders: Vec<Value>,
+        stream: Vec<Value>,
+        connected: AtomicBool,
+        open_queried: AtomicBool,
+        order_queries: AtomicUsize,
+    }
+
+    impl Default for GapVenue {
+        fn default() -> Self {
+            Self {
+                open_at_connect: json!([]),
+                open: json!([]),
+                orders: Vec::new(),
+                stale_orders: Vec::new(),
+                algo_orders: Vec::new(),
+                stream: Vec::new(),
+                connected: AtomicBool::new(false),
+                open_queried: AtomicBool::new(false),
+                order_queries: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    async fn gap_venue_get(State(venue): State<Arc<GapVenue>>, uri: Uri) -> Response {
+        let query = uri.query().unwrap_or_default();
+        let find = |orders: &[Value], keys: [(&str, &str); 2]| {
+            orders
+                .iter()
+                .find(|order| {
+                    keys.iter().any(|(param, field)| {
+                        let value = order[field].to_string();
+                        query
+                            .split('&')
+                            .any(|pair| pair == format!("{param}={}", value.trim_matches('"')))
+                    })
+                })
+                .cloned()
+        };
+        let order = match uri.path() {
+            "/fapi/v1/openOrders" if venue.connected.load(Ordering::SeqCst) => {
+                venue.open_queried.store(true, Ordering::SeqCst);
+                Some(venue.open.clone())
+            }
+            "/fapi/v1/openOrders" => Some(venue.open_at_connect.clone()),
+            "/fapi/v1/openAlgoOrders" => Some(json!([])),
+            "/fapi/v1/algoOrder" => find(
+                &venue.algo_orders,
+                [("clientAlgoId", "clientAlgoId"), ("algoId", "algoId")],
+            ),
+            "/fapi/v1/order" => {
+                let index = venue.order_queries.fetch_add(1, Ordering::SeqCst);
+                match venue.stale_orders.get(index) {
+                    Some(order) => (!order.is_null()).then(|| order.clone()),
+                    None => find(
+                        &venue.orders,
+                        [
+                            ("origClientOrderId", "clientOrderId"),
+                            ("orderId", "orderId"),
+                        ],
+                    ),
+                }
+            }
+            _ => None,
+        };
+
+        match order {
+            Some(order) => Json(order).into_response(),
+            None => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"code": -2013, "msg": "Order does not exist."})),
+            )
+                .into_response(),
+        }
+    }
+
+    async fn start_gap_venue(
+        venue: GapVenue,
+    ) -> (
+        Arc<GapVenue>,
+        RecoveryCtx,
+        tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+        JoinHandle<()>,
+    ) {
+        let venue = Arc::new(venue);
+        let app = Router::new()
+            .route(
+                "/fapi/v1/listenKey",
+                post(|| async { Json(json!({"listenKey": "recovery-key"})) }),
+            )
+            .route(
+                "/ws",
+                get(
+                    |State(venue): State<Arc<GapVenue>>, upgrade: WebSocketUpgrade| async move {
+                        venue.connected.store(true, Ordering::SeqCst);
+                        upgrade.on_upgrade(move |mut socket| async move {
+                            for event in &venue.stream {
+                                let text = event.to_string();
+                                socket.send(Message::Text(text.into())).await.unwrap();
+                            }
+
+                            while socket.recv().await.is_some() {}
+                        })
+                    },
+                ),
+            )
+            .fallback(get(gap_venue_get))
+            .with_state(venue.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (mut ctx, events) = recovery_context(format!("http://{address}"));
+        ctx.ws_build_params.private_base_url = format!("ws://{address}/ws");
+        ctx.http_client
+            .cache_reconciliation_instrument(crypto_perpetual_ethusdt().into());
+
+        (venue, ctx, events, server)
+    }
+
+    fn track_order(ctx: &RecoveryCtx, client_order_id: ClientOrderId, order_type: OrderType) {
+        ctx.dispatch_ctx.dispatch_state.order_identities.insert(
+            client_order_id,
+            OrderIdentity {
+                instrument_id: crypto_perpetual_ethusdt().id,
+                strategy_id: StrategyId::from("RECOVERY-001"),
+                order_side: OrderSide::Buy,
+                order_type,
+                price: None,
+                quantity: Quantity::from("10.000"),
+                is_quote_quantity: false,
+                venue_position_id: None,
+            },
+        );
+        ctx.dispatch_ctx
+            .dispatch_state
+            .insert_accepted(client_order_id);
+    }
+
+    fn venue_order(client_order_id: &str, status: &str, filled: &str, update: i64) -> Value {
+        json!({
+            "symbol": "ETHUSDT",
+            "orderId": 7,
+            "clientOrderId": encode_broker_id(
+                &ClientOrderId::from(client_order_id),
+                BINANCE_NAUTILUS_FUTURES_BROKER_ID,
+            ),
+            "origQty": "10",
+            "executedQty": filled,
+            "avgPrice": "2000",
+            "price": "2000",
+            "status": status,
+            "timeInForce": "GTC",
+            "type": "LIMIT",
+            "side": "BUY",
+            "positionSide": "BOTH",
+            "time": 1_000,
+            "updateTime": update,
+        })
+    }
+
+    fn stream_update(
+        client_order_id: &str,
+        execution: &str,
+        status: &str,
+        trade_id: i64,
+        (last, cumulative): (&str, &str),
+    ) -> Value {
+        json!({
+            "e": "ORDER_TRADE_UPDATE", "T": 3_000, "E": 3_000,
+            "o": {
+                "s": "ETHUSDT",
+                "c": encode_broker_id(
+                    &ClientOrderId::from(client_order_id),
+                    BINANCE_NAUTILUS_FUTURES_BROKER_ID,
+                ),
+                "S": "BUY", "o": "LIMIT", "f": "GTC", "q": "10", "p": "2000", "ap": "2000",
+                "sp": "0", "x": execution, "X": status, "i": 7, "l": last, "z": cumulative,
+                "L": "2000", "N": "USDT", "n": "0.01", "T": 3_000, "t": trade_id, "b": "0",
+                "a": "0", "m": true, "R": false, "wt": "CONTRACT_PRICE", "ot": "LIMIT",
+                "ps": "BOTH", "cp": false, "AP": "0", "cr": "0", "pP": false, "si": 0, "ss": 0,
+                "rp": "0", "V": "EXPIRE_TAKER"
+            }
+        })
+    }
+
+    fn stream_trade_lite(client_order_id: &str, trade_id: i64, last: &str) -> Value {
+        json!({
+            "e": "TRADE_LITE", "E": 3_000, "T": 3_000, "s": "ETHUSDT",
+            "c": encode_broker_id(
+                &ClientOrderId::from(client_order_id),
+                BINANCE_NAUTILUS_FUTURES_BROKER_ID,
+            ),
+            "S": "BUY", "q": "10", "p": "2000", "i": 7, "l": last, "L": "2000", "t": trade_id,
+            "m": true
+        })
+    }
+
+    /// Applies emitted events to an engine as the live node would. The engine holds the accepted
+    /// order unless `order_type` is `None`.
+    fn apply_to_engine(
+        client_order_id: &str,
+        order_type: Option<OrderType>,
+        events: &[ExecutionEvent],
+    ) -> Rc<RefCell<Cache>> {
+        let instrument = crypto_perpetual_ethusdt();
+        let account_id = AccountId::from("BINANCE-001");
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let mut engine = ExecutionEngine::new(
+            Rc::new(RefCell::new(VirtualClock::new())),
+            cache.clone(),
+            None,
+        );
+        let mut account = margin_account_state();
+        account.account_id = account_id;
+        cache
+            .borrow_mut()
+            .add_account(MarginAccount::new(account, true).into())
+            .unwrap();
+        cache
+            .borrow_mut()
+            .add_instrument(instrument.into())
+            .unwrap();
+
+        if let Some(order_type) = order_type {
+            let mut builder = OrderTestBuilder::new(order_type);
+            builder
+                .trader_id(TraderId::from("TESTER-001"))
+                .strategy_id(StrategyId::from("RECOVERY-001"))
+                .instrument_id(crypto_perpetual_ethusdt().id)
+                .client_order_id(ClientOrderId::from(client_order_id))
+                .side(OrderSide::Buy)
+                .quantity(Quantity::from("10.000"));
+
+            if order_type == OrderType::Limit {
+                builder.price(Price::from("2000.00"));
+            } else {
+                builder.trigger_price(Price::from("2000.00"));
+            }
+            let order = builder.build();
+            cache
+                .borrow_mut()
+                .add_order(order.clone(), None, None, false)
+                .unwrap();
+            engine.process(&TestOrderEventStubs::submitted(&order, account_id));
+            engine.process(&TestOrderEventStubs::accepted(
+                &order,
+                account_id,
+                VenueOrderId::from("7"),
+            ));
+        }
+
+        for event in events {
+            match event {
+                ExecutionEvent::Order(event) => engine.process(event),
+                ExecutionEvent::Report(report) => engine.reconcile_execution_report(report),
+                other => panic!("Unexpected event {other:?}"),
+            }
+        }
+
+        cache
+    }
+
+    /// Runs recovery, then dispatches everything the venue sent to the replacement stream.
+    async fn recover_and_drain(
+        ctx: &RecoveryCtx,
+        events: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+        stream_events: usize,
+    ) -> Vec<ExecutionEvent> {
+        let dispatched = Arc::new(AtomicUsize::new(0));
+        let count = dispatched.clone();
+        recover_user_data_stream(ctx, move |message, ctx, recovery_tx| {
+            dispatch_user_stream_message(message, ctx, recovery_tx);
+            count.fetch_add(1, Ordering::SeqCst);
+        })
+        .await
+        .unwrap();
+        wait_until_async(
+            || async { dispatched.load(Ordering::SeqCst) == stream_events },
+            Duration::from_secs(5),
+        )
+        .await;
+
+        std::iter::from_fn(|| events.try_recv().ok()).collect()
+    }
+
+    /// Runs an old stream that delivers `updates` after recovery has queried the open orders.
+    async fn spawn_old_stream(ctx: &RecoveryCtx, venue: Arc<GapVenue>, updates: Vec<Value>) {
+        let old_stream = async_stream::stream! {
+            wait_until_async(
+                || async { venue.open_queried.load(Ordering::SeqCst) },
+                Duration::from_secs(5),
+            )
+            .await;
+            for update in updates {
+                yield if update["e"] == "TRADE_LITE" {
+                    BinanceFuturesWsStreamsMessage::TradeLite(Box::new(
+                        serde_json::from_value(update).unwrap(),
+                    ))
+                } else {
+                    BinanceFuturesWsStreamsMessage::OrderUpdate(Box::new(
+                        serde_json::from_value(update).unwrap(),
+                    ))
+                };
+            }
+        };
+        ctx.ws_task
+            .lock()
+            .await
+            .spawn(run_user_stream_dispatch(
+                old_stream,
+                ctx.dispatch_ctx.clone(),
+                ctx.recovery_tx.clone(),
+                dispatch_user_stream_message,
+            ))
+            .unwrap();
+    }
+
+    fn reported_ids(events: &[ExecutionEvent]) -> Vec<ClientOrderId> {
+        events
+            .iter()
+            .map(|event| match event {
+                ExecutionEvent::Report(ExecutionReport::Order(report)) => {
+                    report.client_order_id.unwrap()
+                }
+                other => panic!("Expected order status report, was {other:?}"),
+            })
+            .collect()
+    }
+
+    #[rstest]
+    #[case::closed("CANCELED", true)]
+    #[case::open("PARTIALLY_FILLED", true)]
+    #[case::external_open("PARTIALLY_FILLED", false)]
+    #[tokio::test]
+    async fn test_recovery_books_fill_once_when_replacement_stream_repeats_it(
+        #[case] status: &str,
+        #[case] tracked: bool,
+        #[values(false, true)] use_trade_lite: bool,
+    ) {
+        let order = venue_order("O-1", status, "4", 3_000);
+        let is_open = status == "PARTIALLY_FILLED";
+        let mut stream = vec![
+            stream_trade_lite("O-1", 1, "4"),
+            stream_update("O-1", "TRADE", "PARTIALLY_FILLED", 1, ("4", "4")),
+        ];
+
+        // A trade after the snapshot is not in the report and must still count
+        if is_open {
+            stream.push(stream_trade_lite("O-1", 2, "1"));
+            stream.push(stream_update(
+                "O-1",
+                "TRADE",
+                "PARTIALLY_FILLED",
+                2,
+                ("1", "5"),
+            ));
+        } else {
+            stream.push(stream_update("O-1", "CANCELED", "CANCELED", 0, ("0", "4")));
+        }
+        let stream_events = stream.len();
+        let open = if is_open { json!([order]) } else { json!([]) };
+        let (_venue, mut ctx, mut events, server) = start_gap_venue(GapVenue {
+            open_at_connect: open.clone(),
+            open,
+            orders: vec![order],
+            stream,
+            ..Default::default()
+        })
+        .await;
+        Arc::get_mut(&mut ctx.dispatch_ctx).unwrap().use_trade_lite = use_trade_lite;
+        if tracked {
+            track_order(&ctx, ClientOrderId::from("O-1"), OrderType::Limit);
+        }
+
+        let events = recover_and_drain(&ctx, &mut events, stream_events).await;
+        server.abort();
+
+        let cache = apply_to_engine("O-1", tracked.then_some(OrderType::Limit), &events);
+        let cache = cache.borrow();
+        let expected = Quantity::from(if is_open { "5.000" } else { "4.000" });
+        let positions = cache.positions(None, None, None, None, None);
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].quantity, expected);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_recovery_reports_order_filled_before_replacement_stream_connects() {
+        let (_venue, ctx, mut events, server) = start_gap_venue(GapVenue {
+            open_at_connect: json!([venue_order("O-1", "NEW", "0", 1_000)]),
+            orders: vec![venue_order("O-1", "FILLED", "10", 2_000)],
+            ..Default::default()
+        })
+        .await;
+        track_order(&ctx, ClientOrderId::from("O-1"), OrderType::Limit);
+
+        let events = recover_and_drain(&ctx, &mut events, 0).await;
+        server.abort();
+
+        let cache = apply_to_engine("O-1", Some(OrderType::Limit), &events);
+        assert_eq!(
+            cache
+                .borrow()
+                .order(&ClientOrderId::from("O-1"))
+                .unwrap()
+                .status(),
+            OrderStatus::Filled
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_recovery_emits_reports_in_venue_time_order() {
+        // The open order has the latest update, so emitting the open list first is wrong
+        let closed: Vec<Value> = (1..=8)
+            .map(|i| venue_order(&format!("O-{i}"), "FILLED", "10", 1_000 + i))
+            .collect();
+        let open = json!([venue_order("O-9", "PARTIALLY_FILLED", "4", 1_009)]);
+        let (_venue, ctx, mut events, server) = start_gap_venue(GapVenue {
+            open_at_connect: open.clone(),
+            open,
+            orders: closed,
+            ..Default::default()
+        })
+        .await;
+        let expected: Vec<ClientOrderId> = (1..=9)
+            .map(|i| ClientOrderId::from(format!("O-{i}").as_str()))
+            .collect();
+
+        for client_order_id in &expected {
+            track_order(&ctx, *client_order_id, OrderType::Limit);
+        }
+
+        let events = recover_and_drain(&ctx, &mut events, 0).await;
+        server.abort();
+
+        assert_eq!(reported_ids(&events), expected);
+    }
+
+    #[rstest]
+    #[case::filled("FILLED", "10", true)]
+    #[case::canceled("CANCELED", "4", true)]
+    #[case::nothing_lost("FILLED", "10", false)]
+    #[tokio::test]
+    async fn test_recovery_books_fills_once_when_old_stream_closes_order(
+        #[case] status: &str,
+        #[case] filled: &str,
+        #[case] trade_lost: bool,
+        #[values(false, true)] listed: bool,
+        #[values(false, true)] use_trade_lite: bool,
+    ) {
+        let mut old_events = if status == "FILLED" {
+            vec![
+                stream_trade_lite("O-1", 2, "6"),
+                stream_update("O-1", "TRADE", "FILLED", 2, ("6", "10")),
+            ]
+        } else {
+            vec![stream_update("O-1", "CANCELED", "CANCELED", 0, ("0", "4"))]
+        };
+
+        // Trade 1 for 4 falls in the gap, unless the old stream delivers it
+        if !trade_lost {
+            old_events.splice(
+                0..0,
+                [
+                    stream_trade_lite("O-1", 1, "4"),
+                    stream_update("O-1", "TRADE", "PARTIALLY_FILLED", 1, ("4", "4")),
+                ],
+            );
+        }
+        let open = if listed {
+            json!([venue_order("O-1", "PARTIALLY_FILLED", "4", 2_000)])
+        } else {
+            json!([])
+        };
+        let (venue, mut ctx, mut events, server) = start_gap_venue(GapVenue {
+            open_at_connect: open.clone(),
+            open,
+            orders: vec![venue_order("O-1", status, filled, 3_000)],
+            stream: old_events.clone(),
+            ..Default::default()
+        })
+        .await;
+        Arc::get_mut(&mut ctx.dispatch_ctx).unwrap().use_trade_lite = use_trade_lite;
+        track_order(&ctx, ClientOrderId::from("O-1"), OrderType::Limit);
+        let stream_len = old_events.len();
+        spawn_old_stream(&ctx, venue, old_events).await;
+
+        let events = recover_and_drain(&ctx, &mut events, stream_len).await;
+        server.abort();
+
+        let cache = apply_to_engine("O-1", Some(OrderType::Limit), &events);
+        let cache = cache.borrow();
+        let order = cache.order(&ClientOrderId::from("O-1")).unwrap();
+        let expected = Decimal::from_str(filled).unwrap();
+        assert_eq!(order.filled_qty().as_decimal(), expected);
+        assert!(order.is_closed());
+        let positions = cache.positions(None, None, None, None, None);
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].quantity.as_decimal(), expected);
+    }
+
+    #[rstest]
+    #[case::shows_order_open(1, false, 2, "4")]
+    #[case::does_not_know_order(1, true, 2, "4")]
+    #[case::never_shows_order_closed(5, false, 3, "0")]
+    #[tokio::test]
+    async fn test_recovery_queries_closed_order_again_when_rest_lags(
+        #[case] stale_count: usize,
+        #[case] unknown: bool,
+        #[case] expected_queries: usize,
+        #[case] expected_filled: &str,
+    ) {
+        let partial = venue_order("O-1", "PARTIALLY_FILLED", "4", 2_000);
+        let stale = if unknown {
+            Value::Null
+        } else {
+            partial.clone()
+        };
+        let canceled = stream_update("O-1", "CANCELED", "CANCELED", 0, ("0", "4"));
+        let (venue, ctx, mut events, server) = start_gap_venue(GapVenue {
+            open_at_connect: json!([partial.clone()]),
+            open: json!([partial]),
+            orders: vec![venue_order("O-1", "CANCELED", "4", 3_000)],
+            stale_orders: vec![stale; stale_count],
+            ..Default::default()
+        })
+        .await;
+        track_order(&ctx, ClientOrderId::from("O-1"), OrderType::Limit);
+        spawn_old_stream(&ctx, venue.clone(), vec![canceled]).await;
+
+        let events = recover_and_drain(&ctx, &mut events, 0).await;
+        server.abort();
+
+        let reports: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                ExecutionEvent::Report(ExecutionReport::Order(report)) => Some(report),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            reports
+                .iter()
+                .all(|report| report.order_status == OrderStatus::Canceled),
+            "stale report: {reports:?}"
+        );
+        assert_eq!(venue.order_queries.load(Ordering::SeqCst), expected_queries);
+        let cache = apply_to_engine("O-1", Some(OrderType::Limit), &events);
+        let cache = cache.borrow();
+        let order = cache.order(&ClientOrderId::from("O-1")).unwrap();
+        assert_eq!(order.status(), OrderStatus::Canceled);
+        assert_eq!(
+            order.filled_qty().as_decimal(),
+            Decimal::from_str(expected_filled).unwrap()
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_recovery_keeps_amendment_from_old_stream() {
+        let open = json!([venue_order("O-1", "NEW", "0", 1_000)]);
+        let mut amended = venue_order("O-1", "NEW", "0", 3_000);
+        amended["origQty"] = json!("6");
+        amended["price"] = json!("2100");
+        let mut amendment = stream_update("O-1", "AMENDMENT", "NEW", 0, ("0", "0"));
+        amendment["o"]["q"] = json!("6");
+        amendment["o"]["p"] = json!("2100");
+        let mut fill = stream_update("O-1", "TRADE", "FILLED", 1, ("6", "6"));
+        fill["o"]["q"] = json!("6");
+        fill["o"]["p"] = json!("2100");
+        let (venue, ctx, mut events, server) = start_gap_venue(GapVenue {
+            open_at_connect: open.clone(),
+            open,
+            orders: vec![amended],
+            stream: vec![amendment.clone(), fill],
+            ..Default::default()
+        })
+        .await;
+        track_order(&ctx, ClientOrderId::from("O-1"), OrderType::Limit);
+        spawn_old_stream(&ctx, venue, vec![amendment]).await;
+
+        let events = recover_and_drain(&ctx, &mut events, 2).await;
+        server.abort();
+
+        let cache = apply_to_engine("O-1", Some(OrderType::Limit), &events);
+        let cache = cache.borrow();
+        let order = cache.order(&ClientOrderId::from("O-1")).unwrap();
+        assert_eq!(order.price(), Some(Price::from("2100.00")));
+        assert_eq!(order.filled_qty(), Quantity::from("6.000"));
+        assert_eq!(order.status(), OrderStatus::Filled);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_recovery_stops_tracking_order_after_trade_lite_on_old_stream() {
+        let partial = venue_order("O-1", "PARTIALLY_FILLED", "4", 2_000);
+        let open = json!([partial.clone()]);
+        let final_trade_lite = stream_trade_lite("O-1", 2, "6");
+        let (venue, mut ctx, mut events, server) = start_gap_venue(GapVenue {
+            open_at_connect: open.clone(),
+            open,
+            orders: vec![partial],
+            stream: vec![
+                final_trade_lite.clone(),
+                stream_update("O-1", "TRADE", "FILLED", 2, ("6", "10")),
+            ],
+            ..Default::default()
+        })
+        .await;
+        Arc::get_mut(&mut ctx.dispatch_ctx).unwrap().use_trade_lite = true;
+        let client_order_id = ClientOrderId::from("O-1");
+        track_order(&ctx, client_order_id, OrderType::Limit);
+        let old_stream = vec![
+            stream_trade_lite("O-1", 1, "4"),
+            stream_update("O-1", "TRADE", "PARTIALLY_FILLED", 1, ("4", "4")),
+            final_trade_lite,
+        ];
+        spawn_old_stream(&ctx, venue, old_stream).await;
+
+        let events = recover_and_drain(&ctx, &mut events, 2).await;
+        server.abort();
+
+        let cache = apply_to_engine("O-1", Some(OrderType::Limit), &events);
+        let cache = cache.borrow();
+        let order = cache.order(&client_order_id).unwrap();
+        assert_eq!(order.filled_qty(), Quantity::from("10.000"));
+        assert_eq!(order.status(), OrderStatus::Filled);
+        assert!(ctx.dispatch_ctx.dispatch_state.order_identities.is_empty());
+    }
+
+    #[rstest]
+    #[case::newer_than_report("4", "6.000")]
+    #[case::older_than_report("7", "10.000")]
+    #[tokio::test]
+    async fn test_recovery_report_keeps_modify_confirmed_after_snapshot(
+        #[case] filled: &str,
+        #[case] expected_quantity: &str,
+    ) {
+        let open = json!([venue_order("O-1", "PARTIALLY_FILLED", filled, 1_000)]);
+        let (_venue, ctx, mut events, server) = start_gap_venue(GapVenue {
+            open_at_connect: open,
+            ..Default::default()
+        })
+        .await;
+        let client_order_id = ClientOrderId::from("O-1");
+        let amended_price = Price::from("2100.00");
+        track_order(&ctx, client_order_id, OrderType::Limit);
+
+        let snapshot = request_open_order_snapshot(&ctx).await.unwrap();
+        ctx.dispatch_ctx.dispatch_state.record_order_update(
+            client_order_id,
+            VenueOrderId::from("7"),
+            Quantity::from("6.000"),
+            amended_price,
+            None,
+        );
+        emit_recovered_reports(&ctx, snapshot, Vec::new());
+        server.abort();
+
+        let event = events.try_recv().unwrap();
+        let ExecutionEvent::Report(ExecutionReport::Order(report)) = event else {
+            panic!("Expected order status report, was {event:?}");
+        };
+        assert_eq!(report.quantity, Quantity::from(expected_quantity));
+        assert_eq!(
+            report.price == Some(amended_price),
+            report.quantity == Quantity::from("6.000")
+        );
+        assert_eq!(
+            report.filled_qty.as_decimal(),
+            Decimal::from_str(filled).unwrap()
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_recovery_books_stream_fill_when_report_has_no_price() {
+        // The matching-engine order is unavailable, so the report has only Algo Service fields
+        let mut fill = stream_update("O-1", "TRADE", "FILLED", 1, ("10", "10"));
+        fill["o"]["o"] = json!("MARKET");
+        fill["o"]["ot"] = json!("STOP_MARKET");
+        let (_venue, ctx, mut events, server) = start_gap_venue(GapVenue {
+            algo_orders: vec![json!({
+                "algoId": 2,
+                "clientAlgoId": fill["o"]["c"],
+                "algoType": "CONDITIONAL",
+                "orderType": "STOP_MARKET",
+                "symbol": "ETHUSDT",
+                "side": "BUY",
+                "positionSide": "BOTH",
+                "quantity": "10",
+                "actualQty": "10",
+                "algoStatus": "FINISHED",
+                "triggerPrice": "2000",
+                "actualOrderId": "7",
+            })],
+            stream: vec![fill],
+            ..Default::default()
+        })
+        .await;
+        track_order(&ctx, ClientOrderId::from("O-1"), OrderType::StopMarket);
+
+        let events = recover_and_drain(&ctx, &mut events, 1).await;
+        server.abort();
+
+        let cache = apply_to_engine("O-1", Some(OrderType::StopMarket), &events);
+        let cache = cache.borrow();
+        let order = cache.order(&ClientOrderId::from("O-1")).unwrap();
+        assert_eq!(order.filled_qty(), Quantity::from("10.000"));
+        assert_eq!(order.status(), OrderStatus::Filled);
+    }
+
+    #[rstest]
+    #[case::filled(OrderType::Limit, "FILLED", "10", OrderStatus::Filled)]
+    #[case::canceled(OrderType::Limit, "CANCELED", "0", OrderStatus::Canceled)]
+    #[case::algo_filled(OrderType::StopMarket, "FILLED", "10", OrderStatus::Filled)]
+    #[tokio::test]
+    async fn test_recovery_stops_tracking_closed_order(
+        #[case] order_type: OrderType,
+        #[case] status: &str,
+        #[case] filled: &str,
+        #[case] expected: OrderStatus,
+    ) {
+        let client_order_id = ClientOrderId::from("O-1");
+        let order = venue_order("O-1", status, filled, 2_000);
+        let algo_order = json!({
+            "algoId": 2,
+            "clientAlgoId": order["clientOrderId"],
+            "algoType": "CONDITIONAL",
+            "orderType": "STOP_MARKET",
+            "symbol": "ETHUSDT",
+            "side": "BUY",
+            "positionSide": "BOTH",
+            "quantity": "10",
+            "algoStatus": "FINISHED",
+            "triggerPrice": "2000",
+            "actualOrderId": "7",
+        });
+        let (_venue, ctx, mut events, server) = start_gap_venue(GapVenue {
+            orders: vec![order],
+            algo_orders: vec![algo_order],
+            ..Default::default()
+        })
+        .await;
+        track_order(&ctx, client_order_id, order_type);
+        ctx.dispatch_ctx.triggered_algo_ids.insert(client_order_id);
+
+        let first = recover_and_drain(&ctx, &mut events, 0).await;
+        *ctx.recovery_listen_key.write() = None;
+        let second = recover_and_drain(&ctx, &mut events, 0).await;
+        server.abort();
+
+        let [ExecutionEvent::Report(ExecutionReport::Order(report))] = first.as_slice() else {
+            panic!("Expected one order status report, was {first:?}");
+        };
+        assert_eq!(report.client_order_id, Some(client_order_id));
+        assert_eq!(report.venue_order_id, VenueOrderId::from("7"));
+        assert_eq!(report.order_type, order_type);
+        assert_eq!(report.order_status, expected);
+        assert_eq!(
+            report.filled_qty.as_decimal(),
+            Decimal::from_str(filled).unwrap()
+        );
+        assert!(second.is_empty(), "reported again: {second:?}");
+        assert!(ctx.dispatch_ctx.dispatch_state.order_identities.is_empty());
+        assert!(
+            !ctx.dispatch_ctx
+                .triggered_algo_ids
+                .contains(&client_order_id)
         );
     }
 
