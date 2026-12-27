@@ -94,7 +94,7 @@ use crate::{
     data_types::register_bybit_custom_data,
     http::client::{BybitHttpClient, CollectionMode, FundingHistory, finish_bars},
     websocket::{
-        client::BybitWebSocketClient,
+        client::{BookSubscription, BybitWebSocketClient},
         error::BybitWsError,
         messages::{BybitWsMessage, BybitWsOrderbookDepthMsg},
         parse::{
@@ -125,7 +125,7 @@ pub struct BybitDataClient {
     instrument_publish_lock: Arc<parking_lot::Mutex<AHashMap<InstrumentId, UnixNanos>>>,
     book_subscriptions: Arc<BookSubscriptions>,
     book_sync: BookSyncTracker,
-    quote_subs: Arc<AtomicSet<InstrumentId>>,
+    quote_subs: Arc<QuoteSubscriptions>,
     last_quotes: Arc<DashMap<InstrumentId, QuoteTick>>,
     ticker_subs: Arc<AtomicMap<InstrumentId, AHashSet<&'static str>>>,
     trade_subs: Arc<AtomicSet<InstrumentId>>,
@@ -240,7 +240,7 @@ impl BybitDataClient {
             instrument_publish_lock: Arc::new(parking_lot::Mutex::new(AHashMap::new())),
             book_subscriptions: Arc::new(AtomicMap::new()),
             book_sync: BookSyncTracker::default(),
-            quote_subs: Arc::new(AtomicSet::new()),
+            quote_subs: Arc::new(AtomicMap::new()),
             last_quotes: Arc::new(DashMap::new()),
             ticker_subs: Arc::new(AtomicMap::new()),
             trade_subs: Arc::new(AtomicSet::new()),
@@ -545,6 +545,8 @@ impl BybitDataClient {
         if let Err(e) = self.finish_tasks().await {
             self.shutdown_errors.push(e.to_string());
         }
+
+        self.quote_subs.store(AHashMap::new());
         self.session_established.store(false, Ordering::Release);
 
         if self.shutdown_errors.is_empty() {
@@ -602,13 +604,11 @@ fn liquidation_product_type(instrument_id: InstrumentId) -> anyhow::Result<Bybit
     }
 }
 
-// Each subscribe stores its own `Arc`, so pointer identity tells its entry apart from a later
-// subscription with an equal data type, and only the caller that removes the entry releases the
-// topic reference.
-fn remove_owned_liquidation_sub(
-    subs: &AtomicMap<InstrumentId, Arc<DataType>>,
+// Pointer identity distinguishes a subscription from a later registration for the same instrument
+fn remove_owned_subscription<T>(
+    subs: &AtomicMap<InstrumentId, Arc<T>>,
     instrument_id: InstrumentId,
-    owned: &Arc<DataType>,
+    owned: &Arc<T>,
 ) -> bool {
     let mut removed = false;
 
@@ -636,7 +636,7 @@ fn handle_ws_message(
     product_type: Option<BybitProductType>,
     trade_subs: &Arc<AtomicSet<InstrumentId>>,
     ticker_subs: &Arc<AtomicMap<InstrumentId, AHashSet<&'static str>>>,
-    quote_subs: &Arc<AtomicSet<InstrumentId>>,
+    quote_subs: &Arc<QuoteSubscriptions>,
     book_subscriptions: &Arc<BookSubscriptions>,
     book_sync: &BookSyncTracker,
     ws_client: &BybitWebSocketClient,
@@ -695,7 +695,7 @@ fn handle_ws_message(
                 );
             }
 
-            if depth == BYBIT_QUOTE_DEPTH && quote_subs.contains(&instrument_id) {
+            if depth == BYBIT_QUOTE_DEPTH && quote_subs.contains_key(&instrument_id) {
                 match parse_orderbook_quote(msg, instrument, ts_init) {
                     Ok(quote) => {
                         send_data(data_sender, Data::Quote(quote));
@@ -1199,6 +1199,8 @@ impl DataClient for BybitDataClient {
         let _publish_guard = self.instrument_publish_lock.lock();
         self.session_tasks.begin_shutdown();
         self.command_tasks.begin_shutdown();
+        self.quote_subs.store(AHashMap::new());
+
         for ws_client in &self.ws_clients {
             ws_client.begin_shutdown();
         }
@@ -1219,7 +1221,7 @@ impl DataClient for BybitDataClient {
         self.session_established.store(false, Ordering::Relaxed);
         self.book_subscriptions.store(AHashMap::new());
         self.book_sync.clear();
-        self.quote_subs.store(AHashSet::new());
+        self.quote_subs.store(AHashMap::new());
         self.last_quotes.clear();
         self.ticker_subs.store(AHashMap::new());
         self.trade_subs.store(AHashSet::new());
@@ -1461,7 +1463,7 @@ impl DataClient for BybitDataClient {
 
         self.book_subscriptions.store(AHashMap::new());
         self.book_sync.clear();
-        self.quote_subs.store(AHashSet::new());
+        self.quote_subs.store(AHashMap::new());
         self.last_quotes.clear();
         self.ticker_subs.store(AHashMap::new());
         self.trade_subs.store(AHashSet::new());
@@ -1521,7 +1523,7 @@ impl DataClient for BybitDataClient {
             async move {
                 if let Err(e) = ws.subscribe_liquidations(instrument_id).await {
                     // An unsubscribe that already removed this entry also released its reference
-                    if remove_owned_liquidation_sub(&liquidation_subs, instrument_id, &subscription)
+                    if remove_owned_subscription(&liquidation_subs, instrument_id, &subscription)
                         && let Err(e) = ws.unsubscribe_liquidations(instrument_id).await
                     {
                         log::warn!(
@@ -1765,7 +1767,7 @@ impl DataClient for BybitDataClient {
         let ws = self.get_ws_client_for_product(product_type)?.clone();
 
         // A failed subscribe may have removed the entry and released its reference already
-        if !remove_owned_liquidation_sub(&self.liquidation_subs, instrument_id, &subscription) {
+        if !remove_owned_subscription(&self.liquidation_subs, instrument_id, &subscription) {
             return Ok(());
         }
 
@@ -2623,11 +2625,28 @@ fn collection_response<T>(
     }
 }
 
+type QuoteSubscriptions = AtomicMap<InstrumentId, Arc<QuoteSubscription>>;
+
+#[derive(Debug)]
+struct QuoteSubscription {
+    book: BookSubscription,
+    cancel: CancellationToken,
+}
+
+impl QuoteSubscription {
+    fn new(cancel: CancellationToken) -> Self {
+        Self {
+            book: BookSubscription::new(BYBIT_QUOTE_DEPTH),
+            cancel,
+        }
+    }
+}
+
 impl BybitDataClient {
     fn subscribe_quotes_member(&self, instrument_id: InstrumentId) -> anyhow::Result<()> {
         let product_type = Self::get_product_type_for_instrument(instrument_id);
 
-        let ws = self.get_ws_client_for_product(product_type)?.clone();
+        let ws_client = self.get_ws_client_for_product(product_type)?.clone();
 
         if product_type == BybitProductType::Option {
             self.last_quotes.remove(&instrument_id);
@@ -2641,7 +2660,8 @@ impl BybitDataClient {
             if should_subscribe {
                 self.spawn_ws(
                     async move {
-                        ws.subscribe_ticker(instrument_id)
+                        ws_client
+                            .subscribe_ticker(instrument_id)
                             .await
                             .context("ticker subscription")
                     },
@@ -2649,49 +2669,55 @@ impl BybitDataClient {
                 );
             }
         } else {
-            if self.quote_subs.contains(&instrument_id) {
-                return Ok(());
-            }
-
-            self.quote_subs.insert(instrument_id);
-            let quote_subs = Arc::clone(&self.quote_subs);
-
-            self.spawn_ws(
-                async move {
-                    if let Err(e) = ws
-                        .subscribe_orderbook(instrument_id, BYBIT_QUOTE_DEPTH)
-                        .await
-                    {
-                        // A stale entry, or a leftover reference that a retry would ride, lets a
-                        // later unsubscribe drop the depth-1 book's topic, and an unsubscribe that
-                        // removed the entry first already released the reference.
-                        let mut removed = false;
-                        quote_subs.rcu(|subs| removed = subs.remove(&instrument_id));
-
-                        if removed
-                            && let Err(e) = ws
-                                .unsubscribe_orderbook(instrument_id, BYBIT_QUOTE_DEPTH)
-                                .await
-                        {
-                            log::warn!("Failed to unsubscribe after quote subscription error: {e}");
-                        }
-
-                        return Err(e).context("orderbook subscription for quotes");
-                    }
-
-                    Ok(())
-                },
-                "quote subscription (orderbook)",
-            );
+            self.subscribe_orderbook_quote(instrument_id, ws_client);
         }
 
         Ok(())
     }
 
+    fn subscribe_orderbook_quote(
+        &self,
+        instrument_id: InstrumentId,
+        ws_client: BybitWebSocketClient,
+    ) {
+        if self.quote_subs.contains_key(&instrument_id) {
+            return;
+        }
+
+        let tasks = match self.command_tasks.spawner() {
+            Ok(tasks) => tasks,
+            Err(e) => {
+                log::warn!("Skipping Bybit quote subscription after shutdown began: {e}");
+                return;
+            }
+        };
+
+        let quote = QuoteSubscription::new(tasks.cancellation_token());
+        let quote = Arc::new(quote);
+
+        self.quote_subs.insert(instrument_id, Arc::clone(&quote));
+        let quote_subs = Arc::clone(&self.quote_subs);
+
+        let task = async move {
+            if let Err(e) = ws_client
+                .subscribe_quote(instrument_id, &quote.book, &quote.cancel)
+                .await
+            {
+                remove_owned_subscription(&quote_subs, instrument_id, &quote);
+                log::error!("Order book quote subscription failed for {instrument_id}: {e}");
+            }
+        };
+
+        if let Err(e) = tasks.spawn(task) {
+            self.quote_subs.remove(&instrument_id);
+            log::warn!("Skipping Bybit quote subscription after shutdown began: {e}");
+        }
+    }
+
     fn unsubscribe_quotes_member(&self, instrument_id: InstrumentId) -> anyhow::Result<()> {
         let product_type = Self::get_product_type_for_instrument(instrument_id);
 
-        let ws = self.get_ws_client_for_product(product_type)?.clone();
+        let ws_client = self.get_ws_client_for_product(product_type)?.clone();
 
         if product_type == BybitProductType::Option {
             self.last_quotes.remove(&instrument_id);
@@ -2713,7 +2739,8 @@ impl BybitDataClient {
             if should_unsubscribe {
                 self.spawn_ws(
                     async move {
-                        ws.unsubscribe_ticker(instrument_id)
+                        ws_client
+                            .unsubscribe_ticker(instrument_id)
                             .await
                             .context("ticker unsubscribe")
                     },
@@ -2721,14 +2748,16 @@ impl BybitDataClient {
                 );
             }
         } else {
-            if !self.quote_subs.contains(&instrument_id) {
+            let Some(quote) = self.quote_subs.get_cloned(&instrument_id) else {
                 return Ok(());
-            }
+            };
 
+            quote.cancel.cancel();
             self.quote_subs.remove(&instrument_id);
             self.spawn_ws(
                 async move {
-                    ws.unsubscribe_orderbook(instrument_id, BYBIT_QUOTE_DEPTH)
+                    ws_client
+                        .unsubscribe_book(instrument_id, &quote.book)
                         .await
                         .context("orderbook unsubscribe for quotes")
                 },
@@ -2785,11 +2814,13 @@ pub(crate) mod tests {
     use pyo3::types::{PyAnyMethods, PyDictMethods};
     use rstest::rstest;
     use serde_json::{Value, json};
+    use tokio_util::sync::CancellationToken;
     use ustr::Ustr;
 
     use super::{
-        BybitDataClient, BybitHttpClient, apply_instrument_definitions, handle_orderbook_deltas,
-        handle_ws_message, remove_owned_liquidation_sub, validate_orderbook_depth,
+        BybitDataClient, BybitHttpClient, QuoteSubscription, QuoteSubscriptions,
+        apply_instrument_definitions, handle_orderbook_deltas, handle_ws_message,
+        remove_owned_subscription, validate_orderbook_depth,
     };
     use crate::{
         book::{recovery::BookSubscriptions, sync::BookSyncTracker},
@@ -3318,7 +3349,7 @@ pub(crate) mod tests {
     fn empty_subs() -> (
         Arc<AtomicSet<InstrumentId>>,
         Arc<AtomicMap<InstrumentId, AHashSet<&'static str>>>,
-        Arc<AtomicSet<InstrumentId>>,
+        Arc<QuoteSubscriptions>,
         Arc<BookSubscriptions>,
         Arc<AtomicSet<InstrumentId>>,
         Arc<AtomicMap<String, BarType>>,
@@ -3326,7 +3357,7 @@ pub(crate) mod tests {
         (
             Arc::new(AtomicSet::new()),
             Arc::new(AtomicMap::new()),
-            Arc::new(AtomicSet::new()),
+            Arc::new(AtomicMap::new()),
             Arc::new(AtomicMap::new()),
             Arc::new(AtomicSet::new()),
             Arc::new(AtomicMap::new()),
@@ -3755,14 +3786,29 @@ pub(crate) mod tests {
     }
 
     #[rstest]
+    #[case::unshared(false)]
+    #[case::shared_topic(true)]
     #[tokio::test]
-    async fn test_failed_quote_subscription_releases_registration() {
+    async fn test_failed_quote_subscription_releases_registration(#[case] topic_active: bool) {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         set_data_event_sender(tx);
         let mut client =
             BybitDataClient::new(*BYBIT_CLIENT_ID, BybitDataClientConfig::default()).unwrap();
-        let ws = client.ws_clients[0].clone();
+        let ws_client = client.ws_clients[0].clone();
         let instrument_id = InstrumentId::from("BTCUSDT-LINEAR.BYBIT");
+        let topic = "orderbook.1.BTCUSDT";
+        let (commands, _, subscriptions) = book_command_channel(&ws_client).await;
+
+        if topic_active {
+            ws_client
+                .subscribe_orderbook(instrument_id, 1)
+                .await
+                .unwrap();
+            subscriptions.confirm_subscribe(topic);
+        }
+
+        drop(commands);
+
         let command = SubscribeQuotes::new(
             instrument_id,
             Some(*BYBIT_CLIENT_ID),
@@ -3777,19 +3823,243 @@ pub(crate) mod tests {
         for _ in 0..2 {
             client.subscribe_quotes(command.clone()).unwrap();
             wait_until_async(
-                || async { !client.quote_subs.contains(&instrument_id) },
+                || async { client.command_tasks.all_finished() },
                 Duration::from_secs(2),
             )
             .await;
         }
 
-        let error = ws.subscribe_orderbook(instrument_id, 1).await.unwrap_err();
+        assert!(!client.quote_subs.contains_key(&instrument_id));
 
+        let expected = if topic_active {
+            vec![topic]
+        } else {
+            Vec::new()
+        };
+
+        assert_eq!(
+            subscriptions.get_reference_count(topic),
+            usize::from(topic_active)
+        );
+        assert_eq!(subscriptions.all_topics(), expected);
+        assert!(subscriptions.pending_unsubscribe_topics().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_delayed_quote_failure_keeps_replacement() {
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        set_data_event_sender(tx);
+        let client =
+            BybitDataClient::new(*BYBIT_CLIENT_ID, BybitDataClientConfig::default()).unwrap();
+        let instrument = linear_instrument();
+        let instrument_id = instrument.id();
+        let instruments = build_instruments(&[instrument]);
+        let ws_client = &client.ws_clients[0];
+        let topic = "orderbook.1.BTCUSDT";
+
+        let failed = QuoteSubscription::new(CancellationToken::new());
+        let failed = Arc::new(failed);
+
+        client.quote_subs.insert(instrument_id, Arc::clone(&failed));
+
+        // Hold back the old task's failure cleanup until a replacement owns the topic
+        let error = ws_client
+            .subscribe_quote(instrument_id, &failed.book, &failed.cancel)
+            .await
+            .unwrap_err();
         assert_eq!(
             error.to_string(),
             "WebSocket send error: Failed to send subscribe command: channel closed",
         );
-        assert!(!client.quote_subs.contains(&instrument_id));
+
+        let (mut commands, _, subscriptions) = book_command_channel(ws_client).await;
+        client.unsubscribe_quotes_member(instrument_id).unwrap();
+        client.subscribe_quotes_member(instrument_id).unwrap();
+        let replacement = client.quote_subs.get_cloned(&instrument_id).unwrap();
+        client.subscribe_quotes_member(instrument_id).unwrap();
+        let deadline = Duration::from_secs(2);
+        wait_until_async(|| async { client.command_tasks.all_finished() }, deadline).await;
+
+        let HandlerCommand::Subscribe { topics } = commands.try_recv().unwrap() else {
+            panic!("Expected the replacement quote subscribe");
+        };
+
+        assert_eq!(topics.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&topics[0]).unwrap()["args"],
+            json!([topic]),
+        );
+        subscriptions.confirm_subscribe(topic);
+        assert!(!remove_owned_subscription(
+            &client.quote_subs,
+            instrument_id,
+            &failed
+        ));
+        ws_client
+            .unsubscribe_book(instrument_id, &failed.book)
+            .await
+            .unwrap();
+
+        let fixture = load_test_json("ws_orderbook_snapshot.json");
+        let message = BybitWsMessage::Orderbook(serde_json::from_str(&fixture).unwrap());
+        let tasks = client.command_tasks.spawner().unwrap();
+        let ts_init = UnixNanos::new(1_709_891_680_000_000_000);
+        let clock = AtomicTime::new(false, ts_init);
+
+        let publish = || {
+            handle_ws_message(
+                &message,
+                &client.data_sender,
+                &instruments,
+                Some(BybitProductType::Linear),
+                &client.trade_subs,
+                &client.ticker_subs,
+                &client.quote_subs,
+                &client.book_subscriptions,
+                &client.book_sync,
+                ws_client,
+                &client.option_greeks_subs,
+                &client.liquidation_subs,
+                ws_client.bar_types_cache(),
+                true,
+                &client.last_quotes,
+                &mut AHashMap::new(),
+                Duration::ZERO,
+                &tasks,
+                &clock,
+            );
+        };
+
+        publish();
+
+        let DataEvent::Data(Data::Quote(quote)) = events.try_recv().unwrap() else {
+            panic!("Expected the replacement quote");
+        };
+
+        let current = client.quote_subs.get_cloned(&instrument_id).unwrap();
+        assert!(failed.cancel.is_cancelled());
+        assert!(!Arc::ptr_eq(&failed, &replacement));
+        assert!(Arc::ptr_eq(&current, &replacement));
+        assert_eq!(subscriptions.get_reference_count(topic), 1);
+        assert_eq!(subscriptions.all_topics(), [topic]);
+        assert_eq!(
+            quote,
+            QuoteTick::new(
+                instrument_id,
+                Price::from("27450.00"),
+                Price::from("27451.00"),
+                Quantity::from("0.500"),
+                Quantity::from("0.750"),
+                UnixNanos::new(1_709_891_679_000_000_000),
+                ts_init,
+            ),
+        );
+        commands.try_recv().unwrap_err();
+        events.try_recv().unwrap_err();
+
+        client.unsubscribe_quotes_member(instrument_id).unwrap();
+        wait_until_async(|| async { client.command_tasks.all_finished() }, deadline).await;
+        publish();
+
+        let HandlerCommand::Unsubscribe { topics } = commands.try_recv().unwrap() else {
+            panic!("Expected the final quote unsubscribe");
+        };
+
+        assert_eq!(topics.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&topics[0]).unwrap()["args"],
+            json!([topic]),
+        );
+        subscriptions.confirm_unsubscribe(topic);
+
+        assert!(replacement.cancel.is_cancelled());
+        assert!(!client.quote_subs.contains_key(&instrument_id));
+        assert_eq!(subscriptions.get_reference_count(topic), 0);
+        assert!(subscriptions.is_empty());
+        events.try_recv().unwrap_err();
+        commands.try_recv().unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn test_quote_release_leaves_other_product_active() {
+        let (tx, _events) = tokio::sync::mpsc::unbounded_channel();
+        set_data_event_sender(tx);
+
+        let config = BybitDataClientConfig {
+            product_types: vec![BybitProductType::Linear, BybitProductType::Spot],
+            ..Default::default()
+        };
+
+        let client = BybitDataClient::new(*BYBIT_CLIENT_ID, config).unwrap();
+        let linear = InstrumentId::from("BTCUSDT-LINEAR.BYBIT");
+        let spot = InstrumentId::from("BTCUSDT-SPOT.BYBIT");
+        let topic = "orderbook.1.BTCUSDT";
+        let linear_ws_client = client
+            .get_ws_client_for_product(BybitProductType::Linear)
+            .unwrap();
+        let spot_ws_client = client
+            .get_ws_client_for_product(BybitProductType::Spot)
+            .unwrap();
+        let (mut linear_commands, _, linear_subscriptions) =
+            book_command_channel(linear_ws_client).await;
+        let (mut spot_commands, _, spot_subscriptions) = book_command_channel(spot_ws_client).await;
+
+        client.subscribe_quotes_member(linear).unwrap();
+        client.subscribe_quotes_member(spot).unwrap();
+        let deadline = Duration::from_secs(2);
+        wait_until_async(|| async { client.command_tasks.all_finished() }, deadline).await;
+        assert!(matches!(
+            linear_commands.try_recv().unwrap(),
+            HandlerCommand::Subscribe { .. }
+        ));
+        assert!(matches!(
+            spot_commands.try_recv().unwrap(),
+            HandlerCommand::Subscribe { .. }
+        ));
+
+        client.unsubscribe_quotes_member(linear).unwrap();
+        wait_until_async(|| async { client.command_tasks.all_finished() }, deadline).await;
+
+        assert!(matches!(
+            linear_commands.try_recv().unwrap(),
+            HandlerCommand::Unsubscribe { .. }
+        ));
+        assert!(!client.quote_subs.contains_key(&linear));
+        assert!(client.quote_subs.contains_key(&spot));
+        assert_eq!(linear_subscriptions.get_reference_count(topic), 0);
+        assert!(linear_subscriptions.all_topics().is_empty());
+        assert_eq!(spot_subscriptions.get_reference_count(topic), 1);
+        assert_eq!(spot_subscriptions.all_topics(), [topic]);
+        spot_commands.try_recv().unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn test_stop_retires_quotes_and_refuses_new_registrations() {
+        let (tx, _events) = tokio::sync::mpsc::unbounded_channel();
+        set_data_event_sender(tx);
+        let mut client =
+            BybitDataClient::new(*BYBIT_CLIENT_ID, BybitDataClientConfig::default()).unwrap();
+        let instrument_id = InstrumentId::from("BTCUSDT-LINEAR.BYBIT");
+        let ws_client = &client.ws_clients[0];
+        let (mut commands, _, subscriptions) = book_command_channel(ws_client).await;
+        let topic = "orderbook.1.BTCUSDT";
+
+        client.subscribe_quotes_member(instrument_id).unwrap();
+        let quote = client.quote_subs.get_cloned(&instrument_id).unwrap();
+        let deadline = Duration::from_secs(2);
+        wait_until_async(|| async { client.command_tasks.all_finished() }, deadline).await;
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            HandlerCommand::Subscribe { .. }
+        ));
+        assert_eq!(subscriptions.get_reference_count(topic), 1);
+
+        client.stop().unwrap();
+        client.subscribe_quotes_member(instrument_id).unwrap();
+
+        assert!(quote.cancel.is_cancelled());
+        assert!(client.quote_subs.is_empty());
+        commands.try_recv().unwrap_err();
     }
 
     #[rstest]
@@ -3838,7 +4108,7 @@ pub(crate) mod tests {
         let subs = AtomicMap::new();
         subs.insert(instrument_id, Arc::clone(&owned));
 
-        let removed = remove_owned_liquidation_sub(&subs, instrument_id, &owned);
+        let removed = remove_owned_subscription(&subs, instrument_id, &owned);
 
         assert!(removed);
         assert!(subs.is_empty());
@@ -3850,7 +4120,7 @@ pub(crate) mod tests {
         let owned = Arc::new(liquidation_data_type(instrument_id, None));
         let subs = AtomicMap::new();
 
-        let removed = remove_owned_liquidation_sub(&subs, instrument_id, &owned);
+        let removed = remove_owned_subscription(&subs, instrument_id, &owned);
 
         assert!(!removed);
         assert!(subs.is_empty());
@@ -3868,7 +4138,7 @@ pub(crate) mod tests {
         let subs = AtomicMap::new();
         subs.insert(instrument_id, Arc::clone(&later));
 
-        let removed = remove_owned_liquidation_sub(&subs, instrument_id, &owned);
+        let removed = remove_owned_subscription(&subs, instrument_id, &owned);
 
         assert!(!removed);
         assert_eq!(subs.len(), 1);
@@ -4266,7 +4536,10 @@ pub(crate) mod tests {
         // The delta fixture follows the snapshot fixture's update ID
         let synced = book_sync.accept_snapshot(instrument_id, || Ok((123_456_789, ())));
         assert_eq!(synced, Ok(()));
-        quote_subs.insert(instrument_id);
+
+        let quote = QuoteSubscription::new(CancellationToken::new());
+
+        quote_subs.insert(instrument_id, Arc::new(quote));
 
         let mut funding_cache = AHashMap::new();
         let ts_init = UnixNanos::new(1_709_891_680_000_000_000);

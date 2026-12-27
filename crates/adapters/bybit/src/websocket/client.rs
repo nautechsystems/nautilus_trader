@@ -621,6 +621,7 @@ impl BybitWebSocketClient {
 
         let signal = Arc::clone(&self.signal);
         let subscriptions = self.subscriptions.clone();
+        let subscription_guard = Arc::clone(&self.subscription_guard);
         let credential = self.credential.clone();
         let requires_auth = self.requires_auth;
         let cmd_tx_for_reconnect = cmd_tx.clone();
@@ -660,6 +661,13 @@ impl BybitWebSocketClient {
                             if let Err(e) = cmd_tx_for_reconnect.send(cmd) {
                                 log::error!("Failed to queue option subscription replay: {e}");
                             }
+                        } else if !requires_auth {
+                            replay_public_subscriptions(
+                                &subscriptions,
+                                &subscription_guard,
+                                &cmd_tx_for_reconnect,
+                            )
+                            .await;
                         } else {
                             subscriptions.reset_after_reconnect();
                         }
@@ -699,13 +707,6 @@ impl BybitWebSocketClient {
                             }
                         }
 
-                        // Unauthenticated sessions resubscribe immediately after reconnection,
-                        // authenticated sessions wait for Auth message
-                        if !requires_auth && option_subscriptions.is_none() {
-                            log::debug!("No authentication required, resubscribing immediately");
-                            replay_subscriptions(&subscriptions, &cmd_tx_for_reconnect);
-                        }
-
                         // Forward to out_tx so caller sees the Reconnected message
                         if out_tx.send(BybitWsMessage::Reconnected).is_err() {
                             if handler.is_stopped() {
@@ -720,7 +721,10 @@ impl BybitWebSocketClient {
                         let is_success = auth.success.unwrap_or(false) || auth.ret_code == Some(0);
                         if is_success && option_subscriptions.is_none() {
                             log::debug!("Authenticated, resubscribing");
-                            replay_subscriptions(&subscriptions, &cmd_tx_for_reconnect);
+                            replay_authenticated_subscriptions(
+                                &subscriptions,
+                                &cmd_tx_for_reconnect,
+                            );
                         }
 
                         if out_tx.send(BybitWsMessage::Auth(auth.clone())).is_err() {
@@ -1149,6 +1153,47 @@ impl BybitWebSocketClient {
     ) -> BybitWsResult<()> {
         let topic = orderbook_topic(instrument_id, depth);
         self.subscribe(vec![topic]).await
+    }
+
+    pub(crate) async fn subscribe_quote(
+        &self,
+        instrument_id: InstrumentId,
+        subscription: &BookSubscription,
+        cancel: &CancellationToken,
+    ) -> BybitWsResult<()> {
+        let _guard = self.subscription_guard.lock().await;
+        let sender = self.cmd_tx.read().await;
+
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+
+        let topic = orderbook_topic(instrument_id, subscription.depth);
+        if self.subscriptions.get_reference_count(&topic) == 0 {
+            let payload = subscription_payload(topic.clone(), BybitWsOperation::Subscribe)?;
+
+            let cmd = HandlerCommand::Subscribe {
+                topics: vec![payload],
+            };
+
+            self.subscriptions.mark_subscribe(&topic);
+
+            if let Err(e) = sender.send(cmd) {
+                self.subscriptions.mark_unsubscribe(&topic);
+                self.subscriptions.confirm_unsubscribe(&topic);
+                return Err(BybitWsError::Send(format!(
+                    "Failed to send subscribe command: {e}"
+                )));
+            }
+        } else if sender.is_closed() {
+            return Err(BybitWsError::Send(
+                "Failed to send subscribe command: channel closed".to_string(),
+            ));
+        }
+
+        self.subscriptions.add_reference(&topic);
+        subscription.registered.store(true, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Subscribes to an order book topic, opening `gate` once the connection confirms the
@@ -2488,11 +2533,32 @@ pub(crate) struct ConnectionEpoch {
     current: Arc<AtomicU64>,
 }
 
-fn replay_subscriptions(
+async fn replay_public_subscriptions(
+    subscriptions: &SubscriptionState,
+    subscription_guard: &tokio::sync::Mutex<()>,
+    cmd_tx: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
+) {
+    let _guard = subscription_guard.lock().await;
+    let topics = subscriptions.reset_after_reconnect();
+    replay_subscriptions(topics, cmd_tx);
+}
+
+fn replay_authenticated_subscriptions(
     subscriptions: &SubscriptionState,
     cmd_tx: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
 ) {
     let topics = subscriptions.all_topics();
+    for topic in &topics {
+        subscriptions.mark_subscribe(topic);
+    }
+
+    replay_subscriptions(topics, cmd_tx);
+}
+
+fn replay_subscriptions(
+    topics: Vec<String>,
+    cmd_tx: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
+) {
     if topics.is_empty() {
         return;
     }
@@ -2501,10 +2567,6 @@ fn replay_subscriptions(
         "Resubscribing to confirmed subscriptions: count={}",
         topics.len()
     );
-
-    for topic in &topics {
-        subscriptions.mark_subscribe(topic);
-    }
 
     let mut payloads = Vec::with_capacity(topics.len());
 
@@ -3344,6 +3406,111 @@ pub(crate) mod tests {
         assert_eq!(subscriptions.all_topics(), replay);
         assert!(subscriptions.pending_unsubscribe_topics().is_empty());
         assert!(gate.lock().is_closed());
+        commands.try_recv().unwrap_err();
+    }
+
+    #[rstest]
+    #[case::unshared(false)]
+    #[case::shared_book(true)]
+    #[tokio::test]
+    async fn test_cancelled_quote_does_not_register_after_unsubscribe(#[case] book_active: bool) {
+        let ws_client = BybitWebSocketClient::new_public(None, 20);
+        let instrument_id = InstrumentId::from("BTCUSDT-LINEAR.BYBIT");
+        let topic = "orderbook.1.BTCUSDT";
+        let book = BookSubscription::new(1);
+        let quote = BookSubscription::new(1);
+        let cancel = CancellationToken::new();
+        let (mut commands, _, subscriptions) = book_command_channel(&ws_client).await;
+
+        if book_active {
+            let mut subscribe = std::pin::pin!(ws_client.subscribe_book(
+                instrument_id,
+                &book,
+                CancellationToken::new(),
+                SnapshotGate::default(),
+            ));
+            assert!(futures_util::poll!(&mut subscribe).is_pending());
+
+            let HandlerCommand::SubscribeBook { completion, .. } = commands.try_recv().unwrap()
+            else {
+                panic!("Expected the book subscribe");
+            };
+
+            completion.send(Ok(())).unwrap();
+            subscribe.await.unwrap();
+            subscriptions.confirm_subscribe(topic);
+        }
+
+        let guard = ws_client.subscription_guard.lock().await;
+        let mut unsubscribe = std::pin::pin!(ws_client.unsubscribe_book(instrument_id, &quote));
+        let mut subscribe =
+            std::pin::pin!(ws_client.subscribe_quote(instrument_id, &quote, &cancel));
+        assert!(futures_util::poll!(&mut unsubscribe).is_pending());
+        assert!(futures_util::poll!(&mut subscribe).is_pending());
+        cancel.cancel();
+        drop(guard);
+        unsubscribe.await.unwrap();
+        assert_eq!(
+            subscriptions.get_reference_count(topic),
+            usize::from(book_active)
+        );
+        subscribe.await.unwrap();
+
+        let expected = if book_active { vec![topic] } else { Vec::new() };
+        assert_eq!(
+            subscriptions.get_reference_count(topic),
+            usize::from(book_active)
+        );
+        assert_eq!(subscriptions.all_topics(), expected);
+        assert!(subscriptions.pending_unsubscribe_topics().is_empty());
+        commands.try_recv().unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn test_public_replay_waits_for_final_quote_release() {
+        let ws_client = BybitWebSocketClient::new_public(None, 20);
+        let instrument_id = InstrumentId::from("BTCUSDT-LINEAR.BYBIT");
+        let topic = "orderbook.1.BTCUSDT";
+        let quote = BookSubscription::new(1);
+        let cancel = CancellationToken::new();
+        let (mut commands, sender, subscriptions) = book_command_channel(&ws_client).await;
+        let sender = sender.read().await.clone();
+        ws_client
+            .subscribe_quote(instrument_id, &quote, &cancel)
+            .await
+            .unwrap();
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            HandlerCommand::Subscribe { .. }
+        ));
+        subscriptions.confirm_subscribe(topic);
+        assert_eq!(subscriptions.all_topics(), [topic]);
+
+        let guard = ws_client.subscription_guard.lock().await;
+        cancel.cancel();
+        let mut unsubscribe = std::pin::pin!(ws_client.unsubscribe_book(instrument_id, &quote));
+        let mut replay = std::pin::pin!(replay_public_subscriptions(
+            &subscriptions,
+            &ws_client.subscription_guard,
+            &sender,
+        ));
+        assert!(futures_util::poll!(&mut unsubscribe).is_pending());
+        assert!(futures_util::poll!(&mut replay).is_pending());
+        drop(guard);
+        unsubscribe.await.unwrap();
+        replay.await;
+
+        let HandlerCommand::Unsubscribe { topics } = commands.try_recv().unwrap() else {
+            panic!("Expected the final quote unsubscribe");
+        };
+
+        assert_eq!(topics.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&topics[0]).unwrap()["args"],
+            json!([topic])
+        );
+        assert_eq!(subscriptions.get_reference_count(topic), 0);
+        assert!(subscriptions.is_empty());
         commands.try_recv().unwrap_err();
     }
 
