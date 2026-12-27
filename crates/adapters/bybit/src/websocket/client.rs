@@ -56,7 +56,7 @@ use nautilus_network::{
     ratelimiter::{RateLimiter, clock::MonotonicClock},
     websocket::{
         AuthTracker, InitialConnectRetryPolicy, SubscriptionState, TransportBackend,
-        WebSocketClient, WebSocketConfig, channel_epoch_message_handler,
+        WebSocketClient, WebSocketConfig, channel_epoch_message_handler, split_topic,
     },
 };
 use parking_lot::Mutex;
@@ -930,25 +930,7 @@ impl BybitWebSocketClient {
     // Adds a reference to each topic, returning only the topics no other
     // subscription holds; the caller holds the subscription guard
     fn register_subscribe(&self, topics: Vec<String>) -> BybitWsResult<Vec<String>> {
-        if self.product_type == Some(BybitProductType::Option) {
-            let occupied_topics = self
-                .subscriptions
-                .all_topics()
-                .into_iter()
-                .chain(self.subscriptions.pending_unsubscribe_topics())
-                .collect::<HashSet<_>>();
-            let new_topics = topics
-                .iter()
-                .filter(|topic| !occupied_topics.contains(topic.as_str()))
-                .collect::<HashSet<_>>()
-                .len();
-            let requested = occupied_topics.len() + new_topics;
-            if requested > BYBIT_OPTION_SUBSCRIPTION_LIMIT {
-                return Err(BybitWsError::ClientError(format!(
-                    "Option WebSocket subscription limit is {BYBIT_OPTION_SUBSCRIPTION_LIMIT} arguments per connection, requested {requested}"
-                )));
-            }
-        }
+        self.validate_option_subscription_limit(&topics)?;
 
         // Use reference counting to deduplicate subscriptions
         let mut topics_to_send = Vec::new();
@@ -964,6 +946,35 @@ impl BybitWebSocketClient {
         }
 
         Ok(topics_to_send)
+    }
+
+    fn validate_option_subscription_limit(&self, topics: &[String]) -> BybitWsResult<()> {
+        if self.product_type == Some(BybitProductType::Option) {
+            let occupied_topics = self
+                .subscriptions
+                .all_topics()
+                .into_iter()
+                .chain(self.subscriptions.pending_unsubscribe_topics())
+                .collect::<HashSet<_>>();
+            let new_topics = topics
+                .iter()
+                .filter(|topic| !occupied_topics.contains(topic.as_str()))
+                .collect::<HashSet<_>>()
+                .len();
+            Self::validate_option_subscription_count(occupied_topics.len() + new_topics)?;
+        }
+
+        Ok(())
+    }
+
+    fn validate_option_subscription_count(requested: usize) -> BybitWsResult<()> {
+        if requested > BYBIT_OPTION_SUBSCRIPTION_LIMIT {
+            return Err(BybitWsError::ClientError(format!(
+                "Option WebSocket subscription limit is {BYBIT_OPTION_SUBSCRIPTION_LIMIT} arguments per connection, requested {requested}"
+            )));
+        }
+
+        Ok(())
     }
 
     /// Unsubscribe from the provided topics.
@@ -1421,16 +1432,111 @@ impl BybitWebSocketClient {
     ///
     /// <https://bybit-exchange.github.io/docs/v5/websocket/public/ticker>
     pub async fn subscribe_ticker(&self, instrument_id: InstrumentId) -> BybitWsResult<()> {
-        let raw_symbol = extract_raw_symbol(instrument_id.symbol.as_str());
-        let topic = format!("{}.{raw_symbol}", BybitWsPublicChannel::Tickers.as_ref());
-        self.subscribe(vec![topic]).await
+        self.subscribe(vec![ticker_topic(instrument_id)]).await
     }
 
     /// Unsubscribes from ticker updates for a specific instrument.
     pub async fn unsubscribe_ticker(&self, instrument_id: InstrumentId) -> BybitWsResult<()> {
-        let raw_symbol = extract_raw_symbol(instrument_id.symbol.as_str());
-        let topic = format!("{}.{raw_symbol}", BybitWsPublicChannel::Tickers.as_ref());
-        self.unsubscribe(vec![topic]).await
+        self.unsubscribe(vec![ticker_topic(instrument_id)]).await
+    }
+
+    pub(crate) fn queue_option_ticker_subscription(
+        &self,
+        instrument_id: InstrumentId,
+        subscribe: bool,
+        publish: impl FnOnce(),
+    ) -> BybitWsResult<()> {
+        // The data client serializes sender publication with its ticker commands
+        let sender = self.cmd_tx.try_read().map_err(|_| {
+            BybitWsError::Send("WebSocket handler sender is being replaced".to_string())
+        })?;
+
+        let mut options = self
+            .option_subscriptions
+            .as_ref()
+            .expect("Option WebSocket must track option subscriptions")
+            .lock();
+        let topic = ticker_topic(instrument_id);
+
+        let wake = || {
+            sender
+                .send(HandlerCommand::SendOptionSubscriptions {
+                    topics: vec![topic.clone()],
+                })
+                .map_err(|e| e.to_string())
+        };
+
+        if subscribe {
+            if self.signal.load(Ordering::Relaxed) || sender.is_closed() {
+                return Err(BybitWsError::Send(
+                    "Failed to send subscribe command: channel closed".to_string(),
+                ));
+            }
+
+            if self.subscriptions.get_reference_count(&topic) == 0 {
+                self.validate_option_ticker_subscription_limit(&topic)?;
+
+                // The handler takes the option lock before reading the queued operation
+                wake().map_err(|e| {
+                    BybitWsError::Send(format!("Failed to send subscribe command: {e}"))
+                })?;
+
+                self.subscriptions.mark_subscribe(&topic);
+                options.enqueue(&topic, OptionSubscription::Subscribe(None));
+            }
+
+            self.subscriptions.add_reference(&topic);
+        } else if self.subscriptions.remove_reference(&topic) {
+            self.subscriptions.mark_unsubscribe(&topic);
+
+            let queued = !options.discard_unsent_replay(&topic)
+                && !self.signal.load(Ordering::Relaxed)
+                && wake()
+                    .inspect_err(|e| log::debug!("Failed to send unsubscribe command: error={e}"))
+                    .is_ok();
+
+            if queued {
+                options.enqueue(&topic, OptionSubscription::Unsubscribe);
+            } else {
+                self.subscriptions.confirm_unsubscribe(&topic);
+            }
+        }
+
+        publish();
+        Ok(())
+    }
+
+    fn validate_option_ticker_subscription_limit(&self, topic: &str) -> BybitWsResult<()> {
+        // The option lock keeps topics from moving between the three disjoint tracker states
+        let subscribing = self.subscriptions.pending_subscribe();
+        let unsubscribing = self.subscriptions.pending_unsubscribe();
+        let occupied = self.subscriptions.len()
+            + subscribing
+                .values()
+                .map(|symbols| symbols.len())
+                .sum::<usize>()
+            + unsubscribing
+                .values()
+                .map(|symbols| symbols.len())
+                .sum::<usize>();
+
+        if occupied < BYBIT_OPTION_SUBSCRIPTION_LIMIT {
+            return Ok(());
+        }
+
+        let (channel, symbol) = split_topic(topic, self.subscriptions.delimiter());
+
+        let already_occupied = symbol
+            .filter(|symbol| !symbol.is_empty())
+            .and_then(|symbol| Ustr::from_existing(channel).zip(Ustr::from_existing(symbol)))
+            .is_some_and(|(channel, symbol)| {
+                self.subscriptions.is_subscribed(&channel, &symbol)
+                    || unsubscribing
+                        .get(&channel)
+                        .is_some_and(|symbols| symbols.contains(&symbol))
+            });
+
+        Self::validate_option_subscription_count(occupied + usize::from(!already_occupied))
     }
 
     /// Subscribes to kline/candlestick updates for a specific instrument.
@@ -2607,6 +2713,11 @@ fn orderbook_topic(instrument_id: InstrumentId, depth: u32) -> String {
     )
 }
 
+fn ticker_topic(instrument_id: InstrumentId) -> String {
+    let raw_symbol = extract_raw_symbol(instrument_id.symbol.as_str());
+    format!("{}.{raw_symbol}", BybitWsPublicChannel::Tickers.as_ref())
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use futures_util::{SinkExt, Stream, StreamExt};
@@ -2648,6 +2759,15 @@ pub(crate) mod tests {
         )
     }
 
+    pub(crate) fn option_subscription_state(
+        client: &BybitWebSocketClient,
+    ) -> (SubscriptionState, Arc<tokio::sync::Mutex<()>>) {
+        (
+            client.subscriptions.clone(),
+            client.subscription_guard.clone(),
+        )
+    }
+
     async fn connect_option_client() -> (
         BybitWebSocketClient,
         TcpListener,
@@ -2669,7 +2789,7 @@ pub(crate) mod tests {
         (ws_client, listener, socket)
     }
 
-    async fn accept_option_socket(listener: &TcpListener) -> WebSocketStream<TcpStream> {
+    pub(crate) async fn accept_option_socket(listener: &TcpListener) -> WebSocketStream<TcpStream> {
         let (connection, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
             .await
             .unwrap()
@@ -2677,7 +2797,7 @@ pub(crate) mod tests {
         tokio_tungstenite::accept_async(connection).await.unwrap()
     }
 
-    async fn receive_option_request(
+    pub(crate) async fn receive_option_request(
         socket: &mut WebSocketStream<TcpStream>,
         op: &str,
         topic: &str,
@@ -2700,12 +2820,12 @@ pub(crate) mod tests {
         req_id.to_string()
     }
 
-    async fn send_option_frame(socket: &mut WebSocketStream<TcpStream>, value: Value) {
+    pub(crate) async fn send_option_frame(socket: &mut WebSocketStream<TcpStream>, value: Value) {
         let frame = Message::text(value.to_string());
         socket.send(frame).await.unwrap();
     }
 
-    fn option_response(success_topics: &[&str], fail_topics: &[&str]) -> Value {
+    pub(crate) fn option_response(success_topics: &[&str], fail_topics: &[&str]) -> Value {
         json!({
             "success": !success_topics.is_empty(),
             "conn_id": "test-option",
@@ -2714,7 +2834,7 @@ pub(crate) mod tests {
         })
     }
 
-    async fn await_option_responses(
+    pub(crate) async fn await_option_responses(
         socket: &mut WebSocketStream<TcpStream>,
         output: &mut (impl Stream<Item = BybitWsMessage> + Unpin),
     ) {
@@ -3713,18 +3833,99 @@ pub(crate) mod tests {
         assert!(client.subscriptions.remove_reference(pending));
         client.subscriptions.mark_unsubscribe(pending);
 
-        let new_topic = "tickers.OPTION-new";
-        let error = client
-            .subscribe(vec![new_topic.to_string()])
-            .await
-            .unwrap_err();
+        let new_symbol = "BYBIT-OPTION-LIMIT-UNINTERNED";
+        let new_topic = format!("tickers.{new_symbol}");
+        assert!(Ustr::from_existing(new_symbol).is_none());
+        let error = client.subscribe(vec![new_topic.clone()]).await.unwrap_err();
 
-        assert!(error.to_string().contains("2000 arguments"));
-        assert_eq!(client.subscriptions.get_reference_count(new_topic), 0);
+        let options = client.option_subscriptions.as_ref().unwrap().lock();
+        let ticker_error = client
+            .validate_option_ticker_subscription_limit(&new_topic)
+            .unwrap_err();
+        assert_eq!(ticker_error.to_string(), error.to_string());
+        client
+            .validate_option_ticker_subscription_limit(pending)
+            .unwrap();
+        drop(options);
+
+        assert!(Ustr::from_existing(new_symbol).is_none());
+        assert_eq!(client.subscriptions.get_reference_count(&new_topic), 0);
         assert_eq!(
             client.subscriptions.pending_unsubscribe_topics(),
             vec![pending]
         );
+    }
+
+    #[tokio::test]
+    async fn test_option_ticker_retirement_before_replay_releases_capacity() {
+        let ws_client = BybitWebSocketClient::new_public_with(
+            BybitProductType::Option,
+            BybitEnvironment::Testnet,
+            None,
+            20,
+            TransportBackend::default(),
+            None,
+        );
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        *ws_client.cmd_tx.write().await = sender;
+        let subscriptions = &ws_client.subscriptions;
+        let instrument_id = InstrumentId::from("OPTION-REPLAY-OPTION.BYBIT");
+        let topic = "tickers.OPTION-REPLAY";
+        subscriptions.add_reference(topic);
+        subscriptions.mark_subscribe(topic);
+        subscriptions.confirm_subscribe(topic);
+
+        let options = ws_client.option_subscriptions.as_ref().unwrap();
+        assert_eq!(options.lock().reset(subscriptions), [topic]);
+
+        for index in 0..BYBIT_OPTION_SUBSCRIPTION_LIMIT - 1 {
+            let occupied = format!("tickers.OPTION-CONFIRMED-{index}");
+            subscriptions.add_reference(&occupied);
+            subscriptions.mark_subscribe(&occupied);
+            subscriptions.confirm_subscribe(&occupied);
+        }
+
+        let replacement = InstrumentId::from("BYBIT-REPLAY-CAPACITY-NEW-OPTION.BYBIT");
+        let replacement_topic = "tickers.BYBIT-REPLAY-CAPACITY-NEW";
+
+        let error = ws_client
+            .queue_option_ticker_subscription(replacement, true, || {
+                panic!("Refused demand cannot be published");
+            })
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Client error: Option WebSocket subscription limit is 2000 arguments per connection, requested 2001",
+        );
+        assert_eq!(subscriptions.get_reference_count(replacement_topic), 0);
+
+        ws_client
+            .queue_option_ticker_subscription(instrument_id, false, || ())
+            .unwrap();
+        assert_eq!(subscriptions.get_reference_count(topic), 0);
+        assert!(subscriptions.pending_subscribe_topics().is_empty());
+        assert!(subscriptions.pending_unsubscribe_topics().is_empty());
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty),
+        ));
+
+        ws_client
+            .queue_option_ticker_subscription(replacement, true, || ())
+            .unwrap();
+        assert_eq!(subscriptions.get_reference_count(replacement_topic), 1);
+        assert_eq!(
+            subscriptions.pending_subscribe_topics(),
+            [replacement_topic]
+        );
+
+        let HandlerCommand::SendOptionSubscriptions { topics } = receiver.try_recv().unwrap()
+        else {
+            panic!("Expected the replacement ticker wake");
+        };
+
+        assert_eq!(topics, [replacement_topic]);
     }
 
     #[tokio::test]
