@@ -600,7 +600,7 @@ mod tests {
             enums::{OKXAlgoOrderType, OKXEnvironment},
             models::OKXInstrument,
             parse::parse_instrument_any,
-            testing::load_test_json,
+            testing::{LIVE_NODE_LOCK, load_test_json},
         },
         http::error::OKXHttpError,
         websocket::{dispatch::AlgoOrderState, messages::OKXOrderMsg},
@@ -1053,6 +1053,13 @@ mod tests {
         let id = InstrumentId::from("BTC-USDT-SWAP.OKX");
 
         let trader_id = TraderId::from("STREAM-001");
+
+        let _node_guard = if superseded {
+            Some(LIVE_NODE_LOCK.lock().await)
+        } else {
+            None
+        };
+
         let node = superseded.then(|| {
             LiveNodeBuilder::new(trader_id, Environment::Live)
                 .unwrap()

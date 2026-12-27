@@ -1817,7 +1817,7 @@ fn apply_instrument_definitions(
 
     for instrument in newest.into_values() {
         let previous = current.get(&instrument.symbol().inner());
-        if previous.is_some_and(|previous| previous.ts_init() > instrument.ts_init()) {
+        if newer_instrument_definition(instrument, previous).is_some() {
             continue;
         }
 
@@ -1850,6 +1850,41 @@ fn apply_instrument_definitions(
     }
 
     changed.len()
+}
+
+fn apply_instrument_response(
+    fetched: &mut [InstrumentAny],
+    instruments_by_symbol: &AtomicMap<Ustr, InstrumentAny>,
+    http: &OKXHttpClient,
+    ws_public: Option<&OKXWebSocketClient>,
+    ws_business: Option<&OKXWebSocketClient>,
+    sender: &EventSender<DataEvent>,
+) {
+    apply_instrument_definitions(
+        fetched,
+        instruments_by_symbol,
+        http,
+        ws_public,
+        ws_business,
+        sender,
+    );
+
+    let current = instruments_by_symbol.load();
+    for instrument in fetched {
+        let cached = current.get(&instrument.symbol().inner());
+        if let Some(newer) = newer_instrument_definition(instrument, cached)
+            && newer.id() == instrument.id()
+        {
+            *instrument = newer.clone();
+        }
+    }
+}
+
+fn newer_instrument_definition<'a>(
+    instrument: &InstrumentAny,
+    cached: Option<&'a InstrumentAny>,
+) -> Option<&'a InstrumentAny> {
+    cached.filter(|cached| cached.ts_init() > instrument.ts_init())
 }
 
 fn contract_filter_with_config(config: &OKXDataClientConfig, instrument: &InstrumentAny) -> bool {
@@ -2786,8 +2821,8 @@ impl DataClient for OKXDataClient {
             }
 
             if publish {
-                apply_instrument_definitions(
-                    &all_instruments,
+                apply_instrument_response(
+                    &mut all_instruments,
                     &instruments_cache,
                     &http,
                     ws_public.as_ref(),
@@ -2909,8 +2944,8 @@ impl DataClient for OKXDataClient {
             }
 
             if publish {
-                apply_instrument_definitions(
-                    std::slice::from_ref(&instrument),
+                apply_instrument_response(
+                    std::slice::from_mut(&mut instrument),
                     &instruments,
                     &http,
                     ws_public.as_ref(),
@@ -3277,9 +3312,19 @@ mod tests {
     use axum::{Router, extract::Query, response::Json, routing::get};
     use futures_util::SinkExt;
     use nautilus_common::{
-        config::ConfigError, live::runner::replace_data_event_sender, testing::wait_until_async,
+        config::ConfigError,
+        live::runner::replace_data_event_sender,
+        logging::logger::LoggerConfig,
+        msgbus::{
+            self, InstrumentSubscription, TypedHandler, switchboard::get_instruments_pattern,
+        },
+        testing::wait_until_async,
     };
     use nautilus_core::UUID4;
+    use nautilus_live::{
+        node::{LiveNode, config::LiveNodeConfig},
+        runner::AsyncRunner,
+    };
     use nautilus_model::{
         identifiers::Symbol,
         instruments::{
@@ -3299,7 +3344,7 @@ mod tests {
             consts::OKX_CLIENT_ID,
             enums::{OKXContractType, OKXEnvironment},
             models::OKXInstrument,
-            testing::load_test_json,
+            testing::{LIVE_NODE_LOCK, load_test_json},
         },
         websocket::{enums::OKXWsChannel, messages::OKXWsFrame},
     };
@@ -6020,15 +6065,70 @@ mod tests {
     }
 
     #[rstest]
-    #[case::single(false)]
-    #[case::bulk(true)]
+    #[case::single_unchanged(false, false, "0.1")]
+    #[case::single_changed(false, false, "0.5")]
+    #[case::bulk_unchanged(true, false, "0.1")]
+    #[case::bulk_changed(true, false, "0.5")]
+    #[case::partial_bulk_unchanged(true, true, "0.1")]
     #[tokio::test]
-    async fn late_instrument_request_keeps_newer_stream_definition(#[case] bulk: bool) {
+    async fn late_instrument_request_keeps_newer_stream_definition(
+        #[case] bulk: bool,
+        #[case] partial: bool,
+        #[case] increment: &str,
+    ) {
+        let _node_guard = LIVE_NODE_LOCK.lock().await;
+
+        let node = LiveNode::build(
+            "OKX instrument request".to_string(),
+            Some(LiveNodeConfig {
+                logging: LoggerConfig {
+                    bypass_logging: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+
+        let cache = node.kernel().cache();
+
+        let fixtures = test_payload("http_get_instruments_spot.json");
+        let initial_row = fixtures["data"][0].clone();
+
+        let parse = |row, ts_init| {
+            let raw = serde_json::from_value::<OKXInstrument>(row).unwrap();
+            parse_instrument_any(&raw, None, None, ts_init)
+                .unwrap()
+                .unwrap()
+        };
+
+        let initial = parse(initial_row.clone(), UnixNanos::from(1));
+        let id = initial.id();
+        let mut stale_row = initial_row.clone();
+        stale_row["tickSz"] = json!("1");
+        let mut rows = vec![stale_row];
+
+        let fresh_row = fixtures["data"][1].clone();
+        let fresh = parse(fresh_row.clone(), UnixNanos::default());
+
+        if bulk {
+            rows.push(fresh_row);
+        }
+
+        if partial {
+            let mut invalid_row = fixtures["data"][2].clone();
+            invalid_row["tickSz"] = json!("invalid");
+            rows.push(invalid_row);
+        }
+
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
 
         let state = RefreshServerState {
+            instruments_payload: Arc::new(tokio::sync::Mutex::new(
+                json!({"code": "0", "msg": "", "data": rows}),
+            )),
             gate_instruments: Some(Arc::clone(&gate)),
-            ..spot_refresh_state()
+            ..Default::default()
         };
 
         let addr = start_refresh_server(state.clone()).await;
@@ -6044,19 +6144,55 @@ mod tests {
         )
         .unwrap();
 
-        let id = InstrumentId::from("BTC-USD.OKX");
+        let apply = |instrument| {
+            let _guard = client.instrument_update_lock.lock();
+            apply_instrument_definitions(
+                std::slice::from_ref(instrument),
+                &client.instruments_by_symbol,
+                &client.http_client,
+                client.ws_public.as_ref(),
+                client.ws_business.as_ref(),
+                &client.data_sender,
+            )
+        };
+
+        let (publish_tx, mut publications) = tokio::sync::mpsc::unbounded_channel();
+
+        let _subscription = InstrumentSubscription::new(
+            get_instruments_pattern(client.venue()),
+            TypedHandler::from(move |definition: &InstrumentAny| {
+                publish_tx.send(definition.clone()).unwrap();
+            }),
+        );
+
+        assert_eq!(apply(&initial), 1);
+        AsyncRunner::handle_data_event(receiver.try_recv().unwrap());
+        assert_eq!(
+            publications.try_recv().unwrap().ts_init(),
+            initial.ts_init()
+        );
+
         let request_id = UUID4::new();
+        let client_id = ClientId::from("TEST-OKX");
+        let params = Params::new([("test_param".to_string(), json!(17))].into());
+        let (response_tx, mut responses) = tokio::sync::mpsc::unbounded_channel();
+        msgbus::register_response_handler(
+            &request_id,
+            TypedHandler::from(move |envelope: &DataResponseEnvelope| {
+                response_tx.send(envelope.clone()).unwrap();
+            }),
+        );
 
         if bulk {
             client
                 .request_instruments(RequestInstruments::new(
                     None,
                     None,
-                    Some(*OKX_CLIENT_ID),
+                    Some(client_id),
                     None,
                     request_id,
                     UnixNanos::default(),
-                    None,
+                    Some(params.clone()),
                 ))
                 .unwrap();
         } else {
@@ -6065,10 +6201,10 @@ mod tests {
                     id,
                     None,
                     None,
-                    Some(*OKX_CLIENT_ID),
+                    Some(client_id),
                     request_id,
                     UnixNanos::default(),
-                    None,
+                    Some(params.clone()),
                 ))
                 .unwrap();
         }
@@ -6079,84 +6215,133 @@ mod tests {
         )
         .await;
 
-        let mut update = test_payload("http_get_instruments_spot.json")["data"][0].clone();
-        update["tickSz"] = json!("0.5");
-        let update = serde_json::from_value::<OKXInstrument>(update).unwrap();
-        let ts_init = client.clock.get_time_ns();
-        let newer = parse_instrument_any(&update, None, None, ts_init)
-            .unwrap()
-            .unwrap();
+        let mut update = initial_row;
+        update["tickSz"] = json!(increment);
+        let newer = parse(update, client.clock.get_time_ns());
+        let changed = increment != "0.1";
+        assert_eq!(apply(&newer), usize::from(changed));
 
-        {
-            let _guard = client.instrument_update_lock.lock();
-            apply_instrument_definitions(
-                std::slice::from_ref(&newer),
-                &client.instruments_by_symbol,
-                &client.http_client,
-                client.ws_public.as_ref(),
-                client.ws_business.as_ref(),
-                &client.data_sender,
-            );
+        if changed {
+            AsyncRunner::handle_data_event(receiver.try_recv().unwrap());
+            assert_eq!(publications.try_recv().unwrap().ts_init(), newer.ts_init());
         }
 
+        let engine_before_reply = if changed { &newer } else { &initial };
+        assert_eq!(
+            cache.borrow().instrument(&id).unwrap().ts_init(),
+            engine_before_reply.ts_init()
+        );
+        assert_instrument_request_caches(&client, id, Some(&newer));
+
         gate.add_permits(1);
+        let (published, event) = route_instrument_updates_before_response(&mut receiver).await;
+        assert_eq!(published, if bulk { vec![fresh.id()] } else { vec![] });
 
-        let Some(DataEvent::Data(Data::Instrument(published))) = receiver.try_recv().ok() else {
-            panic!("expected the stream definition before the response");
-        };
+        assert!(
+            match &event {
+                DataEvent::RequestFailed(failure) if partial => failure.request_id == request_id,
+                DataEvent::ResponseEnvelope(envelope) if !partial =>
+                    envelope.correlation_id() == &request_id,
+                _ => false,
+            },
+            "unexpected request completion: {event:?}"
+        );
+        AsyncRunner::handle_data_event(event);
 
-        let (envelope, other_updates) = tokio::time::timeout(Duration::from_secs(2), async {
-            let mut other_updates = Vec::new();
+        let envelope = responses.try_recv().unwrap();
+        assert_eq!(envelope.correlation_id(), &request_id);
+        assert!(envelope.completed());
 
-            loop {
-                match receiver.recv().await {
-                    Some(DataEvent::Data(Data::Instrument(instrument))) => {
-                        other_updates.push(instrument.id());
-                    }
-                    Some(DataEvent::ResponseEnvelope(envelope)) => break (envelope, other_updates),
-                    event => panic!("expected instrument publication or response, was {event:?}"),
-                }
-            }
-        })
-        .await
-        .expect("request timed out");
-
-        let expected_updates = if bulk {
-            ["ETH-USD.OKX", "SOL-USD.OKX", "XRP-USD.OKX", "USDT-USD.OKX"]
-                .into_iter()
-                .map(InstrumentId::from)
-                .collect()
+        if partial {
+            assert!(
+                envelope
+                    .failure_reason()
+                    .unwrap()
+                    .starts_with("Failed to parse instrument SOL-USD:")
+            );
         } else {
-            vec![]
-        };
+            assert_eq!(envelope.failure_reason(), None);
+        }
 
-        assert_eq!(other_updates, expected_updates);
+        let response = envelope.response().unwrap();
+        assert_eq!(response.client_id(), &client_id);
+        assert_eq!(response.params(), Some(&params));
+        assert_eq!((response.start(), response.end()), (None, None));
 
-        let returned = match envelope.response() {
-            Some(DataResponse::Instrument(response)) => &response.data,
-            Some(DataResponse::Instruments(response)) => response
-                .data
-                .iter()
-                .find(|instrument| instrument.id() == id)
-                .unwrap(),
+        let returned = match response {
+            DataResponse::Instrument(response) if !bulk => {
+                assert_eq!(response.instrument_id, id);
+                &response.data
+            }
+            DataResponse::Instruments(response) if bulk => {
+                assert_eq!(response.venue, client.venue());
+
+                let [definition, fresh_reply] = response.data.as_slice() else {
+                    panic!("expected two usable definitions, was {:?}", response.data);
+                };
+
+                let published = publications.try_recv().unwrap();
+                assert!(fresh_reply.same_definition(&fresh));
+                assert!(fresh_reply.ts_init() < newer.ts_init());
+                assert_instrument_request_caches(&client, fresh.id(), Some(&published));
+
+                for candidate in [&published, cache.borrow().instrument(&fresh.id()).unwrap()] {
+                    assert!(candidate.same_definition(fresh_reply));
+                    assert_eq!(candidate.ts_event(), fresh_reply.ts_event());
+                    assert_eq!(candidate.ts_init(), fresh_reply.ts_init());
+                }
+
+                definition
+            }
             other => panic!("expected instrument request payload, was {other:?}"),
         };
 
-        let symbol = id.symbol.inner();
-        let cached = client.instruments_by_symbol.get_cloned(&symbol).unwrap();
-        let http_cached = client.http_client.get_instrument(&symbol).unwrap();
-
-        assert_eq!(envelope.correlation_id(), &request_id);
-        assert!(envelope.completed());
-        assert_eq!(returned.id(), id);
-        assert_eq!(returned.price_increment(), Price::from("0.1"));
-        assert!(returned.ts_init() < ts_init);
-
-        for definition in [&*published, &cached, &http_cached] {
+        for definition in [cache.borrow().instrument(&id).unwrap(), returned] {
             assert_eq!(definition.id(), id);
-            assert_eq!(definition.ts_init(), ts_init);
-            assert_eq!(definition.price_increment(), Price::from("0.5"));
+            assert_eq!(definition.price_increment(), Price::from(increment));
+            assert_eq!(definition.ts_init(), newer.ts_init());
+            assert_eq!(definition.ts_event(), newer.ts_event());
+            assert!(definition.same_definition(&newer));
         }
+
+        assert_instrument_request_caches(&client, id, Some(&newer));
+        assert_eq!(node.kernel().data_engine().response_count(), 1);
+        assert!(responses.try_recv().is_err());
+        assert!(publications.try_recv().is_err());
+        wait_until_async(
+            || async { client.tasks.all_finished() },
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(receiver.try_recv().is_err());
+
+        let mut expected_query = HashMap::from([("instType".to_string(), "SPOT".to_string())]);
+        if !bulk {
+            expected_query.insert("instId".to_string(), id.symbol.to_string());
+        }
+
+        assert_eq!(*state.instrument_queries.lock().await, [expected_query]);
+    }
+
+    async fn route_instrument_updates_before_response(
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    ) -> (Vec<InstrumentId>, DataEvent) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut published = Vec::new();
+
+            loop {
+                let event = receiver.recv().await.unwrap();
+
+                let DataEvent::Data(Data::Instrument(instrument)) = &event else {
+                    return (published, event);
+                };
+
+                published.push(instrument.id());
+                AsyncRunner::handle_data_event(event);
+            }
+        })
+        .await
+        .expect("instrument request timed out")
     }
 
     #[rstest]

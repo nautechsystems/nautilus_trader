@@ -117,16 +117,21 @@ client searches the configured series listings for an `EVENTS` definition with t
 queried series ID. When the list is unset or empty, the client searches the available series by instrument ID.
 If no definition matches, the request fails without updating the instrument caches.
 
-For single and bulk instrument requests with `start` or `end`, the data client fetches current definitions.
-It returns the definitions and supplied bounds only in the correlated response and leaves live instrument
-metadata and definition caches unchanged. Before delivery, the data engine trims bulk responses to the
-supplied bounds using each definition's `ts_init`. See [Historical requests](#historical-requests) for the
-effect of setting `end`.
+The same by-ID event lookup serves `OKXHttpClient.request_instrument`. If the fetched definition has an
+older `ts_init`, the method returns the newer cached definition. When it accepts the fetched definition,
+it uses the fetched price and size increments. If that definition omits `seriesId` or supplies an empty
+value, the method reuses a cached series that passes the WebSocket update's identity checks. If there is
+no matching series, the returned definition has no series.
 
-The by-ID event lookup also serves direct `OKXHttpClient.request_instrument` calls. If its reply omits
-`seriesId` or returns it empty, the adapter reuses a cached series that passes the same identity
-checks as a WebSocket update. Otherwise, a reply without a series yields a definition without one.
-When the adapter applies the fetched definition, it takes the price and size increments from the reply.
+For each single or bulk instrument request it receives, the OKX data client fetches current definitions
+from REST. When both `start` and `end` are unset, the client returns the cached definition if it has the
+same instrument ID and a later `ts_init`. A failed bulk request uses the same rule for usable definitions
+in its partial response.
+
+When `start` or `end` is set, the data client returns the fetched definitions and supplied bounds only in
+the correlated response and leaves live instrument metadata and definition caches unchanged. Before
+delivery, the data engine trims bulk responses to the supplied bounds using each definition's `ts_init`.
+See [Historical requests](#historical-requests) for the effect of setting `end`.
 
 - The instruments channel is incremental rather than a snapshot feed. A subscription or reconnect can begin
   without an initial payload. Thus, reconnect replay alone does not reconcile the instrument cache.

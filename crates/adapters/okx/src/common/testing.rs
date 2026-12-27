@@ -24,6 +24,8 @@ use nautilus_model::{
     types::{Currency, Price, Quantity},
 };
 
+pub(crate) static LIVE_NODE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 #[must_use]
 /// Loads a JSON fixture from the adapter test data directory.
