@@ -16,14 +16,17 @@
 use std::hash::Hash;
 
 use ahash::AHashSet;
-use nautilus_core::Params;
+use anyhow::Context;
+use nautilus_core::{DurationNanos, DurationNanosOutOfRangeError, Params};
 use nautilus_model::{
     data::BarType,
+    enums::PriceType,
     identifiers::{ClientId, InstrumentId},
     instruments::InstrumentAny,
 };
 use serde::{Deserialize, de::Error};
 
+use super::PARAMS_CONTINUOUS_FUTURE_TRANSITIONS;
 use crate::cache::Cache;
 
 /// A rejected identifier count for a single-member data path.
@@ -169,8 +172,10 @@ pub enum QuoteRouting {
 ///
 /// # Errors
 ///
-/// Returns an error if the list is empty, or if a non-external client receives mixed
-/// client, synthetic, and spread routes.
+/// Returns an error if:
+/// - The list is empty.
+/// - The client is not external and `aggregate_spread_quotes` is neither null nor a boolean.
+/// - The client is not external and the list mixes client, synthetic, and spread routes.
 pub fn quote_routing(
     ids: &[InstrumentId],
     client_id: Option<&ClientId>,
@@ -185,9 +190,7 @@ pub fn quote_routing(
         return Ok(QuoteRouting::Client);
     }
 
-    let aggregate_spreads = params
-        .and_then(|params| params.get_bool("aggregate_spread_quotes"))
-        .unwrap_or(false);
+    let aggregate_spreads = bool_from_params(params, "aggregate_spread_quotes")?;
 
     let classify = |id: &InstrumentId| {
         if id.is_synthetic() {
@@ -205,6 +208,166 @@ pub fn quote_routing(
         "quote identifier lists cannot mix client, synthetic, and spread routes"
     );
     Ok(routing)
+}
+
+/// Checks the spread quote settings of bars that the engine builds from quotes.
+///
+/// The engine builds internally aggregated bid, ask, and mid bars from quotes unless the bar type
+/// is composite. Continuous future bars, marked by [`PARAMS_CONTINUOUS_FUTURE_TRANSITIONS`], also
+/// come from segment quotes when their composite reference is internally aggregated. Other bar types
+/// and external data clients pass without a check.
+///
+/// Continuous future bars take the settings check whenever `aggregate_spread_quotes` is true, as a
+/// later segment can be a spread that is not cached yet.
+///
+/// # Errors
+///
+/// Returns an error if:
+/// - The client is not external and `aggregate_spread_quotes` is neither null nor a boolean.
+/// - The client is not external, a setting is invalid for [`SpreadQuoteParams::from_params`], and
+///   either the route is spread or continuous future bars set `aggregate_spread_quotes` to true.
+pub fn ensure_valid_quote_bar_params(
+    bar_type: BarType,
+    client_id: Option<&ClientId>,
+    params: Option<&Params>,
+    cache: &Cache,
+) -> anyhow::Result<()> {
+    let continuous =
+        params.is_some_and(|params| params.contains_key(PARAMS_CONTINUOUS_FUTURE_TRANSITIONS));
+    let from_ticks = if continuous {
+        bar_type.composite().is_internally_aggregated()
+    } else {
+        !bar_type.is_composite()
+    };
+    let from_quotes = bar_type.is_internally_aggregated()
+        && from_ticks
+        && matches!(
+            bar_type.spec().price_type,
+            PriceType::Bid | PriceType::Ask | PriceType::Mid
+        );
+
+    if !from_quotes {
+        return Ok(());
+    }
+
+    let spread_settings_apply = if continuous {
+        !client_id.is_some_and(|id| cache.is_external_data_client(id))
+            && bool_from_params(params, "aggregate_spread_quotes")?
+    } else {
+        quote_routing(&[bar_type.instrument_id()], client_id, params, cache)?
+            == QuoteRouting::Spread
+    };
+
+    if spread_settings_apply {
+        SpreadQuoteParams::from_params(params)?;
+    }
+    Ok(())
+}
+
+/// The settings of an aggregated spread quote subscription.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpreadQuoteParams {
+    /// The timer interval in seconds, or `None` to build quotes as leg quotes arrive.
+    pub update_interval_seconds: Option<u64>,
+    /// The delay in microseconds from each interval boundary to the quote build.
+    pub quote_build_delay: u64,
+    /// Whether to price option spreads without vega weighting.
+    pub disable_vega_pricing: bool,
+    /// The seconds vega weighting stays off after vega information is unusable.
+    pub vega_pricing_timeout_seconds: u64,
+    /// The maximum leg quote age in nanoseconds, or `None` for no limit.
+    pub max_quote_age_ns: Option<u64>,
+}
+
+impl SpreadQuoteParams {
+    /// Parses the settings from subscription parameters.
+    ///
+    /// An absent or null parameter takes its default, except that a null
+    /// `update_interval_seconds` means `None`, as does zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - `disable_vega_pricing` is neither null nor a boolean.
+    /// - Another setting is neither null nor an unsigned 64-bit integer.
+    /// - `update_interval_seconds`, `quote_build_delay`, or `vega_pricing_timeout_seconds` exceeds
+    ///   `i64::MAX` nanoseconds.
+    pub fn from_params(params: Option<&Params>) -> anyhow::Result<Self> {
+        let update_interval_seconds = match params
+            .and_then(|params| params.get("update_interval_seconds"))
+        {
+            Some(value) if value.is_null() => None,
+            _ => Some(u64_from_params(params, "update_interval_seconds", "seconds")?.unwrap_or(1))
+                .filter(|interval| *interval > 0),
+        };
+
+        let quote_build_delay =
+            u64_from_params(params, "quote_build_delay", "microseconds")?.unwrap_or(0);
+        let disable_vega_pricing = bool_from_params(params, "disable_vega_pricing")?;
+        let vega_pricing_timeout_seconds =
+            u64_from_params(params, "vega_pricing_timeout_seconds", "seconds")?.unwrap_or(60);
+        let max_quote_age_ns = u64_from_params(params, "max_quote_age_ns", "nanoseconds")?;
+
+        if let Some(interval) = update_interval_seconds {
+            ensure_timer_duration(
+                "update_interval_seconds",
+                DurationNanos::try_from_secs(interval),
+            )?;
+        }
+        ensure_timer_duration(
+            "quote_build_delay",
+            DurationNanos::try_from_micros(quote_build_delay),
+        )?;
+        ensure_timer_duration(
+            "vega_pricing_timeout_seconds",
+            DurationNanos::try_from_secs(vega_pricing_timeout_seconds),
+        )?;
+
+        Ok(Self {
+            update_interval_seconds,
+            quote_build_delay,
+            disable_vega_pricing,
+            vega_pricing_timeout_seconds,
+            max_quote_age_ns,
+        })
+    }
+}
+
+// A timer adds the duration to the current time, which cannot overflow within this range
+fn ensure_timer_duration(
+    key: &str,
+    duration: Result<DurationNanos, DurationNanosOutOfRangeError>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        duration.is_ok_and(|duration| duration.as_u64() <= i64::MAX.unsigned_abs()),
+        "`{key}` parameter must not exceed i64::MAX nanoseconds"
+    );
+    Ok(())
+}
+
+/// Returns `None` if the parameter is absent or null.
+fn u64_from_params(params: Option<&Params>, key: &str, unit: &str) -> anyhow::Result<Option<u64>> {
+    params
+        .and_then(|params| params.get(key))
+        .filter(|value| !value.is_null())
+        .map(|value| {
+            value.as_u64().with_context(|| {
+                format!("`{key}` parameter must be an unsigned 64-bit integer number of {unit}")
+            })
+        })
+        .transpose()
+}
+
+/// Returns `false` if the parameter is absent or null.
+fn bool_from_params(params: Option<&Params>, key: &str) -> anyhow::Result<bool> {
+    params
+        .and_then(|params| params.get(key))
+        .filter(|value| !value.is_null())
+        .map_or(Ok(false), |value| {
+            value
+                .as_bool()
+                .with_context(|| format!("`{key}` parameter must be a boolean"))
+        })
 }
 
 pub(super) fn single_instrument_id(
@@ -374,6 +537,9 @@ mod sealed {
 
 #[cfg(test)]
 mod tests {
+    use nautilus_model::instruments::stubs::futures_spread_es;
+    use serde_json::json;
+
     use super::*;
 
     #[rstest::rstest]
@@ -476,6 +642,245 @@ mod tests {
         assert_eq!(input.as_slice().into_bar_types().unwrap(), expected);
         assert_eq!(input.to_vec().into_bar_types().unwrap(), expected);
         assert_eq!((&input.to_vec()).into_bar_types().unwrap(), expected);
+    }
+
+    #[rstest::rstest]
+    #[case::absent(
+        json!({}),
+        SpreadQuoteParams {
+            update_interval_seconds: Some(1),
+            quote_build_delay: 0,
+            disable_vega_pricing: false,
+            vega_pricing_timeout_seconds: 60,
+            max_quote_age_ns: None,
+        }
+    )]
+    #[case::null(
+        json!({
+            "update_interval_seconds": null,
+            "quote_build_delay": null,
+            "disable_vega_pricing": null,
+            "vega_pricing_timeout_seconds": null,
+            "max_quote_age_ns": null,
+        }),
+        SpreadQuoteParams {
+            update_interval_seconds: None,
+            quote_build_delay: 0,
+            disable_vega_pricing: false,
+            vega_pricing_timeout_seconds: 60,
+            max_quote_age_ns: None,
+        }
+    )]
+    #[case::zero(
+        json!({
+            "update_interval_seconds": 0,
+            "quote_build_delay": 0,
+            "disable_vega_pricing": false,
+            "vega_pricing_timeout_seconds": 0,
+            "max_quote_age_ns": 0,
+        }),
+        SpreadQuoteParams {
+            update_interval_seconds: None,
+            quote_build_delay: 0,
+            disable_vega_pricing: false,
+            vega_pricing_timeout_seconds: 0,
+            max_quote_age_ns: Some(0),
+        }
+    )]
+    #[case::valid(
+        json!({
+            "update_interval_seconds": 5,
+            "quote_build_delay": 100,
+            "disable_vega_pricing": true,
+            "vega_pricing_timeout_seconds": 30,
+            "max_quote_age_ns": 500,
+        }),
+        SpreadQuoteParams {
+            update_interval_seconds: Some(5),
+            quote_build_delay: 100,
+            disable_vega_pricing: true,
+            vega_pricing_timeout_seconds: 30,
+            max_quote_age_ns: Some(500),
+        }
+    )]
+    #[case::largest(
+        json!({
+            "update_interval_seconds": 9_223_372_036_u64,
+            "quote_build_delay": 9_223_372_036_854_775_u64,
+            "vega_pricing_timeout_seconds": 9_223_372_036_u64,
+            "max_quote_age_ns": u64::MAX,
+        }),
+        SpreadQuoteParams {
+            update_interval_seconds: Some(9_223_372_036),
+            quote_build_delay: 9_223_372_036_854_775,
+            disable_vega_pricing: false,
+            vega_pricing_timeout_seconds: 9_223_372_036,
+            max_quote_age_ns: Some(u64::MAX),
+        }
+    )]
+    fn parses_spread_quote_params(
+        #[case] params: serde_json::Value,
+        #[case] expected: SpreadQuoteParams,
+    ) {
+        let params: Params = serde_json::from_value(params).unwrap();
+
+        assert_eq!(
+            SpreadQuoteParams::from_params(Some(&params)).unwrap(),
+            expected
+        );
+    }
+
+    #[rstest::rstest]
+    fn parses_missing_spread_quote_params() {
+        assert_eq!(
+            SpreadQuoteParams::from_params(None).unwrap(),
+            SpreadQuoteParams {
+                update_interval_seconds: Some(1),
+                quote_build_delay: 0,
+                disable_vega_pricing: false,
+                vega_pricing_timeout_seconds: 60,
+                max_quote_age_ns: None,
+            }
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::update_interval("update_interval_seconds", 9_223_372_037)]
+    #[case::update_interval_max("update_interval_seconds", u64::MAX)]
+    #[case::quote_build_delay("quote_build_delay", 9_223_372_036_854_776)]
+    #[case::quote_build_delay_max("quote_build_delay", u64::MAX)]
+    #[case::vega_pricing_timeout("vega_pricing_timeout_seconds", 9_223_372_037)]
+    #[case::vega_pricing_timeout_max("vega_pricing_timeout_seconds", u64::MAX)]
+    fn rejects_spread_quote_durations_beyond_the_timer_range(
+        #[case] key: &str,
+        #[case] value: u64,
+    ) {
+        let params: Params = serde_json::from_value(json!({key: value})).unwrap();
+
+        assert_eq!(
+            SpreadQuoteParams::from_params(Some(&params))
+                .unwrap_err()
+                .to_string(),
+            format!("`{key}` parameter must not exceed i64::MAX nanoseconds")
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::bid("1-MINUTE-BID-INTERNAL", false, true)]
+    #[case::ask("1-MINUTE-ASK-INTERNAL", false, true)]
+    #[case::mid("1-MINUTE-MID-INTERNAL", false, true)]
+    #[case::trades("1-MINUTE-LAST-INTERNAL", false, false)]
+    #[case::external("1-MINUTE-BID-EXTERNAL", false, false)]
+    #[case::composite("5-MINUTE-BID-INTERNAL@1-MINUTE-EXTERNAL", false, false)]
+    #[case::external_client("1-MINUTE-BID-INTERNAL", true, false)]
+    fn checks_spread_settings_of_bars_built_from_quotes(
+        #[case] bar_spec: &str,
+        #[case] external: bool,
+        #[case] rejected: bool,
+    ) {
+        let spread = futures_spread_es();
+        let bar_type = BarType::from(format!("{}-{bar_spec}", spread.id).as_str());
+        let client_id = ClientId::from("ROUTED");
+        let mut cache = Cache::default();
+        cache
+            .add_instrument(InstrumentAny::FuturesSpread(spread))
+            .unwrap();
+
+        if external {
+            cache.add_external_data_client(client_id);
+        }
+        let params: Params = serde_json::from_value(json!({
+            "aggregate_spread_quotes": true,
+            "update_interval_seconds": 1.0,
+        }))
+        .unwrap();
+
+        let result =
+            ensure_valid_quote_bar_params(bar_type, Some(&client_id), Some(&params), &cache);
+
+        assert_eq!(
+            result.err().map(|e| e.to_string()),
+            rejected.then(|| {
+                "`update_interval_seconds` parameter must be an unsigned 64-bit integer number \
+                 of seconds"
+                    .to_string()
+            })
+        );
+    }
+
+    const INTERVAL_ERROR: &str =
+        "`update_interval_seconds` parameter must be an unsigned 64-bit integer number of seconds";
+
+    #[rstest::rstest]
+    #[case::bid("1-MINUTE-BID-INTERNAL", false, json!(true), Some(INTERVAL_ERROR))]
+    #[case::composite_internal(
+        "5-MINUTE-MID-INTERNAL@1-MINUTE-INTERNAL",
+        false,
+        json!(true),
+        Some(INTERVAL_ERROR)
+    )]
+    #[case::flag_not_boolean(
+        "1-MINUTE-ASK-INTERNAL",
+        false,
+        json!("true"),
+        Some("`aggregate_spread_quotes` parameter must be a boolean")
+    )]
+    #[case::flag_null("1-MINUTE-BID-INTERNAL", false, json!(null), None)]
+    #[case::flag_false("1-MINUTE-BID-INTERNAL", false, json!(false), None)]
+    #[case::trades("1-MINUTE-LAST-INTERNAL", false, json!(true), None)]
+    #[case::external("1-MINUTE-BID-EXTERNAL", false, json!(true), None)]
+    #[case::composite_external("5-MINUTE-BID-INTERNAL@1-MINUTE-EXTERNAL", false, json!(true), None)]
+    #[case::external_client("1-MINUTE-BID-INTERNAL", true, json!(true), None)]
+    fn checks_spread_settings_of_continuous_future_bars(
+        #[case] bar_spec: &str,
+        #[case] external: bool,
+        #[case] aggregate: serde_json::Value,
+        #[case] expected_error: Option<&str>,
+    ) {
+        let bar_type = BarType::from(format!("ES.GLBX-{bar_spec}").as_str());
+        let client_id = ClientId::from("ROUTED");
+        let mut cache = Cache::default();
+
+        if external {
+            cache.add_external_data_client(client_id);
+        }
+        let params: Params = serde_json::from_value(json!({
+            "continuous_future_transitions": [],
+            "aggregate_spread_quotes": aggregate,
+            "update_interval_seconds": 1.0,
+        }))
+        .unwrap();
+
+        let result =
+            ensure_valid_quote_bar_params(bar_type, Some(&client_id), Some(&params), &cache);
+
+        assert_eq!(
+            result.err().map(|e| e.to_string()).as_deref(),
+            expected_error
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::absent(json!({}), QuoteRouting::Client)]
+    #[case::null(json!({"aggregate_spread_quotes": null}), QuoteRouting::Client)]
+    #[case::disabled(json!({"aggregate_spread_quotes": false}), QuoteRouting::Client)]
+    #[case::enabled(json!({"aggregate_spread_quotes": true}), QuoteRouting::Spread)]
+    fn routes_spread_quotes_by_aggregate_flag(
+        #[case] params: serde_json::Value,
+        #[case] expected: QuoteRouting,
+    ) {
+        let spread = futures_spread_es();
+        let spread_id = spread.id;
+        let mut cache = Cache::default();
+        cache
+            .add_instrument(InstrumentAny::FuturesSpread(spread))
+            .unwrap();
+        let params: Params = serde_json::from_value(params).unwrap();
+
+        assert_eq!(
+            quote_routing(&[spread_id], None, Some(&params), &cache).unwrap(),
+            expected
+        );
     }
 
     #[rstest::rstest]

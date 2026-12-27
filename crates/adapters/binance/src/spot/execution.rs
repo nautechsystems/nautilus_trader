@@ -5013,7 +5013,10 @@ fn build_new_order_params(
         new_client_order_id: Some(client_id_str),
         stop_price: order.trigger_price().map(|p| p.to_string()),
         trailing_delta: None,
-        iceberg_qty: order.display_qty().map(|q| q.to_string()),
+        iceberg_qty: order
+            .display_qty()
+            .filter(|qty| *qty < order.quantity())
+            .map(|qty| qty.to_string()),
         new_order_resp_type: Some(BinanceOrderResponseType::Full),
         self_trade_prevention_mode: None,
         strategy_id: None,
@@ -6150,6 +6153,29 @@ mod tests {
                     .unwrap();
             assert_eq!(params.time_in_force, None);
         }
+    }
+
+    #[rstest]
+    #[case::below_quantity("0.5", Some("0.4"))]
+    #[case::equal_to_quantity("0.4", None)]
+    #[case::above_quantity("0.3", None)]
+    fn test_build_new_order_params_sends_iceberg_qty_only_below_quantity(
+        #[case] quantity: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(InstrumentId::from("BTCUSDT.BINANCE"))
+            .quantity(Quantity::from("1.0"))
+            .price(Price::from("100"))
+            .display_qty(Quantity::from("0.4"))
+            .build();
+        order.set_quantity(Quantity::from(quantity));
+
+        let params =
+            build_new_order_params(&order, order.client_order_id(), false, false, false).unwrap();
+
+        assert_eq!(params.quantity.as_deref(), Some(quantity));
+        assert_eq!(params.iceberg_qty.as_deref(), expected);
     }
 
     #[rstest]

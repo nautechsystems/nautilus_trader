@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import re
 import sys
+import unicodedata
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -34,15 +35,44 @@ PIPE_RE = re.compile(r"(?<!\\)\|")
 
 MIN_DASHES = 3
 MIN_TABLE_ROWS = 2
-UTF16_BMP_MAX = 0xFFFF
+WIDE = 2
+
+# Variation selector 16, the enclosing keycap, and the skin-tone modifiers
+EMOJI_SEQUENCE_MARKS = "\ufe0f\u20e3\U0001f3fb\U0001f3fc\U0001f3fd\U0001f3fe\U0001f3ff"
+ZERO_WIDTH_CATEGORIES = frozenset({"Cc", "Cf", "Me", "Mn"})
+ZERO_WIDTH_JOINER = "\u200d"
 
 
 def split_cells(row: str) -> list[str]:
     return PIPE_RE.split(row.rstrip())[1:-1]
 
 
-def utf16_width(value: str) -> int:
-    return len(value) + sum(1 for character in value if ord(character) > UTF16_BMP_MAX)
+def display_width(value: str) -> int:
+    if value.isascii():
+        return len(value)
+
+    # MD060 aligns on string-width columns, which count one grapheme cluster at a time. Without
+    # Unicode emoji data, treat a sequence mark as widening its cluster and a code point joined
+    # to a wide cluster as part of it
+    width = cluster = 0
+    joined = False
+    for character in value:
+        joins, joined = joined, False
+
+        if character in EMOJI_SEQUENCE_MARKS:
+            width += WIDE - cluster
+            cluster = WIDE
+        elif unicodedata.category(character) in ZERO_WIDTH_CATEGORIES:
+            joined = character == ZERO_WIDTH_JOINER and cluster == WIDE
+        elif cluster == WIDE and (
+            "\u1160" <= character <= "\u11ff" or "\ud7b0" <= character <= "\ud7ff"
+        ):
+            # A medial or final Hangul jamo joins the syllable that its leading jamo starts
+            continue
+        elif not joins:
+            cluster = WIDE if unicodedata.east_asian_width(character) in "FW" else 1
+            width += cluster
+    return width
 
 
 def find_tables(lines: list[str]) -> Iterator[tuple[int, int]]:
@@ -80,7 +110,7 @@ def cell_alignment(cell: str) -> str:
 
 
 def render_cell(content: str, width: int, alignment: str) -> str:
-    padding = width - 2 - utf16_width(content)
+    padding = width - 2 - display_width(content)
     if alignment == "right":
         return f" {' ' * padding}{content} "
 
@@ -102,6 +132,10 @@ def normalize_table(rows: list[str]) -> list[str] | None:
     if len(rows) < MIN_TABLE_ROWS or not DELIMITER_RE.match(rows[1].rstrip()):
         return None
 
+    # Text after the last unescaped pipe is not a cell, so a rewritten row would drop it
+    if any(PIPE_RE.split(row.rstrip())[-1] for row in rows):
+        return None
+
     grid = [split_cells(row) for row in rows]
     columns = len(grid[0])
     if columns == 0 or any(len(cells) != columns for cells in grid):
@@ -113,7 +147,7 @@ def normalize_table(rows: list[str]) -> list[str] | None:
         marker = grid[1][column].strip()
         colons = int(marker.startswith(":")) + int(marker.endswith(":"))
         content = max(
-            utf16_width(cells[column].strip()) for index, cells in enumerate(grid) if index != 1
+            display_width(cells[column].strip()) for index, cells in enumerate(grid) if index != 1
         )
         widths.append(max(content, MIN_DASHES + colons) + 2)
 
@@ -158,7 +192,17 @@ def _write(message: str) -> None:
 
 def main() -> int:
     paths = [Path(argument) for argument in sys.argv[1:] if argument.endswith(".md")]
-    changed = [path for path in sorted(paths) if normalize_file(path)]
+    changed = []
+
+    for path in sorted(paths):
+        try:
+            if normalize_file(path):
+                changed.append(path)
+        except (OSError, UnicodeError) as e:
+            reason = e.strerror if isinstance(e, OSError) else e
+            sys.stderr.write(f"Markdown table check failed: {path}: {reason}\n")
+            return 2
+
     if changed:
         for path in changed:
             _write(f"{path}: normalized table column widths")

@@ -35,6 +35,9 @@
       "Earn": [],
       "NFT": [
         "NFTQueryProductList"
+      ],
+      "Compliance": [
+        "ComplianceAppeal"
       ]
     },
     "ips": [

@@ -39,16 +39,18 @@ use nautilus_live::{
 use nautilus_model::identifiers::InstrumentId;
 use tokio_util::sync::CancellationToken;
 
-use super::sync::BookSyncTracker;
+use super::{BookSyncSignal, BookSyncSignalKind, sync::BookSyncTracker};
 use crate::{
     common::enums::BybitProductType,
     websocket::{
-        client::BybitWebSocketClient,
+        client::{BookSubscription, BybitWebSocketClient},
         error::{BybitWsError, should_retry_bybit_error},
     },
 };
 
 pub(crate) type BookRecovery = Recovery<BybitWsError>;
+
+pub(crate) type BookSubscriptions = AtomicMap<InstrumentId, Arc<BookSubscription>>;
 
 /// Subscribes an order book delta book and recovers it when its initial snapshot is missing.
 ///
@@ -62,7 +64,7 @@ pub(crate) type BookRecovery = Recovery<BybitWsError>;
 pub(crate) fn spawn_subscription_task(
     instrument_id: InstrumentId,
     depth: u32,
-    book_depths: Arc<AtomicMap<InstrumentId, u32>>,
+    book_subscriptions: Arc<BookSubscriptions>,
     book_sync: BookSyncTracker,
     ws_client: BybitWebSocketClient,
     snapshot_timeout: Duration,
@@ -70,18 +72,19 @@ pub(crate) fn spawn_subscription_task(
 ) {
     let gate = SnapshotGate::default();
     gate.lock().close();
-    book_depths.insert(instrument_id, depth);
+    let book = Arc::new(BookSubscription::new(depth));
+    book_subscriptions.insert(instrument_id, Arc::clone(&book));
     let cancel = book_sync.record_subscription(instrument_id, Instant::now(), gate.clone());
     let guard = cancel.clone().drop_guard();
     let shutdown = tasks.cancellation_token();
     let spawner = tasks.clone();
-    let depths = Arc::clone(&book_depths);
+    let subscriptions = Arc::clone(&book_subscriptions);
     let tracker = book_sync.clone();
 
-    let subscription = async move {
+    let subscribe = async move {
         let _guard = guard;
         let result = ws_client
-            .subscribe_book(instrument_id, depth, cancel.clone(), gate)
+            .subscribe_book(instrument_id, &book, cancel.clone(), gate)
             .await;
 
         match result {
@@ -104,9 +107,9 @@ pub(crate) fn spawn_subscription_task(
             Err(e) => {
                 release_subscription(
                     instrument_id,
-                    depth,
+                    &book,
                     &cancel,
-                    &book_depths,
+                    &book_subscriptions,
                     &book_sync,
                     &ws_client,
                 )
@@ -132,14 +135,14 @@ pub(crate) fn spawn_subscription_task(
         tokio::select! {
             biased;
             () = shutdown.cancelled() => {}
-            () = subscription => {}
+            () = subscribe => {}
         }
     };
 
     if let Err(e) = tasks.spawn(task) {
         // A book whose write never runs would suppress every frame
         tracker.remove(instrument_id);
-        depths.remove(&instrument_id);
+        subscriptions.remove(&instrument_id);
         log::debug!(
             "Skipping book subscription for {instrument_id} after Bybit shutdown began: {e}"
         );
@@ -150,9 +153,9 @@ pub(crate) fn spawn_subscription_task(
 // unsubscribe or resubscribe already replaced the book
 async fn release_subscription(
     instrument_id: InstrumentId,
-    depth: u32,
+    book: &Arc<BookSubscription>,
     cancel: &CancellationToken,
-    book_depths: &AtomicMap<InstrumentId, u32>,
+    book_subscriptions: &BookSubscriptions,
     book_sync: &BookSyncTracker,
     ws_client: &BybitWebSocketClient,
 ) {
@@ -160,13 +163,16 @@ async fn release_subscription(
         return;
     }
 
-    if let Err(e) = ws_client.unsubscribe_orderbook(instrument_id, depth).await {
+    if let Err(e) = ws_client.unsubscribe_book(instrument_id, book).await {
         log::warn!("Failed to unsubscribe after orderbook subscription error: {e}");
     }
 
-    book_depths.rcu(|depths| {
-        if depths.get(&instrument_id) == Some(&depth) {
-            depths.remove(&instrument_id);
+    book_subscriptions.rcu(|subscriptions| {
+        if subscriptions
+            .get(&instrument_id)
+            .is_some_and(|current| Arc::ptr_eq(current, book))
+        {
+            subscriptions.remove(&instrument_id);
         }
     });
 }
@@ -178,7 +184,7 @@ async fn release_subscription(
 /// subscriptions to deliver snapshots.
 pub(crate) fn reset_on_reconnect(
     product_type: BybitProductType,
-    book_depths: &Arc<AtomicMap<InstrumentId, u32>>,
+    book_subscriptions: &Arc<BookSubscriptions>,
     book_sync: &BookSyncTracker,
     ws_client: &BybitWebSocketClient,
     snapshot_timeout: Duration,
@@ -192,7 +198,7 @@ pub(crate) fn reset_on_reconnect(
 
     if book_sync.seed_pending_snapshots(product_type, snapshot_timeout, Instant::now()) > 0 {
         spawn_recovery_monitor(
-            Arc::clone(book_depths),
+            Arc::clone(book_subscriptions),
             book_sync.clone(),
             ws_client.clone(),
             product_type,
@@ -204,7 +210,7 @@ pub(crate) fn reset_on_reconnect(
 
 // Recovers every book of `product_type` whose armed snapshot deadline expires, once
 fn spawn_recovery_monitor(
-    book_depths: Arc<AtomicMap<InstrumentId, u32>>,
+    book_subscriptions: Arc<BookSubscriptions>,
     book_sync: BookSyncTracker,
     ws_client: BybitWebSocketClient,
     product_type: BybitProductType,
@@ -219,15 +225,23 @@ fn spawn_recovery_monitor(
             biased;
             () = task_cancel.cancelled() => {}
             () = time::sleep(snapshot_timeout) => {
-                let expired = book_sync.take_expired_snapshots(product_type, Instant::now());
+                let recoveries = book_sync.claim_expired_snapshot_recoveries(
+                    &book_subscriptions,
+                    product_type,
+                    Instant::now(),
+                );
 
-                for signal in expired {
+                for (instrument_id, depth, recovery) in recoveries {
+                    let signal = BookSyncSignal {
+                        instrument_id,
+                        kind: BookSyncSignalKind::SnapshotMissing,
+                    };
                     signal.log();
-                    start_recovery(
-                        signal.instrument_id,
-                        &book_depths,
-                        &book_sync,
-                        &ws_client,
+                    spawn_recovery_task(
+                        instrument_id,
+                        depth,
+                        recovery,
+                        ws_client.clone(),
                         snapshot_timeout,
                         &spawner,
                     );
@@ -244,13 +258,17 @@ fn spawn_recovery_monitor(
 /// Starts recovery for `instrument_id` unless another owner holds the book.
 pub(crate) fn start_recovery(
     instrument_id: InstrumentId,
-    book_depths: &AtomicMap<InstrumentId, u32>,
+    book_subscriptions: &BookSubscriptions,
     book_sync: &BookSyncTracker,
     ws_client: &BybitWebSocketClient,
     snapshot_timeout: Duration,
     tasks: &TaskSpawner,
 ) {
-    let Some(depth) = book_depths.get_cloned(&instrument_id) else {
+    let Some(depth) = book_subscriptions
+        .load()
+        .get(&instrument_id)
+        .map(|book| book.depth)
+    else {
         return;
     };
 
@@ -291,7 +309,7 @@ fn spawn_recovery_task(
                 |attempt_cancel, gate| ws_client.resubscribe_book(
                     instrument_id, depth, attempt_cancel, gate,
                 ),
-                should_retry_bybit_error,
+                should_retry_book_recovery_error,
                 BybitWsError::ClientError,
                 || BybitWsError::ClientError(format!(
                     "Book snapshot timed out after {}ms",
@@ -304,5 +322,72 @@ fn spawn_recovery_task(
     // A refused task drops the guard, which cancels the claimed episode
     if let Err(e) = tasks.spawn(task) {
         log::debug!("Skipping book recovery for {instrument_id} after Bybit shutdown began: {e}");
+    }
+}
+
+fn should_retry_book_recovery_error(error: &BybitWsError) -> bool {
+    matches!(error, BybitWsError::Json(_)) || should_retry_bybit_error(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{future::ready, sync::Arc};
+
+    use nautilus_live::book::snapshot::SnapshotGate;
+
+    use super::{
+        BookSyncTracker, BybitWsError, Duration, Instant, InstrumentId,
+        should_retry_book_recovery_error,
+    };
+    use crate::book::BookSequenceOutcome;
+
+    #[tokio::test(start_paused = true)]
+    async fn rejected_snapshot_retries_within_budget() {
+        let instrument_id = InstrumentId::from("BTCUSDT-LINEAR.BYBIT");
+        let tracker = BookSyncTracker::default();
+        tracker.record_subscription(instrument_id, Instant::now(), SnapshotGate::default());
+        let recovery = tracker.claim_recovery(instrument_id).unwrap();
+        let episode = Arc::clone(&recovery);
+        let (writes, mut writes_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let task = tokio::spawn(async move {
+            episode
+                .run(
+                    instrument_id,
+                    Duration::ZERO,
+                    |_, gate| {
+                        gate.open();
+                        writes.send(()).unwrap();
+                        ready(Ok(()))
+                    },
+                    should_retry_book_recovery_error,
+                    BybitWsError::ClientError,
+                    || BybitWsError::ClientError("Snapshot timeout".to_string()),
+                )
+                .await;
+        });
+
+        let limit = Duration::from_secs(10);
+
+        assert_eq!(
+            tokio::time::timeout(limit, writes_rx.recv()).await.unwrap(),
+            Some(())
+        );
+
+        let rejected = tracker.accept_snapshot::<()>(instrument_id, || {
+            Err(BybitWsError::Json("Invalid level".to_string()))
+        });
+
+        assert_eq!(rejected, Err(BookSequenceOutcome::Suppress));
+
+        assert_eq!(
+            tokio::time::timeout(limit, writes_rx.recv()).await.unwrap(),
+            Some(())
+        );
+        let snapshot = tracker.accept_snapshot(instrument_id, || Ok((200, ())));
+
+        assert_eq!(snapshot, Ok(()));
+        tokio::time::timeout(limit, task).await.unwrap().unwrap();
+        assert!(recovery.is_accepted());
     }
 }

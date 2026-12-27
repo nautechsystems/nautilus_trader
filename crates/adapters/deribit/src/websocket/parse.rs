@@ -31,7 +31,7 @@ use nautilus_model::{
     enums::{
         AggregationSource, AggressorSide, BarAggregation, BookAction, GreeksConvention,
         LiquiditySide, OrderSide, OrderStatus, OrderType, PositionSide, PriceType, RecordFlag,
-        TimeInForce,
+        TimeInForce, TriggerType,
     },
     events::{OrderAccepted, OrderCanceled, OrderExpired, OrderUpdated},
     identifiers::{
@@ -841,12 +841,12 @@ pub fn parse_user_order_msg(
         report = report.with_avg_px(avg_price);
     }
 
-    // Add trigger price for stop/take orders
     if let Some(trigger_price) = msg.trigger_price
         && !trigger_price.is_zero()
     {
-        let trigger = Price::from_decimal_dp(trigger_price, price_precision)?;
-        report = report.with_trigger_price(trigger);
+        let trigger_price = Price::from_decimal_dp(trigger_price, price_precision)?;
+        report = report.with_trigger_price(trigger_price);
+        report.trigger_type = parse_deribit_trigger_type(msg, order_type);
     }
 
     if msg.post_only {
@@ -904,6 +904,32 @@ pub(crate) fn parse_deribit_closed_order_status(state: &str) -> Option<OrderStat
         "cancelled" | "canceled" => Some(OrderStatus::Canceled),
         "expired" => Some(OrderStatus::Expired),
         _ => None,
+    }
+}
+
+fn parse_deribit_trigger_type(msg: &DeribitOrderMsg, order_type: OrderType) -> Option<TriggerType> {
+    if !matches!(
+        order_type,
+        OrderType::StopMarket
+            | OrderType::StopLimit
+            | OrderType::MarketIfTouched
+            | OrderType::LimitIfTouched
+    ) {
+        return None;
+    }
+
+    match msg.trigger.as_deref()? {
+        "last_price" => Some(TriggerType::LastPrice),
+        "mark_price" => Some(TriggerType::MarkPrice),
+        "index_price" => Some(TriggerType::IndexPrice),
+        trigger => {
+            log::warn!(
+                "Unknown Deribit trigger '{trigger}' for order {} on {}",
+                msg.order_id,
+                msg.instrument_name
+            );
+            None
+        }
     }
 }
 
@@ -2579,8 +2605,73 @@ mod tests {
         assert_eq!(report.order_type, OrderType::StopMarket);
         assert_eq!(report.order_status, OrderStatus::Accepted);
         assert!(report.price.is_none());
-        assert!(report.trigger_price.is_some());
+        assert_eq!(
+            report.trigger_price.map(|price| price.as_decimal()),
+            Some(dec!(2228.0))
+        );
+        assert_eq!(report.trigger_type, Some(TriggerType::MarkPrice));
         assert!(report.reduce_only);
+    }
+
+    #[rstest]
+    #[case(
+        "stop_limit",
+        Some("last_price"),
+        Some("2937.5"),
+        Some(TriggerType::LastPrice)
+    )]
+    #[case(
+        "stop_limit",
+        Some("mark_price"),
+        Some("2937.5"),
+        Some(TriggerType::MarkPrice)
+    )]
+    #[case(
+        "take_limit",
+        Some("index_price"),
+        Some("2937.5"),
+        Some(TriggerType::IndexPrice)
+    )]
+    #[case(
+        "take_market",
+        Some("last_price"),
+        Some("2937.5"),
+        Some(TriggerType::LastPrice)
+    )]
+    #[case("stop_limit", Some("bid_ask"), Some("2937.5"), None)]
+    #[case("stop_limit", None, Some("2937.5"), None)]
+    #[case("stop_limit", Some("mark_price"), None, None)]
+    #[case("stop_limit", Some("mark_price"), Some("0"), None)]
+    fn test_parse_user_order_msg_trigger_type(
+        #[case] order_type: &str,
+        #[case] trigger: Option<&str>,
+        #[case] trigger_price: Option<&str>,
+        #[case] expected: Option<TriggerType>,
+    ) {
+        let json = load_test_json("ws_order_buy_response.json");
+        let mut response: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let row = &mut response["result"]["order"];
+        row["order_type"] = order_type.into();
+        row["order_state"] = "untriggered".into();
+
+        if let Some(trigger) = trigger {
+            row["trigger"] = trigger.into();
+        }
+
+        if let Some(trigger_price) = trigger_price {
+            row["trigger_price"] = trigger_price.into();
+        }
+
+        let order = serde_json::from_str(&row.to_string()).unwrap();
+        let instrument = test_perpetual_instrument();
+        let account_id = AccountId::new("DERIBIT-001");
+
+        let report =
+            parse_user_order_msg(&order, &instrument, account_id, UnixNanos::default()).unwrap();
+
+        let expected_price = trigger_price.filter(|price| *price != "0").map(Price::from);
+        assert_eq!(report.trigger_price, expected_price);
+        assert_eq!(report.trigger_type, expected);
     }
 
     #[rstest]
@@ -2638,6 +2729,8 @@ mod tests {
         // Note: 0.001 truncates to 0.0 due to BTC-PERPETUAL size_precision=0
         assert_eq!(report.quantity.as_f64(), 0.0);
         assert_eq!(report.filled_qty.as_f64(), 0.0);
+        assert_eq!(report.trigger_price, None);
+        assert_eq!(report.trigger_type, None);
         assert!(report.post_only);
         assert!(!report.reduce_only);
     }

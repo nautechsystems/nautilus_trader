@@ -450,7 +450,7 @@ Kraken takes a `GTD` expiry in whole seconds, so the adapter drops any fraction 
 | `post_only`      | ✓    | ✓       | Available for limit orders.                                |
 | `reduce_only`    | ✓    | ✓       | Spot requires a margin account and resolved leverage.      |
 | `quote_quantity` | ✓    | -       | Spot only. Volume in quote currency (`viqc`); REST routed. |
-| `display_qty`    | ✓    | -       | Spot only. Iceberg orders (`displayvol`).                  |
+| `display_qty`    | ✓    | -       | Spot only. Iceberg (`displayvol`) if below the quantity.   |
 
 ### Trigger types
 
@@ -717,6 +717,13 @@ Untracked cancellations produce status reports, except for skipped `partial_fill
 | ------------------------------ | ---------------------------------- |
 | Cancel-only message            | No cumulative filled quantity.     |
 | No tracked identity            | No resolvable or registered order. |
+
+A cancel-only message names only the order ID. For an untracked order, the adapter takes the instrument
+and total quantity of the status report from the last order delta or `open_orders_snapshot` that listed the
+order. Kraken sends the snapshot after a subscribe, so it covers orders already resting at startup. The
+snapshot supplies nothing else: REST reconciliation reports the orders themselves. If neither listed the
+order in a form the adapter can read, the adapter logs a warning and leaves the cancellation to
+reconciliation.
 
 The adapter skips cancel-only `full_fill` and `partial_fill` removals: full fills close through the fills
 stream; partial-fill remainders need reconciliation unless a full order delta arrives. Other cancel-only

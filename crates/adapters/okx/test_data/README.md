@@ -1,4 +1,4 @@
-# OKX HTTP fixtures
+# OKX Test Fixtures
 
 `http_get_account_configuration.json` follows the response example in the
 [official account-configuration documentation](https://www.okx.com/docs-v5/en/#trading-account-rest-api-get-account-configuration),
@@ -27,3 +27,12 @@ IDs. Those variants are not venue captures.
 `http_error_not_found.json` is the HTTP 404 body OKX returned on 2026-09-29 for
 an unknown `/api/v5` path. Its `code` is a number, unlike the string codes in
 OKX API error responses.
+
+`http_get_instruments_events.json` comes from OKX Global mainnet's public
+`GET /api/v5/public/instruments?instType=EVENTS&seriesId=BTC-UPDOWN-5MIN` on 2026-12-26.
+The fixture narrows the response's `data` array to the live row for `BTC-UPDOWN-5MIN-261226-2235-2240`.
+
+`ws_instruments_events.json` is the complete public `instruments` frame from
+OKX Global mainnet for the 2026-12-26 14:40 UTC settlement. The frame includes
+the same BTC instrument and omits `seriesId` on all three rows. The tests
+vary these captures to check field precedence, identity conflicts, and stale updates.

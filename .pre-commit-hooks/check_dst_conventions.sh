@@ -328,8 +328,8 @@ has_preceding_dst_cfg() {
   local start_line=$((line_num - 15))
   ((start_line < 1)) && start_line=1
 
-  sed -n "${start_line},$((line_num - 1))p" "$file" 2> /dev/null |
-    grep -qE '#\[cfg\(not\(all\(feature[[:space:]]*=[[:space:]]*"simulation"[[:space:]]*,[[:space:]]*madsim\)\)\)\]|#\[cfg\(not\(madsim\)\)\]'
+  grep -qE '#\[cfg\(not\(all\(feature[[:space:]]*=[[:space:]]*"simulation"[[:space:]]*,[[:space:]]*madsim\)\)\)\]|#\[cfg\(not\(madsim\)\)\]' \
+    < <(sed -n "${start_line},$((line_num - 1))p" "$file" 2> /dev/null)
 }
 
 report() {

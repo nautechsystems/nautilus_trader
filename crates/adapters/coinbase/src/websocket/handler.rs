@@ -37,14 +37,17 @@ use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
 
 use crate::{
-    common::consts::COINBASE_VENUE,
+    common::{consts::COINBASE_VENUE, enums::CoinbaseWsChannel},
     websocket::{
-        client::COINBASE_WS_SUBSCRIPTION_KEYS,
+        client::{COINBASE_WS_SUBSCRIPTION_KEYS, MarketDataTopic},
         error::CoinbaseWsError,
-        messages::{CoinbaseWsMessage, WsEventType, WsOrderUpdate},
+        messages::{
+            CoinbaseWsMessage, WsEventType, WsMarketTradesEvent, WsOrderUpdate, WsTickerEvent,
+        },
         parse::{
-            parse_ws_candle, parse_ws_l2_snapshot, parse_ws_l2_update, parse_ws_status_product,
-            parse_ws_ticker, parse_ws_trade, parse_ws_user_event_to_order_status_report,
+            candle_bar_type, parse_ws_candle, parse_ws_l2_snapshot, parse_ws_l2_update,
+            parse_ws_status_product, parse_ws_ticker, parse_ws_trade,
+            parse_ws_user_event_to_order_status_report,
         },
     },
 };
@@ -158,7 +161,7 @@ pub enum NautilusWsMessage {
     InstrumentStatus(Box<InstrumentStatus>),
     /// The connection was re-established after a drop.
     Reconnected,
-    /// An envelope `sequence_num` skipped or repeated, so at least one envelope was lost.
+    /// An envelope's `sequence_num` skips, repeats, or goes backward.
     ///
     /// Emitted before the messages of the envelope that revealed the gap.
     SequenceGap { expected: u64, received: u64 },
@@ -191,11 +194,12 @@ pub struct FeedHandler {
     /// `resolve_instrument_id_from_aliases` to re-key inbound messages whose wire
     /// `product_id` is the canonical alias of a subscribed/submitted product.
     subscription_aliases: Arc<AtomicMap<Ustr, Ustr>>,
+    market_data_subscriptions: Option<Arc<AtomicMap<MarketDataTopic, Vec<InstrumentId>>>>,
     bar_types: AHashMap<String, BarType>,
     account_id: Option<AccountId>,
     buffer: Vec<NautilusWsMessage>,
     last_heartbeat_counter: Option<u64>,
-    last_sequence_num: Option<u64>,
+    highest_sequence_num: Option<u64>,
 }
 
 impl FeedHandler {
@@ -214,11 +218,12 @@ impl FeedHandler {
             raw_rx,
             instruments: Arc::new(AtomicMap::new()),
             subscription_aliases,
+            market_data_subscriptions: None,
             bar_types: AHashMap::new(),
             account_id: None,
             buffer: Vec::new(),
             last_heartbeat_counter: None,
-            last_sequence_num: None,
+            highest_sequence_num: None,
         }
     }
 
@@ -227,6 +232,14 @@ impl FeedHandler {
         instruments: Arc<AtomicMap<InstrumentId, InstrumentAny>>,
     ) -> Self {
         self.instruments = instruments;
+        self
+    }
+
+    pub(super) fn with_market_data_subscriptions(
+        mut self,
+        subscriptions: Option<Arc<AtomicMap<MarketDataTopic, Vec<InstrumentId>>>>,
+    ) -> Self {
+        self.market_data_subscriptions = subscriptions;
         self
     }
 
@@ -261,8 +274,10 @@ impl FeedHandler {
                         HandlerCommand::SetClient(client) => {
                             self.client = Some(client);
                         }
-                        HandlerCommand::Subscribe { payload, .. }
-                        | HandlerCommand::Unsubscribe { payload, .. } => {
+                        HandlerCommand::Subscribe { channel, product_ids, payload } => {
+                            self.send_subscribe(channel, &product_ids, &payload).await;
+                        }
+                        HandlerCommand::Unsubscribe { payload, .. } => {
                             self.send_subscription(&payload).await;
                         }
                         HandlerCommand::BookSubscription { payloads, cancel, gate, completion } => {
@@ -327,6 +342,33 @@ impl FeedHandler {
         }
     }
 
+    async fn send_subscribe(
+        &self,
+        channel: CoinbaseWsChannel,
+        product_ids: &[Ustr],
+        payload: &SecretString,
+    ) {
+        // A queued replay can outlive the owner that requested it
+        if matches!(
+            channel,
+            CoinbaseWsChannel::Ticker
+                | CoinbaseWsChannel::MarketTrades
+                | CoinbaseWsChannel::Candles
+        ) && let Some(subscriptions) = &self.market_data_subscriptions
+        {
+            let subscriptions = subscriptions.load();
+
+            if product_ids
+                .iter()
+                .any(|&product_id| !subscriptions.contains_key(&(channel, product_id)))
+            {
+                return;
+            }
+        }
+
+        self.send_subscription(payload).await;
+    }
+
     async fn send_subscription(&self, payload: &SecretString) {
         let Some(client) = &self.client else {
             log::warn!("Cannot send subscription, no WebSocket client set");
@@ -373,7 +415,7 @@ impl FeedHandler {
     fn handle_text(&mut self, text: &str) -> Option<NautilusWsMessage> {
         if text == RECONNECTED {
             self.last_heartbeat_counter = None;
-            self.last_sequence_num = None;
+            self.highest_sequence_num = None;
             return Some(NautilusWsMessage::Reconnected);
         }
 
@@ -392,7 +434,7 @@ impl FeedHandler {
 
                 log::warn!("Failed to parse WS message: {e}");
 
-                // An envelope this handler cannot parse still advances the connection sequence
+                // An envelope this handler cannot parse can still advance the connection sequence
                 let envelope = serde_json::from_str::<SequencedEnvelope>(text).ok()?;
                 return self.note_sequence_num(envelope.sequence_num).map(
                     |(expected, received)| NautilusWsMessage::SequenceGap { expected, received },
@@ -400,8 +442,18 @@ impl FeedHandler {
             }
         };
 
-        let gap = self.note_sequence_num(msg.sequence_num());
-        let output = self.dispatch_message(msg, ts_init);
+        let sequence_num = msg.sequence_num();
+        let obsolete_book_frame = matches!(msg, CoinbaseWsMessage::L2Data { .. })
+            && self
+                .highest_sequence_num
+                .is_some_and(|highest| sequence_num <= highest);
+        let gap = self.note_sequence_num(sequence_num);
+
+        let output = if obsolete_book_frame {
+            None
+        } else {
+            self.dispatch_message(msg, ts_init)
+        };
 
         match gap {
             Some((expected, received)) => {
@@ -429,10 +481,10 @@ impl FeedHandler {
             }
             CoinbaseWsMessage::Ticker {
                 timestamp, events, ..
-            }
-            | CoinbaseWsMessage::TickerBatch {
+            } => self.handle_ticker(CoinbaseWsChannel::Ticker, &events, &timestamp, ts_init),
+            CoinbaseWsMessage::TickerBatch {
                 timestamp, events, ..
-            } => self.handle_ticker(&events, &timestamp, ts_init),
+            } => self.handle_ticker(CoinbaseWsChannel::TickerBatch, &events, &timestamp, ts_init),
             CoinbaseWsMessage::Candles { events, .. } => self.handle_candles(&events, ts_init),
             CoinbaseWsMessage::Heartbeats { events, .. } => {
                 for event in events {
@@ -464,12 +516,14 @@ impl FeedHandler {
     }
 
     fn note_sequence_num(&mut self, sequence_num: u64) -> Option<(u64, u64)> {
-        let gap = self.last_sequence_num.and_then(|last| {
-            let expected = last.saturating_add(1);
-            (sequence_num != expected).then_some((expected, sequence_num))
-        });
-        self.last_sequence_num = Some(sequence_num);
-        gap
+        let highest = self.highest_sequence_num;
+        self.highest_sequence_num = Some(highest.unwrap_or_default().max(sequence_num));
+
+        highest.and_then(|highest| {
+            let expected = highest.saturating_add(1);
+            (sequence_num != expected || sequence_num == highest)
+                .then_some((expected, sequence_num))
+        })
     }
 
     fn note_heartbeat_counter(&mut self, counter: u64) -> Option<(u64, u64)> {
@@ -537,114 +591,80 @@ impl FeedHandler {
 
     fn handle_market_trades(
         &mut self,
-        events: &[crate::websocket::messages::WsMarketTradesEvent],
+        events: &[WsMarketTradesEvent],
         ts_init: UnixNanos,
     ) -> Option<NautilusWsMessage> {
+        let channel = CoinbaseWsChannel::MarketTrades;
+        let subscriptions = self
+            .market_data_subscriptions
+            .as_ref()
+            .map(|subs| subs.load());
         let aliases = self.subscription_aliases.load();
+        let instruments = self.instruments.load();
+        let mut first = None;
 
-        for event in events {
-            for trade in &event.trades {
-                let instrument_id = resolve_instrument_id_from_aliases(&aliases, &trade.product_id);
-
-                let instruments = self.instruments.load();
-                let instrument = match instruments.get(&instrument_id) {
-                    Some(inst) => inst,
-                    None => {
-                        log::warn!("No instrument cached for {instrument_id}");
-                        continue;
-                    }
+        for trade in events.iter().flat_map(|event| &event.trades) {
+            for instrument_id in market_data_destinations(
+                subscriptions.as_deref().map(Arc::as_ref),
+                &aliases,
+                (channel, trade.product_id),
+            ) {
+                let Some(instrument) = instruments.get(&instrument_id) else {
+                    log::warn!("No instrument cached for {instrument_id}");
+                    continue;
                 };
 
-                match parse_ws_trade(trade, instrument, ts_init) {
-                    Ok(tick) => {
-                        self.buffer_remaining_trades(events, event, trade, ts_init);
-                        // Reverse so pop() drains in exchange order
-                        self.buffer.reverse();
-                        return Some(NautilusWsMessage::Trade(tick));
-                    }
+                match parse_ws_trade(trade, instrument, ts_init).map(NautilusWsMessage::Trade) {
+                    Ok(msg) if first.is_none() => first = Some(msg),
+                    Ok(msg) => self.buffer.push(msg),
                     Err(e) => log::warn!("Failed to parse trade: {e}"),
                 }
             }
         }
-        None
-    }
 
-    fn buffer_remaining_trades(
-        &mut self,
-        events: &[crate::websocket::messages::WsMarketTradesEvent],
-        current_event: &crate::websocket::messages::WsMarketTradesEvent,
-        current_trade: &crate::websocket::messages::WsTrade,
-        ts_init: UnixNanos,
-    ) {
-        let mut found_current = false;
-        let aliases = self.subscription_aliases.load();
-
-        for event in events {
-            let is_current_event = std::ptr::eq(event, current_event);
-
-            for trade in &event.trades {
-                if !found_current {
-                    if is_current_event && std::ptr::eq(trade, current_trade) {
-                        found_current = true;
-                    }
-                    continue;
-                }
-
-                let instrument_id = resolve_instrument_id_from_aliases(&aliases, &trade.product_id);
-
-                let instruments = self.instruments.load();
-                if let Some(instrument) = instruments.get(&instrument_id)
-                    && let Ok(tick) = parse_ws_trade(trade, instrument, ts_init)
-                {
-                    self.buffer.push(NautilusWsMessage::Trade(tick));
-                }
-            }
-        }
+        self.buffer.reverse();
+        first
     }
 
     fn handle_ticker(
         &mut self,
-        events: &[crate::websocket::messages::WsTickerEvent],
+        channel: CoinbaseWsChannel,
+        events: &[WsTickerEvent],
         timestamp: &str,
         ts_init: UnixNanos,
     ) -> Option<NautilusWsMessage> {
         let ts_event = crate::http::parse::parse_rfc3339_timestamp(timestamp).unwrap_or(ts_init);
-
-        let mut first: Option<NautilusWsMessage> = None;
+        let subscriptions = self
+            .market_data_subscriptions
+            .as_ref()
+            .filter(|_| channel == CoinbaseWsChannel::Ticker)
+            .map(|subs| subs.load());
         let aliases = self.subscription_aliases.load();
+        let instruments = self.instruments.load();
+        let mut first = None;
 
-        for event in events {
-            for ticker in &event.tickers {
-                let instrument_id =
-                    resolve_instrument_id_from_aliases(&aliases, &ticker.product_id);
-
-                let instruments = self.instruments.load();
-                let instrument = match instruments.get(&instrument_id) {
-                    Some(inst) => inst,
-                    None => {
-                        log::warn!("No instrument cached for {instrument_id}");
-                        continue;
-                    }
+        for ticker in events.iter().flat_map(|event| &event.tickers) {
+            for instrument_id in market_data_destinations(
+                subscriptions.as_deref().map(Arc::as_ref),
+                &aliases,
+                (channel, ticker.product_id),
+            ) {
+                let Some(instrument) = instruments.get(&instrument_id) else {
+                    log::warn!("No instrument cached for {instrument_id}");
+                    continue;
                 };
 
-                match parse_ws_ticker(ticker, instrument, ts_event, ts_init) {
-                    Ok(quote) => {
-                        let msg = NautilusWsMessage::Quote(quote);
-
-                        if first.is_none() {
-                            first = Some(msg);
-                        } else {
-                            self.buffer.push(msg);
-                        }
-                    }
+                match parse_ws_ticker(ticker, instrument, ts_event, ts_init)
+                    .map(NautilusWsMessage::Quote)
+                {
+                    Ok(msg) if first.is_none() => first = Some(msg),
+                    Ok(msg) => self.buffer.push(msg),
                     Err(e) => log::warn!("Failed to parse ticker: {e}"),
                 }
             }
         }
 
-        if first.is_some() {
-            self.buffer.reverse();
-        }
+        self.buffer.reverse();
         first
     }
 
@@ -802,53 +822,72 @@ impl FeedHandler {
         events: &[crate::websocket::messages::WsCandlesEvent],
         ts_init: UnixNanos,
     ) -> Option<NautilusWsMessage> {
-        let mut first: Option<NautilusWsMessage> = None;
+        let subscriptions = self
+            .market_data_subscriptions
+            .as_ref()
+            .map(|subs| subs.load());
+        let subscriptions = subscriptions.as_deref().map(Arc::as_ref);
         let aliases = self.subscription_aliases.load();
+        let instruments = self.instruments.load();
+        let mut first = None;
 
-        for event in events {
-            for candle in &event.candles {
+        for candle in events.iter().flat_map(|event| &event.candles) {
+            let direct_bar_type = if subscriptions.is_some() {
+                None
+            } else {
                 let key = candle.product_id.as_str();
 
-                let bar_type = match self.bar_types.get(key) {
-                    Some(bt) => *bt,
-                    None => {
-                        log::debug!("No bar type registered for {key}");
-                        continue;
-                    }
+                let Some(&bar_type) = self.bar_types.get(key) else {
+                    log::debug!("No bar type registered for {key}");
+                    continue;
                 };
 
-                let instrument_id =
-                    resolve_instrument_id_from_aliases(&aliases, &candle.product_id);
+                Some(bar_type)
+            };
 
-                let instruments = self.instruments.load();
-                let instrument = match instruments.get(&instrument_id) {
-                    Some(inst) => inst,
-                    None => {
-                        log::warn!("No instrument cached for {instrument_id}");
-                        continue;
-                    }
+            for instrument_id in market_data_destinations(
+                subscriptions,
+                &aliases,
+                (CoinbaseWsChannel::Candles, candle.product_id),
+            ) {
+                let Some(instrument) = instruments.get(&instrument_id) else {
+                    log::warn!("No instrument cached for {instrument_id}");
+                    continue;
                 };
 
-                match parse_ws_candle(candle, bar_type, instrument, ts_init) {
-                    Ok(bar) => {
-                        let msg = NautilusWsMessage::Bar(bar);
-
-                        if first.is_none() {
-                            first = Some(msg);
-                        } else {
-                            self.buffer.push(msg);
-                        }
-                    }
+                let bar_type = direct_bar_type.unwrap_or_else(|| candle_bar_type(instrument_id));
+                match parse_ws_candle(candle, bar_type, instrument, ts_init)
+                    .map(NautilusWsMessage::Bar)
+                {
+                    Ok(msg) if first.is_none() => first = Some(msg),
+                    Ok(msg) => self.buffer.push(msg),
                     Err(e) => log::warn!("Failed to parse candle: {e}"),
                 }
             }
         }
 
-        if first.is_some() {
-            self.buffer.reverse();
-        }
+        self.buffer.reverse();
         first
     }
+}
+
+fn market_data_destinations<'a>(
+    subscriptions: Option<&'a AHashMap<MarketDataTopic, Vec<InstrumentId>>>,
+    aliases: &AHashMap<Ustr, Ustr>,
+    topic: MarketDataTopic,
+) -> impl Iterator<Item = InstrumentId> + use<'a> {
+    let (subscribed, direct) = match subscriptions {
+        Some(subscriptions) => (
+            subscriptions.get(&topic).map_or(&[][..], Vec::as_slice),
+            None,
+        ),
+        None => (
+            &[][..],
+            Some(resolve_instrument_id_from_aliases(aliases, &topic.1)),
+        ),
+    };
+
+    subscribed.iter().copied().chain(direct)
 }
 
 #[cfg(test)]
@@ -1296,7 +1335,7 @@ mod tests {
 
         assert_eq!(snapshots, ["BTC-USD", "ETH-USD", "BTC-USD"]);
         assert!(updates > 200, "updates={updates}");
-        assert_eq!(handler.last_sequence_num, Some(300));
+        assert_eq!(handler.highest_sequence_num, Some(300));
     }
 
     #[rstest]
@@ -1364,6 +1403,47 @@ mod tests {
     }
 
     #[rstest]
+    #[case::repeated(0)]
+    #[case::backward_after_heartbeat(16)]
+    fn test_obsolete_book_snapshot_reports_gap_without_deltas(#[case] latest: usize) {
+        let mut handler = capture_handler();
+        let frames = capture_frames();
+
+        handle_frame(&mut handler, &frames[latest]);
+        let obsolete = handle_frame(&mut handler, &frames[0]);
+        let update = handle_frame(&mut handler, &frames[latest + 1]);
+
+        assert!(matches!(
+            obsolete[..],
+            [NautilusWsMessage::SequenceGap {
+                expected,
+                received: 0
+            }] if expected == (latest + 1) as u64
+        ));
+        assert!(matches!(update[..], [NautilusWsMessage::Deltas(_)]));
+    }
+
+    #[rstest]
+    fn test_repeated_market_trade_envelope_reports_gap_before_trade_data() {
+        let mut handler = capture_handler();
+        let frames = capture_frames();
+
+        handle_frame(&mut handler, &frames[19]);
+        let repeated = handle_frame(&mut handler, &frames[19]);
+
+        assert!(matches!(
+            &repeated[..],
+            [
+                NautilusWsMessage::SequenceGap {
+                    expected: 20,
+                    received: 19
+                },
+                NautilusWsMessage::Trade(trade)
+            ] if trade.trade_id.as_str() == "1104124447"
+        ));
+    }
+
+    #[rstest]
     fn test_reconnect_resets_sequence_tracking() {
         let mut handler = capture_handler();
         let frames = capture_frames();
@@ -1371,17 +1451,19 @@ mod tests {
         for frame in &frames[..50] {
             handle_frame(&mut handler, frame);
         }
-        assert_eq!(handler.last_sequence_num, Some(49));
+
+        assert_eq!(handler.highest_sequence_num, Some(49));
 
         let reconnected = handle_frame(&mut handler, RECONNECTED);
         assert!(matches!(reconnected[..], [NautilusWsMessage::Reconnected]));
-        assert_eq!(handler.last_sequence_num, None);
+        assert_eq!(handler.highest_sequence_num, None);
 
         // A new connection numbers its envelopes from zero again
         for frame in &frames[..20] {
             assert!(!handle_frame(&mut handler, frame).iter().any(is_gap));
         }
-        assert_eq!(handler.last_sequence_num, Some(19));
+
+        assert_eq!(handler.highest_sequence_num, Some(19));
     }
 
     #[rstest]
@@ -1419,7 +1501,7 @@ mod tests {
             &output[..],
             [NautilusWsMessage::Error(message)] if message == "rate limit exceeded"
         ));
-        assert_eq!(handler.last_sequence_num, Some(0));
+        assert_eq!(handler.highest_sequence_num, Some(0));
         assert!(!handle_frame(&mut handler, &frames[1]).iter().any(is_gap));
     }
 

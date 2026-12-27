@@ -50,7 +50,7 @@ use nautilus_model::{
     },
     instruments::{
         BinaryOption, CryptoFuture, CryptoFuturesSpread, CryptoOption, CryptoOptionSpread,
-        CryptoPerpetual, CurrencyPair, InstrumentAny,
+        CryptoPerpetual, CurrencyPair, Instrument, InstrumentAny,
     },
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
     types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
@@ -82,6 +82,7 @@ use crate::{
 };
 
 pub(crate) const INST_ID_CODE_INFO_KEY: &str = "inst_id_code";
+pub(crate) const SERIES_ID_INFO_KEY: &str = "series_id";
 pub(crate) const TRADE_QUOTE_CCY_LIST_INFO_KEY: &str = "okx_trade_quote_ccy_list";
 
 pub(crate) fn prefer_rpi_response_fields(value: &mut serde_json::Value) {
@@ -2732,7 +2733,7 @@ fn build_event_contract_info(definition: &OKXInstrument) -> anyhow::Result<Param
     let mut map = serde_json::Map::new();
     if let Some(series_id) = definition.series_id {
         map.insert(
-            "series_id".to_string(),
+            SERIES_ID_INFO_KEY.to_owned(),
             serde_json::Value::String(series_id.to_string()),
         );
     }
@@ -2815,6 +2816,92 @@ pub fn parse_event_contract_instrument(
         .build()?;
 
     Ok(InstrumentAny::BinaryOption(instrument))
+}
+
+pub(crate) fn merge_event_series(update: &mut OKXInstrument, cached: Option<&InstrumentAny>) {
+    if update.inst_type != OKXInstrumentType::Events
+        || (update.series_id.is_some() && update.inst_id_code.is_some())
+    {
+        return;
+    }
+
+    let Some(cached) = cached else {
+        return;
+    };
+
+    let Some((series, cached_code)) = cached_event_series(
+        cached,
+        parse_instrument_id(update.inst_id),
+        update.inst_id,
+        update.inst_id_code,
+    ) else {
+        return;
+    };
+
+    if update
+        .series_id
+        .is_some_and(|supplied| supplied.as_str() != series)
+    {
+        return;
+    }
+
+    update.series_id.get_or_insert_with(|| Ustr::from(series));
+    update.inst_id_code = update.inst_id_code.or(cached_code);
+}
+
+pub(crate) fn merge_event_series_definition(update: &mut InstrumentAny, cached: &InstrumentAny) {
+    let InstrumentAny::BinaryOption(update) = update else {
+        return;
+    };
+
+    if update.description.is_some()
+        || okx_instrument_type_from_symbol(update.id.symbol.as_str()) != OKXInstrumentType::Events
+    {
+        return;
+    }
+
+    let Some(info) = &update.info else {
+        return;
+    };
+
+    let code = info.get_u64(INST_ID_CODE_INFO_KEY);
+
+    let Some((series, _)) = cached_event_series(cached, update.id, update.raw_symbol.inner(), code)
+    else {
+        return;
+    };
+
+    let mut info = (**info).clone();
+    info.insert(SERIES_ID_INFO_KEY.to_owned(), series.into());
+    update.description = Some(Ustr::from(series));
+    update.info = Some(Params::new(info));
+}
+
+fn cached_event_series(
+    cached: &InstrumentAny,
+    id: InstrumentId,
+    symbol: Ustr,
+    code: Option<u64>,
+) -> Option<(&str, Option<u64>)> {
+    let InstrumentAny::BinaryOption(cached) = cached else {
+        return None;
+    };
+
+    if cached.id != id || cached.raw_symbol.inner() != symbol {
+        return None;
+    }
+
+    let info = cached.info()?;
+    let cached_code = info.get_u64(INST_ID_CODE_INFO_KEY);
+
+    if matches!(code.zip(cached_code), Some((new, old)) if new != old) {
+        return None;
+    }
+
+    let series = info
+        .get_str(SERIES_ID_INFO_KEY)
+        .filter(|series| !series.is_empty())?;
+    Some((series, cached_code))
 }
 
 /// Parses an OKX account into a Nautilus account state.

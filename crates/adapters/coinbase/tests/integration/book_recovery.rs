@@ -89,6 +89,7 @@ struct Venue {
     hold_replay_until_unsubscribe: Option<&'static str>,
     // Product whose recovery snapshot is held until an unsubscribe arrives after `release` is set
     hold_product: Option<&'static str>,
+    hold_snapshot: Option<&'static str>,
     release: Arc<AtomicBool>,
     requests: Arc<Mutex<Vec<(String, String)>>>,
 }
@@ -143,7 +144,33 @@ fn level2_request(text: &str) -> Option<(String, Vec<String>)> {
     Some((action, products))
 }
 
-fn recovery_frames(product_id: &str, sequence_num: u64) -> [String; 2] {
+fn recovery_frames(
+    product_id: &str,
+    sequence_num: &mut u64,
+    hold_snapshot: &mut Option<&str>,
+) -> Vec<String> {
+    let mut frames = Vec::new();
+
+    if *hold_snapshot == Some(product_id) {
+        *hold_snapshot = None;
+        let mut heartbeat: Value =
+            serde_json::from_str(include_str!("../../test_data/ws_heartbeats.json")).unwrap();
+        heartbeat["sequence_num"] = json!(*sequence_num + 2);
+        frames.push(heartbeat.to_string());
+
+        let obsolete = book_frames(product_id, *sequence_num, ["90.00", "91.00"]);
+        frames.extend(obsolete);
+        *sequence_num += 3;
+    }
+
+    let fresh = book_frames(product_id, *sequence_num, ["100.00", "101.00"]);
+    frames.extend(fresh);
+    *sequence_num += 2;
+    frames
+}
+
+fn book_frames(product_id: &str, sequence_num: u64, prices: [&str; 2]) -> [String; 2] {
+    let [bid, ask] = prices;
     let snapshot = json!({
         "channel": "l2_data",
         "timestamp": "2026-10-09T07:02:00.000000000Z",
@@ -152,8 +179,8 @@ fn recovery_frames(product_id: &str, sequence_num: u64) -> [String; 2] {
             "type": "snapshot",
             "product_id": product_id,
             "updates": [
-                {"side": "bid", "event_time": "2026-10-09T07:02:00Z", "price_level": "100.00", "new_quantity": "1.0"},
-                {"side": "offer", "event_time": "2026-10-09T07:02:00Z", "price_level": "101.00", "new_quantity": "1.0"},
+                {"side": "bid", "event_time": "2026-10-09T07:02:00Z", "price_level": bid, "new_quantity": "1.0"},
+                {"side": "offer", "event_time": "2026-10-09T07:02:00Z", "price_level": ask, "new_quantity": "1.0"},
             ],
         }],
     });
@@ -165,7 +192,7 @@ fn recovery_frames(product_id: &str, sequence_num: u64) -> [String; 2] {
             "type": "update",
             "product_id": product_id,
             "updates": [
-                {"side": "bid", "event_time": "2026-10-09T07:02:00.1Z", "price_level": "100.00", "new_quantity": "2.0"},
+                {"side": "bid", "event_time": "2026-10-09T07:02:00.1Z", "price_level": bid, "new_quantity": "2.0"},
             ],
         }],
     });
@@ -179,6 +206,7 @@ async fn handle_ws_socket(socket: WebSocket, venue: Venue) {
     let mut replayed = false;
     let mut subscribed: Vec<String> = PRODUCTS.iter().map(|p| (*p).to_string()).collect();
     let mut held_replay = Vec::new();
+    let mut hold_snapshot = venue.hold_snapshot;
 
     while let Some(Ok(message)) = rx.next().await {
         let Message::Text(text) = message else {
@@ -254,12 +282,11 @@ async fn handle_ws_socket(socket: WebSocket, venue: Venue) {
                 continue;
             }
 
-            for frame in recovery_frames(&product, sequence_num) {
+            for frame in recovery_frames(&product, &mut sequence_num, &mut hold_snapshot) {
                 if tx.send(Message::Text(frame.into())).await.is_err() {
                     return;
                 }
             }
-            sequence_num += 2;
         }
     }
 }
@@ -474,6 +501,69 @@ async fn test_skipped_envelope_recovers_each_book(#[case] skipped: u64) {
             "{product}"
         );
     }
+
+    session.client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_held_snapshot_and_update_do_not_publish_after_later_heartbeat() {
+    let skipped = 150;
+
+    let venue = Venue {
+        skip_sequence_num: Some(skipped),
+        hold_snapshot: Some("BTC-USD"),
+        ..Venue::default()
+    };
+
+    let mut session = Session::start(venue.clone()).await;
+    let id = instrument_id("BTC-USD");
+
+    session
+        .collect_until(|books| {
+            books
+                .iter()
+                .filter(|deltas| deltas.instrument_id == id)
+                .skip_while(|deltas| !is_recovery_snapshot(deltas))
+                .count()
+                >= 2
+        })
+        .await;
+
+    let before = captured_events("BTC-USD", "snapshot", skipped)
+        + captured_events("BTC-USD", "update", skipped);
+    let emitted = session.emitted("BTC-USD");
+    let after = &emitted[before..];
+    assert_eq!(after.len(), 2);
+    assert!(is_snapshot(after[0]));
+    assert!(!is_snapshot(after[1]));
+
+    let levels = after
+        .iter()
+        .map(|batch| {
+            batch
+                .deltas
+                .iter()
+                .filter(|delta| delta.action != BookAction::Clear)
+                .map(|delta| (delta.order.price.to_string(), delta.order.size.to_string()))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        levels,
+        [
+            vec![
+                ("100.00".to_owned(), "1.00000000".to_owned()),
+                ("101.00".to_owned(), "1.00000000".to_owned()),
+            ],
+            vec![("100.00".to_owned(), "2.00000000".to_owned())],
+        ]
+    );
+    assert_eq!(
+        venue.requests("BTC-USD"),
+        ["subscribe", "unsubscribe", "subscribe"]
+    );
 
     session.client.disconnect().await.unwrap();
 }

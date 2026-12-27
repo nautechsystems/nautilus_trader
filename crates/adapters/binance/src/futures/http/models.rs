@@ -37,8 +37,8 @@ use nautilus_model::{
     types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Value, value::RawValue};
 use ustr::Ustr;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -66,7 +66,7 @@ pub struct BinanceServerTime {
     pub server_time: i64,
 }
 
-/// Public trade from `GET /fapi/v1/trades`.
+/// Public trade from `GET /fapi/v1/trades` or `GET /dapi/v1/trades`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BinanceFuturesTrade {
@@ -76,7 +76,8 @@ pub struct BinanceFuturesTrade {
     pub price: String,
     /// Trade quantity.
     pub qty: String,
-    /// Quote asset quantity.
+    /// Quote asset quantity, empty when omitted. COIN-M supplies base quantity.
+    #[serde(default)]
     pub quote_qty: String,
     /// Trade timestamp in milliseconds.
     pub time: i64,
@@ -529,6 +530,18 @@ pub struct BinanceOpenInterestHistRecord {
     /// USD-M-specific optional circulating supply field.
     #[serde(default, rename = "CMCCirculatingSupply")]
     pub cmc_circulating_supply: Option<String>,
+}
+
+pub(crate) struct BinanceOpenInterestHistRow(
+    pub(crate) Result<BinanceOpenInterestHistRecord, serde_json::Error>,
+);
+
+impl<'de> Deserialize<'de> for BinanceOpenInterestHistRow {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let row = <&RawValue>::deserialize(deserializer)?;
+        let record = serde_json::from_str(row.get());
+        Ok(Self(record))
+    }
 }
 
 /// Futures account balance entry.
@@ -1855,6 +1868,25 @@ mod tests {
 
     use super::*;
     use crate::common::testing::load_fixture_string;
+
+    #[rstest]
+    #[case::usdm("quoteQty", "97531.13", "97531.13")]
+    #[case::coinm("baseQty", "0.123", "")]
+    fn test_recent_trade_quote_quantity(
+        #[case] field: &str,
+        #[case] value: &str,
+        #[case] quote_qty: &str,
+    ) {
+        let mut payload = serde_json::json!({
+            "id": 51, "price": "42011.2", "qty": "2", "time": 1_700_000_000_123_i64,
+            "isBuyerMaker": true,
+        });
+        payload[field] = value.into();
+        let trade: BinanceFuturesTrade = serde_json::from_value(payload).unwrap();
+
+        assert_eq!(trade.quote_qty, quote_qty);
+        assert_eq!(trade.qty, "2");
+    }
 
     #[rstest]
     fn test_batch_error_cannot_deserialize_local_send_provenance(

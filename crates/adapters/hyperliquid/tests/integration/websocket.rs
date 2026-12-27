@@ -20,7 +20,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -63,7 +63,10 @@ struct TestServerState {
     subscription_events: Arc<tokio::sync::Mutex<Vec<(String, bool)>>>, // (type, success)
     fail_next_subscriptions: Arc<tokio::sync::Mutex<Vec<String>>>,
     drop_next_connection: Arc<AtomicBool>,
-    next_upgrade_delay_ms: Arc<AtomicU64>,
+    drop_on_quote_subscription: Arc<tokio::sync::Mutex<Option<&'static str>>>,
+    hold_next_upgrade: Arc<AtomicBool>,
+    upgrade_seen: Arc<tokio::sync::Notify>,
+    upgrade_release: Arc<tokio::sync::Notify>,
     send_initial_ping: Arc<AtomicBool>,
     received_pong: Arc<AtomicBool>,
     last_pong: Arc<tokio::sync::Mutex<Option<Vec<u8>>>>,
@@ -79,7 +82,10 @@ impl Default for TestServerState {
             subscription_events: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             fail_next_subscriptions: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             drop_next_connection: Arc::new(AtomicBool::new(false)),
-            next_upgrade_delay_ms: Arc::new(AtomicU64::new(0)),
+            drop_on_quote_subscription: Arc::default(),
+            hold_next_upgrade: Arc::default(),
+            upgrade_seen: Arc::default(),
+            upgrade_release: Arc::default(),
             send_initial_ping: Arc::new(AtomicBool::new(false)),
             received_pong: Arc::new(AtomicBool::new(false)),
             last_pong: Arc::new(tokio::sync::Mutex::new(None)),
@@ -114,10 +120,24 @@ impl TestServerState {
         }
     }
 
-    fn delay_next_upgrade(&self, delay: Duration) {
-        let delay_ms = u64::try_from(delay.as_millis()).expect("upgrade delay too large");
-        self.next_upgrade_delay_ms
-            .store(delay_ms, Ordering::Relaxed);
+    async fn should_drop_on_subscription(&self, topic: &str, subscription: &Value) -> bool {
+        if self.drop_next_connection.swap(false, Ordering::Relaxed) {
+            return true;
+        }
+
+        if topic != "bbo" {
+            return false;
+        }
+
+        let mut expected_coin = self.drop_on_quote_subscription.lock().await;
+        if let Some(coin) = *expected_coin
+            && subscription["coin"] == coin
+        {
+            *expected_coin = None;
+            return true;
+        }
+
+        false
     }
 }
 
@@ -135,9 +155,9 @@ async fn handle_ws_upgrade(
     ws: WebSocketUpgrade,
     State(state): State<Arc<TestServerState>>,
 ) -> Response {
-    let upgrade_delay_ms = state.next_upgrade_delay_ms.swap(0, Ordering::Relaxed);
-    if upgrade_delay_ms > 0 {
-        tokio::time::sleep(Duration::from_millis(upgrade_delay_ms)).await;
+    if state.hold_next_upgrade.swap(false, Ordering::Relaxed) {
+        state.upgrade_seen.notify_one();
+        state.upgrade_release.notified().await;
     }
 
     ws.on_upgrade(move |socket| handle_socket(socket, state))
@@ -258,7 +278,10 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
                                     }
                                 }
 
-                                if state.drop_next_connection.swap(false, Ordering::Relaxed) {
+                                if state
+                                    .should_drop_on_subscription(sub_type, subscription)
+                                    .await
+                                {
                                     let _ = socket.send(Message::Close(None)).await;
                                     break;
                                 }
@@ -338,7 +361,6 @@ async fn start_ws_server(state: Arc<TestServerState>) -> SocketAddr {
             .expect("websocket server failed");
     });
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
     addr
 }
 
@@ -427,41 +449,30 @@ async fn wait_until_active(
     timeout_secs: f64,
 ) -> anyhow::Result<()> {
     let timeout = Duration::from_secs_f64(timeout_secs);
-    let start = std::time::Instant::now();
-
-    while start.elapsed() < timeout {
-        if client.is_active() {
-            return Ok(());
+    tokio::time::timeout(timeout, async {
+        let mut checks = tokio::time::interval(Duration::from_millis(50));
+        while !client.is_active() {
+            checks.tick().await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-
-    anyhow::bail!("Timeout waiting for client to become active")
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("Timeout waiting for client to become active"))
 }
 
 async fn wait_for_subscription_events<F>(
     state: &TestServerState,
     timeout: Duration,
-    mut predicate: F,
+    predicate: F,
 ) -> Vec<(String, bool)>
 where
-    F: FnMut(&[(String, bool)]) -> bool,
+    F: Fn(&[(String, bool)]) -> bool,
 {
-    let state_clone = state.clone();
-    let poll = async {
-        loop {
-            let events = state_clone.subscription_events().await;
-            if predicate(&events) {
-                return events;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    };
-
-    match tokio::time::timeout(timeout, poll).await {
-        Ok(events) => events,
-        Err(_) => state.subscription_events().await,
-    }
+    wait_until_async(
+        || async { predicate(&state.subscription_events.lock().await) },
+        timeout,
+    )
+    .await;
+    state.subscription_events().await
 }
 
 async fn wait_for_connection_count(state: &TestServerState, expected: usize, timeout: Duration) {
@@ -473,6 +484,20 @@ async fn wait_for_connection_count(state: &TestServerState, expected: usize, tim
         timeout,
     )
     .await;
+}
+
+async fn recv_reconnected(client: &mut HyperliquidWebSocketClient) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = client.next_event().await.expect("WebSocket stream closed");
+
+            if matches!(event, NautilusWsMessage::Reconnected) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for reconnect notification");
 }
 
 #[rstest]
@@ -500,7 +525,7 @@ async fn test_websocket_connection() {
 }
 
 #[rstest]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_wait_until_active_timeout() {
     let client = connect_client("ws://127.0.0.1:0/ws", None).await;
     let result = wait_until_active(&client, 0.1).await;
@@ -532,7 +557,6 @@ async fn test_is_active_lifecycle() {
     );
 
     client.disconnect().await.expect("close failed");
-    tokio::time::sleep(Duration::from_millis(100)).await;
 
     assert!(
         !client.is_active(),
@@ -559,7 +583,6 @@ async fn test_is_active_false_after_close() {
     );
 
     client.disconnect().await.expect("close failed");
-    tokio::time::sleep(Duration::from_millis(100)).await;
 
     assert!(
         !client.is_active(),
@@ -581,19 +604,24 @@ async fn test_is_active_false_during_reconnection() {
         .expect("client inactive");
     assert!(client.is_active(), "Client should be active after connect");
 
-    state.delay_next_upgrade(Duration::from_millis(500));
+    state.hold_next_upgrade.store(true, Ordering::Relaxed);
     state.drop_next_connection.store(true, Ordering::Relaxed);
-    let _ = client
+    client
         .subscribe_trades(InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"))
-        .await;
+        .await
+        .expect("subscribe failed");
 
-    wait_until_async(|| async { !client.is_active() }, Duration::from_secs(2)).await;
+    tokio::time::timeout(Duration::from_secs(5), state.upgrade_seen.notified())
+        .await
+        .expect("reconnect upgrade did not arrive");
 
     assert!(
         !client.is_active(),
         "Client should not be active during reconnection"
     );
 
+    state.upgrade_release.notify_one();
+    recv_reconnected(&mut client).await;
     wait_until_active(&client, 5.0)
         .await
         .expect("client did not reconnect");
@@ -1205,8 +1233,9 @@ async fn test_reconnection_scenario() {
 
 #[rstest]
 #[tokio::test]
-async fn test_heartbeat_timeout_reconnection() {
+async fn test_client_remains_active_after_peer_ping() {
     let state = Arc::new(TestServerState::default());
+    state.send_initial_ping.store(true, Ordering::Relaxed);
     let addr = start_ws_server(state.clone()).await;
     let ws_url = format!("ws://{addr}/ws");
 
@@ -1221,8 +1250,19 @@ async fn test_heartbeat_timeout_reconnection() {
         .await
         .expect("subscribe failed");
 
-    // Client should maintain connection with heartbeat
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    let events = wait_for_subscription_events(&state, Duration::from_secs(5), |events| {
+        events
+            .iter()
+            .any(|(topic, success)| topic == "trades" && *success)
+    })
+    .await;
+
+    wait_until_async(
+        || async { state.last_pong.lock().await.as_deref() == Some(TEST_PING_PAYLOAD) },
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(events, vec![("trades".to_string(), true)]);
     assert!(client.is_active(), "Client should still be active");
 
     client.disconnect().await.expect("close failed");
@@ -1243,37 +1283,20 @@ async fn test_reconnection_retries_failed_subscriptions() {
         .await
         .expect("client inactive");
 
-    state.clear_subscription_events().await;
-
-    // Wait to ensure events are cleared
-    wait_until_async(
-        || {
-            let state = state.clone();
-            async move { state.subscription_events().await.is_empty() }
-        },
-        Duration::from_secs(2),
-    )
-    .await;
-
     client
         .subscribe_trades(InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"))
         .await
         .expect("subscribe call succeeded");
 
-    // Wait for first subscription attempt (should fail)
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let events = state.subscription_events().await;
-            if events.iter().any(|(t, ok)| t == "trades" && !*ok) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+    let events = wait_for_subscription_events(&state, Duration::from_secs(2), |events| {
+        events
+            .iter()
+            .any(|(topic, success)| topic == "trades" && !success)
     })
-    .await
-    .expect("expected subscription failure");
+    .await;
 
-    // Note: Full retry logic requires reconnection implementation
+    assert_eq!(events, vec![("trades".to_string(), false)]);
+
     client.disconnect().await.expect("close failed");
 }
 
@@ -1368,31 +1391,32 @@ async fn test_rapid_consecutive_reconnections() {
         .await
         .expect("subscribe failed");
 
-    // Trigger multiple rapid disconnects
-    for _ in 0..3 {
-        state.clear_subscription_events().await;
+    wait_for_subscription_events(&state, Duration::from_secs(5), |events| !events.is_empty()).await;
 
-        // Wait to ensure events are cleared
-        wait_until_async(
-            || {
-                let state = state.clone();
-                async move { state.subscription_events().await.is_empty() }
-            },
-            Duration::from_secs(2),
-        )
+    for (index, coin) in ["ETH", "SOL", "ATOM"].into_iter().enumerate() {
+        state.clear_subscription_events().await;
+        *state.drop_on_quote_subscription.lock().await = Some(coin);
+
+        let instrument_id = InstrumentId::from(format!("{coin}-USD-PERP.HYPERLIQUID"));
+        client.subscribe_quotes(instrument_id).await.unwrap();
+
+        recv_reconnected(&mut client).await;
+
+        // Expect the trigger frame followed by a replay of trades and every quote subscription.
+        let events = wait_for_subscription_events(&state, Duration::from_secs(5), |events| {
+            events.len() >= index + 3
+        })
         .await;
 
-        state.drop_next_connection.store(true, Ordering::Relaxed);
-
-        let _ = client
-            .subscribe_quotes(InstrumentId::from("ETH-USD-PERP.HYPERLIQUID"))
-            .await;
-
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|(topic, ok)| topic == "trades" && *ok)
+                .count(),
+            1
+        );
+        assert!(client.is_active());
     }
-
-    // Client should eventually stabilize
-    tokio::time::sleep(Duration::from_secs(2)).await;
 
     client.disconnect().await.expect("close failed");
 }
@@ -1415,20 +1439,24 @@ async fn test_reconnection_race_condition() {
         .await
         .expect("subscribe failed");
 
-    // Trigger disconnect during active connection
-    state.drop_next_connection.store(true, Ordering::Relaxed);
-    let _ = client
+    wait_for_subscription_events(&state, Duration::from_secs(5), |events| !events.is_empty()).await;
+    state.hold_next_upgrade.store(true, Ordering::Relaxed);
+    *state.drop_on_quote_subscription.lock().await = Some("ETH");
+    client
         .subscribe_quotes(InstrumentId::from("ETH-USD-PERP.HYPERLIQUID"))
-        .await;
+        .await
+        .unwrap();
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::timeout(Duration::from_secs(5), state.upgrade_seen.notified())
+        .await
+        .expect("reconnect upgrade did not arrive");
+    assert!(!client.is_active());
+    *state.drop_on_quote_subscription.lock().await = Some("ETH");
+    state.upgrade_release.notify_one();
 
-    // Trigger another disconnect while reconnecting
-    state.drop_next_connection.store(true, Ordering::Relaxed);
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    // Client should eventually recover
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    recv_reconnected(&mut client).await;
+    recv_reconnected(&mut client).await;
+    wait_until_active(&client, 5.0).await.unwrap();
 
     client.disconnect().await.expect("close failed");
 }
@@ -1464,27 +1492,28 @@ async fn test_multiple_partial_subscription_failures() {
 
     state.clear_subscription_events().await;
 
-    // Wait to ensure events are cleared
-    wait_until_async(
-        || {
-            let state = state.clone();
-            async move { state.subscription_events().await.is_empty() }
-        },
-        Duration::from_secs(2),
-    )
-    .await;
-
-    // Set one to fail on next attempt
     state.fail_next_subscription("trades").await;
-    state.drop_next_connection.store(true, Ordering::Relaxed);
+    *state.drop_on_quote_subscription.lock().await = Some("SOL");
 
     client
-        .subscribe_trades(InstrumentId::from("SOL-USD-PERP.HYPERLIQUID"))
+        .subscribe_quotes(InstrumentId::from("SOL-USD-PERP.HYPERLIQUID"))
         .await
         .expect("trigger disconnect");
 
-    // Wait for reconnection and subscription attempts
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    recv_reconnected(&mut client).await;
+
+    let events = wait_for_subscription_events(&state, Duration::from_secs(5), |events| {
+        events.iter().any(|(t, ok)| t == "trades" && !ok)
+            && events.iter().any(|(t, ok)| t == "l2Book" && *ok)
+            && events.iter().filter(|(t, ok)| t == "bbo" && *ok).count() >= 3
+    })
+    .await;
+
+    assert_eq!(
+        events.iter().filter(|(t, ok)| t == "trades" && !ok).count(),
+        1
+    );
+    assert!(client.is_active());
 
     client.disconnect().await.expect("close failed");
 }
@@ -1506,13 +1535,10 @@ async fn test_subscribe_after_next_event_call() {
         .await
         .expect("subscribe failed");
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    // Try to get an event
-    tokio::select! {
-        _ = client.next_event() => {},
-        () = tokio::time::sleep(Duration::from_millis(200)) => {}
-    }
+    let event = tokio::time::timeout(Duration::from_secs(2), client.next_event())
+        .await
+        .expect("timed out waiting for trades");
+    assert!(matches!(event, Some(NautilusWsMessage::Trades(trades)) if trades.len() == 1));
 
     // Subscribe should still work after next_event
     let result = client
@@ -1522,6 +1548,10 @@ async fn test_subscribe_after_next_event_call() {
         result.is_ok(),
         "Subscribe should work after next_event() is called"
     );
+    wait_for_subscription_events(&state, Duration::from_secs(2), |events| {
+        events.iter().any(|(t, ok)| t == "bbo" && *ok)
+    })
+    .await;
 
     client.disconnect().await.expect("close failed");
 }
@@ -2199,10 +2229,19 @@ async fn test_resubscribe_book_skips_unregistered_stream() {
         .await
         .expect("resubscribe of an unregistered stream should be a no-op");
 
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    client
+        .subscribe_trades(InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"))
+        .await
+        .unwrap();
 
-    assert!(
-        state.subscription_events().await.is_empty(),
+    let events = wait_for_subscription_events(&state, Duration::from_secs(2), |events| {
+        events.iter().any(|(t, ok)| t == "trades" && *ok)
+    })
+    .await;
+
+    assert_eq!(
+        events,
+        vec![("trades".to_string(), true)],
         "no venue subscribe may result from an unregistered resubscribe"
     );
     assert!(state.unsubscriptions.lock().await.is_empty());
@@ -2331,9 +2370,13 @@ async fn test_resubscribe_quotes_skips_unsubscribed_stream() {
         .await
         .expect("resubscribe of an unsubscribed stream should be a no-op");
 
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    client.subscribe_trades(instrument_id).await.unwrap();
 
-    let events = state.subscription_events().await;
+    let events = wait_for_subscription_events(&state, Duration::from_secs(2), |events| {
+        events.iter().any(|(t, ok)| t == "trades" && *ok)
+    })
+    .await;
+
     assert_eq!(
         events.iter().filter(|(t, _)| t == "bbo").count(),
         1,

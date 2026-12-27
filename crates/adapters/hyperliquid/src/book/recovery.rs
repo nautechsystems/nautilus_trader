@@ -213,12 +213,12 @@ fn spawn_recovery_monitor(
             biased;
             () = task_cancel.cancelled() => {}
             () = time::sleep(snapshot_timeout) => {
-                for signal in book_sync.take_expired_snapshots(Instant::now()) {
+                for (signal, recovery) in book_sync.claim_expired_recoveries(Instant::now()) {
                     signal.log();
-                    start_recovery(
+                    spawn_recovery_task(
                         signal.instrument_id,
-                        &book_sync,
-                        &ws_client,
+                        recovery,
+                        ws_client.clone(),
                         snapshot_timeout,
                         &spawner,
                     );
@@ -319,7 +319,7 @@ fn is_retryable_error(error: &HyperliquidWsError) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use nautilus_common::testing::wait_until_async;
     use nautilus_live::task::TaskGroup;
     use nautilus_network::{error::SendError, websocket::TransportBackend};
@@ -327,6 +327,24 @@ mod tests {
 
     use super::*;
     use crate::common::enums::HyperliquidEnvironment;
+
+    pub(crate) fn spawn_claimed_recovery(
+        instrument_id: InstrumentId,
+        recovery: Arc<BookRecovery>,
+        ws_client: HyperliquidWebSocketClient,
+        snapshot_timeout: Duration,
+    ) -> TaskGroup {
+        let tasks = TaskGroup::new();
+        let spawner = tasks.spawner().expect("open task group");
+        spawn_recovery_task(
+            instrument_id,
+            recovery,
+            ws_client,
+            snapshot_timeout,
+            &spawner,
+        );
+        tasks
+    }
 
     #[rstest]
     #[tokio::test]

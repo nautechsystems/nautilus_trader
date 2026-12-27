@@ -24,9 +24,9 @@ use nautilus_model::{
         OrderSide, OrderType as NautilusOrderType, TimeInForce as NautilusTimeInForce, TriggerType,
     },
     orders::{Order as NautilusOrder, any::OrderAny},
-    types::Price,
+    types::{Price, Quantity},
 };
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, prelude::ToPrimitive};
 
 use crate::{
     common::enums::{IbAction, IbOrderType, IbTimeInForce, IbTriggerMethod},
@@ -103,8 +103,31 @@ pub fn nautilus_order_to_ib_order(
 
     // Runs after the tags so it validates the order type IB receives
     apply_quantity_policy(&mut ib_order, order, instrument_provider)?;
+    clear_full_display_size(&mut ib_order);
 
     Ok(ib_order)
+}
+
+/// Returns the display size that `order` requests, which may show its full quantity.
+pub(super) fn requested_display_size(order: &OrderAny) -> anyhow::Result<Option<i32>> {
+    let mut ib_order = IBOrder {
+        display_size: order.display_qty().map(convert_display_qty),
+        ..Default::default()
+    };
+
+    apply_ib_order_tags(&mut ib_order, order.tags())?;
+
+    Ok(ib_order.display_size)
+}
+
+/// Clears a display size that shows the full order quantity.
+pub(super) fn clear_full_display_size(ib_order: &mut IBOrder) {
+    if ib_order
+        .display_size
+        .is_some_and(|size| f64::from(size) >= ib_order.total_quantity)
+    {
+        ib_order.display_size = IBOrder::default().display_size;
+    }
 }
 
 /// Transform Nautilus order type to IB order type string and prices.
@@ -169,6 +192,13 @@ pub(super) fn convert_decimal(amount: Decimal, magnifier: i32) -> anyhow::Result
         .to_string()
         .parse::<f64>()
         .map_err(|e| anyhow::anyhow!("Failed to convert {scaled} to f64: {e}"))
+}
+
+/// Converts a display quantity into the whole units IB expects.
+///
+/// The conversion is computed in decimal because `Quantity::as_f64` panics above 16 decimal places.
+pub(super) fn convert_display_qty(display_qty: Quantity) -> i32 {
+    display_qty.as_decimal().to_i32().unwrap_or(i32::MAX)
 }
 
 /// Converts an `f64` price amount into the amount IB expects, computing the product in decimal.
@@ -236,7 +266,10 @@ mod tests {
             stubs::{btcusd_inverse_perp, equity_aapl},
         },
         orders::OrderTestBuilder,
-        types::{Price, Quantity},
+        types::{
+            Price, Quantity,
+            fixed::{FIXED_PRECISION, check_fixed_precision},
+        },
     };
     use rstest::rstest;
     use rust_decimal_macros::dec;
@@ -279,12 +312,14 @@ mod tests {
     }
 
     #[rstest]
-    fn test_quote_quantity_inverse_market_buy_maps_to_cash_qty() {
+    #[case::untagged(None)]
+    #[case::tagged_display_size(Some(r#"{"displaySize": 5}"#))]
+    fn test_quote_quantity_inverse_market_buy_maps_to_cash_qty(#[case] tags_json: Option<&str>) {
         let (order, provider) = create_quote_quantity_order(
             OrderSide::Buy,
             OrderType::Market,
             NautilusTimeInForce::Gtc,
-            None,
+            tags_json,
         );
 
         let ib_order = nautilus_order_to_ib_order(&order, &provider, 1, "TEST-001")
@@ -292,6 +327,7 @@ mod tests {
 
         assert_eq!(ib_order.cash_qty, Some(20.0));
         assert_eq!(ib_order.total_quantity, 0.0);
+        assert_eq!(ib_order.display_size, IBOrder::default().display_size);
     }
 
     #[rstest]
@@ -818,6 +854,79 @@ mod tests {
                 .to_string()
                 .contains("Invalid IBOrderTags field active_start_time")
         );
+    }
+
+    #[rstest]
+    #[case::below_quantity("50", "{}", Some(40))]
+    #[case::equal_to_quantity("40.5", "{}", IBOrder::default().display_size)]
+    #[case::above_quantity("40.2", "{}", IBOrder::default().display_size)]
+    #[case::tag_below_quantity("30", r#"{"displaySize": 25}"#, Some(25))]
+    #[case::tag_above_quantity("20", r#"{"displaySize": 25}"#, IBOrder::default().display_size)]
+    fn test_display_size_set_only_below_quantity(
+        #[case] quantity: &str,
+        #[case] tags_json: &str,
+        #[case] expected: Option<i32>,
+    ) {
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(InstrumentId::new(
+                NautilusSymbol::from("AAPL"),
+                Venue::from("NASDAQ"),
+            ))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(100))
+            .price(Price::from("150.00"))
+            .display_qty(Quantity::from("40.5"))
+            .tags(vec![Ustr::from(&format!("IBOrderTags:{tags_json}"))])
+            .build();
+        order.set_quantity(Quantity::from(quantity));
+
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
+
+        let ib_order = nautilus_order_to_ib_order(&order, &provider, 1, "TEST-001")
+            .expect("order transform should succeed");
+
+        assert_eq!(ib_order.total_quantity, quantity.parse::<f64>().unwrap());
+        assert_eq!(ib_order.display_size, expected);
+    }
+
+    #[rstest]
+    #[case::shows_full_quantity("40", IBOrder::default().display_size)]
+    #[case::hides_quantity("100", Some(40))]
+    fn test_display_size_accepts_maximum_display_qty_precision(
+        #[case] quantity: &str,
+        #[case] expected: Option<i32>,
+    ) {
+        // `defi` builds accept 18 decimal places, which `Quantity::as_f64` rejects
+        let precision = if check_fixed_precision(18).is_ok() {
+            18
+        } else {
+            FIXED_PRECISION
+        };
+
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(InstrumentId::new(
+                NautilusSymbol::from("AAPL"),
+                Venue::from("NASDAQ"),
+            ))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(quantity))
+            .price(Price::from("150.00"))
+            .display_qty(Quantity::from_decimal_dp(dec!(40), precision).unwrap())
+            .build();
+
+        let provider = InteractiveBrokersInstrumentProvider::new(
+            InteractiveBrokersInstrumentProviderConfig::default(),
+        )
+        .unwrap();
+
+        let ib_order = nautilus_order_to_ib_order(&order, &provider, 1, "TEST-001")
+            .expect("order transform should succeed");
+
+        assert_eq!(ib_order.display_size, expected);
+        assert_eq!(requested_display_size(&order).unwrap(), Some(40));
     }
 
     #[rstest]

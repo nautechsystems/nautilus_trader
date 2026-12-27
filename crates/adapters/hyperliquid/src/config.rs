@@ -57,13 +57,21 @@ pub enum HyperliquidBookFeed {
 /// Configuration for the Hyperliquid data client.
 ///
 /// The `stale_stream_*` options control the stream health monitor. With recovery
-/// enabled, a stale stream is warned about first, then acted on once per recovery
-/// cooldown. A stale order book delta stream, including depth that shares its stream,
-/// starts shared book recovery, which resubscribes until a fresh snapshot arrives.
-/// Depth-only and BBO streams receive a targeted resubscribe (preserving the original
-/// `l2Book` options) and escalate to a full WebSocket reconnect after
-/// `stale_stream_max_targeted_resubscribes` failed attempts. Fresh data resets the ladder. See the Hyperliquid integration guide
-/// ("Stream health and recovery") for details.
+/// enabled, the monitor warns on the first stale check and acts once per recovery
+/// cooldown while the stream remains stale.
+///
+/// Stale compact `l2` books, including depth-only, and stale `l2Book` streams with
+/// delta subscriptions, including depth that shares those streams, use per-book
+/// recovery. The client resubscribes until a fresh snapshot arrives.
+///
+/// Stale depth-only `l2Book` streams and stale BBO streams receive targeted
+/// resubscriptions. `l2Book` resubscriptions preserve the original precision options.
+/// The client requests a full WebSocket reconnect after
+/// `stale_stream_max_targeted_resubscribes` attempts without fresh data. Fresh data
+/// resets the recovery ladder.
+///
+/// See [Stream health and recovery](https://nautilustrader.io/docs/nightly/integrations/hyperliquid/#stream-health-and-recovery)
+/// in the Hyperliquid integration guide.
 #[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
@@ -117,8 +125,8 @@ pub struct HyperliquidDataClientConfig {
     /// Must be positive for recovery to run.
     #[builder(default = 120)]
     pub stale_stream_recovery_cooldown_secs: u64,
-    /// Targeted resubscribe attempts for a stale depth-only or BBO stream before
-    /// escalating to a full WebSocket reconnect.
+    /// Number of targeted resubscribe attempts before requesting a full WebSocket reconnect
+    /// for a stale depth-only `l2Book` stream or a stale BBO stream.
     #[builder(default = 3)]
     pub stale_stream_max_targeted_resubscribes: u32,
     /// Maximum time to wait for an initial, post-reconnect, or recovery order book

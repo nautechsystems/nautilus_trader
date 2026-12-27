@@ -18,10 +18,11 @@
 use std::{
     cell::RefCell,
     collections::HashMap,
+    future::Future,
     net::SocketAddr,
     rc::Rc,
     sync::{
-        Arc,
+        Arc, Once,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -61,7 +62,7 @@ use nautilus_binance::{
 };
 use nautilus_common::{
     cache::Cache,
-    clients::ExecutionClient,
+    clients::{ExecutionClient, ExecutionReportTask},
     clock::VirtualClock,
     enums::LogLevel,
     live::{
@@ -8384,7 +8385,7 @@ async fn test_generate_mass_status_restores_close_position_quantities() {
 #[rstest]
 #[tokio::test]
 async fn test_generate_open_order_reports_restores_close_position_quantities() {
-    let logger = install_position_log_capture();
+    let logger = capture_position_logs();
     let (addr, _captured_queries) = start_exec_test_server_with_query_capture_and_responses(
         CommandResponses::default(),
         ReportFixtureMode::ClosePosition,
@@ -8409,10 +8410,12 @@ async fn test_generate_open_order_reports_restores_close_position_quantities() {
         None,
     );
     cmd.log_receipt_level = LogLevel::Off;
-    logger.take_records();
-    let reports = client.generate_order_status_reports(&cmd).await.unwrap();
+    let reports = logger
+        .scope(client.generate_order_status_reports(&cmd))
+        .await
+        .unwrap();
     let task = client.generate_order_status_reports_task(&cmd).unwrap();
-    let mut worker = run_report_task(task).await.unwrap();
+    let mut worker = logger.run_report_task(task).await.unwrap();
     for (actual, expected) in worker.iter_mut().zip(&reports) {
         actual.report_id = expected.report_id;
         actual.ts_init = expected.ts_init;
@@ -11056,7 +11059,7 @@ async fn test_position_report_task_matches_inline_and_checks_cache_at_finish() {
 #[rstest]
 #[tokio::test]
 async fn test_position_report_failures_warn_with_count_and_mass_status_counts_hedge_legs() {
-    let logger = install_position_log_capture();
+    let logger = capture_position_logs();
     let (addr, _captured_queries) = start_exec_test_server_with_query_capture_and_responses(
         CommandResponses::default(),
         ReportFixtureMode::InvalidPositions,
@@ -11082,7 +11085,10 @@ async fn test_position_report_failures_warn_with_count_and_mass_status_counts_he
     client.start().unwrap();
     client.connect().await.unwrap();
 
-    let error = client.generate_mass_status(None).await.unwrap_err();
+    let error = logger
+        .scope(client.generate_mass_status(None))
+        .await
+        .unwrap_err();
     let records = logger.take_records();
     let position_warnings: Vec<_> = records
         .iter()
@@ -11136,7 +11142,7 @@ async fn test_position_report_failures_warn_with_count_and_mass_status_counts_he
     let task = client
         .generate_position_status_reports_task(&command)
         .unwrap();
-    let worker = run_report_task(task).await.unwrap_err();
+    let worker = logger.run_report_task(task).await.unwrap_err();
     let worker_records = logger.take_records();
     let mut worker_warnings: Vec<_> = worker_records
         .iter()
@@ -11194,8 +11200,11 @@ async fn test_position_report_failures_warn_with_count_and_mass_status_counts_he
     let mut engine = ExecutionEngine::new(clock, count_cache, None);
     engine.register_client(Box::new(client)).unwrap();
     engine.register_oms_type(StrategyId::from("EXTERNAL"), OmsType::Hedging);
-    let result =
-        manager.reconcile_execution_mass_status(&mass_status, &Rc::new(RefCell::new(engine)));
+
+    let result = POSITION_LOG_CAPTURE.sync_scope(Arc::clone(&logger), || {
+        manager.reconcile_execution_mass_status(&mass_status, &Rc::new(RefCell::new(engine)))
+    });
+
     let records = logger.take_records();
 
     assert_eq!(result.events.len(), 4);
@@ -11209,36 +11218,58 @@ struct PositionLogCapture {
 }
 
 impl PositionLogCapture {
+    fn scope<F: Future>(self: &Arc<Self>, future: F) -> impl Future<Output = F::Output> + use<F> {
+        POSITION_LOG_CAPTURE.scope(Arc::clone(self), future)
+    }
+
+    async fn run_report_task<T>(
+        self: &Arc<Self>,
+        mut task: ExecutionReportTask<T>,
+    ) -> anyhow::Result<T> {
+        task.collection = Box::pin(self.scope(task.collection));
+        self.scope(run_report_task(task)).await
+    }
+
     fn take_records(&self) -> Vec<(Level, String)> {
         std::mem::take(&mut self.records.lock())
     }
 }
 
-impl Log for PositionLogCapture {
+struct PositionLogger;
+
+impl Log for PositionLogger {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
         metadata.level() <= Level::Info
     }
 
     fn log(&self, record: &Record<'_>) {
         if self.enabled(record.metadata()) {
-            self.records
-                .lock()
-                .push((record.level(), record.args().to_string()));
+            let _ = POSITION_LOG_CAPTURE.try_with(|capture| {
+                capture
+                    .records
+                    .lock()
+                    .push((record.level(), record.args().to_string()));
+            });
         }
     }
 
     fn flush(&self) {}
 }
 
-static POSITION_LOG_CAPTURE: PositionLogCapture = PositionLogCapture {
-    records: Mutex::new(Vec::new()),
-};
+tokio::task_local! {
+    static POSITION_LOG_CAPTURE: Arc<PositionLogCapture>;
+}
 
-fn install_position_log_capture() -> &'static PositionLogCapture {
-    log::set_logger(&POSITION_LOG_CAPTURE).expect("position log capture installs");
-    log::set_max_level(LevelFilter::Info);
-    POSITION_LOG_CAPTURE.take_records();
-    &POSITION_LOG_CAPTURE
+fn capture_position_logs() -> Arc<PositionLogCapture> {
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        log::set_logger(&PositionLogger).expect("position log capture installs");
+        log::set_max_level(LevelFilter::Info);
+    });
+
+    Arc::new(PositionLogCapture {
+        records: Mutex::new(Vec::new()),
+    })
 }
 
 fn create_test_execution_client_with_position_ids(

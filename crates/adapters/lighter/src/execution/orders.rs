@@ -335,7 +335,12 @@ impl LighterExecutionClient {
         })
     }
 
-    pub(super) fn dispatch_signed_cancel_order(&self, cmd: &CancelOrder, credential: &Credential) {
+    pub(super) fn dispatch_signed_cancel_order(
+        &self,
+        cmd: &CancelOrder,
+        plan: anyhow::Result<CancelOrderPlan>,
+        credential: &Credential,
+    ) {
         let context = match self.fanout_dispatch_context(credential) {
             Ok(context) => context,
             Err(e) => {
@@ -347,10 +352,7 @@ impl LighterExecutionClient {
 
         let emit_cancel_rejected = self.can_emit_order_cancel_rejected(&cmd.client_order_id);
 
-        let prepared = match self
-            .prepare_cancel_order_plan(cmd)
-            .and_then(|plan| context.sign_cancel_order(&plan))
-        {
+        let prepared = match plan.and_then(|plan| context.sign_cancel_order(&plan)) {
             Ok(prepared) => prepared,
             Err(e) => {
                 let reason = format!("Lighter cancel_order failed: {e:#}");
@@ -531,35 +533,18 @@ impl LighterExecutionClient {
 
         let cache = self.core.cache();
         let order = cache.try_order(&cmd.client_order_id)?;
-
-        // Lighter cancel_order targets a single order by venue order_id.
-        let voi = cmd
+        let venue_order_id = cmd
             .venue_order_id
-            .or_else(|| self.order_venue_id_for_command(&order))
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "cannot cancel Lighter order {}: venue order_id not yet known \
-                     (await OrderAccepted before issuing cancel)",
-                    cmd.client_order_id,
-                )
-            })?;
+            .or_else(|| self.order_venue_id_for_command(&order));
 
-        let venue_index: i64 = voi
-            .as_str()
-            .parse()
-            .with_context(|| format!("Lighter venue_order_id `{voi}` is not an integer index"))?;
-
-        {
-            let _events = self.dispatch.order_events.lock();
-            self.bind_cached_order_venue_id(&order, voi);
-        }
+        let venue_index = self.resolve_cancel_index(&order, venue_order_id)?;
 
         Ok(CancelOrderPlan {
             command_id: Some(cmd.command_id),
             client_order_id: cmd.client_order_id,
             strategy_id: cmd.strategy_id,
             instrument_id: cmd.instrument_id,
-            venue_order_id: Some(voi),
+            venue_order_id,
             market_index,
             venue_index,
         })
@@ -1058,6 +1043,52 @@ impl LighterExecutionClient {
         Some(confirmed.unwrap_or(mapped))
     }
 
+    fn resolve_cancel_index(
+        &self,
+        order: &OrderAny,
+        venue_order_id: Option<VenueOrderId>,
+    ) -> anyhow::Result<i64> {
+        if let Some(venue_order_id) = venue_order_id {
+            let index = venue_order_id.as_str().parse().with_context(|| {
+                format!("Lighter venue_order_id `{venue_order_id}` is not an integer index")
+            })?;
+
+            let _events = self.dispatch.order_events.lock();
+            self.bind_cached_order_venue_id(order, venue_order_id);
+            return Ok(index);
+        }
+
+        let client_order_id = order.client_order_id();
+        let oco_peer_ids = order
+            .linked_order_ids()
+            .filter(|_| order.contingency_type() == Some(ContingencyType::Oco))
+            .unwrap_or_default();
+
+        // Lighter accepts the registered client index before the venue ID arrives,
+        // but an unsent group cannot cancel its OCO peer with this leg.
+        let identity = self
+            .dispatch
+            .order_identities
+            .get(&client_order_id)
+            .map(|entry| entry.value().clone());
+
+        identity
+            .filter(|identity| {
+                oco_peer_ids.iter().all(|peer_id| {
+                    self.dispatch
+                        .order_identity(peer_id)
+                        .is_some_and(|peer| peer.shares_submission(identity))
+                })
+            })
+            .map(|identity| identity.client_order_index)
+            .with_context(|| {
+                format!(
+                    "cannot cancel Lighter order {client_order_id}: venue order_id not yet known \
+                     (await OrderAccepted before issuing cancel)",
+                )
+            })
+    }
+
     fn bind_cached_order_venue_id(&self, order: &OrderAny, venue_order_id: VenueOrderId) {
         let cloid = order.client_order_id();
 
@@ -1117,11 +1148,17 @@ impl LighterExecutionClient {
         }
 
         let peer = cache.order(peer_id)?;
+
+        // An unapplied `OrderSubmitted` leaves the peer without an account
+        let peer_account_differs = peer
+            .account_id()
+            .is_some_and(|account_id| account_id != self.core.account_id);
+
         if peer.is_closed()
             || self.cancel_terminal_pending(peer_id)
             || peer.instrument_id() != order.instrument_id()
             || peer.strategy_id() != order.strategy_id()
-            || peer.account_id() != order.account_id()
+            || peer_account_differs
             || validate_oco_links(&order, &peer, order.parent_order_id()).is_err()
         {
             return None;
@@ -1134,7 +1171,8 @@ impl LighterExecutionClient {
                 .lookup_venue_order_id(&order.client_order_id())
         });
 
-        if original.venue_order_id != expected_venue {
+        // Acceptance can bind the venue ID after the plan targets the client index
+        if original.venue_order_id.is_some() && original.venue_order_id != expected_venue {
             return None;
         }
 
@@ -1146,24 +1184,7 @@ impl LighterExecutionClient {
 
         let market_index = self.registry.market_index(&peer.instrument_id())?;
 
-        // Lighter accepts the registered client index before the peer's venue ID arrives.
-        let venue_index = match venue_order_id {
-            Some(venue) => {
-                let index = venue.as_str().parse().ok()?;
-                let _events = self.dispatch.order_events.lock();
-                self.bind_cached_order_venue_id(&peer, venue);
-                index
-            }
-            None => {
-                let identity = self.dispatch.order_identity(peer_id)?;
-                let original = self.dispatch.order_identity(&order.client_order_id())?;
-                if !identity.shares_submission(&original) {
-                    return None;
-                }
-
-                identity.client_order_index
-            }
-        };
+        let venue_index = self.resolve_cancel_index(&peer, venue_order_id).ok()?;
 
         Some(vec![
             original,
@@ -2777,6 +2798,124 @@ mod tests {
     }
 
     #[rstest]
+    #[case::sent(true, 3)]
+    #[case::sent_peer_submission_unapplied(true, 2)]
+    #[case::unsent(false, 3)]
+    #[tokio::test]
+    async fn native_oco_cancel_before_acceptance_requires_sent_group(
+        #[case] sent: bool,
+        #[case] submissions_applied: usize,
+    ) {
+        let (client, cache, _rx) = create_execution_client();
+        let instrument = register_test_instrument(&client, &cache);
+        let orders = test_native_group(
+            instrument,
+            LighterGroupingType::OneTriggersOneCancelsTheOther,
+        );
+        let group = client.prepare_create_group_plan(&orders, None).unwrap();
+        let context = client
+            .fanout_dispatch_context(client.credential.as_ref().unwrap())
+            .unwrap();
+        let signed = context.sign_create_group(&group).unwrap();
+        if sent {
+            client.dispatch.enqueue_pending_sendtx(signed.pending);
+        }
+
+        for order in &orders {
+            cache_order(&cache, order.clone());
+        }
+
+        for order in &orders[..submissions_applied] {
+            cache
+                .borrow_mut()
+                .update_order(&TestOrderEventStubs::submitted(order, account_id()))
+                .unwrap();
+        }
+
+        let [entry_command, command] = [&orders[0], &orders[1]].map(|order| {
+            CancelOrder::new(
+                trader_id(),
+                Some(client_id()),
+                strategy_id(),
+                instrument,
+                order.client_order_id(),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            )
+        });
+
+        let entry_plan = client.prepare_cancel_order_plan(&entry_command).unwrap();
+        let entry_index = client
+            .dispatch
+            .client_order_index(&orders[0].client_order_id());
+        assert_eq!(Some(entry_plan.venue_index), entry_index);
+
+        if !sent {
+            let error = client.prepare_cancel_order_plan(&command).err().unwrap();
+            assert!(
+                error.to_string().contains("venue order_id not yet known"),
+                "{error}",
+            );
+            assert!(client.prepare_oco_cancel_plans(&command).is_none());
+            return;
+        }
+
+        let plans = client.prepare_oco_cancel_plans(&command).unwrap();
+        let targets: Vec<_> = plans
+            .iter()
+            .map(|plan| (plan.client_order_id, plan.venue_order_id, plan.venue_index))
+            .collect();
+
+        let expected: Vec<_> = orders[1..]
+            .iter()
+            .map(|order| {
+                let client_order_id = order.client_order_id();
+                let index = client.dispatch.client_order_index(&client_order_id);
+                (client_order_id, None, index.unwrap())
+            })
+            .collect();
+
+        assert_eq!(targets, expected);
+    }
+
+    #[tokio::test]
+    async fn cancel_before_acceptance_ignores_retired_client_order_index() {
+        let (client, cache, _rx) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        let mut factory = test_order_factory();
+        let order = test_limit_order(&mut factory, instrument_id, "O-CANCEL-RETIRED");
+        let client_order_id = order.client_order_id();
+        let index = client.dispatch.register_create_identity(&order).unwrap();
+        cache_order(&cache, order);
+
+        let command = CancelOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            instrument_id,
+            client_order_id,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        let active = client.prepare_cancel_order_plan(&command).unwrap();
+        client.dispatch.retire_order_identity(&client_order_id);
+        let error = client.prepare_cancel_order_plan(&command).err().unwrap();
+
+        assert_eq!(active.venue_index, index);
+        assert!(
+            error.to_string().contains("venue order_id not yet known"),
+            "{error}",
+        );
+    }
+
+    #[rstest]
     #[case::known_peer(true, false)]
     #[case::shared_submission_index(false, false)]
     #[case::held_peer(true, true)]
@@ -3501,14 +3640,24 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::accepted(false)]
+    #[case::pending_cancel(true)]
     #[tokio::test]
-    async fn cancel_all_orders_prepare_failure_denies_open_order() {
+    async fn cancel_all_orders_prepare_failure_denies_open_order(#[case] pending_cancel: bool) {
         let (client, cache, mut rx) = create_execution_client();
         let instrument_id = register_test_instrument(&client, &cache);
         let mut factory = test_order_factory();
         let order = test_limit_order(&mut factory, instrument_id, "O-CANCEL-ALL-NO-VOI");
         let client_order_id = order.client_order_id();
-        cache_accepted_order(&cache, order, VenueOrderId::from("123"), Some(client_id()));
+        let venue_order_id = VenueOrderId::from("123");
+        if pending_cancel {
+            cache_pending_cancel_order(&cache, order, venue_order_id, None);
+        } else {
+            cache_accepted_order(&cache, order, venue_order_id, Some(client_id()));
+        }
+
+        let status = cache.borrow().order(&client_order_id).unwrap().status();
 
         let command = CancelAllOrders::new(
             trader_id(),
@@ -3532,7 +3681,7 @@ mod tests {
         assert_eq!(denied.instrument_id, instrument_id);
         assert_eq!(
             cache.borrow().order(&client_order_id).unwrap().status(),
-            OrderStatus::Accepted
+            status
         );
 
         assert_nonce_reusable(&client.dispatch);

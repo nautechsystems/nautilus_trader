@@ -59,6 +59,45 @@ def test_okx_data_config_preserves_positional_environment() -> None:
     assert config.environment == OKXEnvironment.DEMO
 
 
+@pytest.mark.parametrize(
+    "instrument_types",
+    [
+        pytest.param([OKXInstrumentType.ANY], id="any"),
+        pytest.param([OKXInstrumentType.SWAP, OKXInstrumentType.ANY], id="mixed"),
+    ],
+)
+def test_okx_configs_reject_any_instrument_type(
+    instrument_types: list[OKXInstrumentType],
+) -> None:
+    """
+    Reject the wildcard at Python config construction, before creating a client.
+    """
+    account_id = AccountId.from_str("OKX-001")
+    error = (
+        r"^instrument_types has unsupported value: ANY cannot be used for instrument discovery\. "
+        r"Choose SPOT, MARGIN, SWAP, FUTURES, OPTION, or EVENTS$"
+    )
+
+    with pytest.raises(ValueError, match=error):
+        OKXDataClientConfig(instrument_types=instrument_types)
+    with pytest.raises(ValueError, match=error):
+        OKXExecutionClientConfig(account_id=account_id, instrument_types=instrument_types)
+
+
+def test_okx_configs_accept_concrete_instrument_types() -> None:
+    """
+    Preserve the configured order when selecting multiple concrete products.
+    """
+    account_id = AccountId.from_str("OKX-001")
+    instrument_types = [OKXInstrumentType.SPOT, OKXInstrumentType.SWAP]
+
+    data = OKXDataClientConfig(instrument_types=instrument_types)
+    execution = OKXExecutionClientConfig(account_id=account_id, instrument_types=instrument_types)
+
+    assert data.instrument_types == instrument_types
+    assert execution.instrument_types == instrument_types
+
+
 def test_live_node_builder_accepts_okx_data_factory() -> None:
     """
     Test live node builder accepts okx data factory.

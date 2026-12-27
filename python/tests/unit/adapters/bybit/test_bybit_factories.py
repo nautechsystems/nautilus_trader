@@ -52,6 +52,34 @@ def test_bybit_factories_expose_python_names() -> None:
     assert BybitExecutionClientFactory().name() == BYBIT
 
 
+def test_data_config_rejects_public_endpoint_for_multiple_products() -> None:
+    """
+    Reject one official public stream for multiple configured products.
+    """
+    with pytest.raises(
+        ValueError,
+        match=r"^invalid base_url_ws_public: .*single configured product type$",
+    ):
+        BybitDataClientConfig(
+            product_types=[BybitProductType.SPOT, BybitProductType.LINEAR],
+            base_url_ws_public="wss://stream.bybit.com/v5/public/spot",
+        )
+
+
+def test_execution_config_rejects_endpoint_for_another_environment() -> None:
+    """
+    Reject an official private stream for a different environment.
+    """
+    with pytest.raises(
+        ValueError,
+        match=r"^invalid base_url_ws_private: Bybit Testnet endpoint conflicts with Mainnet$",
+    ):
+        BybitExecutionClientConfig(
+            environment=BybitEnvironment.MAINNET,
+            base_url_ws_private="wss://stream-testnet.bybit.com/v5/private",
+        )
+
+
 def test_live_node_builder_accepts_bybit_data_factory() -> None:
     """
     Test live node builder accepts bybit data factory.

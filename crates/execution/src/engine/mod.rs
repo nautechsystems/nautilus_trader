@@ -4269,6 +4269,16 @@ impl ExecutionEngine {
                 ts_init,
             })
         } else {
+            let unrealized_pnl = position
+                .unrealized_pnl(fill_voided.last_px)
+                .unwrap_or_else(|e| {
+                    log::error!(
+                        "Failed to calculate unrealized PnL for position {}: {e}",
+                        position.id,
+                    );
+                    Money::zero(position.settlement_currency)
+                });
+
             PositionEvent::PositionChanged(PositionChanged {
                 trader_id: position.trader_id,
                 strategy_id: position.strategy_id,
@@ -4288,7 +4298,7 @@ impl ExecutionEngine {
                 avg_px_close: position.avg_px_close,
                 realized_return: position.realized_return,
                 realized_pnl: position.realized_pnl,
-                unrealized_pnl: Money::zero(position.quote_currency),
+                unrealized_pnl,
                 event_id,
                 ts_opened: position.ts_opened,
                 ts_event: fill_voided.ts_event,

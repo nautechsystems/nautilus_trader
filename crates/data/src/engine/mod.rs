@@ -1594,7 +1594,7 @@ impl DataEngine {
             QuoteRouting::Spread => {
                 for id in &cmd.instrument_ids {
                     let member = cmd.with_instrument_ids(*id);
-                    self.subscribe_spread_quotes(&member, true);
+                    self.subscribe_spread_quotes(&member, true)?;
                 }
 
                 Ok(true)
@@ -1603,7 +1603,13 @@ impl DataEngine {
     }
 
     fn unsubscribe_quotes(&mut self, cmd: &UnsubscribeQuotes) -> anyhow::Result<bool> {
-        match self.quote_routing(&cmd.instrument_ids, cmd.params.as_ref())? {
+        // A release must not fail on this flag, so a value that is not a boolean counts as false
+        let params = cmd
+            .params
+            .as_ref()
+            .filter(|params| params.get_bool("aggregate_spread_quotes") == Some(true));
+
+        match self.quote_routing(&cmd.instrument_ids, params)? {
             QuoteRouting::Client => Ok(false),
             QuoteRouting::Synthetic => {
                 self.synthetic_quotes
@@ -2198,6 +2204,10 @@ impl DataEngine {
             return;
         }
 
+        if envelope.failure_reason().is_none() {
+            self.complete_request_history(envelope.correlation_id());
+        }
+
         self.cleanup_request_bar_aggregators(envelope.correlation_id());
         self.deliver_response_envelope(envelope);
     }
@@ -2231,6 +2241,10 @@ impl DataEngine {
 
         if !self.handle_response_payload(&resp) {
             return;
+        }
+
+        if envelope.completed() && envelope.failure_reason().is_none() {
+            self.complete_request_history(resp.correlation_id());
         }
 
         self.process_request_bar_aggregation_response(&resp, envelope.completed());

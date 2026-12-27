@@ -525,7 +525,7 @@ crate_type_violations=$(rg_workspace --files -g "Cargo.toml" --glob "!target/*" 
   is_cargo_fuzz_crate "$file" && continue
   grep -E '^crate-type[[:space:]]*=' "$file" 2> /dev/null | while read -r line; do
     # Check if the order is correct: rlib before staticlib before cdylib
-    if echo "$line" | grep -q 'cdylib.*rlib\|cdylib.*staticlib\|staticlib.*rlib'; then
+    if grep -q 'cdylib.*rlib\|cdylib.*staticlib\|staticlib.*rlib' <<< "$line"; then
       echo "  $file: crate-type should use order [\"rlib\", \"staticlib\", \"cdylib\"]"
     fi
   done

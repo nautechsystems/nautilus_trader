@@ -117,8 +117,9 @@ definitions contain the scheme name, and loading validates it against the curren
   schemes no longer impose their v1 price bounds.
 - The `increment` argument requires a `Price`. Replace float values with `Price.from_str("0.05")`.
 
-Fixed tick increments use `Price` to preserve their exact value. Navigation returns `None` if the
-instrument's price precision cannot represent the increment exactly.
+Fixed tick increments use `Price` to preserve their exact value. Instrument navigation returns prices at
+the instrument's price precision, or `None` if that precision cannot represent the fixed increment or the
+selected tiered price exactly.
 
 ```rust tab="Rust"
 use nautilus_model::{

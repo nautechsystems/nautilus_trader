@@ -88,11 +88,11 @@ The Nautilus crates are published to
 
 ```toml
 [dependencies]
-nautilus-backtest = "0.70"
-nautilus-common = "0.70"
-nautilus-execution = "0.70"
-nautilus-model = { version = "0.70", features = ["test-support"] }
-nautilus-trading = { version = "0.70", features = ["examples"] }
+nautilus-backtest = "0.71"
+nautilus-common = "0.71"
+nautilus-execution = "0.71"
+nautilus-model = { version = "0.71", features = ["test-support"] }
+nautilus-trading = { version = "0.71", features = ["examples"] }
 
 anyhow = "1"
 log = "0.4"
@@ -102,8 +102,8 @@ For live trading, add the live crate and the adapter for your venue:
 
 ```toml
 [dependencies]
-nautilus-live = "0.70"
-nautilus-okx = "0.70"
+nautilus-live = "0.71"
+nautilus-okx = "0.71"
 ```
 
 To track the latest development branch, point all Nautilus dependencies at the same git source. This avoids

@@ -263,12 +263,6 @@ pub struct OrderContext {
     pub last_order_signature: Option<OrderSignature>,
 }
 
-#[derive(Clone, Debug)]
-struct TerminalOrderContext {
-    context: OrderContext,
-    late_fills_as_reports: bool,
-}
-
 /// Order fields used to identify a venue amendment.
 pub type OrderSignature = (Decimal, Option<Decimal>, Option<Decimal>);
 
@@ -389,10 +383,9 @@ pub struct DeribitWsFeedHandler {
     order_contexts: AHashMap<VenueOrderId, OrderContext>,
     // Pending submits stay owned until venue binding or a definitive terminal outcome
     submitted_order_contexts: AHashMap<ClientOrderId, OrderContext>,
-
-    // Retain terminal ownership and whether later fills require report recovery
-    terminal_order_contexts:
-        FifoCacheMap<VenueOrderId, TerminalOrderContext, REPLAY_CACHE_CAPACITY>,
+    // A filled status suppresses stale order updates while its trades still route as tracked
+    order_contexts_fill_pending: AHashSet<VenueOrderId>,
+    terminal_order_contexts: FifoCacheMap<VenueOrderId, OrderContext, REPLAY_CACHE_CAPACITY>,
 
     emitted_trades: FifoCache<(VenueOrderId, TradeId), REPLAY_CACHE_CAPACITY>,
     pending_bars: AHashMap<String, Bar>,
@@ -483,6 +476,7 @@ impl DeribitWsFeedHandler {
             account_id,
             order_contexts: AHashMap::new(),
             submitted_order_contexts: AHashMap::new(),
+            order_contexts_fill_pending: AHashSet::new(),
             terminal_order_contexts: FifoCacheMap::new(),
             emitted_trades: FifoCache::new(),
             pending_bars: AHashMap::new(),
@@ -1780,9 +1774,7 @@ impl DeribitWsFeedHandler {
                                         // Both paths check terminal context to suppress
                                         // duplicates regardless of which arrives first.
                                         if order_msg.order_state == "cancelled"
-                                            && !self
-                                                .terminal_order_contexts
-                                                .contains_key(&venue_order_id)
+                                            && !self.has_terminal_order_status(venue_order_id)
                                         {
                                             let instrument_name_ustr = order_msg.instrument_name;
 
@@ -1833,8 +1825,7 @@ impl DeribitWsFeedHandler {
                                                 if let Some(context) = context {
                                                     self.finish_order_context(
                                                         venue_order_id,
-                                                        &context,
-                                                        true,
+                                                        context,
                                                     );
                                                 }
 
@@ -1982,42 +1973,36 @@ impl DeribitWsFeedHandler {
                                                     .ok();
                                                 };
 
-                                                let was_terminal = self
-                                                    .terminal_order_contexts
-                                                    .contains_key(&venue_order_id);
                                                 let signature =
                                                     Self::order_signature(&order_response.order);
-                                                let duplicate_update = was_terminal
-                                                    || context.last_order_signature
-                                                        == Some(signature);
 
-                                                let event = (!duplicate_update).then(|| {
-                                                    parse_order_updated_with_client_order_id(
-                                                        &order_response.order,
-                                                        instrument,
-                                                        account_id,
-                                                        context.trader_id,
-                                                        context.strategy_id,
-                                                        context.client_order_id,
-                                                        ts_init,
-                                                    )
-                                                });
-
-                                                context.accepted = true;
-                                                context.last_order_signature = Some(signature);
-
-                                                if was_terminal {
-                                                    self.finish_order_context(
-                                                        venue_order_id,
-                                                        &context,
-                                                        false,
-                                                    );
+                                                let event = if self
+                                                    .has_terminal_order_status(venue_order_id)
+                                                {
+                                                    None
                                                 } else {
+                                                    let event = (context.last_order_signature
+                                                        != Some(signature))
+                                                    .then(|| {
+                                                        parse_order_updated_with_client_order_id(
+                                                            &order_response.order,
+                                                            instrument,
+                                                            account_id,
+                                                            context.trader_id,
+                                                            context.strategy_id,
+                                                            context.client_order_id,
+                                                            ts_init,
+                                                        )
+                                                    });
+
+                                                    context.accepted = true;
+                                                    context.last_order_signature = Some(signature);
                                                     self.bind_order_context(
                                                         venue_order_id,
                                                         context,
                                                     );
-                                                }
+                                                    event
+                                                };
 
                                                 let outgoing = self.route_user_trades(
                                                     &order_response.trades,
@@ -2571,9 +2556,6 @@ impl DeribitWsFeedHandler {
                                             .as_ref()
                                             .filter(|l| !l.is_empty())
                                             .map(ClientOrderId::new);
-                                        let was_terminal = self
-                                            .terminal_order_contexts
-                                            .contains_key(&venue_order_id);
 
                                         let Some(mut context) = self.find_order_context(
                                             venue_order_id,
@@ -2594,6 +2576,10 @@ impl DeribitWsFeedHandler {
 
                                             continue;
                                         };
+
+                                        if self.has_terminal_order_status(venue_order_id) {
+                                            continue;
+                                        }
 
                                         let signature = Self::order_signature(order);
 
@@ -2634,17 +2620,6 @@ impl DeribitWsFeedHandler {
 
                                         match event_type {
                                             OrderEventType::Accepted => {
-                                                // Skip if order already reached terminal state (race condition)
-                                                if self
-                                                    .terminal_order_contexts
-                                                    .contains_key(&venue_order_id)
-                                                {
-                                                    log::debug!(
-                                                        "Skipping OrderAccepted for terminal order: client_order_id={client_order_id}"
-                                                    );
-                                                    continue;
-                                                }
-
                                                 let event =
                                                     parse_order_accepted_with_client_order_id(
                                                         order,
@@ -2665,18 +2640,6 @@ impl DeribitWsFeedHandler {
                                                     .push(NautilusWsMessage::OrderAccepted(event));
                                             }
                                             OrderEventType::Canceled => {
-                                                // Skip if already emitted from the cancel
-                                                // response path
-                                                if self
-                                                    .terminal_order_contexts
-                                                    .contains_key(&venue_order_id)
-                                                {
-                                                    log::trace!(
-                                                        "Skipping duplicate OrderCanceled: client_order_id={client_order_id}"
-                                                    );
-                                                    continue;
-                                                }
-
                                                 push_accepted(&mut context, &mut outgoing);
 
                                                 let event =
@@ -2692,25 +2655,11 @@ impl DeribitWsFeedHandler {
                                                 log::debug!(
                                                     "Emitting OrderCanceled: venue_order_id={venue_order_id}"
                                                 );
-                                                self.finish_order_context(
-                                                    venue_order_id,
-                                                    &context,
-                                                    true,
-                                                );
+                                                self.finish_order_context(venue_order_id, context);
                                                 outgoing
                                                     .push(NautilusWsMessage::OrderCanceled(event));
                                             }
                                             OrderEventType::Expired => {
-                                                if self
-                                                    .terminal_order_contexts
-                                                    .contains_key(&venue_order_id)
-                                                {
-                                                    log::trace!(
-                                                        "Skipping duplicate OrderExpired: client_order_id={client_order_id}"
-                                                    );
-                                                    continue;
-                                                }
-
                                                 push_accepted(&mut context, &mut outgoing);
 
                                                 let event =
@@ -2726,22 +2675,11 @@ impl DeribitWsFeedHandler {
                                                 log::debug!(
                                                     "Emitting OrderExpired: venue_order_id={venue_order_id}"
                                                 );
-                                                self.finish_order_context(
-                                                    venue_order_id,
-                                                    &context,
-                                                    true,
-                                                );
+                                                self.finish_order_context(venue_order_id, context);
                                                 outgoing
                                                     .push(NautilusWsMessage::OrderExpired(event));
                                             }
                                             OrderEventType::Updated => {
-                                                if was_terminal {
-                                                    log::trace!(
-                                                        "Skipping amendment for terminal order: venue_order_id={venue_order_id}"
-                                                    );
-                                                    continue;
-                                                }
-
                                                 push_accepted(&mut context, &mut outgoing);
 
                                                 let event =
@@ -2762,32 +2700,13 @@ impl DeribitWsFeedHandler {
                                                     .push(NautilusWsMessage::OrderUpdated(event));
                                             }
                                             OrderEventType::None => {
-                                                // Fills handled via user.trades, track terminal state
-                                                // for race condition prevention
-                                                if order.order_state == "filled" {
-                                                    log::debug!(
-                                                        "Recording terminal order: venue_order_id={venue_order_id}, state={}",
-                                                        order.order_state
-                                                    );
-                                                    self.finish_order_context(
-                                                        venue_order_id,
-                                                        &context,
-                                                        false,
-                                                    );
-                                                } else if order.order_state == "rejected" {
+                                                if order.order_state == "rejected" {
                                                     log::debug!(
                                                         "Recording rejected order: venue_order_id={venue_order_id}"
                                                     );
                                                     self.finish_order_context(
                                                         venue_order_id,
-                                                        &context,
-                                                        true,
-                                                    );
-                                                } else if was_terminal {
-                                                    self.finish_order_context(
-                                                        venue_order_id,
-                                                        &context,
-                                                        false,
+                                                        context,
                                                     );
                                                 } else {
                                                     log::trace!(
@@ -2799,6 +2718,11 @@ impl DeribitWsFeedHandler {
                                                         venue_order_id,
                                                         context,
                                                     );
+
+                                                    if order.order_state == "filled" {
+                                                        self.order_contexts_fill_pending
+                                                            .insert(venue_order_id);
+                                                    }
                                                 }
                                             }
                                         }
@@ -3513,7 +3437,7 @@ impl DeribitWsFeedHandler {
             "Order response: venue_order_id={venue_order_id}, client_order_id={client_order_id}, state={order_state}"
         );
 
-        let was_terminal = self.terminal_order_contexts.contains_key(&venue_order_id);
+        let had_terminal_status = self.has_terminal_order_status(venue_order_id);
 
         let mut context = self
             .find_order_context(venue_order_id, Some(client_order_id))
@@ -3523,15 +3447,14 @@ impl DeribitWsFeedHandler {
             });
 
         context.last_order_signature = Some(Self::order_signature(&order_response.order));
-        if was_terminal {
-            self.finish_order_context(venue_order_id, &context, false);
-        } else {
+
+        if !had_terminal_status {
             self.bind_order_context(venue_order_id, context.clone());
         }
 
         if order_state == "rejected" {
-            self.submitted_order_contexts.remove(&client_order_id);
-            self.finish_order_context(venue_order_id, &context, true);
+            self.finish_order_context(venue_order_id, context);
+
             let due_post_only =
                 order_response.order.reject_reason.as_deref() == Some("post_only_reject");
             let reason = sanitize_strategy_reason(
@@ -3550,24 +3473,22 @@ impl DeribitWsFeedHandler {
             )));
         }
 
-        if !order_response.trades.is_empty() {
+        let has_trades = !order_response.trades.is_empty();
+        if has_trades {
             let outgoing = self.route_user_trades(&order_response.trades, ts_init);
             self.pending_outgoing.extend(outgoing);
-            return None;
         }
 
         if order_state == "filled" {
-            log::debug!(
-                "Deferring acceptance for fast-filled order until its trade arrives: venue_order_id={venue_order_id}, client_order_id={client_order_id}"
-            );
-            self.finish_order_context(venue_order_id, &context, false);
+            // The response trades may have already completed the order
+            if self.order_contexts.contains_key(&venue_order_id) {
+                self.order_contexts_fill_pending.insert(venue_order_id);
+            }
+
             return None;
         }
 
-        if was_terminal {
-            log::debug!(
-                "Skipping OrderAccepted for terminal order: client_order_id={client_order_id}"
-            );
+        if has_trades || had_terminal_status {
             return None;
         }
 
@@ -3610,6 +3531,11 @@ impl DeribitWsFeedHandler {
         (order.amount, order.price, order.trigger_price)
     }
 
+    fn has_terminal_order_status(&self, venue_order_id: VenueOrderId) -> bool {
+        self.order_contexts_fill_pending.contains(&venue_order_id)
+            || self.terminal_order_contexts.contains_key(&venue_order_id)
+    }
+
     fn find_order_context(
         &self,
         venue_order_id: VenueOrderId,
@@ -3617,11 +3543,7 @@ impl DeribitWsFeedHandler {
     ) -> Option<OrderContext> {
         self.order_contexts
             .get(&venue_order_id)
-            .or_else(|| {
-                self.terminal_order_contexts
-                    .get(&venue_order_id)
-                    .map(|terminal| &terminal.context)
-            })
+            .or_else(|| self.terminal_order_contexts.get(&venue_order_id))
             .cloned()
             .or_else(|| {
                 client_order_id.and_then(|client_order_id| {
@@ -3633,32 +3555,15 @@ impl DeribitWsFeedHandler {
     fn bind_order_context(&mut self, venue_order_id: VenueOrderId, context: OrderContext) {
         self.submitted_order_contexts
             .remove(&context.client_order_id);
-        self.terminal_order_contexts.remove(&venue_order_id);
         self.order_contexts.insert(venue_order_id, context);
     }
 
-    fn finish_order_context(
-        &mut self,
-        venue_order_id: VenueOrderId,
-        context: &OrderContext,
-        late_fills_as_reports: bool,
-    ) {
+    fn finish_order_context(&mut self, venue_order_id: VenueOrderId, context: OrderContext) {
         self.order_contexts.remove(&venue_order_id);
+        self.order_contexts_fill_pending.remove(&venue_order_id);
         self.submitted_order_contexts
             .remove(&context.client_order_id);
-        let late_fills_as_reports = late_fills_as_reports
-            || self
-                .terminal_order_contexts
-                .get(&venue_order_id)
-                .is_some_and(|terminal| terminal.late_fills_as_reports);
-
-        let terminal = TerminalOrderContext {
-            context: context.clone(),
-            late_fills_as_reports,
-        };
-
-        self.terminal_order_contexts
-            .insert(venue_order_id, terminal);
+        self.terminal_order_contexts.insert(venue_order_id, context);
     }
 
     fn route_user_trades(
@@ -3711,7 +3616,7 @@ impl DeribitWsFeedHandler {
         }
 
         for (venue_order_id, context) in completed_contexts {
-            self.finish_order_context(venue_order_id, &context, true);
+            self.finish_order_context(venue_order_id, context);
         }
 
         if !reports.is_empty() {
@@ -3747,9 +3652,16 @@ impl DeribitWsFeedHandler {
         completed_contexts: &mut IndexMap<VenueOrderId, OrderContext>,
     ) {
         let venue_order_id = report.venue_order_id;
-        let terminal = self.terminal_order_contexts.get(&venue_order_id);
-        let was_terminal = terminal.is_some();
-        let late_fills_as_reports = terminal.is_some_and(|terminal| terminal.late_fills_as_reports);
+        if let Some(context) = self.terminal_order_contexts.get(&venue_order_id) {
+            report.client_order_id = Some(context.client_order_id);
+            log::debug!(
+                "Parsed post-terminal fill report: {} @ {}",
+                report.trade_id,
+                report.last_px
+            );
+            reports.push(report);
+            return;
+        }
 
         let Some(mut context) = self.find_order_context(venue_order_id, report.client_order_id)
         else {
@@ -3761,17 +3673,6 @@ impl DeribitWsFeedHandler {
             reports.push(report);
             return;
         };
-
-        if late_fills_as_reports {
-            report.client_order_id = Some(context.client_order_id);
-            log::debug!(
-                "Parsed post-terminal fill report: {} @ {}",
-                report.trade_id,
-                report.last_px
-            );
-            reports.push(report);
-            return;
-        }
 
         if !reports.is_empty() {
             outgoing.push(NautilusWsMessage::FillReports(std::mem::take(reports)));
@@ -3827,11 +3728,7 @@ impl DeribitWsFeedHandler {
             completed_contexts.insert(venue_order_id, context.clone());
         }
 
-        if was_terminal {
-            self.finish_order_context(venue_order_id, &context, false);
-        } else {
-            self.bind_order_context(venue_order_id, context);
-        }
+        self.bind_order_context(venue_order_id, context);
     }
 
     /// Main message processing loop.
@@ -4442,10 +4339,9 @@ mod tests {
         assert!(handler.pending_outgoing.is_empty());
         assert!(
             !handler
-                .terminal_order_contexts
+                .order_contexts
                 .get(&VenueOrderId::from("ETH-584830574"))
                 .unwrap()
-                .context
                 .accepted
         );
 
@@ -4980,18 +4876,15 @@ mod tests {
             let filler_client_id = ClientOrderId::from(format!("O-FILLER-{seq:05}"));
             handler.terminal_order_contexts.insert(
                 filler_id,
-                TerminalOrderContext {
-                    context: OrderContext {
-                        client_order_id: filler_client_id,
-                        trader_id: TraderId::from("TRADER-001"),
-                        strategy_id: StrategyId::from("S-001"),
-                        instrument_id,
-                        order_side: OrderSide::Buy,
-                        order_type: OrderType::Market,
-                        accepted: true,
-                        last_order_signature: None,
-                    },
-                    late_fills_as_reports: true,
+                OrderContext {
+                    client_order_id: filler_client_id,
+                    trader_id: TraderId::from("TRADER-001"),
+                    strategy_id: StrategyId::from("S-001"),
+                    instrument_id,
+                    order_side: OrderSide::Buy,
+                    order_type: OrderType::Market,
+                    accepted: true,
+                    last_order_signature: None,
                 },
             );
         }
@@ -5213,9 +5106,7 @@ mod tests {
         assert!(
             handler
                 .terminal_order_contexts
-                .get(&venue_order_id)
-                .unwrap()
-                .late_fills_as_reports
+                .contains_key(&venue_order_id)
         );
     }
 
@@ -5314,9 +5205,7 @@ mod tests {
         assert!(
             handler
                 .terminal_order_contexts
-                .get(&venue_order_id)
-                .unwrap()
-                .late_fills_as_reports
+                .contains_key(&venue_order_id)
         );
     }
 
@@ -5450,9 +5339,7 @@ mod tests {
         assert!(
             handler
                 .terminal_order_contexts
-                .get(&venue_order_id)
-                .unwrap()
-                .late_fills_as_reports
+                .contains_key(&venue_order_id)
         );
 
         let mut late_trade = trade_data();
@@ -5477,68 +5364,15 @@ mod tests {
     }
 
     #[rstest]
+    #[case::private_status_submitted(false, false)]
+    #[case::private_status_accepted(false, true)]
+    #[case::submit_response_submitted(true, false)]
+    #[case::submit_response_accepted(true, true)]
     #[tokio::test]
-    async fn venue_filled_status_before_trade_keeps_first_fill_typed() {
-        let mut handler = routing_test_handler();
-        let venue_order_id = VenueOrderId::from("ETH-584830574");
-        let client_order_id = ClientOrderId::from("O-19700101-000000-001-001-1");
-        handler.order_contexts.insert(
-            venue_order_id,
-            OrderContext {
-                client_order_id,
-                trader_id: TraderId::from("TRADER-001"),
-                strategy_id: StrategyId::from("S-001"),
-                instrument_id: InstrumentId::from("BTC-PERPETUAL.DERIBIT"),
-                order_side: OrderSide::Buy,
-                order_type: OrderType::Market,
-                accepted: true,
-                last_order_signature: None,
-            },
-        );
-
-        handler
-            .process_raw_message(&subscription(
-                "user.orders.any.any.raw",
-                &serde_json::json!([order_data("filled", false)]),
-            ))
-            .await;
-
-        assert!(handler.pending_outgoing.is_empty());
-        assert!(
-            !handler
-                .terminal_order_contexts
-                .get(&venue_order_id)
-                .unwrap()
-                .late_fills_as_reports
-        );
-
-        handler
-            .process_raw_message(&subscription(
-                "user.trades.any.any.raw",
-                &serde_json::json!([trade_data()]),
-            ))
-            .await;
-
-        assert!(matches!(
-            handler.pending_outgoing.pop_front().unwrap(),
-            NautilusWsMessage::OrderFilled(event)
-                if event.client_order_id == client_order_id
-                    && event.trade_id == TradeId::from("ETH-2696068")
-        ));
-        assert!(handler.pending_outgoing.is_empty());
-        assert!(!handler.order_contexts.contains_key(&venue_order_id));
-        assert!(
-            handler
-                .terminal_order_contexts
-                .get(&venue_order_id)
-                .unwrap()
-                .late_fills_as_reports
-        );
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn venue_filled_status_before_first_trade_preserves_submitted_order() {
+    async fn filled_order_status_retains_ownership_until_trade(
+        #[case] submit_response: bool,
+        #[case] accepted: bool,
+    ) {
         let mut handler = routing_test_handler();
         let account_id = AccountId::from("DERIBIT-001");
         let trader_id = TraderId::from("TRADER-001");
@@ -5559,87 +5393,123 @@ mod tests {
             .apply(TestOrderEventStubs::submitted(&order, account_id))
             .unwrap();
 
-        handler.submitted_order_contexts.insert(
+        let context = OrderContext {
             client_order_id,
-            OrderContext {
-                client_order_id,
-                trader_id,
-                strategy_id,
-                instrument_id,
-                order_side: OrderSide::Buy,
-                order_type: OrderType::Market,
-                accepted: false,
-                last_order_signature: None,
-            },
-        );
+            trader_id,
+            strategy_id,
+            instrument_id,
+            order_side: OrderSide::Buy,
+            order_type: OrderType::Market,
+            accepted,
+            last_order_signature: None,
+        };
 
-        let status_message = handler
-            .process_raw_message(&subscription(
-                "user.orders.any.any.raw",
-                &serde_json::json!([order_data("filled", false)]),
-            ))
-            .await;
+        if submit_response {
+            handler.track_submit(42, context.clone());
+        } else if !accepted {
+            handler
+                .submitted_order_contexts
+                .insert(client_order_id, context.clone());
+        }
 
-        assert!(
-            status_message.is_none(),
-            "unexpected direct order message: {status_message:?}"
-        );
+        if accepted {
+            order
+                .apply(TestOrderEventStubs::accepted(
+                    &order,
+                    account_id,
+                    venue_order_id,
+                ))
+                .unwrap();
+            handler
+                .order_contexts
+                .insert(venue_order_id, context.clone());
+        }
+
+        let filled_status = order_data("filled", false);
+
+        let status_message = if submit_response {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 42,
+                "result": { "order": filled_status, "trades": [] },
+            })
+            .to_string()
+        } else {
+            subscription("user.orders.any.any.raw", &filled_status)
+        };
+
+        let status = handler.process_raw_message(&status_message).await;
+
+        assert!(status.is_none());
         assert!(handler.pending_outgoing.is_empty());
+
+        for seq in 0..=REPLAY_CACHE_CAPACITY {
+            let filler_id = VenueOrderId::from(format!("ETH-FILLER-{seq:05}"));
+
+            let filler = OrderContext {
+                client_order_id: ClientOrderId::from(format!("O-FILLER-{seq:05}")),
+                ..context.clone()
+            };
+
+            handler.finish_order_context(filler_id, filler);
+        }
+
+        assert_eq!(handler.terminal_order_contexts.len(), REPLAY_CACHE_CAPACITY);
         assert!(
             !handler
                 .terminal_order_contexts
-                .get(&venue_order_id)
-                .unwrap()
-                .late_fills_as_reports
+                .contains_key(&VenueOrderId::from("ETH-FILLER-00000"))
         );
 
-        let trade_message = handler
-            .process_raw_message(&subscription(
-                "user.trades.any.any.raw",
-                &serde_json::json!([trade_data()]),
-            ))
-            .await;
+        let mut trade = trade_data();
+        trade["label"] = serde_json::json!("different-venue-label");
+        let trade_message = subscription("user.trades.any.any.raw", &serde_json::json!([trade]));
+        let result = handler.process_raw_message(&trade_message).await;
 
-        assert!(
-            trade_message.is_none(),
-            "unexpected direct trade message: {trade_message:?}"
-        );
+        let ts_event = UnixNanos::from(1_590_480_712_800_000_000);
 
-        let Some(NautilusWsMessage::OrderAccepted(accepted)) = handler.pending_outgoing.pop_front()
-        else {
-            panic!("expected the definitive fill to establish acceptance");
+        let accepted_event = if accepted {
+            None
+        } else {
+            let Some(NautilusWsMessage::OrderAccepted(event)) =
+                handler.pending_outgoing.pop_front()
+            else {
+                panic!("expected acceptance before the first tracked fill");
+            };
+
+            assert_eq!(event.trader_id, trader_id);
+            assert_eq!(event.strategy_id, strategy_id);
+            assert_eq!(event.instrument_id, instrument_id);
+            assert_eq!(event.client_order_id, client_order_id);
+            assert_eq!(event.venue_order_id, venue_order_id);
+            assert_eq!(event.account_id, account_id);
+            assert_eq!(event.ts_event, ts_event);
+            assert!(!event.reconciliation);
+            order.apply(OrderEventAny::Accepted(event)).unwrap();
+            Some(event)
         };
 
         let Some(NautilusWsMessage::OrderFilled(fill)) = handler.pending_outgoing.pop_front()
         else {
-            panic!("expected tracked fill after acceptance");
+            panic!("expected the definitive trade to emit a tracked fill");
         };
 
-        let ts_event = UnixNanos::from(1_590_480_712_800_000_000);
+        assert!(result.is_none());
+        assert_eq!(fill.trader_id, trader_id);
+        assert_eq!(fill.strategy_id, strategy_id);
+        assert_eq!(fill.instrument_id, instrument_id);
+        assert_eq!(fill.client_order_id, client_order_id);
+        assert_eq!(fill.venue_order_id, venue_order_id);
+        assert_eq!(fill.account_id, account_id);
+        assert_eq!(fill.ts_event, ts_event);
+        assert!(!fill.reconciliation);
 
-        for event in [
-            OrderEventAny::Accepted(accepted),
-            OrderEventAny::Filled(fill.clone()),
-        ] {
-            assert_eq!(event.trader_id(), trader_id);
-            assert_eq!(event.strategy_id(), strategy_id);
-            assert_eq!(event.instrument_id(), instrument_id);
-            assert_eq!(event.client_order_id(), client_order_id);
-            assert_eq!(event.venue_order_id(), Some(venue_order_id));
-            assert_eq!(event.account_id(), Some(account_id));
-            assert_eq!(event.ts_event(), ts_event);
-            order.apply(event).unwrap();
+        if let Some(event) = accepted_event {
+            assert_eq!(event.ts_init, fill.ts_init);
         }
 
-        assert_eq!(order.venue_order_id(), Some(venue_order_id));
-        assert_eq!(order.account_id(), Some(account_id));
-        assert_eq!(order.status(), OrderStatus::Filled);
-        assert_eq!(order.filled_qty(), qty);
-        assert_eq!(order.leaves_qty(), Quantity::from(0));
-        assert!(!accepted.reconciliation);
-        assert!(!fill.reconciliation);
-        assert_eq!(accepted.ts_init, fill.ts_init);
-        assert_eq!(fill.trade_id, TradeId::from("ETH-2696068"));
+        let trade_id = TradeId::from("ETH-2696068");
+        assert_eq!(fill.trade_id, trade_id);
         assert_eq!(fill.order_side, OrderSide::Buy);
         assert_eq!(fill.order_type, OrderType::Market);
         assert_eq!(fill.last_qty, qty);
@@ -5647,6 +5517,13 @@ mod tests {
         assert_eq!(fill.currency, Currency::USD());
         assert_eq!(fill.liquidity_side, LiquiditySide::Taker);
         assert_eq!(fill.commission, Some(Money::from("0.00073602 USDT")));
+        order.apply(OrderEventAny::Filled(fill)).unwrap();
+
+        assert_eq!(order.venue_order_id(), Some(venue_order_id));
+        assert_eq!(order.account_id(), Some(account_id));
+        assert_eq!(order.status(), OrderStatus::Filled);
+        assert_eq!(order.filled_qty(), qty);
+        assert_eq!(order.leaves_qty(), Quantity::from(0));
         assert!(handler.pending_outgoing.is_empty());
         assert!(
             !handler
@@ -5657,10 +5534,30 @@ mod tests {
         assert!(
             handler
                 .terminal_order_contexts
-                .get(&venue_order_id)
-                .unwrap()
-                .late_fills_as_reports
+                .contains_key(&venue_order_id)
         );
+
+        handler.process_raw_message(&trade_message).await;
+        assert!(handler.pending_outgoing.is_empty());
+
+        let mut late_trade = trade;
+        late_trade["trade_id"] = serde_json::json!("ETH-2696069");
+        let late_update = subscription("user.trades.any.any.raw", &serde_json::json!([late_trade]));
+        handler.process_raw_message(&late_update).await;
+        handler.process_raw_message(&late_update).await;
+
+        let Some(NautilusWsMessage::FillReports(reports)) = handler.pending_outgoing.pop_front()
+        else {
+            panic!("expected a report for the new post-terminal trade");
+        };
+
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].account_id, account_id);
+        assert_eq!(reports[0].instrument_id, instrument_id);
+        assert_eq!(reports[0].client_order_id, Some(client_order_id));
+        assert_eq!(reports[0].venue_order_id, venue_order_id);
+        assert_eq!(reports[0].trade_id, TradeId::from("ETH-2696069"));
+        assert!(handler.pending_outgoing.is_empty());
     }
 
     #[rstest]
@@ -5848,7 +5745,6 @@ mod tests {
                 .terminal_order_contexts
                 .get(&venue_order_id)
                 .unwrap()
-                .context
                 .accepted
         );
 
@@ -5885,8 +5781,12 @@ mod tests {
     }
 
     #[rstest]
+    #[case::empty_trades(false)]
+    #[case::unrelated_trade(true)]
     #[tokio::test]
-    async fn delayed_open_submit_response_after_fast_fill_keeps_terminal() {
+    async fn delayed_open_submit_response_preserves_filled_status_pending_trade(
+        #[case] has_unrelated_trade: bool,
+    ) {
         let mut handler = routing_test_handler();
         let venue_order_id = VenueOrderId::from("ETH-584830574");
         let client_order_id = ClientOrderId::from("O-19700101-000000-001-001-1");
@@ -5917,24 +5817,53 @@ mod tests {
             },
         );
 
+        let mut trades = Vec::new();
+
+        if has_unrelated_trade {
+            let mut trade = trade_data();
+            trade["order_id"] = serde_json::json!("ETH-584830575");
+            trade["trade_id"] = serde_json::json!("ETH-2696069");
+            trade["label"] = serde_json::Value::Null;
+            trades.push(trade);
+        }
+
         let filled_response = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 42,
-            "result": { "order": order_data("filled", false), "trades": [] }
+            "result": { "order": order_data("filled", false), "trades": trades }
         });
         handler
             .process_raw_message(&filled_response.to_string())
             .await;
+
+        if has_unrelated_trade {
+            assert!(matches!(
+                handler.pending_outgoing.pop_front(),
+                Some(NautilusWsMessage::FillReports(reports))
+                    if reports.len() == 1
+                        && reports[0].venue_order_id == VenueOrderId::from("ETH-584830575")
+                        && reports[0].trade_id == TradeId::from("ETH-2696069")
+                        && reports[0].client_order_id.is_none()
+            ));
+        }
+
+        handler
+            .process_raw_message(&subscription(
+                "user.orders.any.any.raw",
+                &order_data("open", false),
+            ))
+            .await;
+
+        assert!(handler.pending_outgoing.is_empty());
         assert!(
             !handler
-                .terminal_order_contexts
+                .order_contexts
                 .get(&venue_order_id)
                 .unwrap()
-                .context
                 .accepted
         );
 
-        // The delayed open acknowledgement arrives after the fast fill terminalized the order
+        // The open acknowledgement arrives after the filled status but before its trade
         handler.pending_requests.insert(
             43,
             PendingRequestType::Buy {
@@ -5959,13 +5888,16 @@ mod tests {
 
         assert!(result.is_none());
         assert!(handler.pending_outgoing.is_empty());
-        assert!(!handler.order_contexts.contains_key(&venue_order_id));
         assert!(
             !handler
                 .terminal_order_contexts
+                .contains_key(&venue_order_id)
+        );
+        assert!(
+            !handler
+                .order_contexts
                 .get(&venue_order_id)
                 .unwrap()
-                .context
                 .accepted
         );
 
@@ -5995,7 +5927,6 @@ mod tests {
                 .terminal_order_contexts
                 .get(&venue_order_id)
                 .unwrap()
-                .context
                 .accepted
         );
     }
@@ -6460,7 +6391,6 @@ mod tests {
                 .terminal_order_contexts
                 .get(&venue_order_id)
                 .unwrap()
-                .context
                 .last_order_signature
                 .is_some(),
         );

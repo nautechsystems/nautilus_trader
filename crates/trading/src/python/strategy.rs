@@ -42,8 +42,9 @@ use nautilus_common::{
     enums::ComponentState,
     messages::{
         data::{
-            DataResponseEnvelope, ensure_routable_bar_types, ensure_routable_instrument_ids,
-            ensure_subscription_routes, quote_routing,
+            DataResponseEnvelope, QuoteRouting, SpreadQuoteParams, ensure_routable_bar_types,
+            ensure_routable_instrument_ids, ensure_subscription_routes,
+            ensure_valid_quote_bar_params, quote_routing,
         },
         system::{QueueStateChanged, SocketStateChanged},
     },
@@ -2565,13 +2566,18 @@ impl PyStrategy {
             }
         })?;
 
-        quote_routing(
+        let routing = quote_routing(
             &instrument_ids,
             client_id.as_ref(),
             params_map.as_ref(),
             &DataActorNative::cache_ref(&*self.inner()?),
         )
         .map_err(to_pyvalue_err)?;
+
+        if routing == QuoteRouting::Spread {
+            SpreadQuoteParams::from_params(params_map.as_ref()).map_err(to_pyvalue_err)?;
+        }
+
         DataActor::subscribe_quotes(
             &mut *self.inner_mut()?,
             instrument_ids,
@@ -2632,6 +2638,16 @@ impl PyStrategy {
                 None => Ok(None),
             }
         })?;
+
+        for bar_type in &bar_types {
+            ensure_valid_quote_bar_params(
+                *bar_type,
+                client_id.as_ref(),
+                params_map.as_ref(),
+                &DataActorNative::cache_ref(&*self.inner()?),
+            )
+            .map_err(to_pyvalue_err)?;
+        }
 
         DataActor::subscribe_bars(&mut *self.inner_mut()?, bar_types, client_id, params_map);
         Ok(())
@@ -4118,7 +4134,10 @@ mod tests {
             AccountId, ClientId, ClientOrderId, ComponentId, InstrumentId, OptionSeriesId,
             OrderListId, PositionId, StrategyId, TradeId, TraderId, Venue, VenueOrderId,
         },
-        instruments::{CurrencyPair, InstrumentAny, stubs::audusd_sim},
+        instruments::{
+            CurrencyPair, InstrumentAny,
+            stubs::{audusd_sim, futures_spread_es},
+        },
         orderbook::OrderBook,
         orders::{Order, OrderTestBuilder, stubs::TestOrderEventStubs},
         position::Position,
@@ -4919,6 +4938,87 @@ class IndicatorEventStrategy:
                 .call_method(unsubscribe.as_str(), (&ids,), Some(&kwargs))
                 .unwrap();
             assert_eq!(saver.get_messages().len(), if external { 2 } else { 0 });
+        });
+    }
+
+    #[rstest::rstest]
+    #[case::max_quote_age(
+        "max_quote_age_ns",
+        5e8,
+        "`max_quote_age_ns` parameter must be an unsigned 64-bit integer number of nanoseconds"
+    )]
+    #[case::vega_pricing_timeout(
+        "vega_pricing_timeout_seconds",
+        30.0,
+        "`vega_pricing_timeout_seconds` parameter must be an unsigned 64-bit integer number of seconds"
+    )]
+    #[case::aggregate_spread_quotes(
+        "aggregate_spread_quotes",
+        1.0,
+        "`aggregate_spread_quotes` parameter must be a boolean"
+    )]
+    fn test_python_subscribe_rejects_invalid_spread_quote_param(
+        #[case] key: &str,
+        #[case] value: f64,
+        #[case] expected_error: &str,
+        #[values(("quotes", false), ("bars", false), ("bars", true))] subscription: (&str, bool),
+    ) {
+        let (family, continuous) = subscription;
+        Python::initialize();
+        Python::attach(|py| {
+            let spread = futures_spread_es();
+            let spread_id = spread.id;
+            let (_instance, strategy) = create_registered_tracking_strategy(py);
+            DataActorNative::cache_rc(&*strategy.inner().unwrap())
+                .borrow_mut()
+                .add_instrument(InstrumentAny::FuturesSpread(spread))
+                .unwrap();
+            let actor = Py::new(py, strategy).unwrap();
+            set_data_cmd_sender(Arc::new(SyncDataCommandSender));
+            let (handler, saver) = get_typed_into_message_saving_handler::<DataCommand>(None);
+            msgbus::register_data_command_endpoint(
+                MessagingSwitchboard::data_engine_queue_execute(),
+                handler,
+            );
+            let kwargs = PyDict::new(py);
+            let params = PyDict::new(py);
+            params.set_item("aggregate_spread_quotes", true).unwrap();
+            params.set_item(key, value).unwrap();
+
+            if continuous {
+                params
+                    .set_item("continuous_future_transitions", PyList::empty(py))
+                    .unwrap();
+            }
+            kwargs.set_item("params", params).unwrap();
+            let target = if continuous {
+                BarType::from("ES.GLBX-1-MINUTE-BID-INTERNAL")
+                    .into_py_any(py)
+                    .unwrap()
+            } else if family == "bars" {
+                BarType::from(format!("{spread_id}-1-MINUTE-BID-INTERNAL").as_str())
+                    .into_py_any(py)
+                    .unwrap()
+            } else {
+                spread_id.into_py_any(py).unwrap()
+            };
+
+            let error = actor
+                .bind(py)
+                .call_method(
+                    format!("subscribe_{family}").as_str(),
+                    (&target,),
+                    Some(&kwargs),
+                )
+                .unwrap_err();
+
+            assert!(error.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+            assert_eq!(error.value(py).to_string(), expected_error);
+            actor
+                .bind(py)
+                .call_method(format!("unsubscribe_{family}").as_str(), (&target,), None)
+                .unwrap();
+            assert!(saver.get_messages().is_empty());
         });
     }
 

@@ -3954,6 +3954,111 @@ fn test_fill_void_updates_order_and_position_before_publication(
 }
 
 #[rstest]
+fn test_fill_void_position_change_reports_unrealized_pnl_at_voided_price(
+    mut execution_engine: ExecutionEngine,
+) {
+    *msgbus::get_message_bus().borrow_mut() = MessageBus::default();
+
+    let (instrument, order) = prepare_accepted_order(&mut execution_engine);
+    let opening = TestOrderEventStubs::filled(
+        &order,
+        &instrument,
+        Some(TradeId::new("T-OPEN-002")),
+        None,
+        Some(Price::from("1.00000")),
+        None,
+        None,
+        None,
+        None,
+        Some(AccountId::test_default()),
+    );
+    execution_engine.process(&opening);
+
+    let position_id = *execution_engine
+        .cache()
+        .borrow()
+        .position_ids(None, None, None, None)
+        .iter()
+        .next()
+        .expect("fill should open a position");
+    let reducing_order = OrderTestBuilder::new(OrderType::Market)
+        .trader_id(order.trader_id())
+        .strategy_id(order.strategy_id())
+        .instrument_id(instrument.id())
+        .client_order_id(ClientOrderId::from("O-19700101-000000-001-001-2"))
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from(50_000))
+        .build();
+
+    execution_engine
+        .cache()
+        .borrow_mut()
+        .add_order(
+            reducing_order.clone(),
+            None,
+            Some(ClientId::from("STUB")),
+            true,
+        )
+        .unwrap();
+    execution_engine.process(&TestOrderEventStubs::submitted(
+        &reducing_order,
+        AccountId::test_default(),
+    ));
+    execution_engine.process(&TestOrderEventStubs::accepted(
+        &reducing_order,
+        AccountId::test_default(),
+        VenueOrderId::from("V-002"),
+    ));
+
+    let reducing_order = cached_order_or(&execution_engine, &reducing_order);
+    let reducing = TestOrderEventStubs::filled(
+        &reducing_order,
+        &instrument,
+        Some(TradeId::new("T-VOID-002")),
+        Some(position_id),
+        Some(Price::from("1.00100")),
+        None,
+        None,
+        None,
+        None,
+        Some(AccountId::test_default()),
+    );
+    execution_engine.process(&reducing);
+
+    let observed_positions = Rc::new(RefCell::new(Vec::new()));
+    let position_topic = switchboard::get_event_position_topic(order.strategy_id());
+
+    let position_handler = TypedHandler::from({
+        let observed_positions = observed_positions.clone();
+        move |event: &PositionEvent| {
+            observed_positions.borrow_mut().push(event.clone());
+        }
+    });
+
+    msgbus::subscribe_position_events(position_topic.into(), position_handler.clone(), None);
+
+    let voided = build_fill_void_from_cached_fill(
+        &execution_engine,
+        "O-19700101-000000-001-001-2",
+        "T-VOID-002",
+        Quantity::from(20_000),
+    );
+    execution_engine.process(&voided);
+    msgbus::unsubscribe_position_events(position_topic.into(), &position_handler);
+
+    let observed_positions = observed_positions.borrow();
+    assert_eq!(observed_positions.len(), 1);
+
+    let PositionEvent::PositionChanged(position_changed) = &observed_positions[0] else {
+        panic!("expected corrected position change event");
+    };
+
+    // The reduced position held 50_000 worth 50.00 USD at the voided price
+    assert_eq!(position_changed.quantity, Quantity::from(70_000));
+    assert_eq!(position_changed.unrealized_pnl, Money::from("70.00 USD"));
+}
+
+#[rstest]
 fn test_fill_void_position_validation_failure_leaves_order_unchanged(
     mut execution_engine: ExecutionEngine,
 ) {

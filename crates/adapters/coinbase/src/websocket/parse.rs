@@ -22,9 +22,12 @@ use nautilus_core::UnixNanos;
 use nautilus_model::{
     data::{
         Bar, BarType, BookOrder, InstrumentStatus, OrderBookDelta, OrderBookDeltas, QuoteTick,
-        TradeTick,
+        TradeTick, bar::BAR_SPEC_5_MINUTE_LAST,
     },
-    enums::{BookAction, LiquiditySide, MarketStatusAction, OrderSide, OrderStatus, RecordFlag},
+    enums::{
+        AggregationSource, BookAction, LiquiditySide, MarketStatusAction, OrderSide, OrderStatus,
+        RecordFlag,
+    },
     identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     reports::{FillReport, OrderStatusReport},
@@ -89,6 +92,14 @@ pub fn parse_ws_ticker(
         ask_size,
         ts_event,
         ts_init,
+    )
+}
+
+pub(crate) fn candle_bar_type(instrument_id: InstrumentId) -> BarType {
+    BarType::new(
+        instrument_id,
+        BAR_SPEC_5_MINUTE_LAST,
+        AggregationSource::External,
     )
 }
 

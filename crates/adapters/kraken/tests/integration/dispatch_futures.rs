@@ -475,6 +475,95 @@ fn test_futures_open_orders_cancel_external_falls_back_to_report() {
     assert!(matches!(events[0], ExecutionEvent::Report(_)));
 }
 
+/// A snapshot replaces the quantity an earlier delta cached, so a cancel-only message reports the
+/// order's current total: its open remainder plus its fills.
+#[rstest]
+fn test_futures_open_orders_snapshot_sizes_a_cancel_only_report() {
+    let (emitter, mut rx) = test_emitter();
+    let state = Arc::new(WsDispatchState::new());
+    let instruments = instruments_with(make_futures_perpetual());
+    let order_instrument_map = empty_instrument_id_map();
+    let venue_order_qty = empty_quantity_map();
+    let delta = make_open_orders_delta(false, None, dec!(0.0010), Decimal::ZERO, None, "v-ext");
+    dispatch::futures::open_orders_delta(
+        &delta,
+        &state,
+        &emitter,
+        &instruments,
+        &empty_string_map(),
+        &order_instrument_map,
+        &empty_string_map(),
+        &venue_order_qty,
+        account_id(),
+        UnixNanos::default(),
+    );
+    drain_events(&mut rx);
+
+    let order = make_open_order(dec!(0.0002), dec!(0.0001), None, "v-ext");
+    dispatch::futures::open_orders_snapshot(
+        &[order],
+        &instruments,
+        &order_instrument_map,
+        &venue_order_qty,
+    );
+
+    let cancel = make_open_orders_cancel(Some("cancelled_by_user"), None, "v-ext");
+    dispatch::futures::open_orders_cancel(
+        &cancel,
+        &state,
+        &emitter,
+        &empty_string_map(),
+        &order_instrument_map,
+        &empty_string_map(),
+        &venue_order_qty,
+        account_id(),
+        UnixNanos::default(),
+    );
+
+    let events = drain_events(&mut rx);
+    assert_eq!(events.len(), 1);
+
+    let ExecutionEvent::Report(ExecutionReport::Order(report)) = &events[0] else {
+        panic!("Expected an order status report, was {:?}", events[0]);
+    };
+
+    assert_eq!(report.order_status, OrderStatus::Canceled);
+    assert_eq!(report.quantity, Quantity::from("0.0003"));
+}
+
+/// An order whose instrument or quantity the client cannot resolve is left out alone, and neither
+/// cache holds a part of it.
+#[rstest]
+#[case::unknown_instrument("PF_UNKNOWNUSD", dec!(1), Decimal::ZERO)]
+#[case::negative_quantity(FUTURES_PRODUCT, dec!(-1), Decimal::ZERO)]
+#[case::quantity_overflow(FUTURES_PRODUCT, dec!(1), Decimal::MAX)]
+fn test_futures_open_orders_snapshot_skips_only_an_order_it_cannot_cache(
+    #[case] product: &str,
+    #[case] qty: Decimal,
+    #[case] filled: Decimal,
+) {
+    let order_instrument_map = empty_instrument_id_map();
+    let venue_order_qty = empty_quantity_map();
+    let mut unresolved = make_open_order(qty, filled, None, "v-unresolved");
+    unresolved.instrument = Ustr::from(product);
+    let resting = make_open_order(dec!(0.0003), Decimal::ZERO, None, "v-resting");
+
+    dispatch::futures::open_orders_snapshot(
+        &[unresolved, resting],
+        &instruments_with(make_futures_perpetual()),
+        &order_instrument_map,
+        &venue_order_qty,
+    );
+
+    let instrument_ids = order_instrument_map.load();
+    let quantities = venue_order_qty.load();
+    assert_eq!(instrument_ids.keys().collect::<Vec<_>>(), vec!["v-resting"]);
+    assert_eq!(
+        quantities.iter().collect::<Vec<_>>(),
+        vec![(&"v-resting".to_string(), &Quantity::from("0.0003"))],
+    );
+}
+
 #[rstest]
 fn test_futures_open_orders_cancel_fill_driven_skipped() {
     let (emitter, mut rx) = test_emitter();

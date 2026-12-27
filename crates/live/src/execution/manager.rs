@@ -339,11 +339,7 @@ impl ExecutionManager {
             return;
         }
 
-        if self
-            .order_inflight_checks
-            .get(&client_order_id)
-            .is_none_or(|check| check.command_ids.is_empty())
-        {
+        if !self.has_tracked_commands(client_order_id) {
             self.start_inflight_check(client_order_id);
         }
 
@@ -404,6 +400,12 @@ impl ExecutionManager {
         self.order_recon_retries.insert(client_order_id, 0);
         self.order_query_recency.remove(&client_order_id);
         self.order_activity.remove(&client_order_id);
+    }
+
+    fn has_tracked_commands(&self, client_order_id: ClientOrderId) -> bool {
+        self.order_inflight_checks
+            .get(&client_order_id)
+            .is_some_and(|check| !check.command_ids.is_empty())
     }
 
     fn track_submission(&mut self, initialized: &OrderInitialized, client_id: Option<ClientId>) {
@@ -3839,12 +3841,7 @@ impl ExecutionManager {
         client_order_id: ClientOrderId,
         quantity: Quantity,
     ) {
-        let has_tracked_commands = self
-            .order_inflight_checks
-            .get(&client_order_id)
-            .is_some_and(|check| !check.command_ids.is_empty());
-
-        if !has_tracked_commands {
+        if !self.has_tracked_commands(client_order_id) {
             self.clear_recon_tracking(&client_order_id, true);
             return;
         }
@@ -3872,18 +3869,7 @@ impl ExecutionManager {
             .get_mut(&client_order_id)
             .map_or(0, |check| {
                 for command_id in resolved {
-                    match command_id {
-                        Some(id) => {
-                            if let Some(index) = check.command_ids.iter().position(|cid| *cid == id)
-                            {
-                                check.command_ids.remove(index);
-                            }
-                        }
-                        None if !check.command_ids.is_empty() => {
-                            check.command_ids.remove(0);
-                        }
-                        None => {}
-                    }
+                    check.remove_command(command_id);
                 }
 
                 check.command_ids.len()
@@ -3895,12 +3881,7 @@ impl ExecutionManager {
     }
 
     fn observe_uncorrelated_modify_rejected(&mut self, client_order_id: ClientOrderId) {
-        let has_tracked_commands = self
-            .order_inflight_checks
-            .get(&client_order_id)
-            .is_some_and(|check| !check.command_ids.is_empty());
-
-        if !has_tracked_commands {
+        if !self.has_tracked_commands(client_order_id) {
             self.clear_recon_tracking(&client_order_id, true);
             return;
         }
@@ -3925,18 +3906,7 @@ impl ExecutionManager {
             .order_inflight_checks
             .get_mut(&client_order_id)
             .map_or(0, |check| {
-                match command_id {
-                    Some(id) => {
-                        if let Some(index) = check.command_ids.iter().position(|cid| *cid == id) {
-                            check.command_ids.remove(index);
-                        }
-                    }
-                    None if !check.command_ids.is_empty() => {
-                        check.command_ids.remove(0);
-                    }
-                    None => {}
-                }
-
+                check.remove_command(command_id);
                 check.command_ids.len()
             });
 
@@ -5698,55 +5668,16 @@ impl ExecutionManager {
             return (Vec::new(), None);
         };
 
-        let mut initialized = match OrderInitialized::new_checked(
-            self.config.trader_id,
+        let (initialized, order) = match self.create_external_order(
+            report,
             strategy_id,
-            report.instrument_id,
             client_order_id,
             order_side,
-            report.order_type,
-            report.quantity,
-            report.time_in_force,
-            report.post_only,
-            report.reduce_only,
-            false, // quote_quantity
-            true,  // reconciliation
-            UUID4::new(),
-            ts_now,
-            ts_now,
-            report.price,
-            report.activation_price,
-            report.trigger_price,
-            report.trigger_type,
-            report.limit_offset,
-            report.trailing_offset,
-            report.trailing_offset_type,
-            report.expire_time,
-            report.display_qty,
-            None, // emulation_trigger
-            None, // trigger_instrument_id
-            report.contingency_type,
-            report.order_list_id,
-            report.linked_order_ids.clone(),
-            report.parent_order_id,
-            None, // exec_algorithm_id
-            None, // exec_algorithm_params
-            None, // exec_spawn_id
             tags,
+            !fills.is_empty(),
+            ts_now,
         ) {
-            Ok(initialized) => initialized,
-            Err(e) => {
-                log::error!("Failed to create order from report: {e}");
-                return (Vec::new(), None);
-            }
-        };
-
-        initialize_external_order_price(&mut initialized, report, !fills.is_empty());
-
-        let initialized = OrderEventAny::Initialized(initialized);
-
-        let order = match OrderAny::from_events(vec![initialized.clone()]) {
-            Ok(order) => order,
+            Ok(created) => created,
             Err(e) => {
                 log::error!("Failed to create order from report: {e}");
                 return (Vec::new(), None);
@@ -5857,45 +5788,8 @@ impl ExecutionManager {
             None
         };
 
-        {
-            let mut cache = self.cache.borrow_mut();
-
-            let source_client_id = if is_synthetic {
-                None
-            } else {
-                commission_client.map(ExecutionClient::client_id)
-            };
-
-            if let Err(e) = cache.add_order(order.clone(), None, source_client_id, false) {
-                // Deterministic synthetic reconciliation IDs hash the same logical event
-                // to the same client_order_id, so a restart replay can legitimately collide
-                // with a cached order. Differentiate expected dedup from stuck state.
-                match cache.order(&client_order_id) {
-                    Some(existing) if is_synthetic && existing.is_closed() => {
-                        log::debug!(
-                            "Skipping synthetic reconciliation order {client_order_id} for {}: \
-                             replay deduped (cached status={:?})",
-                            report.instrument_id,
-                            existing.status(),
-                        );
-                    }
-                    Some(existing) if is_synthetic => {
-                        log::warn!(
-                            "Synthetic reconciliation order {client_order_id} for {} exists in \
-                             cache in non-terminal state {:?}; fill not regenerated",
-                            report.instrument_id,
-                            existing.status(),
-                        );
-                    }
-                    _ => {
-                        log::error!("Failed to add external order to cache: {e}");
-                    }
-                }
-
-                return (Vec::new(), None);
-            }
-
-            index_venue_order_id(&mut cache, client_order_id, report.venue_order_id);
+        if !self.add_external_order(&order, report, is_synthetic, commission_client) {
+            return (Vec::new(), None);
         }
 
         Self::publish_order_event(&initialized);
@@ -5970,6 +5864,62 @@ impl ExecutionManager {
         (order_events, Some(metadata))
     }
 
+    #[expect(clippy::too_many_arguments)]
+    fn create_external_order(
+        &self,
+        report: &OrderStatusReport,
+        strategy_id: StrategyId,
+        client_order_id: ClientOrderId,
+        order_side: OrderSide,
+        tags: Option<Vec<Ustr>>,
+        has_fills: bool,
+        ts_now: UnixNanos,
+    ) -> anyhow::Result<(OrderEventAny, OrderAny)> {
+        let mut initialized = OrderInitialized::new_checked(
+            self.config.trader_id,
+            strategy_id,
+            report.instrument_id,
+            client_order_id,
+            order_side,
+            report.order_type,
+            report.quantity,
+            report.time_in_force,
+            report.post_only,
+            report.reduce_only,
+            false, // quote_quantity
+            true,  // reconciliation
+            UUID4::new(),
+            ts_now,
+            ts_now,
+            report.price,
+            report.activation_price,
+            report.trigger_price,
+            report.trigger_type,
+            report.limit_offset,
+            report.trailing_offset,
+            report.trailing_offset_type,
+            report.expire_time,
+            report.display_qty,
+            None, // emulation_trigger
+            None, // trigger_instrument_id
+            report.contingency_type,
+            report.order_list_id,
+            report.linked_order_ids.clone(),
+            report.parent_order_id,
+            None, // exec_algorithm_id
+            None, // exec_algorithm_params
+            None, // exec_spawn_id
+            tags,
+        )?;
+
+        initialize_external_order_price(&mut initialized, report, has_fills);
+
+        let initialized = OrderEventAny::Initialized(initialized);
+        let order = OrderAny::from_events(vec![initialized.clone()])?;
+
+        Ok((initialized, order))
+    }
+
     fn prepare_external_order_fills(
         &self,
         order: &OrderAny,
@@ -6026,6 +5976,55 @@ impl ExecutionManager {
         }
     }
 
+    fn add_external_order(
+        &self,
+        order: &OrderAny,
+        report: &OrderStatusReport,
+        is_synthetic: bool,
+        commission_client: Option<&dyn ExecutionClient>,
+    ) -> bool {
+        let mut cache = self.cache.borrow_mut();
+        let client_order_id = order.client_order_id();
+
+        let source_client_id = if is_synthetic {
+            None
+        } else {
+            commission_client.map(ExecutionClient::client_id)
+        };
+
+        if let Err(e) = cache.add_order(order.clone(), None, source_client_id, false) {
+            // Deterministic synthetic reconciliation IDs hash the same logical event
+            // to the same client_order_id, so a restart replay can legitimately collide
+            // with a cached order. Differentiate expected dedup from stuck state.
+            match cache.order(&client_order_id) {
+                Some(existing) if is_synthetic && existing.is_closed() => {
+                    log::debug!(
+                        "Skipping synthetic reconciliation order {client_order_id} for {}: \
+                         replay deduped (cached status={:?})",
+                        report.instrument_id,
+                        existing.status(),
+                    );
+                }
+                Some(existing) if is_synthetic => {
+                    log::warn!(
+                        "Synthetic reconciliation order {client_order_id} for {} exists in \
+                         cache in non-terminal state {:?}; fill not regenerated",
+                        report.instrument_id,
+                        existing.status(),
+                    );
+                }
+                _ => {
+                    log::error!("Failed to add external order to cache: {e}");
+                }
+            }
+
+            return false;
+        }
+
+        index_venue_order_id(&mut cache, client_order_id, report.venue_order_id);
+        true
+    }
+
     fn publish_order_event(event: &OrderEventAny) {
         let topic = switchboard::get_event_order_topic(event.strategy_id());
         msgbus::publish_order_event(topic, event);
@@ -6061,58 +6060,7 @@ impl ExecutionManager {
             return adjusted;
         }
 
-        let mut instruments_to_adjust = Vec::new();
-
-        for (instrument_id, position_reports) in mass_status.position_reports() {
-            if !self.should_reconcile_position_snapshot(&instrument_id) {
-                log::debug!(
-                    "Skipping fill adjustment for {instrument_id}: outside reconciliation scope or expired option"
-                );
-                continue;
-            }
-
-            // Skip hedge mode instruments (have venue_position_id) as partial-window
-            // adjustment assumes a single net position per instrument
-            let is_hedge_mode = position_reports
-                .iter()
-                .any(|r| r.venue_position_id.is_some());
-
-            if is_hedge_mode {
-                log::debug!(
-                    "Skipping fill adjustment for {instrument_id}: hedge mode (has venue_position_id)"
-                );
-                continue;
-            }
-
-            let has_retained_position = {
-                let cache = self.cache.borrow();
-                !cache
-                    .positions_open(
-                        None,
-                        Some(&instrument_id),
-                        None,
-                        Some(&mass_status.account_id),
-                        None,
-                    )
-                    .is_empty()
-            };
-
-            if has_retained_position {
-                log::debug!(
-                    "Skipping fill adjustment for {instrument_id}: retained open position in cache"
-                );
-                continue;
-            }
-
-            if let Some(instrument) = self.get_instrument(&instrument_id) {
-                instruments_to_adjust.push(instrument);
-            } else {
-                log::debug!(
-                    "Skipping fill adjustment for {instrument_id}: instrument not found in cache"
-                );
-            }
-        }
-
+        let instruments_to_adjust = self.fill_adjustment_instruments(mass_status);
         if instruments_to_adjust.is_empty() {
             return adjusted;
         }
@@ -6171,6 +6119,62 @@ impl ExecutionManager {
         );
 
         adjusted
+    }
+
+    fn fill_adjustment_instruments(&self, mass_status: &ExecutionMassStatus) -> Vec<InstrumentAny> {
+        let mut instruments = Vec::new();
+
+        for (instrument_id, position_reports) in mass_status.position_reports() {
+            if !self.should_reconcile_position_snapshot(&instrument_id) {
+                log::debug!(
+                    "Skipping fill adjustment for {instrument_id}: outside reconciliation scope or expired option"
+                );
+                continue;
+            }
+
+            // Skip hedge mode instruments (have venue_position_id) as partial-window
+            // adjustment assumes a single net position per instrument
+            let is_hedge_mode = position_reports
+                .iter()
+                .any(|r| r.venue_position_id.is_some());
+
+            if is_hedge_mode {
+                log::debug!(
+                    "Skipping fill adjustment for {instrument_id}: hedge mode (has venue_position_id)"
+                );
+                continue;
+            }
+
+            let has_retained_position = {
+                let cache = self.cache.borrow();
+                !cache
+                    .positions_open(
+                        None,
+                        Some(&instrument_id),
+                        None,
+                        Some(&mass_status.account_id),
+                        None,
+                    )
+                    .is_empty()
+            };
+
+            if has_retained_position {
+                log::debug!(
+                    "Skipping fill adjustment for {instrument_id}: retained open position in cache"
+                );
+                continue;
+            }
+
+            if let Some(instrument) = self.get_instrument(&instrument_id) {
+                instruments.push(instrument);
+            } else {
+                log::debug!(
+                    "Skipping fill adjustment for {instrument_id}: instrument not found in cache"
+                );
+            }
+        }
+
+        instruments
     }
 
     fn defer_pending_cancel_history(
@@ -6896,8 +6900,8 @@ pub(crate) mod tests {
         accounts::AccountAny,
         data::InstrumentClose,
         enums::{
-            AccountType, InstrumentCloseType, LiquiditySide, OmsType, OrderType, PositionSide,
-            TimeInForce,
+            AccountType, ContingencyType, InstrumentCloseType, LiquiditySide, OmsType, OrderType,
+            PositionSide, TimeInForce,
         },
         events::order::{
             OrderEventType,
@@ -7665,6 +7669,82 @@ pub(crate) mod tests {
         let inferred = inferred_fills(&events);
         assert_eq!(inferred.len(), 1);
         assert_eq!(inferred[0].commission, None);
+    }
+
+    #[rstest]
+    fn test_handle_external_order_indexes_venue_order_id() {
+        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        cache
+            .borrow_mut()
+            .add_instrument(instrument.clone())
+            .expect("instrument is cacheable");
+        let manager =
+            ExecutionManager::new(clock, cache.clone(), ExecutionManagerConfig::default())
+                .expect("valid config");
+        let (report, _) = external_report_with_partial_fill(&instrument);
+        let client = CommissionStubClient::new(CommissionOutcome::NoOverride);
+
+        manager.handle_external_order(
+            &report,
+            AccountId::from("STUB-001"),
+            &instrument,
+            &[],
+            false,
+            None,
+            Some(&client),
+        );
+
+        assert_eq!(
+            cache.borrow().client_order_id(&report.venue_order_id),
+            Some(&ClientOrderId::from(report.venue_order_id.as_str()))
+        );
+    }
+
+    #[rstest]
+    #[case::contingency_without_linked_orders(true)]
+    #[case::limit_without_price(false)]
+    fn test_handle_external_order_skips_report_when_order_creation_fails(
+        #[case] invalid_contingency: bool,
+    ) {
+        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        cache
+            .borrow_mut()
+            .add_instrument(instrument.clone())
+            .expect("instrument is cacheable");
+        let manager =
+            ExecutionManager::new(clock, cache.clone(), ExecutionManagerConfig::default())
+                .expect("valid config");
+        let (mut report, _) = external_report_with_partial_fill(&instrument);
+        if invalid_contingency {
+            report.contingency_type = Some(ContingencyType::Oco);
+        } else {
+            report.price = None;
+        }
+
+        let client = CommissionStubClient::new(CommissionOutcome::NoOverride);
+
+        let (events, metadata) = manager.handle_external_order(
+            &report,
+            AccountId::from("STUB-001"),
+            &instrument,
+            &[],
+            false,
+            None,
+            Some(&client),
+        );
+
+        assert!(events.is_empty());
+        assert!(metadata.is_none());
+        assert!(
+            cache
+                .borrow()
+                .order(&ClientOrderId::from(report.venue_order_id.as_str()))
+                .is_none()
+        );
     }
 
     #[rstest]
@@ -9997,6 +10077,120 @@ pub(crate) mod tests {
         assert_eq!(reconciled.quantity, position.quantity);
         assert_eq!(reconciled.events, position.events);
         assert!(result.unresolved_positions.is_empty());
+    }
+
+    #[rstest]
+    fn test_startup_ignores_expired_option_snapshot_without_cached_position(
+        mut crypto_option_btc_deribit: CryptoOption,
+    ) {
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let mut manager = ExecutionManager::new(
+            clock.clone(),
+            cache.clone(),
+            ExecutionManagerConfig::default(),
+        )
+        .unwrap();
+
+        let snapshot_time = UnixNanos::from(99);
+        let expiry = UnixNanos::from(100);
+        crypto_option_btc_deribit.expiration_ns = expiry;
+        let instrument = InstrumentAny::CryptoOption(crypto_option_btc_deribit);
+        let instrument_id = instrument.id();
+        let account_id = AccountId::from("DERIBIT-001");
+        let venue_order_id = VenueOrderId::from("V-OPTION-1");
+        let trade_id = TradeId::from("T-OPTION-1");
+        cache.borrow_mut().add_instrument(instrument).unwrap();
+
+        let mut status = ExecutionMassStatus::new(
+            ClientId::from("DERIBIT"),
+            account_id,
+            instrument_id.venue,
+            snapshot_time,
+            None,
+        );
+
+        let order_report = OrderStatusReport::new(
+            account_id,
+            instrument_id,
+            None,
+            venue_order_id,
+            OrderSide::Buy.into(),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            OrderStatus::Filled,
+            Quantity::from("0.1"),
+            Quantity::from("0.1"),
+            snapshot_time,
+            snapshot_time,
+            snapshot_time,
+            None,
+        )
+        .with_price(Price::from("0.020"))
+        .with_avg_px(dec!(0.02));
+
+        let fill_report = FillReport::new(
+            account_id,
+            instrument_id,
+            venue_order_id,
+            trade_id,
+            OrderSide::Buy,
+            Quantity::from("0.1"),
+            Price::from("0.020"),
+            Money::from("0.0001 BTC"),
+            LiquiditySide::Taker,
+            None,
+            None,
+            snapshot_time,
+            snapshot_time,
+            None,
+        );
+
+        // The reported fill explains only part of the snapshot
+        let snapshot = PositionStatusReport::new(
+            account_id,
+            instrument_id,
+            PositionSide::Long,
+            Quantity::from("0.4"),
+            snapshot_time,
+            snapshot_time,
+            None,
+            None,
+            Some(dec!(0.02)),
+        );
+
+        status.add_order_reports(vec![order_report]);
+        status.add_fill_reports(vec![fill_report]);
+        status.add_position_reports(vec![snapshot]);
+
+        clock.borrow_mut().advance_time(expiry, true);
+        let engine = RefCell::new(ExecutionEngine::new(clock, cache, None));
+
+        let client = StubExecutionClient::new(
+            status.client_id,
+            account_id,
+            instrument_id.venue,
+            OmsType::Netting,
+            None,
+        );
+
+        engine
+            .borrow_mut()
+            .register_client(Box::new(client))
+            .unwrap();
+
+        let result = manager.reconcile_execution_mass_status(&status, &engine);
+
+        let fills: Vec<_> = result
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                OrderEventAny::Filled(fill) => Some((fill.trade_id, fill.last_qty)),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(fills, vec![(trade_id, Quantity::from("0.1"))]);
     }
 
     #[rstest]

@@ -12637,6 +12637,51 @@ async fn test_futures_post_submit_lookup_failure_is_resolved_by_later_stream_acc
     }
 }
 
+/// An order that only Kraken's `open_orders_snapshot` listed reports its cancel frame, which names
+/// just the order ID, at the snapshot's instrument and quantity. The snapshot itself reports nothing.
+#[rstest]
+#[tokio::test]
+async fn test_futures_order_resting_at_startup_reports_its_cancel_only_frame() {
+    let (_client, mut rx, _cache, state) =
+        connected_client_with_command_responses(CommandResponses::default()).await;
+    let cancel = json!({
+        "feed": "open_orders",
+        "order_id": "723ba95f-13b7-418b-8fcf-ab7ba6620555",
+        "is_cancel": true,
+        "reason": "cancelled_by_user",
+    });
+
+    state
+        .ws_message_tx
+        .send(load_test_data("ws_futures_open_orders_snapshot.json"))
+        .unwrap();
+    state.ws_message_tx.send(cancel.to_string()).unwrap();
+
+    match recv_until(&mut rx, |event| {
+        matches!(event, ExecutionEvent::Report(ExecutionReport::Order(_)))
+    })
+    .await
+    {
+        ExecutionEvent::Report(ExecutionReport::Order(report)) => {
+            assert_eq!(
+                (
+                    report.venue_order_id,
+                    report.order_status,
+                    report.instrument_id,
+                    report.quantity,
+                ),
+                (
+                    VenueOrderId::from("723ba95f-13b7-418b-8fcf-ab7ba6620555"),
+                    OrderStatus::Canceled,
+                    InstrumentId::from("PI_XBTUSD.KRAKEN"),
+                    Quantity::from("1000"),
+                ),
+            );
+        }
+        other => panic!("Expected an order status report, was {other:?}"),
+    }
+}
+
 /// An update of a trailing stop placed outside the client, taken from Kraken's documented
 /// `open_orders_snapshot`, reaches the engine as an accepted stop-market order at its current
 /// trigger, and Kraken's documented cancel frame, which names only the order ID, closes it.

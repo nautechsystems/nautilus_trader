@@ -789,10 +789,11 @@ pub trait Instrument: Any + Send {
 
         for i in 0..n {
             let Ok(i) = i32::try_from(i) else { break };
-            if let Some(price) = self.next_bid_price(value, i) {
-                prices.push(price);
-            } else {
-                break;
+            match self.next_bid_price(value, i) {
+                Some(price) => prices.push(price),
+                // The price precision may not represent every tick in a scheme
+                None if self.tick_scheme_rule().is_some() => {}
+                None => break,
             }
         }
 
@@ -805,10 +806,11 @@ pub trait Instrument: Any + Send {
 
         for i in 0..n {
             let Ok(i) = i32::try_from(i) else { break };
-            if let Some(price) = self.next_ask_price(value, i) {
-                prices.push(price);
-            } else {
-                break;
+            match self.next_ask_price(value, i) {
+                Some(price) => prices.push(price),
+                // The price precision may not represent every tick in a scheme
+                None if self.tick_scheme_rule().is_some() => {}
+                None => break,
             }
         }
 
@@ -1585,6 +1587,35 @@ mod tests {
         for i in 1..asks.len() {
             assert!(asks[i] > asks[i - 1]);
         }
+    }
+
+    #[rstest]
+    fn next_price_lists_stop_out_of_range_without_tick_scheme(
+        mut currency_pair_btcusdt: CurrencyPair,
+    ) {
+        currency_pair_btcusdt.price_precision = 0;
+        currency_pair_btcusdt.price_increment = Price::from("1000000000");
+
+        // Each list would overflow `Decimal` if it kept stepping past the price range
+        let bids = currency_pair_btcusdt.next_bid_prices(-7.922816251426433e28, 10_000);
+        let asks = currency_pair_btcusdt.next_ask_prices(7.922816251426433e28, 10_000);
+
+        assert_eq!(bids, []);
+        assert_eq!(asks, []);
+    }
+
+    #[rstest]
+    fn next_price_lists_skip_unrepresentable_ticks(mut currency_pair_btcusdt: CurrencyPair) {
+        currency_pair_btcusdt.price_precision = 0;
+        currency_pair_btcusdt.price_increment = Price::from("1");
+        currency_pair_btcusdt.tick_scheme = Some("TOPIX100".into());
+
+        // Ticks are 0.5 apart here, so the precision cannot represent every other tick
+        let bids = currency_pair_btcusdt.next_bid_prices(2_000.25, 4);
+        let asks = currency_pair_btcusdt.next_ask_prices(2_000.25, 4);
+
+        assert_eq!(bids, [Price::from("2000"), Price::from("1999")]);
+        assert_eq!(asks, [Price::from("2001"), Price::from("2002")]);
     }
 
     #[rstest]

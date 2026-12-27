@@ -1,5 +1,25 @@
 # Bybit Test Fixtures
 
+## API key compliance permissions
+
+The [query response](http_get_user_query_api.json) and
+[master update response](http_post_user_update_master_api.json) follow Bybit's
+[API key information](https://bybit-exchange.github.io/docs/v5/user/apikey-info) and
+[master update](https://bybit-exchange.github.io/docs/v5/user/modify-master-apikey) examples.
+The query fixture changes `readOnly` from `1` to `0` to match the documented grant requirements.
+The [permission denial response](http_post_user_update_master_api_permission_denied.json)
+is synthetic and uses Bybit's generic [permission error `10005`](https://bybit-exchange.github.io/docs/v5/error#uta).
+
+## Subaccount Bybit Pay Orders permissions
+
+- The [granted key list fixture](http_get_user_sub_apikeys_bybit_pay.json) pairs `readOnly: true`
+  with `FiatBitPay: ["FaitPayOrder"]` from the [Bybit key list response example](https://bybit-exchange.github.io/docs/v5/user/list-sub-apikeys#response-example).
+- The [revoked key update fixture](http_post_user_update_sub_api_bybit_pay.json) pairs `readOnly: 1`
+  with `FiatBitPay: []` from the [Bybit key update response example](https://bybit-exchange.github.io/docs/v5/user/modify-sub-apikey#response-example).
+
+The [key list](http_get_user_sub_apikeys.json) and [key update](http_post_user_update_sub_api.json)
+fixtures without Bybit Pay Orders omit `FiatBitPay`.
+
 ## Canceled IV-priced option order
 
 [`http_get_order_iv_canceled.json`](http_get_order_iv_canceled.json) contains a Bybit mainnet order

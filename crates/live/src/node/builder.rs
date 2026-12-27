@@ -54,12 +54,7 @@ use super::{
     },
 };
 use crate::{
-    execution::{
-        client::LiveExecutionClient,
-        manager::{ExecutionManager, ExecutionManagerConfig},
-    },
-    runner::AsyncRunner,
-    socket::SocketReconnectRegistry,
+    execution::client::LiveExecutionClient, runner::AsyncRunner, socket::SocketReconnectRegistry,
 };
 
 #[derive(Debug)]
@@ -612,15 +607,7 @@ impl LiveNodeBuilder {
         self.register_data_clients(&kernel, &socket_registry)?;
         let exec_clients = self.register_exec_clients(&kernel, &socket_registry)?;
 
-        let exec_manager_config = ExecutionManagerConfig::from(&self.config.exec_engine)
-            .with_trader_id(self.config.trader_id);
-
-        let mut exec_manager = ExecutionManager::new(
-            kernel.clock.clone(),
-            kernel.cache.clone(),
-            exec_manager_config,
-        )?;
-
+        let mut exec_manager = LiveNode::create_exec_manager(&kernel, &self.config)?;
         for client in &exec_clients {
             exec_manager.set_position_reconciliation_tolerance(
                 client.account_id(),
@@ -990,5 +977,28 @@ mod tests {
         let expected = "LiveNodeConfig.controller for importable controller 'InvalidControllerPath' requires the python feature";
 
         assert_eq!(result.unwrap_err().to_string(), expected);
+    }
+
+    #[rstest]
+    #[case::direct(false)]
+    #[case::builder(true)]
+    fn test_build_passes_trader_id_to_exec_manager(#[case] use_builder: bool) {
+        let trader_id = TraderId::from("TRADER-042");
+
+        let config = LiveNodeConfig {
+            trader_id,
+            ..Default::default()
+        };
+
+        let node = if use_builder {
+            LiveNodeBuilder::from_config(config)
+                .unwrap()
+                .build()
+                .unwrap()
+        } else {
+            LiveNode::build("DirectNode".to_string(), Some(config)).unwrap()
+        };
+
+        assert_eq!(node.exec_manager.config().trader_id, trader_id);
     }
 }

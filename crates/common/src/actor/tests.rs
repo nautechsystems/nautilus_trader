@@ -2766,18 +2766,17 @@ fn test_invalid_identifier_list_has_no_subscription_effects(
 
     let panic = result.unwrap_err();
     let message = panic.downcast_ref::<String>().unwrap();
+    let prefix = match (quotes, subscribe) {
+        (true, true) => "invalid quote subscription identifier list or parameters",
+        (true, false) => "invalid quote subscription identifier list",
+        (false, _) => "invalid trade subscription identifier list",
+    };
     assert_eq!(
         message.lines().next().unwrap(),
         if mixed_venues {
-            format!(
-                "invalid {} subscription identifier list: multiple instrument venues require an explicit client ID",
-                if quotes { "quote" } else { "trade" }
-            )
+            format!("{prefix}: multiple instrument venues require an explicit client ID")
         } else {
-            format!(
-                "invalid {} subscription identifier list: instrument IDs cannot be empty",
-                if quotes { "quote" } else { "trade" }
-            )
+            format!("{prefix}: instrument IDs cannot be empty")
         }
     );
     assert_eq!(
@@ -9049,6 +9048,311 @@ fn test_actor_quote_lists_validate_cached_spread_routes(
     expected_ids.sort_unstable();
     fields["instrument_ids"] = serde_json::json!(expected_ids);
     assert_eq!(serde_json::to_value(released).unwrap(), fields);
+}
+
+#[rstest]
+#[case::update_interval_float(
+    "update_interval_seconds",
+    serde_json::json!(5e8),
+    "`update_interval_seconds` parameter must be an unsigned 64-bit integer number of seconds"
+)]
+#[case::update_interval_string(
+    "update_interval_seconds",
+    serde_json::json!("500"),
+    "`update_interval_seconds` parameter must be an unsigned 64-bit integer number of seconds"
+)]
+#[case::update_interval_negative(
+    "update_interval_seconds",
+    serde_json::json!(-1),
+    "`update_interval_seconds` parameter must be an unsigned 64-bit integer number of seconds"
+)]
+#[case::update_interval_boolean(
+    "update_interval_seconds",
+    serde_json::json!(true),
+    "`update_interval_seconds` parameter must be an unsigned 64-bit integer number of seconds"
+)]
+#[case::quote_build_delay_float(
+    "quote_build_delay",
+    serde_json::json!(5e8),
+    "`quote_build_delay` parameter must be an unsigned 64-bit integer number of microseconds"
+)]
+#[case::quote_build_delay_string(
+    "quote_build_delay",
+    serde_json::json!("500"),
+    "`quote_build_delay` parameter must be an unsigned 64-bit integer number of microseconds"
+)]
+#[case::quote_build_delay_negative(
+    "quote_build_delay",
+    serde_json::json!(-1),
+    "`quote_build_delay` parameter must be an unsigned 64-bit integer number of microseconds"
+)]
+#[case::quote_build_delay_boolean(
+    "quote_build_delay",
+    serde_json::json!(true),
+    "`quote_build_delay` parameter must be an unsigned 64-bit integer number of microseconds"
+)]
+#[case::disable_vega_float(
+    "disable_vega_pricing",
+    serde_json::json!(1.0),
+    "`disable_vega_pricing` parameter must be a boolean"
+)]
+#[case::disable_vega_string(
+    "disable_vega_pricing",
+    serde_json::json!("true"),
+    "`disable_vega_pricing` parameter must be a boolean"
+)]
+#[case::disable_vega_negative(
+    "disable_vega_pricing",
+    serde_json::json!(-1),
+    "`disable_vega_pricing` parameter must be a boolean"
+)]
+#[case::disable_vega_integer(
+    "disable_vega_pricing",
+    serde_json::json!(1),
+    "`disable_vega_pricing` parameter must be a boolean"
+)]
+#[case::vega_timeout_float(
+    "vega_pricing_timeout_seconds",
+    serde_json::json!(5e8),
+    "`vega_pricing_timeout_seconds` parameter must be an unsigned 64-bit integer number of seconds"
+)]
+#[case::vega_timeout_string(
+    "vega_pricing_timeout_seconds",
+    serde_json::json!("500"),
+    "`vega_pricing_timeout_seconds` parameter must be an unsigned 64-bit integer number of seconds"
+)]
+#[case::vega_timeout_negative(
+    "vega_pricing_timeout_seconds",
+    serde_json::json!(-1),
+    "`vega_pricing_timeout_seconds` parameter must be an unsigned 64-bit integer number of seconds"
+)]
+#[case::vega_timeout_boolean(
+    "vega_pricing_timeout_seconds",
+    serde_json::json!(true),
+    "`vega_pricing_timeout_seconds` parameter must be an unsigned 64-bit integer number of seconds"
+)]
+#[case::max_quote_age_float(
+    "max_quote_age_ns",
+    serde_json::json!(5e8),
+    "`max_quote_age_ns` parameter must be an unsigned 64-bit integer number of nanoseconds"
+)]
+#[case::max_quote_age_string(
+    "max_quote_age_ns",
+    serde_json::json!("500"),
+    "`max_quote_age_ns` parameter must be an unsigned 64-bit integer number of nanoseconds"
+)]
+#[case::max_quote_age_negative(
+    "max_quote_age_ns",
+    serde_json::json!(-1),
+    "`max_quote_age_ns` parameter must be an unsigned 64-bit integer number of nanoseconds"
+)]
+#[case::max_quote_age_boolean(
+    "max_quote_age_ns",
+    serde_json::json!(true),
+    "`max_quote_age_ns` parameter must be an unsigned 64-bit integer number of nanoseconds"
+)]
+#[case::aggregate_string(
+    "aggregate_spread_quotes",
+    serde_json::json!("true"),
+    "`aggregate_spread_quotes` parameter must be a boolean"
+)]
+#[case::aggregate_integer(
+    "aggregate_spread_quotes",
+    serde_json::json!(1),
+    "`aggregate_spread_quotes` parameter must be a boolean"
+)]
+#[case::update_interval_too_large(
+    "update_interval_seconds",
+    serde_json::json!(u64::MAX),
+    "`update_interval_seconds` parameter must not exceed i64::MAX nanoseconds"
+)]
+#[case::quote_build_delay_too_large(
+    "quote_build_delay",
+    serde_json::json!(u64::MAX),
+    "`quote_build_delay` parameter must not exceed i64::MAX nanoseconds"
+)]
+#[case::vega_timeout_too_large(
+    "vega_pricing_timeout_seconds",
+    serde_json::json!(u64::MAX),
+    "`vega_pricing_timeout_seconds` parameter must not exceed i64::MAX nanoseconds"
+)]
+fn test_actor_rejects_invalid_spread_quote_param_before_retaining_subscription(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+    #[case] key: &str,
+    #[case] value: serde_json::Value,
+    #[case] expected_error: &str,
+    #[values((false, false), (true, false), (true, true))] subscription: (bool, bool),
+) {
+    let (bars, continuous) = subscription;
+    let spread = futures_spread_es();
+    let spread_id = spread.id;
+    let bar_type = if continuous {
+        BarType::from("ES.GLBX-1-MINUTE-BID-INTERNAL")
+    } else {
+        BarType::from(format!("{spread_id}-1-MINUTE-BID-INTERNAL").as_str())
+    };
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::FuturesSpread(spread))
+        .unwrap();
+    let mut actor = DataActorCore::new(DataActorConfig::default());
+    actor.register(trader_id, clock, cache).unwrap();
+    let (handler, saver) = get_typed_into_message_saving_handler::<DataCommand>(None);
+    msgbus::register_data_command_endpoint(
+        MessagingSwitchboard::data_engine_queue_execute(),
+        handler,
+    );
+    let mut fields = serde_json::json!({
+        "aggregate_spread_quotes": true,
+        "max_quote_age_ns": 500,
+    });
+
+    if continuous {
+        fields["continuous_future_transitions"] = serde_json::json!([]);
+    }
+    let valid_params: Params = serde_json::from_value(fields.clone()).unwrap();
+    fields[key] = value;
+    let invalid_params: Params = serde_json::from_value(fields).unwrap();
+    let subscribe = |actor: &mut DataActorCore, params: Params| {
+        if bars {
+            actor.subscribe_bars(
+                TypedHandler::from(|_: &Bar| {}),
+                bar_type,
+                None,
+                Some(params),
+            )
+        } else {
+            actor.subscribe_quotes(
+                TypedHandler::from(|_: &QuoteTick| {}),
+                spread_id,
+                None,
+                Some(params),
+            )
+        }
+    };
+    let handler_count = || {
+        if bars {
+            msgbus::exact_subscriber_count_bars(get_bars_topic(bar_type.standard()))
+        } else {
+            msgbus::exact_subscriber_count_quotes(get_quotes_topic(spread_id))
+        }
+    };
+
+    let error = subscribe(&mut actor, invalid_params).unwrap_err();
+    let handlers_after_rejection = handler_count();
+    actor.unsubscribe_all();
+    let commands_after_rejection = saver.get_messages().len();
+    subscribe(&mut actor, valid_params.clone()).unwrap();
+
+    assert_eq!(error.to_string(), expected_error);
+    assert_eq!(handlers_after_rejection, 0);
+    assert_eq!(commands_after_rejection, 0);
+    assert_eq!(handler_count(), 1);
+    let commands = saver.get_messages();
+    match commands.as_slice() {
+        [DataCommand::Subscribe(SubscribeCommand::Bars(acquired))] if bars => {
+            assert_eq!(acquired.bar_types, [bar_type]);
+            assert_eq!(acquired.params, Some(valid_params));
+        }
+        [DataCommand::Subscribe(SubscribeCommand::Quotes(acquired))] if !bars => {
+            assert_eq!(acquired.instrument_ids, [spread_id]);
+            assert_eq!(acquired.params, Some(valid_params));
+        }
+        _ => panic!("expected one acquisition: {commands:?}"),
+    }
+}
+
+#[rstest]
+fn test_actor_external_client_does_not_check_spread_quote_params(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+) {
+    let spread = futures_spread_es();
+    let spread_id = spread.id;
+    let bar_type = BarType::from(format!("{spread_id}-1-MINUTE-BID-INTERNAL").as_str());
+    let client_id = ClientId::from("ROUTED");
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::FuturesSpread(spread))
+        .unwrap();
+    cache.borrow_mut().add_external_data_client(client_id);
+    let mut actor = DataActorCore::new(DataActorConfig::default());
+    actor.register(trader_id, clock, cache).unwrap();
+    let (handler, saver) = get_typed_into_message_saving_handler::<DataCommand>(None);
+    msgbus::register_data_command_endpoint(
+        MessagingSwitchboard::data_engine_queue_execute(),
+        handler,
+    );
+    let params: Params = serde_json::from_value(serde_json::json!({
+        "aggregate_spread_quotes": "true",
+        "update_interval_seconds": 1.0,
+    }))
+    .unwrap();
+
+    actor
+        .subscribe_quotes(
+            TypedHandler::from(|_: &QuoteTick| {}),
+            spread_id,
+            Some(client_id),
+            Some(params.clone()),
+        )
+        .unwrap();
+    actor
+        .subscribe_bars(
+            TypedHandler::from(|_: &Bar| {}),
+            bar_type,
+            Some(client_id),
+            Some(params.clone()),
+        )
+        .unwrap();
+
+    let commands = saver.get_messages();
+    let [
+        DataCommand::Subscribe(SubscribeCommand::Quotes(quotes)),
+        DataCommand::Subscribe(SubscribeCommand::Bars(bars)),
+    ] = commands.as_slice()
+    else {
+        panic!("expected quote and bar acquisitions: {commands:?}");
+    };
+    assert_eq!(quotes.params, Some(params.clone()));
+    assert_eq!(bars.params, Some(params));
+}
+
+#[rstest]
+#[should_panic(expected = "invalid quote subscription identifier list or parameters")]
+fn test_subscribe_quotes_panic_covers_parameters(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+) {
+    let actor_id = register_data_actor(clock, cache, trader_id);
+    let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    let params: Params =
+        serde_json::from_value(serde_json::json!({"aggregate_spread_quotes": "true"})).unwrap();
+
+    actor.subscribe_quotes(InstrumentId::from("ESM4.GLBX"), None, Some(params));
+}
+
+#[rstest]
+#[should_panic(expected = "invalid bar subscription type list or parameters")]
+fn test_subscribe_bars_panic_covers_parameters(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+) {
+    let actor_id = register_data_actor(clock, cache, trader_id);
+    let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    let params: Params =
+        serde_json::from_value(serde_json::json!({"aggregate_spread_quotes": "true"})).unwrap();
+
+    actor.subscribe_bars(
+        BarType::from("ESM4.GLBX-1-MINUTE-BID-INTERNAL"),
+        None,
+        Some(params),
+    );
 }
 
 #[rstest]

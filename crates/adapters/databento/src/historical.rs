@@ -19,7 +19,10 @@ use std::{fmt::Debug, fs, num::NonZeroU64, path::PathBuf, str::FromStr, sync::Ar
 
 use ahash::{AHashMap, AHashSet};
 use databento::{
-    dbn::{self, decode::DbnMetadata},
+    dbn::{
+        self,
+        decode::{AsyncDbnDecoder, DbnMetadata},
+    },
     historical::timeseries::GetRangeParams,
 };
 use indexmap::IndexMap;
@@ -31,6 +34,7 @@ use nautilus_model::{
     instruments::{Instrument, InstrumentAny},
 };
 use reqwest::{ClientBuilder, Url, redirect::Policy};
+use tokio::io::AsyncReadExt;
 
 use crate::{
     common::{Credential, get_date_time_range, ohlcv_schema_from_aggregation},
@@ -330,12 +334,13 @@ impl DatabentoHistoricalClient {
         let mut instruments = Vec::new();
         let mut futures_symbols = Vec::new();
 
-        while let Some(msg) = decoder.decode_record::<dbn::InstrumentDefMsg>().await? {
+        while let Some((record, msg)) =
+            next_record::<_, dbn::InstrumentDefMsg>(&mut decoder).await?
+        {
             if skip_glbx_outright_without_multiplier(msg) {
                 continue;
             }
 
-            let record = dbn::RecordRef::from(msg);
             let sym_map = self.symbol_venue_map.load();
             let mut instrument_id = decode_nautilus_instrument_id(
                 &record,
@@ -490,38 +495,38 @@ impl DatabentoHistoricalClient {
 
         match dbn_schema {
             dbn::Schema::Mbp1 => {
-                while let Some(msg) = decoder.decode_record::<dbn::Mbp1Msg>().await? {
-                    process_record(dbn::RecordRef::from(msg))?;
+                while let Some((record, _)) = next_record::<_, dbn::Mbp1Msg>(&mut decoder).await? {
+                    process_record(record)?;
                 }
             }
             dbn::Schema::Tbbo => {
-                while let Some(msg) = decoder.decode_record::<dbn::TbboMsg>().await? {
-                    process_record(dbn::RecordRef::from(msg))?;
+                while let Some((record, _)) = next_record::<_, dbn::TbboMsg>(&mut decoder).await? {
+                    process_record(record)?;
                 }
             }
             dbn::Schema::Cmbp1 => {
-                while let Some(msg) = decoder.decode_record::<dbn::Cmbp1Msg>().await? {
-                    process_record(dbn::RecordRef::from(msg))?;
+                while let Some((record, _)) = next_record::<_, dbn::Cmbp1Msg>(&mut decoder).await? {
+                    process_record(record)?;
                 }
             }
             dbn::Schema::Tcbbo => {
-                while let Some(msg) = decoder.decode_record::<dbn::TcbboMsg>().await? {
-                    process_record(dbn::RecordRef::from(msg))?;
+                while let Some((record, _)) = next_record::<_, dbn::TcbboMsg>(&mut decoder).await? {
+                    process_record(record)?;
                 }
             }
             dbn::Schema::Bbo1M => {
-                while let Some(msg) = decoder.decode_record::<dbn::Bbo1MMsg>().await? {
-                    process_record(dbn::RecordRef::from(msg))?;
+                while let Some((record, _)) = next_record::<_, dbn::Bbo1MMsg>(&mut decoder).await? {
+                    process_record(record)?;
                 }
             }
             dbn::Schema::Bbo1S => {
-                while let Some(msg) = decoder.decode_record::<dbn::Bbo1SMsg>().await? {
-                    process_record(dbn::RecordRef::from(msg))?;
+                while let Some((record, _)) = next_record::<_, dbn::Bbo1SMsg>(&mut decoder).await? {
+                    process_record(record)?;
                 }
             }
             dbn::Schema::Cbbo1S | dbn::Schema::Cbbo1M => {
-                while let Some(msg) = decoder.decode_record::<dbn::CbboMsg>().await? {
-                    process_record(dbn::RecordRef::from(msg))?;
+                while let Some((record, _)) = next_record::<_, dbn::CbboMsg>(&mut decoder).await? {
+                    process_record(record)?;
                 }
             }
             _ => anyhow::bail!("Invalid schema {dbn_schema}"),
@@ -598,8 +603,8 @@ impl DatabentoHistoricalClient {
             Ok(())
         };
 
-        while let Some(msg) = decoder.decode_record::<dbn::Mbp10Msg>().await? {
-            process_record(dbn::RecordRef::from(msg))?;
+        while let Some((record, _)) = next_record::<_, dbn::Mbp10Msg>(&mut decoder).await? {
+            process_record(record)?;
         }
 
         Ok(result)
@@ -671,8 +676,8 @@ impl DatabentoHistoricalClient {
             Ok(())
         };
 
-        while let Some(msg) = decoder.decode_record::<dbn::MboMsg>().await? {
-            process_record(dbn::RecordRef::from(msg))?;
+        while let Some((record, _)) = next_record::<_, dbn::MboMsg>(&mut decoder).await? {
+            process_record(record)?;
         }
 
         delta_buffer.finish();
@@ -768,28 +773,28 @@ impl DatabentoHistoricalClient {
 
         match dbn_schema {
             dbn::Schema::Trades => {
-                while let Some(msg) = decoder.decode_record::<dbn::TradeMsg>().await? {
-                    process_record(dbn::RecordRef::from(msg))?;
+                while let Some((record, _)) = next_record::<_, dbn::TradeMsg>(&mut decoder).await? {
+                    process_record(record)?;
                 }
             }
             dbn::Schema::Mbp1 => {
-                while let Some(msg) = decoder.decode_record::<dbn::Mbp1Msg>().await? {
-                    process_record(dbn::RecordRef::from(msg))?;
+                while let Some((record, _)) = next_record::<_, dbn::Mbp1Msg>(&mut decoder).await? {
+                    process_record(record)?;
                 }
             }
             dbn::Schema::Tbbo => {
-                while let Some(msg) = decoder.decode_record::<dbn::TbboMsg>().await? {
-                    process_record(dbn::RecordRef::from(msg))?;
+                while let Some((record, _)) = next_record::<_, dbn::TbboMsg>(&mut decoder).await? {
+                    process_record(record)?;
                 }
             }
             dbn::Schema::Cmbp1 => {
-                while let Some(msg) = decoder.decode_record::<dbn::Cmbp1Msg>().await? {
-                    process_record(dbn::RecordRef::from(msg))?;
+                while let Some((record, _)) = next_record::<_, dbn::Cmbp1Msg>(&mut decoder).await? {
+                    process_record(record)?;
                 }
             }
             dbn::Schema::Tcbbo => {
-                while let Some(msg) = decoder.decode_record::<dbn::TcbboMsg>().await? {
-                    process_record(dbn::RecordRef::from(msg))?;
+                while let Some((record, _)) = next_record::<_, dbn::TcbboMsg>(&mut decoder).await? {
+                    process_record(record)?;
                 }
             }
             _ => anyhow::bail!("Invalid schema {dbn_schema}"),
@@ -846,8 +851,7 @@ impl DatabentoHistoricalClient {
         let mut precision_cache = AHashMap::new();
         let mut result: Vec<Bar> = Vec::new();
 
-        while let Some(msg) = decoder.decode_record::<dbn::OhlcvMsg>().await? {
-            let record = dbn::RecordRef::from(msg);
+        while let Some((record, _)) = next_record::<_, dbn::OhlcvMsg>(&mut decoder).await? {
             let instrument_id =
                 self.instrument_id(&record, &mut metadata_cache, &requested_symbols)?;
             let price_precision = self.resolve_cached_price_precision(
@@ -920,8 +924,7 @@ impl DatabentoHistoricalClient {
         let mut precision_cache = AHashMap::new();
         let mut result: Vec<DatabentoImbalance> = Vec::new();
 
-        while let Some(msg) = decoder.decode_record::<dbn::ImbalanceMsg>().await? {
-            let record = dbn::RecordRef::from(msg);
+        while let Some((record, msg)) = next_record::<_, dbn::ImbalanceMsg>(&mut decoder).await? {
             let instrument_id =
                 self.instrument_id(&record, &mut metadata_cache, &requested_symbols)?;
             let price_precision = self.resolve_cached_price_precision(
@@ -981,14 +984,13 @@ impl DatabentoHistoricalClient {
         let mut precision_cache = AHashMap::new();
         let mut result: Vec<DatabentoStatistics> = Vec::new();
 
-        while let Some(msg) = decoder.decode_record::<dbn::StatMsg>().await? {
+        while let Some((record, msg)) = next_record::<_, dbn::StatMsg>(&mut decoder).await? {
             // Precheck before precision resolution so unmodeled types skip cleanly
             if !is_supported_stat_type(msg.stat_type) {
                 log::warn!("Skipping unsupported `stat_type` {}", msg.stat_type);
                 continue;
             }
 
-            let record = dbn::RecordRef::from(msg);
             let instrument_id =
                 self.instrument_id(&record, &mut metadata_cache, &requested_symbols)?;
             let price_precision = self.resolve_cached_price_precision(
@@ -1048,8 +1050,7 @@ impl DatabentoHistoricalClient {
         let mut metadata_cache = MetadataCache::new(metadata);
         let mut result: Vec<InstrumentStatus> = Vec::new();
 
-        while let Some(msg) = decoder.decode_record::<dbn::StatusMsg>().await? {
-            let record = dbn::RecordRef::from(msg);
+        while let Some((record, msg)) = next_record::<_, dbn::StatusMsg>(&mut decoder).await? {
             let instrument_id =
                 self.instrument_id(&record, &mut metadata_cache, &requested_symbols)?;
 
@@ -1121,6 +1122,23 @@ impl DatabentoHistoricalClient {
     }
 }
 
+// Returns the decoder's own record reference, which keeps the `ts_out` suffix that a typed record
+// omits, with its typed view.
+async fn next_record<'a, R, T>(
+    decoder: &'a mut AsyncDbnDecoder<R>,
+) -> dbn::Result<Option<(dbn::RecordRef<'a>, &'a T)>>
+where
+    R: AsyncReadExt + Unpin,
+    T: dbn::v3::HasRType + 'a,
+{
+    let Some(record) = decoder.decode_record_ref().await? else {
+        return Ok(None);
+    };
+    let msg = record.try_get::<T>()?;
+
+    Ok(Some((record, msg)))
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -1129,7 +1147,9 @@ mod tests {
     };
 
     use databento::dbn::{
-        MappingInterval, SymbolMapping, decode::DecodeRecord, encode::EncodeRecord,
+        MappingInterval, SymbolMapping,
+        decode::DecodeRecord,
+        encode::{DbnEncodable, EncodeRecord},
     };
     use nautilus_core::time::get_atomic_clock_realtime;
     use nautilus_model::types::{Price, Quantity};
@@ -1186,9 +1206,13 @@ mod tests {
                 }],
             }])
             .build();
+        encode_response(&metadata, records)
+    }
+
+    fn encode_response<T: DbnEncodable>(metadata: &dbn::Metadata, records: &[T]) -> Vec<u8> {
         let mut body = Vec::new();
         {
-            let mut encoder = dbn::encode::dbn::Encoder::with_zstd(&mut body, &metadata).unwrap();
+            let mut encoder = dbn::encode::dbn::Encoder::with_zstd(&mut body, metadata).unwrap();
             encoder.encode_records(records).unwrap();
             encoder.flush().unwrap();
         }
@@ -1485,6 +1509,154 @@ mod tests {
         assert_eq!(deltas[1].order.order_id, 3);
         assert_eq!(deltas[1].flags, 0);
         assert_eq!(deltas[1].sequence, 3);
+    }
+
+    async fn request_debug(schema: dbn::Schema, metadata: &dbn::Metadata, body: Vec<u8>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(serve_response(listener, body));
+        let client = DatabentoHistoricalClient::new_with_base_url(
+            Credential::new(test_api_key()),
+            publishers_path(),
+            get_atomic_clock_realtime(),
+            false,
+            &base_url,
+        )
+        .unwrap();
+        let params = RangeQueryParams {
+            dataset: metadata.dataset.clone(),
+            symbols: vec!["ESM4".to_string()],
+            start: 1_609_160_000_000_000_000.into(),
+            end: Some(1_609_161_000_000_000_000.into()),
+            limit: None,
+            price_precision: Some(2),
+        };
+
+        let (count, output) = match schema {
+            dbn::Schema::Definition => debug(client.get_range_instruments(params).await),
+            dbn::Schema::Mbo => debug(client.get_range_order_book_deltas(params).await),
+            dbn::Schema::Mbp10 => debug(client.get_range_order_book_depth(params, None).await),
+            dbn::Schema::Mbp1 => debug(client.get_range_quotes(params, None).await),
+            dbn::Schema::Trades => debug(client.get_range_trades(params, None).await),
+            dbn::Schema::Ohlcv1S => debug(
+                client
+                    .get_range_bars(params, BarAggregation::Second, true)
+                    .await,
+            ),
+            dbn::Schema::Imbalance => debug(client.get_range_imbalance(params).await),
+            dbn::Schema::Statistics => debug(client.get_range_statistics(params).await),
+            dbn::Schema::Status => debug(client.get_range_status(params).await),
+            _ => unreachable!("no request for {schema}"),
+        };
+        server.await.unwrap();
+        assert!(count > 0);
+        output
+    }
+
+    fn debug<T: Debug>(result: anyhow::Result<Vec<T>>) -> (usize, String) {
+        let records = result.unwrap();
+        (records.len(), format!("{records:?}"))
+    }
+
+    #[rstest]
+    #[case(
+        dbn::InstrumentDefMsg::default(),
+        "definition.option",
+        dbn::Schema::Definition
+    )]
+    #[case(dbn::MboMsg::default(), "mbo", dbn::Schema::Mbo)]
+    #[case(dbn::Mbp10Msg::default(), "mbp-10", dbn::Schema::Mbp10)]
+    #[case(dbn::Mbp1Msg::default(), "mbp-1", dbn::Schema::Mbp1)]
+    #[case(dbn::TradeMsg::default(), "trades", dbn::Schema::Trades)]
+    #[case(
+        dbn::OhlcvMsg::default_for_schema(dbn::Schema::Ohlcv1S),
+        "ohlcv-1s",
+        dbn::Schema::Ohlcv1S
+    )]
+    #[case(dbn::ImbalanceMsg::default(), "imbalance", dbn::Schema::Imbalance)]
+    #[case(dbn::StatMsg::default(), "statistics", dbn::Schema::Statistics)]
+    #[case(dbn::StatusMsg::default(), "status", dbn::Schema::Status)]
+    #[tokio::test]
+    async fn test_historical_records_with_ts_out<T>(
+        #[case] _record: T,
+        #[case] fixture: &str,
+        #[case] schema: dbn::Schema,
+    ) where
+        T: DbnEncodable + dbn::v3::HasRType + dbn::RecordMut + Clone,
+        dbn::WithTsOut<T>: DbnEncodable,
+    {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("test_data/test_data.{fixture}.dbn.zst"));
+        let decoder = dbn::decode::dbn::Decoder::from_zstd_file(path).unwrap();
+        let mut metadata = decoder.metadata().clone();
+        let records = decoder.decode_records::<T>().unwrap();
+        let raw_symbol = if schema == dbn::Schema::Definition {
+            "ESU6 C9600"
+        } else {
+            "ESM4"
+        };
+        metadata.mappings = records
+            .iter()
+            .map(|record| dbn::Record::instrument_id(record))
+            .collect::<AHashSet<_>>()
+            .into_iter()
+            .map(|instrument_id| SymbolMapping {
+                raw_symbol: raw_symbol.to_string(),
+                intervals: vec![MappingInterval {
+                    start_date: date!(2020 - 01 - 01),
+                    end_date: date!(2030 - 01 - 01),
+                    symbol: instrument_id.to_string(),
+                }],
+            })
+            .collect();
+
+        let original = encode_response(&metadata, &records);
+        metadata.ts_out = true;
+        let records: Vec<_> = records
+            .into_iter()
+            .map(|record| dbn::WithTsOut::new(record, 1_609_160_400_000_000_001))
+            .collect();
+        let replay = encode_response(&metadata, &records);
+
+        let actual = request_debug(schema, &metadata, replay).await;
+        let expected = request_debug(schema, &metadata, original).await;
+
+        assert_eq!(actual, expected);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_get_range_trades_rejects_record_type_mismatch() {
+        let body = encode_mbo_response(&[mbo_record(b'C' as c_char, 0, 1)]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(serve_response(listener, body));
+        let client = DatabentoHistoricalClient::new_with_base_url(
+            Credential::new(test_api_key()),
+            publishers_path(),
+            get_atomic_clock_realtime(),
+            false,
+            &base_url,
+        )
+        .unwrap();
+
+        let error = client
+            .get_range_trades(
+                RangeQueryParams {
+                    dataset: "GLBX.MDP3".to_string(),
+                    symbols: vec!["ESM4".to_string()],
+                    start: 1_609_160_000_000_000_000.into(),
+                    end: Some(1_609_161_000_000_000_000.into()),
+                    limit: None,
+                    price_precision: Some(2),
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+
+        assert!(error.to_string().contains("incorrect rtype"), "{error}");
     }
 
     #[rstest]

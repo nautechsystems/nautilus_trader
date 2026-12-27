@@ -1507,7 +1507,11 @@ pub(super) fn dispatch_owned_order(
     // stays pure.
     let is_live_status = order.status.is_working();
     let pending_action = dispatch.pending_order_action(&cloid);
-    if is_live_status && pending_action == Some(PendingOrderAction::Cancel) {
+
+    if is_live_status
+        && pending_action == Some(PendingOrderAction::Cancel)
+        && dispatch.accepted_was_emitted(&cloid)
+    {
         log::debug!(
             target: LOG_TARGET, "Deferring Lighter {:?} frame while cancel is pending for {cloid}",
             order.status,
@@ -4014,6 +4018,48 @@ mod tests {
             }
             other => panic!("expected Canceled, was {other:?}"),
         }
+    }
+
+    #[rstest]
+    fn dispatch_tracked_open_after_pending_cancel_report_emits_accepted() {
+        let mut rig = dispatcher_rig("11");
+        register_identity(&rig);
+        rig.dispatch
+            .set_pending_order_action(rig.cloid, PendingOrderAction::Cancel);
+
+        let order = dispatcher_test_order(&rig, LighterOrderStatus::Open);
+        let instrument = LIGHTER_INSTRUMENT_CACHE
+            .get(&rig.instrument_id)
+            .expect("instrument cached");
+        let report = parse_ws_order_status_report(
+            &order,
+            instrument.value(),
+            account_id(),
+            UnixNanos::from(1),
+        )
+        .map(|report| report.with_client_order_id(rig.cloid))
+        .expect("report parses");
+        let report = rig.dispatch.preserve_pending_order_status(report);
+        rig.dispatch.seed_accepted_from_report(&report);
+
+        dispatch_lighter_order(
+            &order,
+            &rig.dispatch,
+            &rig.emitter,
+            &rig.registry,
+            account_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
+            UnixNanos::from(2),
+        );
+
+        let events = drain_events(&mut rig.rx);
+        assert_eq!(report.order_status, OrderStatus::PendingCancel);
+        assert_eq!(events.len(), 1, "expected one event, was {events:?}");
+        assert!(matches!(
+            &events[0],
+            ExecutionEvent::Order(OrderEventAny::Accepted(event))
+                if event.client_order_id == rig.cloid
+        ));
     }
 
     #[rstest]

@@ -13,15 +13,25 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Binance instrument loading filters.
+//! Binance instrument selection and request completion.
 
-use std::str::FromStr;
+use std::{future::Future, str::FromStr, sync::Arc};
 
 use ahash::AHashSet;
-use nautilus_common::config::ConfigError;
+use anyhow::Context;
+use nautilus_common::{
+    config::ConfigError,
+    live::sender::EventSender,
+    messages::{DataEvent, data::DataResponse},
+};
+use nautilus_core::UUID4;
+use nautilus_live::task::TaskGroup;
 use nautilus_model::identifiers::InstrumentId;
 
-use crate::{common::enums::BinanceProductType, config::BinanceInstrumentProviderConfig};
+use crate::{
+    common::{enums::BinanceProductType, requests::RequestCompletion},
+    config::BinanceInstrumentProviderConfig,
+};
 
 pub(crate) const CONTRACT_TYPE_INFO_KEY: &str = "contract_type";
 
@@ -93,6 +103,31 @@ impl BinanceInstrumentSelector {
             return false;
         }
 
+        self.includes_venue_filters(symbol, base, quote, contract_type)
+    }
+
+    pub(crate) fn validate_venue_filters(
+        &self,
+        instrument_id: InstrumentId,
+        symbol: &str,
+        base: &str,
+        quote: &str,
+        contract_type: Option<&str>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.includes_venue_filters(symbol, base, quote, contract_type),
+            "Binance instrument {instrument_id} is excluded by the configured venue filters"
+        );
+        Ok(())
+    }
+
+    fn includes_venue_filters(
+        &self,
+        symbol: &str,
+        base: &str,
+        quote: &str,
+        contract_type: Option<&str>,
+    ) -> bool {
         matches_filter(&self.symbols, symbol)
             && matches_filter(&self.bases, base)
             && matches_filter(&self.quotes, quote)
@@ -101,6 +136,59 @@ impl BinanceInstrumentSelector {
                 .as_ref()
                 .is_none_or(|values| contract_type.is_some_and(|value| contains(values, value)))
     }
+}
+
+pub(crate) fn find_instrument_symbol<T>(
+    symbols: Vec<T>,
+    instrument_id: InstrumentId,
+    raw_symbol: &str,
+    symbol: impl Fn(&T) -> &str,
+) -> anyhow::Result<T> {
+    let mut matching = symbols
+        .into_iter()
+        .filter(|item| symbol(item) == raw_symbol);
+    let instrument = matching
+        .next()
+        .with_context(|| format!("Binance instrument {instrument_id} not found"))?;
+    anyhow::ensure!(
+        matching.next().is_none(),
+        "Duplicate Binance instrument {instrument_id}"
+    );
+    Ok(instrument)
+}
+
+pub(crate) fn spawn_instrument_request<T: Send + 'static>(
+    command_tasks: &TaskGroup,
+    sender: EventSender<DataEvent>,
+    request_id: UUID4,
+    update_lock: Arc<tokio::sync::Mutex<()>>,
+    publish_lock: Arc<parking_lot::Mutex<()>>,
+    fetch: impl Future<Output = anyhow::Result<T>> + Send + 'static,
+    respond: impl FnOnce(T) -> DataResponse + Send + 'static,
+) -> anyhow::Result<()> {
+    RequestCompletion::spawn(
+        &command_tasks.spawner()?,
+        sender,
+        request_id,
+        "instrument request",
+        |cancel, completion| async move {
+            let update_guard = cancel.run_until_cancelled(update_lock.lock()).await;
+            let fetched = if update_guard.is_some() {
+                cancel.run_until_cancelled(fetch).await
+            } else {
+                None
+            };
+
+            let _publish_guard = publish_lock.lock();
+
+            let result = match fetched {
+                Some(result) if !cancel.is_cancelled() => result.map(respond),
+                _ => Err(completion.cancellation_error()),
+            };
+
+            completion.complete(result);
+        },
+    )
 }
 
 pub(crate) fn filter_values(
@@ -153,6 +241,18 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    fn test_find_instrument_symbol_rejects_duplicates() {
+        let id = InstrumentId::from("BTCUSDT.BINANCE");
+        let error =
+            find_instrument_symbol(vec!["BTCUSDT", "BTCUSDT"], id, "BTCUSDT", |s| s).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Duplicate Binance instrument BTCUSDT.BINANCE"
+        );
+    }
 
     #[rstest]
     fn test_selector_load_ids_and_filters_are_both_discriminating() {
