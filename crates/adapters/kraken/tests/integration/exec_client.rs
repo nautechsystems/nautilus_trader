@@ -136,6 +136,8 @@ enum BatchCancelResponse {
     Mixed,
     /// The venue rejects the item it echoes by `LONG_CLIENT_ORDER_ID` alone.
     RejectedByClientOrderId,
+    /// Answers with this JSON body.
+    Body(&'static str),
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -157,6 +159,8 @@ enum BatchSubmitResponse {
     WholeFailure,
     Mixed,
     UnknownStatus,
+    /// Answers each request with the next of these JSON bodies.
+    Bodies([&'static str; 2]),
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -741,7 +745,7 @@ async fn handle_http_request(State(state): State<TestServerState>, req: Request)
         "/derivatives/api/v3/batchorder" => {
             let body = to_bytes(req.into_body(), 1024 * 1024).await.unwrap();
             if String::from_utf8_lossy(&body).contains(r#""order":"send""#) {
-                state
+                let index = state
                     .batch_submit_request_count
                     .fetch_add(1, Ordering::Relaxed);
 
@@ -762,6 +766,7 @@ async fn handle_http_request(State(state): State<TestServerState>, req: Request)
                         r#"{"result":"success","batchStatus":[{"order_tag":"0","status":"processing"},{"order_tag":"1","status":"processing"}]}"#
                             .to_string(),
                     ),
+                    BatchSubmitResponse::Bodies(bodies) => json_response(bodies[index].to_string()),
                 };
             }
 
@@ -786,6 +791,7 @@ async fn handle_http_request(State(state): State<TestServerState>, req: Request)
                 BatchCancelResponse::RejectedByClientOrderId => json_response(format!(
                     r#"{{"result":"success","batchStatus":[{{"cliOrdId":"{LONG_CLIENT_ORDER_ID}","status":"notFound"}}]}}"#
                 )),
+                BatchCancelResponse::Body(body) => json_response(body.to_string()),
             }
         }
         "/derivatives/api/v3/cancelallorders" => {
@@ -804,6 +810,7 @@ async fn handle_http_request(State(state): State<TestServerState>, req: Request)
                     r#"{"result":"error","cancelStatus":{"status":"noOrdersToCancel","cancelledOrders":[]}}"#
                         .to_string(),
                 ),
+                BatchCancelResponse::Body(body) => json_response(body.to_string()),
             }
         }
         "/0/public/AssetPairs" => {
@@ -965,7 +972,7 @@ async fn handle_http_request(State(state): State<TestServerState>, req: Request)
             }
         }
         "/0/private/AddOrderBatch" => {
-            state
+            let index = state
                 .batch_submit_request_count
                 .fetch_add(1, Ordering::Relaxed);
 
@@ -987,6 +994,7 @@ async fn handle_http_request(State(state): State<TestServerState>, req: Request)
                 BatchSubmitResponse::UnknownStatus => json_response(
                     r#"{"error":[],"result":{"orders":[{},{}]}}"#.to_string(),
                 ),
+                BatchSubmitResponse::Bodies(bodies) => json_response(bodies[index].to_string()),
             }
         }
         "/0/private/CancelOrder" => {
@@ -1032,6 +1040,7 @@ async fn handle_http_request(State(state): State<TestServerState>, req: Request)
                 BatchCancelResponse::Mixed => {
                     json_response(r#"{"error":[],"result":{"count":1}}"#.to_string())
                 }
+                BatchCancelResponse::Body(body) => json_response(body.to_string()),
             }
         }
         "/0/private/CancelAll" => {
@@ -1048,6 +1057,7 @@ async fn handle_http_request(State(state): State<TestServerState>, req: Request)
                 BatchCancelResponse::WholeFailure => {
                     json_response(r#"{"error":["EOrder:Cancel all failed"]}"#.to_string())
                 }
+                BatchCancelResponse::Body(body) => json_response(body.to_string()),
             }
         }
         _ => Response::builder()
@@ -17421,6 +17431,160 @@ async fn test_futures_failed_batch_chunk_rejects_only_unsent_tail() {
     assert_eq!(state.batch_submit_request_count.load(Ordering::Relaxed), 1);
 }
 
+/// When an error response lists no orders, only a code refusing the request itself rejects the
+/// orders it carried. Any other answer leaves them unconfirmed, and neither sends the chunk behind
+/// them.
+#[rstest]
+#[case::authentication(
+    r#"{"result":"error","error":"authenticationError","serverTime":"2026-12-27T00:00:00.000Z"}"#,
+    Some("authenticationError")
+)]
+#[case::nonce_below_threshold(
+    r#"{"result":"error","error":"nonceBelowThreshold","errors":["nonceBelowThreshold"]}"#,
+    Some("nonceBelowThreshold")
+)]
+#[case::nonce_duplicate(
+    r#"{"result":"error","error":"nonceDuplicate"}"#,
+    Some("nonceDuplicate")
+)]
+#[case::json(
+    r#"{"result":"error","error":"Json Parse Error"}"#,
+    Some("Json Parse Error")
+)]
+#[case::rate_limit(r#"{"result":"error","error":"apiLimitExceeded"}"#, None)]
+#[case::cancel_only(r#"{"result":"error","error":"cancelOnly"}"#, None)]
+#[case::invalid_argument(r#"{"result":"error","error":"invalidArgument"}"#, None)]
+#[case::refusal_beside_a_server_error(
+    r#"{"result":"error","error":"authenticationError","errors":["authenticationError","Server Error"]}"#,
+    None
+)]
+#[case::refusal_beside_an_unreadable_item(
+    r#"{"result":"error","error":"authenticationError","batchStatus":[{"order_tag":"0"}]}"#,
+    None
+)]
+#[case::refusal_under_success(r#"{"result":"success","error":"authenticationError"}"#, None)]
+#[case::empty_code(r#"{"result":"error","error":""}"#, None)]
+#[case::no_code(r#"{"result":"error"}"#, None)]
+#[case::success_without_items(r#"{"result":"success"}"#, None)]
+#[tokio::test]
+async fn test_futures_batch_error_response_rejects_only_on_a_request_refusal(
+    #[case] body: &'static str,
+    #[case] refusal: Option<&str>,
+) {
+    let (client, mut rx, cache, state) =
+        connected_client_with_command_responses(CommandResponses {
+            batch_submit: BatchSubmitResponse::Bodies([body; 2]),
+            ..Default::default()
+        })
+        .await;
+
+    let ids: Vec<_> = (0..11)
+        .map(|index| ClientOrderId::new(format!("futures-batch-error-{index:02}")))
+        .collect();
+    let orders: Vec<_> = ids
+        .iter()
+        .map(|id| add_limit_order_to_cache(&cache, *id))
+        .collect();
+    let (sent, unsent) = ids.split_at(10);
+
+    client
+        .submit_order_list(submit_order_list_command(
+            "FUTURES-BATCH-ERROR-RESPONSE",
+            test_instrument_id(),
+            &orders,
+        ))
+        .unwrap();
+
+    let mut rejected = Vec::new();
+    while rejected.last().is_none_or(|(id, _)| *id != unsent[0]) {
+        let event = recv_until(&mut rx, |event| {
+            matches!(event, ExecutionEvent::Order(OrderEventAny::Rejected(_)))
+        })
+        .await;
+
+        let ExecutionEvent::Order(OrderEventAny::Rejected(event)) = event else {
+            unreachable!()
+        };
+
+        rejected.push((event.client_order_id, event.reason.to_string()));
+    }
+
+    let expected: Vec<_> = refusal
+        .into_iter()
+        .flat_map(|code| sent.iter().map(move |id| (*id, code)))
+        .chain([(unsent[0], "Order not sent after an earlier chunk failed")])
+        .map(|(id, reason)| {
+            (
+                id,
+                format!("submit_order_list batch item rejected: {reason}"),
+            )
+        })
+        .collect();
+
+    assert_eq!(rejected, expected);
+    assert_eq!(state.batch_submit_request_count.load(Ordering::Relaxed), 1);
+    assert_no_order_event_matching(&mut rx, |event| matches!(event, OrderEventAny::Rejected(_)))
+        .await;
+}
+
+/// A refused request rejects its own orders and leaves alone those an earlier chunk placed.
+#[rstest]
+#[tokio::test]
+async fn test_futures_batch_request_refusal_rejects_only_its_own_chunk() {
+    let (client, mut rx, cache, state) =
+        connected_client_with_command_responses(CommandResponses {
+            batch_submit: BatchSubmitResponse::Bodies([
+                r#"{"result":"success","batchStatus":[{"order_tag":"0","status":"placed"},{"order_tag":"1","status":"placed"},{"order_tag":"2","status":"placed"},{"order_tag":"3","status":"placed"},{"order_tag":"4","status":"placed"},{"order_tag":"5","status":"placed"},{"order_tag":"6","status":"placed"},{"order_tag":"7","status":"placed"},{"order_tag":"8","status":"placed"},{"order_tag":"9","status":"placed"}]}"#,
+                r#"{"result":"error","error":"nonceBelowThreshold"}"#,
+            ]),
+            ..Default::default()
+        })
+        .await;
+
+    let ids: Vec<_> = (0..21)
+        .map(|index| ClientOrderId::new(format!("futures-batch-refusal-{index:02}")))
+        .collect();
+    let orders: Vec<_> = ids
+        .iter()
+        .map(|id| add_limit_order_to_cache(&cache, *id))
+        .collect();
+
+    client
+        .submit_order_list(submit_order_list_command(
+            "FUTURES-BATCH-REFUSAL",
+            test_instrument_id(),
+            &orders,
+        ))
+        .unwrap();
+
+    for (index, id) in ids.iter().enumerate().skip(10) {
+        let event = recv_until(&mut rx, |event| {
+            matches!(event, ExecutionEvent::Order(OrderEventAny::Rejected(_)))
+        })
+        .await;
+
+        let ExecutionEvent::Order(OrderEventAny::Rejected(event)) = event else {
+            unreachable!()
+        };
+
+        let reason = if index < 20 {
+            "nonceBelowThreshold"
+        } else {
+            "Order not sent after an earlier chunk failed"
+        };
+
+        assert_eq!(event.client_order_id, *id);
+        assert_eq!(
+            event.reason.to_string(),
+            format!("submit_order_list batch item rejected: {reason}")
+        );
+    }
+
+    assert_eq!(state.batch_submit_request_count.load(Ordering::Relaxed), 2);
+    assert_no_order_event_matching(&mut rx, |event| matches!(event, OrderEventAny::Rejected(_)))
+        .await;
+}
+
 #[rstest]
 #[tokio::test]
 async fn test_futures_mixed_batch_submit_correlates_rejection_by_order_tag() {
@@ -18390,6 +18554,84 @@ async fn test_explicit_structured_single_cancel_rejection_emits_cancel_rejected(
     }
 }
 
+/// Kraken answers `filled` for an order it found completely filled and could not cancel, so the
+/// cancel is refused as it is for `notFound`.
+#[rstest]
+#[tokio::test]
+async fn test_futures_cancel_of_a_filled_order_emits_cancel_rejected() {
+    let (client, mut rx, cache, _state) =
+        connected_client_with_command_responses(CommandResponses {
+            single_cancel: SingleCancelResponse::Body(
+                r#"{"result":"success","cancelStatus":{"status":"filled","order_id":"V-SINGLE","orderEvents":[]},"serverTime":"2026-12-27T00:00:00.000Z"}"#,
+            ),
+            ..Default::default()
+        })
+        .await;
+
+    let client_order_id = ClientOrderId::new("cancel-filled-001");
+    add_limit_order_to_cache(&cache, client_order_id);
+    let command = cancel_order_command(client_order_id, VenueOrderId::from("V-SINGLE"));
+    let cause = command.command_id;
+
+    client.cancel_order(command).unwrap();
+
+    let event = recv_until(&mut rx, |event| {
+        matches!(
+            event,
+            ExecutionEvent::Order(OrderEventAny::CancelRejected(_))
+        )
+    })
+    .await;
+
+    let ExecutionEvent::Order(OrderEventAny::CancelRejected(event)) = event else {
+        unreachable!()
+    };
+
+    assert_eq!(event.client_order_id, client_order_id);
+    assert_eq!(event.causation_id, Some(cause));
+    assert_eq!(
+        event.reason.as_str(),
+        "cancel-order rejected: status=filled"
+    );
+}
+
+/// An error response to a cancel does not say what became of the order, whatever its code.
+#[rstest]
+#[tokio::test]
+async fn test_futures_cancel_error_response_emits_no_refusal(
+    #[values(
+        r#"{"result":"error","error":"authenticationError"}"#,
+        r#"{"result":"error","error":"notFound"}"#
+    )]
+    body: &'static str,
+) {
+    let (client, mut rx, cache, state) =
+        connected_client_with_command_responses(CommandResponses {
+            single_cancel: SingleCancelResponse::Body(body),
+            ..Default::default()
+        })
+        .await;
+
+    let client_order_id = ClientOrderId::new("cancel-error-response-001");
+    add_limit_order_to_cache(&cache, client_order_id);
+
+    client
+        .cancel_order(cancel_order_command(
+            client_order_id,
+            VenueOrderId::from("V-SINGLE"),
+        ))
+        .unwrap();
+    wait_for_count(&state.cancel_request_count, 1).await;
+
+    assert_no_order_event_matching(&mut rx, |event| {
+        matches!(
+            event,
+            OrderEventAny::CancelDenied(_) | OrderEventAny::CancelRejected(_)
+        )
+    })
+    .await;
+}
+
 #[rstest]
 #[tokio::test]
 async fn test_local_cancel_validation_failure_does_not_emit_cancel_rejected() {
@@ -18547,6 +18789,61 @@ async fn test_mixed_per_item_batch_cancel_result_rejects_only_failed_item() {
             event,
             OrderEventAny::CancelRejected(event) if event.client_order_id == ok_client_order_id
         )
+    })
+    .await;
+}
+
+/// A `filled` item refuses its own cancel and leaves the items beside it readable.
+#[rstest]
+#[tokio::test]
+async fn test_futures_batch_cancel_of_a_filled_order_rejects_each_refused_item() {
+    let (client, mut rx, cache, _state) =
+        connected_client_with_command_responses(CommandResponses {
+            batch_cancel: BatchCancelResponse::Body(
+                r#"{"result":"success","batchStatus":[{"order_id":"V-BATCH-0","status":"cancelled"},{"order_id":"V-BATCH-1","status":"filled"},{"order_id":"V-BATCH-2","status":"notFound"}]}"#,
+            ),
+            ..Default::default()
+        })
+        .await;
+
+    let ids: Vec<_> = (0..3)
+        .map(|index| ClientOrderId::new(format!("batch-cancel-filled-{index}")))
+        .collect();
+    let cancels = ids
+        .iter()
+        .enumerate()
+        .map(|(index, id)| {
+            add_limit_order_to_cache(&cache, *id);
+            cancel_order_command(*id, VenueOrderId::from(format!("V-BATCH-{index}").as_str()))
+        })
+        .collect();
+
+    client
+        .batch_cancel_orders(batch_cancel_command(cancels))
+        .unwrap();
+
+    for (id, status) in [(ids[1], "filled"), (ids[2], "notFound")] {
+        let event = recv_until(&mut rx, |event| {
+            matches!(
+                event,
+                ExecutionEvent::Order(OrderEventAny::CancelRejected(_))
+            )
+        })
+        .await;
+
+        let ExecutionEvent::Order(OrderEventAny::CancelRejected(event)) = event else {
+            unreachable!()
+        };
+
+        assert_eq!(event.client_order_id, id);
+        assert_eq!(
+            event.reason.to_string(),
+            format!("batch-cancel rejected: status={status}")
+        );
+    }
+
+    assert_no_order_event_matching(&mut rx, |event| {
+        matches!(event, OrderEventAny::CancelRejected(_))
     })
     .await;
 }
