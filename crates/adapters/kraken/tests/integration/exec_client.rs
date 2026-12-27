@@ -19610,6 +19610,62 @@ async fn test_spot_ws_reconnect_replaces_a_pending_token_request(#[case] request
     assert_eq!(state.ws_execution_subscriptions.lock().unwrap().len(), 2);
 }
 
+/// A connection lost during the first token request after a reconnect takes that replay's subscribe
+/// with it, so its replacement receives only its own.
+#[rstest]
+#[tokio::test]
+async fn test_spot_ws_reconnect_replaces_the_first_token_request() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (mut client, _rx, cache) = create_test_spot_execution_client_with(addr, |_| {});
+    add_test_spot_account_to_cache(&cache);
+    client.connect().await.unwrap();
+    wait_for_executions_subscriptions(&state, 1).await;
+
+    let (release, released) = tokio::sync::oneshot::channel();
+    let message = WS_DROP.to_string();
+    hold_response_for_message(&state, SPOT_WS_TOKEN_PATH, message, released).await;
+    state.ws_message_tx.send(WS_DROP.to_string()).unwrap();
+    wait_for_count(&state.ws_connection_count, 3).await;
+    release.send(()).unwrap();
+    wait_for_count(&state.ws_token_request_count, 3).await;
+    tokio::time::sleep(TOKEN_RETRY_MARGIN).await;
+
+    assert_eq!(state.ws_connection_count.load(Ordering::Relaxed), 3);
+    assert_eq!(state.ws_token_request_count.load(Ordering::Relaxed), 3);
+    assert_eq!(state.ws_execution_subscriptions.lock().unwrap().len(), 2);
+}
+
+/// A client stopped during a repeated token request does not subscribe with the token it gets.
+#[rstest]
+#[tokio::test]
+async fn test_spot_ws_stop_during_a_repeated_token_request_sends_no_subscribe() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (mut client, mut rx, cache) = create_test_spot_execution_client_with(addr, |_| {});
+    add_test_spot_account_to_cache(&cache);
+    client.connect().await.unwrap();
+
+    reconnect_with_token_errors(&state, &["EService:Unavailable"]).await;
+    let (release, released) = tokio::sync::oneshot::channel();
+    let frame = external_btc_frame(json!({
+        "exec_type": "pending_new",
+        "order_status": "pending_new",
+        "order_qty": 0.0002,
+        "limit_price": 70000.0,
+        "time_in_force": "GTC",
+    }));
+
+    // The server pushes the frame once the request arrives, so its report shows one in flight
+    hold_response_for_message(&state, SPOT_WS_TOKEN_PATH, frame, released).await;
+    recv_until(&mut rx, |event| matches!(event, ExecutionEvent::Report(_))).await;
+    client.stop().unwrap();
+    release.send(()).unwrap();
+    wait_for_count(&state.ws_token_request_count, 3).await;
+    tokio::time::sleep(TOKEN_RETRY_MARGIN).await;
+
+    assert_eq!(state.ws_token_request_count.load(Ordering::Relaxed), 3);
+    assert_eq!(state.ws_execution_subscriptions.lock().unwrap().len(), 1);
+}
+
 /// A stopped or disconnected client makes no further token request.
 #[rstest]
 #[case::stop(true)]

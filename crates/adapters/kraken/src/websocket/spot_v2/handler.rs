@@ -29,6 +29,7 @@ use nautilus_core::string::secret::REDACTED;
 use nautilus_core::string::secret::SecretString;
 use nautilus_network::{
     RECONNECTED,
+    error::SendError,
     websocket::{SubscriptionState, WebSocketClient},
 };
 use serde::Deserialize;
@@ -58,10 +59,25 @@ use crate::{
 pub enum SpotHandlerCommand {
     SetClient(WebSocketClient),
     Disconnect,
-    Subscribe { payload: SecretString },
-    Unsubscribe { payload: SecretString },
-    Ping { payload: SecretString },
-    SendOrderRequest { req_id: u64, payload: SecretString },
+    Subscribe {
+        payload: SecretString,
+    },
+    /// Subscribes only while the connection at `epoch` is current, so a replacement, which replays
+    /// its own subscriptions, does not receive it.
+    SubscribeOnConnection {
+        payload: SecretString,
+        epoch: u64,
+    },
+    Unsubscribe {
+        payload: SecretString,
+    },
+    Ping {
+        payload: SecretString,
+    },
+    SendOrderRequest {
+        req_id: u64,
+        payload: SecretString,
+    },
 }
 
 #[derive(Debug)]
@@ -200,6 +216,32 @@ impl SpotFeedHandler {
                                 log::error!(
                                     "Kraken WS subscribe or unsubscribe dropped, no active client"
                                 );
+                            }
+                        }
+                        SpotHandlerCommand::SubscribeOnConnection { payload, epoch } => {
+                            if let Some(client) = &self.inner {
+                                // A stale subscribe must not use quota the current replay needs
+                                let sent = if client.connection_epoch() == epoch {
+                                    client
+                                        .send_text_on_connection(
+                                            payload.expose_secret().to_owned(),
+                                            Some(KRAKEN_RATE_LIMIT_KEY_SUBSCRIPTION.as_slice()),
+                                            epoch,
+                                        )
+                                        .await
+                                } else {
+                                    Err(SendError::ConnectionChanged)
+                                };
+
+                                match sent {
+                                    Ok(()) => {}
+                                    Err(SendError::ConnectionChanged) => {
+                                        log::debug!("Dropped a subscribe for a replaced connection");
+                                    }
+                                    Err(e) => log::error!("Failed to send text: {e}"),
+                                }
+                            } else {
+                                log::error!("Kraken WS subscribe dropped, no active client");
                             }
                         }
                         SpotHandlerCommand::Ping { payload } => {
@@ -687,8 +729,10 @@ impl SpotFeedHandler {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{num::NonZeroU32, time::Duration};
 
+    use futures_util::StreamExt;
+    use nautilus_network::{ratelimiter::quota::Quota, websocket::WebSocketConfig};
     use parking_lot::Mutex;
     use rstest::rstest;
     use rust_decimal_macros::dec;
@@ -1191,11 +1235,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_reconnect_retires_spot_book_writes_without_blocking_feed() {
-        use std::num::NonZeroU32;
-
-        use futures_util::StreamExt;
-        use nautilus_network::{ratelimiter::quota::Quota, websocket::WebSocketConfig};
-
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = WebSocketConfig::builder()
             .url(format!("ws://{}", listener.local_addr().unwrap()))
@@ -1307,6 +1346,157 @@ mod tests {
         }
 
         server.abort();
+    }
+
+    /// A subscribe for a connection that was replaced is dropped before it takes a slot of the
+    /// subscription quota, which the replacement's own subscribes need.
+    #[rstest]
+    #[tokio::test]
+    async fn test_a_subscribe_for_a_replaced_connection_uses_no_quota() {
+        let quota = Quota::per_hour(NonZeroU32::MIN);
+        let (client, mut received, server) = subscription_client(quota, Arc::default()).await;
+        let epoch = client.connection_epoch();
+        let (mut handler, cmd_tx, _raw_tx) = handler_with_client(client);
+
+        for (payload, epoch) in [("replaced", epoch + 1), ("current", epoch)] {
+            let payload = SecretString::from(payload);
+            cmd_tx
+                .send(SpotHandlerCommand::SubscribeOnConnection { payload, epoch })
+                .unwrap();
+        }
+
+        let first = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::select! {
+                message = handler.next() => panic!("unexpected {message:?}"),
+                text = received.recv() => text,
+            }
+        })
+        .await
+        .expect("the quota held back the current subscribe");
+
+        assert_eq!(first.as_deref(), Some("current"));
+        server.abort();
+    }
+
+    /// A connection lost while a subscribe waits for the subscription quota takes it along.
+    #[rstest]
+    #[tokio::test]
+    async fn test_a_subscribe_waiting_for_quota_does_not_reach_the_next_connection() {
+        let drop_connection = Arc::new(tokio::sync::Notify::new());
+        let quota = Quota::per_second(NonZeroU32::new(2).unwrap())
+            .unwrap()
+            .allow_burst(NonZeroU32::MIN);
+        let (client, mut received, server) =
+            subscription_client(quota, Arc::clone(&drop_connection)).await;
+        let current_epoch = client.connection_epoch_atomic();
+        let epoch = client.connection_epoch();
+        client
+            .send_text(
+                "first".into(),
+                Some(KRAKEN_RATE_LIMIT_KEY_SUBSCRIPTION.as_slice()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(received.recv().await.as_deref(), Some("first"));
+
+        let (mut handler, cmd_tx, _raw_tx) = handler_with_client(client);
+        let payload = SecretString::from("bound");
+        cmd_tx
+            .send(SpotHandlerCommand::SubscribeOnConnection { payload, epoch })
+            .unwrap();
+        let mut next = std::pin::pin!(handler.next());
+        assert!(futures_util::poll!(&mut next).is_pending());
+        drop_connection.notify_one();
+
+        // Twice the wait for a slot
+        let sent = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::select! {
+                message = next => panic!("unexpected {message:?}"),
+                text = received.recv() => text,
+            }
+        })
+        .await;
+
+        assert!(sent.is_err(), "the next connection received {sent:?}");
+        assert!(current_epoch.load(Ordering::Acquire) > epoch);
+        server.abort();
+    }
+
+    /// Returns a client whose subscriptions share `quota`, the texts its server receives, and that
+    /// server, which drops its connection on each `drop_connection` notice.
+    async fn subscription_client(
+        quota: Quota,
+        drop_connection: Arc<tokio::sync::Notify>,
+    ) -> (
+        WebSocketClient,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = WebSocketConfig::builder()
+            .url(format!("ws://{}", listener.local_addr().unwrap()))
+            .reconnect_delay_initial_ms(10)
+            .reconnect_jitter_ms(0)
+            .build()
+            .unwrap();
+        let (received_tx, received) = tokio::sync::mpsc::unbounded_channel();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+
+                loop {
+                    tokio::select! {
+                        () = drop_connection.notified() => break,
+                        message = socket.next() => {
+                            let Some(Ok(message)) = message else { break };
+
+                            if let Message::Text(text) = message {
+                                received_tx.send(text.to_string()).unwrap();
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let (raw_handler, _) = nautilus_network::websocket::channel_message_handler();
+        let client = WebSocketClient::builder()
+            .config(config)
+            .message_handler(raw_handler)
+            .keyed_quotas(vec![(
+                KRAKEN_RATE_LIMIT_KEY_SUBSCRIPTION[0].to_string(),
+                quota,
+            )])
+            .connect()
+            .await
+            .unwrap();
+
+        (client, received, server)
+    }
+
+    /// Returns a handler for `client` with the senders of its commands and of its feed, which ends
+    /// when the latter drops.
+    fn handler_with_client(
+        client: WebSocketClient,
+    ) -> (
+        SpotFeedHandler,
+        tokio::sync::mpsc::UnboundedSender<SpotHandlerCommand>,
+        tokio::sync::mpsc::UnboundedSender<(u64, Message)>,
+    ) {
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        cmd_tx.send(SpotHandlerCommand::SetClient(client)).unwrap();
+
+        let handler = SpotFeedHandler::new(
+            Arc::new(AtomicBool::new(false)),
+            cmd_rx,
+            raw_rx,
+            SubscriptionState::new(':'),
+        );
+
+        (handler, cmd_tx, raw_tx)
     }
 
     /// The handler yields a subscribe answer and the book frames after it in wire order, and a
