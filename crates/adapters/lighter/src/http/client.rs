@@ -1114,6 +1114,7 @@ impl LighterHttpClient {
         let mut target = EventsPaginationTarget::from_query(base_query);
         let mut page_query = base_query.clone();
         page_query.limit = page_query.limit.or(Some(LIGHTER_EVENTS_MAX_LIMIT));
+
         for _ in 0..MAX_EVENTS_REQUEST_PAGES {
             page_query.cursor = cursor;
 
@@ -1124,6 +1125,7 @@ impl LighterHttpClient {
 
             for event in response.events {
                 target.record_event(&event);
+
                 if seen_event_ids.insert(event.event_id) {
                     events.push(event);
                 }
@@ -1637,6 +1639,7 @@ impl LighterHttpClient {
             let mut page = self.parse_bars(&response.candles, instrument, bar_type)?;
 
             page.sort_by_key(|bar| bar.ts_event);
+
             for bar in page {
                 let bar_start_ms = i64::try_from(bar.ts_event.as_u64() / 1_000_000)
                     .map_err(|e| LighterHttpError::Parse(e.to_string()))?;
@@ -1652,6 +1655,7 @@ impl LighterHttpClient {
                 }
 
                 bars.push(bar);
+
                 if range.limit_reached(bars.len()) {
                     break;
                 }
@@ -1753,6 +1757,7 @@ impl LighterHttpClient {
                 }
 
                 funding_rates.push(update);
+
                 if range.limit_reached(funding_rates.len()) {
                     break;
                 }
@@ -2097,6 +2102,7 @@ fn parse_funding_rates_in_range(
     range_ms: RangeInclusive<i64>,
 ) -> LighterHttpResult<Vec<FundingRateUpdate>> {
     let mut page = Vec::with_capacity(fundings.len());
+
     for funding in fundings {
         let update = parse_funding_rate_update(funding, instrument_id, interval, ts_init)
             .map_err(LighterHttpError::from)?;

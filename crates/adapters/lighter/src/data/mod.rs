@@ -1147,9 +1147,11 @@ impl LighterDataClient {
         let generation = self
             .market_stats_subscription_generations
             .entry(instrument_id);
+
         let unsubscribe_channel = match self.market_stats_subscriptions.entry(instrument_id) {
             Entry::Occupied(mut entry) => {
                 entry.get_mut().flags.remove(kind);
+
                 if entry.get().flags.is_empty() {
                     if let Entry::Occupied(generation) = generation {
                         generation.remove();
@@ -1902,6 +1904,7 @@ fn enqueue_binary_option_settlement_refresh(
 
 async fn run_binary_option_window_loop(ctx: &BinaryOptionRefreshContext) {
     let notify = ctx.lifecycle.notify_handle();
+
     loop {
         let now = ctx.clock.get_time_ns();
         ctx.lifecycle.reconcile_windows(&ctx.data_sender, now);
@@ -2532,6 +2535,7 @@ impl DataClient for LighterDataClient {
             }
 
             self.instrument_status_subscriptions.insert(instrument_id);
+
             if self.emit_cached_instrument_status(instrument_id) {
                 return Ok(());
             }
@@ -2817,6 +2821,7 @@ impl DataClient for LighterDataClient {
     ) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&unsubscription.instrument_ids, |instrument_id| {
             self.instrument_status_subscriptions.remove(&instrument_id);
+
             if let Some(market_id) = self
                 .binary_option_lifecycle
                 .deactivate_subscription(instrument_id, BinaryOptionLifecycleKind::Status)
@@ -2927,6 +2932,7 @@ impl DataClient for LighterDataClient {
 
         self.spawn_task(async move {
             let _refresh_guard = ctx.instrument_refresh_lock.lock().await;
+
             let extra_market_ids = if publish {
                 ctx.lifecycle.subscribed_market_ids()
             } else {
@@ -4121,6 +4127,7 @@ mod tests {
         let old_token = client.cancellation_token.clone();
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+
         client
             .tasks
             .spawn(async move {
@@ -4363,6 +4370,7 @@ mod tests {
         let instrument_id = client
             .registry
             .insert(market_index, venue_symbol, product_type);
+
         let instrument = match product_type {
             LighterProductType::Perp => test_perp_instrument(instrument_id, venue_symbol),
             LighterProductType::Spot => test_spot_instrument(instrument_id, venue_symbol),

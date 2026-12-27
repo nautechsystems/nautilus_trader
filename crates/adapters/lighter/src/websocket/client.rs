@@ -393,6 +393,7 @@ impl LighterWebSocketClient {
     pub fn cache_instruments(&self, instruments: Vec<(i64, InstrumentAny)>) {
         let _guard = self.cache_lock.lock();
         let indices: AHashSet<_> = instruments.iter().map(|(index, _)| *index).collect();
+
         for (market_index, instrument) in instruments {
             self.instruments.insert(market_index, instrument);
         }
@@ -532,6 +533,7 @@ impl LighterWebSocketClient {
         // Queue SetClient before exposing the sender so clones cannot subscribe
         // before the handler has a WebSocket client
         let reconnect_handle = client.reconnect_handle();
+
         if let Err(e) = cmd_tx.send(HandlerCommand::SetClient(client)) {
             anyhow::bail!("Failed to send SetClient command: {e}");
         }
@@ -1934,6 +1936,7 @@ mod tests {
         let signal = Arc::clone(&client.signal);
         let retained = Arc::new(RetainedTaskSlot::new());
         let disconnect_future = client.disconnect_with_task_retention(Arc::clone(&retained));
+
         let disconnect = get_runtime().spawn(disconnect_future);
 
         wait_until_async(
@@ -2234,6 +2237,7 @@ mod tests {
         *client.cmd_tx.write().await = cmd_tx;
 
         let subscribe_client = client.clone();
+
         let subscribe = get_runtime().spawn(async move {
             subscribe_client
                 .subscribe_market_stats(LighterMarketSelection::Market(0))
@@ -2281,6 +2285,7 @@ mod tests {
         *client.cmd_tx.write().await = cmd_tx;
 
         let older_client = client.clone();
+
         let older = get_runtime().spawn(async move {
             older_client
                 .subscribe_market_stats(LighterMarketSelection::Market(0))
@@ -2296,6 +2301,7 @@ mod tests {
         };
 
         let newer_client = client.clone();
+
         let newer = get_runtime().spawn(async move {
             newer_client
                 .subscribe_market_stats(LighterMarketSelection::Market(0))

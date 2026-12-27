@@ -286,6 +286,7 @@ pub(crate) fn scrub_auth(text: &str) -> String {
             let end = text[abs_start..]
                 .find(|c: char| c == '&' || c.is_whitespace())
                 .map_or(text.len(), |p| abs_start + p);
+
             if abs_start < end {
                 out.push_str(REDACTED);
             }

@@ -495,6 +495,7 @@ fn write_attributes(out: &mut String, attrs: &L2TxAttributes) {
 
     out.push('{');
     write_attr_pair(out, kind, value);
+
     for (kind, value) in pairs {
         out.push(',');
         write_attr_pair(out, kind, value);

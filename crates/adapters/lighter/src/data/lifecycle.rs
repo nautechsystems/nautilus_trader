@@ -207,6 +207,7 @@ impl BinaryOptionLifecycleEntry {
         };
 
         observe_close_price(sender, instrument_id, price);
+
         if let Some(existing) = self.confirmed_close {
             if existing.close_price != price {
                 log::error!(
@@ -457,6 +458,7 @@ impl BinaryOptionLifecycle {
             Entry::Occupied(mut entry) => {
                 let sub = entry.get_mut();
                 sub.flags.insert(kind);
+
                 if sub.market_id.is_none() {
                     sub.market_id = market_id;
                 }
@@ -504,6 +506,7 @@ impl BinaryOptionLifecycle {
             Entry::Occupied(mut entry) => {
                 let sub = entry.get_mut();
                 sub.flags.insert(kind);
+
                 if sub.market_id.is_none() {
                     sub.market_id = resolved_market_id;
                 }
@@ -605,6 +608,7 @@ impl BinaryOptionLifecycle {
 
             let market_id =
                 sub_market_id.or_else(|| self.entries.get(&instrument_id).map(|e| e.market_id));
+
             if let Some(market_id) = market_id {
                 active.push((instrument_id, market_id, generation));
             }
@@ -688,6 +692,7 @@ impl BinaryOptionLifecycle {
 
         if let Entry::Occupied(mut sub) = self.subscriptions.entry(instrument_id) {
             sub.get_mut().ws_subscribed = false;
+
             if sub.get().flags.is_empty() {
                 sub.remove();
                 generation.remove();
@@ -931,6 +936,7 @@ impl BinaryOptionLifecycle {
             let mut entry = self.entries.get_mut(&instrument_id)?;
 
             let prev_status = entry.status;
+
             if settlement_rank(stats.status) >= settlement_rank(entry.status) {
                 entry.status = stats.status;
             }

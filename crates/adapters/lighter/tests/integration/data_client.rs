@@ -425,6 +425,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<TestServerState>) {
                 match kind {
                     "subscribe" => {
                         state.subscribes.lock().await.push(value.clone());
+
                         if let Some(code) = state.pop_subscribe_error().await {
                             let gate = state.subscribe_error_gate.lock().await.take();
                             if let Some(rx) = gate {
@@ -537,6 +538,7 @@ async fn start_server() -> (SocketAddr, Arc<TestServerState>) {
         .await
         .expect("bind listener");
     let addr = listener.local_addr().expect("local addr");
+
     tokio::spawn(async move {
         axum::serve(listener, router).await.expect("serve");
     });
@@ -2917,6 +2919,7 @@ fn active_bo_event_window(spec: &BoEventWindow<'_>) -> Value {
     event["order_books"][0]["settlement_cap"] = json!(1000);
     event["order_books"][0]["default_price"] = json!(500);
     event["order_books"][0]["outcome"] = json!(spec.outcome);
+
     if let Some(price) = spec.settlement_price {
         event["order_books"][0]["settlement_price"] = json!(price);
     }

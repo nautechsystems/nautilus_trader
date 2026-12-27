@@ -385,6 +385,7 @@ impl LighterExecutionClient {
         let mut fills =
             self.recheck_mass_status_reports(&mut order_reports, fills, &mut reports_complete);
         link_fill_client_order_ids(&order_reports, &mut fills.reports);
+
         if !startup_markets.is_empty() {
             order_reports.retain(|report| startup_markets.contains(&report.instrument_id));
             fills
@@ -553,6 +554,7 @@ impl LighterExecutionClient {
         let sweep = client.collect_order_status_reports(cmd).await;
         if let Some(context) = self.child_probe_context() {
             request_child_report_recoveries(&self.core, &context, &sweep, fills);
+
             if fills.is_none() {
                 recover_terminal_reports(&sweep, &context).await;
             }
@@ -877,6 +879,7 @@ impl LighterReportClient {
 
         record_child_order_fills(&self.dispatch, &self.registry, credential, order);
         record_observed_order_version(order, &self.dispatch, &self.registry, credential);
+
         if let Some(context) = child_context {
             self.buffer_terminal_modify_query(cmd, order, venue_order_id);
 
@@ -2146,6 +2149,7 @@ pub(super) async fn collect_order_for_report(
     if let Some(order) = &order {
         validate_order_report_owner(order, credential)?;
         record_child_order_fills(dispatch, registry, credential, order);
+
         if let Some(context) = child_context {
             recover_report_fills(order, context, false).await?;
         }
@@ -2319,6 +2323,7 @@ pub(super) fn filter_fill_reports(
     mut sweep: FillSweep,
 ) -> FillSweep {
     let mut reports = Vec::with_capacity(sweep.reports.len());
+
     for mut report in sweep.reports {
         let order_version = sweep
             .trade_metadata
@@ -3108,6 +3113,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -3288,6 +3294,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -4692,6 +4699,7 @@ mod tests {
         frame.filled_quote_amount = frame.filled_base_amount * frame.price;
         frame.remaining_base_amount = frame.initial_base_amount - frame.filled_base_amount;
         let second_market = (frame.market_index + 1).to_string();
+
         if open_only {
             client.dispatch.note_active_market(frame.market_index + 1);
         }
@@ -5131,6 +5139,7 @@ mod tests {
         frame.filled_base_amount = Decimal::new(1, 3);
         frame.filled_quote_amount = frame.filled_base_amount * frame.price;
         frame.remaining_base_amount = Decimal::ZERO;
+
         if unknown_status {
             frame.status = LighterOrderStatus::Unknown;
         } else {
@@ -5154,6 +5163,7 @@ mod tests {
         let server = serve_child_reports(&mut client, routes).await;
         let mut command = child_status_command(&rig, venue);
         command.venue_order_id = None;
+
         let error = if worker {
             let task = client.generate_order_status_report_task(&command).unwrap();
             task.collection.await;

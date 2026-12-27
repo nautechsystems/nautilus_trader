@@ -2692,6 +2692,7 @@ mod tests {
 
         let mut value: Value = serde_json::from_str(fixture).unwrap();
         value["type"] = serde_json::json!(format!("{prefix}/account_all_{channel}"));
+
         match transaction_time {
             Some(timestamp) => value["transaction_time"] = serde_json::json!(timestamp),
             None if explicit_null => value["transaction_time"] = Value::Null,

@@ -517,6 +517,7 @@ pub fn parse_l2_order_book_snapshot(
 
     sequence += 1;
     book.clear(sequence, ts_event);
+
     for (price, size) in bid_levels {
         sequence += 1;
         let order = BookOrder::new(OrderSide::Buy, price, size, 0);

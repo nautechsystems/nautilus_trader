@@ -872,6 +872,7 @@ impl LighterExecutionClient {
                 .map(|cached| cached.value().clone())
                 .unwrap_or(instrument);
             Self::apply_instrument(&self.registry, &self.ws_client, current.clone());
+
             if is_binary_option && let Some(sender) = &data_sender {
                 let data = current.into();
                 let _ = sender.send(DataEvent::Data(data));
@@ -3619,6 +3620,7 @@ mod tests {
         impl Drop for SpawnOnDrop {
             fn drop(&mut self) {
                 let polled = Arc::clone(&self.polled);
+
                 let result = self.pending_tasks.spawn(async move {
                     polled.store(true, Ordering::Release);
                 });
@@ -4516,6 +4518,7 @@ mod fixtures {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -5425,6 +5428,7 @@ mod fixtures {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -5457,6 +5461,7 @@ mod fixtures {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -5486,6 +5491,7 @@ mod fixtures {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -5802,6 +5808,7 @@ mod fixtures {
         client.registry = rig.registry.clone();
         client.emitter = rig.emitter.clone();
         client.dispatch.note_active_market(frame.market_index);
+
         if restored {
             client
                 .dispatch

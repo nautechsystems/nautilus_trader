@@ -477,6 +477,7 @@ async fn collect_settlement(
     };
 
     let id = instrument.id();
+
     if registered.is_none() {
         client.publish_recovered_instrument(&instrument);
     }
@@ -1110,6 +1111,7 @@ fn positions_hold_order_fills(cache: &Cache, id: InstrumentId, account_id: Accou
             };
 
             let sequence = fill_order(fill.ts_event, fill.trade_id);
+
             if positioned.contains(&(fill.venue_order_id, fill.trade_id)) {
                 if is_synthetic_position_fill(cache, fill) {
                     fills.push((sequence, None));
@@ -1659,6 +1661,7 @@ mod tests {
                     .build();
                 let (_, client_order_id) =
                     cache_accepted_order(&cache, order, venue_order_id, Some(client_id()));
+
                 if strategy.starts_with("S-LINKED") {
                     cache
                         .borrow_mut()
@@ -2620,6 +2623,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let config = crate::config::LighterExecutionClientConfig {
@@ -2662,6 +2666,7 @@ mod tests {
             let venue_order_id = VenueOrderId::new(trade_id.to_string());
             let (_, client_order_id) =
                 cache_accepted_order(&cache, order, venue_order_id, Some(client_id()));
+
             if *cached != Cached::Missing {
                 let order = cache.borrow().order(&client_order_id).unwrap().cloned();
                 let ts_fill = now_ms - 120 * MINUTE_MS + trade_id;
@@ -3140,6 +3145,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let (client, cache, mut execution_rx) =

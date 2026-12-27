@@ -485,6 +485,7 @@ impl FeedHandler {
         let topic = channel.topic_key();
 
         let authed = auth.is_some();
+
         let mut request = match auth {
             Some(token) => LighterWsRequest::subscribe_auth(
                 channel.subscription_channel(),
@@ -867,6 +868,7 @@ impl FeedHandler {
         }
 
         let first = messages.remove(0);
+
         for extra in messages {
             self.pending_messages.push_back(extra);
         }
@@ -893,6 +895,7 @@ impl FeedHandler {
             let channel = attempt.channel.clone();
             let auth = attempt.auth.clone();
             self.inflight_subs.insert(topic, generation);
+
             if let LighterWsChannel::OrderBook(market_index) = channel {
                 self.send_book_subscribe(market_index, generation);
             } else if let Err(message) = self.dispatch_subscribe(channel, auth).await {
@@ -908,6 +911,7 @@ impl FeedHandler {
         response_tx: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
     ) {
         let topic = Ustr::from(channel.topic_key().as_str());
+
         if let LighterWsChannel::OrderBook(market_index) = channel
             && !self.book.writes.contains_key(&market_index)
             && self
@@ -922,6 +926,7 @@ impl FeedHandler {
 
         if let Some(attempt) = self.subscription_attempts.get_mut(&topic) {
             attempt.channel = channel;
+
             if matches!(attempt.channel, LighterWsChannel::OrderBook(_))
                 && !self.inflight_subs.contains_key(&topic)
                 && !self
@@ -1160,6 +1165,7 @@ impl FeedHandler {
         }
 
         attempt.fold_pending_auth();
+
         if attempt.retries >= SUBSCRIBE_RETRY_MAX {
             self.fail_subscription_attempt(topic, message);
             return;
@@ -1186,6 +1192,7 @@ impl FeedHandler {
         self.pending_subs.retain(|(pending, _)| *pending != topic);
         self.subscriptions.mark_unsubscribe(topic.as_str());
         self.subscriptions.confirm_unsubscribe(topic.as_str());
+
         if let Some(attempt) = self.subscription_attempts.remove(&topic) {
             let attempts = attempt.retries + 1;
             let had_waiters =
@@ -1221,6 +1228,7 @@ impl FeedHandler {
         let topic = Ustr::from(topic);
         self.inflight_subs.remove(&topic);
         self.pending_subs.retain(|(pending, _)| *pending != topic);
+
         if let Some(attempt) = self.subscription_attempts.remove(&topic) {
             for response_tx in attempt
                 .response_txs
@@ -1246,6 +1254,7 @@ impl FeedHandler {
 
         let mut topics: Vec<Ustr> = self.subscription_attempts.keys().copied().collect();
         topics.sort_unstable();
+
         for topic in topics {
             let generation = self.take_subscription_generation();
             let attempt = self
@@ -1736,6 +1745,7 @@ impl FeedHandler {
         let topic = Ustr::from(topic);
         self.release_inflight_subscription(topic);
         self.pending_subs.retain(|(pending, _)| *pending != topic);
+
         if let Some(attempt) = self.subscription_attempts.get_mut(&topic) {
             // Keep callers waiting for the eventual replacement acknowledgement.
             attempt.generation = self.next_subscription_generation;
@@ -3406,6 +3416,7 @@ mod tests {
             FeedHandler::new(signal, cmd_rx, raw_rx, out_tx, SubscriptionState::new(':'));
         handler.set_command_sender(cmd_tx.clone());
         handler.instruments.insert(0, stub_eth_perp_instrument());
+
         if depth {
             handler.book.depth_subs.insert(0);
         } else {
@@ -3472,6 +3483,7 @@ mod tests {
         handler.subscriptions.add_reference("order_book:0");
         let (topic, generation) =
             mark_subscription_inflight(&mut handler, LighterWsChannel::OrderBook(0), None);
+
         for i in 0..SUBSCRIBE_INFLIGHT_MAX - 1 {
             handler
                 .inflight_subs
@@ -3874,6 +3886,7 @@ mod tests {
             .pop_front()
             .expect("subscription was not queued");
         handler.inflight_subs.insert(topic, generation);
+
         if let Some(market_index) = order_book_market_index_from_topic(topic.as_str()) {
             handler.book.expected.insert(market_index, (generation, 0));
         }
@@ -4061,6 +4074,7 @@ mod tests {
         {
             let mut value: serde_json::Value = serde_json::from_str(fixture).unwrap();
             value["transaction_time"] = json!(transaction_time);
+
             if positions {
                 value["positions"]["0"]["position"] = json!(amount);
             } else {

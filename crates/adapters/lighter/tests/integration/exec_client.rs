@@ -389,6 +389,7 @@ async fn account(State(state): State<Arc<TestServerState>>) -> Response {
     let mut response = load_json("http_account.json");
     if let Some(account_type) = *state.account_type.lock().await {
         response["accounts"][0]["account_type"] = Value::from(account_type);
+
         if let Some(bo_positions) = state.account_bo_positions.lock().await.clone() {
             response["accounts"][0]["bo_positions"] = bo_positions;
         }
@@ -516,6 +517,7 @@ async fn referral_use(
         .await
         .push(authorization);
     state.referral_use_requests.lock().await.push(fields);
+
     if let Some(response) = state.next_referral_use_response.lock().await.take() {
         return (StatusCode::OK, response.to_string()).into_response();
     }
@@ -739,6 +741,7 @@ async fn trades(
 ) -> Response {
     state.trades_calls.fetch_add(1, Ordering::Relaxed);
     state.trades_queries.lock().await.push(query);
+
     if let Some(body) = state.trades_responses.lock().await.pop_front() {
         return (StatusCode::OK, body.to_string()).into_response();
     }
@@ -1098,6 +1101,7 @@ async fn start_server() -> (SocketAddr, Arc<TestServerState>) {
         .await
         .expect("bind listener");
     let addr = listener.local_addr().expect("local addr");
+
     tokio::spawn(async move {
         axum::serve(listener, router).await.expect("serve");
     });
@@ -2766,6 +2770,7 @@ mod serial_tests {
             let mut command =
                 Command::new(std::env::current_exe().expect("test executable must exist"));
             command.arg(&test_name).arg("--exact").arg("--ignored");
+
             for name in LIGHTER_ENV_VARS {
                 command.env_remove(name);
             }
@@ -5005,6 +5010,7 @@ async fn test_rejections_echoing_request_ids_reject_each_pending_order() {
     let baseline = state.send_txs().await.len();
     let mut orders = Vec::new();
     let mut completions = state.send_tx_completed.subscribe();
+
     for i in 0..3 {
         *state.next_send_tx_ack.lock().await = Some(Value::Null);
         let order = make_limit_order(
@@ -9101,6 +9107,7 @@ async fn test_bounded_mass_status_keeps_current_fill_with_invalid_prior_trade(
     let mut prior = http_trade_fixture(19_209_006_907, 42);
     prior["timestamp"] = json!(prior_ms);
     prior["transaction_time"] = json!(prior_ms * 1_000);
+
     if unmapped_market {
         prior["market_id"] = json!(999);
     } else {
@@ -9261,6 +9268,7 @@ async fn test_account_all_trades_dedupes_across_reconnect(#[case] shutdown: bool
     }
 
     let subs_before_reconnect = state.subscribes().await.len();
+
     if shutdown {
         state.push_frame(&json!({"type":"shutdown", "close_in_ms":10000}));
         state.push_frame(&json!({"type":"shutdown", "close_in_ms":0}));
@@ -10338,6 +10346,7 @@ async fn test_generate_order_status_reports_excludes_order_before_identity_resto
     let second_ms = now_ms / 1_000 * 1_000;
     let bound_ms = second_ms + 500;
     let bound = UnixNanos::from_millis(bound_ms as u64);
+
     let excluded_ms = if before_start {
         bound_ms - 1
     } else {
@@ -10608,6 +10617,7 @@ async fn test_generate_order_status_report_preserves_pending_modify(
 
     let collected = if worker {
         let task = client.generate_order_status_report_task(&cmd).unwrap();
+
         tokio::spawn(task.collection).await.unwrap();
         Some(task.finish)
     } else {
@@ -11523,6 +11533,7 @@ async fn test_fill_report_task_finalizes_against_current_live_delivery(
     );
 
     let task = client.generate_fill_reports_task(&cmd).unwrap();
+
     tokio::spawn(task.collection).await.unwrap();
 
     if stop {
@@ -11579,6 +11590,7 @@ async fn test_position_report_task_reads_snapshot_at_finish() {
     );
 
     let task = client.generate_position_status_reports_task(&cmd).unwrap();
+
     tokio::spawn(task.collection).await.unwrap();
     let mut snapshot = load_json("ws_account_all_positions_update.json");
     snapshot["type"] = json!("subscribed/account_all_positions");
@@ -11674,6 +11686,7 @@ async fn test_report_task_rejects_receipt_after_disconnect(#[case] kind: u8) {
             );
 
             let task = client.generate_order_status_report_task(&cmd).unwrap();
+
             tokio::spawn(task.collection).await.unwrap();
             client.disconnect().await.unwrap();
             (task.finish)().unwrap_err()
@@ -11691,6 +11704,7 @@ async fn test_report_task_rejects_receipt_after_disconnect(#[case] kind: u8) {
             );
 
             let task = client.generate_order_status_reports_task(&cmd).unwrap();
+
             tokio::spawn(task.collection).await.unwrap();
             client.disconnect().await.unwrap();
             (task.finish)().unwrap_err()
@@ -11708,6 +11722,7 @@ async fn test_report_task_rejects_receipt_after_disconnect(#[case] kind: u8) {
             );
 
             let task = client.generate_fill_reports_task(&cmd).unwrap();
+
             tokio::spawn(task.collection).await.unwrap();
             client.disconnect().await.unwrap();
             (task.finish)().unwrap_err()
@@ -11724,6 +11739,7 @@ async fn test_report_task_rejects_receipt_after_disconnect(#[case] kind: u8) {
             );
 
             let task = client.generate_position_status_reports_task(&cmd).unwrap();
+
             tokio::spawn(task.collection).await.unwrap();
             client.disconnect().await.unwrap();
             (task.finish)().unwrap_err()
@@ -11762,6 +11778,7 @@ async fn test_bulk_report_task_records_discovered_markets_only_at_finish(
     );
 
     let task = client.generate_order_status_reports_task(&scoped).unwrap();
+
     tokio::spawn(task.collection).await.unwrap();
     *state.active_orders_response.lock().await = Some(http_orders_payload(&[], None));
 
@@ -11853,6 +11870,7 @@ async fn test_bulk_report_task_restores_identity_from_current_cache() {
     );
 
     let task = client.generate_order_status_reports_task(&cmd).unwrap();
+
     tokio::spawn(task.collection).await.unwrap();
     let order = make_limit_order(
         "O-RESTORED-AFTER-COLLECTION",
@@ -12314,6 +12332,7 @@ async fn test_order_batches_chunk_rejections_are_isolated(
             .map(|info| order_tx_hash(14, info, state.chain_id.load(Ordering::Relaxed)))
             .collect();
         *state.next_send_tx_ack.lock().await = Some(Value::Null);
+
         if i == rejected_chunk
             && let Some(nonce) = refreshed_nonce
         {
@@ -12572,6 +12591,7 @@ async fn assert_chunked_submit_events(
     for _ in orders {
         let event = next_order_event(rx, Duration::from_secs(5)).await.unwrap();
         cache.borrow_mut().update_order(&event).unwrap();
+
         match event {
             OrderEventAny::Submitted(e) => submitted.push(e.client_order_id),
             OrderEventAny::Denied(e) => {
@@ -12607,6 +12627,7 @@ async fn assert_chunked_modify_events(
     for _ in modifies {
         let event = next_order_event(rx, Duration::from_secs(5)).await.unwrap();
         cache.borrow_mut().update_order(&event).unwrap();
+
         match event {
             OrderEventAny::Updated(e) => {
                 let modify = modifies
@@ -12780,6 +12801,7 @@ async fn test_account_tx_confirms_modify_without_rest(
     entry["initial_base_amount"] = json!("0.0100");
     entry["remaining_base_amount"] = json!("0.0100");
     entry["base_size"] = json!(100);
+
     if let Some(version) = echo_version {
         entry["order_version"] = json!(version);
     }
@@ -12801,6 +12823,7 @@ async fn test_account_tx_confirms_modify_without_rest(
     if let Some(version) = order_version {
         let mut stale = order.clone();
         stale["orders"]["0"][0]["order_version"] = json!(version - 1);
+
         if !order_first {
             stale["orders"]["0"][0]["updated_at"] = json!(1_777_941_383_575_i64);
         }
@@ -12832,6 +12855,7 @@ async fn test_account_tx_confirms_modify_without_rest(
     cache.borrow_mut().update_order(&event).unwrap();
     state.push_frame(&transaction);
     state.push_frame(&order);
+
     if let Some(version) = order_version {
         let mut replay = order.clone();
         let row = &mut replay["orders"]["0"][0];
@@ -13067,6 +13091,7 @@ async fn test_modify_order_rest_confirms_cached_target_and_records_version(#[cas
     );
     let venue = VenueOrderId::new("281476929510590");
     let id = order.client_order_id();
+
     let (index, base_nonce, base_send_txs) = if unbound {
         cache_order(&cache, order.clone());
         client.submit_order(submit_command(&order)).unwrap();
@@ -14185,6 +14210,7 @@ async fn test_native_group_partial_parent_fill_preserves_child_execution(
             .reduce_only(true)
             .order_list_id(list_id)
             .parent_order_id(ids[0]);
+
         if legs == ids.len() {
             child
                 .contingency_type(ContingencyType::Oco)
@@ -14237,8 +14263,10 @@ async fn test_native_group_partial_parent_fill_preserves_child_execution(
             row["base_price"] = wire_legs[index]["Price"].clone();
             row["nonce"] = body["Nonce"].clone();
             row["order_expiry"] = wire_legs[index]["OrderExpiry"].clone();
+
             if index == 0 {
                 row["to_trigger_order_id_0"] = json!(venues[1].as_str());
+
                 if legs == ids.len() {
                     row["to_trigger_order_id_1"] = json!(venues[2].as_str());
                 }
@@ -14255,6 +14283,7 @@ async fn test_native_group_partial_parent_fill_preserves_child_execution(
                 row["trigger_status"] = json!("parent-order");
                 row["parent_order_index"] = json!(venue_indices[0]);
                 row["parent_order_id"] = json!(venues[0].as_str());
+
                 if legs == ids.len() {
                     row["to_cancel_order_id_0"] = json!(venues[venues.len() - index].as_str());
                 }
@@ -14394,9 +14423,11 @@ async fn test_native_group_partial_parent_fill_preserves_child_execution(
         "canceled"
     });
     rows[0]["remaining_base_amount"] = json!("0.0000");
+
     if complete_parent {
         rows[0]["filled_base_amount"] = json!("0.0088");
         rows[0]["filled_quote_amount"] = json!("20.704200");
+
         for row in &mut rows[1..] {
             row["initial_base_amount"] = json!("0.0088");
             row["remaining_base_amount"] = json!("0.0088");
@@ -14454,6 +14485,7 @@ async fn test_native_group_partial_parent_fill_preserves_child_execution(
     rows[1]["filled_quote_amount"] = exit["usd_amount"].clone();
     rows[1]["type"] = json!("limit");
     rows[1]["trigger_price"] = json!("0.00");
+
     if legs == ids.len() {
         rows[2]["status"] = json!("canceled-oco");
         rows[2]["remaining_base_amount"] = json!("0.0000");
@@ -15459,6 +15491,7 @@ async fn test_scheduled_cancel_shutdown_retains_deadline_and_restarts_once(#[cas
     config.scheduled_cancel_timeout_secs = Some(420);
     let (mut client, _, _) = build_client_with(config);
     client.connect().await.unwrap();
+
     if stop {
         client.stop().unwrap();
     } else {
@@ -17773,6 +17806,7 @@ async fn test_exec_non_binary_client_connects_when_positions_snapshot_has_null_b
     let (mut client, _rx, _cache) = build_client_with(config);
 
     let state_pusher = state.clone();
+
     let pusher = tokio::spawn(async move {
         await_subscribe_count(&state_pusher, 4).await;
         state_pusher.push_frame(&json!({

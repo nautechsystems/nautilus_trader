@@ -120,6 +120,7 @@ pub fn parse_ws_order_book_deltas(
     );
 
     let mut deltas = Vec::with_capacity(total_levels + usize::from(is_snapshot));
+
     if is_snapshot {
         let mut clear = OrderBookDelta::clear(instrument.id(), sequence, ts_event, ts_init);
         if total_levels == 0 {
@@ -180,6 +181,7 @@ pub fn parse_ws_order_book_depth(
     let mut asks = [BookOrder::default(); DEPTH10_LEN];
     let mut bid_counts = [0_u32; DEPTH10_LEN];
     let mut ask_counts = [0_u32; DEPTH10_LEN];
+
     for (idx, level) in book.bids.iter().take(DEPTH10_LEN).enumerate() {
         bids[idx] = BookOrder::new(
             OrderSide::Buy,
@@ -537,6 +539,7 @@ pub fn parse_ws_order_status_report(
     )
     .with_post_only(post_only)
     .with_reduce_only(order.reduce_only);
+
     if !order.client_order_id.is_empty() && order.client_order_id != "0" {
         report = report.with_client_order_id(ClientOrderId::new(order.client_order_id.as_str()));
     }
@@ -741,6 +744,7 @@ pub(crate) fn lighter_order_shape(
     order_type: OrderType,
 ) -> anyhow::Result<OrderShapeSnapshot> {
     let quantity = lighter_order_quantity(order, instrument.size_precision())?;
+
     let price = if LIMIT_ORDER_TYPES.contains(&order_type) {
         parse_optional_price(order.price, instrument.price_precision())?
     } else {
@@ -822,12 +826,14 @@ pub(crate) fn parse_lighter_order_event(
     let venue_order_id = VenueOrderId::new(order.order_id.as_str());
     let ts_event = parse_optional_order_timestamp(order.updated_at)?;
     let ts_accept = parse_optional_order_timestamp(order.created_at)?;
+
     match order.status {
         LighterOrderStatus::InProgress => Ok(None),
         LighterOrderStatus::Pending | LighterOrderStatus::Open => {
             let fresh_trigger = is_order_triggered(order)
                 && TRIGGERABLE_ORDER_TYPES.contains(&identity.order_type)
                 && !open_ctx.triggered_already_emitted;
+
             if fresh_trigger && open_ctx.accepted_already_emitted && open_ctx.shape_changed {
                 let updated = parse_lighter_order_updated(
                     order, instrument, identity, cloid, account_id, trader_id, ts_init,

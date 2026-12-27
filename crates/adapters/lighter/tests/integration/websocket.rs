@@ -187,6 +187,7 @@ async fn handle_ws_upgrade(
     State(state): State<Arc<TestServerState>>,
 ) -> Response {
     state.upgrade_attempts.fetch_add(1, Ordering::SeqCst);
+
     if state.reject_upgrade.load(Ordering::SeqCst) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -329,6 +330,7 @@ async fn start_ws_server(state: Arc<TestServerState>) -> SocketAddr {
         .await
         .expect("bind ws listener");
     let addr = listener.local_addr().expect("local addr");
+
     tokio::spawn(async move {
         axum::serve(listener, router).await.expect("ws server");
     });
@@ -1029,6 +1031,7 @@ async fn book_missing_initial_snapshot_recovers(#[case] mode: usize) {
     let mut harness = ClientHarness::build(addr).await;
     let id = harness.instrument(PERP_MARKET_INDEX);
     let subscriber = harness.client.clone();
+
     let subscription = tokio::spawn(async move { subscriber.subscribe_book(id).await });
     await_subscribe_count(&state, 1).await;
     // The replacement receives a typed snapshot after the first deadline expires.
@@ -1293,6 +1296,7 @@ async fn unattributed_subscribe_failure_recovers_book_and_completes_waiter() {
     let mut harness = ClientHarness::build(addr).await;
     let id = harness.instrument(PERP_MARKET_INDEX);
     let subscriber = harness.client.clone();
+
     let subscription = tokio::spawn(async move { subscriber.subscribe_book(id).await });
     await_subscribe_count(&state, 1).await;
     state.enqueue_push(json!({"error": {"code": 30012}})).await;
@@ -1396,6 +1400,7 @@ async fn book_rejected_replacement_answers_waiting_subscriber() {
     let mut harness = ClientHarness::build(addr).await;
     let id = harness.instrument(PERP_MARKET_INDEX);
     let subscriber = harness.client.clone();
+
     let subscription = tokio::spawn(async move { subscriber.subscribe_book(id).await });
     await_subscribe_count(&state, 1).await;
     state.book_ack_mode.store(3, Ordering::SeqCst);
@@ -2528,6 +2533,7 @@ async fn test_old_session_book_failure_preserves_current_session(#[case] depth: 
     harness.client.disconnect().await.expect("first disconnect");
     state.book_ack_mode.store(0, Ordering::SeqCst);
     harness.client.connect().await.expect("second connect");
+
     if depth {
         harness
             .client
@@ -2816,6 +2822,7 @@ async fn shutdown_mainnet_public_book_reconnect() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
+
     tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });

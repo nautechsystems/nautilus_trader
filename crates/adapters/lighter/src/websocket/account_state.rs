@@ -150,6 +150,7 @@ impl LighterAccountStateReconciler {
         let stats = inner.user_stats.as_ref()?;
 
         let mut balances = Vec::with_capacity(inner.assets.len());
+
         for asset in inner.assets.values() {
             let mut balance = match account_balance_from_lighter_asset(asset) {
                 Ok(balance) => balance,

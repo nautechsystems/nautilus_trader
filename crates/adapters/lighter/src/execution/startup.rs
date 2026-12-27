@@ -102,6 +102,7 @@ fn position_change_fills(
         }
 
         matched.insert(fill.trade_id);
+
         if before == opening {
             return Some(matched);
         }
@@ -1532,6 +1533,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -1699,6 +1701,7 @@ mod tests {
             });
 
             raw.reduce_only = i > 0;
+
             if i == 0 {
                 raw.status = LighterOrderStatus::Canceled;
                 raw.initial_base_amount = order.quantity().as_decimal();
@@ -1912,6 +1915,7 @@ mod tests {
         }
         .unwrap()
         .unwrap();
+
         server.abort();
         let _ = server.await;
 
@@ -2183,6 +2187,7 @@ mod tests {
         cancel.status = LighterOrderStatus::Canceled;
         cancel.initial_base_amount = trade.size * Decimal::TWO;
         cancel.remaining_base_amount = trade.size;
+
         if whole_second_cancel {
             let second = trade.timestamp.div_euclid(1_000);
             trade.timestamp = second * 1_000 + 750;
@@ -3419,6 +3424,7 @@ mod tests {
             .await
             .expect("scoped startup mass status did not complete")
         };
+
         server.abort();
         let _ = server.await;
 
@@ -3746,6 +3752,7 @@ mod tests {
             .await
             .expect("startup mass status did not complete")
         };
+
         server.abort();
         let _ = server.await;
 
@@ -3802,6 +3809,7 @@ mod tests {
                             let mut requests = requests.lock();
                             let first = requests.is_empty();
                             requests.push(("active", requested));
+
                             async move {
                                 if requested != market || first && retry_active {
                                     axum::http::StatusCode::BAD_REQUEST.into_response()
@@ -4163,6 +4171,7 @@ mod tests {
         }
         .unwrap()
         .unwrap();
+
         server.abort();
         let _ = server.await;
 
