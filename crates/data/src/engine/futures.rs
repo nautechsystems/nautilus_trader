@@ -778,7 +778,9 @@ impl DataEngine {
             return;
         };
 
-        let transition_ns = row.transition_time_ns;
+        // One nanosecond after the transition, so data stamped at it reaches the pre contract and the
+        // post contract's source starts after it
+        let transition_ns = row.transition_time_ns.saturating_add(1);
         let timer_name = format!("continuous-future-roll:{target_key}:{transition_index}");
 
         let Some(roller) = self.continuous_future_roller.clone() else {

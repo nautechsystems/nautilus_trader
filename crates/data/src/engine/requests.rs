@@ -98,13 +98,15 @@ impl ContinuousFutureRequest {
             return None;
         }
 
+        // The pre contract owns data up to and including the transition time, as a bar stamped at
+        // its close covers the interval before it and the transition prices are taken at that time
         for (index, row) in self.transitions.iter().enumerate() {
-            if cursor_ns < row.transition_time_ns {
+            if cursor_ns <= row.transition_time_ns {
                 return Some(ContinuousFutureSegment {
                     index,
                     instrument_id: row.pre_instrument_id,
                     start_ns: cursor_ns,
-                    end_ns: cmp::min(end_ns, row.transition_time_ns - 1),
+                    end_ns: cmp::min(end_ns, row.transition_time_ns),
                 });
             }
         }
@@ -926,24 +928,42 @@ mod tests {
                 index: 0,
                 instrument_id: InstrumentId::from("ESH24.GLBX"),
                 start_ns: 0,
-                end_ns: 9,
+                end_ns: 10,
             })
         );
         assert_eq!(
             request.next_segment(10, 25),
             Some(ContinuousFutureSegment {
+                index: 0,
+                instrument_id: InstrumentId::from("ESH24.GLBX"),
+                start_ns: 10,
+                end_ns: 10,
+            })
+        );
+        assert_eq!(
+            request.next_segment(11, 25),
+            Some(ContinuousFutureSegment {
                 index: 1,
                 instrument_id: InstrumentId::from("ESM24.GLBX"),
-                start_ns: 10,
-                end_ns: 19,
+                start_ns: 11,
+                end_ns: 20,
             })
         );
         assert_eq!(
             request.next_segment(20, 25),
             Some(ContinuousFutureSegment {
+                index: 1,
+                instrument_id: InstrumentId::from("ESM24.GLBX"),
+                start_ns: 20,
+                end_ns: 20,
+            })
+        );
+        assert_eq!(
+            request.next_segment(21, 25),
+            Some(ContinuousFutureSegment {
                 index: 2,
                 instrument_id: InstrumentId::from("ESU24.GLBX"),
-                start_ns: 20,
+                start_ns: 21,
                 end_ns: 25,
             })
         );

@@ -196,14 +196,14 @@ fn test_continuous_future_request_adjusts_external_bars_across_transitions(
         "continuous_future_adjustment_mode": "BACKWARD_SPREAD",
         "continuous_future_transitions": [
             {
-                "transition_time_ns": minute(2),
+                "transition_time_ns": minute(1),
                 "pre_instrument_id": esh.to_string(),
                 "post_instrument_id": esm.to_string(),
                 "pre_price": "100.00",
                 "post_price": "95.00"
             },
             {
-                "transition_time_ns": minute(3),
+                "transition_time_ns": minute(2),
                 "pre_instrument_id": esm.to_string(),
                 "post_instrument_id": esu.to_string(),
                 "pre_price": "110.00",
@@ -509,7 +509,7 @@ fn test_continuous_future_request_ignores_time_range_generator_for_segments(
     );
     assert_eq!(
         child.end.map(|dt| dt.as_nanosecond()),
-        Some(i128::from(minute(2) - 1))
+        Some(i128::from(minute(2)))
     );
     assert!(
         child
@@ -674,7 +674,7 @@ fn test_continuous_future_request_applies_ratio_to_external_bars(
         "continuous_future_adjustment_mode": "BACKWARD_RATIO",
         "continuous_future_transitions": [
             {
-                "transition_time_ns": minute(2),
+                "transition_time_ns": minute(1),
                 "pre_instrument_id": esh.to_string(),
                 "post_instrument_id": esm.to_string(),
                 "pre_price": "100.00",
@@ -1203,7 +1203,7 @@ fn test_continuous_future_request_walks_segments_and_applies_adjustments(
         pre_instrument_id
     );
     assert_eq!(first_child.start.map(|dt| dt.as_nanosecond()), Some(0));
-    assert_eq!(first_child.end.map(|dt| dt.as_nanosecond()), Some(9));
+    assert_eq!(first_child.end.map(|dt| dt.as_nanosecond()), Some(10));
     let first_child_params_ref = first_child.params.as_ref().unwrap();
     let parent_id_str = parent_id.to_string();
     assert_eq!(
@@ -1221,7 +1221,7 @@ fn test_continuous_future_request_walks_segments_and_applies_adjustments(
         pre_instrument_id,
         vec![make_trade(pre_instrument_id, "100.00", 1, "pre-1", 1)],
         Some(UnixNanos::from(0)),
-        Some(UnixNanos::from(9)),
+        Some(UnixNanos::from(10)),
         UnixNanos::from(1),
         Some(Params::new(first_response_params)),
     )));
@@ -1234,7 +1234,7 @@ fn test_continuous_future_request_walks_segments_and_applies_adjustments(
         second_child.single_instrument_id().unwrap(),
         post_instrument_id
     );
-    assert_eq!(second_child.start.map(|dt| dt.as_nanosecond()), Some(10));
+    assert_eq!(second_child.start.map(|dt| dt.as_nanosecond()), Some(11));
     assert_eq!(second_child.end.map(|dt| dt.as_nanosecond()), Some(20));
     let mut second_response_params = IndexMap::clone(second_child.params.as_ref().unwrap());
     second_response_params.insert("data_count".to_string(), json!(8));
@@ -1243,7 +1243,7 @@ fn test_continuous_future_request_walks_segments_and_applies_adjustments(
         client_id,
         post_instrument_id,
         vec![make_trade(post_instrument_id, "111.00", 1, "post-1", 11)],
-        Some(UnixNanos::from(10)),
+        Some(UnixNanos::from(11)),
         Some(UnixNanos::from(20)),
         UnixNanos::from(11),
         Some(Params::new(second_response_params)),
@@ -1805,7 +1805,7 @@ fn test_continuous_future_subscription_transition_swaps_source(
 
     let events = test_clock
         .borrow_mut()
-        .advance_time(UnixNanos::from(transition_ns), true);
+        .advance_time(UnixNanos::from(transition_ns + 1), true);
     let handlers = test_clock.borrow().match_handlers(events);
     for handler in handlers {
         handler.callback.call(handler.event);
@@ -2113,8 +2113,8 @@ fn test_continuous_future_subscription_walks_multiple_transitions(
         }
     };
 
-    fire_timers(&test_clock, 10);
-    fire_timers(&test_clock, 20);
+    fire_timers(&test_clock, 11);
+    fire_timers(&test_clock, 21);
 
     let kinds: Vec<&'static str> = recorder
         .borrow()
@@ -2287,6 +2287,239 @@ fn test_continuous_future_subscription_rejected_when_roller_missing(
         .filter(|name| name.starts_with("continuous-future-roll:"))
         .count();
     assert_eq!(roll_timers, 0);
+}
+
+#[rstest]
+#[case::bar("ES.GLBX-1-TICK-LAST-INTERNAL@1-MINUTE-EXTERNAL")]
+#[case::quote("ES.GLBX-1-TICK-BID-INTERNAL")]
+#[case::trade("ES.GLBX-1-TICK-LAST-INTERNAL")]
+fn test_continuous_future_subscription_gives_data_at_transition_to_pre_contract(
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    #[case] target: &str,
+    #[values(0, 10)] subscribe_ns: u64,
+    #[values(false, true)] data_before_timers: bool,
+) {
+    let _ = stub_msgbus;
+    let transition_ns = 10;
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let pre_id = add_es_contract(&cache, "ESH24.GLBX", "ESH24");
+    let post_id = add_es_contract(&cache, "ESM24.GLBX", "ESM24");
+    let (engine, clock, _recorder) =
+        register_continuous_future_subscription_engine(Rc::clone(&cache), subscribe_ns);
+    let target = BarType::from(target);
+    engine
+        .borrow_mut()
+        .execute(DataCommand::Subscribe(SubscribeCommand::Bars(
+            SubscribeBars::new(
+                target,
+                Some(client_id),
+                Some(Venue::from("GLBX")),
+                UUID4::new(),
+                UnixNanos::from(subscribe_ns),
+                None,
+                Some(continuous_future_transitions_params(
+                    transition_ns,
+                    pre_id,
+                    post_id,
+                )),
+            ),
+        )));
+
+    let send = |instrument_id: InstrumentId, price: &str, ts: u64| {
+        let data = if target.is_composite() {
+            let source = BarType::from(format!("{instrument_id}-1-MINUTE-LAST-EXTERNAL").as_str());
+            Data::Bar(make_bar(source, price, price, price, price, 1, ts))
+        } else if target.spec().price_type == PriceType::Bid {
+            Data::Quote(make_quote(instrument_id, price, price, ts))
+        } else {
+            Data::Trade(make_trade(instrument_id, price, 1, price, ts))
+        };
+        engine.borrow_mut().process_data(data);
+    };
+    let bar = |price: &str, ts: u64| make_bar(target.standard(), price, price, price, price, 1, ts);
+    let advance = |ts: u64| {
+        let events = clock.borrow_mut().advance_time(UnixNanos::from(ts), true);
+        clock.borrow().match_handlers(events)
+    };
+
+    let mut handlers = advance(transition_ns);
+    if !data_before_timers {
+        for handler in handlers.drain(..) {
+            handler.callback.call(handler.event);
+        }
+    }
+    send(pre_id, "100.00", transition_ns);
+    send(post_id, "200.00", transition_ns);
+
+    for handler in handlers {
+        handler.callback.call(handler.event);
+    }
+    let at_transition = cache.borrow().bars(&target.standard());
+
+    for handler in advance(transition_ns + 1) {
+        handler.callback.call(handler.event);
+    }
+    send(pre_id, "101.00", transition_ns + 1);
+    send(post_id, "110.00", transition_ns + 1);
+
+    assert_eq!(at_transition, Some(vec![bar("105.00", transition_ns)]));
+    assert_eq!(
+        cache.borrow().bars(&target.standard()),
+        Some(vec![
+            bar("110.00", transition_ns + 1),
+            bar("105.00", transition_ns),
+        ])
+    );
+}
+
+#[rstest]
+#[case::zero(0, 1)]
+#[case::positive(10, 11)]
+#[case::max(u64::MAX, u64::MAX)]
+fn test_continuous_future_subscription_rolls_after_transition(
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    #[case] transition_ns: u64,
+    #[case] roll_ns: u64,
+) {
+    let _ = stub_msgbus;
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let pre_id = add_es_contract(&cache, "ESH24.GLBX", "ESH24");
+    let post_id = add_es_contract(&cache, "ESM24.GLBX", "ESM24");
+    let (engine, clock, recorder) = register_continuous_future_subscription_engine(cache, 0);
+    let target = BarType::from("ES.GLBX-1-TICK-LAST-INTERNAL");
+    engine
+        .borrow_mut()
+        .execute(DataCommand::Subscribe(SubscribeCommand::Bars(
+            SubscribeBars::new(
+                target,
+                Some(client_id),
+                Some(Venue::from("GLBX")),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                Some(continuous_future_transitions_params(
+                    transition_ns,
+                    pre_id,
+                    post_id,
+                )),
+            ),
+        )));
+    let timer_name = format!("continuous-future-roll:{target}:0");
+    let scheduled_ns = clock.borrow().next_time_ns(&timer_name);
+
+    let events = clock
+        .borrow_mut()
+        .advance_time(UnixNanos::from(roll_ns), true);
+    let handlers = clock.borrow().match_handlers(events);
+    for handler in handlers {
+        handler.callback.call(handler.event);
+    }
+
+    assert_eq!(scheduled_ns, Some(UnixNanos::from(roll_ns)));
+    let sources: Vec<(bool, InstrumentId)> = recorder
+        .borrow()
+        .iter()
+        .map(|cmd| match cmd {
+            DataCommand::Subscribe(SubscribeCommand::Trades(cmd)) => {
+                (true, cmd.single_instrument_id().unwrap())
+            }
+            DataCommand::Unsubscribe(UnsubscribeCommand::Trades(cmd)) => {
+                (false, cmd.single_instrument_id().unwrap())
+            }
+            other => panic!("unexpected child command {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        sources,
+        vec![(true, pre_id), (false, pre_id), (true, post_id)]
+    );
+    assert!(clock.borrow().timer_names().is_empty());
+}
+
+#[rstest]
+#[case::ends_at_transition(10, 20, 0, 10, &[("ESH24.GLBX", 0, 10)])]
+#[case::starts_at_transition(10, 20, 10, 20, &[("ESH24.GLBX", 10, 10), ("ESM24.GLBX", 11, 20)])]
+#[case::spans_transition(10, 20, 0, 20, &[("ESH24.GLBX", 0, 10), ("ESM24.GLBX", 11, 20)])]
+#[case::zero_transition(0, 20, 0, 20, &[("ESH24.GLBX", 0, 0), ("ESM24.GLBX", 1, 20)])]
+#[case::max_transition(u64::MAX, 20, 0, 20, &[("ESH24.GLBX", 0, 20)])]
+fn test_continuous_future_request_splits_range_at_transition(
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    #[case] transition_ns: u64,
+    #[case] now_ns: u64,
+    #[case] start_ns: u64,
+    #[case] end_ns: u64,
+    #[case] expected: &[(&str, u64, u64)],
+) {
+    let _ = stub_msgbus;
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let pre_id = add_es_contract(&cache, "ESH24.GLBX", "ESH24");
+    let post_id = add_es_contract(&cache, "ESM24.GLBX", "ESM24");
+    let mut engine = DataEngine::new(data_engine_clock_at(now_ns), Rc::clone(&cache), None);
+    let recorder = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        Rc::new(RefCell::new(VirtualClock::new())),
+        cache,
+        client_id,
+        Venue::from("GLBX"),
+        None,
+        &recorder,
+        &mut engine,
+    );
+    let parent_id = UUID4::new();
+    let (handler, saver) = get_response_saving_handler::<BarsResponse>(None);
+    msgbus::register_response_handler(&parent_id, handler);
+    engine
+        .execute_request(RequestCommand::Bars(RequestBars::new(
+            BarType::from("ES.GLBX-2-TICK-LAST-INTERNAL"),
+            Some(UnixNanos::from(start_ns).to_datetime_utc()),
+            Some(UnixNanos::from(end_ns).to_datetime_utc()),
+            None,
+            Some(client_id),
+            parent_id,
+            UnixNanos::default(),
+            Some(continuous_future_transitions_params(
+                transition_ns,
+                pre_id,
+                post_id,
+            )),
+        )))
+        .unwrap();
+
+    let mut segments = Vec::new();
+
+    while saver.get_messages().is_empty() && segments.len() <= expected.len() {
+        let child = recorded_trades_request(&recorder, segments.len());
+        let instrument_id = child.single_instrument_id().unwrap();
+        let nanos = |datetime: Option<jiff::Timestamp>| {
+            u64::try_from(datetime.unwrap().as_nanosecond()).unwrap()
+        };
+        segments.push((
+            instrument_id.to_string(),
+            nanos(child.start),
+            nanos(child.end),
+        ));
+        engine.response(DataResponse::Trades(TradesResponse::new(
+            child.request_id,
+            client_id,
+            instrument_id,
+            Vec::new(),
+            None,
+            None,
+            UnixNanos::default(),
+            child.params,
+        )));
+    }
+
+    let expected: Vec<(String, u64, u64)> = expected
+        .iter()
+        .map(|&(instrument_id, start, end)| (instrument_id.to_string(), start, end))
+        .collect();
+    assert_eq!(segments, expected);
+    assert_eq!(recorder.borrow().len(), expected.len());
+    assert_eq!(saver.get_messages().len(), 1);
 }
 
 fn recorded_bars_request(recorder: &Rc<RefCell<Vec<DataCommand>>>, index: usize) -> RequestBars {
