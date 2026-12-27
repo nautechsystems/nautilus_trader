@@ -17,12 +17,7 @@
 
 mod reports;
 
-use std::{
-    collections::hash_map::Entry,
-    future::Future,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{collections::hash_map::Entry, future::Future, sync::Arc, time::Duration};
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
@@ -355,9 +350,156 @@ impl CoinbaseExecutionClient {
         Ok(())
     }
 
+    async fn connect_session(&mut self) -> anyhow::Result<()> {
+        let mut setup_guard = self.startup_guard();
+        self.prepare_task_groups().await?;
+
+        // If the underlying WS is still alive from a prior stop() that did not
+        // explicitly disconnect, tear it down before reconnecting. The
+        // in-handler signal path can race with the Disconnect command, leaving
+        // the inner connection_mode stale even after disconnect().await, so
+        // we rebuild the client outright to guarantee clean cmd_tx/out_rx
+        // pairs and a fresh signal.
+        if self.ws_user.is_active() || self.ws_user.is_reconnecting() {
+            log::debug!("Tearing down stale user WS before reconnect");
+            self.ws_user
+                .disconnect()
+                .await
+                .context("failed to close stale Coinbase user WebSocket")?;
+            let credential = CoinbaseCredential::resolve(
+                self.config
+                    .api_key
+                    .as_ref()
+                    .map(|value| value.expose_secret()),
+                self.config
+                    .api_secret
+                    .as_ref()
+                    .map(|value| value.expose_secret()),
+            )
+            .ok_or_else(|| anyhow::anyhow!("Coinbase credentials unavailable for WS reset"))?;
+            let replacement = CoinbaseWebSocketClient::with_credential(
+                &self.config.ws_url(),
+                credential,
+                self.config.transport_backend,
+                self.config
+                    .proxy_url
+                    .as_ref()
+                    .map(|value| value.expose_secret().to_owned()),
+            );
+            self.replace_user_websocket(replacement);
+            setup_guard.disarm();
+            setup_guard = self.startup_guard();
+        }
+
+        if self.core.instruments_initialized() {
+            // Instruments were loaded externally; still propagate the cached
+            // set to the WS client on reconnect scenarios.
+            let cached: Vec<InstrumentAny> =
+                self.instruments_cache.load().values().cloned().collect();
+
+            if !cached.is_empty() {
+                self.ws_user.initialize_instruments(cached).await;
+            }
+        } else {
+            self.load_instruments().await?;
+        }
+
+        if self.fills_start.is_none() {
+            let time = self.http_client.request_server_time().await?;
+            self.fills_start = Some(time.saturating_sub(DurationNanos::from_millis(1)));
+        }
+
+        self.ws_user.set_account_id(self.core.account_id).await;
+        self.ws_user.connect().await?;
+
+        // Subscribe to the user channel (product-agnostic). User channel with
+        // an empty product list returns events for all products.
+        self.ws_user
+            .subscribe(CoinbaseWsChannel::User, &[])
+            .await
+            .context("failed to subscribe to Coinbase user channel")?;
+
+        if self.is_margin() {
+            self.ws_user
+                .subscribe(CoinbaseWsChannel::FuturesBalanceSummary, &[])
+                .await
+                .context("failed to subscribe to Coinbase futures_balance_summary channel")?;
+        }
+
+        if let Some(rx) = self.ws_user.take_out_rx() {
+            let recovery = self.order_recovery();
+            let retry_interval = Duration::from_millis(self.config.retry_delay_max_ms.max(1));
+
+            let clock = self.clock;
+            let is_margin = self.is_margin();
+
+            self.session_tasks.spawn(async move {
+                recovery.run(rx, retry_interval, clock, is_margin).await;
+            })?;
+        }
+
+        let account_state = if self.is_margin() {
+            self.http_client
+                .request_cfm_account_state(self.core.account_id)
+                .await
+                .context("failed to request Coinbase CFM account state")?
+        } else {
+            self.http_client
+                .request_account_state(self.core.account_id)
+                .await
+                .context("failed to request Coinbase account state")?
+        };
+
+        if !account_state.balances.is_empty() {
+            log::debug!(
+                "Received account state with {} balance(s)",
+                account_state.balances.len()
+            );
+        }
+
+        self.emitter.send_account_state(account_state);
+
+        self.await_account_registered(ACCOUNT_REGISTERED_TIMEOUT_SECS)
+            .await?;
+
+        setup_guard.disarm();
+        Ok(())
+    }
+
+    async fn prepare_task_groups(&mut self) -> anyhow::Result<()> {
+        if !self.pending_tasks.is_open() {
+            self.await_pending_tasks().await?;
+            self.pending_tasks
+                .start_generation()
+                .map_err(|e| anyhow::anyhow!("Failed to start Coinbase task generation: {e}"))?;
+        }
+
+        if !self.session_tasks.is_open() || !self.session_tasks.is_empty() {
+            self.abort_session_tasks();
+            self.ws_user
+                .disconnect()
+                .await
+                .context("failed to close stale Coinbase user WebSocket")?;
+            self.await_session_tasks().await?;
+            self.session_tasks
+                .start_generation()
+                .map_err(|e| anyhow::anyhow!("Failed to start Coinbase session generation: {e}"))?;
+        }
+
+        Ok(())
+    }
+
+    fn startup_guard(&self) -> TaskGroupGuard<impl FnOnce() + use<>> {
+        let ws_user = self.ws_user.clone();
+        TaskGroupGuard::new(&[&self.session_tasks, &self.pending_tasks], move || {
+            ws_user.begin_shutdown();
+        })
+    }
+
     async fn teardown_partial_connect(&mut self) -> anyhow::Result<()> {
         self.abort_session_tasks();
         self.abort_pending_tasks();
+        drop(self.ws_user.take_out_rx());
 
         if let Err(e) = self.ws_user.disconnect().await {
             self.shutdown_errors.push(e.to_string());
@@ -438,7 +580,7 @@ impl CoinbaseExecutionClient {
             return Ok(());
         }
 
-        let start = Instant::now();
+        let start = tokio::time::Instant::now();
         let timeout = Duration::from_secs_f64(timeout_secs);
         let interval = Duration::from_millis(10);
 
@@ -585,150 +727,17 @@ impl ExecutionClient for CoinbaseExecutionClient {
             return Ok(());
         }
 
-        if !self.pending_tasks.is_open() {
-            self.await_pending_tasks().await?;
-            self.pending_tasks
-                .start_generation()
-                .map_err(|e| anyhow::anyhow!("Failed to start Coinbase task generation: {e}"))?;
-        }
-
-        if !self.session_tasks.is_open() || !self.session_tasks.is_empty() {
-            self.abort_session_tasks();
-            self.ws_user
-                .disconnect()
-                .await
-                .context("failed to close stale Coinbase user WebSocket")?;
-            self.await_session_tasks().await?;
-            self.session_tasks
-                .start_generation()
-                .map_err(|e| anyhow::anyhow!("Failed to start Coinbase session generation: {e}"))?;
-        }
-        let ws_user = self.ws_user.clone();
-        let setup_guard =
-            TaskGroupGuard::new(&[&self.session_tasks, &self.pending_tasks], move || {
-                ws_user.begin_shutdown();
-            });
-
-        // If the underlying WS is still alive from a prior stop() that did not
-        // explicitly disconnect, tear it down before reconnecting. The
-        // in-handler signal path can race with the Disconnect command, leaving
-        // the inner connection_mode stale even after disconnect().await, so
-        // we rebuild the client outright to guarantee clean cmd_tx/out_rx
-        // pairs and a fresh signal.
-        if self.ws_user.is_active() || self.ws_user.is_reconnecting() {
-            log::debug!("Tearing down stale user WS before reconnect");
-            self.ws_user
-                .disconnect()
-                .await
-                .context("failed to close stale Coinbase user WebSocket")?;
-            let credential = CoinbaseCredential::resolve(
-                self.config
-                    .api_key
-                    .as_ref()
-                    .map(|value| value.expose_secret()),
-                self.config
-                    .api_secret
-                    .as_ref()
-                    .map(|value| value.expose_secret()),
-            )
-            .ok_or_else(|| anyhow::anyhow!("Coinbase credentials unavailable for WS reset"))?;
-            let replacement = CoinbaseWebSocketClient::with_credential(
-                &self.config.ws_url(),
-                credential,
-                self.config.transport_backend,
-                self.config
-                    .proxy_url
-                    .as_ref()
-                    .map(|value| value.expose_secret().to_owned()),
-            );
-            self.replace_user_websocket(replacement);
-        }
-
-        if self.core.instruments_initialized() {
-            // Instruments were loaded externally; still propagate the cached
-            // set to the WS client on reconnect scenarios.
-            let cached: Vec<InstrumentAny> =
-                self.instruments_cache.load().values().cloned().collect();
-
-            if !cached.is_empty() {
-                self.ws_user.initialize_instruments(cached).await;
-            }
-        } else {
-            self.load_instruments().await?;
-        }
-
-        if self.fills_start.is_none() {
-            let time = self.http_client.request_server_time().await?;
-            self.fills_start = Some(time.saturating_sub(DurationNanos::from_millis(1)));
-        }
-
-        let session_result = async {
-            self.ws_user.set_account_id(self.core.account_id).await;
-            self.ws_user.connect().await?;
-
-            // Subscribe to the user channel (product-agnostic). User channel with
-            // an empty product list returns events for all products.
-            self.ws_user
-                .subscribe(CoinbaseWsChannel::User, &[])
-                .await
-                .context("failed to subscribe to Coinbase user channel")?;
-
-            if self.is_margin() {
-                self.ws_user
-                    .subscribe(CoinbaseWsChannel::FuturesBalanceSummary, &[])
-                    .await
-                    .context("failed to subscribe to Coinbase futures_balance_summary channel")?;
-            }
-
-            if let Some(rx) = self.ws_user.take_out_rx() {
-                let recovery = self.order_recovery();
-                let retry_interval = Duration::from_millis(self.config.retry_delay_max_ms.max(1));
-
-                let clock = self.clock;
-                let is_margin = self.is_margin();
-                self.session_tasks.spawn(async move {
-                    recovery.run(rx, retry_interval, clock, is_margin).await;
-                })?;
-            }
-
-            let account_state = if self.is_margin() {
-                self.http_client
-                    .request_cfm_account_state(self.core.account_id)
-                    .await
-                    .context("failed to request Coinbase CFM account state")?
-            } else {
-                self.http_client
-                    .request_account_state(self.core.account_id)
-                    .await
-                    .context("failed to request Coinbase account state")?
-            };
-
-            if !account_state.balances.is_empty() {
-                log::debug!(
-                    "Received account state with {} balance(s)",
-                    account_state.balances.len()
-                );
-            }
-            self.emitter.send_account_state(account_state);
-
-            self.await_account_registered(ACCOUNT_REGISTERED_TIMEOUT_SECS)
-                .await?;
-
-            Ok::<(), anyhow::Error>(())
-        }
-        .await;
-
-        if let Err(e) = session_result {
+        if let Err(e) = self.connect_session().await {
             if let Err(teardown_error) = self.teardown_partial_connect().await {
-                return Err(e.context(format!(
-                    "Coinbase execution startup teardown failed: {teardown_error}"
-                )));
+                let context = format!(
+                    "Coinbase execution startup failed: {e}. Teardown failed: {teardown_error}"
+                );
+                return Err(e.context(context));
             }
             return Err(e);
         }
 
         self.core.set_session_established();
-        setup_guard.disarm();
         log::info!("Connected: client_id={}", self.core.client_id);
         Ok(())
     }
@@ -2365,15 +2374,25 @@ mod tests {
     use std::{
         cell::RefCell,
         rc::Rc,
-        sync::atomic::{AtomicUsize, Ordering},
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
-    use axum::{Json, Router, http::StatusCode, routing::get};
+    use axum::{
+        Json, Router,
+        extract::{
+            State,
+            ws::{Message, WebSocket, WebSocketUpgrade},
+        },
+        http::StatusCode,
+        response::{IntoResponse, Response},
+        routing::get,
+    };
     use nautilus_common::{
         cache::Cache,
         enums::Environment,
         messages::{ExecutionEvent, ExecutionReport},
         msgbus::{publish_instrument, switchboard::get_instrument_topic},
+        testing::wait_until_async,
     };
     use nautilus_live::{
         manager::{ExecutionManager, ExecutionManagerConfig},
@@ -2391,6 +2410,7 @@ mod tests {
         orders::OrderTestBuilder,
         types::{Currency, Money, Quantity},
     };
+    use nautilus_network::websocket::TransportBackend;
     use rstest::rstest;
     use ustr::Ustr;
 
@@ -2422,6 +2442,417 @@ mod tests {
             None,
             cache,
         )
+    }
+
+    #[rstest]
+    #[case::products(BootstrapFailure::Products, "Failed to load Coinbase SPOT products")]
+    #[case::server_time(BootstrapFailure::ServerTime, "server time response is missing iso")]
+    #[case::websocket(
+        BootstrapFailure::WebSocket,
+        "WebSocket upgrade rejected with status 400"
+    )]
+    #[case::subscription(BootstrapFailure::Subscription, "Credentials required for user")]
+    #[case::account_state(
+        BootstrapFailure::AccountState,
+        "failed to request Coinbase account state"
+    )]
+    #[case::account_registration(
+        BootstrapFailure::AccountRegistration,
+        "Timeout waiting for account COINBASE-001 to be registered after 30s"
+    )]
+    #[tokio::test]
+    async fn test_failed_bootstrap_cleans_up_and_retries(
+        #[case] failure: BootstrapFailure,
+        #[case] expected_error: &str,
+    ) {
+        let mut fixture = BootstrapSpec::new(failure).await;
+        let account_id = fixture.client.account_id();
+        let failed_pending = fixture.client.pending_tasks.spawner().unwrap();
+        let failed_session = fixture.client.session_tasks.spawner().unwrap();
+
+        let authenticated_ws = (failure == BootstrapFailure::Subscription).then(|| {
+            let ws = CoinbaseWebSocketClient::new(
+                &fixture.client.config.ws_url(),
+                fixture.client.config.transport_backend,
+                None,
+            );
+
+            std::mem::replace(&mut fixture.client.ws_user, ws)
+        });
+
+        if matches!(
+            failure,
+            BootstrapFailure::Products | BootstrapFailure::ServerTime
+        ) {
+            fixture.query_account();
+            wait_bootstrap_signal(&fixture.state.account_requested).await;
+            assert!(!fixture.client.pending_tasks.is_empty());
+        }
+
+        let result = if failure == BootstrapFailure::AccountRegistration {
+            let (result, account) = tokio::join!(fixture.client.connect(), async {
+                let account = receive_bootstrap_account(&mut fixture.events).await;
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs_f64(ACCOUNT_REGISTERED_TIMEOUT_SECS))
+                    .await;
+                tokio::time::resume();
+                account
+            });
+            assert_eq!(account.account_id, account_id);
+            result
+        } else {
+            fixture.client.connect().await
+        };
+
+        let error = result.unwrap_err();
+        assert!(
+            error
+                .chain()
+                .any(|cause| cause.to_string() == expected_error),
+            "{error:#}"
+        );
+        assert_bootstrap_stopped(&mut fixture.client);
+
+        if matches!(
+            failure,
+            BootstrapFailure::Subscription
+                | BootstrapFailure::AccountState
+                | BootstrapFailure::AccountRegistration
+        ) {
+            wait_bootstrap_signal(&fixture.state.socket_closed).await;
+        }
+
+        assert!(matches!(
+            fixture.events.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+
+        fixture.state.failing.store(false, Ordering::Relaxed);
+        fixture.state.release_account.notify_one();
+
+        if let Some(ws) = authenticated_ws {
+            fixture.client.replace_user_websocket(ws);
+        }
+
+        let (result, account) = tokio::join!(fixture.client.connect(), async {
+            let account = receive_bootstrap_account(&mut fixture.events).await;
+            fixture
+                .cache
+                .borrow_mut()
+                .add_account(AccountAny::Cash(CashAccount::new(
+                    account.clone(),
+                    true,
+                    false,
+                )))
+                .unwrap();
+            account
+        });
+        result.unwrap();
+        wait_bootstrap_signal(&fixture.state.user_subscribed).await;
+        assert_eq!(account.account_id, account_id);
+        assert_eq!(fixture.client.get_account().unwrap().id(), account_id);
+        assert!(fixture.client.is_connected());
+        assert!(fixture.client.ws_user.is_active());
+        assert!(fixture.client.session_tasks.is_open());
+        assert!(!fixture.client.session_tasks.is_empty());
+        assert!(fixture.client.pending_tasks.is_open());
+        assert!(failed_pending.spawn(async {}).is_err());
+        assert!(failed_session.spawn(async {}).is_err());
+
+        fixture.query_account();
+        let queried = receive_bootstrap_account(&mut fixture.events).await;
+        assert_eq!(queried.account_id, account_id);
+        let mut queried_balances = queried.balances;
+        let mut bootstrap_balances = account.balances;
+        queried_balances.sort_unstable_by_key(|balance| balance.currency.code);
+        bootstrap_balances.sort_unstable_by_key(|balance| balance.currency.code);
+        assert_eq!(queried_balances, bootstrap_balances);
+        fixture.client.connect().await.unwrap();
+        fixture.client.disconnect().await.unwrap();
+        assert_bootstrap_stopped(&mut fixture.client);
+        wait_bootstrap_signal(&fixture.state.socket_closed).await;
+        fixture.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_failed_bootstrap_preserves_teardown_error() {
+        let mut fixture = BootstrapSpec::new(BootstrapFailure::Products).await;
+        fixture.fail_account_task().await;
+
+        let error = fixture.client.connect().await.unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("Failed to load Coinbase SPOT products")
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("Failed to terminate Coinbase execution tasks")
+        );
+        assert!(error.to_string().contains("account task failed"));
+        assert_eq!(
+            error.chain().nth(1).unwrap().to_string(),
+            "Failed to load Coinbase SPOT products"
+        );
+        assert_bootstrap_stopped(&mut fixture.client);
+        fixture.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_failed_bootstrap_task_preparation_drains_session() {
+        let mut fixture = BootstrapSpec::new(BootstrapFailure::Products).await;
+        fixture.fail_account_task().await;
+        fixture.client.abort_pending_tasks();
+        let consumer = fixture
+            .client
+            .session_tasks
+            .spawn_named("private consumer", std::future::pending())
+            .unwrap();
+        assert!(consumer.is_active());
+
+        let error = fixture.client.connect().await.unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .starts_with("Failed to terminate Coinbase execution tasks:")
+        );
+        assert!(error.to_string().contains("account task failed"));
+        assert!(consumer.is_finished());
+        assert_bootstrap_stopped(&mut fixture.client);
+        fixture.stop().await;
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BootstrapFailure {
+        Products,
+        ServerTime,
+        WebSocket,
+        Subscription,
+        AccountState,
+        AccountRegistration,
+    }
+
+    struct BootstrapServer {
+        failure: BootstrapFailure,
+        failing: AtomicBool,
+        account_requested: tokio::sync::Notify,
+        release_account: tokio::sync::Notify,
+        user_subscribed: tokio::sync::Notify,
+        socket_closed: tokio::sync::Notify,
+    }
+
+    impl BootstrapServer {
+        fn fails(&self, failure: BootstrapFailure) -> bool {
+            self.failure == failure && self.failing.load(Ordering::Relaxed)
+        }
+
+        async fn products(
+            State(state): State<Arc<Self>>,
+        ) -> Result<Json<serde_json::Value>, StatusCode> {
+            if state.fails(BootstrapFailure::Products) {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+
+            Ok(Json(
+                serde_json::from_str(include_str!("../test_data/http_products.json")).unwrap(),
+            ))
+        }
+
+        async fn server_time(State(state): State<Arc<Self>>) -> Json<serde_json::Value> {
+            if state.fails(BootstrapFailure::ServerTime) {
+                return Json(serde_json::json!({}));
+            }
+
+            Json(serde_json::json!({"iso": "2024-01-02T03:04:05.123Z"}))
+        }
+
+        async fn accounts(
+            State(state): State<Arc<Self>>,
+        ) -> Result<Json<serde_json::Value>, StatusCode> {
+            if state.fails(BootstrapFailure::Products) || state.fails(BootstrapFailure::ServerTime)
+            {
+                state.account_requested.notify_one();
+                state.release_account.notified().await;
+            }
+
+            if state.fails(BootstrapFailure::AccountState) {
+                state.user_subscribed.notified().await;
+                return Err(StatusCode::BAD_REQUEST);
+            }
+
+            if state.fails(BootstrapFailure::AccountRegistration) {
+                state.user_subscribed.notified().await;
+            }
+
+            Ok(Json(
+                serde_json::from_str(include_str!("../test_data/http_accounts.json")).unwrap(),
+            ))
+        }
+
+        async fn upgrade(State(state): State<Arc<Self>>, upgrade: WebSocketUpgrade) -> Response {
+            if state.fails(BootstrapFailure::WebSocket) {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+
+            upgrade.on_upgrade(|socket| state.run_socket(socket))
+        }
+
+        async fn run_socket(self: Arc<Self>, mut socket: WebSocket) {
+            let mut subscribed = false;
+
+            while let Some(Ok(message)) = socket.recv().await {
+                if let Message::Text(text) = message {
+                    let payload: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    if payload["channel"] == "user" && !subscribed {
+                        assert_eq!(payload["type"], "subscribe");
+                        assert!(payload["jwt"].as_str().is_some_and(|jwt| !jwt.is_empty()));
+                        subscribed = true;
+                        self.user_subscribed.notify_one();
+                    }
+                }
+            }
+
+            self.socket_closed.notify_one();
+        }
+    }
+
+    struct BootstrapSpec {
+        client: CoinbaseExecutionClient,
+        cache: Rc<RefCell<Cache>>,
+        events: tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+        state: Arc<BootstrapServer>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl BootstrapSpec {
+        async fn new(failure: BootstrapFailure) -> Self {
+            let state = Arc::new(BootstrapServer {
+                failure,
+                failing: AtomicBool::new(true),
+                account_requested: tokio::sync::Notify::new(),
+                release_account: tokio::sync::Notify::new(),
+                user_subscribed: tokio::sync::Notify::new(),
+                socket_closed: tokio::sync::Notify::new(),
+            });
+
+            let router = Router::new()
+                .route(
+                    "/api/v3/brokerage/market/products",
+                    get(BootstrapServer::products),
+                )
+                .route("/api/v3/brokerage/time", get(BootstrapServer::server_time))
+                .route("/api/v3/brokerage/accounts", get(BootstrapServer::accounts))
+                .route("/ws", get(BootstrapServer::upgrade))
+                .with_state(Arc::clone(&state));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let key = aws_lc_rs::signature::EcdsaKeyPair::generate_pkcs8(
+                &aws_lc_rs::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+                &aws_lc_rs::rand::SystemRandom::new(),
+            )
+            .unwrap();
+
+            let config = CoinbaseExecutionClientConfig {
+                api_key: Some("test-key".into()),
+                api_secret: Some(
+                    pem::encode(&pem::Pem::new("PRIVATE KEY", key.as_ref().to_vec())).into(),
+                ),
+                base_url_rest: Some(format!("http://{addr}")),
+                base_url_ws: Some(format!("ws://{addr}/ws")),
+                max_retries: 0,
+                transport_backend: TransportBackend::Tungstenite,
+                ..Default::default()
+            };
+
+            let cache = Rc::new(RefCell::new(Cache::default()));
+
+            let core = ExecutionClientCore::new(
+                TraderId::from("TRADER-001"),
+                *COINBASE_CLIENT_ID,
+                *COINBASE_VENUE,
+                OmsType::Netting,
+                config.account_id,
+                config.account_type,
+                None,
+                Rc::clone(&cache),
+            );
+
+            let mut client = CoinbaseExecutionClient::new(core, config).unwrap();
+            let (emitter, events) = make_emitter();
+            client.emitter = emitter;
+
+            Self {
+                client,
+                cache,
+                events,
+                state,
+                server,
+            }
+        }
+
+        async fn fail_account_task(&self) {
+            let task = self
+                .client
+                .pending_tasks
+                .spawn_named("account task", async { panic!("account task failed") })
+                .unwrap();
+            wait_until_async(|| async { task.is_finished() }, Duration::from_secs(5)).await;
+        }
+
+        async fn stop(self) {
+            self.server.abort();
+            assert!(self.server.await.unwrap_err().is_cancelled());
+        }
+
+        fn query_account(&self) {
+            self.client
+                .query_account(QueryAccount::new(
+                    self.client.core.trader_id,
+                    Some(self.client.core.client_id),
+                    self.client.core.account_id,
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    None,
+                    None,
+                ))
+                .unwrap();
+        }
+    }
+
+    async fn receive_bootstrap_account(
+        events: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    ) -> AccountState {
+        let Some(ExecutionEvent::Account(account)) =
+            tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected an account state");
+        };
+
+        account
+    }
+
+    async fn wait_bootstrap_signal(signal: &tokio::sync::Notify) {
+        tokio::time::timeout(Duration::from_secs(5), signal.notified())
+            .await
+            .unwrap();
+    }
+
+    fn assert_bootstrap_stopped(client: &mut CoinbaseExecutionClient) {
+        assert!(!client.is_connected());
+        assert!(!client.ws_user.is_active());
+        assert!(!client.ws_user.is_reconnecting());
+        assert!(client.ws_user.take_out_rx().is_none());
+        assert!(!client.session_tasks.is_open());
+        assert!(client.session_tasks.is_empty());
+        assert!(!client.pending_tasks.is_open());
+        assert!(client.pending_tasks.is_empty());
     }
 
     #[rstest]
