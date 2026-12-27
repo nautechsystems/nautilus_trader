@@ -1437,7 +1437,7 @@ impl OKXDataClient {
                 })
                 .context("failed to register OKX public WebSocket stream task")?;
 
-            for inst_type in &instrument_types {
+            for inst_type in instrument_types {
                 ws.subscribe_instruments(*inst_type)
                     .await
                     .with_context(|| {
@@ -1856,24 +1856,23 @@ fn contract_filter_with_config(config: &OKXDataClientConfig, instrument: &Instru
     contract_filter_with_config_types(config.contract_types.as_ref(), instrument)
 }
 
-/// Returns `true` when a venue definition belongs to the configured scope:
-/// the contract type filter, plus configured families for derivative types.
-/// The instruments channel pushes the whole type, so updates outside the
-/// configured families must not enter the cache or publish downstream.
+// A single-symbol subscription can open an instruments channel for an entire
+// type. Use the wire type because SPOT and MARGIN share symbol formats.
 fn definition_in_scope(
     config: &OKXDataClientConfig,
     okx_inst: &OKXInstrument,
     instrument: &InstrumentAny,
 ) -> bool {
-    contract_filter_with_config(config, instrument)
+    configured_instrument_types(config).contains(&okx_inst.inst_type)
+        && contract_filter_with_config(config, instrument)
         && instrument_family_in_scope(okx_inst, config.instrument_families.as_deref())
 }
 
-fn configured_instrument_types(config: &OKXDataClientConfig) -> Vec<OKXInstrumentType> {
+fn configured_instrument_types(config: &OKXDataClientConfig) -> &[OKXInstrumentType] {
     if config.instrument_types.is_empty() {
-        vec![OKXInstrumentType::Spot]
+        &[OKXInstrumentType::Spot]
     } else {
-        config.instrument_types.clone()
+        &config.instrument_types
     }
 }
 
@@ -1889,7 +1888,7 @@ async fn fetch_configured_instruments(
     let instrument_types = configured_instrument_types(config);
     let mut all_instruments = Vec::new();
 
-    for inst_type in &instrument_types {
+    for inst_type in instrument_types {
         let Some(families) = resolve_instrument_families(&config.instrument_families, *inst_type)
         else {
             continue;
@@ -2678,7 +2677,7 @@ impl DataClient for OKXDataClient {
         let start_nanos = datetime_to_unix_nanos(start);
         let end_nanos = datetime_to_unix_nanos(end);
         let publish = request.start.is_none() && request.end.is_none();
-        let instrument_types = configured_instrument_types(&self.config);
+        let instrument_types = configured_instrument_types(&self.config).to_vec();
         let contract_types = self.config.contract_types.clone();
         let instrument_families = self.config.instrument_families.clone();
         let load_spreads = self.config.load_spreads;
@@ -2845,7 +2844,7 @@ impl DataClient for OKXDataClient {
         let start_nanos = datetime_to_unix_nanos(start);
         let end_nanos = datetime_to_unix_nanos(end);
         let publish = request.start.is_none() && request.end.is_none();
-        let instrument_types = configured_instrument_types(&self.config);
+        let instrument_types = configured_instrument_types(&self.config).to_vec();
         let contract_types = self.config.contract_types.clone();
         let instrument_families = self.config.instrument_families.clone();
         let load_spreads = self.config.load_spreads;
@@ -4172,12 +4171,15 @@ mod tests {
         let http = offline_http_client();
         let ws_public = offline_ws_client();
         let ws_business = offline_ws_client();
+        let config = OKXDataClientConfig::builder()
+            .instrument_types(vec![OKXInstrumentType::Swap])
+            .build();
 
         handle_instruments_message(
             &sender.into(),
             &instruments_by_symbol,
             &http,
-            &OKXDataClientConfig::default(),
+            &config,
             Some(&ws_public),
             Some(&ws_business),
             ws_instruments_message(swap_definition("0.1")),
@@ -4576,13 +4578,16 @@ mod tests {
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let instruments_by_symbol = Arc::new(AtomicMap::new());
         let http = offline_http_client();
+        let config = OKXDataClientConfig::builder()
+            .instrument_types(vec![OKXInstrumentType::Swap])
+            .build();
 
         for _ in 0..2 {
             handle_instruments_message(
                 &sender.clone().into(),
                 &instruments_by_symbol,
                 &http,
-                &OKXDataClientConfig::default(),
+                &config,
                 None,
                 None,
                 ws_instruments_message(swap_definition("0.1")),
@@ -4622,12 +4627,15 @@ mod tests {
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let instruments_by_symbol = Arc::new(AtomicMap::new());
         let http = offline_http_client();
+        let config = OKXDataClientConfig::builder()
+            .instrument_types(vec![OKXInstrumentType::Swap])
+            .build();
 
         handle_instruments_message(
             &sender.clone().into(),
             &instruments_by_symbol,
             &http,
-            &OKXDataClientConfig::default(),
+            &config,
             None,
             None,
             ws_instruments_message(swap_definition("0.1")),
@@ -4636,7 +4644,7 @@ mod tests {
             &sender.into(),
             &instruments_by_symbol,
             &http,
-            &OKXDataClientConfig::default(),
+            &config,
             None,
             None,
             ws_instruments_message(swap_definition("0.5")),
@@ -4685,6 +4693,9 @@ mod tests {
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let instruments_by_symbol = Arc::new(AtomicMap::new());
         let http = offline_http_client();
+        let config = OKXDataClientConfig::builder()
+            .instrument_types(vec![OKXInstrumentType::Swap])
+            .build();
         let mut definition = swap_definition("0.1");
         definition["uly"] = json!("");
 
@@ -4692,7 +4703,7 @@ mod tests {
             &sender.into(),
             &instruments_by_symbol,
             &http,
-            &OKXDataClientConfig::default(),
+            &config,
             None,
             None,
             ws_instruments_message(definition),
@@ -4719,29 +4730,111 @@ mod tests {
     }
 
     #[rstest]
-    fn ws_instruments_batch_publishes_each_valid_definition() {
+    #[case::empty(vec![], false)]
+    #[case::spot(vec![OKXInstrumentType::Spot], false)]
+    #[case::swap(vec![OKXInstrumentType::Swap], true)]
+    #[case::mixed(vec![OKXInstrumentType::Spot, OKXInstrumentType::Swap], true)]
+    fn ws_instruments_batch_respects_instrument_types(
+        #[case] instrument_types: Vec<OKXInstrumentType>,
+        #[case] accepts_swap: bool,
+    ) {
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let instruments_by_symbol = Arc::new(AtomicMap::new());
         let http = offline_http_client();
-        let mut eth_definition = swap_definition("0.01");
-        eth_definition["instId"] = json!("ETH-USDT-SWAP");
-        eth_definition["instFamily"] = json!("ETH-USDT");
-        eth_definition["uly"] = json!("ETH-USDT");
-        let batch = OKXWsMessage::Instruments(vec![
-            serde_json::from_value(swap_definition("0.1")).expect("valid OKXInstrument"),
-            serde_json::from_value(eth_definition).expect("valid OKXInstrument"),
-        ]);
+        let ws_public = offline_ws_client();
+        let ws_business = offline_ws_client();
+        let config = OKXDataClientConfig::builder()
+            .instrument_types(instrument_types)
+            .build();
+        let definitions = test_payload("http_get_instruments_swap.json");
+        let batch = [2, 1]
+            .into_iter()
+            .map(|index| serde_json::from_value(definitions["data"][index].clone()).unwrap())
+            .collect();
 
         handle_instruments_message(
             &sender.into(),
             &instruments_by_symbol,
             &http,
-            &OKXDataClientConfig::default(),
-            None,
-            None,
-            batch,
+            &config,
+            Some(&ws_public),
+            Some(&ws_business),
+            OKXWsMessage::Instruments(batch),
         );
 
+        let mut published = Vec::new();
+        let mut statuses = Vec::new();
+
+        let expected_ids = [
+            InstrumentId::from("BTC-USDT-SWAP.OKX"),
+            InstrumentId::from("ETH-USDT-SWAP.OKX"),
+        ];
+
+        let expected_definitions = if accepts_swap { &expected_ids[..] } else { &[] };
+
+        while let Ok(event) = receiver.try_recv() {
+            match event {
+                DataEvent::Data(Data::Instrument(instrument)) => published.push(instrument.id()),
+                DataEvent::Data(Data::InstrumentStatus(status)) => {
+                    statuses.push((status.instrument_id, status.action));
+                }
+                other => panic!("Unexpected event {other:?}"),
+            }
+        }
+
+        let public_cache = ws_public.instruments_snapshot();
+        let business_cache = ws_business.instruments_snapshot();
+        let cached = instruments_by_symbol.load();
+
+        assert_eq!(published, expected_definitions);
+        assert_eq!(
+            statuses,
+            expected_ids.map(|id| (id, MarketStatusAction::Trading)),
+        );
+
+        for id in expected_ids {
+            let symbol = id.symbol.inner();
+            let expected = accepts_swap.then_some(id);
+            assert_eq!(cached.get(&symbol).map(Instrument::id), expected);
+            assert_eq!(http.get_instrument(&symbol).map(|i| i.id()), expected);
+            assert_eq!(public_cache.get(&symbol).map(Instrument::id), expected);
+            assert_eq!(business_cache.get(&symbol).map(Instrument::id), expected);
+        }
+    }
+
+    #[rstest]
+    #[case::default_spot(vec![], OKXInstrumentType::Spot, true)]
+    #[case::default_margin(vec![], OKXInstrumentType::Margin, false)]
+    #[case::mixed(vec![OKXInstrumentType::Spot, OKXInstrumentType::Swap], OKXInstrumentType::Spot, true)]
+    #[case::spot_only(vec![OKXInstrumentType::Spot], OKXInstrumentType::Margin, false)]
+    #[case::margin_only(vec![OKXInstrumentType::Margin], OKXInstrumentType::Spot, false)]
+    #[case::margin_allowed(vec![OKXInstrumentType::Margin], OKXInstrumentType::Margin, true)]
+    fn ws_instruments_distinguishes_spot_and_margin(
+        #[case] instrument_types: Vec<OKXInstrumentType>,
+        #[case] wire_type: OKXInstrumentType,
+        #[case] accepts: bool,
+    ) {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let instruments_by_symbol = Arc::new(AtomicMap::new());
+        let http = offline_http_client();
+        let config = OKXDataClientConfig::builder()
+            .instrument_types(instrument_types)
+            .build();
+        let definition = test_payload("http_get_instruments_margin.json")["data"][0].clone();
+        let mut row: OKXInstrument = serde_json::from_value(definition).unwrap();
+        row.inst_type = wire_type;
+
+        handle_instruments_message(
+            &sender.into(),
+            &instruments_by_symbol,
+            &http,
+            &config,
+            None,
+            None,
+            OKXWsMessage::Instruments(vec![row]),
+        );
+
+        let id = InstrumentId::from("BTC-USDT.OKX");
         let mut published = Vec::new();
         let mut statuses = Vec::new();
 
@@ -4749,29 +4842,21 @@ mod tests {
             match event {
                 DataEvent::Data(Data::Instrument(instrument)) => published.push(instrument.id()),
                 DataEvent::Data(Data::InstrumentStatus(status)) => {
-                    statuses.push(status.instrument_id);
+                    statuses.push((status.instrument_id, status.action));
                 }
                 other => panic!("Unexpected event {other:?}"),
             }
         }
 
+        let expected = accepts.then_some(id);
+        assert_eq!(published.as_slice(), expected.as_slice());
+        assert_eq!(statuses, [(id, MarketStatusAction::Trading)]);
         assert_eq!(
-            published,
-            vec![
-                InstrumentId::from("BTC-USDT-SWAP.OKX"),
-                InstrumentId::from("ETH-USDT-SWAP.OKX")
-            ],
-            "every valid batch item must publish its definition"
+            instruments_by_symbol
+                .get_cloned(&id.symbol.inner())
+                .map(|i| i.id()),
+            expected,
         );
-        assert_eq!(
-            statuses,
-            vec![
-                InstrumentId::from("BTC-USDT-SWAP.OKX"),
-                InstrumentId::from("ETH-USDT-SWAP.OKX")
-            ],
-            "every batch item must keep its status event"
-        );
-        assert_eq!(instruments_by_symbol.load().len(), 2);
     }
 
     #[rstest]
@@ -4780,6 +4865,7 @@ mod tests {
         let instruments_by_symbol = Arc::new(AtomicMap::new());
         let http = offline_http_client();
         let config = OKXDataClientConfig::builder()
+            .instrument_types(vec![OKXInstrumentType::Swap])
             .contract_types(vec![OKXContractType::Inverse])
             .build();
 
@@ -5039,7 +5125,7 @@ mod tests {
             &sender.clone().into(),
             &instruments_by_symbol,
             &http,
-            &OKXDataClientConfig::default(),
+            &config,
             None,
             None,
             ws_instruments_message(rest_item),
