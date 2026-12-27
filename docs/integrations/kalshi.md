@@ -868,10 +868,8 @@ managing an uncertain modification or cancellation again.
   and obtain order and fill state from private streams and REST reports, not response quantities.
 - **Definitive outcomes**: A proven local failure before transmission or definitive venue rejection
   emits the matching rejection or denial and releases its hold unless private evidence already
-  establishes a venue order. A write response establishes a venue rejection only when its error is
-  explicitly classified. An in-scope private `PostOnlyCrossCancel` update can also reject a matching
-  post-only create when its identity and terms agree and there is no conflicting execution evidence.
-  This update requires no REST order row. A post-only crossing rejection sets `due_post_only=true`.
+  establishes a venue order. Only explicitly classified venue errors count as definitive; other
+  errors remain ambiguous. A post-only crossing rejection sets `due_post_only=true`.
 - **Local unsent changes**: Proven unsent modifications and cancellations emit `OrderModifyDenied`
   or `OrderCancelDenied` with reason `VALIDATION_FAILED: <detail>` and the command ID in
   `causation_id`.
@@ -1034,15 +1032,19 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
   new private evidence or a balance change between the two balance reads turns a missing-context
   error into a retry instead of a startup failure.
 - **Incomplete passes**: Each pass applies the order, fill, and position evidence that REST reports,
-  even when REST does not cover every received notice yet. Readiness returns only after a pass
-  whose REST evidence covers every notice. Conflicting order terms remain pending across retries
-  until REST covers them.
-- **Continuous order flow**: When REST covers every notice received before a pass started its REST
-  reads, the pass clears those notices and advances its history window. Later notices that REST
-  does not show yet wait for the next pass. The window stays bounded while a strategy submits and
-  cancels without pause, but readiness still needs a pass that covers every notice.
-- **Pending settlement**: Recovery settles a market only after REST covers every notice received
-  for that market. A notice without market identity holds settlement for every market. This
+  even when some notices still await coverage. Readiness returns only after a pass covers every
+  notice. Conflicting order terms remain pending across retries until REST covers them.
+- **Post-only crosses**: When Create Order confirms a post-only cross, the adapter emits one
+  `OrderRejected` with `due_post_only=true` and releases the order's hold. The rejection covers a
+  matching `PostOnlyCrossCancel` notice even if it arrived first and REST omits the order. The
+  notice alone cannot reject the create. All other order, fill, and position evidence still
+  requires normal coverage.
+- **Continuous order flow**: When a pass covers every notice received before it started its REST
+  reads, it clears those notices and advances its history window. Later notices that still lack
+  coverage wait for the next pass. The window stays bounded while a strategy submits and cancels
+  without pause, but readiness still needs a pass that covers every notice.
+- **Pending settlement**: Recovery settles a market only after covering all remaining notices for
+  that market. A notice without market identity holds settlement for every market. This
   prevents settlement from fixing the market's exposure before REST shows a notified fill, which
   would trigger an [irreversible block](#irreversible-blocks).
 - **Held cancellations**: A canceled order stays open until REST shows the fills that its own order
@@ -1173,7 +1175,7 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
 | Order `ts_accepted`, `ts_last`                             | REST creation/update times or WebSocket `created_ts_ms`/`last_updated_ts_ms`.                                                                  |
 | Order `avg_px`                                             | Absent from adapter order reports.                                                                                                             |
 | Order `post_only`, `reduce_only`                           | Cached instructions; private recovery defaults both to false when unavailable.                                                                 |
-| Order `cancel_reason`                                      | Absent; the adapter does not map WebSocket `last_update_reason`.                                                                               |
+| Order `cancel_reason`                                      | Absent. The adapter does not copy `last_update_reason` into `cancel_reason`.                                                                   |
 | Order contingency, trigger, display, and activation fields | Absent from the supported order slice.                                                                                                         |
 | Order `order_list_id`                                      | Retained local independent-list identity, not venue contingency.                                                                               |
 | Fill `trade_id`, `last_qty`, `last_px`, `order_side`       | REST `fill_id` or equivalent `trade_id`, count, YES price, and canonical direction.                                                            |
