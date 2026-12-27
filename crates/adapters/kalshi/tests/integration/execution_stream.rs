@@ -11674,6 +11674,262 @@ async fn native_batch_list_correlates_each_child_and_recovers(
     .unwrap();
 }
 
+#[rstest]
+#[case::http_then_ws(false)]
+#[case::ws_then_http(true)]
+#[tokio::test]
+async fn native_batch_list_post_only_cross_recovers_without_order_row(#[case] ws_first: bool) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let peer = Peer::with_timeout(None, 15).await;
+        peer.balance.lock().unwrap()["balance_dollars"] = "10.0001".into();
+        *peer.batches.mode.lock().unwrap() = "reject-details".into();
+        let (harness, mut output, _data) = native_consumer(&peer).await;
+        let connected = || {
+            harness
+                .exec_engine()
+                .borrow()
+                .get_client(&harness.client_id())
+                .unwrap()
+                .is_connected()
+        };
+        let account = || {
+            harness
+                .cache()
+                .borrow()
+                .account(&harness.account_id())
+                .unwrap()
+                .last_event()
+                .unwrap()
+        };
+        let check_balance = |locked, free| {
+            let balance = native_balance(&harness);
+            assert_eq!(balance.total.as_decimal(), dec("10.0001"));
+            assert_eq!(balance.locked.as_decimal(), dec(locked));
+            assert_eq!(balance.free.as_decimal(), dec(free));
+        };
+        assert!(connected());
+
+        let cutoff = peer.cutoff_read.notified();
+        peer.cutoff_gate
+            .forget_permits(peer.cutoff_gate.available_permits());
+        native_refresh(&harness);
+        cutoff.await;
+        let mut events = native_dispatch(std::iter::from_fn(|| output.try_recv().ok()));
+
+        let orders: Vec<_> = ["0.10", "0.20", "0.30"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, quantity)| {
+                native_order_builder(&harness, &format!("list-{i}"), OrderSide::Buy)
+                    .quantity(Quantity::from(quantity))
+                    .time_in_force(TimeInForce::Gtc)
+                    .post_only(true)
+                    .build()
+            })
+            .collect();
+        let cross = orders[1].client_order_id();
+        let siblings_accepted = || {
+            [0, 2].into_iter().all(|i| {
+                native_status(&harness, orders[i].client_order_id()) == OrderStatus::Accepted
+            })
+        };
+        let check_rejection = || {
+            let cache = harness.cache().borrow();
+            let order = cache.order(&cross).unwrap();
+            assert_eq!(order.status(), OrderStatus::Rejected);
+            assert_eq!(order.venue_order_id(), None);
+            let OrderEventAny::Rejected(rejection) = order.last_event() else {
+                panic!("Expected HTTP rejection for {cross}");
+            };
+            assert_eq!(rejection.client_order_id, cross);
+            assert_eq!(rejection.instrument_id, orders[1].instrument_id());
+            assert_eq!(rejection.account_id, harness.account_id());
+            assert_eq!(rejection.reason.as_str(), "Post-only order would cross");
+            assert!(rejection.due_post_only);
+            assert!(!rejection.reconciliation);
+            check_balance("0.24", "9.7601");
+        };
+
+        native_list(&harness, &orders);
+        peer.batches.written.notified().await;
+        events.extend(
+            native_wait(&mut output, || {
+                orders.iter().all(|order| {
+                    native_status(&harness, order.client_order_id()) == OrderStatus::Submitted
+                })
+            })
+            .await,
+        );
+        check_balance("0.36", "9.6401");
+
+        let writes = peer.batches.writes.lock().unwrap().clone();
+        assert_eq!(writes.len(), 1);
+        assert!(writes[0].0.starts_with("POST /portfolio/events/orders/batched "));
+        let requests = writes[0].1["orders"].as_array().unwrap();
+        assert_eq!(requests.len(), 3);
+        for (request, order) in requests.iter().zip(&orders) {
+            let id = order.client_order_id();
+            assert_eq!(request["client_order_id"], id.as_str());
+            assert_eq!(
+                harness.cache().borrow().order(&id).unwrap().order_list_id(),
+                Some("BATCH-LIST".into())
+            );
+        }
+        assert!(peer.submissions.writes.lock().unwrap().is_empty());
+        let request = &requests[1];
+        assert_eq!(request["post_only"], true);
+        assert_eq!(request["ticker"], orders[1].instrument_id().symbol.as_str());
+        assert_eq!(request["side"], "bid");
+        assert_eq!(request["price"], "0.6000");
+        assert_eq!(request["count"], "0.2");
+        let notice = post_only_cross_notice(&peer, request);
+
+        {
+            let rows = peer.orders.lock().unwrap();
+            let rows = rows["orders"].as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            for (row, (i, venue)) in rows.iter().zip([(0, "batch-1-0"), (2, "batch-1-2")]) {
+                assert_eq!(row["order_id"], venue);
+                assert_eq!(row["client_order_id"], orders[i].client_order_id().as_str());
+                assert_eq!(row["status"], "resting");
+                assert_eq!(row["fill_count_fp"], "0.00");
+            }
+        }
+        assert!(peer.orders_archive.lock().unwrap().is_none());
+        assert!(peer.order_lookup.lock().unwrap().is_none());
+        assert!(peer.fills.lock().unwrap()["fills"].as_array().unwrap().is_empty());
+        for key in ["market_positions", "event_positions"] {
+            assert!(peer.positions.lock().unwrap()[key].as_array().unwrap().is_empty());
+        }
+
+        if !ws_first {
+            peer.batches.ack_gate.add_permits(1);
+            events.extend(
+                native_wait(&mut output, || {
+                    siblings_accepted() && native_status(&harness, cross) == OrderStatus::Rejected
+                })
+                .await,
+            );
+            check_rejection();
+        }
+
+        let next_cutoff = peer.cutoff_read.notified();
+        native_refresh(&harness);
+        peer.cutoff_gate.add_permits(1);
+        next_cutoff.await;
+        events.extend(native_dispatch(std::iter::from_fn(|| output.try_recv().ok())));
+        assert!(siblings_accepted());
+        assert!(connected());
+
+        if ws_first {
+            assert_eq!(native_status(&harness, cross), OrderStatus::Submitted);
+            check_balance("0.36", "9.6401");
+        }
+        let before = account();
+        let before_session = post_only_cross_session(&before).unwrap();
+        assert!(!before_session.is_empty());
+
+        let held = native_balance(&harness);
+        assert!(peer.notification.lock().unwrap().replace(notice).is_none());
+        peer.notification_ready.notify_one();
+        wait_until_async(|| async { !connected() }, Duration::from_secs(5)).await;
+        let drained = native_dispatch(std::iter::from_fn(|| output.try_recv().ok()));
+        assert!(drained.is_empty(), "Unexpected notice events: {drained:?}");
+        assert_eq!(native_balance(&harness), held);
+
+        if ws_first {
+            let next_cutoff = peer.cutoff_read.notified();
+            native_refresh(&harness);
+            peer.cutoff_gate.add_permits(1);
+            next_cutoff.await;
+            events.extend(native_dispatch(std::iter::from_fn(|| output.try_recv().ok())));
+            let incomplete = account();
+            assert_ne!(incomplete.event_id, before.event_id);
+            assert_eq!(post_only_cross_session(&incomplete), None);
+            assert!(!connected());
+            assert!(siblings_accepted());
+            assert_eq!(native_status(&harness, cross), OrderStatus::Submitted);
+            assert_eq!(harness.cache().borrow().order(&cross).unwrap().venue_order_id(), None);
+            let cross_events: Vec<_> = events
+                .iter()
+                .filter(|event| event.client_order_id() == cross)
+                .collect();
+            assert!(matches!(cross_events.as_slice(), [OrderEventAny::Submitted(_)]));
+            check_balance("0.36", "9.6401");
+
+            peer.batches.ack_gate.add_permits(1);
+            let reply = native_wait(&mut output, || {
+                native_status(&harness, cross) == OrderStatus::Rejected
+                    && account().event_id != incomplete.event_id
+            })
+            .await;
+            assert!(matches!(reply.as_slice(), [OrderEventAny::Rejected(_)]));
+            events.extend(reply);
+            check_rejection();
+            assert!(!connected());
+        }
+
+        let release_id = account().event_id;
+        let next_cutoff = peer.cutoff_read.notified();
+        native_refresh(&harness);
+        peer.cutoff_gate.add_permits(1);
+        next_cutoff.await;
+        events.extend(native_dispatch(std::iter::from_fn(|| output.try_recv().ok())));
+        let recovered = account();
+        assert_ne!(recovered.event_id, release_id);
+        let session = post_only_cross_session(&recovered).filter(|session| !session.is_empty());
+        let ready = connected();
+        assert!(
+            session.is_some() && ready,
+            "HTTP confirmed the list child cross and released its hold, but the first recovery pass had session {session:?}, ready={ready}"
+        );
+        assert_ne!(session, Some(before_session));
+        check_balance("0.24", "9.7601");
+
+        peer.cutoff_gate.add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+        native_disconnect(&harness).await;
+        events.extend(native_dispatch(std::iter::from_fn(|| output.try_recv().ok())));
+
+        assert_eq!(events.len(), 6, "Unexpected order events: {events:?}");
+        let cache = harness.cache().borrow();
+
+        for (order, venue) in orders.iter().zip([Some("batch-1-0"), None, Some("batch-1-2")]) {
+            let id = order.client_order_id();
+            let cached = cache.order(&id).unwrap();
+            let transcript: Vec<_> = events
+                .iter()
+                .filter(|event| event.client_order_id() == id)
+                .collect();
+            let history: Vec<_> = cached.events().into_iter().skip(1).collect();
+            assert_eq!(transcript, history);
+            assert_eq!(cached.venue_order_id(), venue.map(VenueOrderId::from));
+            assert_eq!(cached.price(), order.price());
+            assert_eq!(cached.quantity(), order.quantity());
+            assert!(cached.filled_qty().is_zero());
+            assert!(cached.trade_ids().is_empty());
+
+            if venue.is_some() {
+                assert_eq!(cached.status(), OrderStatus::Accepted);
+                assert!(matches!(
+                    transcript.as_slice(),
+                    [OrderEventAny::Submitted(_), OrderEventAny::Accepted(_)]
+                ));
+            } else {
+                assert_eq!(cached.status(), OrderStatus::Rejected);
+                assert!(matches!(
+                    transcript.as_slice(),
+                    [OrderEventAny::Submitted(_), OrderEventAny::Rejected(_)]
+                ));
+            }
+        }
+        assert_eq!(cache.orders_open_count(None, None, None, None, None), 2);
+        assert_eq!(cache.orders_inflight_count(None, None, None, None, None), 0);
+        assert_eq!(cache.positions_total_count(None, None, None, None, None), 0);
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn batch_submit_429_rejects_both_children_on_headers_and_releases_locked_cash() {
     tokio::time::timeout(Duration::from_secs(20), async {

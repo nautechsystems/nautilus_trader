@@ -2846,7 +2846,6 @@ impl OrderNotice {
             && self.partial.updated.is_none()
             && !self.partial.unversioned
             && !order.strategy_id().is_external()
-            && order.order_list_id().is_none()
             && order.is_post_only()
             && order.venue_order_id().is_none()
             && context.accounted.is_empty()
