@@ -6,9 +6,21 @@ Released on TBD (UTC).
 
 ### Breaking Changes
 
+- Replaced `Position::inverse_entry_notional_closed` with `entry_value_closed`, which excludes the multiplier
+- Renamed `Position::inverse_gross_pnl_closed` to `gross_pnl_closed`
+- Changed position `realized_return` to divide total closing PnL by the entry value of the closed quantity
+
 ### Security
 
 ### Fixes
+
+- Fixed tiered tick schemes to return prices at the requested precision, or `None` if it cannot represent the tick
+- Fixed wrong position `realized_return` signs for negative entry prices and for entries added between exits
+- Fixed emulated orders failing to release as `LIMIT` orders after their quantity falls below `display_qty`
+- Fixed `next_bid_prices` and `next_ask_prices` stopping at the first tick the price precision cannot represent
+- Fixed Binance Spot sending `icebergQty` when `display_qty` is not below the order quantity
+- Fixed Interactive Brokers sending a display size when `display_qty` is not below the order quantity
+- Fixed Kraken Spot sending `displayvol` when `display_qty` is not below the order quantity
 
 ### Internal Improvements
 

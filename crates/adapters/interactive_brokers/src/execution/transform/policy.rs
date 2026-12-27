@@ -24,7 +24,8 @@ use nautilus_model::{
 };
 
 use super::{
-    convert_decimal, convert_price, format_ib_datetime, trigger_type_to_ib_trigger_method,
+    convert_decimal, convert_display_qty, convert_price, format_ib_datetime,
+    trigger_type_to_ib_trigger_method,
 };
 use crate::{
     common::enums::IbOrderType, providers::instruments::InteractiveBrokersInstrumentProvider,
@@ -125,7 +126,7 @@ pub(super) fn apply_trailing_order_policy(
 }
 
 pub(super) fn apply_display_quantity_policy(ib_order: &mut IBOrder, order: &OrderAny) {
-    if let Some(display_qty) = order.display_qty() {
-        ib_order.display_size = Some(display_qty.as_f64() as i32);
+    if let Some(display_qty) = order.display_qty().filter(|qty| *qty < order.quantity()) {
+        ib_order.display_size = Some(convert_display_qty(display_qty));
     }
 }

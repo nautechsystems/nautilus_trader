@@ -14,7 +14,7 @@ use nautilus_model::events::OrderDeniedReason;
 
 use super::{
     core::*,
-    transform::{convert_f64, convert_price},
+    transform::{clear_full_display_size, convert_f64, convert_price},
 };
 
 /// An order prepared for IB and tracked, with the submit lock held until it is sent.
@@ -255,6 +255,7 @@ impl InteractiveBrokersExecutionClient {
     // restored from a previous session.
     pub(super) async fn handle_modify_order_async(
         cmd: &ModifyOrder,
+        display_size: Option<i32>,
         client: &Arc<Client>,
         orders: &OrderTracker,
         instrument_provider: &Arc<InteractiveBrokersInstrumentProvider>,
@@ -280,6 +281,7 @@ impl InteractiveBrokersExecutionClient {
 
         Self::handle_modify_open_order_async(
             cmd,
+            display_size,
             client,
             target_ib_order_id,
             orders,
@@ -322,11 +324,23 @@ impl InteractiveBrokersExecutionClient {
 
     pub(super) fn apply_modify_fields_to_ib_order(
         cmd: &ModifyOrder,
+        display_size: Option<i32>,
         ib_order: &mut ibapi::orders::Order,
         instrument_provider: &Arc<InteractiveBrokersInstrumentProvider>,
     ) -> anyhow::Result<()> {
         if let Some(quantity) = cmd.quantity {
             ib_order.total_quantity = quantity.as_f64();
+            clear_full_display_size(ib_order);
+
+            // IB's copy loses the display size while the order shows its full quantity. A cash
+            // quantity order never has one.
+            if display_size.is_some()
+                && ib_order.display_size.is_none_or(|size| size == 0)
+                && ib_order.cash_qty.is_none_or(|qty| qty == 0.0)
+            {
+                ib_order.display_size = display_size;
+                clear_full_display_size(ib_order);
+            }
         }
 
         let price_magnifier = instrument_provider.get_price_magnifier(&cmd.instrument_id);
@@ -373,6 +387,7 @@ impl InteractiveBrokersExecutionClient {
 
     async fn handle_modify_open_order_async(
         cmd: &ModifyOrder,
+        display_size: Option<i32>,
         client: &Arc<Client>,
         target_ib_order_id: Option<i32>,
         orders: &OrderTracker,
@@ -414,7 +429,12 @@ impl InteractiveBrokersExecutionClient {
                         Self::contract_with_order_exchange_param(contract, cmd.params.as_ref())?;
                     let mut ib_order = data.order;
 
-                    Self::apply_modify_fields_to_ib_order(cmd, &mut ib_order, instrument_provider)?;
+                    Self::apply_modify_fields_to_ib_order(
+                        cmd,
+                        display_size,
+                        &mut ib_order,
+                        instrument_provider,
+                    )?;
 
                     {
                         let mut state = orders.lock()?;
@@ -1106,7 +1126,9 @@ fn preparation_denial_reason(code: &str, error: &anyhow::Error) -> String {
 #[cfg(test)]
 mod tests {
     use nautilus_core::Params;
-    use nautilus_model::{identifiers::Symbol, instruments::stubs::equity_aapl};
+    use nautilus_model::{
+        identifiers::Symbol, instruments::stubs::equity_aapl, orders::builder::OrderTestBuilder,
+    };
     use serde_json::json;
 
     use super::*;
@@ -1161,6 +1183,7 @@ mod tests {
 
         InteractiveBrokersExecutionClient::apply_modify_fields_to_ib_order(
             &cmd,
+            None,
             &mut ib_order,
             &instrument_provider(),
         )
@@ -1169,6 +1192,110 @@ mod tests {
         assert_eq!(ib_order.aux_price, expected_aux);
         assert_eq!(ib_order.trailing_percent, expected_percent);
         assert_eq!(ib_order.trail_stop_price, Some(149.5));
+    }
+
+    #[rstest::rstest]
+    #[case::below_quantity(50, None, Some(40))]
+    #[case::equal_to_quantity(40, None, ibapi::orders::Order::default().display_size)]
+    #[case::above_quantity(30, None, ibapi::orders::Order::default().display_size)]
+    #[case::held_size_kept(50, Some(20), Some(40))]
+    #[case::requested_size_used(30, Some(20), Some(20))]
+    #[case::requested_size_above_quantity(30, Some(35), ibapi::orders::Order::default().display_size)]
+    fn modify_quantity_keeps_display_size_only_below_quantity(
+        #[case] quantity: u64,
+        #[case] requested: Option<i32>,
+        #[case] expected: Option<i32>,
+    ) {
+        let mut ib_order = ibapi::orders::Order {
+            order_type: "LMT".to_string(),
+            total_quantity: 100.0,
+            display_size: Some(40),
+            ..Default::default()
+        };
+
+        let mut cmd = modify_trigger_cmd();
+        cmd.quantity = Some(Quantity::from(quantity));
+        cmd.trigger_price = None;
+
+        InteractiveBrokersExecutionClient::apply_modify_fields_to_ib_order(
+            &cmd,
+            requested,
+            &mut ib_order,
+            &instrument_provider(),
+        )
+        .unwrap();
+
+        assert_eq!(ib_order.total_quantity, quantity as f64);
+        assert_eq!(ib_order.display_size, expected);
+    }
+
+    #[rstest::rstest]
+    #[case::cash_quantity(Some(20.0), ibapi::orders::Order::default().display_size)]
+    #[case::zero_cash_quantity(Some(0.0), Some(5))]
+    #[case::no_cash_quantity(None, Some(5))]
+    fn modify_quantity_restores_display_size_unless_cash_quantity(
+        #[case] cash_qty: Option<f64>,
+        #[case] expected: Option<i32>,
+    ) {
+        let mut ib_order = ibapi::orders::Order {
+            order_type: "MKT".to_string(),
+            cash_qty,
+            ..Default::default()
+        };
+
+        let mut cmd = modify_trigger_cmd();
+        cmd.quantity = Some(Quantity::from(30));
+        cmd.trigger_price = None;
+
+        InteractiveBrokersExecutionClient::apply_modify_fields_to_ib_order(
+            &cmd,
+            Some(5),
+            &mut ib_order,
+            &instrument_provider(),
+        )
+        .unwrap();
+
+        assert_eq!(ib_order.cash_qty, cash_qty);
+        assert_eq!(ib_order.display_size, expected);
+    }
+
+    #[rstest::rstest]
+    #[case::display_qty("{}", 40)]
+    #[case::display_size_tag(r#"{"displaySize": 45}"#, 45)]
+    fn modify_quantity_hides_order_submitted_at_full_display_size(
+        #[case] tags_json: &str,
+        #[case] expected: i32,
+    ) {
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(InstrumentId::new(
+                Symbol::from("AAPL"),
+                Venue::from("NASDAQ"),
+            ))
+            .quantity(Quantity::from(40))
+            .price(Price::from("150.00"))
+            .display_qty(Quantity::from(40))
+            .tags(vec![Ustr::from(&format!("IBOrderTags:{tags_json}"))])
+            .build();
+        let provider = instrument_provider();
+        let mut ib_order = nautilus_order_to_ib_order(&order, &provider, 1, "O-001").unwrap();
+        assert_eq!(
+            ib_order.display_size,
+            ibapi::orders::Order::default().display_size
+        );
+
+        let mut cmd = modify_trigger_cmd();
+        cmd.quantity = Some(Quantity::from(100));
+        cmd.trigger_price = None;
+
+        InteractiveBrokersExecutionClient::apply_modify_fields_to_ib_order(
+            &cmd,
+            requested_display_size(&order).unwrap(),
+            &mut ib_order,
+            &provider,
+        )
+        .unwrap();
+
+        assert_eq!(ib_order.display_size, Some(expected));
     }
 
     #[rstest::rstest]
@@ -1184,6 +1311,7 @@ mod tests {
 
         let error = InteractiveBrokersExecutionClient::apply_modify_fields_to_ib_order(
             &modify_trigger_cmd(),
+            None,
             &mut ib_order,
             &instrument_provider(),
         )
@@ -1226,6 +1354,7 @@ mod tests {
 
         InteractiveBrokersExecutionClient::apply_modify_fields_to_ib_order(
             &modify_trigger_cmd(),
+            None,
             &mut ib_order,
             &instrument_provider(),
         )
@@ -1265,6 +1394,7 @@ mod tests {
 
         InteractiveBrokersExecutionClient::apply_modify_fields_to_ib_order(
             &cmd,
+            None,
             &mut ib_order,
             &magnified_provider(),
         )
@@ -1288,6 +1418,7 @@ mod tests {
 
         InteractiveBrokersExecutionClient::apply_modify_fields_to_ib_order(
             &cmd,
+            None,
             &mut ib_order,
             &magnified_provider(),
         )

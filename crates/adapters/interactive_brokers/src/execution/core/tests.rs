@@ -2182,6 +2182,7 @@ fn modify_changes_only_requested_fields_of_the_open_order(
 
     InteractiveBrokersExecutionClient::apply_modify_fields_to_ib_order(
         &cmd,
+        None,
         &mut modified,
         &instrument_provider,
     )
@@ -3492,6 +3493,45 @@ fn modify_order_denies_when_client_not_ready() {
     }
 
     assert!(rx.try_recv().is_err());
+}
+
+#[rstest]
+#[case::quantity_change(Some(Quantity::from(100)), Some(40))]
+#[case::price_change(None, None)]
+fn modify_display_size_reads_cached_order_for_quantity_changes(
+    #[case] quantity: Option<Quantity>,
+    #[case] expected: Option<i32>,
+) {
+    let (client, _rx, cache) = create_test_execution_client();
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(create_test_stock_instrument())
+        .price(Price::from("100.00"))
+        .quantity(Quantity::from(40))
+        .display_qty(Quantity::from(40))
+        .build();
+
+    let cmd = ModifyOrder::new(
+        client.core.trader_id,
+        Some(client.core.client_id),
+        order.strategy_id(),
+        order.instrument_id(),
+        order.client_order_id(),
+        None,
+        quantity,
+        Some(Price::from("101.00")),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    cache
+        .borrow_mut()
+        .add_order(order, None, None, false)
+        .unwrap();
+
+    assert_eq!(client.modify_display_size(&cmd).unwrap(), expected);
 }
 
 #[rstest]

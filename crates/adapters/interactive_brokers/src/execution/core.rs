@@ -108,7 +108,7 @@ pub(super) use super::{
         parse_order_status_to_report,
     },
     reports::{IbReportClient, IbReportContext, OrderEvidence},
-    transform::nautilus_order_to_ib_order,
+    transform::{nautilus_order_to_ib_order, requested_display_size},
 };
 use super::{
     incarnations::OrderIncarnationGroup,
@@ -730,6 +730,17 @@ impl InteractiveBrokersExecutionClient {
         for instrument_id in instrument_ids {
             self.instrument_provider
                 .seed_price_magnifier_from_cache(&cache, &instrument_id);
+        }
+    }
+
+    fn modify_display_size(&self, cmd: &ModifyOrder) -> anyhow::Result<Option<i32>> {
+        if cmd.quantity.is_none() {
+            return Ok(None);
+        }
+
+        match self.core.cache().order(&cmd.client_order_id) {
+            Some(order) => requested_display_size(&order),
+            None => Ok(None),
         }
     }
 
@@ -1984,10 +1995,12 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
         let ib_account = self.ib_account;
         let client_clone = client.as_arc().clone();
         let request_timeout_secs = self.config.request_timeout;
+        let display_size = self.modify_display_size(&cmd)?;
 
         let future = async move {
             if let Err(e) = Self::handle_modify_order_async(
                 &cmd,
+                display_size,
                 &client_clone,
                 &orders,
                 &instrument_provider,

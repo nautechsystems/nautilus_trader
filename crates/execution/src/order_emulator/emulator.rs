@@ -1412,6 +1412,11 @@ impl OrderEmulator {
             return None;
         };
 
+        // Quantity updates leave `display_qty` unchanged, so it can exceed the order quantity
+        let display_qty = order
+            .display_qty()
+            .map(|display_qty| display_qty.min(order.quantity()));
+
         let transformed = match LimitOrder::new_checked(
             order.trader_id(),
             order.strategy_id(),
@@ -1425,7 +1430,7 @@ impl OrderEmulator {
             order.is_post_only(),
             order.is_reduce_only(),
             order.is_quote_quantity(),
-            order.display_qty(),
+            display_qty,
             None,
             Some(trigger_instrument_id),
             order.contingency_type(),
@@ -5287,16 +5292,15 @@ mod tests {
             .price(Price::from("5100.00"))
             .trigger_price(Price::from("5100.00"))
             .quantity(Quantity::from(10))
-            .display_qty(Quantity::from(5))
             .emulation_trigger(TriggerType::BidAsk)
             .build();
         let client_order_id = order.client_order_id();
         submit_to_emulator(&cache, &emulator, &instrument, &order);
 
-        // A display quantity above the reduced quantity cannot form a limit order on release
+        // A zero quantity cannot form a limit order on release
         emulator
             .borrow_mut()
-            .update_order(&mut order, Quantity::from(3));
+            .update_order(&mut order, Quantity::from(0));
 
         emulator
             .borrow_mut()
@@ -5320,6 +5324,62 @@ mod tests {
                 .order_exists(client_order_id)
         );
         assert!(risk_commands.get_messages().is_empty());
+    }
+
+    #[rstest]
+    #[case::below_display(3, 3)]
+    #[case::above_display(6, 5)]
+    fn test_limit_release_caps_display_qty_at_reduced_quantity(
+        instrument: CryptoPerpetual,
+        #[case] quantity: u64,
+        #[case] expected_display_qty: u64,
+    ) {
+        let (_clock, cache, emulator) = create_emulator();
+        let risk_commands = register_risk_command_handler("RiskEngine.queue_execute.display_qty");
+        add_instrument_to_cache(&cache, &instrument);
+        let mut order = OrderTestBuilder::new(OrderType::StopLimit)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Buy)
+            .price(Price::from("5100.00"))
+            .trigger_price(Price::from("5100.00"))
+            .quantity(Quantity::from(10))
+            .display_qty(Quantity::from(5))
+            .emulation_trigger(TriggerType::BidAsk)
+            .build();
+        let client_order_id = order.client_order_id();
+        submit_to_emulator(&cache, &emulator, &instrument, &order);
+
+        emulator
+            .borrow_mut()
+            .update_order(&mut order, Quantity::from(quantity));
+        let emulated_display_qty = order.display_qty();
+        emulator
+            .borrow_mut()
+            .on_quote_tick(create_quote_tick(&instrument, "5100.00", "5101.00"));
+
+        let commands = risk_commands.get_messages();
+
+        let [TradingCommand::SubmitOrder(released)] = commands.as_slice() else {
+            panic!("expected one released SubmitOrder, was {commands:?}");
+        };
+
+        let cache = cache.borrow();
+        let released_order = cache.order(&client_order_id).unwrap();
+
+        assert_eq!(emulated_display_qty, Some(Quantity::from(5)));
+        assert_eq!(released.client_order_id, client_order_id);
+        assert_eq!(released.order_init.order_type, OrderType::Limit);
+        assert_eq!(released.order_init.quantity, Quantity::from(quantity));
+        assert_eq!(
+            released.order_init.display_qty,
+            Some(Quantity::from(expected_display_qty))
+        );
+        assert_eq!(released_order.status(), OrderStatus::Released);
+        assert_eq!(released_order.quantity(), Quantity::from(quantity));
+        assert_eq!(
+            released_order.display_qty(),
+            Some(Quantity::from(expected_display_qty))
+        );
     }
 
     #[rstest]

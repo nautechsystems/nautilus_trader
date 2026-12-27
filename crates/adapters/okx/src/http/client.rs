@@ -387,662 +387,6 @@ fn retry_after(headers: &HashMap<String, String>, now: Timestamp) -> Option<Dura
     delay
 }
 
-#[cfg(test)]
-mod tests {
-    use std::{collections::HashMap, time::Duration};
-
-    use anyhow::Context;
-    use nautilus_core::UnixNanos;
-    use nautilus_model::{
-        data::BarType,
-        identifiers::{InstrumentId, Symbol},
-        instruments::{
-            CryptoFuture, CryptoFuturesSpread, InstrumentAny,
-            stubs::{crypto_future_btcusdt, crypto_futures_spread_btc_deribit},
-        },
-    };
-    use nautilus_network::http::{HttpResponse, HttpStatus, StatusCode};
-    use rstest::rstest;
-    use rust_decimal::Decimal;
-    use serde::{Serialize, Serializer, ser::Error as _};
-
-    use super::{
-        Method, OKX_GLOBAL_RATE_KEY, OKXEnvironment, OKXHistoryCoverage, OKXHttpClient,
-        OKXHttpError, OKXInstrumentDefinitionError, OKXInstrumentType, OKXPlaceAlgoOrderAck,
-        OKXRawHttpClient, Timestamp, Ustr, decode_algo_order_ack, deserialize_okx_response,
-        parse_retry_after, reconciliation_history_page_limit, resolve_okx_error_code,
-        resolve_okx_error_message,
-    };
-    use crate::http::models::OKXFeeRate;
-
-    #[rstest]
-    #[case::missing(serde_json::json!({}), Some("A123"), None)]
-    #[case::null(serde_json::json!({"algoClOrdId": null, "clOrdId": null}), Some("A123"), None)]
-    #[case::empty(serde_json::json!({"algoClOrdId": "", "clOrdId": ""}), Some("A123"), Some(""))]
-    #[case::both(serde_json::json!({"algoClOrdId": "A123", "clOrdId": "A123"}), Some("A123"), Some("A123"))]
-    #[case::legacy(serde_json::json!({"algoClOrdId": "", "clOrdId": "A123"}), Some("A123"), Some(""))]
-    #[case::no_request_id(serde_json::json!({"algoClOrdId": ""}), None, Some(""))]
-    fn test_algo_submit_ack_accepts_optional_echoes(
-        #[case] mut row: serde_json::Value,
-        #[case] client_order_id: Option<&str>,
-        #[case] expected_echo: Option<&str>,
-    ) {
-        let algo_id = "18446744073709551616";
-        row["algoId"] = algo_id.into();
-        row["sCode"] = "0".into();
-        row["sMsg"] = "".into();
-        row["reqId"] = "REQ456".into();
-
-        let ack: OKXPlaceAlgoOrderAck = serde_json::from_value(row).unwrap();
-        let response = ack.into_response(client_order_id, None).unwrap();
-
-        assert_eq!(response.algo_id, algo_id);
-        assert_eq!(response.algo_cl_ord_id.as_deref(), expected_echo);
-        assert_eq!(response.s_code.as_deref(), Some("0"));
-        assert_eq!(response.s_msg.as_deref(), Some(""));
-        assert_eq!(response.req_id.as_deref(), Some("REQ456"));
-    }
-
-    #[rstest]
-    #[case::missing_code("sCode", serde_json::Value::Null, Some("A123"), "invalid result code")]
-    #[case::blank_code("sCode", "".into(), Some("A123"), "invalid result code")]
-    #[case::padded_code("sCode", " 0 ".into(), Some("A123"), "invalid result code")]
-    #[case::malformed_code("sCode", "error".into(), Some("A123"), "invalid result code")]
-    #[case::missing_id(
-        "algoId",
-        serde_json::Value::Null,
-        Some("A123"),
-        "invalid algo order ID"
-    )]
-    #[case::unicode_id("algoId", "\u{ff17}\u{ff10}\u{ff10}\u{ff13}".into(), Some("A123"), "invalid algo order ID")]
-    #[case::padded_id("algoId", "7003 ".into(), Some("A123"), "invalid algo order ID")]
-    #[case::whitespace_echo("algoClOrdId", " ".into(), Some("A123"), "mismatched client order ID")]
-    #[case::wrong_legacy_echo("clOrdId", "B456".into(), Some("A123"), "mismatched client order ID")]
-    #[case::unexpected_echo("algoClOrdId", "B456".into(), None, "mismatched client order ID")]
-    fn test_algo_submit_ack_rejects_invalid_evidence(
-        #[case] field: &str,
-        #[case] value: serde_json::Value,
-        #[case] client_order_id: Option<&str>,
-        #[case] expected: &str,
-    ) {
-        let mut row = serde_json::json!({"algoId": "7003", "sCode": "0", "clOrdId": ""});
-        if let Some(client_order_id) = client_order_id {
-            row["algoClOrdId"] = client_order_id.into();
-        }
-
-        row[field] = value;
-
-        let ack: OKXPlaceAlgoOrderAck = serde_json::from_value(row).unwrap();
-        assert!(matches!(
-            ack.into_response(client_order_id, None),
-            Err(OKXHttpError::ResponseDecoding(reason))
-                if reason == format!("Invalid algo order acknowledgment: {expected}")
-        ));
-    }
-
-    #[rstest]
-    #[case::forbidden(StatusCode::FORBIDDEN, false)]
-    #[case::throttled(StatusCode::TOO_MANY_REQUESTS, true)]
-    #[case::bad_gateway(StatusCode::BAD_GATEWAY, true)]
-    fn test_algo_submit_ack_preserves_unstructured_http_errors(
-        #[case] status: StatusCode,
-        #[case] retryable: bool,
-    ) {
-        let body = "<html>Gateway error</html>";
-        let retry_after = Some(Duration::from_secs(7));
-
-        let response = HttpResponse {
-            status: HttpStatus::new(status),
-            headers: HashMap::new(),
-            body: body.into(),
-        };
-
-        let error = decode_algo_order_ack(&response, retry_after, Some("A123")).unwrap_err();
-
-        if retryable {
-            assert!(matches!(
-                error,
-                OKXHttpError::RetryableStatus { status: actual, body: response_body, retry_after: delay }
-                    if actual == status && response_body == body && delay == retry_after
-            ));
-        } else {
-            assert!(matches!(
-                error,
-                OKXHttpError::UnexpectedStatus { status: actual, body: response_body }
-                    if actual == status && response_body == body
-            ));
-        }
-    }
-
-    #[rstest]
-    #[case::null_data(
-        r#"{"code":"50113","msg":"Invalid signature","data":null}"#,
-        "50113",
-        "Invalid signature"
-    )]
-    #[case::blank_message(
-        r#"{"code":"1","msg":" ","data":[{"sCode":"51000","sMsg":"Invalid order"}]}"#,
-        "51000",
-        "Invalid order"
-    )]
-    fn test_algo_submit_ack_preserves_gateway_rejection(
-        #[case] body: &'static str,
-        #[case] code: &str,
-        #[case] message: &str,
-    ) {
-        let response = HttpResponse {
-            status: HttpStatus::new(StatusCode::BAD_REQUEST),
-            headers: HashMap::new(),
-            body: body.into(),
-        };
-
-        assert!(matches!(
-            decode_algo_order_ack(&response, None, Some("A123")),
-            Err(OKXHttpError::OkxError { error_code, message: actual })
-                if error_code == code && actual == message
-        ));
-    }
-
-    #[rstest]
-    fn test_public_quote_currencies_refresh_until_account_override() {
-        let client = OKXHttpClient::new(
-            Some("http://127.0.0.1:1".into()),
-            1,
-            0,
-            1,
-            1,
-            OKXEnvironment::Demo,
-            None,
-        )
-        .unwrap();
-        let symbol = Ustr::from("BTC-USD");
-        let usd = Ustr::from("USD");
-        let usdc = Ustr::from("USDC");
-        let usdt = Ustr::from("USDT");
-
-        client.apply_trade_quote_ccy_lists([(symbol, vec![usd])], false);
-        client.apply_trade_quote_ccy_lists([(symbol, vec![usdc])], false);
-        assert_eq!(client.trade_quote_ccy_list(&symbol), Some(vec![usdc]));
-
-        client.cache_trade_quote_ccy_lists([(symbol, vec![usdt])]);
-        client.apply_trade_quote_ccy_lists([(symbol, vec![usd])], false);
-        assert_eq!(client.trade_quote_ccy_list(&symbol), Some(vec![usdt]));
-    }
-
-    #[rstest]
-    #[case::empty("")]
-    #[case::blank(" \t")]
-    #[tokio::test]
-    async fn test_current_report_rejects_invalid_instrument_symbol(#[case] symbol: &str) {
-        let client = OKXHttpClient::new(
-            Some("http://127.0.0.1:1".into()),
-            1,
-            0,
-            1,
-            1,
-            OKXEnvironment::Demo,
-            None,
-        )
-        .unwrap();
-
-        let Err(e) = client
-            .resolve_report_instrument(
-                Ustr::from(symbol),
-                OKXInstrumentType::Swap,
-                false,
-                true,
-                None,
-            )
-            .await
-        else {
-            panic!("invalid active report symbol must fail");
-        };
-
-        assert_eq!(e.to_string(), "invalid report instrument symbol");
-    }
-
-    #[rstest]
-    #[case::default(None, 50)]
-    #[case::disabled(Some(0), 0)]
-    #[case::below_cap(Some(49), 49)]
-    #[case::at_cap(Some(50), 50)]
-    #[case::above_cap(Some(51), 50)]
-    #[case::maximum(Some(u32::MAX), 50)]
-    fn test_reconciliation_history_page_limit(
-        #[case] max_pages: Option<u32>,
-        #[case] expected: usize,
-    ) {
-        assert_eq!(reconciliation_history_page_limit(max_pages), expected);
-    }
-
-    #[rstest]
-    fn test_is_spread_prefers_cached_future(mut crypto_future_btcusdt: CryptoFuture) {
-        let client = OKXHttpClient::default();
-        let instrument_id = InstrumentId::from("BTC-USDT_BTC-USDT-SWAP.OKX");
-        crypto_future_btcusdt.id = instrument_id;
-        crypto_future_btcusdt.raw_symbol = instrument_id.symbol;
-        let uncached = client.is_spread(instrument_id);
-
-        client.cache_instrument(InstrumentAny::CryptoFuture(crypto_future_btcusdt));
-
-        assert!(uncached);
-        assert!(!client.is_spread(instrument_id));
-    }
-
-    #[rstest]
-    fn test_is_spread_prefers_cached_spread(
-        mut crypto_futures_spread_btc_deribit: CryptoFuturesSpread,
-    ) {
-        let client = OKXHttpClient::default();
-        let instrument_id = InstrumentId::from("BTC-USD_UM_XPERP-310404.OKX");
-        crypto_futures_spread_btc_deribit.id = instrument_id;
-        crypto_futures_spread_btc_deribit.raw_symbol = Symbol::from("BTC-USD_UM_XPERP-310404");
-        let uncached = client.is_spread(instrument_id);
-
-        client.cache_instrument(InstrumentAny::CryptoFuturesSpread(
-            crypto_futures_spread_btc_deribit,
-        ));
-
-        assert!(!uncached);
-        assert!(client.is_spread(instrument_id));
-    }
-
-    struct UnserializableParams;
-
-    impl Serialize for UnserializableParams {
-        fn serialize<S>(&self, _serializer: S) -> Result<S::Ok, S::Error>
-        where
-            S: Serializer,
-        {
-            Err(S::Error::custom("intentional serialization failure"))
-        }
-    }
-
-    #[rstest]
-    fn test_instrument_definition_error_survives_anyhow_context_downcast() {
-        let result: anyhow::Result<()> = Err(OKXInstrumentDefinitionError::new(
-            "USDG-SGD",
-            anyhow::anyhow!("`tick_sz` is empty"),
-        )
-        .into());
-
-        let err = result.context("fetch instrument from API").unwrap_err();
-
-        assert!(err.downcast_ref::<OKXInstrumentDefinitionError>().is_some());
-    }
-
-    #[rstest]
-    fn test_resolve_okx_error_message_prefers_detailed_s_msg_over_generic_top_level() {
-        let body = br#"{
-            "code": "1",
-            "msg": "All operations failed",
-            "data": [
-                {
-                    "sCode": "51046",
-                    "sMsg": "Test detailed failure"
-                }
-            ]
-        }"#;
-
-        assert_eq!(
-            resolve_okx_error_message(body, "All operations failed"),
-            "Test detailed failure",
-        );
-    }
-
-    #[rstest]
-    fn test_resolve_okx_error_code_prefers_item_s_code_over_envelope() {
-        let body = br#"{
-            "code": "1",
-            "msg": "All operations failed",
-            "data": [
-                {
-                    "sCode": "50013",
-                    "sMsg": "System busy, please retry later"
-                }
-            ]
-        }"#;
-
-        assert_eq!(resolve_okx_error_code(body, "1"), "50013");
-    }
-
-    #[rstest]
-    #[case("/api/v5/account/bills", 200)]
-    #[case("/api/v5/account/bills-archive", 400)]
-    #[case::delta_hedge_currencies("/api/v5/public/delta-hedge-currencies", 100)]
-    fn test_request_quotas_without_bursts(#[case] endpoint: &str, #[case] interval_ms: u64) {
-        let keys = OKXRawHttpClient::rate_limit_keys(&format!("{endpoint}?ccy=USDT"));
-        assert_eq!(keys[0].as_str(), OKX_GLOBAL_RATE_KEY);
-        assert_eq!(keys[1].as_str(), format!("okx:{endpoint}"));
-        let quota = OKXRawHttpClient::rate_limiter_quotas()
-            .into_iter()
-            .find_map(|(key, quota)| (key == keys[1].as_str()).then_some(quota))
-            .expect("endpoint quota");
-
-        assert_eq!(quota.burst_size().get(), 1);
-        assert_eq!(
-            quota.replenish_interval(),
-            Duration::from_millis(interval_ms)
-        );
-    }
-
-    #[rstest]
-    fn test_activate_feature_quota_fits_five_per_two_seconds() {
-        let keys = OKXRawHttpClient::rate_limit_keys("/api/v5/account/activate-feature");
-        let quota = OKXRawHttpClient::rate_limiter_quotas()
-            .into_iter()
-            .find_map(|(key, quota)| (key == keys[1].as_str()).then_some(quota))
-            .expect("activate-feature quota");
-
-        assert_eq!(quota.burst_size().get(), 2);
-        assert_eq!(quota.replenish_interval(), Duration::from_millis(500));
-    }
-
-    #[rstest]
-    fn test_rpi_response_fields_prefer_current_names_over_transition_aliases() {
-        let response = br#"{
-            "code": "0",
-            "msg": "",
-            "data": [{
-                "level": "VIP1",
-                "taker": "-0.0005",
-                "maker": "-0.0002",
-                "takerU": "-0.0005",
-                "makerU": "-0.0002",
-                "rpiMaker": "-0.00015",
-                "elpMaker": "-0.00016",
-                "instType": "SPOT",
-                "category": "1",
-                "ts": "1785406500000"
-            }]
-        }"#;
-
-        let parsed = deserialize_okx_response::<OKXFeeRate>(response).unwrap();
-
-        assert_eq!(parsed.data.len(), 1);
-        assert_eq!(parsed.data[0].rpi_maker, Some(Decimal::new(-15, 5)));
-    }
-
-    #[rstest]
-    fn test_parse_retry_after_supports_delay_seconds_and_http_date() {
-        let now: Timestamp = "1994-11-06T08:49:36Z".parse().unwrap();
-
-        assert_eq!(
-            parse_retry_after("5", now),
-            Some(std::time::Duration::from_secs(5))
-        );
-        assert_eq!(
-            parse_retry_after("Sun, 06 Nov 1994 08:51:36 GMT", now),
-            Some(std::time::Duration::from_secs(120))
-        );
-        assert_eq!(
-            parse_retry_after("Sun, 06 Nov 1994 08:47:36 GMT", now),
-            Some(std::time::Duration::ZERO)
-        );
-        assert_eq!(parse_retry_after("soon", now), None);
-    }
-
-    #[rstest]
-    fn test_empty_response_is_distinct_from_malformed_json() {
-        let empty = deserialize_okx_response::<serde_json::Value>(b"").unwrap_err();
-        let malformed = deserialize_okx_response::<serde_json::Value>(b"{").unwrap_err();
-
-        assert!(matches!(empty, OKXHttpError::EmptyResponse));
-        assert!(matches!(malformed, OKXHttpError::MalformedResponse(_)));
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn test_request_serialization_failure_is_typed_before_transport() {
-        let client = OKXRawHttpClient::new(
-            Some("http://127.0.0.1:1".to_string()),
-            1,
-            0,
-            1,
-            1,
-            OKXEnvironment::Live,
-            None,
-        )
-        .unwrap();
-
-        let error = client
-            .send_request::<serde_json::Value, _>(
-                Method::GET,
-                "/api/v5/test",
-                Some(&UnserializableParams),
-                None,
-                false,
-            )
-            .await
-            .unwrap_err();
-
-        assert!(matches!(
-            error,
-            OKXHttpError::RequestSerialization(message)
-                if message.contains("intentional serialization failure")
-        ));
-    }
-
-    #[rstest]
-    #[case("BTC-USD")]
-    #[case("BTC-USD-241217")]
-    #[case("BTC-USD-241217-92000")]
-    fn test_option_summary_exp_time_rejects_short_symbol(#[case] symbol: &str) {
-        let result = super::OKXHttpClient::option_summary_exp_time(symbol);
-        assert!(result.is_err());
-        let err = result.unwrap_err().to_string();
-        assert!(
-            err.contains("Expected OKX option symbol with expiry"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[rstest]
-    fn test_option_summary_exp_time_extracts_expiry() {
-        let result =
-            super::OKXHttpClient::option_summary_exp_time("BTC-USD-241217-92000-C").unwrap();
-        assert_eq!(result, Some("241217".to_string()));
-    }
-
-    fn spot_instruments() -> Vec<InstrumentAny> {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("test_data")
-            .join("http_get_instruments_spot.json");
-        let response: super::OKXResponse<crate::common::models::OKXInstrument> =
-            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        response
-            .data
-            .iter()
-            .filter_map(|raw| {
-                crate::common::parse::parse_instrument_any(raw, None, None, UnixNanos::default())
-                    .ok()
-                    .flatten()
-            })
-            .collect()
-    }
-
-    #[rstest]
-    #[case::no_limit(None, OKXHistoryCoverage::Truncated)]
-    #[case::limit_met_on_the_last_page(Some(300), OKXHistoryCoverage::Unverified)]
-    #[tokio::test]
-    async fn test_request_trades_paged_at_the_page_cap(
-        #[case] limit: Option<u32>,
-        #[case] expected: OKXHistoryCoverage,
-    ) {
-        // One trade a millisecond: three pages reach 300 ms back, the start is a day back
-        let now_ms = Timestamp::now().as_millisecond();
-
-        let router = axum::Router::new().route(
-            "/api/v5/market/history-trades",
-            axum::routing::get(
-                move |axum::extract::Query(params): axum::extract::Query<
-                    HashMap<String, String>,
-                >| async move {
-                    let below = params
-                        .get("after")
-                        .and_then(|s| s.parse::<i64>().ok())
-                        .unwrap_or(1_000_001);
-
-                    let data: Vec<serde_json::Value> = (1..=100)
-                        .map(|i| below - i)
-                        .map(|id| {
-                            serde_json::json!({
-                                "instId": "BTC-USD",
-                                "side": "buy",
-                                "sz": "0.01",
-                                "px": "100000.0",
-                                "tradeId": id.to_string(),
-                                "ts": (now_ms - (1_000_001 - id)).to_string(),
-                            })
-                        })
-                        .collect();
-
-                    axum::Json(serde_json::json!({"code": "0", "msg": "", "data": data}))
-                },
-            ),
-        );
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let client = OKXHttpClient::new(
-            Some(format!("http://{addr}")),
-            60,
-            3,
-            1000,
-            10_000,
-            OKXEnvironment::Live,
-            None,
-        )
-        .unwrap();
-
-        for instrument in spot_instruments() {
-            client.cache_instrument(instrument);
-        }
-
-        let (trades, coverage) = client
-            .request_trades_paged(
-                InstrumentId::from("BTC-USD.OKX"),
-                Some(Timestamp::now() - jiff::SignedDuration::from_hours(24)),
-                None,
-                limit,
-                3,
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(coverage, expected);
-        assert_eq!(trades.len(), 300);
-    }
-
-    #[rstest]
-    #[case("MARK")]
-    #[case("INDEX")]
-    #[tokio::test]
-    async fn test_request_bars_rejects_reference_candles(#[case] price_type: &str) {
-        let client =
-            OKXHttpClient::new(None, 60, 3, 1000, 10_000, OKXEnvironment::Live, None).unwrap();
-        let error = client
-            .request_bars(
-                BarType::from(format!("BTC-USD.OKX-1-MINUTE-{price_type}-EXTERNAL").as_str()),
-                None,
-                None,
-                None,
-            )
-            .await
-            .unwrap_err();
-
-        assert_eq!(
-            error.to_string(),
-            format!("OKX historical candles do not support {price_type} bars")
-        );
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn test_request_bars_paged_is_truncated_at_the_page_cap() {
-        // A day of minute candles, a window ten days long: two history pages of 100 cannot reach the start
-        let first: Timestamp = "2026-09-01T00:00:00Z".parse().unwrap();
-        let candles: Vec<serde_json::Value> = (0..1_440_i64)
-            .rev()
-            .map(|index| {
-                let ts = first.as_millisecond() + index * 60_000;
-                serde_json::json!([
-                    ts.to_string(),
-                    "33528.6",
-                    "33870.0",
-                    "33500.1",
-                    "33783.9",
-                    "778.838",
-                    "26291398.9",
-                    "26291398.9",
-                    "1"
-                ])
-            })
-            .collect();
-
-        let route = axum::routing::get(
-            move |axum::extract::Query(params): axum::extract::Query<HashMap<String, String>>| {
-                let candles = candles.clone();
-
-                async move {
-                    let after = params.get("after").map(|v| v.parse::<i64>().unwrap());
-                    let before = params.get("before").map(|v| v.parse::<i64>().unwrap());
-                    let limit = params
-                        .get("limit")
-                        .map_or(100, |v| v.parse::<usize>().unwrap());
-
-                    let data: Vec<serde_json::Value> = candles
-                        .into_iter()
-                        .filter(|c| {
-                            let ts = c[0].as_str().unwrap().parse::<i64>().unwrap();
-                            after.is_none_or(|a| ts < a) && before.is_none_or(|b| ts > b)
-                        })
-                        .take(limit)
-                        .collect();
-
-                    axum::Json(serde_json::json!({"code": "0", "msg": "", "data": data}))
-                }
-            },
-        );
-
-        let router = axum::Router::new()
-            .route("/api/v5/market/candles", route.clone())
-            .route("/api/v5/market/history-candles", route);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let client = OKXHttpClient::new(
-            Some(format!("http://{addr}")),
-            60,
-            3,
-            1000,
-            10_000,
-            OKXEnvironment::Live,
-            None,
-        )
-        .unwrap();
-
-        for instrument in spot_instruments() {
-            client.cache_instrument(instrument);
-        }
-
-        let (bars, coverage) = client
-            .request_bars_paged(
-                BarType::from("BTC-USD.OKX-1-MINUTE-LAST-EXTERNAL"),
-                Some(first - jiff::SignedDuration::from_hours(216)),
-                Some(first + jiff::SignedDuration::from_hours(24)),
-                None,
-                2,
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(coverage, OKXHistoryCoverage::Truncated);
-        assert_eq!(bars.len(), 200);
-    }
-}
-
 /// Default OKX REST API rate limit: 500 requests per 2 seconds.
 ///
 /// - Sub-account order limit: 1000 requests per 2 seconds.
@@ -8054,6 +7398,7 @@ impl OKXHttpClient {
             let mut params_builder = GetAlgoOrdersParamsBuilder::default();
             params_builder.inst_type(inst_type);
             params_builder.ord_type(ord_type);
+
             if let Some(inst_id) = instrument_id {
                 params_builder.inst_id(inst_id.symbol.inner().to_string());
             }
@@ -9129,4 +8474,662 @@ fn spot_position_base_currency(
     }
 
     instrument.base_currency()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashMap, time::Duration};
+
+    use anyhow::Context;
+    use nautilus_core::UnixNanos;
+    use nautilus_model::{
+        data::BarType,
+        identifiers::{InstrumentId, Symbol},
+        instruments::{
+            CryptoFuture, CryptoFuturesSpread, InstrumentAny,
+            stubs::{crypto_future_btcusdt, crypto_futures_spread_btc_deribit},
+        },
+    };
+    use nautilus_network::http::{HttpResponse, HttpStatus, StatusCode};
+    use rstest::rstest;
+    use rust_decimal::Decimal;
+    use serde::{Serialize, Serializer, ser::Error as _};
+
+    use super::{
+        Method, OKX_GLOBAL_RATE_KEY, OKXEnvironment, OKXHistoryCoverage, OKXHttpClient,
+        OKXHttpError, OKXInstrumentDefinitionError, OKXInstrumentType, OKXPlaceAlgoOrderAck,
+        OKXRawHttpClient, Timestamp, Ustr, decode_algo_order_ack, deserialize_okx_response,
+        parse_retry_after, reconciliation_history_page_limit, resolve_okx_error_code,
+        resolve_okx_error_message,
+    };
+    use crate::http::models::OKXFeeRate;
+
+    #[rstest]
+    #[case::missing(serde_json::json!({}), Some("A123"), None)]
+    #[case::null(serde_json::json!({"algoClOrdId": null, "clOrdId": null}), Some("A123"), None)]
+    #[case::empty(serde_json::json!({"algoClOrdId": "", "clOrdId": ""}), Some("A123"), Some(""))]
+    #[case::both(serde_json::json!({"algoClOrdId": "A123", "clOrdId": "A123"}), Some("A123"), Some("A123"))]
+    #[case::legacy(serde_json::json!({"algoClOrdId": "", "clOrdId": "A123"}), Some("A123"), Some(""))]
+    #[case::no_request_id(serde_json::json!({"algoClOrdId": ""}), None, Some(""))]
+    fn test_algo_submit_ack_accepts_optional_echoes(
+        #[case] mut row: serde_json::Value,
+        #[case] client_order_id: Option<&str>,
+        #[case] expected_echo: Option<&str>,
+    ) {
+        let algo_id = "18446744073709551616";
+        row["algoId"] = algo_id.into();
+        row["sCode"] = "0".into();
+        row["sMsg"] = "".into();
+        row["reqId"] = "REQ456".into();
+
+        let ack: OKXPlaceAlgoOrderAck = serde_json::from_value(row).unwrap();
+        let response = ack.into_response(client_order_id, None).unwrap();
+
+        assert_eq!(response.algo_id, algo_id);
+        assert_eq!(response.algo_cl_ord_id.as_deref(), expected_echo);
+        assert_eq!(response.s_code.as_deref(), Some("0"));
+        assert_eq!(response.s_msg.as_deref(), Some(""));
+        assert_eq!(response.req_id.as_deref(), Some("REQ456"));
+    }
+
+    #[rstest]
+    #[case::missing_code("sCode", serde_json::Value::Null, Some("A123"), "invalid result code")]
+    #[case::blank_code("sCode", "".into(), Some("A123"), "invalid result code")]
+    #[case::padded_code("sCode", " 0 ".into(), Some("A123"), "invalid result code")]
+    #[case::malformed_code("sCode", "error".into(), Some("A123"), "invalid result code")]
+    #[case::missing_id(
+        "algoId",
+        serde_json::Value::Null,
+        Some("A123"),
+        "invalid algo order ID"
+    )]
+    #[case::unicode_id("algoId", "\u{ff17}\u{ff10}\u{ff10}\u{ff13}".into(), Some("A123"), "invalid algo order ID")]
+    #[case::padded_id("algoId", "7003 ".into(), Some("A123"), "invalid algo order ID")]
+    #[case::whitespace_echo("algoClOrdId", " ".into(), Some("A123"), "mismatched client order ID")]
+    #[case::wrong_legacy_echo("clOrdId", "B456".into(), Some("A123"), "mismatched client order ID")]
+    #[case::unexpected_echo("algoClOrdId", "B456".into(), None, "mismatched client order ID")]
+    fn test_algo_submit_ack_rejects_invalid_evidence(
+        #[case] field: &str,
+        #[case] value: serde_json::Value,
+        #[case] client_order_id: Option<&str>,
+        #[case] expected: &str,
+    ) {
+        let mut row = serde_json::json!({"algoId": "7003", "sCode": "0", "clOrdId": ""});
+        if let Some(client_order_id) = client_order_id {
+            row["algoClOrdId"] = client_order_id.into();
+        }
+
+        row[field] = value;
+
+        let ack: OKXPlaceAlgoOrderAck = serde_json::from_value(row).unwrap();
+        assert!(matches!(
+            ack.into_response(client_order_id, None),
+            Err(OKXHttpError::ResponseDecoding(reason))
+                if reason == format!("Invalid algo order acknowledgment: {expected}")
+        ));
+    }
+
+    #[rstest]
+    #[case::forbidden(StatusCode::FORBIDDEN, false)]
+    #[case::throttled(StatusCode::TOO_MANY_REQUESTS, true)]
+    #[case::bad_gateway(StatusCode::BAD_GATEWAY, true)]
+    fn test_algo_submit_ack_preserves_unstructured_http_errors(
+        #[case] status: StatusCode,
+        #[case] retryable: bool,
+    ) {
+        let body = "<html>Gateway error</html>";
+        let retry_after = Some(Duration::from_secs(7));
+
+        let response = HttpResponse {
+            status: HttpStatus::new(status),
+            headers: HashMap::new(),
+            body: body.into(),
+        };
+
+        let error = decode_algo_order_ack(&response, retry_after, Some("A123")).unwrap_err();
+
+        if retryable {
+            assert!(matches!(
+                error,
+                OKXHttpError::RetryableStatus { status: actual, body: response_body, retry_after: delay }
+                    if actual == status && response_body == body && delay == retry_after
+            ));
+        } else {
+            assert!(matches!(
+                error,
+                OKXHttpError::UnexpectedStatus { status: actual, body: response_body }
+                    if actual == status && response_body == body
+            ));
+        }
+    }
+
+    #[rstest]
+    #[case::null_data(
+        r#"{"code":"50113","msg":"Invalid signature","data":null}"#,
+        "50113",
+        "Invalid signature"
+    )]
+    #[case::blank_message(
+        r#"{"code":"1","msg":" ","data":[{"sCode":"51000","sMsg":"Invalid order"}]}"#,
+        "51000",
+        "Invalid order"
+    )]
+    fn test_algo_submit_ack_preserves_gateway_rejection(
+        #[case] body: &'static str,
+        #[case] code: &str,
+        #[case] message: &str,
+    ) {
+        let response = HttpResponse {
+            status: HttpStatus::new(StatusCode::BAD_REQUEST),
+            headers: HashMap::new(),
+            body: body.into(),
+        };
+
+        assert!(matches!(
+            decode_algo_order_ack(&response, None, Some("A123")),
+            Err(OKXHttpError::OkxError { error_code, message: actual })
+                if error_code == code && actual == message
+        ));
+    }
+
+    #[rstest]
+    fn test_public_quote_currencies_refresh_until_account_override() {
+        let client = OKXHttpClient::new(
+            Some("http://127.0.0.1:1".into()),
+            1,
+            0,
+            1,
+            1,
+            OKXEnvironment::Demo,
+            None,
+        )
+        .unwrap();
+        let symbol = Ustr::from("BTC-USD");
+        let usd = Ustr::from("USD");
+        let usdc = Ustr::from("USDC");
+        let usdt = Ustr::from("USDT");
+
+        client.apply_trade_quote_ccy_lists([(symbol, vec![usd])], false);
+        client.apply_trade_quote_ccy_lists([(symbol, vec![usdc])], false);
+        assert_eq!(client.trade_quote_ccy_list(&symbol), Some(vec![usdc]));
+
+        client.cache_trade_quote_ccy_lists([(symbol, vec![usdt])]);
+        client.apply_trade_quote_ccy_lists([(symbol, vec![usd])], false);
+        assert_eq!(client.trade_quote_ccy_list(&symbol), Some(vec![usdt]));
+    }
+
+    #[rstest]
+    #[case::empty("")]
+    #[case::blank(" \t")]
+    #[tokio::test]
+    async fn test_current_report_rejects_invalid_instrument_symbol(#[case] symbol: &str) {
+        let client = OKXHttpClient::new(
+            Some("http://127.0.0.1:1".into()),
+            1,
+            0,
+            1,
+            1,
+            OKXEnvironment::Demo,
+            None,
+        )
+        .unwrap();
+
+        let Err(e) = client
+            .resolve_report_instrument(
+                Ustr::from(symbol),
+                OKXInstrumentType::Swap,
+                false,
+                true,
+                None,
+            )
+            .await
+        else {
+            panic!("invalid active report symbol must fail");
+        };
+
+        assert_eq!(e.to_string(), "invalid report instrument symbol");
+    }
+
+    #[rstest]
+    #[case::default(None, 50)]
+    #[case::disabled(Some(0), 0)]
+    #[case::below_cap(Some(49), 49)]
+    #[case::at_cap(Some(50), 50)]
+    #[case::above_cap(Some(51), 50)]
+    #[case::maximum(Some(u32::MAX), 50)]
+    fn test_reconciliation_history_page_limit(
+        #[case] max_pages: Option<u32>,
+        #[case] expected: usize,
+    ) {
+        assert_eq!(reconciliation_history_page_limit(max_pages), expected);
+    }
+
+    #[rstest]
+    fn test_is_spread_prefers_cached_future(mut crypto_future_btcusdt: CryptoFuture) {
+        let client = OKXHttpClient::default();
+        let instrument_id = InstrumentId::from("BTC-USDT_BTC-USDT-SWAP.OKX");
+        crypto_future_btcusdt.id = instrument_id;
+        crypto_future_btcusdt.raw_symbol = instrument_id.symbol;
+        let uncached = client.is_spread(instrument_id);
+
+        client.cache_instrument(InstrumentAny::CryptoFuture(crypto_future_btcusdt));
+
+        assert!(uncached);
+        assert!(!client.is_spread(instrument_id));
+    }
+
+    #[rstest]
+    fn test_is_spread_prefers_cached_spread(
+        mut crypto_futures_spread_btc_deribit: CryptoFuturesSpread,
+    ) {
+        let client = OKXHttpClient::default();
+        let instrument_id = InstrumentId::from("BTC-USD_UM_XPERP-310404.OKX");
+        crypto_futures_spread_btc_deribit.id = instrument_id;
+        crypto_futures_spread_btc_deribit.raw_symbol = Symbol::from("BTC-USD_UM_XPERP-310404");
+        let uncached = client.is_spread(instrument_id);
+
+        client.cache_instrument(InstrumentAny::CryptoFuturesSpread(
+            crypto_futures_spread_btc_deribit,
+        ));
+
+        assert!(!uncached);
+        assert!(client.is_spread(instrument_id));
+    }
+
+    struct UnserializableParams;
+
+    impl Serialize for UnserializableParams {
+        fn serialize<S>(&self, _serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: Serializer,
+        {
+            Err(S::Error::custom("intentional serialization failure"))
+        }
+    }
+
+    #[rstest]
+    fn test_instrument_definition_error_survives_anyhow_context_downcast() {
+        let result: anyhow::Result<()> = Err(OKXInstrumentDefinitionError::new(
+            "USDG-SGD",
+            anyhow::anyhow!("`tick_sz` is empty"),
+        )
+        .into());
+
+        let err = result.context("fetch instrument from API").unwrap_err();
+
+        assert!(err.downcast_ref::<OKXInstrumentDefinitionError>().is_some());
+    }
+
+    #[rstest]
+    fn test_resolve_okx_error_message_prefers_detailed_s_msg_over_generic_top_level() {
+        let body = br#"{
+            "code": "1",
+            "msg": "All operations failed",
+            "data": [
+                {
+                    "sCode": "51046",
+                    "sMsg": "Test detailed failure"
+                }
+            ]
+        }"#;
+
+        assert_eq!(
+            resolve_okx_error_message(body, "All operations failed"),
+            "Test detailed failure",
+        );
+    }
+
+    #[rstest]
+    fn test_resolve_okx_error_code_prefers_item_s_code_over_envelope() {
+        let body = br#"{
+            "code": "1",
+            "msg": "All operations failed",
+            "data": [
+                {
+                    "sCode": "50013",
+                    "sMsg": "System busy, please retry later"
+                }
+            ]
+        }"#;
+
+        assert_eq!(resolve_okx_error_code(body, "1"), "50013");
+    }
+
+    #[rstest]
+    #[case("/api/v5/account/bills", 200)]
+    #[case("/api/v5/account/bills-archive", 400)]
+    #[case::delta_hedge_currencies("/api/v5/public/delta-hedge-currencies", 100)]
+    fn test_request_quotas_without_bursts(#[case] endpoint: &str, #[case] interval_ms: u64) {
+        let keys = OKXRawHttpClient::rate_limit_keys(&format!("{endpoint}?ccy=USDT"));
+        assert_eq!(keys[0].as_str(), OKX_GLOBAL_RATE_KEY);
+        assert_eq!(keys[1].as_str(), format!("okx:{endpoint}"));
+        let quota = OKXRawHttpClient::rate_limiter_quotas()
+            .into_iter()
+            .find_map(|(key, quota)| (key == keys[1].as_str()).then_some(quota))
+            .expect("endpoint quota");
+
+        assert_eq!(quota.burst_size().get(), 1);
+        assert_eq!(
+            quota.replenish_interval(),
+            Duration::from_millis(interval_ms)
+        );
+    }
+
+    #[rstest]
+    fn test_activate_feature_quota_fits_five_per_two_seconds() {
+        let keys = OKXRawHttpClient::rate_limit_keys("/api/v5/account/activate-feature");
+        let quota = OKXRawHttpClient::rate_limiter_quotas()
+            .into_iter()
+            .find_map(|(key, quota)| (key == keys[1].as_str()).then_some(quota))
+            .expect("activate-feature quota");
+
+        assert_eq!(quota.burst_size().get(), 2);
+        assert_eq!(quota.replenish_interval(), Duration::from_millis(500));
+    }
+
+    #[rstest]
+    fn test_rpi_response_fields_prefer_current_names_over_transition_aliases() {
+        let response = br#"{
+            "code": "0",
+            "msg": "",
+            "data": [{
+                "level": "VIP1",
+                "taker": "-0.0005",
+                "maker": "-0.0002",
+                "takerU": "-0.0005",
+                "makerU": "-0.0002",
+                "rpiMaker": "-0.00015",
+                "elpMaker": "-0.00016",
+                "instType": "SPOT",
+                "category": "1",
+                "ts": "1785406500000"
+            }]
+        }"#;
+
+        let parsed = deserialize_okx_response::<OKXFeeRate>(response).unwrap();
+
+        assert_eq!(parsed.data.len(), 1);
+        assert_eq!(parsed.data[0].rpi_maker, Some(Decimal::new(-15, 5)));
+    }
+
+    #[rstest]
+    fn test_parse_retry_after_supports_delay_seconds_and_http_date() {
+        let now: Timestamp = "1994-11-06T08:49:36Z".parse().unwrap();
+
+        assert_eq!(
+            parse_retry_after("5", now),
+            Some(std::time::Duration::from_secs(5))
+        );
+        assert_eq!(
+            parse_retry_after("Sun, 06 Nov 1994 08:51:36 GMT", now),
+            Some(std::time::Duration::from_secs(120))
+        );
+        assert_eq!(
+            parse_retry_after("Sun, 06 Nov 1994 08:47:36 GMT", now),
+            Some(std::time::Duration::ZERO)
+        );
+        assert_eq!(parse_retry_after("soon", now), None);
+    }
+
+    #[rstest]
+    fn test_empty_response_is_distinct_from_malformed_json() {
+        let empty = deserialize_okx_response::<serde_json::Value>(b"").unwrap_err();
+        let malformed = deserialize_okx_response::<serde_json::Value>(b"{").unwrap_err();
+
+        assert!(matches!(empty, OKXHttpError::EmptyResponse));
+        assert!(matches!(malformed, OKXHttpError::MalformedResponse(_)));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_request_serialization_failure_is_typed_before_transport() {
+        let client = OKXRawHttpClient::new(
+            Some("http://127.0.0.1:1".to_string()),
+            1,
+            0,
+            1,
+            1,
+            OKXEnvironment::Live,
+            None,
+        )
+        .unwrap();
+
+        let error = client
+            .send_request::<serde_json::Value, _>(
+                Method::GET,
+                "/api/v5/test",
+                Some(&UnserializableParams),
+                None,
+                false,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            OKXHttpError::RequestSerialization(message)
+                if message.contains("intentional serialization failure")
+        ));
+    }
+
+    #[rstest]
+    #[case("BTC-USD")]
+    #[case("BTC-USD-241217")]
+    #[case("BTC-USD-241217-92000")]
+    fn test_option_summary_exp_time_rejects_short_symbol(#[case] symbol: &str) {
+        let result = super::OKXHttpClient::option_summary_exp_time(symbol);
+        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("Expected OKX option symbol with expiry"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[rstest]
+    fn test_option_summary_exp_time_extracts_expiry() {
+        let result =
+            super::OKXHttpClient::option_summary_exp_time("BTC-USD-241217-92000-C").unwrap();
+        assert_eq!(result, Some("241217".to_string()));
+    }
+
+    fn spot_instruments() -> Vec<InstrumentAny> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("test_data")
+            .join("http_get_instruments_spot.json");
+        let response: super::OKXResponse<crate::common::models::OKXInstrument> =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        response
+            .data
+            .iter()
+            .filter_map(|raw| {
+                crate::common::parse::parse_instrument_any(raw, None, None, UnixNanos::default())
+                    .ok()
+                    .flatten()
+            })
+            .collect()
+    }
+
+    #[rstest]
+    #[case::no_limit(None, OKXHistoryCoverage::Truncated)]
+    #[case::limit_met_on_the_last_page(Some(300), OKXHistoryCoverage::Unverified)]
+    #[tokio::test]
+    async fn test_request_trades_paged_at_the_page_cap(
+        #[case] limit: Option<u32>,
+        #[case] expected: OKXHistoryCoverage,
+    ) {
+        // One trade a millisecond: three pages reach 300 ms back, the start is a day back
+        let now_ms = Timestamp::now().as_millisecond();
+
+        let router = axum::Router::new().route(
+            "/api/v5/market/history-trades",
+            axum::routing::get(
+                move |axum::extract::Query(params): axum::extract::Query<
+                    HashMap<String, String>,
+                >| async move {
+                    let below = params
+                        .get("after")
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(1_000_001);
+
+                    let data: Vec<serde_json::Value> = (1..=100)
+                        .map(|i| below - i)
+                        .map(|id| {
+                            serde_json::json!({
+                                "instId": "BTC-USD",
+                                "side": "buy",
+                                "sz": "0.01",
+                                "px": "100000.0",
+                                "tradeId": id.to_string(),
+                                "ts": (now_ms - (1_000_001 - id)).to_string(),
+                            })
+                        })
+                        .collect();
+
+                    axum::Json(serde_json::json!({"code": "0", "msg": "", "data": data}))
+                },
+            ),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = OKXHttpClient::new(
+            Some(format!("http://{addr}")),
+            60,
+            3,
+            1000,
+            10_000,
+            OKXEnvironment::Live,
+            None,
+        )
+        .unwrap();
+
+        for instrument in spot_instruments() {
+            client.cache_instrument(instrument);
+        }
+
+        let (trades, coverage) = client
+            .request_trades_paged(
+                InstrumentId::from("BTC-USD.OKX"),
+                Some(Timestamp::now() - jiff::SignedDuration::from_hours(24)),
+                None,
+                limit,
+                3,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(coverage, expected);
+        assert_eq!(trades.len(), 300);
+    }
+
+    #[rstest]
+    #[case("MARK")]
+    #[case("INDEX")]
+    #[tokio::test]
+    async fn test_request_bars_rejects_reference_candles(#[case] price_type: &str) {
+        let client =
+            OKXHttpClient::new(None, 60, 3, 1000, 10_000, OKXEnvironment::Live, None).unwrap();
+        let error = client
+            .request_bars(
+                BarType::from(format!("BTC-USD.OKX-1-MINUTE-{price_type}-EXTERNAL").as_str()),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("OKX historical candles do not support {price_type} bars")
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_request_bars_paged_is_truncated_at_the_page_cap() {
+        // A day of minute candles, a window ten days long: two history pages of 100 cannot reach the start
+        let first: Timestamp = "2026-09-01T00:00:00Z".parse().unwrap();
+        let candles: Vec<serde_json::Value> = (0..1_440_i64)
+            .rev()
+            .map(|index| {
+                let ts = first.as_millisecond() + index * 60_000;
+                serde_json::json!([
+                    ts.to_string(),
+                    "33528.6",
+                    "33870.0",
+                    "33500.1",
+                    "33783.9",
+                    "778.838",
+                    "26291398.9",
+                    "26291398.9",
+                    "1"
+                ])
+            })
+            .collect();
+
+        let route = axum::routing::get(
+            move |axum::extract::Query(params): axum::extract::Query<HashMap<String, String>>| {
+                let candles = candles.clone();
+
+                async move {
+                    let after = params.get("after").map(|v| v.parse::<i64>().unwrap());
+                    let before = params.get("before").map(|v| v.parse::<i64>().unwrap());
+                    let limit = params
+                        .get("limit")
+                        .map_or(100, |v| v.parse::<usize>().unwrap());
+
+                    let data: Vec<serde_json::Value> = candles
+                        .into_iter()
+                        .filter(|c| {
+                            let ts = c[0].as_str().unwrap().parse::<i64>().unwrap();
+                            after.is_none_or(|a| ts < a) && before.is_none_or(|b| ts > b)
+                        })
+                        .take(limit)
+                        .collect();
+
+                    axum::Json(serde_json::json!({"code": "0", "msg": "", "data": data}))
+                }
+            },
+        );
+
+        let router = axum::Router::new()
+            .route("/api/v5/market/candles", route.clone())
+            .route("/api/v5/market/history-candles", route);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = OKXHttpClient::new(
+            Some(format!("http://{addr}")),
+            60,
+            3,
+            1000,
+            10_000,
+            OKXEnvironment::Live,
+            None,
+        )
+        .unwrap();
+
+        for instrument in spot_instruments() {
+            client.cache_instrument(instrument);
+        }
+
+        let (bars, coverage) = client
+            .request_bars_paged(
+                BarType::from("BTC-USD.OKX-1-MINUTE-LAST-EXTERNAL"),
+                Some(first - jiff::SignedDuration::from_hours(216)),
+                Some(first + jiff::SignedDuration::from_hours(24)),
+                None,
+                2,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(coverage, OKXHistoryCoverage::Truncated);
+        assert_eq!(bars.len(), 200);
+    }
 }

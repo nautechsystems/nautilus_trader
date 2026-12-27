@@ -683,6 +683,7 @@ struct TestServerState {
     request_count: Arc<parking_lot::Mutex<usize>>,
     rate_limit_after: usize,
     cancel_replace_params: Arc<parking_lot::Mutex<Option<HashMap<String, String>>>>,
+    new_order_params: Arc<parking_lot::Mutex<Option<HashMap<String, String>>>>,
 }
 
 impl TestServerState {
@@ -691,6 +692,7 @@ impl TestServerState {
             request_count: Arc::new(parking_lot::Mutex::new(0)),
             rate_limit_after: limit,
             cancel_replace_params: Arc::default(),
+            new_order_params: Arc::default(),
         }
     }
 
@@ -1150,6 +1152,7 @@ fn create_router(state: Arc<TestServerState>) -> Router {
                             .get("newClientOrderId")
                             .cloned()
                             .unwrap_or_else(|| "test-order-1".to_string());
+                        *state.new_order_params.lock() = Some(params);
                         sbe_response(build_new_order_response(
                             99999,
                             &symbol,
@@ -2090,9 +2093,17 @@ async fn test_domain_request_fill_reports() {
 }
 
 #[rstest]
+#[case::no_display_qty(None, None)]
+#[case::below_quantity(Some("0.04"), Some("0.04"))]
+#[case::equal_to_quantity(Some("0.1"), None)]
+#[case::above_quantity(Some("0.2"), None)]
 #[tokio::test]
-async fn test_domain_submit_order() {
-    let addr = start_test_server(Arc::new(TestServerState::default())).await;
+async fn test_domain_submit_order(
+    #[case] display_qty: Option<&str>,
+    #[case] expected_iceberg_qty: Option<&str>,
+) {
+    let state = Arc::new(TestServerState::default());
+    let addr = start_test_server(state.clone()).await;
     let base_url = format!("http://{addr}");
 
     let client = create_domain_client_with_instruments(
@@ -2118,14 +2129,20 @@ async fn test_domain_submit_order() {
             None,
             false,
             false,
-            None,
+            display_qty.map(Quantity::from),
             true,
         )
         .await
         .unwrap();
 
+    let params = state.new_order_params.lock().take().unwrap();
     assert_eq!(report.venue_order_id, VenueOrderId::from("99999"));
     assert_eq!(report.client_order_id, Some(client_order_id));
+    assert_eq!(params["quantity"], "0.1");
+    assert_eq!(
+        params.get("icebergQty").map(String::as_str),
+        expected_iceberg_qty
+    );
 }
 
 #[rstest]

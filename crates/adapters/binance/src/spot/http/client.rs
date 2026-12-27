@@ -4085,7 +4085,9 @@ impl BinanceSpotHttpClient {
         let qty_str = quantity.to_string();
         let price_str = price.map(|p| p.to_string());
         let stop_price_str = trigger_price.map(|p| p.to_string());
-        let iceberg_qty_str = display_qty.map(|q| q.to_string());
+        let iceberg_qty_str = display_qty
+            .filter(|qty| *qty < quantity)
+            .map(|qty| qty.to_string());
         let client_id_str = encode_broker_id(&client_order_id, BINANCE_NAUTILUS_SPOT_BROKER_ID);
 
         if quote_quantity && binance_order_type != BinanceSpotOrderType::Market {

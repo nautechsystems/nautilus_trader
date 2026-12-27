@@ -9539,6 +9539,60 @@ mod spread_price_allocator {
     }
 
     #[rstest]
+    fn test_spread_price_allocator_accepts_unrepresentable_references() {
+        let mut legs = [
+            Leg::new(1, "2000", "2001", "1"),
+            Leg::new(-1, "1200", "1201", "1"),
+        ];
+
+        // The quotes put the leg references at 2000.5 and 1200.5
+        for leg in &mut legs {
+            leg.scheme = Some("TOPIX100");
+        }
+
+        assert_eq!(
+            execute(&legs, "800").unwrap(),
+            [Price::from("2000"), Price::from("1200")]
+        );
+    }
+
+    #[rstest]
+    fn test_spread_price_allocator_keeps_representable_adjacent_tick() {
+        let scheme = TieredTickScheme::new(&[(10.0, 11.0, 0.5), (12.0, 14.0, 1.0)], 1, 10).unwrap();
+        register_tick_scheme("ALLOC_ADJACENT_TICK", TickScheme::Tiered(scheme)).unwrap();
+
+        let mut legs = [
+            Leg::new(1, "10", "12", "1"),
+            Leg::new(9, "20", "22", "1"),
+            Leg::new(-6, "30", "31", "1"),
+        ];
+
+        // The reference is near 10.6, between 10.5 and 12, and the leg cannot represent 10.5
+        legs[0].scheme = Some("ALLOC_ADJACENT_TICK");
+
+        assert_eq!(
+            execute(&legs, "12").unwrap(),
+            [Price::from("12"), Price::from("20"), Price::from("30")]
+        );
+    }
+
+    #[rstest]
+    fn test_spread_price_allocator_searches_past_unrepresentable_ticks() {
+        let mut legs = [
+            Leg::new(2, "2000", "2000", "1"),
+            Leg::new(-3, "1200", "1200", "1"),
+        ];
+
+        // The nearest ticks are 1999.5 and 2000.5, which the leg's precision cannot represent
+        legs[0].scheme = Some("TOPIX100");
+
+        assert_eq!(
+            execute(&legs, "401").unwrap(),
+            [Price::from("1999"), Price::from("1199")]
+        );
+    }
+
+    #[rstest]
     #[case::fractional_target(1, -1, "0.05", "0.1", Some(SIGNIFICANT_FIGURES_TICK_SCHEME_NAME))]
     #[case::ratio(2, -2, "0.10", "0.1", Some(SIGNIFICANT_FIGURES_TICK_SCHEME_NAME))]
     #[case::mixed(1, -1, "0.05", "0.50", None)]

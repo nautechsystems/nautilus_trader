@@ -83,6 +83,7 @@ pub(super) fn bench_spreads(c: &mut Criterion) {
 struct Case {
     name: &'static str,
     legs: Vec<Leg>,
+    bounds: Option<[&'static str; 2]>,
     target: &'static str,
     expected: Vec<&'static str>,
     orders: usize,
@@ -113,6 +114,7 @@ fn cases() -> Vec<Case> {
             leg(1, "1.010", "1.020", None),
             leg(-1, "0.510", "0.520", None),
         ],
+        bounds: None,
         target: "0.500",
         expected: vec!["1.020", "0.520"],
         orders: 100,
@@ -176,6 +178,16 @@ fn cases() -> Vec<Case> {
     topix.target = "0.010";
     topix.expected.clear();
     topix.orders = 1;
+    let mut bounded = anchor();
+    bounded.name = "bounded_no_solution";
+    bounded.legs = vec![
+        leg(1, "3000.000", "3000.000", Some("TOPIX100")),
+        leg(-1, "3000.000", "3000.000", Some("TOPIX100")),
+    ];
+    bounded.bounds = Some(["2999.000", "3001.000"]);
+    bounded.target = "0.010";
+    bounded.expected.clear();
+    bounded.orders = 16;
     vec![
         anchor(),
         fixed,
@@ -186,6 +198,7 @@ fn cases() -> Vec<Case> {
         mtl,
         betfair,
         topix,
+        bounded,
     ]
 }
 
@@ -232,6 +245,12 @@ fn setup(case: &Case) -> Scenario {
                 .build()
                 .unwrap();
             instrument.tick_scheme = spec.scheme.map(Into::into);
+
+            if let Some([min, max]) = case.bounds {
+                instrument.min_price = Some(Price::from(min));
+                instrument.max_price = Some(Price::from(max));
+            }
+
             cache
                 .borrow_mut()
                 .add_instrument(instrument.into())

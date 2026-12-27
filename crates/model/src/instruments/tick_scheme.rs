@@ -603,22 +603,24 @@ impl TieredTickScheme {
 }
 
 impl TickSchemeRule for TieredTickScheme {
-    fn next_bid_price(&self, value: f64, n: i32, _precision: u8) -> Option<Price> {
+    fn next_bid_price(&self, value: f64, n: i32, precision: u8) -> Option<Price> {
         if value.is_nan() {
             return None;
         }
 
         let raw = limit_raw(OrderSide::Buy, value, self.precision);
-        self.next_price_from_raw(OrderSide::Buy, raw, n)
+        let tick = self.next_price_from_raw(OrderSide::Buy, raw, n)?;
+        tick_at_precision(tick, precision)
     }
 
-    fn next_ask_price(&self, value: f64, n: i32, _precision: u8) -> Option<Price> {
+    fn next_ask_price(&self, value: f64, n: i32, precision: u8) -> Option<Price> {
         if value.is_nan() {
             return None;
         }
 
         let raw = limit_raw(OrderSide::Sell, value, self.precision);
-        self.next_price_from_raw(OrderSide::Sell, raw, n)
+        let tick = self.next_price_from_raw(OrderSide::Sell, raw, n)?;
+        tick_at_precision(tick, precision)
     }
 
     fn next_price_from_decimal(
@@ -1047,6 +1049,15 @@ fn decimal_limit_raw(side: OrderSide, value: Decimal, scale: u8) -> Option<i128>
     value
         .mantissa()
         .checked_mul(10_i128.pow(scale - value.scale()))
+}
+
+fn tick_at_precision(tick: Price, precision: u8) -> Option<Price> {
+    // Avoids the conversion cost on this hot path
+    if precision == tick.precision {
+        return Some(tick);
+    }
+
+    Price::from_raw_checked(tick_raw_at_precision(tick, precision)?, precision).ok()
 }
 
 fn tick_raw_at_precision(tick: Price, precision: u8) -> Option<PriceRaw> {
@@ -1934,6 +1945,34 @@ mod tests {
         let scheme = TieredTickScheme::new(&[(1.0, 2.0, 0.05)], 2, 100).unwrap();
         let ask = scheme.next_ask_price(1.051, 0, 2).unwrap();
         assert_eq!(ask, Price::new(1.10, 2));
+    }
+
+    #[rstest]
+    #[case::lower(1, "1000.0", "1000.5")]
+    #[case::higher(6, "1000.000000", "1000.500000")]
+    fn tiered_tick_scheme_returns_requested_precision(
+        #[case] precision: u8,
+        #[case] expected_bid: &str,
+        #[case] expected_ask: &str,
+    ) {
+        let scheme = TieredTickScheme::topix100();
+
+        let bid = scheme.next_bid_price(1000.3, 0, precision).unwrap();
+        let ask = scheme.next_ask_price(1000.3, 0, precision).unwrap();
+
+        assert_eq!(bid, Price::from(expected_bid));
+        assert_eq!(bid.precision, precision);
+        assert_eq!(ask, Price::from(expected_ask));
+        assert_eq!(ask.precision, precision);
+    }
+
+    #[rstest]
+    fn tiered_tick_scheme_unrepresentable_tick_returns_none() {
+        let scheme = TieredTickScheme::topix100();
+
+        // Both values resolve to the 1000.5 tick, which precision 0 cannot represent
+        assert_eq!(scheme.next_bid_price(1000.7, 0, 0), None);
+        assert_eq!(scheme.next_ask_price(1000.3, 0, 0), None);
     }
 
     #[rstest]

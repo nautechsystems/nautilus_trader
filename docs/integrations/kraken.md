@@ -450,7 +450,7 @@ Kraken takes a `GTD` expiry in whole seconds, so the adapter drops any fraction 
 | `post_only`      | ✓    | ✓       | Available for limit orders.                                |
 | `reduce_only`    | ✓    | ✓       | Spot requires a margin account and resolved leverage.      |
 | `quote_quantity` | ✓    | -       | Spot only. Volume in quote currency (`viqc`); REST routed. |
-| `display_qty`    | ✓    | -       | Spot only. Iceberg orders (`displayvol`).                  |
+| `display_qty`    | ✓    | -       | Spot only. Iceberg (`displayvol`) if below the quantity.   |
 
 ### Trigger types
 

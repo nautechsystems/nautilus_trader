@@ -276,7 +276,7 @@ then warns and sends `GTC`, while Nautilus cancels the order at its local expiry
 | Order Modification | ✓    | ✓            | ✓            | Price and quantity for `LIMIT` orders only. |
 | OCO Orders         | ✓    | -            | -            | Spot OCO submitted via `orderList/oco`.     |
 | Bracket Orders     | -    | -            | -            | *Planned*. Currently denied at submission.  |
-| Iceberg Orders     | ✓    | -            | -            | Spot `icebergQty` from `display_qty`.       |
+| Iceberg Orders     | ✓    | -            | -            | Spot `icebergQty`, if `display_qty` < size. |
 
 The adapter denies in-place trigger price changes locally and emits `OrderModifyDenied`.
 To change the trigger price, cancel the conditional order and wait for confirmation
