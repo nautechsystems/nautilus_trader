@@ -845,8 +845,8 @@ Bootstrap, periodic refresh, and instrument requests apply the filters after fet
 Requests with both `start` and `end` unset also publish new or changed matching definitions. A request
 for an excluded instrument returns a failed completion.
 
-When refreshed metadata stops matching, the client omits the instrument from subscription replay
-and removes it from the all-dex context feed. Existing subscriptions retain their parsing context.
+When refreshed metadata stops matching, the client removes the instrument from its cached definitions
+and the all-dex context feed. Existing subscriptions retain their parsing context and replay on WebSocket reconnect.
 A filter exclusion does not signal a venue removal.
 
 Include instruments with open orders or positions covered by startup reconciliation. An unresolved
@@ -2307,7 +2307,7 @@ origin, and proxy route match.
 
 | Limit             | Maximum      | Applies to                                                       |
 | ----------------- | -----------: | ---------------------------------------------------------------- |
-| Outbound messages | 2,000/minute | Subscriptions, unsubscriptions, posts, heartbeats, and pongs.    |
+| Outbound messages | 2,000/minute | Subscriptions, unsubscriptions, posts, and heartbeats.           |
 | In-flight posts   |          100 | Simultaneous post requests.                                      |
 | Connections       |           10 | Simultaneous connections.                                        |
 | New connections   |    30/minute | Initial connections and reconnect attempts.                      |
@@ -2318,7 +2318,8 @@ origin, and proxy route match.
 
 Automatic reconnects retain the logical connection slot and active subscription reservations.
 They still consume the new-connection rate. A confirmed unsubscribe, explicit client disconnect,
-or terminal handler exit releases the corresponding subscription reservations.
+or terminal handler exit releases the corresponding subscription reservations. A reconnect also
+releases the reservations of unconfirmed unsubscribes and expired outcomes that replay skips.
 
 #### Post deadlines and retries
 

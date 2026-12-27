@@ -33,9 +33,9 @@ impl HyperliquidDataClientConfig {
     ///
     /// The `stale_stream_*` options control the stream health monitor. With recovery
     /// enabled, a stale stream is warned about first, then acted on once per recovery
-    /// cooldown. A stale order book delta stream, including depth that shares its stream,
+    /// cooldown. Any stale compact `l2` book, or `l2Book` stream with a delta subscription,
     /// starts shared book recovery, which resubscribes until a fresh snapshot arrives.
-    /// Depth-only and BBO streams receive a targeted resubscribe (preserving the original
+    /// Depth-only `l2Book` and BBO streams receive a targeted resubscribe (preserving the original
     /// `l2Book` options) and escalate to a full WebSocket reconnect after
     /// `stale_stream_max_targeted_resubscribes` failed attempts. Fresh data resets the ladder. See the Hyperliquid integration guide
     /// ("Stream health and recovery") for details.
