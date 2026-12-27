@@ -930,13 +930,23 @@ Mark prices, index prices, and funding rates apply to both standard and HIP-3 pe
 | TWAP history      | ✓    | -        | -     | `HyperliquidTwapHistory`      | Opt-in custom data from `userTwapHistory`.       |
 | TWAP slice fills  | ✓    | -        | -     | `HyperliquidTwapSliceFill`    | Opt-in custom data from `userTwapSliceFills`.    |
 
-:::note
-Historical quotes are unsupported. `request_trades` uses `recentTrades`, a newest-first snapshot with no
-time-range query. It filters to `[start, end]` and keeps the most recent `limit` trades. Requests older than
-the snapshot log a warning and return the available subset, possibly empty. Self-hosted `/info` nodes lack
-the required indexer and return HTTP 422, which the adapter treats as no coverage and answers with an empty
-response. Live trades remain available through WebSocket `trades`.
-:::
+Historical quotes are unsupported.
+
+### Historical trade requests
+
+The data client fetches the bounded, newest-first `recentTrades` snapshot for `RequestTrades` and for
+`RequestCustomData` with `HyperliquidPublicTrade`. It filters the snapshot to `[start, end]` locally and
+keeps the most recent `limit` trades. Requests that reach before the snapshot log a warning and return
+the available subset, which can be empty.
+
+- **HTTP 200 with `[]`** completes either request successfully with an empty batch.
+- **HTTP 422** completes either accepted request with `DataEvent::RequestFailed`.
+
+The standalone `HyperliquidHttpClient` returns an empty collection from `request_public_trades` on
+HTTP 422 in Rust and Python. Awaiting `HyperliquidHttpClient.request_trades` in Python raises `ValueError`
+because that method does not support historical market trades.
+
+Live trades remain available through WebSocket `trades`.
 
 ### Order book precision controls
 
@@ -1066,8 +1076,8 @@ self.subscribe_data(
 
 Public trades share one venue `trades` subscription with `TradeTick` when both are requested.
 Each event includes its counterparty data and is independently Arrow-serializable, so catalog recording
-and queries need no join with a separate `users` event. `RequestCustomData` uses the same recent-only
-`recentTrades` snapshot as historical trade requests.
+and queries need no join with a separate `users` event. See [historical trade requests](#historical-trade-requests)
+for snapshot coverage and completion behavior.
 
 #### TWAP history and fills
 

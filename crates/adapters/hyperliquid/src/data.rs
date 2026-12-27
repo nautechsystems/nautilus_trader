@@ -1702,23 +1702,10 @@ impl DataClient for HyperliquidDataClient {
         let end_nanos = datetime_to_unix_nanos(request.end);
 
         self.spawn_request("trade request", request_id, async move {
-            // `recentTrades` depends on the Hyperliquid indexer; nodes without it
-            // return HTTP 422. Treat that as "no coverage" and serve an empty
-            // response so the awaiting caller still completes.
-            let raw_trades = match http.info_recent_trades(&coin).await {
-                Ok(trades) => trades,
-                Err(e) if e.is_unprocessable_entity() => {
-                    log::warn!(
-                        "Recent trades endpoint unavailable for {instrument_id} \
-                         (requires the Hyperliquid indexer); sending empty response"
-                    );
-                    Vec::new()
-                }
-                Err(e) => {
-                    return Err(anyhow::Error::new(e))
-                        .with_context(|| format!("trades request failed for {instrument_id}"));
-                }
-            };
+            let raw_trades = http
+                .info_recent_trades(&coin)
+                .await
+                .with_context(|| format!("trades request failed for {instrument_id}"))?;
 
             let mut trades: Vec<TradeTick> = Vec::with_capacity(raw_trades.len());
             for raw in &raw_trades {
@@ -1775,9 +1762,8 @@ impl DataClient for HyperliquidDataClient {
 
         self.spawn_request("public trade request", request_id, async move {
             let trades = http
-                .request_public_trades(instrument_id, start, end, limit)
+                .collect_public_trades(instrument_id, start, end, limit)
                 .await
-                .map_err(anyhow::Error::new)
                 .with_context(|| format!("public trades request failed for {instrument_id}"))?;
             let data: Vec<CustomData> = trades
                 .into_iter()

@@ -169,9 +169,6 @@ impl Error {
     }
 
     /// Check if the error is an HTTP 422 Unprocessable Entity response.
-    ///
-    /// Hyperliquid returns 422 from info endpoints that depend on the indexer
-    /// (such as `recentTrades`) when served by a node without it.
     pub fn is_unprocessable_entity(&self) -> bool {
         matches!(self, Self::Http { status: 422, .. })
     }

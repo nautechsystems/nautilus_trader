@@ -38,6 +38,7 @@ use axum::{
         State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
+    http::StatusCode,
     response::{IntoResponse, Json, Response},
     routing::post,
 };
@@ -89,6 +90,11 @@ use nautilus_network::{
 };
 use nautilus_testkit::clock::with_clock_hold;
 use parking_lot::Mutex;
+#[cfg(feature = "python")]
+use pyo3::{
+    Py, Python,
+    types::{PyDict, PyDictMethods},
+};
 use rstest::rstest;
 use serde_json::{Value, json};
 use ustr::Ustr;
@@ -107,6 +113,8 @@ use crate::{
     },
     factories::HyperliquidDataClientFactory,
     http::{
+        client::HyperliquidHttpClient,
+        error::Error,
         models::{HyperliquidL2Book, PerpMeta},
         query::InfoRequest,
     },
@@ -137,9 +145,7 @@ struct TestServerState {
     withhold_next_l2_book: Arc<tokio::sync::Mutex<bool>>,
     // When set, `l2Book` frames carry a timestamp the adapter cannot convert
     invalid_l2_book: Arc<tokio::sync::Mutex<bool>>,
-    // When set, the `recentTrades` info endpoint responds with HTTP 422 to
-    // emulate a node without the Hyperliquid indexer.
-    recent_trades_unavailable: Arc<tokio::sync::Mutex<bool>>,
+    recent_trades_response: Option<(StatusCode, Value)>,
     // When set, the standard perp dex lists `NEWCOIN` after its fixture assets to
     // emulate a market listed after the client connected.
     new_perp_listed: Arc<tokio::sync::Mutex<bool>>,
@@ -350,12 +356,8 @@ async fn handle_info(State(state): State<TestServerState>, body: axum::body::Byt
             Json(book).into_response()
         }
         "recentTrades" => {
-            if *state.recent_trades_unavailable.lock().await {
-                return (
-                    axum::http::StatusCode::UNPROCESSABLE_ENTITY,
-                    Json(json!({"error": "recentTrades unavailable"})),
-                )
-                    .into_response();
+            if let Some((status, body)) = state.recent_trades_response {
+                return (status, Json(body)).into_response();
             }
             Json(load_json("http_recent_trades_btc.json")).into_response()
         }
@@ -5026,11 +5028,18 @@ async fn test_data_client_request_book_snapshot_with_depth() {
 }
 
 #[rstest]
+#[case::trades(None, &["300001", "300002", "300003"])]
+#[case::empty(Some((StatusCode::OK, json!([]))), &[])]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_data_client_request_trades() {
-    // `request_trades` fetches the `recentTrades` snapshot and always emits a
-    // `TradesResponse` so the awaiting caller completes.
-    let state = TestServerState::default();
+async fn test_data_client_request_trades(
+    #[case] recent_trades_response: Option<(StatusCode, Value)>,
+    #[case] expected_ids: &[&str],
+) {
+    let state = TestServerState {
+        recent_trades_response,
+        ..TestServerState::default()
+    };
+
     let addr = start_mock_server(state).await;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     set_data_event_sender(tx);
@@ -5042,13 +5051,15 @@ async fn test_data_client_request_trades() {
     drain_initial_events(&mut rx).await;
 
     let instrument_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    let request_id = UUID4::new();
+
     let cmd = RequestTrades::new(
         instrument_id,
         None,
         None,
         None,
         Some(*HYPERLIQUID_CLIENT_ID),
-        UUID4::new(),
+        request_id,
         UnixNanos::default(),
         None,
     );
@@ -5059,22 +5070,33 @@ async fn test_data_client_request_trades() {
         .expect("timeout waiting for trades response")
         .expect("channel closed");
 
-    match event {
-        DataEvent::Response(DataResponse::Trades(trades_response)) => {
-            assert_eq!(trades_response.instrument_ids, vec![instrument_id]);
-            // Fixture carries three trades; the response is sorted ascending.
-            assert_eq!(trades_response.data.len(), 3);
-            assert_eq!(trades_response.data[0].trade_id.to_string(), "300001");
-            assert_eq!(trades_response.data[2].trade_id.to_string(), "300003");
-            assert!(
-                trades_response.data[0].ts_event <= trades_response.data[2].ts_event,
-                "trades should be ascending by ts_event",
-            );
-        }
-        other => panic!("Expected Trades response, was: {other:?}"),
-    }
-
     client.disconnect().await.unwrap();
+
+    let DataEvent::Response(DataResponse::Trades(response)) = event else {
+        panic!("Expected Trades response, was: {event:?}");
+    };
+
+    assert_eq!(response.correlation_id, request_id);
+    assert_eq!(response.client_id, *HYPERLIQUID_CLIENT_ID);
+    assert_eq!(response.instrument_ids, [instrument_id]);
+    assert_eq!(
+        response
+            .data
+            .iter()
+            .map(|trade| trade.trade_id.as_str())
+            .collect::<Vec<_>>(),
+        expected_ids,
+    );
+    assert!(
+        response
+            .data
+            .windows(2)
+            .all(|pair| pair[0].ts_event <= pair[1].ts_event)
+    );
+    assert_eq!(
+        rx.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
 }
 
 #[rstest]
@@ -5550,9 +5572,18 @@ async fn test_data_client_request_unsupported_custom_data() {
 }
 
 #[rstest]
+#[case::trades(None, &["300001", "300002", "300003"])]
+#[case::empty(Some((StatusCode::OK, json!([]))), &[])]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_data_client_request_public_trades() {
-    let state = TestServerState::default();
+async fn test_data_client_request_public_trades(
+    #[case] recent_trades_response: Option<(StatusCode, Value)>,
+    #[case] expected_ids: &[&str],
+) {
+    let state = TestServerState {
+        recent_trades_response,
+        ..TestServerState::default()
+    };
+
     let addr = start_mock_server(state).await;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     set_data_event_sender(tx);
@@ -5561,7 +5592,7 @@ async fn test_data_client_request_public_trades() {
     let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
     client.connect().await.unwrap();
 
-    while rx.try_recv().is_ok() {}
+    drain_initial_events(&mut rx).await;
 
     let instrument_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
 
@@ -5591,25 +5622,22 @@ async fn test_data_client_request_public_trades() {
         .await
         .expect("timeout waiting for public trades response")
         .expect("channel closed");
+    client.disconnect().await.unwrap();
 
     let DataEvent::Response(DataResponse::Data(response)) = event else {
-        panic!("Expected custom data response");
+        panic!("Expected custom data response, was: {event:?}");
     };
-    let trades = response
+
+    let rows = response
         .data
         .as_ref()
         .downcast_ref::<Vec<CustomData>>()
         .expect("expected Vec<CustomData> payload");
-    let trade = trades
-        .first()
-        .expect("expected public trade")
-        .data
-        .as_any()
-        .downcast_ref::<HyperliquidPublicTrade>()
-        .expect("expected HyperliquidPublicTrade");
     let expected_identifier = instrument_id.to_string();
 
     assert_eq!(response.correlation_id, request_id);
+    assert_eq!(response.client_id, *HYPERLIQUID_CLIENT_ID);
+    assert_eq!(response.venue, Some(*HYPERLIQUID_VENUE));
     assert_eq!(data_type.identifier(), None);
     assert_eq!(response.data_type.type_name(), data_type.type_name());
     assert_eq!(response.data_type.metadata(), data_type.metadata());
@@ -5618,80 +5646,59 @@ async fn test_data_client_request_public_trades() {
         Some(expected_identifier.as_str()),
     );
 
-    for custom in trades {
+    let mut trades = Vec::new();
+
+    for custom in rows {
         assert_eq!(custom.data_type.type_name(), data_type.type_name());
         assert_eq!(custom.data_type.metadata(), data_type.metadata());
         assert_eq!(
             custom.data_type.identifier(),
             Some(expected_identifier.as_str()),
         );
+        trades.push(
+            custom
+                .data
+                .as_any()
+                .downcast_ref::<HyperliquidPublicTrade>()
+                .unwrap(),
+        );
     }
-    assert_eq!(trades.len(), 3);
-    assert_eq!(trade.trade_id, "300001");
-    assert_eq!(trade.buyer, "0xbuyer1");
-    assert_eq!(trade.seller, "0xseller1");
 
-    client.disconnect().await.unwrap();
+    assert_eq!(
+        trades
+            .iter()
+            .map(|trade| trade.trade_id.as_str())
+            .collect::<Vec<_>>(),
+        expected_ids
+    );
+
+    if let Some(trade) = trades.first() {
+        assert_eq!(trade.buyer, "0xbuyer1");
+        assert_eq!(trade.seller, "0xseller1");
+    }
+
+    assert_eq!(
+        rx.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
+}
+
+fn recent_trades_error_state(status: StatusCode) -> TestServerState {
+    TestServerState {
+        recent_trades_response: Some((status, json!({"error": "recentTrades unavailable"}))),
+        ..TestServerState::default()
+    }
 }
 
 #[rstest]
+#[case::trades(SpawnedRequest::Trades, "trades")]
+#[case::public_trades(SpawnedRequest::PublicTrades, "public trades")]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_data_client_request_public_trades_endpoint_unavailable() {
-    // `request_public_trades` is shared by the Rust data client and the PyO3
-    // HTTP surface. A 422 from a node without the indexer must still complete
-    // the custom-data request with an empty response.
-    let state = TestServerState::default();
-    *state.recent_trades_unavailable.lock().await = true;
-    let addr = start_mock_server(state).await;
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
-    set_data_event_sender(tx);
-
-    let config = create_data_client_config(addr);
-    let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
-    client.connect().await.unwrap();
-
-    while rx.try_recv().is_ok() {}
-
-    let instrument_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
-    client
-        .request_data(RequestCustomData::new(
-            *HYPERLIQUID_CLIENT_ID,
-            public_trade_data_type(instrument_id),
-            None,
-            None,
-            None,
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-        ))
-        .unwrap();
-
-    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-        .await
-        .expect("timeout waiting for public trades response")
-        .expect("channel closed");
-
-    let DataEvent::Response(DataResponse::Data(response)) = event else {
-        panic!("Expected custom data response");
-    };
-    let trades = response
-        .data
-        .as_ref()
-        .downcast_ref::<Vec<CustomData>>()
-        .expect("expected Vec<CustomData> payload");
-    assert!(trades.is_empty(), "422 should yield an empty response");
-
-    client.disconnect().await.unwrap();
-}
-
-#[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_data_client_request_trades_endpoint_unavailable() {
-    // A node without the indexer returns HTTP 422 for `recentTrades`; the
-    // client must still emit an empty `TradesResponse` rather than erroring.
-    let state = TestServerState::default();
-    *state.recent_trades_unavailable.lock().await = true;
-    let addr = start_mock_server(state).await;
+async fn test_data_client_request_trades_endpoint_unavailable(
+    #[case] kind: SpawnedRequest,
+    #[case] description: &str,
+) {
+    let addr = start_mock_server(recent_trades_error_state(StatusCode::UNPROCESSABLE_ENTITY)).await;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     set_data_event_sender(tx);
 
@@ -5701,37 +5708,109 @@ async fn test_data_client_request_trades_endpoint_unavailable() {
 
     drain_initial_events(&mut rx).await;
 
-    let instrument_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
-    let cmd = RequestTrades::new(
-        instrument_id,
-        None,
-        None,
-        None,
-        Some(*HYPERLIQUID_CLIENT_ID),
-        UUID4::new(),
-        UnixNanos::default(),
-        None,
-    );
-    client.request_trades(cmd).unwrap();
-
+    let request_id = submit_spawned_request(&client, kind).unwrap();
     let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
-        .expect("timeout waiting for trades response")
+        .expect("timeout waiting for request completion")
         .expect("channel closed");
+    client.disconnect().await.unwrap();
 
-    match event {
-        DataEvent::Response(DataResponse::Trades(trades_response)) => {
-            assert_eq!(trades_response.instrument_ids, vec![instrument_id]);
-            assert!(
-                trades_response.data.is_empty(),
-                "422 should yield an empty response, was: {:?}",
-                trades_response.data,
-            );
-        }
-        other => panic!("Expected empty Trades response, was: {other:?}"),
+    let DataEvent::RequestFailed(failure) = event else {
+        panic!("Expected request failure, was: {event:?}");
+    };
+
+    assert_eq!(failure.request_id, request_id);
+    assert_eq!(
+        failure.reason,
+        format!(
+            "{description} request failed for BTC-USD-PERP.HYPERLIQUID: HTTP error 422: {{\"error\":\"recentTrades unavailable\"}}"
+        ),
+    );
+    assert!(failure.response.is_none());
+    assert_eq!(
+        rx.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
+}
+
+#[rstest]
+#[case::unprocessable(StatusCode::UNPROCESSABLE_ENTITY)]
+#[case::not_found(StatusCode::NOT_FOUND)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_http_request_public_trades_error(#[case] status: StatusCode) {
+    let addr = start_mock_server(recent_trades_error_state(status)).await;
+    let mut http = HyperliquidHttpClient::new(HyperliquidEnvironment::Testnet, 5, None).unwrap();
+    http.set_base_info_url(format!("http://{addr}/info"));
+    let instrument_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    let instruments = http.request_instruments().await.unwrap();
+    let instrument = instruments
+        .iter()
+        .find(|instrument| instrument.id() == instrument_id)
+        .unwrap();
+    http.cache_instrument(instrument);
+    let error = http.info_recent_trades("BTC").await.unwrap_err();
+    let result = http
+        .request_public_trades(instrument_id, None, None, None)
+        .await;
+
+    let Error::Http {
+        status: received,
+        ref message,
+    } = error
+    else {
+        panic!("Expected HTTP error, was: {error:?}");
+    };
+
+    assert_eq!(received, status.as_u16());
+    assert_eq!(message, r#"{"error":"recentTrades unavailable"}"#);
+
+    if status == StatusCode::UNPROCESSABLE_ENTITY {
+        assert!(result.unwrap().is_empty());
+    } else {
+        assert_eq!(result.unwrap_err().to_string(), error.to_string());
     }
 
-    client.disconnect().await.unwrap();
+    #[cfg(feature = "python")]
+    {
+        Python::initialize();
+        Python::attach(|py| {
+            let globals = PyDict::new(py);
+            globals
+                .set_item("client", Py::new(py, http).unwrap())
+                .unwrap();
+            globals.set_item("instrument_id", instrument_id).unwrap();
+            globals.set_item("status", status.as_u16()).unwrap();
+            globals
+                .set_item("error_message", error.to_string())
+                .unwrap();
+            py.run(
+                c"import asyncio
+
+async def check():
+    if status != 422:
+        try:
+            await client.request_public_trades(instrument_id)
+        except ValueError as e:
+            assert str(e) == error_message
+        else:
+            raise AssertionError('Expected HTTP error from public trade history')
+        return
+
+    assert await client.request_public_trades(instrument_id) == []
+    try:
+        await client.request_trades(instrument_id)
+    except ValueError as e:
+        assert str(e) == 'Hyperliquid does not provide historical market trades via HTTP API'
+    else:
+        raise AssertionError('Expected unsupported regular trade history')
+
+asyncio.run(asyncio.wait_for(check(), timeout=5))",
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
+    }
 }
 
 #[rstest]

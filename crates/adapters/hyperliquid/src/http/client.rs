@@ -554,8 +554,11 @@ impl HyperliquidRawHttpClient {
 
     /// Get recent public trades for a coin.
     ///
-    /// Returns a recent snapshot (newest first) with no time range. Depends on the
-    /// Hyperliquid indexer: self-hosted `/info` nodes return HTTP 422.
+    /// Returns a recent snapshot (newest first) with no time range.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request or decoding fails, including HTTP 422.
     pub async fn info_recent_trades(&self, coin: &str) -> Result<Vec<HyperliquidRecentTrade>> {
         let request = InfoRequest::recent_trades(coin);
         let response = self.send_info_request(&request).await?;
@@ -4258,15 +4261,40 @@ impl HyperliquidHttpClient {
         Ok(bars)
     }
 
-    /// Request the recent public trade snapshot for an instrument.
+    /// Requests the recent public trade snapshot for an instrument.
     ///
-    /// Hyperliquid's `recentTrades` endpoint is a bounded newest-first snapshot,
-    /// rather than a range-query endpoint. The returned trades are normalized to
-    /// ascending event time and then constrained to the requested window.
+    /// Filters the bounded `recentTrades` snapshot to the requested window and
+    /// returns the trades in ascending event time. A positive `limit` keeps the
+    /// newest matching trades. A zero or omitted `limit` keeps all matching trades.
     ///
-    /// A self-hosted node without the indexer responds with HTTP 422. This is
-    /// treated as no available coverage so requests can still complete.
+    /// Returns no trades if `recentTrades` responds with HTTP 422.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the instrument cannot be resolved or `recentTrades`
+    /// fails with an error other than HTTP 422.
     pub async fn request_public_trades(
+        &self,
+        instrument_id: InstrumentId,
+        start: Option<jiff::Timestamp>,
+        end: Option<jiff::Timestamp>,
+        limit: Option<usize>,
+    ) -> Result<Vec<HyperliquidPublicTrade>> {
+        match self
+            .collect_public_trades(instrument_id, start, end, limit)
+            .await
+        {
+            Err(e) if e.is_unprocessable_entity() => {
+                log::warn!(
+                    "Recent public trades returned HTTP 422 for {instrument_id}, returning an empty result"
+                );
+                Ok(Vec::new())
+            }
+            result => result,
+        }
+    }
+
+    pub(crate) async fn collect_public_trades(
         &self,
         instrument_id: InstrumentId,
         start: Option<jiff::Timestamp>,
@@ -4284,20 +4312,9 @@ impl HyperliquidHttpClient {
                 Error::bad_request(InstrumentLookupError::not_found(instrument_id).to_string())
             })?;
 
-        let raw_trades = match self
+        let raw_trades = self
             .info_recent_trades(instrument.raw_symbol().as_ref())
-            .await
-        {
-            Ok(trades) => trades,
-            Err(e) if e.is_unprocessable_entity() => {
-                log::warn!(
-                    "Recent public trades endpoint unavailable for {instrument_id} \
-                     (requires the Hyperliquid indexer); returning empty response"
-                );
-                Vec::new()
-            }
-            Err(e) => return Err(e),
-        };
+            .await?;
 
         let mut trades: Vec<HyperliquidPublicTrade> = raw_trades
             .iter()

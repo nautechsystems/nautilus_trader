@@ -281,14 +281,18 @@ impl HyperliquidHttpClient {
         })
     }
 
-    /// Request the recent public trade snapshot for an instrument.
+    /// Requests the recent public trade snapshot for an instrument.
     ///
-    /// Hyperliquid's `recentTrades` endpoint is a bounded newest-first snapshot,
-    /// rather than a range-query endpoint. The returned trades are normalized to
-    /// ascending event time and then constrained to the requested window.
+    /// Filters the bounded `recentTrades` snapshot to the requested window and
+    /// returns the trades in ascending event time. A positive `limit` keeps the
+    /// newest matching trades. A zero or omitted `limit` keeps all matching trades.
     ///
-    /// A self-hosted node without the indexer responds with HTTP 422. This is
-    /// treated as no available coverage so requests can still complete.
+    /// Returns no trades if `recentTrades` responds with HTTP 422.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the instrument cannot be resolved or `recentTrades`
+    /// fails with an error other than HTTP 422.
     #[pyo3(name = "request_public_trades", signature = (instrument_id, start=None, end=None, limit=None))]
     #[gen_stub(override_return_type(type_repr = "typing.Any", imports = ("typing",)))]
     fn py_request_public_trades<'py>(
