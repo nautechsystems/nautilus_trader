@@ -278,6 +278,23 @@ Bybit's current testnet guidance also notes:
   account.
 - Bybit currently documents testnet account setup through a desktop browser.
 
+### Endpoint overrides
+
+The adapter checks overrides in use before connecting. On recognized Bybit hosts, each
+endpoint must match the selected environment, transport, and WebSocket route (public,
+private, or trade). Use the exact WebSocket path for the route. Set `base_url_http` to the
+REST origin without an endpoint path, query, or fragment. The data client ignores
+`base_url_ws_private`. Demo execution ignores `base_url_ws_trade`.
+
+- For an official `base_url_ws_public` override, configure one product and use its public
+  route. An empty `product_types` list selects Linear. Demo uses `stream.bybit.com` for
+  its official public stream and keeps [Demo endpoints](#demo-trading) for REST and
+  private WebSockets.
+- With no public override, the adapter uses the default WebSocket URL for each product.
+- The adapter uses the same public override URL for every configured product on a custom gateway.
+  The gateway must serve each product. The adapter passes custom URLs through without inferring
+  their environment or products.
+
 ### Japan API endpoints
 
 Set `base_url_http` to the Japan REST origin for the selected `BybitEnvironment`. Use credentials
@@ -293,9 +310,7 @@ Japan WebSocket connectivity and authenticated REST access remain unverified. Be
 client that uses the regional WebSocket hostname, verify that the hostname resolves and the
 required endpoints are reachable from your deployment.
 
-Select one product when setting `base_url_ws_public`. The adapter uses the complete override URL
-for every configured product, so the path must match the selected product. Run the public-data
-example with `BYBIT_API_KEY` and `BYBIT_API_SECRET` unset.
+Run the public-data example with `BYBIT_API_KEY` and `BYBIT_API_SECRET` unset.
 
 ```python
 from nautilus_trader.adapters.bybit import BybitDataClientConfig
@@ -326,6 +341,15 @@ For Japan testnet REST, use `BybitEnvironment.TESTNET` with
 mainnet only. With a REST override alone, the adapter uses the [global testnet WebSocket URLs](#testnet)
 on `stream-testnet.bybit.com`. Confirm the WebSocket endpoints for your account before connecting
 with Japan testnet credentials.
+
+### Flatten command environment
+
+The `bybit-flatten` binary in `nautilus-bybit` closes open Linear and Inverse positions with
+reduce-only market orders. It attempts to cancel working orders on those symbols first.
+
+Set `BYBIT_DEMO=true` for Demo or `BYBIT_TESTNET=true` for Testnet. The command selects Mainnet
+when each selector is unset or `false`. It rejects invalid values or two `true` selectors before
+connecting to Bybit. It also stops if it finds an `.env` file that it cannot load.
 
 ## API key compliance permissions
 
@@ -1428,9 +1452,10 @@ For complete details on Bybit's fee structure and currency rules, refer to:
 ## Configuration
 
 Both clients use `[BybitProductType.LINEAR]` when `product_types` is omitted or empty. The Python
-config constructors and Rust client constructors reject duplicate product types. For execution,
-validation also covers `load_ids` and the fast execution restrictions below. The Python execution
-config constructor validates the `smp_type` string as well.
+config constructors and Rust client constructors reject duplicate product types and conflicting
+[endpoint overrides](#endpoint-overrides). For execution, validation also covers `load_ids` and
+the fast execution restrictions below. The Python execution config constructor validates the
+`smp_type` string as well.
 
 ### Data client configuration options
 

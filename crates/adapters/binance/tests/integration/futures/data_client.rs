@@ -19,7 +19,6 @@ use std::{
     collections::HashMap,
     net::SocketAddr,
     num::NonZeroUsize,
-    str::FromStr,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -27,13 +26,15 @@ use std::{
     time::Duration,
 };
 
+use ahash::AHashSet;
 use axum::{
     Router,
+    body::to_bytes,
     extract::{
         Query, RawQuery, State,
         ws::{Message, WebSocket},
     },
-    http::StatusCode,
+    http::{StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -44,8 +45,9 @@ use nautilus_common::{
     messages::{
         DataEvent, SystemEvent,
         data::{
-            DataResponse, RequestBars, RequestBookSnapshot, RequestCustomData, RequestFundingRates,
-            RequestInstrument, RequestInstruments, RequestTrades,
+            CustomDataResponse, DataRequestFailed, DataResponse, RequestBars, RequestBookSnapshot,
+            RequestCustomData, RequestFundingRates, RequestInstrument, RequestInstruments,
+            RequestTrades, SubscriptionError,
             subscribe::{
                 SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth, SubscribeCustomData,
                 SubscribeInstrumentStatus, SubscribeMarkPrices, SubscribeQuotes, SubscribeTrades,
@@ -59,7 +61,7 @@ use nautilus_common::{
     },
     testing::wait_until_async,
 };
-use nautilus_core::{Params, UUID4, UnixNanos};
+use nautilus_core::{Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::{SocketReconnectRegistry, SocketReconnectRequestOutcome};
 use nautilus_model::{
     data::{
@@ -67,7 +69,7 @@ use nautilus_model::{
         OrderBookDeltas, QuoteTick,
     },
     enums::{AggressorSide, BookAction, BookType, MarketStatusAction, OrderSide, RecordFlag},
-    identifiers::{InstrumentId, TradeId},
+    identifiers::{ClientId, InstrumentId, TradeId},
     instruments::{Instrument, InstrumentAny},
     orderbook::OrderBook,
 };
@@ -76,7 +78,7 @@ use parking_lot::Mutex;
 use rstest::rstest;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
-use serde_json::json;
+use serde_json::{Value, json};
 use ustr::Ustr;
 
 use crate::{
@@ -89,7 +91,7 @@ use crate::{
     config::{BinanceDataClientConfig, BinanceInstrumentProviderConfig},
     data_types::{
         BinanceFuturesLiquidation, BinanceFuturesMarkPriceUpdate, BinanceFuturesOpenInterest,
-        BinanceFuturesOpenInterestHist, BinanceFuturesTicker,
+        BinanceFuturesOpenInterestHist, BinanceFuturesOpenInterestHistPoint, BinanceFuturesTicker,
     },
     futures::{BinanceFuturesDataClient, http::client::BinanceRawFuturesHttpClient},
 };
@@ -101,6 +103,32 @@ type MarketQueries = Arc<Mutex<Vec<MarketQuery>>>;
 const RAW_TRADE_STREAM_MESSAGES: [&str; 2] = [
     include_str!("../../../test_data/futures/market_data_json/trade_stream_na.json"),
     include_str!("../../../test_data/futures/market_data_json/trade_stream.json"),
+];
+
+const OPEN_INTEREST_HISTORY_USD_M: [BinanceFuturesOpenInterestHistPoint; 2] = [
+    BinanceFuturesOpenInterestHistPoint {
+        sum_open_interest: dec!(20403.12345678),
+        sum_open_interest_value: dec!(176196512.12345678),
+        ts_event: UnixNanos::from_millis(1_700_000_000_000),
+    },
+    BinanceFuturesOpenInterestHistPoint {
+        sum_open_interest: dec!(101.0),
+        sum_open_interest_value: dec!(1005.0),
+        ts_event: UnixNanos::from_millis(1_700_000_300_000),
+    },
+];
+
+const OPEN_INTEREST_HISTORY_COIN_M: [BinanceFuturesOpenInterestHistPoint; 2] = [
+    BinanceFuturesOpenInterestHistPoint {
+        sum_open_interest: dec!(200.0),
+        sum_open_interest_value: dec!(1500.0),
+        ts_event: UnixNanos::from_millis(1_700_000_600_000),
+    },
+    BinanceFuturesOpenInterestHistPoint {
+        sum_open_interest: dec!(201.0),
+        sum_open_interest_value: dec!(1510.0),
+        ts_event: UnixNanos::from_millis(1_700_000_900_000),
+    },
 ];
 
 #[derive(Clone)]
@@ -659,8 +687,8 @@ async fn handle_open_interest_hist(raw_query: RawQuery) -> Response {
         return json_response(&json!([
             {
                 "symbol": "BTCUSDT",
-                "sumOpenInterest": "100.0",
-                "sumOpenInterestValue": "1000.0",
+                "sumOpenInterest": "20403.12345678",
+                "sumOpenInterestValue": "176196512.12345678",
                 "timestamp": 1_700_000_000_000_i64,
                 "CMCCirculatingSupply": "123"
             },
@@ -813,7 +841,7 @@ fn futures_klines_response(
     let close_time = query
         .get("endTime")
         .and_then(|value| value.parse::<i64>().ok())
-        .unwrap_or_else(|| Timestamp::now().as_millisecond() - 1_000);
+        .map_or_else(|| Timestamp::now().as_millisecond() - 1_000, |end| end - 1);
     state.market_queries.lock().push((path.to_string(), query));
 
     if state.empty_klines {
@@ -1254,229 +1282,130 @@ async fn test_disconnect_sets_state() {
 }
 
 #[rstest]
+#[case::usd_m(
+    BinanceProductType::UsdM,
+    "BTCUSDT-PERP.BINANCE",
+    "/fapi/v1/openInterest?symbol=BTCUSDT",
+    dec!(12345.678),
+    1_700_000_000_000,
+)]
+#[case::coin_m(
+    BinanceProductType::CoinM,
+    "BTCUSD_PERP.BINANCE",
+    "/dapi/v1/openInterest?symbol=BTCUSD_PERP",
+    dec!(987.654),
+    1_700_000_005_000,
+)]
 #[tokio::test]
-async fn test_request_open_interest_usdm_emits_custom_data_response() {
-    let addr = start_data_test_server().await;
-    let base_url_http = format!("http://{addr}");
-    let base_url_ws = format!("ws://{addr}/ws");
+async fn test_request_open_interest_current_preserves_metadata_and_symbol_routing(
+    #[case] product: BinanceProductType,
+    #[case] instrument: &str,
+    #[case] path: &str,
+    #[case] open_interest: Decimal,
+    #[case] event_ms: u64,
+) {
+    let mut peer = OpenInterestPeer::start(product).await;
+    let clock = get_atomic_clock_realtime();
+    let instrument_id = InstrumentId::from(instrument);
+    let request = open_interest_request(open_interest_data_type_for_instrument(instrument_id));
+    let before = clock.get_time_ns();
 
-    let (client, mut rx) = create_test_data_client(base_url_http, base_url_ws);
-    let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
-    let data_type = open_interest_data_type_for_instrument(instrument_id);
+    peer.client.request_data(request.clone()).unwrap();
+    let (uri, reply) = peer.receive_request().await;
+    assert_eq!(uri.path_and_query().unwrap(), path);
 
-    client
-        .request_data(RequestCustomData::new(
-            *BINANCE_CLIENT_ID,
-            data_type.clone(),
-            None,
-            None,
-            None,
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-        ))
+    let wire = if product == BinanceProductType::UsdM {
+        handle_open_interest().await
+    } else {
+        handle_open_interest_coinm().await
+    };
+
+    reply.send(wire).unwrap();
+
+    let event = peer.receive_event().await;
+
+    let DataEvent::Response(DataResponse::Data(response)) = event else {
+        panic!("Expected current open interest snapshot, received {event:?}");
+    };
+
+    let custom = assert_open_interest_response(&response, &request);
+    let snapshot = custom
+        .data
+        .as_any()
+        .downcast_ref::<BinanceFuturesOpenInterest>()
         .unwrap();
 
-    wait_until_async(
-        || {
-            let found = rx.try_recv().is_ok_and(|event| {
-                let DataEvent::Response(DataResponse::Data(resp)) = event else {
-                    return false;
-                };
-                let Some(custom) = resp.data.as_ref().downcast_ref::<CustomData>() else {
-                    return false;
-                };
-
-                custom
-                    .data
-                    .as_any()
-                    .downcast_ref::<BinanceFuturesOpenInterest>()
-                    .is_some_and(|payload| {
-                        payload.instrument_id == instrument_id
-                            && payload.open_interest == Decimal::from_str("12345.678").unwrap()
-                            && payload.ts_event.as_u64()
-                                == UnixNanos::from_millis(1_700_000_000_000).as_u64()
-                            && custom.data_type == data_type
-                    })
-            });
-            async move { found }
-        },
-        Duration::from_secs(5),
-    )
-    .await;
-}
-
-#[rstest]
-#[tokio::test]
-async fn test_request_open_interest_hist_usdm_emits_batch_custom_data_response() {
-    let addr = start_data_test_server().await;
-    let base_url_http = format!("http://{addr}");
-    let base_url_ws = format!("ws://{addr}/ws");
-
-    let (client, mut rx) = create_test_data_client(base_url_http, base_url_ws);
-    let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
-    let data_type = open_interest_hist_data_type_for_instrument(instrument_id, "5m");
-
-    client
-        .request_data(RequestCustomData::new(
-            *BINANCE_CLIENT_ID,
-            data_type.clone(),
-            None,
-            None,
-            Some(NonZeroUsize::new(2).unwrap()),
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-        ))
-        .unwrap();
-
-    wait_until_async(
-        || {
-            let found = rx.try_recv().is_ok_and(|event| {
-                let DataEvent::Response(DataResponse::Data(resp)) = event else {
-                    return false;
-                };
-                let Some(custom) = resp.data.as_ref().downcast_ref::<CustomData>() else {
-                    return false;
-                };
-                let Some(payload) = custom
-                    .data
-                    .as_any()
-                    .downcast_ref::<BinanceFuturesOpenInterestHist>()
-                else {
-                    return false;
-                };
-
-                payload.instrument_id == instrument_id
-                    && payload.period == "5m"
-                    && payload.points.len() == 2
-                    && payload.points[0].sum_open_interest == Decimal::from_str("100.0").unwrap()
-                    && payload.points[1].sum_open_interest_value
-                        == Decimal::from_str("1005.0").unwrap()
-                    && payload.ts_event.as_u64()
-                        == UnixNanos::from_millis(1_700_000_300_000).as_u64()
-                    && custom.data_type == data_type
-            });
-            async move { found }
-        },
-        Duration::from_secs(5),
-    )
-    .await;
-}
-
-#[rstest]
-#[tokio::test]
-async fn test_request_open_interest_coinm_uses_symbol_mapping() {
-    let addr = start_data_test_server().await;
-    let base_url_http = format!("http://{addr}");
-    let base_url_ws = format!("ws://{addr}/ws");
-
-    let (client, mut rx) = create_test_data_client_for_product_type(
-        base_url_http,
-        base_url_ws,
-        BinanceProductType::CoinM,
+    let expected = BinanceFuturesOpenInterest::new(
+        instrument_id,
+        open_interest,
+        UnixNanos::from_millis(event_ms),
+        response.ts_init,
     );
-    let instrument_id = InstrumentId::from("BTCUSD_PERP.BINANCE");
-    let data_type = open_interest_data_type_for_instrument(instrument_id);
 
-    client
-        .request_data(RequestCustomData::new(
-            *BINANCE_CLIENT_ID,
-            data_type.clone(),
-            None,
-            None,
-            None,
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-        ))
-        .unwrap();
+    assert_eq!(*snapshot, expected);
+    assert!((before..=clock.get_time_ns()).contains(&response.ts_init));
 
-    wait_until_async(
-        || {
-            let found = rx.try_recv().is_ok_and(|event| {
-                let DataEvent::Response(DataResponse::Data(resp)) = event else {
-                    return false;
-                };
-                let Some(custom) = resp.data.as_ref().downcast_ref::<CustomData>() else {
-                    return false;
-                };
-
-                custom
-                    .data
-                    .as_any()
-                    .downcast_ref::<BinanceFuturesOpenInterest>()
-                    .is_some_and(|payload| {
-                        payload.instrument_id == instrument_id
-                            && payload.open_interest == Decimal::from_str("987.654").unwrap()
-                            && custom.data_type == data_type
-                    })
-            });
-            async move { found }
-        },
-        Duration::from_secs(5),
-    )
-    .await;
+    peer.finish().await;
 }
 
 #[rstest]
+#[case::usd_m(
+    BinanceProductType::UsdM,
+    "BTCUSDT-PERP.BINANCE",
+    "symbol=BTCUSDT",
+    OPEN_INTEREST_HISTORY_USD_M
+)]
+#[case::coin_m(
+    BinanceProductType::CoinM,
+    "BTCUSD_PERP.BINANCE",
+    "pair=BTCUSD&contractType=PERPETUAL",
+    OPEN_INTEREST_HISTORY_COIN_M
+)]
 #[tokio::test]
-async fn test_request_open_interest_hist_coinm_uses_pair_and_contract_type_mapping() {
-    let addr = start_data_test_server().await;
-    let base_url_http = format!("http://{addr}");
-    let base_url_ws = format!("ws://{addr}/ws");
+async fn test_request_open_interest_history_preserves_batch_and_product_routing(
+    #[case] product: BinanceProductType,
+    #[case] instrument: &str,
+    #[case] routing: &str,
+    #[case] points: [BinanceFuturesOpenInterestHistPoint; 2],
+) {
+    let mut peer = OpenInterestPeer::start(product).await;
+    let clock = get_atomic_clock_realtime();
+    let instrument_id = InstrumentId::from(instrument);
+    let request = open_interest_request(open_interest_hist_data_type_for_instrument(
+        instrument_id,
+        "5m",
+    ));
+    let before = clock.get_time_ns();
 
-    let (client, mut rx) = create_test_data_client_for_product_type(
-        base_url_http,
-        base_url_ws,
-        BinanceProductType::CoinM,
-    );
-    let instrument_id = InstrumentId::from("BTCUSD_PERP.BINANCE");
-    let data_type = open_interest_hist_data_type_for_instrument(instrument_id, "5m");
-
-    client
-        .request_data(RequestCustomData::new(
-            *BINANCE_CLIENT_ID,
-            data_type.clone(),
-            None,
-            None,
-            Some(NonZeroUsize::new(2).unwrap()),
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-        ))
+    peer.client.request_data(request.clone()).unwrap();
+    let (uri, reply) = peer.receive_request().await;
+    assert_eq!(uri.path(), "/futures/data/openInterestHist");
+    let query = uri.query().unwrap().to_string();
+    let expected_query =
+        format!("{routing}&period=5m&startTime=1699999700000&endTime=1700001000000&limit=2");
+    let query_fields: HashMap<String, String> = serde_urlencoded::from_str(&query).unwrap();
+    let expected_fields: HashMap<String, String> =
+        serde_urlencoded::from_str(&expected_query).unwrap();
+    assert_eq!(query_fields, expected_fields);
+    reply
+        .send(handle_open_interest_hist(RawQuery(Some(query))).await)
         .unwrap();
 
-    wait_until_async(
-        || {
-            let found = rx.try_recv().is_ok_and(|event| {
-                let DataEvent::Response(DataResponse::Data(resp)) = event else {
-                    return false;
-                };
-                let Some(custom) = resp.data.as_ref().downcast_ref::<CustomData>() else {
-                    return false;
-                };
-                let Some(payload) = custom
-                    .data
-                    .as_any()
-                    .downcast_ref::<BinanceFuturesOpenInterestHist>()
-                else {
-                    return false;
-                };
+    let event = peer.receive_event().await;
 
-                payload.instrument_id == instrument_id
-                    && payload.period == "5m"
-                    && payload.points.len() == 2
-                    && payload.points[0].sum_open_interest == Decimal::from_str("200.0").unwrap()
-                    && payload.points[1].sum_open_interest_value
-                        == Decimal::from_str("1510.0").unwrap()
-                    && custom.data_type == data_type
-            });
-            async move { found }
-        },
-        Duration::from_secs(5),
-    )
-    .await;
+    let DataEvent::Response(DataResponse::Data(response)) = event else {
+        panic!("Expected open interest history batch, received {event:?}");
+    };
+
+    let batch = assert_open_interest_history(&response, &request);
+
+    assert_eq!(batch.instrument_id, instrument_id);
+    assert_eq!(batch.period, "5m");
+    assert_eq!(batch.points, points);
+    assert_eq!(batch.ts_event, points[1].ts_event);
+    assert!((before..=clock.get_time_ns()).contains(&response.ts_init));
+
+    peer.finish().await;
 }
 
 #[rstest]
@@ -1563,27 +1492,473 @@ async fn test_request_open_interest_requires_instrument_id_metadata() {
 }
 
 #[rstest]
+#[case(BinanceProductType::UsdM, "BTCUSDT-PERP.BINANCE")]
+#[case(BinanceProductType::CoinM, "BTCUSD_PERP.BINANCE")]
 #[tokio::test]
-async fn test_request_unsupported_custom_data_returns_ok() {
-    let addr = start_data_test_server().await;
-    let base_url_http = format!("http://{addr}");
-    let base_url_ws = format!("ws://{addr}/ws");
-
-    let (client, _rx) = create_test_data_client(base_url_http, base_url_ws);
+async fn test_request_open_interest_refuses_unsupported_type_and_oversized_history(
+    #[case] product: BinanceProductType,
+    #[case] instrument: &str,
+) {
+    let mut peer = OpenInterestPeer::start(product).await;
     let data_type = DataType::new("UnsupportedBinanceCustomData", None, None);
+    let error = peer
+        .client
+        .request_data(open_interest_request(data_type))
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Unsupported Binance Futures custom data request: UnsupportedBinanceCustomData"
+    );
 
-    let result = client.request_data(RequestCustomData::new(
-        *BINANCE_CLIENT_ID,
-        data_type,
-        None,
-        None,
-        None,
-        UUID4::new(),
-        UnixNanos::default(),
-        None,
+    let data_type =
+        open_interest_hist_data_type_for_instrument(InstrumentId::from(instrument), "5m");
+    let limits = std::iter::once(501).chain(usize::try_from(u64::from(u32::MAX) + 2));
+    for limit in limits {
+        let mut request = open_interest_request(data_type.clone());
+        request.limit = NonZeroUsize::new(limit);
+        let error = peer.client.request_data(request).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Binance Futures historical open interest limit must not exceed 500",
+        );
+    }
+
+    peer.finish().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_request_open_interest_history_empty_batch_and_metadata() {
+    let mut peer = OpenInterestPeer::start(BinanceProductType::UsdM).await;
+    let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
+    let data_type = open_interest_hist_data_type_for_instrument(instrument_id, "5m");
+    let mut request = open_interest_request(data_type);
+    request.limit = NonZeroUsize::new(500);
+
+    peer.client.request_data(request.clone()).unwrap();
+    let (uri, reply) = peer.receive_request().await;
+    let query: HashMap<String, String> = serde_urlencoded::from_str(uri.query().unwrap()).unwrap();
+    assert_eq!(uri.path(), "/futures/data/openInterestHist");
+    assert_eq!(
+        query,
+        HashMap::from([
+            ("symbol".to_string(), "BTCUSDT".to_string()),
+            ("period".to_string(), "5m".to_string()),
+            ("startTime".to_string(), "1699999700000".to_string()),
+            ("endTime".to_string(), "1700001000000".to_string()),
+            ("limit".to_string(), "500".to_string()),
+        ])
+    );
+    reply.send(json_response(&json!([]))).unwrap();
+
+    let event = peer.receive_event().await;
+
+    let DataEvent::Response(DataResponse::Data(response)) = event else {
+        panic!("Expected empty open interest history batch, received {event:?}");
+    };
+
+    let batch = assert_open_interest_history(&response, &request);
+    assert_eq!(batch.instrument_id, instrument_id);
+    assert_eq!(batch.period, "5m");
+    assert!(batch.points.is_empty());
+    assert_eq!(batch.ts_event, response.ts_init);
+
+    peer.finish().await;
+}
+
+#[rstest]
+#[case::current(false, "failed to request current Binance Futures open interest")]
+#[case::history(true, "failed to request Binance Futures open interest history")]
+#[tokio::test]
+async fn test_request_open_interest_completes_http_failure(
+    #[case] historical: bool,
+    #[case] reason: &str,
+) {
+    let mut peer = OpenInterestPeer::start(BinanceProductType::UsdM).await;
+    let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
+    let data_type = if historical {
+        open_interest_hist_data_type_for_instrument(instrument_id, "5m")
+    } else {
+        open_interest_data_type_for_instrument(instrument_id)
+    };
+
+    let request = open_interest_request(data_type);
+    let request_id = request.request_id;
+
+    peer.client.request_data(request).unwrap();
+    let (_, reply) = peer.receive_request().await;
+    let response = (
+        StatusCode::BAD_REQUEST,
+        [("content-type", "application/json")],
+        json!({"code": -1121, "msg": "Invalid symbol."}).to_string(),
+    )
+        .into_response();
+    reply.send(response).unwrap();
+
+    let failure = peer.receive_failure(request_id).await;
+    assert_eq!(
+        failure.reason,
+        format!("{reason} for {instrument_id}: Binance error -1121 (HTTP 400): Invalid symbol.")
+    );
+    assert!(failure.response.is_none());
+
+    peer.finish().await;
+}
+
+#[rstest]
+#[case::current_decimal(false, "openInterest", json!("invalid-decimal"), "invalid Binance open interest `open_interest`")]
+#[case::current_time(false, "time", json!(-1), "Futures open interest time")]
+#[case::history_decimal(true, "sumOpenInterestValue", json!("invalid-decimal"), "invalid Binance open interest `sum_open_interest_value`")]
+#[case::history_time(true, "timestamp", json!(-1), "Futures historical open interest timestamp")]
+#[case::history_json(true, "sumOpenInterest", json!(null), "failed to decode Binance Futures open interest history row")]
+#[tokio::test]
+async fn test_request_open_interest_completes_conversion_failure(
+    #[case] historical: bool,
+    #[case] field: &str,
+    #[case] value: Value,
+    #[case] reason: &str,
+) {
+    let mut peer = OpenInterestPeer::start(BinanceProductType::UsdM).await;
+    let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
+    let data_type = if historical {
+        open_interest_hist_data_type_for_instrument(instrument_id, "5m")
+    } else {
+        open_interest_data_type_for_instrument(instrument_id)
+    };
+
+    let request = open_interest_request(data_type);
+    let request_id = request.request_id;
+
+    peer.client.request_data(request).unwrap();
+    let (uri, reply) = peer.receive_request().await;
+    let mut record: Value = if historical {
+        open_interest_history_payload(uri).await.remove(0)
+    } else {
+        let body = to_bytes(handle_open_interest().await.into_body(), 4096)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    };
+
+    record[field] = value;
+
+    let payload = if historical { json!([record]) } else { record };
+    reply.send(json_response(&payload)).unwrap();
+
+    let failure = peer.receive_failure(request_id).await;
+    assert!(failure.reason.contains(reason), "{}", failure.reason);
+    assert!(failure.response.is_none());
+
+    peer.finish().await;
+}
+
+#[rstest]
+#[case::usd_m_decimal(
+    BinanceProductType::UsdM, "BTCUSDT-PERP.BINANCE", 1, "sumOpenInterest", Some(json!("invalid-decimal")),
+    "invalid Binance open interest `sum_open_interest`", OPEN_INTEREST_HISTORY_USD_M,
+)]
+#[case::usd_m_json(
+    BinanceProductType::UsdM, "BTCUSDT-PERP.BINANCE", 1, "sumOpenInterest", Some(json!(null)),
+    "invalid type: null", OPEN_INTEREST_HISTORY_USD_M,
+)]
+#[case::coin_m_first_row_json(
+    BinanceProductType::CoinM,
+    "BTCUSD_PERP.BINANCE",
+    0,
+    "timestamp",
+    None,
+    "missing field `timestamp`",
+    OPEN_INTEREST_HISTORY_COIN_M
+)]
+#[tokio::test]
+async fn test_request_open_interest_history_failure_includes_all_usable_points(
+    #[case] product: BinanceProductType,
+    #[case] instrument: &str,
+    #[case] index: usize,
+    #[case] field: &str,
+    #[case] value: Option<Value>,
+    #[case] reason: &str,
+    #[case] points: [BinanceFuturesOpenInterestHistPoint; 2],
+) {
+    let mut peer = OpenInterestPeer::start(product).await;
+    let instrument_id = InstrumentId::from(instrument);
+    let data_type = open_interest_hist_data_type_for_instrument(instrument_id, "5m");
+    let mut request = open_interest_request(data_type);
+    request.limit = NonZeroUsize::new(3);
+
+    peer.client.request_data(request.clone()).unwrap();
+    let (uri, reply) = peer.receive_request().await;
+    let mut rows = open_interest_history_payload(uri).await;
+    let mut malformed = rows[0].as_object().unwrap().clone();
+    if let Some(value) = value {
+        malformed.insert(field.to_string(), value).unwrap();
+    } else {
+        malformed.remove(field).unwrap();
+    }
+
+    rows.insert(index, Value::Object(malformed));
+    reply.send(json_response(&json!(rows))).unwrap();
+
+    let failure = peer.receive_failure(request.request_id).await;
+    assert!(failure.reason.contains(reason), "{}", failure.reason);
+
+    let Some(DataResponse::Data(response)) = failure.response else {
+        panic!("Expected usable open interest rows in the request failure");
+    };
+
+    let batch = assert_open_interest_history(&response, &request);
+    assert_eq!(batch.instrument_id, instrument_id);
+    assert_eq!(batch.period, "5m");
+    assert_eq!(batch.points, points);
+    assert_eq!(batch.ts_event, points[1].ts_event);
+
+    peer.finish().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_request_open_interest_history_completes_malformed_body_failure() {
+    let mut peer = OpenInterestPeer::start(BinanceProductType::UsdM).await;
+    let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
+    let request = open_interest_request(open_interest_hist_data_type_for_instrument(
+        instrument_id,
+        "5m",
+    ));
+    let request_id = request.request_id;
+
+    peer.client.request_data(request).unwrap();
+    let (_, reply) = peer.receive_request().await;
+    let response = (StatusCode::OK, [("content-type", "application/json")], "[{").into_response();
+    reply.send(response).unwrap();
+
+    let failure = peer.receive_failure(request_id).await;
+    assert!(
+        failure.reason.starts_with(
+            "failed to request Binance Futures open interest history for BTCUSDT-PERP.BINANCE: JSON error:"
+        ),
+        "{}",
+        failure.reason
+    );
+    assert!(failure.response.is_none());
+
+    peer.finish().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_request_open_interest_history_completes_missing_coin_m_definition_failure() {
+    let mut peer = OpenInterestPeer::start(BinanceProductType::CoinM).await;
+    let instrument_id = InstrumentId::from("BTCUSD_260925.BINANCE");
+    let data_type = open_interest_hist_data_type_for_instrument(instrument_id, "5m");
+    let request = open_interest_request(data_type);
+    let request_id = request.request_id;
+
+    peer.client.request_data(request).unwrap();
+
+    let failure = peer.receive_failure(request_id).await;
+    assert_eq!(
+        failure.reason,
+        format!(
+            "missing COIN-M definition for {instrument_id}: instrument not found in cache: {instrument_id}"
+        )
+    );
+    assert!(failure.response.is_none());
+
+    peer.finish().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_request_open_interest_shutdown_completes_current_and_history_once() {
+    let mut peer = OpenInterestPeer::start(BinanceProductType::UsdM).await;
+    let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
+    let current = open_interest_request(open_interest_data_type_for_instrument(instrument_id));
+    let history = open_interest_request(open_interest_hist_data_type_for_instrument(
+        instrument_id,
+        "5m",
     ));
 
-    assert!(result.is_ok());
+    peer.client.request_data(current.clone()).unwrap();
+    let (current_uri, current_reply) = peer.receive_request().await;
+    peer.client.request_data(history.clone()).unwrap();
+    let (history_uri, history_reply) = peer.receive_request().await;
+    peer.client.stop().unwrap();
+
+    let refused = open_interest_request(current.data_type.clone());
+    let error = peer.client.request_data(refused).unwrap_err();
+    assert_eq!(error.to_string(), "task group admission is closed");
+
+    let mut failures = AHashSet::new();
+
+    for _ in 0..2 {
+        let event = peer.receive_event().await;
+
+        let DataEvent::RequestFailed(failure) = event else {
+            panic!("Expected terminal open interest cancellation, received {event:?}");
+        };
+
+        assert_eq!(failure.reason, "Binance open interest request cancelled");
+        assert!(failure.response.is_none());
+        assert!(failures.insert(failure.request_id));
+    }
+
+    assert_eq!(
+        failures,
+        AHashSet::from([current.request_id, history.request_id])
+    );
+    assert_eq!(
+        current_uri.path_and_query().unwrap(),
+        "/fapi/v1/openInterest?symbol=BTCUSDT"
+    );
+    assert_eq!(history_uri.path(), "/futures/data/openInterestHist");
+
+    peer.finish().await;
+    drop((current_reply, history_reply));
+}
+
+fn open_interest_request(data_type: DataType) -> RequestCustomData {
+    RequestCustomData::new(
+        ClientId::from("OPEN-INTEREST-PEER"),
+        data_type,
+        Some(Timestamp::from_millisecond(1_699_999_700_000).unwrap()),
+        Some(Timestamp::from_millisecond(1_700_001_000_000).unwrap()),
+        NonZeroUsize::new(2),
+        UUID4::new(),
+        UnixNanos::from(1),
+        Some(Params::new(
+            [("purpose".into(), json!("completion"))].into(),
+        )),
+    )
+}
+
+async fn open_interest_history_payload(uri: Uri) -> Vec<Value> {
+    let query = uri.query().map(str::to_owned);
+    let response = handle_open_interest_hist(RawQuery(query)).await;
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+fn assert_open_interest_history<'a>(
+    response: &'a CustomDataResponse,
+    request: &RequestCustomData,
+) -> &'a BinanceFuturesOpenInterestHist {
+    let custom = assert_open_interest_response(response, request);
+    let batch = custom
+        .data
+        .as_any()
+        .downcast_ref::<BinanceFuturesOpenInterestHist>()
+        .unwrap();
+    assert_eq!(batch.ts_init, response.ts_init);
+    batch
+}
+
+fn assert_open_interest_response<'a>(
+    response: &'a CustomDataResponse,
+    request: &RequestCustomData,
+) -> &'a CustomData {
+    let custom = response.data.downcast_ref::<CustomData>().unwrap();
+
+    assert_eq!(response.correlation_id, request.request_id);
+    assert_eq!(response.client_id, request.client_id);
+    assert_eq!(response.venue, Some(*BINANCE_VENUE));
+    assert_eq!(response.data_type, request.data_type);
+    assert_eq!(response.data_type.metadata(), request.data_type.metadata());
+    assert_eq!(
+        response.start,
+        Some(UnixNanos::from_millis(1_699_999_700_000))
+    );
+    assert_eq!(
+        response.end,
+        Some(UnixNanos::from_millis(1_700_001_000_000))
+    );
+    assert_eq!(response.params, request.params);
+    assert_eq!(custom.data_type, request.data_type);
+    assert_eq!(custom.data_type.metadata(), request.data_type.metadata());
+
+    custom
+}
+
+type OpenInterestHttpRequest = (Uri, tokio::sync::oneshot::Sender<Response>);
+
+struct OpenInterestPeer {
+    client: BinanceFuturesDataClient,
+    events: tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    requests: tokio::sync::mpsc::UnboundedReceiver<OpenInterestHttpRequest>,
+}
+
+impl OpenInterestPeer {
+    async fn start(product: BinanceProductType) -> Self {
+        let (sender, requests) = tokio::sync::mpsc::unbounded_channel();
+
+        let route = get(move |uri: Uri| {
+            let sender = sender.clone();
+
+            async move {
+                let (reply, response) = tokio::sync::oneshot::channel();
+                sender.send((uri, reply)).unwrap();
+                response
+                    .await
+                    .unwrap_or_else(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())
+            }
+        });
+
+        let router = Router::new()
+            .route("/fapi/v1/openInterest", route.clone())
+            .route("/dapi/v1/openInterest", route.clone())
+            .route("/futures/data/openInterestHist", route);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let (client, events) = create_test_data_client_for_product_type(
+            format!("http://{addr}"),
+            format!("ws://{addr}/ws"),
+            product,
+        );
+
+        Self {
+            client,
+            events,
+            requests,
+        }
+    }
+
+    async fn receive_request(&mut self) -> OpenInterestHttpRequest {
+        tokio::time::timeout(Duration::from_secs(5), self.requests.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn receive_event(&mut self) -> DataEvent {
+        tokio::time::timeout(Duration::from_secs(5), self.events.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn receive_failure(&mut self, request_id: UUID4) -> DataRequestFailed {
+        let event = self.receive_event().await;
+
+        let DataEvent::RequestFailed(failure) = event else {
+            panic!("Expected terminal open interest failure, received {event:?}");
+        };
+
+        assert_eq!(failure.request_id, request_id);
+        failure
+    }
+
+    async fn finish(&mut self) {
+        self.client.disconnect().await.unwrap();
+        assert_eq!(
+            self.events.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty,
+        );
+        assert_eq!(
+            self.requests.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty,
+        );
+    }
 }
 
 #[rstest]
@@ -1788,7 +2163,7 @@ async fn test_request_historical_binance_bars_routes_futures_product(
     let bar_type = BarType::from(bar_type_raw);
     let data_type = binance_bar_data_type(bar_type);
     let start = Timestamp::from_millisecond(1_700_000_000_000).unwrap();
-    let end = Timestamp::from_millisecond(1_700_000_059_999).unwrap();
+    let end = Timestamp::from_millisecond(1_700_000_060_000).unwrap();
     let request_id = UUID4::new();
 
     client
@@ -1840,7 +2215,7 @@ async fn test_request_historical_binance_bars_routes_futures_product(
     );
     assert_eq!(
         query.get("endTime").map(String::as_str),
-        Some("1700000059999")
+        Some("1700000060000")
     );
     assert_eq!(query.get("limit").map(String::as_str), Some("321"));
     assert_eq!(response.correlation_id, request_id);
@@ -1851,7 +2226,7 @@ async fn test_request_historical_binance_bars_routes_futures_product(
     );
     assert_eq!(
         response.end,
-        Some(UnixNanos::from_millis(1_700_000_059_999))
+        Some(UnixNanos::from_millis(1_700_000_060_000))
     );
     assert_eq!(data.len(), 1);
     assert_eq!(data[0].data_type, binance_bar_item_data_type(bar_type));
@@ -1865,7 +2240,8 @@ async fn test_request_historical_binance_bars_routes_futures_product(
     assert_eq!(bars[0].count, 7);
     assert_eq!(bars[0].taker_buy_base_volume, dec!(3));
     assert_eq!(bars[0].taker_buy_quote_volume, dec!(162501.25));
-    assert_eq!(bars[0].ts_init, bars[0].ts_event);
+    assert_eq!(bars[0].ts_event, UnixNanos::from_millis(1_700_000_059_999));
+    assert_eq!(bars[0].ts_init, UnixNanos::from_millis(1_700_000_060_000));
 }
 
 #[rstest]
@@ -2530,6 +2906,76 @@ async fn test_subscribe_bars_emits_core_and_binance_bars() {
         second_error.to_string(),
         "Binance Futures does not support second-level kline intervals"
     );
+}
+
+#[rstest]
+#[case::invalid(6)]
+#[cfg_attr(target_pointer_width = "64", case::oversized(4_294_967_346))]
+#[tokio::test]
+async fn test_invalid_book_delta_depth_is_refused_before_a_valid_subscription(
+    #[case] depth: usize,
+) {
+    let state = DataTestServerState::default();
+    let addr = start_data_test_server_with_state(state.clone()).await;
+    let (mut client, mut rx) =
+        create_test_data_client(format!("http://{addr}"), format!("ws://{addr}/ws"));
+    client.connect().await.unwrap();
+
+    while rx.try_recv().is_ok() {}
+
+    let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
+
+    let subscribe = |depth| {
+        SubscribeBookDeltas::new(
+            instrument_id,
+            BookType::L2_MBP,
+            Some(*BINANCE_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            NonZeroUsize::new(depth),
+            false,
+            None,
+            None,
+        )
+    };
+
+    let error = client
+        .subscribe_book_deltas(subscribe(depth))
+        .unwrap_err()
+        .downcast::<SubscriptionError>()
+        .unwrap();
+    client.subscribe_book_deltas(subscribe(5)).unwrap();
+
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("Timed out waiting for partial book deltas")
+        .expect("Data channel closed");
+
+    let DataEvent::Data(Data::BookDeltas(deltas)) = event else {
+        panic!("Expected partial book deltas");
+    };
+
+    client.disconnect().await.unwrap();
+
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Invalid depth {depth} for Binance Futures order book. Valid values: [5, 10, 20, 50, 100, 500, 1000]"
+        )
+    );
+    assert!(error.instrument_ids_accepted.is_empty());
+    assert!(error.bar_types_accepted.is_empty());
+    assert_eq!(*state.subscriptions.lock(), [vec!["btcusdt@depth5@100ms"]]);
+    assert_eq!(state.depth_requests.load(Ordering::Relaxed), 0);
+    assert_eq!(deltas.instrument_id, instrument_id);
+    assert_eq!(deltas.sequence, 1_027_025);
+    assert_eq!(deltas.deltas.len(), 11);
+    assert_eq!(deltas.deltas[0].action, BookAction::Clear);
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
 }
 
 #[rstest]
@@ -5663,6 +6109,15 @@ async fn test_subscribe_instrument_status_replays_scheduled_delisting() {
     false
 )]
 #[case::usd_bulk(BinanceProductType::UsdM, "BTCUSDT-PERP.BINANCE", true, false, false)]
+#[case::coin_bulk(BinanceProductType::CoinM, "BTCUSD_260925.BINANCE", true, false, false)]
+#[case::usd_bulk_start_bounded(BinanceProductType::UsdM, "BTCUSDT-PERP.BINANCE", true, true, false)]
+#[case::coin_bulk_end_bounded(
+    BinanceProductType::CoinM,
+    "BTCUSD_260925.BINANCE",
+    true,
+    false,
+    true
+)]
 #[case::usd_start_bounded(BinanceProductType::UsdM, "BTCUSDT-PERP.BINANCE", false, true, false)]
 #[case::coin_end_bounded(BinanceProductType::CoinM, "BTCUSD_260925.BINANCE", false, false, true)]
 #[tokio::test]
@@ -5699,17 +6154,19 @@ async fn test_instrument_request_publication(
     let start = has_start.then(|| "2263-01-01T00:00:00Z".parse().unwrap());
     let end = has_end.then(|| "2025-01-01T00:00:00Z".parse().unwrap());
     let bounded = start.is_some() || end.is_some();
+    let client_id = ClientId::from("BULK-TEST");
+    let params = Params::new([("probe".to_owned(), json!("futures"))].into());
 
     if bulk {
         client
             .request_instruments(RequestInstruments::new(
-                None,
-                None,
-                Some(*BINANCE_CLIENT_ID),
+                start,
+                end,
+                Some(client_id),
                 DataClient::venue(&client),
                 request_id,
                 UnixNanos::default(),
-                None,
+                Some(params.clone()),
             ))
             .unwrap();
     } else {
@@ -5758,14 +6215,22 @@ async fn test_instrument_request_publication(
             );
             (response.correlation_id, response.data)
         }
-        Some(DataEvent::Response(DataResponse::Instruments(response))) if bulk => (
-            response.correlation_id,
-            response
-                .data
-                .into_iter()
-                .find(|instrument| instrument.id() == id)
-                .unwrap(),
-        ),
+        Some(DataEvent::Response(DataResponse::Instruments(response))) if bulk => {
+            assert_eq!(response.client_id, client_id);
+            assert_eq!(response.venue, *BINANCE_VENUE);
+            assert_eq!(
+                response.start,
+                has_start.then(|| UnixNanos::from(9_246_182_400_000_000_000_u64))
+            );
+            assert_eq!(
+                response.end,
+                has_end.then(|| UnixNanos::from(1_735_689_600_000_000_000_u64))
+            );
+            assert_eq!(response.params, Some(params));
+            let [instrument]: [_; 1] = response.data.try_into().unwrap();
+            assert!(response.ts_init >= instrument.ts_init());
+            (response.correlation_id, instrument)
+        }
         other => panic!("expected instrument response, was {other:?}"),
     };
 
@@ -5819,6 +6284,237 @@ async fn test_instrument_request_publication(
         rx.try_recv(),
         Err(tokio::sync::mpsc::error::TryRecvError::Empty)
     ));
+}
+
+#[rstest]
+#[case::fetch(
+    (StatusCode::BAD_REQUEST, axum::Json(json!({"code": -1121, "msg": "exchange info unavailable"}))).into_response(),
+    "Binance error -1121 (HTTP 400): exchange info unavailable"
+)]
+#[case::decode(json_response(&json!({})), "JSON error: missing field")]
+#[tokio::test]
+async fn test_bulk_instrument_request_fails(
+    #[values(BinanceProductType::UsdM, BinanceProductType::CoinM)] product_type: BinanceProductType,
+    #[case] reply: Response,
+    #[case] cause: &str,
+) {
+    let (request_tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+
+    let addr = start_data_test_server_with_state(DataTestServerState {
+        exchange_info_requests: Some(request_tx),
+        ..Default::default()
+    })
+    .await;
+
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(sender);
+
+    let mut client = BinanceFuturesDataClient::new(
+        *BINANCE_CLIENT_ID,
+        BinanceDataClientConfig {
+            base_url_http: Some(format!("http://{addr}")),
+            product_type,
+            ..Default::default()
+        },
+        product_type,
+    )
+    .unwrap();
+
+    let request_id = UUID4::new();
+
+    client
+        .request_instruments(RequestInstruments::new(
+            None,
+            None,
+            None,
+            Some(*BINANCE_VENUE),
+            request_id,
+            UnixNanos::default(),
+            None,
+        ))
+        .unwrap();
+
+    let request = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    request.send(reply).unwrap();
+
+    let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .unwrap();
+    client.disconnect().await.unwrap();
+
+    let Some(DataEvent::RequestFailed(failure)) = event else {
+        panic!("expected a bulk instrument request failure, was {event:?}");
+    };
+
+    assert_eq!(failure.request_id, request_id);
+    assert!(failure.response.is_none());
+    assert!(
+        failure.reason.starts_with(&format!(
+            "failed to fetch Binance Futures instruments: {cause}"
+        )),
+        "{failure:?}"
+    );
+    assert_eq!(
+        events.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_bulk_instrument_request_returns_empty_selection(
+    #[values(BinanceProductType::UsdM, BinanceProductType::CoinM)] product_type: BinanceProductType,
+) {
+    let addr = start_data_test_server().await;
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(sender);
+
+    let mut client = BinanceFuturesDataClient::new(
+        *BINANCE_CLIENT_ID,
+        BinanceDataClientConfig {
+            base_url_http: Some(format!("http://{addr}")),
+            product_type,
+            instrument_provider: BinanceInstrumentProviderConfig {
+                load_all: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        product_type,
+    )
+    .unwrap();
+
+    let request_id = UUID4::new();
+
+    client
+        .request_instruments(RequestInstruments::new(
+            None,
+            None,
+            None,
+            Some(*BINANCE_VENUE),
+            request_id,
+            UnixNanos::default(),
+            None,
+        ))
+        .unwrap();
+
+    let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .unwrap();
+    client.disconnect().await.unwrap();
+
+    let Some(DataEvent::Response(DataResponse::Instruments(response))) = event else {
+        panic!("expected an empty instruments response, was {event:?}");
+    };
+
+    assert_eq!(response.correlation_id, request_id);
+    assert_eq!(response.client_id, *BINANCE_CLIENT_ID);
+    assert_eq!(response.venue, *BINANCE_VENUE);
+    assert!(response.data.is_empty());
+    assert_eq!(
+        events.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
+}
+
+#[rstest]
+#[case::usd(BinanceProductType::UsdM, "exchange_info_usdm.json")]
+#[case::coin(BinanceProductType::CoinM, "exchange_info_delivery_coinm.json")]
+#[tokio::test]
+async fn test_shutdown_cancels_bulk_instrument_requests(
+    #[case] product_type: BinanceProductType,
+    #[case] fixture: &str,
+    #[values(true, false)] reset: bool,
+) {
+    let (request_tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+
+    let addr = start_data_test_server_with_state(DataTestServerState {
+        exchange_info_requests: Some(request_tx),
+        ..Default::default()
+    })
+    .await;
+
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(sender);
+
+    let mut client = BinanceFuturesDataClient::new(
+        *BINANCE_CLIENT_ID,
+        BinanceDataClientConfig {
+            base_url_http: Some(format!("http://{addr}")),
+            product_type,
+            ..Default::default()
+        },
+        product_type,
+    )
+    .unwrap();
+
+    let request = |id| {
+        RequestInstruments::new(
+            None,
+            None,
+            None,
+            Some(*BINANCE_VENUE),
+            id,
+            UnixNanos::default(),
+            None,
+        )
+    };
+
+    let in_flight = UUID4::new();
+    let queued = UUID4::new();
+
+    client.request_instruments(request(in_flight)).unwrap();
+    let blocked = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    client.request_instruments(request(queued)).unwrap();
+
+    if reset {
+        client.reset().unwrap();
+    } else {
+        client.stop().unwrap();
+    }
+
+    let admission = client.request_instruments(request(UUID4::new()));
+    let mut pending = AHashSet::from([in_flight, queued]);
+    while !pending.is_empty() {
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap();
+
+        let Some(DataEvent::RequestFailed(failure)) = event else {
+            panic!("expected the cancelled instrument request to fail");
+        };
+
+        assert!(
+            pending.remove(&failure.request_id),
+            "unexpected {failure:?}"
+        );
+        assert_eq!(failure.reason, "Binance instrument request cancelled");
+        assert!(failure.response.is_none());
+    }
+
+    let _ = blocked.send(json_response(&load_fixture(fixture)));
+    client.disconnect().await.unwrap();
+
+    assert_eq!(
+        admission.unwrap_err().to_string(),
+        "task group admission is closed",
+    );
+    assert!(client.instruments.load().is_empty());
+    assert!(client.http_client.instruments_cache().is_empty());
+    assert_eq!(
+        requests.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
+    assert_eq!(
+        events.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
 }
 
 #[rstest]

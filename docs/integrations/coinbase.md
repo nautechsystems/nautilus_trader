@@ -333,21 +333,24 @@ these collections returns an empty collection when no rows match. See the
 
 ### Order book recovery
 
-Coinbase numbers every envelope on a connection with one `sequence_num`, shared by all channels and
-products, and `level2` events carry no per-book sequence. The feed handler checks that each envelope
-follows the previous one. A skipped or repeated number means an envelope was lost, and it could have
-belonged to any subscribed book, so every `level2` book on the connection stops emitting at the gap.
+Coinbase numbers sequenced WebSocket messages with one `sequence_num` across all channels and
+products on a connection. A skip, repeat, or backward step signals a gap. Because `level2` events
+carry no per-book sequence, a gap stops output from all synced books. The adapter drops `level2`
+envelopes whose `sequence_num` is at or below the highest seen on that connection.
 
-Each affected book then recovers on its own. The adapter unsubscribes and resubscribes that product,
-since a duplicate subscribe returns no new snapshot, and the book resumes only once its own fresh
-snapshot arrives. A snapshot is accepted only after the replacement write completes. Retries follow the
-shared budget described in
-[order book recovery ownership](../developer_guide/adapters.md#order-book-recovery-ownership).
+Each affected book recovers independently. The adapter unsubscribes and resubscribes that product
+because a duplicate subscribe returns no new snapshot. A book resumes only when the adapter accepts
+a snapshot for that product. During replacement, the adapter waits for both writes to complete on
+the same connection before accepting snapshots.
 
-After a reconnect, each book waits for the snapshot from its replayed subscription.
-`book_snapshot_timeout_secs` bounds the initial, post-reconnect, and recovery snapshot waits, and a
-book whose snapshot misses the deadline recovers the same way. Setting it to `0` disables snapshot
-deadlines.
+On reconnect, the adapter resets sequence tracking and replays subscriptions to get fresh snapshots.
+A pending initial subscription keeps waiting, and a running recovery retains its
+[retry budget](../developer_guide/adapters.md#recovery-state-and-retry-budgets).
+
+`book_snapshot_timeout_secs` bounds initial, post-reconnect, and replacement snapshot waits.
+An initial or post-reconnect deadline can start recovery while the book still needs a snapshot.
+A replacement deadline ends that attempt. Setting the timeout to `0` disables snapshot deadlines.
+Sequence gaps can still start recovery, and the shared retry budget still applies.
 
 ### Live recovery validation
 
@@ -490,8 +493,9 @@ and noted there as *Not currently implemented* by the adapter.
 
 ### Time in force
 
-The adapter accepts the values in this matrix. Combinations not listed are rejected at submit time with
-`"Unsupported TIF {tif} for {order_type}"`.
+The adapter validates the order type, reduce-only flag, and instrument before it checks time in
+force. For a time-in-force value outside this matrix, the adapter emits `OrderDenied` with reason
+`UNSUPPORTED_TIME_IN_FORCE: {time_in_force}` and stops submission.
 
 | Order type   | GTC | GTD | IOC | FOK | Notes                                                                                                                                           |
 | ------------ | --- | --- | --- | --- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -545,8 +549,9 @@ The creation-time window applies only to closed orders. For open-only and time-b
 the client queries each active status separately because Coinbase rejects combined active status
 filters. An order that changes status during the scan can fall between those requests.
 
-Direct bulk reports and unbounded mass status fail when a required order request or its pagination
-fails. See [Bounded mass status](#bounded-mass-status) for how reconciliation handles partial history.
+Direct bulk reports and unbounded mass status fail if any page of a required order or fill query
+fails. The adapter rejects a page that requires a valid proof token (`proof_token_required: true`),
+even if the page is empty. See [Bounded mass status](#bounded-mass-status) for partial history.
 
 ### Spot trading limitations
 
@@ -586,10 +591,10 @@ order commands and Coinbase venue events into Nautilus execution events.
 `submit_order` builds the Coinbase `order_configuration` shape directly from
 Nautilus order fields:
 
-- `MARKET` IOC and GTC (the Nautilus default) -> `market_market_ioc`. FOK -> `market_market_fok`. `Day` and
-  `Gtd` are rejected before the HTTP call so callers do not silently receive IOC semantics. A `MARKET` order
-  built with `Gtc` executes as IOC at the venue. Strategies that require strict backtest/live parity should
-  construct `MarketOrder` with `Ioc` explicitly.
+- `MARKET` IOC and GTC (the Nautilus default) -> `market_market_ioc`. FOK -> `market_market_fok`.
+  Strategies that require strict backtest/live parity should construct `MarketOrder` with `Ioc`
+  explicitly. For `DAY`, the adapter emits `OrderDenied` with reason `UNSUPPORTED_TIME_IN_FORCE: DAY`
+  before an `OrderSubmitted` event or HTTP request. `MarketOrder` rejects `GTD` at construction.
 - `LIMIT` GTC -> `limit_limit_gtc`, GTD -> `limit_limit_gtd` (requires
   `expire_time`), FOK -> `limit_limit_fok`.
 - `STOP_LIMIT` GTC -> `stop_limit_stop_limit_gtc`, GTD ->
@@ -932,7 +937,7 @@ The current Python examples show how to pair these configs with
 - **MARKET orders default to IOC.** A `MarketOrder` constructed with the Nautilus default `TimeInForce::Gtc`
   is mapped to `market_market_ioc` at the venue. Explicit `TimeInForce::Ioc` is honored. `TimeInForce::Fok`
   routes to `market_market_fok`, which Coinbase documents as perpetuals-only and rejects at runtime on spot
-  with `UNSUPPORTED_ORDER_CONFIGURATION`. `Day` and `Gtd` are rejected at submit time.
+  with `UNSUPPORTED_ORDER_CONFIGURATION`. See [Time in force](#time-in-force) for supported values.
 - **Historical funding rate requests are not implemented.** Funding rates
   are available only as live updates from the derivatives REST poll.
 

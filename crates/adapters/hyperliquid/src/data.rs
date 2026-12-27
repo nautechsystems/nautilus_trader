@@ -60,7 +60,7 @@ use nautilus_live::{
 };
 use nautilus_model::{
     data::{Bar, BarType, BookOrder, CustomData, Data, DataType, FundingRateUpdate, TradeTick},
-    enums::{BarAggregation, BookType, OrderSide},
+    enums::{BookType, OrderSide},
     identifiers::{ClientId, InstrumentId, Venue},
     instruments::{Instrument, InstrumentAny},
     orderbook::OrderBook,
@@ -1748,11 +1748,10 @@ impl DataClient for HyperliquidDataClient {
 
     fn request_data(&self, request: RequestCustomData) -> anyhow::Result<()> {
         if request.data_type.type_name() != "HyperliquidPublicTrade" {
-            log::warn!(
-                "Unsupported custom data request: {}",
+            anyhow::bail!(
+                "Unsupported Hyperliquid custom data request: {}",
                 request.data_type.type_name()
             );
-            return Ok(());
         }
 
         let instrument_id = Self::custom_instrument_id(&request.data_type)?
@@ -2768,19 +2767,10 @@ async fn request_bars_from_http(
     // Hyperliquid uses millisecond timestamps
     let now = Timestamp::now();
     let end_time = end.unwrap_or(now).as_millisecond() as u64;
-    let start_time = if let Some(start) = start {
-        start.as_millisecond() as u64
-    } else {
-        // Default to 1000 bars before end_time
-        let spec = bar_type.spec();
-        let step_ms = match spec.aggregation {
-            BarAggregation::Minute => spec.step.get() as u64 * 60_000,
-            BarAggregation::Hour => spec.step.get() as u64 * 3_600_000,
-            BarAggregation::Day => spec.step.get() as u64 * 86_400_000,
-            _ => 60_000,
-        };
-        end_time.saturating_sub(1000 * step_ms)
-    };
+    let start_time = start.map_or_else(
+        || interval.default_start_time_ms(end_time),
+        |start| start.as_millisecond() as u64,
+    );
 
     let candles = http_client
         .info_candle_snapshot(coin, interval, start_time, end_time)
@@ -3227,6 +3217,52 @@ mod tests {
                 ("deltas", shared, StaleStreamAction::Recover),
                 ("depth", shared, StaleStreamAction::Recover),
                 ("depth", depth_only, StaleStreamAction::Reconnect),
+            ],
+        );
+    }
+
+    #[rstest]
+    fn test_stream_health_recovery_hands_compact_depth_only_to_book_recovery() {
+        let warning_cooldown = Duration::from_secs(60);
+        let recovery_cooldown = Duration::from_secs(30);
+        let mut monitor =
+            MarketDataStreamHealthMonitor::new(Duration::from_secs(5), warning_cooldown)
+                .with_recovery(recovery_cooldown, 1);
+        monitor.compact_books = true;
+        let instrument_id = btc_perp_id();
+        let start = Instant::now();
+
+        monitor.subscribe(MarketDataChannel::Depth, instrument_id, start);
+
+        let events = [
+            check_at(&mut monitor, start, 35),
+            check_at(&mut monitor, start, 36),
+            check_at(&mut monitor, start, 65),
+            check_at(&mut monitor, start, 66),
+            check_at(&mut monitor, start, 96),
+        ];
+
+        let expected = |secs, stale_count, action, cooldown| {
+            vec![MarketDataStaleEvent {
+                channel: MarketDataChannel::Depth,
+                instrument_id,
+                receive_age: Duration::from_secs(secs),
+                venue_age: None,
+                stale_count,
+                action,
+                cooldown,
+                quote_is_fresh: false,
+            }]
+        };
+
+        assert_eq!(
+            events,
+            [
+                expected(35, 1, StaleStreamAction::Warn, warning_cooldown),
+                expected(36, 2, StaleStreamAction::Recover, recovery_cooldown),
+                Vec::new(),
+                expected(66, 4, StaleStreamAction::Recover, recovery_cooldown),
+                expected(96, 5, StaleStreamAction::Recover, recovery_cooldown),
             ],
         );
     }

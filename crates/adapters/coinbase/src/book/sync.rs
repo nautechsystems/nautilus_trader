@@ -35,7 +35,10 @@ use std::sync::Arc;
 use ahash::AHashMap;
 use nautilus_common::live::dst::time::{Duration, Instant};
 use nautilus_core::AtomicMap;
-use nautilus_live::book::{snapshot::SnapshotGate, sync::BookSync};
+use nautilus_live::book::{
+    snapshot::SnapshotGate,
+    sync::{BookPhase, BookSync},
+};
 use nautilus_model::identifiers::InstrumentId;
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -174,11 +177,18 @@ impl BookSyncTracker {
     }
 
     pub(crate) fn claim_recovery(&self, instrument_id: InstrumentId) -> Option<Arc<BookRecovery>> {
-        self.books
-            .lock()
-            .get_mut(&instrument_id)
-            .filter(|book| !book.is_send_pending())?
-            .claim()
+        let mut books = self.books.lock();
+        let book = books.get_mut(&instrument_id)?;
+
+        // A snapshot or a later subscription can supersede the original request
+        if !matches!(book.phase(), BookPhase::Recovering)
+            || book.is_send_pending()
+            || book.gap() != BookSequenceOutcome::Recover
+        {
+            return None;
+        }
+
+        book.claim()
     }
 
     pub(crate) fn take_expired_snapshots(
@@ -188,13 +198,14 @@ impl BookSyncTracker {
     ) -> Vec<BookSyncSignal> {
         let instrument_ids = subscribed_instrument_ids(book_products);
         let mut books = self.books.lock();
-
         let mut expired = instrument_ids
             .into_iter()
             .filter(|instrument_id| {
-                books
-                    .get_mut(instrument_id)
-                    .is_some_and(|book| book.take_expired(now))
+                books.get_mut(instrument_id).is_some_and(|book| {
+                    book.take_expired(now)
+                        && book.position().is_none()
+                        && book.gap() == BookSequenceOutcome::Recover
+                })
             })
             .map(|instrument_id| BookSyncSignal {
                 instrument_id,
@@ -409,6 +420,61 @@ mod tests {
             [eth()]
         );
         assert!(tracker.claim_recovery(eth()).is_some());
+    }
+
+    #[rstest]
+    fn reconnect_deadline_claims_recovery_for_book_without_prior_tracker_entry() {
+        let now = Instant::now();
+        let books = products(&[btc()]);
+        let tracker = BookSyncTracker::default();
+        let timeout = Duration::from_secs(10);
+
+        tracker.reset_on_reconnect(&books);
+        assert_eq!(tracker.seed_pending_snapshots(&books, timeout, now), 1);
+        let expired = tracker.take_expired_snapshots(&books, now + timeout);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].instrument_id, btc());
+        let recovery = tracker.claim_recovery(expired[0].instrument_id).unwrap();
+
+        assert!(recovery.is_running());
+    }
+
+    #[rstest]
+    #[case::new_subscription(false)]
+    #[case::rearmed_deadline(true)]
+    fn expired_snapshot_request_keeps_later_snapshot_wait(#[case] reconnect: bool) {
+        let now = Instant::now();
+        let books = products(&[btc()]);
+        let tracker = synced(&[btc()], now);
+        let timeout = Duration::from_secs(10);
+
+        tracker.reset_on_reconnect(&books);
+        assert_eq!(tracker.seed_pending_snapshots(&books, timeout, now), 1);
+        let expired_at = now + timeout;
+        let expired = tracker.take_expired_snapshots(&books, expired_at);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].instrument_id, btc());
+
+        if reconnect {
+            tracker.reset_on_reconnect(&books);
+            assert_eq!(
+                tracker.seed_pending_snapshots(&books, timeout, expired_at),
+                1
+            );
+        } else {
+            tracker.remove(btc());
+            tracker.record_subscription(btc(), expired_at, SnapshotGate::default());
+        }
+
+        let recovery = tracker.claim_recovery(expired[0].instrument_id);
+
+        assert!(recovery.is_none());
+        assert!(tracker.books.lock()[&btc()].has_pending_snapshot());
+        assert!(tracker.record_snapshot(btc(), expired_at));
+        assert_eq!(
+            tracker.validate_update(btc(), expired_at),
+            BookSequenceOutcome::Accept,
+        );
     }
 
     #[rstest]

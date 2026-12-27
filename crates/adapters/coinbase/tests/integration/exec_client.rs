@@ -1285,14 +1285,14 @@ async fn test_http_submit_order_returns_failure_response() {
 }
 
 #[rstest]
+#[case(TimeInForce::Day)]
+#[case(TimeInForce::Gtd)]
 #[tokio::test]
-async fn test_http_submit_order_rejects_unsupported_market_tif() {
+async fn test_http_submit_order_rejects_unsupported_market_tif(#[case] time_in_force: TimeInForce) {
     let state = TestState::default();
     let addr = start_mock_server(state.clone()).await;
     let client = create_http_client(addr);
 
-    // DAY on MARKET is unsupported; should fail before HTTP. (IOC and FOK
-    // both map to valid `market_market_*` configurations.)
     let result = client
         .submit_order(
             ClientOrderId::new("client-400"),
@@ -1300,7 +1300,7 @@ async fn test_http_submit_order_rejects_unsupported_market_tif() {
             OrderSide::Buy,
             OrderType::Market,
             Quantity::from("0.001"),
-            TimeInForce::Day,
+            time_in_force,
             None,
             None,
             None,
@@ -1313,7 +1313,10 @@ async fn test_http_submit_order_rejects_unsupported_market_tif() {
         )
         .await;
 
-    assert!(result.is_err());
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        format!("Unsupported TIF {time_in_force} for MARKET on Coinbase (use IOC or FOK)")
+    );
     assert!(
         state.requests_for("/orders").is_empty(),
         "no HTTP call made"
@@ -1900,6 +1903,279 @@ async fn test_exec_submit_order_denies_reduce_only() {
     assert_eq!(denied.reason, "UNSUPPORTED_REDUCE_ONLY");
     assert!(rx.try_recv().is_err());
     assert!(state.requests_for("/orders").is_empty());
+}
+
+#[rstest]
+#[case::market_day(OrderType::Market, TimeInForce::Day)]
+#[case::market_ato(OrderType::Market, TimeInForce::AtTheOpen)]
+#[case::market_atc(OrderType::Market, TimeInForce::AtTheClose)]
+#[case::limit_ioc(OrderType::Limit, TimeInForce::Ioc)]
+#[case::limit_day(OrderType::Limit, TimeInForce::Day)]
+#[case::limit_ato(OrderType::Limit, TimeInForce::AtTheOpen)]
+#[case::limit_atc(OrderType::Limit, TimeInForce::AtTheClose)]
+#[case::stop_limit_ioc(OrderType::StopLimit, TimeInForce::Ioc)]
+#[case::stop_limit_fok(OrderType::StopLimit, TimeInForce::Fok)]
+#[case::stop_limit_day(OrderType::StopLimit, TimeInForce::Day)]
+#[case::stop_limit_ato(OrderType::StopLimit, TimeInForce::AtTheOpen)]
+#[case::stop_limit_atc(OrderType::StopLimit, TimeInForce::AtTheClose)]
+#[tokio::test]
+async fn test_exec_submit_order_denies_unsupported_time_in_force(
+    #[case] order_type: OrderType,
+    #[case] time_in_force: TimeInForce,
+) {
+    let state = TestState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) =
+        make_exec_client_with_events_and_cache(addr, AccountType::Cash);
+    client.start().unwrap();
+    let instrument = bootstrap_btc_usd_instrument(&create_http_client(addr)).await;
+    client.on_instrument(instrument);
+    let order = OrderTestBuilder::new(order_type)
+        .trader_id(TraderId::from("TRADER-001"))
+        .strategy_id(StrategyId::from("S-UNSUPPORTED-TIF"))
+        .instrument_id(btc_usd_instrument_id())
+        .client_order_id(ClientOrderId::from("O-UNSUPPORTED-TIF"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("0.02"))
+        .price(Price::from("49000.00"))
+        .trigger_price(Price::from("49100.00"))
+        .time_in_force(time_in_force)
+        .build();
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, Some(*COINBASE_CLIENT_ID), false)
+        .unwrap();
+
+    client
+        .submit_order(SubmitOrder::from_order(
+            &order,
+            order.trader_id(),
+            Some(*COINBASE_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+        ))
+        .unwrap();
+
+    let event = rx.try_recv().expect("missing OrderDenied");
+
+    let ExecutionEvent::Order(OrderEventAny::Denied(denied)) = event else {
+        panic!("Expected OrderDenied, was {event:?}");
+    };
+
+    assert_eq!(denied.trader_id, order.trader_id());
+    assert_eq!(denied.strategy_id, order.strategy_id());
+    assert_eq!(denied.instrument_id, order.instrument_id());
+    assert_eq!(denied.client_order_id, order.client_order_id());
+    assert_eq!(
+        denied.reason.as_str(),
+        format!("UNSUPPORTED_TIME_IN_FORCE: {time_in_force}")
+    );
+    assert_no_order_event_matching(&mut rx, |_| true).await;
+    assert!(state.requests_for("/orders").is_empty());
+}
+
+#[rstest]
+#[case::market_gtc(
+    OrderType::Market,
+    TimeInForce::Gtc,
+    json!({"market_market_ioc": {"base_size": "0.02"}})
+)]
+#[case::market_ioc(
+    OrderType::Market,
+    TimeInForce::Ioc,
+    json!({"market_market_ioc": {"base_size": "0.02"}})
+)]
+#[case::market_fok(
+    OrderType::Market,
+    TimeInForce::Fok,
+    json!({"market_market_fok": {"base_size": "0.02"}})
+)]
+#[case::limit_gtc(
+    OrderType::Limit,
+    TimeInForce::Gtc,
+    json!({"limit_limit_gtc": {
+        "base_size": "0.02",
+        "limit_price": "49000.00",
+        "post_only": true
+    }})
+)]
+#[case::limit_gtd(
+    OrderType::Limit,
+    TimeInForce::Gtd,
+    json!({"limit_limit_gtd": {
+        "base_size": "0.02",
+        "limit_price": "49000.00",
+        "post_only": true,
+        "end_time": "2027-01-15T08:00:00+00:00"
+    }})
+)]
+#[case::limit_fok(
+    OrderType::Limit,
+    TimeInForce::Fok,
+    json!({"limit_limit_fok": {"base_size": "0.02", "limit_price": "49000.00"}})
+)]
+#[case::stop_limit_gtc(
+    OrderType::StopLimit,
+    TimeInForce::Gtc,
+    json!({"stop_limit_stop_limit_gtc": {
+        "base_size": "0.02",
+        "limit_price": "49000.00",
+        "stop_price": "49100.00",
+        "stop_direction": "STOP_DIRECTION_STOP_UP"
+    }})
+)]
+#[case::stop_limit_gtd(
+    OrderType::StopLimit,
+    TimeInForce::Gtd,
+    json!({"stop_limit_stop_limit_gtd": {
+        "base_size": "0.02",
+        "limit_price": "49000.00",
+        "stop_price": "49100.00",
+        "stop_direction": "STOP_DIRECTION_STOP_UP",
+        "end_time": "2027-01-15T08:00:00+00:00"
+    }})
+)]
+#[tokio::test]
+async fn test_exec_submit_order_transmits_supported_configuration(
+    #[case] order_type: OrderType,
+    #[case] time_in_force: TimeInForce,
+    #[case] expected_configuration: Value,
+) {
+    let state = TestState::default();
+    state.enqueue(
+        "/orders",
+        create_order_success_response("venue-accepted", "O-SUPPORTED-TIF"),
+    );
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) =
+        make_exec_client_with_events_and_cache(addr, AccountType::Cash);
+    client.start().unwrap();
+    let instrument = bootstrap_btc_usd_instrument(&create_http_client(addr)).await;
+    client.on_instrument(instrument);
+    let mut builder = OrderTestBuilder::new(order_type);
+    builder
+        .trader_id(TraderId::from("TRADER-001"))
+        .strategy_id(StrategyId::from("S-SUPPORTED-TIF"))
+        .instrument_id(btc_usd_instrument_id())
+        .client_order_id(ClientOrderId::from("O-SUPPORTED-TIF"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("0.02"))
+        .price(Price::from("49000.00"))
+        .trigger_price(Price::from("49100.00"))
+        .time_in_force(time_in_force)
+        .post_only(matches!(
+            (order_type, time_in_force),
+            (OrderType::Limit, TimeInForce::Gtc | TimeInForce::Gtd)
+        ));
+
+    if time_in_force == TimeInForce::Gtd {
+        builder.expire_time(UnixNanos::from(1_800_000_000_000_000_000));
+    }
+
+    let order = builder.build();
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, Some(*COINBASE_CLIENT_ID), false)
+        .unwrap();
+
+    client
+        .submit_order(SubmitOrder::from_order(
+            &order,
+            order.trader_id(),
+            Some(*COINBASE_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+        ))
+        .unwrap();
+
+    let event = rx.try_recv().expect("missing OrderSubmitted");
+
+    let ExecutionEvent::Order(OrderEventAny::Submitted(submitted)) = event else {
+        panic!("Expected OrderSubmitted, was {event:?}");
+    };
+
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("OrderAccepted deadline")
+        .expect("missing OrderAccepted");
+
+    let ExecutionEvent::Order(OrderEventAny::Accepted(accepted)) = event else {
+        panic!("Expected OrderAccepted, was {event:?}");
+    };
+
+    let requests = state.requests_for("/orders");
+    assert_eq!(submitted.client_order_id, order.client_order_id());
+    assert_eq!(accepted.client_order_id, order.client_order_id());
+    assert_eq!(accepted.venue_order_id, VenueOrderId::new("venue-accepted"));
+    assert_eq!(requests.len(), 1);
+    let body = requests[0].body.as_ref().expect("POST body captured");
+    assert_eq!(body["order_configuration"], expected_configuration);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_exec_submit_order_reports_explicit_venue_rejection() {
+    let state = TestState::default();
+    state.enqueue("/orders", create_order_failure_response());
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) =
+        make_exec_client_with_events_and_cache(addr, AccountType::Cash);
+    client.start().unwrap();
+    let instrument = bootstrap_btc_usd_instrument(&create_http_client(addr)).await;
+    client.on_instrument(instrument);
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(TraderId::from("TRADER-001"))
+        .instrument_id(btc_usd_instrument_id())
+        .client_order_id(ClientOrderId::from("O-VENUE-REJECTION"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("0.02"))
+        .price(Price::from("49000.00"))
+        .build();
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, Some(*COINBASE_CLIENT_ID), false)
+        .unwrap();
+
+    client
+        .submit_order(SubmitOrder::from_order(
+            &order,
+            order.trader_id(),
+            Some(*COINBASE_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+        ))
+        .unwrap();
+
+    let event = rx.try_recv().expect("missing OrderSubmitted");
+
+    let ExecutionEvent::Order(OrderEventAny::Submitted(submitted)) = event else {
+        panic!("Expected OrderSubmitted, was {event:?}");
+    };
+
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("OrderRejected deadline")
+        .expect("missing OrderRejected");
+
+    let ExecutionEvent::Order(OrderEventAny::Rejected(rejected)) = event else {
+        panic!("Expected OrderRejected, was {event:?}");
+    };
+
+    assert_eq!(submitted.client_order_id, order.client_order_id());
+    assert_eq!(rejected.client_order_id, order.client_order_id());
+    assert_eq!(
+        rejected.reason.as_str(),
+        "submit-order-rejected: INSUFFICIENT_FUND: Insufficient balance"
+    );
+    assert!(!rejected.due_post_only);
+    assert_eq!(state.requests_for("/orders").len(), 1);
+    assert_eq!(
+        rx.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
 }
 
 #[rstest]

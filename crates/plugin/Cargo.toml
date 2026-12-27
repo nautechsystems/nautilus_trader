@@ -23,8 +23,6 @@ crate-type = ["rlib"]
 [features]
 default = []
 component-binding = ["dep:nautilus-core"]
-# Compatibility feature retained for downstream manifests
-host = []
 
 [package.metadata.docs.rs]
 all-features = true

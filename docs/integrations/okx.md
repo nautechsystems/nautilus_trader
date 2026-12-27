@@ -103,10 +103,24 @@ Each update first writes the data client, HTTP, and WebSocket caches. Then it pu
 definitions as `DataEvent::Data(Data::Instrument(_))`. Thus, consumers never observe a definition absent from
 the caches. A material change is any serialized field other than `ts_event` and `ts_init`.
 
-For a single-instrument request, the adapter adds the `.OKX` suffix to the returned instrument or spread
-ID and checks it against the requested ID. For event contracts, it searches the available series until it
-finds a match. If it finds only unrelated definitions, the request fails without updating the instrument
-caches.
+The data client uses a non-empty `seriesId` supplied by the public `instruments` WebSocket channel
+for an event contract. If the field is missing or empty, the client reuses the known series from
+the cached definition for the same instrument. When the update and cached definition both include
+an `instIdCode`, the codes must match to reuse the series. With a non-empty `instrument_families`
+list, the client caches and publishes WebSocket event contract definitions only for series in the
+list. The client delivers instrument status independently of this filter, including when the series
+is unknown.
+
+For a single-instrument request, the data client adds the `.OKX` suffix to the returned instrument or spread
+ID and checks it against the requested ID. For an event contract with non-empty `instrument_families`, the
+client searches the configured series listings for an `EVENTS` definition with the requested ID and the
+queried series ID. When the list is unset or empty, the client searches the available series by instrument ID.
+If no definition matches, the request fails without updating the instrument caches.
+
+The by-ID event lookup also serves direct `OKXHttpClient.request_instrument` calls. If its reply omits
+`seriesId` or returns it empty, the adapter reuses a cached series that passes the same identity
+checks as a WebSocket update. Otherwise, a reply without a series yields a definition without one.
+When the adapter applies the fetched definition, it takes the price and size increments from the reply.
 
 - The instruments channel is incremental rather than a snapshot feed. A subscription or reconnect can begin
   without an initial payload. Thus, reconnect replay alone does not reconcile the instrument cache.
@@ -710,9 +724,10 @@ execution client routes spread orders by spread instrument ID, for example
 `ETH-USD-SWAP_ETH-USD-261225.OKX`, through the HTTP `/api/v5/sprd/*` endpoints.
 
 The adapter uses OKX's spread REST endpoints for submit, cancel, mass cancel, order
-status, and trade reports. It subscribes to the OKX business WebSocket
+status, and trade reports. With `load_spreads=True`, the execution client subscribes to the business WebSocket
 [`sprd-orders` channel](https://www.okx.com/docs-v5/en/#spread-trading-websocket-private-channel-order-channel)
-for live spread order updates.
+and includes spreads in order status and fill report requests that omit the instrument ID. Startup
+reconciliation uses these requests. See [Execution client](#execution-client) for configuration.
 
 OKX `sprd-orders` WebSocket updates do not include fee fields. The adapter fails closed and discards the whole
 update, so it emits neither a fill event nor an order-state update. Startup reconciliation recovers the order
@@ -1513,7 +1528,10 @@ Upstream references:
 
 ## Authentication
 
-To use the OKX adapter, create API credentials in your OKX account:
+You can use the OKX data client without API credentials for public market data that does not
+require login.
+
+Create API credentials in your OKX account for authenticated requests.
 
 1. Log into your OKX account and navigate to the API management page.
 2. Create a new API key with the required permissions for trading and data access.
@@ -1527,7 +1545,11 @@ export OKX_API_SECRET="your_api_secret"
 export OKX_API_PASSPHRASE="your_passphrase"
 ```
 
-Or pass them directly in the configuration (not recommended for production).
+Or pass them directly in the configuration (not recommended for production). Explicit values take
+precedence over environment variables, even when blank.
+
+Authenticated HTTP and WebSocket constructors reject empty or whitespace-only credentials and
+identify the blank field in the error.
 
 ## Demo trading
 
@@ -1649,8 +1671,8 @@ it could read, which skips write-back. The adapter stamps definitions when it fe
 request can set, so leave `end` unset on `request_instruments`: the data engine trims a response to its window,
 which would drop every definition.
 
-When `request_instrument` fetches a definition excluded by `load_spreads`, `instrument_types`, or `contract_types`,
-the data client emits `DataRequestFailed` with the reason and no definition.
+If `load_spreads`, `instrument_types`, `instrument_families`, or `contract_types` excludes the requested
+instrument, the data client's `request_instrument` emits `DataRequestFailed` with the reason and no definition.
 
 Each data type has its own page limits:
 
@@ -1910,17 +1932,23 @@ Algo and spread orders do not carry `expTime`.
 
 ### Instrument filters
 
-`instrument_types` selects the supported products. `instrument_families` limits option, futures, and swap
-discovery by family, and event discovery by series ID. It does not filter spot or margin instruments.
-`OPTION` requires at least one family. A non-empty family list cannot combine `EVENTS` with options,
-futures, or swaps because series IDs and derivative families have different meanings; use separate clients.
-Family entries must be non-blank, and selection lists must not contain duplicates.
+Both client configurations reject `ANY` in `instrument_types` before discovery. The low-level Rust
+WebSocket subscription for `liquidation-warning` accepts `instType=ANY`. See
+[Liquidation and ADL event handling](#liquidation-and-adl-event-handling).
 
-`contract_types` filters discovery by `LINEAR` or `INVERSE`. Non-inverse products, including spot,
-margin, and event contracts, count as `LINEAR`; an inverse-only filter excludes them. `None` and empty
-filter lists impose no restriction, except that options still require families. `OKXContractType.NONE`
-is a venue metadata placeholder and matches no instruments. Execution discovery fails if a selected type or
-family has no usable instruments after filtering.
+`instrument_families` filters discovery and the data client's `request_instrument` results. It matches
+options, futures, and swaps by family, and event contracts by series ID. Spot, margin, and
+spread instruments are outside this filter.
+
+`OPTION` requires at least one family. With a non-empty family list, `instrument_types` cannot combine
+`EVENTS` with options, futures, or swaps because series IDs and derivative families have different meanings.
+Use separate clients. Family entries must be non-blank, and selection lists must not contain duplicates.
+
+`contract_types` filters discovery and the data client's `request_instrument` results by `LINEAR` or
+`INVERSE`. Non-inverse products, including spot, margin, and event contracts, count as `LINEAR`.
+An inverse-only filter excludes them. `None` and empty filter lists impose no restriction, except that
+options still require families. `OKXContractType.NONE` is a venue metadata placeholder and matches no
+instruments. Execution discovery fails if a selected type or family has no usable instruments after filtering.
 
 At connect and reconciliation, execution family and contract filters do not hide current orders or positions
 within the selected instrument types. The execution client fetches missing definitions for current exposure and targeted queries.
@@ -1954,7 +1982,7 @@ The OKX data client provides the following Python configuration options.
 | ---------------------------------- | -------------------------- | ------------------------------------------------------------------------------------------------------------- |
 | `instrument_types`                 | `[OKXInstrumentType.SPOT]` | OKX instrument types to load.                                                                                 |
 | `instrument_families`              | `None`                     | Required for options; derivative families or event series IDs.                                                |
-| `contract_types`                   | `None`                     | Discovery filter: `LINEAR` or `INVERSE`.                                                                      |
+| `contract_types`                   | `None`                     | Filters definitions by `LINEAR` or `INVERSE`.                                                                 |
 | `load_spreads`                     | `False`                    | Loads live spread instruments.                                                                                |
 | `base_url_http`                    | `None`                     | Override for the OKX REST endpoint.                                                                           |
 | `base_url_ws_public`               | `None`                     | Override for the public WebSocket URL.                                                                        |
@@ -1985,8 +2013,8 @@ Supported data client `instrument_types` values are `SPOT`, `MARGIN`, `SWAP`,
 `FUTURES`, `OPTION`, and `EVENTS`. See [Options trading](#options-trading) before selecting
 `OPTION`.
 
-Spread instruments use `load_spreads` instead of `instrument_types` because OKX serves them from
-`/api/v5/sprd/spreads`.
+With `load_spreads=True`, the data client discovers live spreads at connect and during instrument
+refresh. OKX serves them from `/api/v5/sprd/spreads`, separately from the products in `instrument_types`.
 
 ### Execution client
 
@@ -1997,7 +2025,7 @@ The OKX execution client provides the following Python configuration options.
 | `instrument_types`                 | `[OKXInstrumentType.SPOT]` | Tradable OKX instrument types.                                                           |
 | `instrument_families`              | `None`                     | Required for options; derivative families or event series IDs.                           |
 | `contract_types`                   | `None`                     | Discovery filter: `LINEAR` or `INVERSE`.                                                 |
-| `load_spreads`                     | `False`                    | Loads live spread instruments.                                                           |
+| `load_spreads`                     | `False`                    | Subscribes to spread orders and adds spreads to unscoped order and fill reports.         |
 | `account_id`                       | Required                   | Nautilus account ID for the client.                                                      |
 | `oms_type`                         | `None`                     | Optional OMS override for the client.                                                    |
 | `base_url_http`                    | `None`                     | Override for the OKX trading REST endpoint.                                              |
@@ -2027,8 +2055,13 @@ Supported execution client `instrument_types` values are `SPOT`, `MARGIN`, `SWAP
 `FUTURES`, `OPTION`, and `EVENTS`. See [Options trading](#options-trading) before selecting
 `OPTION`.
 
-Spread instruments use OKX spread IDs instead of `instrument_types`. Load them with `load_spreads=True` on the
-data and execution clients before trading them.
+When trading spreads, set `load_spreads=True` on both the [data client](#data-client) and the execution
+client. See [Spread orders](#spread-orders) for the execution subscription and report coverage.
+
+An explicit spread instrument ID selects the spread endpoints for targeted orders, order status
+queries, and fill report queries with either execution setting. When the execution client's cache
+lacks the spread definition, targeted bulk order status queries skip closed orders.
+With `load_spreads=False`, they also skip active orders for that spread.
 
 See [USD to USDC spot migration](#usd-to-usdc-spot-migration) for `spot_trade_quote_ccy`.
 

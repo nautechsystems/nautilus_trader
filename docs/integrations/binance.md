@@ -113,6 +113,9 @@ The integration includes several custom data types:
 - `BinanceFuturesOpenInterest`: Current Futures open interest snapshot (request only).
 - `BinanceFuturesOpenInterestHist`: Futures open interest history for a period (request only).
 
+Spot accepts `BinanceBar` custom data requests. Futures also accepts both
+[open interest types](#futures-open-interest). Both clients refuse requests for other custom data types.
+
 See the Binance [API Reference](/docs/python-api-latest/adapters/binance.html) for full definitions.
 
 `BinanceBar`, `BinanceFuturesTicker`, `BinanceFuturesOpenInterest`, and
@@ -867,10 +870,18 @@ rejects concurrent L1 and L2 subscriptions for the same instrument.
 
 ### Snapshot requests
 
-Explicit order-book snapshot requests are supported separately from subscription synchronization:
+An explicit order-book snapshot request fetches a single book over REST. The adapter rejects
+explicit depths outside the following limits.
 
-- **Spot**: Depths in [1, 5000].
-- **Futures**: Depths 5, 10, 20, 50, 100, 500, or 1000.
+- Global Spot accepts depths in [1, 7500] per side on Live, Testnet, and Demo.
+- Binance US Spot accepts depths in [1, 5000] per side.
+- Futures accepts depths 5, 10, 20, 50, 100, 500, or 1000.
+
+Binance uses a limit of 100 levels per side if you omit the Spot depth.
+Binance returns fewer levels when the book has fewer prices.
+
+See the venue's [Global Spot depth limits and weights](https://developers.binance.com/en/docs/catalog/core-trading-spot-trading/api/rest-api/market#order-book)
+and [Binance US depth limits and weights](https://docs.binance.us/#get-order-book-depth).
 
 ### Snapshot synchronization and recovery
 
@@ -922,14 +933,17 @@ the next diff.
 Snapshot requests draw on a per-client share of the venue request-weight budget, so a burst of
 resyncs, such as after a reconnect, waits for budget instead of exceeding it:
 
-| Product | Snapshot budget  | Burst (half the budget) | Full snapshot cost |
-| ------- | ---------------- | ----------------------- | ------------------ |
-| Spot    | 1,200 per minute | 600                     | 250 (5000 levels)  |
-| Futures | 1,200 per minute | 600                     | 20 (1000 levels)   |
+| Product | Snapshot budget  | Burst (half the budget) | Default recovery snapshot cost |
+| ------- | ---------------- | ----------------------- | ------------------------------ |
+| Spot    | 1,200 per minute | 600                     | 250 (5000 levels)              |
+| Futures | 1,200 per minute | 600                     | 20 (1000 levels)               |
+
+Futures recovery cost scales with the configured diff-depth subscription depth.
 
 - Waiting for the first snapshot-pacer reservation does not consume recovery attempts or the 180-second budget.
   After that reservation, REST quota and cooldown waits count against the snapshot timeout.
-- Explicit snapshot requests draw on the same budget.
+- Explicit snapshot requests draw on the same budget. A Global Spot request for [5001, 7500] levels
+  costs 500 per attempt.
 - Each HTTP attempt, including retries, spends snapshot weight immediately before transmission.
   Queued reservations do not accumulate send credit during a cooldown. An unsent attempt releases its
   reservation on cancellation, timeout, or failure.
@@ -1016,14 +1030,37 @@ tick counts and trade IDs differ between the two settings. The adapter skips ins
 and zero-quantity `NA` messages, which the aggregate stream does not include. Spot and COIN-M
 clients reject the option.
 
-Historical trade requests without bounds use the recent-trades endpoint. A request with time bounds uses
-aggregate trades and accepts at most 1000 records, so the source follows the request rather than a config
-option. Spot passes the supplied bounds to `/api/v3/aggTrades`. Futures requires each supplied bound to be
-within the last 48 hours. When both are supplied, the range must be shorter than one hour.
+Historical trade requests accept a limit of up to 1000 records. Requests without time bounds use the
+recent-trades endpoint. Supplying either bound selects aggregate trades. The `use_usdm_raw_trades`
+option applies only to subscriptions.
 
-Historical core bar requests accept externally aggregated time bars and use the corresponding venue kline
-endpoint. Internally aggregated bars are built by the `DataEngine` from raw trade, quote, or source-bar
-responses through the `bar_types` request parameter. The Binance data client does not aggregate them.
+Spot passes the supplied bounds to `/api/v3/aggTrades`. On Futures, each supplied bound can be at most
+48 hours old. When both Futures bounds are supplied, the range must be shorter than one hour.
+
+Historical trades use the venue event time for both `ts_event` and `ts_init`. The response has its own
+`ts_init` from the adapter clock.
+
+Each accepted request completes once with its original request ID. Success returns a trade batch, which
+is empty if no trades match. An error or cancellation completes the request with a failure.
+
+Historical core `Bar` and custom `BinanceBar` requests require externally aggregated `LAST` time bars
+and use the corresponding venue kline endpoint. Internally aggregated bars are built by the `DataEngine`
+from raw trade, quote, or source-bar responses through the `bar_types` request parameter. The Binance
+data client does not aggregate them.
+
+Historical `Bar` and `BinanceBar` rows keep the venue's inclusive kline close time as `ts_event`.
+The row's `ts_init` marks the exact close boundary, one microsecond after `ts_event` for SBE REST
+and one millisecond after `ts_event` for JSON REST. The Global Spot data client uses SBE for historical
+klines in either WebSocket mode. Binance US Spot and Binance Futures use JSON.
+
+A row is eligible when its `ts_init` is at or before the adapter clock and within any supplied inclusive
+request bounds. The response has its own `ts_init` from the adapter clock.
+
+The maximum request `limit` is 1000 on Spot and 1500 on USD-M and COIN-M Futures. The client refuses
+requests that exceed the limit or arrive during shutdown. Each accepted request completes once with its
+original request ID. A successful response contains only closed klines and is empty if none match.
+Fetch errors, decode errors, and cancellation complete the request with a failure. If row conversion
+fails partway through a batch, the failure includes the usable closed klines converted before the error.
 
 ## Binance specific data
 
@@ -1160,7 +1197,7 @@ restores active per-symbol streams after all-market is unsubscribed.
 
 ### Futures open interest
 
-Open interest is request-only. The Futures data client has no open interest subscription. Both types require
+Open interest is request-only. Both types require
 `instrument_id` metadata, and `BinanceFuturesOpenInterestHist` also requires a Binance `period` string such as
 `"5m"`:
 
@@ -1195,6 +1232,13 @@ self.request_data(
 and its notional value for one bucket. COIN-M history is keyed by pair and contract type, which
 the adapter derives from the symbol for perpetuals and from the cached instrument definition for
 delivery contracts.
+
+Historical requests accept an optional `limit` of up to 500 rows. The client refuses larger limits.
+
+Each accepted open interest request completes once with its original request ID. A historical request
+succeeds with an empty batch if no rows match. Fetch errors, conversion errors, and shutdown
+cancellation complete the request with a failure. If any historical points convert successfully,
+a conversion failure includes them in a partial batch.
 
 ## Funding rates
 
@@ -1348,18 +1392,18 @@ USD-M and COIN-M share the Futures weight and order budgets.
 
 Binance charges these weights per request:
 
-| Endpoint                  | Weight         | Notes                                 |
-| ------------------------- | -------------- | ------------------------------------- |
-| `/api/v3/order`           | 1              | Spot order placement.                 |
-| `/api/v3/allOrders`       | 20             | Spot historical orders (expensive).   |
-| `/api/v3/klines`          | 2              | Fixed cost for supported limits.      |
-| `/api/v3/depth`           | 5, 25, 50, 250 | Scales with `limit`; 250 at 5000.     |
-| `/fapi/v1/order`          | 0              | Futures order placement.              |
-| `/fapi/v1/algoOrder`      | 0              | Uses order-count limits.              |
-| `/fapi/v1/allOrders`      | 5              | Futures historical orders.            |
-| `/fapi/v1/commissionRate` | 20             | Futures commission rate query.        |
-| `/fapi/v1/klines`         | 1, 2, 5, 10    | Scales with `limit`; default costs 5. |
-| `/fapi/v1/depth`          | 2, 5, 10, 20   | Scales with `limit`; 20 at 1000.      |
+| Endpoint                  | Weight              | Notes                                                      |
+| ------------------------- | ------------------- | ---------------------------------------------------------- |
+| `/api/v3/order`           | 1                   | Spot order placement.                                      |
+| `/api/v3/allOrders`       | 20                  | Spot historical orders (expensive).                        |
+| `/api/v3/klines`          | 2                   | Fixed cost for supported limits.                           |
+| `/api/v3/depth`           | 5, 25, 50, 250, 500 | Scales with `limit`. Binance US uses the first four tiers. |
+| `/fapi/v1/order`          | 0                   | Futures order placement.                                   |
+| `/fapi/v1/algoOrder`      | 0                   | Uses order-count limits.                                   |
+| `/fapi/v1/allOrders`      | 5                   | Futures historical orders.                                 |
+| `/fapi/v1/commissionRate` | 20                  | Futures commission rate query.                             |
+| `/fapi/v1/klines`         | 1, 2, 5, 10         | Scales with `limit`; default costs 5.                      |
+| `/fapi/v1/depth`          | 2, 5, 10, 20        | Scales with `limit`; 20 at 1000.                           |
 
 USD-M Futures `POST /fapi/v1/order`, `POST /fapi/v1/algoOrder`, and `PUT /fapi/v1/order`
 consume 1 from both `X-MBX-ORDER-COUNT-10S` and `X-MBX-ORDER-COUNT-1M`, without IP request weight.

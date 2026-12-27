@@ -321,7 +321,9 @@ impl OKXWebSocketClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails.
+    /// Returns an error if:
+    /// - Only some credential fields are provided.
+    /// - A credential is blank.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         url: Option<String>,
@@ -338,7 +340,7 @@ impl OKXWebSocketClient {
 
         let credential = match (api_key, api_secret, api_passphrase) {
             (Some(key), Some(secret), Some(passphrase)) => {
-                Some(Credential::new(key, secret, passphrase))
+                Some(Credential::try_new(key, secret, passphrase)?)
             }
             (None, None, None) => None,
             _ => anyhow::bail!(
@@ -420,8 +422,9 @@ impl OKXWebSocketClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if credential values cannot be loaded or if the
-    /// client fails to initialize.
+    /// Returns an error if:
+    /// - A required credential environment variable is missing or contains invalid Unicode.
+    /// - A credential is blank.
     #[allow(clippy::too_many_arguments)]
     pub fn with_credentials(
         url: Option<String>,
@@ -456,8 +459,9 @@ impl OKXWebSocketClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if required environment variables are missing or if
-    /// the client fails to initialize.
+    /// Returns an error if:
+    /// - A required environment variable is missing or contains invalid Unicode.
+    /// - A credential is blank.
     pub fn from_env() -> anyhow::Result<Self> {
         let url = get_env_var("OKX_WS_URL")?;
         let api_key = get_env_var("OKX_API_KEY")?;

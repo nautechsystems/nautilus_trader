@@ -23,7 +23,7 @@ use nautilus_core::string::secret::REDACTED;
 use nautilus_core::string::secret::SecretString;
 use nautilus_live::book::DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS;
 use nautilus_model::identifiers::{AccountId, InstrumentId};
-use nautilus_network::websocket::TransportBackend;
+use nautilus_network::{http::Url, websocket::TransportBackend};
 use serde::{Deserialize, Serialize};
 
 use crate::common::{
@@ -34,8 +34,8 @@ use crate::common::{
     },
     parse::deserialize_optional_smp_type,
     urls::{
-        bybit_http_base_url, bybit_ws_private_url, bybit_ws_public_url, bybit_ws_trade_url,
-        diagnostic_origin,
+        STREAM_MAINNET, STREAM_TESTNET, WS_PUBLIC_PATH, bybit_http_base_url, bybit_ws_private_url,
+        bybit_ws_public_url, bybit_ws_trade_url, diagnostic_origin,
     },
 };
 
@@ -74,7 +74,7 @@ pub struct BybitDataClientConfig {
     pub base_url_http: Option<String>,
     /// Optional override for the public WebSocket URL.
     pub base_url_ws_public: Option<String>,
-    /// Optional override for the private WebSocket URL.
+    /// Optional private WebSocket URL. The data client ignores this field.
     pub base_url_ws_private: Option<String>,
     /// Optional proxy URL for HTTP and WebSocket transports.
     pub proxy_url: Option<SecretString>,
@@ -219,13 +219,32 @@ impl BybitDataClientConfig {
         Self::default()
     }
 
-    /// Validates that configured selections contain no duplicates.
+    /// Validates product selections and endpoint overrides.
     ///
     /// # Errors
     ///
-    /// Returns an error if `product_types` repeats a value.
+    /// Returns an error if `product_types` repeats a value or an official endpoint in use
+    /// conflicts with the environment, transport, WebSocket route, or product selection.
     pub fn validate(&self) -> ConfigResult<()> {
-        check_unique_values("product_types", &self.product_types)
+        check_unique_values("product_types", &self.product_types)?;
+        validate_endpoint(
+            self.base_url_http.as_deref(),
+            self.environment,
+            Endpoint::Http,
+        )?;
+        validate_endpoint(
+            self.base_url_ws_public.as_deref(),
+            self.environment,
+            Endpoint::Public(self.effective_product_types()),
+        )
+    }
+
+    pub(crate) fn effective_product_types(&self) -> &[BybitProductType] {
+        if self.product_types.is_empty() {
+            &[BybitProductType::Linear]
+        } else {
+            &self.product_types
+        }
     }
 
     /// Returns `true` if both API key and secret fields are set.
@@ -242,19 +261,11 @@ impl BybitDataClientConfig {
             .unwrap_or_else(|| bybit_http_base_url(self.environment).to_string())
     }
 
-    /// Returns the public WebSocket URL for the given product type.
-    ///
-    /// Falls back to the first product type in the config if multiple are configured.
+    /// Returns the public WebSocket override, if set. The default serves the first
+    /// configured product, or Linear when the product list is empty.
     #[must_use]
     pub fn ws_public_url(&self) -> String {
-        self.base_url_ws_public.clone().unwrap_or_else(|| {
-            let product_type = self
-                .product_types
-                .first()
-                .copied()
-                .unwrap_or(BybitProductType::Linear);
-            bybit_ws_public_url(product_type, self.environment)
-        })
+        self.ws_public_url_for(self.effective_product_types()[0])
     }
 
     /// Returns the public WebSocket URL for a specific product type.
@@ -306,7 +317,7 @@ pub struct BybitExecutionClientConfig {
     pub base_url_http: Option<String>,
     /// Optional override for the private WebSocket URL.
     pub base_url_ws_private: Option<String>,
-    /// Optional override for the trade WebSocket URL.
+    /// Optional override for the trade WebSocket URL. Demo ignores this field.
     pub base_url_ws_trade: Option<String>,
     /// Optional proxy URL for HTTP and WebSocket transports.
     pub proxy_url: Option<SecretString>,
@@ -460,7 +471,7 @@ impl BybitExecutionClientConfig {
         Self::default()
     }
 
-    /// Validates configured product types, reconciliation scope, and execution-stream selection.
+    /// Validates product types, reconciliation scope, execution streams, and endpoint overrides.
     ///
     /// # Errors
     ///
@@ -469,6 +480,7 @@ impl BybitExecutionClientConfig {
     /// - Fast execution is enabled in Demo mode.
     /// - Fast execution is enabled with the Option product type.
     /// - `load_ids` contains duplicate or invalid instruments.
+    /// - An official endpoint in use conflicts with the environment, transport, or WebSocket route.
     pub fn validate(&self) -> ConfigResult<()> {
         if self.use_ws_execution_fast && self.environment == BybitEnvironment::Demo {
             return Err(ConfigError::unsupported_value(
@@ -518,6 +530,29 @@ impl BybitExecutionClientConfig {
             }
         }
 
+        self.validate_endpoints()
+    }
+
+    fn validate_endpoints(&self) -> ConfigResult<()> {
+        validate_endpoint(
+            self.base_url_http.as_deref(),
+            self.environment,
+            Endpoint::Http,
+        )?;
+        validate_endpoint(
+            self.base_url_ws_private.as_deref(),
+            self.environment,
+            Endpoint::Private,
+        )?;
+
+        if self.environment != BybitEnvironment::Demo {
+            validate_endpoint(
+                self.base_url_ws_trade.as_deref(),
+                self.environment,
+                Endpoint::Trade,
+            )?;
+        }
+
         Ok(())
     }
 
@@ -551,6 +586,134 @@ impl BybitExecutionClientConfig {
             .unwrap_or_else(|| bybit_ws_trade_url(self.environment).to_string())
     }
 }
+
+#[derive(Clone, Copy)]
+enum Endpoint<'a> {
+    Http,
+    Public(&'a [BybitProductType]),
+    Private,
+    Trade,
+}
+
+fn validate_endpoint(
+    value: Option<&str>,
+    environment: BybitEnvironment,
+    endpoint: Endpoint<'_>,
+) -> ConfigResult<()> {
+    let Some(url) = value.and_then(|value| Url::parse(value).ok()) else {
+        return Ok(());
+    };
+
+    let result = validate_official_endpoint(&url, environment, endpoint);
+    // URL parsing duplicates potentially credential-bearing input
+    let _serialization = SecretString::from(String::from(url));
+    result
+}
+
+fn validate_official_endpoint(
+    url: &Url,
+    environment: BybitEnvironment,
+    endpoint: Endpoint<'_>,
+) -> ConfigResult<()> {
+    let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+
+    let Some((venue_environment, is_http)) = official_endpoint_environment(host) else {
+        return Ok(());
+    };
+
+    let field = match endpoint {
+        Endpoint::Http => "base_url_http",
+        Endpoint::Public(_) => "base_url_ws_public",
+        Endpoint::Private => "base_url_ws_private",
+        Endpoint::Trade => "base_url_ws_trade",
+    };
+
+    let expected_environment = match endpoint {
+        Endpoint::Public(_) if environment == BybitEnvironment::Demo && host == STREAM_MAINNET => {
+            BybitEnvironment::Mainnet
+        }
+        _ => environment,
+    };
+
+    if venue_environment != expected_environment {
+        return Err(ConfigError::invalid_value(
+            field,
+            format!("Bybit {venue_environment:?} endpoint conflicts with {environment:?}"),
+        ));
+    }
+
+    let schemes = if is_http {
+        ["http", "https"]
+    } else {
+        ["ws", "wss"]
+    };
+
+    if is_http != matches!(endpoint, Endpoint::Http) || !schemes.contains(&url.scheme()) {
+        return Err(ConfigError::invalid_value(
+            field,
+            "official Bybit endpoint uses the wrong transport",
+        ));
+    }
+
+    let path = url.path();
+    match endpoint {
+        Endpoint::Http if path == "/" && url.query().is_none() && url.fragment().is_none() => {
+            Ok(())
+        }
+        Endpoint::Http => Err(ConfigError::invalid_value(
+            field,
+            "official Bybit REST base URL must be an origin",
+        )),
+        Endpoint::Public([product])
+            if venue_environment != BybitEnvironment::Demo
+                && path.strip_prefix(WS_PUBLIC_PATH) == Some(product.as_str()) =>
+        {
+            Ok(())
+        }
+        Endpoint::Public(_) if venue_environment != BybitEnvironment::Demo => {
+            Err(ConfigError::invalid_value(
+                field,
+                "official Bybit public WebSocket endpoint must match the single configured product type",
+            ))
+        }
+        Endpoint::Private if path == "/v5/private" => Ok(()),
+        Endpoint::Trade if path == "/v5/trade" => Ok(()),
+        _ => Err(ConfigError::invalid_value(
+            field,
+            "official Bybit endpoint does not serve this route",
+        )),
+    }
+}
+
+fn official_endpoint_environment(host: &str) -> Option<(BybitEnvironment, bool)> {
+    match host {
+        "api.bybit.com"
+        | "api.bytick.com"
+        | "api.bybit.tr"
+        | "api.bybit.kz"
+        | "api.bybitgeorgia.ge"
+        | "api.bybit.ae"
+        | "api.bybit.eu"
+        | "api.bybit.id"
+        | "api.manepa.jp"
+        | "api.spark-fintech.com" => Some((BybitEnvironment::Mainnet, true)),
+        "api-testnet.bybit.com" | "api-testnet.manepa.jp" | "api-testnet.spark-fintech.com" => {
+            Some((BybitEnvironment::Testnet, true))
+        }
+        "api-demo.bybit.com" => Some((BybitEnvironment::Demo, true)),
+        STREAM_MAINNET
+        | "stream.bybit.tr"
+        | "stream.bybit.id"
+        | "stream.bybit.kz"
+        | "stream.bybitgeorgia.ge"
+        | "stream.manepa.jp"
+        | "stream.spark-fintech.com" => Some((BybitEnvironment::Mainnet, false)),
+        STREAM_TESTNET => Some((BybitEnvironment::Testnet, false)),
+        "stream-demo.bybit.com" => Some((BybitEnvironment::Demo, false)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{cell::RefCell, rc::Rc};
@@ -565,6 +728,218 @@ mod tests {
 
     use super::*;
     use crate::{data::BybitDataClient, execution::BybitExecutionClient};
+
+    #[rstest]
+    #[case::spot(BybitEnvironment::Mainnet, &[BybitProductType::Spot], "wss://stream.bybit.com/v5/public/spot", None)]
+    #[case::testnet_linear(BybitEnvironment::Testnet, &[BybitProductType::Linear], "wss://stream-testnet.bybit.com/v5/public/linear?keepalive=1", None)]
+    #[case::japan(BybitEnvironment::Mainnet, &[BybitProductType::Inverse], "wss://stream.manepa.jp/v5/public/inverse", None)]
+    #[case::demo_public(BybitEnvironment::Demo, &[BybitProductType::Option], "wss://stream.bybit.com/v5/public/option", None)]
+    #[case::default_linear(BybitEnvironment::Mainnet, &[], "wss://stream.bybit.com/v5/public/linear", None)]
+    #[case::default_wrong_product(BybitEnvironment::Mainnet, &[], "wss://stream.bybit.com/v5/public/spot", Some("official Bybit public WebSocket endpoint must match the single configured product type"))]
+    #[case::wrong_product(BybitEnvironment::Mainnet, &[BybitProductType::Linear], "wss://stream.bybit.com/v5/public/spot", Some("official Bybit public WebSocket endpoint must match the single configured product type"))]
+    #[case::multiple_products(BybitEnvironment::Mainnet, &[BybitProductType::Spot, BybitProductType::Linear], "wss://stream.bybit.com/v5/public/spot", Some("official Bybit public WebSocket endpoint must match the single configured product type"))]
+    #[case::wrong_environment(BybitEnvironment::Mainnet, &[BybitProductType::Linear], "wss://STREAM-TESTNET.BYBIT.COM.:443/v5/public/linear", Some("Bybit Testnet endpoint conflicts with Mainnet"))]
+    #[case::demo_private_host(BybitEnvironment::Demo, &[BybitProductType::Linear], "wss://stream-demo.bybit.com/v5/public/linear", Some("official Bybit endpoint does not serve this route"))]
+    #[case::demo_regional_mainnet(BybitEnvironment::Demo, &[BybitProductType::Linear], "wss://stream.manepa.jp/v5/public/linear", Some("Bybit Mainnet endpoint conflicts with Demo"))]
+    #[case::wrong_role(BybitEnvironment::Mainnet, &[BybitProductType::Linear], "wss://stream.bybit.com/v5/private?token=opaque", Some("official Bybit public WebSocket endpoint must match the single configured product type"))]
+    #[case::trailing_slash(BybitEnvironment::Testnet, &[BybitProductType::Linear], "wss://stream-testnet.bybit.com/v5/public/linear/", Some("official Bybit public WebSocket endpoint must match the single configured product type"))]
+    #[case::opaque_gateway(BybitEnvironment::Testnet, &[BybitProductType::Spot, BybitProductType::Linear], "wss://stream.bybit.com.gateway.example/v5/public/inverse?token=opaque", None)]
+    fn test_data_config_public_endpoint_validation(
+        #[case] environment: BybitEnvironment,
+        #[case] product_types: &[BybitProductType],
+        #[case] url: &str,
+        #[case] error: Option<&str>,
+    ) {
+        let config = BybitDataClientConfig {
+            product_types: product_types.to_vec(),
+            environment,
+            base_url_ws_public: Some(url.to_owned()),
+            ..Default::default()
+        };
+
+        let expected = error.map_or(Ok(()), |reason| {
+            Err(ConfigError::invalid_value("base_url_ws_public", reason))
+        });
+
+        assert_eq!(config.validate(), expected);
+
+        if error.is_none() {
+            for product_type in config.effective_product_types() {
+                assert_eq!(config.ws_public_url_for(*product_type), url);
+            }
+        }
+    }
+
+    #[rstest]
+    fn test_data_config_multi_product_default_public_routes() {
+        let config = BybitDataClientConfig {
+            product_types: vec![BybitProductType::Spot, BybitProductType::Linear],
+            environment: BybitEnvironment::Testnet,
+            ..Default::default()
+        };
+
+        assert_eq!(config.validate(), Ok(()));
+        assert_eq!(
+            config.ws_public_url(),
+            "wss://stream-testnet.bybit.com/v5/public/spot"
+        );
+        assert_eq!(
+            config.ws_public_url_for(BybitProductType::Linear),
+            "wss://stream-testnet.bybit.com/v5/public/linear",
+        );
+    }
+
+    #[rstest]
+    fn test_data_config_validates_http_and_ignores_private_endpoint() {
+        let mut config = BybitDataClientConfig {
+            environment: BybitEnvironment::Testnet,
+            base_url_http: Some("https://api-testnet.manepa.jp".to_owned()),
+            base_url_ws_private: Some("wss://stream.bybit.com/v5/trade".to_owned()),
+            ..Default::default()
+        };
+
+        assert_eq!(config.validate(), Ok(()));
+
+        config.base_url_http = Some("https://api.manepa.jp".to_owned());
+        assert_eq!(
+            config.validate(),
+            Err(ConfigError::invalid_value(
+                "base_url_http",
+                "Bybit Mainnet endpoint conflicts with Testnet"
+            )),
+        );
+    }
+
+    #[rstest]
+    #[case::mainnet_http(
+        BybitEnvironment::Testnet,
+        "base_url_http",
+        "https://api.bytick.com",
+        "Bybit Mainnet endpoint conflicts with Testnet"
+    )]
+    #[case::japan_testnet_http(
+        BybitEnvironment::Mainnet,
+        "base_url_http",
+        "https://api-testnet.manepa.jp",
+        "Bybit Testnet endpoint conflicts with Mainnet"
+    )]
+    #[case::demo_http(
+        BybitEnvironment::Mainnet,
+        "base_url_http",
+        "https://api-demo.bybit.com",
+        "Bybit Demo endpoint conflicts with Mainnet"
+    )]
+    #[case::testnet_private(
+        BybitEnvironment::Mainnet,
+        "base_url_ws_private",
+        "wss://stream-testnet.bybit.com/v5/private",
+        "Bybit Testnet endpoint conflicts with Mainnet"
+    )]
+    #[case::mainnet_trade(
+        BybitEnvironment::Testnet,
+        "base_url_ws_trade",
+        "wss://stream.manepa.jp/v5/trade",
+        "Bybit Mainnet endpoint conflicts with Testnet"
+    )]
+    #[case::wrong_private_role(
+        BybitEnvironment::Mainnet,
+        "base_url_ws_private",
+        "wss://stream.bybit.com/v5/trade?token=opaque",
+        "official Bybit endpoint does not serve this route"
+    )]
+    #[case::wrong_trade_role(
+        BybitEnvironment::Mainnet,
+        "base_url_ws_trade",
+        "wss://stream.bybit.com/v5/private",
+        "official Bybit endpoint does not serve this route"
+    )]
+    #[case::private_trailing_slash(
+        BybitEnvironment::Mainnet,
+        "base_url_ws_private",
+        "wss://stream.bybit.com/v5/private/",
+        "official Bybit endpoint does not serve this route"
+    )]
+    #[case::wrong_scheme(
+        BybitEnvironment::Mainnet,
+        "base_url_ws_private",
+        "https://stream.bybit.com/v5/private",
+        "official Bybit endpoint uses the wrong transport"
+    )]
+    #[case::wrong_host(
+        BybitEnvironment::Mainnet,
+        "base_url_ws_trade",
+        "wss://api.bybit.com/v5/trade",
+        "official Bybit endpoint uses the wrong transport"
+    )]
+    #[case::wrong_http_transport(
+        BybitEnvironment::Mainnet,
+        "base_url_http",
+        "wss://stream.bybit.com/v5/private",
+        "official Bybit endpoint uses the wrong transport"
+    )]
+    #[case::http_endpoint_path(
+        BybitEnvironment::Testnet,
+        "base_url_http",
+        "https://api-testnet.bybit.com/v5/market/instruments-info",
+        "official Bybit REST base URL must be an origin"
+    )]
+    #[case::http_query(
+        BybitEnvironment::Testnet,
+        "base_url_http",
+        "https://api-testnet.bybit.com?token=opaque",
+        "official Bybit REST base URL must be an origin"
+    )]
+    #[case::http_fragment(
+        BybitEnvironment::Testnet,
+        "base_url_http",
+        "https://api-testnet.bybit.com#opaque",
+        "official Bybit REST base URL must be an origin"
+    )]
+    fn test_execution_config_rejects_conflicting_official_endpoint(
+        #[case] environment: BybitEnvironment,
+        #[case] field: &str,
+        #[case] url: &str,
+        #[case] reason: &str,
+    ) {
+        let mut config = BybitExecutionClientConfig {
+            environment,
+            ..Default::default()
+        };
+
+        let override_url = match field {
+            "base_url_http" => &mut config.base_url_http,
+            "base_url_ws_private" => &mut config.base_url_ws_private,
+            "base_url_ws_trade" => &mut config.base_url_ws_trade,
+            _ => unreachable!(),
+        };
+
+        *override_url = Some(url.to_owned());
+
+        assert_eq!(
+            config.validate(),
+            Err(ConfigError::invalid_value(field, reason))
+        );
+    }
+
+    #[rstest]
+    fn test_execution_config_demo_ignores_trade_endpoint() {
+        let config = BybitExecutionClientConfig {
+            environment: BybitEnvironment::Demo,
+            base_url_http: Some("https://api-demo.bybit.com".to_owned()),
+            base_url_ws_private: Some(
+                "wss://stream-demo.bybit.com/v5/private?max_active_time=1m".to_owned(),
+            ),
+            base_url_ws_trade: Some("wss://stream-testnet.bybit.com/v5/trade".to_owned()),
+            ..Default::default()
+        };
+
+        assert_eq!(config.validate(), Ok(()));
+        assert_eq!(config.http_base_url(), "https://api-demo.bybit.com");
+        assert_eq!(
+            config.ws_private_url(),
+            "wss://stream-demo.bybit.com/v5/private?max_active_time=1m"
+        );
+    }
 
     #[rstest]
     #[case::none(None, vec![BybitProductType::Linear], true)]
@@ -613,19 +988,22 @@ mod tests {
     }
 
     #[rstest]
-    fn test_data_client_rejects_duplicate_types() {
-        let config = BybitDataClientConfig {
-            product_types: vec![BybitProductType::Linear, BybitProductType::Linear],
-            ..Default::default()
-        };
-
+    #[case::duplicate(BybitDataClientConfig {
+        product_types: vec![BybitProductType::Linear, BybitProductType::Linear],
+        ..Default::default()
+    }, ConfigError::duplicate("product_types", None))]
+    #[case::endpoint(BybitDataClientConfig {
+        base_url_ws_public: Some("wss://stream.bybit.com/v5/public/spot".to_owned()),
+        ..Default::default()
+    }, ConfigError::invalid_value("base_url_ws_public", "official Bybit public WebSocket endpoint must match the single configured product type"))]
+    fn test_data_client_rejects_invalid_config(
+        #[case] config: BybitDataClientConfig,
+        #[case] expected: ConfigError,
+    ) {
         let error = BybitDataClient::new(ClientId::from("BYBIT"), config)
-            .expect_err("duplicate config must fail before client setup");
+            .expect_err("invalid config must fail before client setup");
 
-        assert_eq!(
-            error.downcast_ref::<ConfigError>(),
-            Some(&ConfigError::duplicate("product_types", None)),
-        );
+        assert_eq!(error.downcast_ref::<ConfigError>(), Some(&expected));
     }
 
     #[rstest]
@@ -1055,9 +1433,23 @@ mod tests {
             ..Default::default()
         };
 
+        assert_eq!(config.validate(), Ok(()));
         assert_eq!(config.http_base_url(), http_url);
         assert_eq!(config.ws_private_url(), private_url);
         assert_eq!(config.ws_trade_url(), trade_url);
+    }
+
+    #[rstest]
+    #[case::custom_prefix("https://gateway.example/bybit/testnet")]
+    #[case::official_origin("https://api.bybit.com/")]
+    fn test_exec_config_preserves_rest_base_url(#[case] url: &str) {
+        let config = BybitExecutionClientConfig {
+            base_url_http: Some(url.to_owned()),
+            ..Default::default()
+        };
+
+        assert_eq!(config.validate(), Ok(()));
+        assert_eq!(config.http_base_url(), url);
     }
 
     #[rstest]
@@ -1127,7 +1519,18 @@ http_timeout_secs = 45
     }
 
     #[rstest]
-    fn test_execution_client_rejects_duplicate_types() {
+    #[case::duplicate(BybitExecutionClientConfig {
+        product_types: vec![BybitProductType::Linear, BybitProductType::Linear],
+        ..Default::default()
+    }, ConfigError::duplicate("product_types", None))]
+    #[case::endpoint(BybitExecutionClientConfig {
+        base_url_http: Some("https://api-testnet.bybit.com".to_owned()),
+        ..Default::default()
+    }, ConfigError::invalid_value("base_url_http", "Bybit Testnet endpoint conflicts with Mainnet"))]
+    fn test_execution_client_rejects_invalid_config(
+        #[case] config: BybitExecutionClientConfig,
+        #[case] expected: ConfigError,
+    ) {
         let core = ExecutionClientCore::new(
             TraderId::from("TESTER-001"),
             ClientId::from("BYBIT"),
@@ -1139,17 +1542,9 @@ http_timeout_secs = 45
             Rc::new(RefCell::new(Cache::default())),
         );
 
-        let config = BybitExecutionClientConfig {
-            product_types: vec![BybitProductType::Linear, BybitProductType::Linear],
-            ..Default::default()
-        };
-
         let error = BybitExecutionClient::new(core, config)
-            .expect_err("duplicate config must fail before credentials or client setup");
+            .expect_err("invalid config must fail before credentials or client setup");
 
-        assert_eq!(
-            error.downcast_ref::<ConfigError>(),
-            Some(&ConfigError::duplicate("product_types", None))
-        );
+        assert_eq!(error.downcast_ref::<ConfigError>(), Some(&expected));
     }
 }

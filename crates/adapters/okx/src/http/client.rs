@@ -96,10 +96,11 @@ use super::{
         OKXDeltaHedgeCurrency, OKXEventContractEvent, OKXEventContractMarket,
         OKXEventContractSeries, OKXFeeRate, OKXFundingRateHistory, OKXIndexTicker, OKXMarkPrice,
         OKXOptionSummary, OKXOrderAlgo, OKXOrderBookSnapshot, OKXOrderHistory,
-        OKXPlaceAlgoOrderRequest, OKXPlaceAlgoOrderResponse, OKXPlaceOrderRequest,
-        OKXPlaceOrderResponse, OKXPlaceSpreadOrderRequest, OKXPosition, OKXPositionHistory,
-        OKXPositionTier, OKXPriceLimit, OKXRpiOrderBookSnapshot, OKXServerTime, OKXSpread,
-        OKXSpreadOrder, OKXSpreadTrade, OKXTransactionDetail, OKXTransactionDetailWithFillTime,
+        OKXPlaceAlgoOrderAck, OKXPlaceAlgoOrderEnvelope, OKXPlaceAlgoOrderRequest,
+        OKXPlaceAlgoOrderResponse, OKXPlaceOrderRequest, OKXPlaceOrderResponse,
+        OKXPlaceSpreadOrderRequest, OKXPosition, OKXPositionHistory, OKXPositionTier,
+        OKXPriceLimit, OKXRpiOrderBookSnapshot, OKXServerTime, OKXSpread, OKXSpreadOrder,
+        OKXSpreadTrade, OKXTransactionDetail, OKXTransactionDetailWithFillTime,
     },
     query::{
         ActivateFeatureParams, GetAccountBillsParams, GetAlgoOrderParams,
@@ -125,10 +126,10 @@ use crate::{
         consts::{
             OKX_FIELD_SCODE, OKX_FIELD_SMSG, OKX_HTTP_CANCEL_BATCH_SIZE, OKX_HTTP_URL,
             OKX_NAUTILUS_BROKER_ID, OKX_POST_ONLY_CANCEL_REASON, OKX_POST_ONLY_CANCEL_SOURCE,
-            OKX_SUPPORTED_ORDER_TYPES, okx_algo_target_currency, okx_market_target_currency,
-            okx_reduce_only_wire_value, spot_trade_quote_ccy_wire_value,
-            validate_algo_trigger_type, validate_order_time_in_force,
-            validate_regular_order_params,
+            OKX_SUPPORTED_ORDER_TYPES, instrument_family_in_scope, okx_algo_target_currency,
+            okx_market_target_currency, okx_reduce_only_wire_value,
+            spot_trade_quote_ccy_wire_value, validate_algo_trigger_type,
+            validate_order_time_in_force, validate_regular_order_params,
         },
         credential::Credential,
         enums::{
@@ -140,12 +141,12 @@ use crate::{
         models::OKXInstrument,
         parse::{
             INST_ID_CODE_INFO_KEY, TRADE_QUOTE_CCY_LIST_INFO_KEY, extract_inst_family,
-            is_okx_spread_symbol, is_order_status_report_more_advanced, okx_instrument_type,
-            okx_instrument_type_from_symbol, parse_account_state_with_completeness,
-            parse_base_quote_from_symbol, parse_candlestick, parse_fill_report, parse_funding_rate,
-            parse_index_price_update, parse_instrument_any, parse_instrument_id,
-            parse_mark_price_update, parse_millisecond_timestamp, parse_order_status_report,
-            parse_position_status_report, parse_price, parse_quantity,
+            is_okx_spread_symbol, is_order_status_report_more_advanced,
+            merge_event_series_definition, okx_instrument_type, okx_instrument_type_from_symbol,
+            parse_account_state_with_completeness, parse_base_quote_from_symbol, parse_candlestick,
+            parse_fill_report, parse_funding_rate, parse_index_price_update, parse_instrument_any,
+            parse_instrument_id, parse_mark_price_update, parse_millisecond_timestamp,
+            parse_order_status_report, parse_position_status_report, parse_price, parse_quantity,
             parse_spot_position_quantity, parse_spread_fill_report, parse_spread_instrument,
             parse_spread_order_status_report, parse_trade_tick, prefer_rpi_response_fields,
         },
@@ -824,7 +825,10 @@ impl OKXRawHttpClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if retry delays are invalid or the HTTP transport cannot be created.
+    /// Returns an error if:
+    /// - Retry delays are invalid.
+    /// - A credential is blank.
+    /// - The HTTP transport cannot be created.
     #[expect(clippy::too_many_arguments)]
     pub fn with_credentials(
         api_key: String,
@@ -839,6 +843,7 @@ impl OKXRawHttpClient {
         proxy_url: Option<String>,
     ) -> anyhow::Result<Self> {
         crate::config::validate_retry_delays(retry_delay_ms, retry_delay_max_ms)?;
+        let credential = Credential::try_new(api_key, api_secret, api_passphrase)?;
 
         let retry_config = RetryConfig {
             max_retries,
@@ -868,7 +873,7 @@ impl OKXRawHttpClient {
                 .map_err(|e| {
                     OKXHttpError::ValidationError(format!("Failed to create HTTP client: {e}"))
                 })?,
-            credential: Some(Credential::new(api_key, api_secret, api_passphrase)),
+            credential: Some(credential),
             retry_manager,
             cancellation_token: CancellationToken::new(),
             environment,
@@ -2245,7 +2250,11 @@ impl OKXHttpClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if retry delays are invalid, credentials are missing, or transport setup fails.
+    /// Returns an error if:
+    /// - Retry delays are invalid.
+    /// - A required credential environment variable is missing or contains invalid Unicode.
+    /// - A credential is blank.
+    /// - The HTTP transport cannot be created.
     #[expect(clippy::too_many_arguments)]
     pub fn with_credentials(
         api_key: Option<String>,
@@ -2884,17 +2893,27 @@ impl OKXHttpClient {
         &self,
         instrument_id: InstrumentId,
     ) -> anyhow::Result<InstrumentAny> {
-        let instrument = self.fetch_instrument(instrument_id).await?;
-        Ok(self.cache_latest_instrument(&instrument))
+        let instrument = self.fetch_instrument(instrument_id, None).await?;
+        Ok(self.cache_latest_instrument_with(&instrument, merge_event_series_definition))
     }
 
     pub(crate) fn cache_latest_instrument(&self, instrument: &InstrumentAny) -> InstrumentAny {
+        self.cache_latest_instrument_with(instrument, |_, _| {})
+    }
+
+    fn cache_latest_instrument_with(
+        &self,
+        instrument: &InstrumentAny,
+        merge: impl Fn(&mut InstrumentAny, &InstrumentAny),
+    ) -> InstrumentAny {
         let symbol = instrument.raw_symbol().inner();
         let mut current = instrument.clone();
         self.instruments_cache.rcu(|cache| {
             let cached = cache.entry(symbol).or_insert_with(|| instrument.clone());
             if cached.ts_init() <= instrument.ts_init() {
-                *cached = instrument.clone();
+                let mut update = instrument.clone();
+                merge(&mut update, cached);
+                *cached = update;
             }
 
             current = cached.clone();
@@ -2907,6 +2926,7 @@ impl OKXHttpClient {
     pub(crate) async fn fetch_instrument(
         &self,
         instrument_id: InstrumentId,
+        instrument_families: Option<&[String]>,
     ) -> anyhow::Result<InstrumentAny> {
         let symbol = instrument_id.symbol.as_str();
         if self.is_spread(instrument_id) {
@@ -2917,7 +2937,12 @@ impl OKXHttpClient {
         let ts_init = self.generate_ts_init();
 
         let raw_inst = if instrument_type == OKXInstrumentType::Events {
-            self.fetch_event_instrument(instrument_id).await?
+            if let Some(series_ids) = instrument_families.filter(|series| !series.is_empty()) {
+                self.fetch_event_instrument_in_series(instrument_id, series_ids)
+                    .await?
+            } else {
+                self.fetch_event_instrument(instrument_id).await?
+            }
         } else {
             let mut params = GetInstrumentsParamsBuilder::default();
             params.inst_type(instrument_type);
@@ -2939,6 +2964,11 @@ impl OKXHttpClient {
                 .find(|inst| parse_instrument_id(inst.inst_id) == instrument_id)
                 .ok_or_else(|| unmatched_instrument_error(instrument_id, first_symbol))?
         };
+
+        anyhow::ensure!(
+            instrument_family_in_scope(&raw_inst, instrument_families),
+            "Instrument {instrument_id} filtered out by instrument_families config"
+        );
 
         self.cache_trade_quote_ccy_list_from_instrument(&raw_inst);
         if let Some(code) = raw_inst.inst_id_code {
@@ -3002,6 +3032,32 @@ impl OKXHttpClient {
         }
 
         Err(unmatched_instrument_error(instrument_id, first_symbol))
+    }
+
+    async fn fetch_event_instrument_in_series(
+        &self,
+        instrument_id: InstrumentId,
+        series_ids: &[String],
+    ) -> anyhow::Result<OKXInstrument> {
+        for series_id in series_ids {
+            // A single-ID EVENTS response can omit seriesId even when a series is specified
+            let params = GetInstrumentsParams {
+                inst_type: OKXInstrumentType::Events,
+                series_id: Some(series_id.clone()),
+                ..Default::default()
+            };
+
+            let definitions = self.inner.get_instruments(params).await?;
+            if let Some(definition) = definitions.into_iter().find(|definition| {
+                parse_instrument_id(definition.inst_id) == instrument_id
+                    && definition.inst_type == OKXInstrumentType::Events
+                    && instrument_family_in_scope(definition, Some(std::slice::from_ref(series_id)))
+            }) {
+                return Ok(definition);
+            }
+        }
+
+        anyhow::bail!("Instrument {instrument_id} not found in configured event series")
     }
 
     async fn request_spread_instrument(
@@ -8086,17 +8142,6 @@ impl OKXHttpClient {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct OKXPlaceAlgoOrderAck {
-    algo_id: Option<String>,
-    algo_cl_ord_id: Option<String>,
-    cl_ord_id: Option<String>,
-    s_code: Option<String>,
-    s_msg: Option<String>,
-    req_id: Option<String>,
-}
-
 impl OKXPlaceAlgoOrderAck {
     fn into_response(
         self,
@@ -8156,14 +8201,6 @@ impl OKXPlaceAlgoOrderAck {
             req_id: self.req_id,
         })
     }
-}
-
-#[derive(Deserialize)]
-struct OKXPlaceAlgoOrderEnvelope<'a> {
-    code: String,
-    msg: String,
-    #[serde(borrow, default)]
-    data: Option<Vec<&'a RawValue>>,
 }
 
 fn decode_algo_order_ack(
@@ -8478,7 +8515,7 @@ fn spot_position_base_currency(
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, time::Duration};
+    use std::{cell::Cell, collections::HashMap, time::Duration};
 
     use anyhow::Context;
     use nautilus_core::UnixNanos;
@@ -8486,9 +8523,10 @@ mod tests {
         data::BarType,
         identifiers::{InstrumentId, Symbol},
         instruments::{
-            CryptoFuture, CryptoFuturesSpread, InstrumentAny,
+            CryptoFuture, CryptoFuturesSpread, Instrument, InstrumentAny,
             stubs::{crypto_future_btcusdt, crypto_futures_spread_btc_deribit},
         },
+        types::Price,
     };
     use nautilus_network::http::{HttpResponse, HttpStatus, StatusCode};
     use rstest::rstest;
@@ -8497,12 +8535,84 @@ mod tests {
 
     use super::{
         Method, OKX_GLOBAL_RATE_KEY, OKXEnvironment, OKXHistoryCoverage, OKXHttpClient,
-        OKXHttpError, OKXInstrumentDefinitionError, OKXInstrumentType, OKXPlaceAlgoOrderAck,
-        OKXRawHttpClient, Timestamp, Ustr, decode_algo_order_ack, deserialize_okx_response,
+        OKXHttpError, OKXInstrument, OKXInstrumentDefinitionError, OKXInstrumentType,
+        OKXPlaceAlgoOrderAck, OKXRawHttpClient, Timestamp, Ustr, decode_algo_order_ack,
+        deserialize_okx_response, merge_event_series_definition, parse_instrument_any,
         parse_retry_after, reconciliation_history_page_limit, resolve_okx_error_code,
         resolve_okx_error_message,
     };
-    use crate::http::models::OKXFeeRate;
+    use crate::{common::testing::load_test_json, http::models::OKXFeeRate};
+
+    #[rstest]
+    #[case::accepted_correction(true, 2, "ETH-UPDOWN-5MIN")]
+    #[case::mapping_only(false, 1, "BTC-UPDOWN-5MIN")]
+    fn test_cache_requested_event_uses_current_identity(
+        #[case] correction_accepted: bool,
+        #[case] expected_attempts: usize,
+        #[case] expected_series: &str,
+    ) {
+        let client = OKXHttpClient::new(
+            Some("http://127.0.0.1:9".to_string()),
+            5,
+            0,
+            1,
+            1,
+            OKXEnvironment::Live,
+            None,
+        )
+        .unwrap();
+        let payload: serde_json::Value =
+            serde_json::from_str(&load_test_json("http_get_instruments_events.json")).unwrap();
+        let original: OKXInstrument = serde_json::from_value(payload["data"][0].clone()).unwrap();
+
+        let parse = |row: &OKXInstrument, ts_init| {
+            parse_instrument_any(row, None, None, UnixNanos::from(ts_init))
+                .unwrap()
+                .unwrap()
+        };
+
+        client.cache_instrument(parse(&original, 10_u64));
+
+        let mut wire = original.clone();
+        wire.series_id = None;
+        wire.inst_id_code = None;
+        wire.tick_sz = "0.005".to_string();
+        let pending = parse(&wire, 30_u64);
+
+        let mut corrected = original;
+        corrected.series_id = Some(Ustr::from("ETH-UPDOWN-5MIN"));
+        corrected.inst_id_code = Some(631_645);
+        let correction = parse(&corrected, 20_u64);
+        let attempts = Cell::new(0);
+        let returned = client.cache_latest_instrument_with(&pending, |update, cached| {
+            if attempts.replace(attempts.get() + 1) == 0 {
+                client.inst_id_codes.insert(corrected.inst_id, 631_645);
+
+                if correction_accepted {
+                    client.cache_latest_instrument(&correction);
+                }
+            }
+
+            merge_event_series_definition(update, cached);
+        });
+
+        let cached = client.get_instrument(&corrected.inst_id).unwrap();
+
+        let InstrumentAny::BinaryOption(option) = &returned else {
+            panic!("expected event definition");
+        };
+
+        assert_eq!(attempts.get(), expected_attempts);
+        assert_eq!(option.id, pending.id());
+        assert_eq!(option.ts_init, UnixNanos::from(30));
+        assert_eq!(option.price_increment, Price::from("0.005"));
+        assert_eq!(option.description, Some(Ustr::from(expected_series)));
+        let info = option.info().unwrap();
+        assert_eq!(info.get_str("series_id"), Some(expected_series));
+        assert_eq!(info.get_u64("inst_id_code"), None);
+        assert!(cached.same_definition(&returned));
+        assert_eq!(client.inst_id_code(&corrected.inst_id), Some(631_645));
+    }
 
     #[rstest]
     #[case::missing(serde_json::json!({}), Some("A123"), None)]

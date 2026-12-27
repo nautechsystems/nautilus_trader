@@ -61,8 +61,8 @@ use nautilus_live::{
 };
 use nautilus_model::{
     data::{
-        BookOrder, CustomData, Data, DataType, OrderBookDelta, OrderBookDeltas, QuoteTick,
-        depth::DEPTH10_LEN,
+        BookOrder, CustomData, CustomDataTrait, Data, DataType, OrderBookDelta, OrderBookDeltas,
+        QuoteTick, depth::DEPTH10_LEN,
     },
     enums::{AggregationSource, BookAction, BookType, OrderSide, PriceType, RecordFlag},
     identifiers::{ClientId, InstrumentId, Venue},
@@ -82,10 +82,14 @@ use crate::{
         sync::{BookSyncTracker, DepthSequencing, DepthSnapshot, DepthUpdate},
     },
     common::{
-        bar::{binance_bar_data_type, binance_bars_to_custom_data, parse_binance_bar_type},
+        bar::{
+            binance_bar_data_type, binance_bars_to_custom_data, parse_binance_bar_type,
+            validate_kline_limit,
+        },
         consts::{
-            BINANCE_BOOK_DEPTHS, BINANCE_PARTIAL_BOOK_DEPTH, BINANCE_VENUE,
-            BINANCE_WS_HEARTBEAT_SECS,
+            BINANCE_BOOK_DEPTHS, BINANCE_FUTURES_KLINE_LIMIT_MAX,
+            BINANCE_FUTURES_OPEN_INTEREST_HIST_LIMIT_MAX, BINANCE_PARTIAL_BOOK_DEPTH,
+            BINANCE_TRADE_LIMIT_MAX, BINANCE_VENUE, BINANCE_WS_HEARTBEAT_SECS,
         },
         enums::{BinanceEnvironment, BinanceProductType},
         http_weights::depth_weight_futures as depth_request_weight,
@@ -96,6 +100,7 @@ use crate::{
             parse_required_price_at_precision, parse_required_quantity_at_precision,
             quote_to_l1_deltas,
         },
+        requests::{RequestFailure, spawn_request},
         status::{InstrumentStatusCache, SymbolTradingStatus, publish_refreshed_instruments},
         symbol::{format_binance_stream_symbol, format_binance_symbol},
         urls::{get_usdm_ws_route_base_url, get_ws_public_base_url},
@@ -110,7 +115,7 @@ use crate::{
         http::{
             client::{BinanceFuturesHttpClient, BinanceFuturesInstrument},
             error::BinanceFuturesHttpError,
-            models::BinanceOrderBook,
+            models::{BinanceOpenInterestHistRow, BinanceOrderBook},
             query::{BinanceDepthParams, BinanceOpenInterestHistParams, BinanceOpenInterestParams},
         },
         websocket::streams::{
@@ -663,6 +668,127 @@ impl BinanceFuturesDataClient {
         Ok(Some(instrument_id))
     }
 
+    fn request_open_interest(&self, request: RequestCustomData) -> anyhow::Result<()> {
+        let data_type = request.data_type;
+        let historical = match data_type.type_name() {
+            "BinanceFuturesOpenInterest" => false,
+            "BinanceFuturesOpenInterestHist" => true,
+            name => anyhow::bail!("Unsupported Binance Futures custom data request: {name}"),
+        };
+
+        let instrument_id = Self::required_instrument_id_metadata(&data_type)?;
+        anyhow::ensure!(
+            instrument_id.venue == self.venue(),
+            "Binance Futures custom data requires BINANCE venue instrument, received {instrument_id}"
+        );
+        let period = historical
+            .then(|| Self::required_period_metadata(&data_type))
+            .transpose()?;
+        let limit = request.limit.filter(|_| historical).map(NonZeroUsize::get);
+        anyhow::ensure!(
+            limit
+                .is_none_or(|value| value <= BINANCE_FUTURES_OPEN_INTEREST_HIST_LIMIT_MAX as usize),
+            "Binance Futures historical open interest limit must not exceed {BINANCE_FUTURES_OPEN_INTEREST_HIST_LIMIT_MAX}"
+        );
+        let limit = limit.map(|value| value as u32);
+        let request_id = request.request_id;
+        let http = self.http_client.clone();
+        let clock = self.clock;
+        let venue = self.venue();
+
+        spawn_request(
+            &self.command_tasks,
+            self.data_sender.clone(),
+            request_id,
+            "open interest request",
+            async move {
+                let (payload, ts_init, error): (Arc<dyn CustomDataTrait>, _, _) = if let Some(
+                    period,
+                ) = period
+                {
+                    let (symbol, pair, contract_type) = match http.product_type() {
+                        BinanceProductType::UsdM => {
+                            (Some(format_binance_symbol(&instrument_id)), None, None)
+                        }
+                        BinanceProductType::CoinM => {
+                            let (pair, contract_type) =
+                                Self::coinm_open_interest_hist_params(&http, &instrument_id)?;
+                            (None, Some(pair), Some(contract_type))
+                        }
+                        product_type => {
+                            anyhow::bail!(
+                                "Unsupported Binance open interest product {product_type:?}"
+                            )
+                        }
+                    };
+
+                    let query = BinanceOpenInterestHistParams {
+                        symbol,
+                        pair,
+                        contract_type,
+                        period: period.clone(),
+                        start_time: request.start.map(|dt| dt.as_millisecond()),
+                        end_time: request.end.map(|dt| dt.as_millisecond()),
+                        limit,
+                    };
+
+                    let history = http.open_interest_hist_rows(&query).await.with_context(|| {
+                        format!("failed to request Binance Futures open interest history for {instrument_id}")
+                    })?;
+
+                    let ts_init = clock.get_time_ns();
+                    let (batch, error) =
+                        Self::parse_open_interest_hist(instrument_id, period, history, ts_init)?;
+                    (Arc::new(batch), ts_init, error)
+                } else {
+                    let query = BinanceOpenInterestParams {
+                        symbol: format_binance_symbol(&instrument_id),
+                    };
+
+                    let open_interest = http.open_interest(&query).await.with_context(|| {
+                        format!("failed to request current Binance Futures open interest for {instrument_id}")
+                    })?;
+
+                    let ts_init = clock.get_time_ns();
+                    let open_interest_value = Self::parse_open_interest_decimal(
+                        "open_interest",
+                        &open_interest.open_interest,
+                    )?;
+                    let ts_event = parse_millis(open_interest.time, "Futures open interest time")?;
+
+                    let snapshot = BinanceFuturesOpenInterest::new(
+                        instrument_id,
+                        open_interest_value,
+                        ts_event,
+                        ts_init,
+                    );
+
+                    (Arc::new(snapshot), ts_init, None)
+                };
+
+                let data = CustomData::new(payload, data_type.clone());
+                let start_nanos = datetime_to_unix_nanos(request.start);
+                let end_nanos = datetime_to_unix_nanos(request.end);
+                let response = DataResponse::Data(CustomDataResponse::new(
+                    request_id,
+                    request.client_id,
+                    Some(venue),
+                    data_type,
+                    data,
+                    start_nanos,
+                    end_nanos,
+                    ts_init,
+                    request.params,
+                ));
+
+                match error {
+                    Some(error) => Err(RequestFailure::with_response(error, response).into()),
+                    None => Ok(response),
+                }
+            },
+        )
+    }
+
     fn required_instrument_id_metadata(data_type: &DataType) -> anyhow::Result<InstrumentId> {
         let Some(raw_instrument_id) = data_type
             .metadata()
@@ -716,6 +842,59 @@ impl BinanceFuturesDataClient {
     fn parse_open_interest_decimal(field: &str, value: &str) -> anyhow::Result<Decimal> {
         Decimal::from_str_exact(value)
             .with_context(|| format!("invalid Binance open interest `{field}` value `{value}`"))
+    }
+
+    fn parse_open_interest_hist(
+        instrument_id: InstrumentId,
+        period: String,
+        history: Vec<BinanceOpenInterestHistRow>,
+        ts_init: UnixNanos,
+    ) -> anyhow::Result<(BinanceFuturesOpenInterestHist, Option<anyhow::Error>)> {
+        let mut points = Vec::with_capacity(history.len());
+        let mut error = None;
+
+        for row in history {
+            match Self::parse_open_interest_hist_point(row) {
+                Ok(point) => points.push(point),
+                Err(e) => {
+                    error.get_or_insert(e);
+                }
+            }
+        }
+
+        if points.is_empty()
+            && let Some(e) = error
+        {
+            return Err(e);
+        }
+
+        let ts_event = points.last().map_or(ts_init, |point| point.ts_event);
+        let batch =
+            BinanceFuturesOpenInterestHist::new(instrument_id, period, points, ts_event, ts_init);
+        Ok((batch, error))
+    }
+
+    fn parse_open_interest_hist_point(
+        row: BinanceOpenInterestHistRow,
+    ) -> anyhow::Result<BinanceFuturesOpenInterestHistPoint> {
+        let record = row
+            .0
+            .context("failed to decode Binance Futures open interest history row")?;
+        let sum_open_interest =
+            Self::parse_open_interest_decimal("sum_open_interest", &record.sum_open_interest)?;
+        let sum_open_interest_value = Self::parse_open_interest_decimal(
+            "sum_open_interest_value",
+            &record.sum_open_interest_value,
+        )?;
+        let ts_event = parse_millis(
+            record.timestamp,
+            "Futures historical open interest timestamp",
+        )?;
+        Ok(BinanceFuturesOpenInterestHistPoint::new(
+            sum_open_interest,
+            sum_open_interest_value,
+            ts_event,
+        ))
     }
 
     fn liquidation_data_type(instrument_id: InstrumentId) -> DataType {
@@ -2359,7 +2538,6 @@ impl DataClient for BinanceFuturesDataClient {
         let ws = self.ws_client.clone();
         let ws_public = self.ws_public_client.clone();
         let sender = self.data_sender.clone();
-        let instrument_update_lock = self.instrument_update_lock.clone();
         let instrument_publish_lock = self.instrument_publish_lock.clone();
         let cancel = self.command_tasks.cancellation_token();
         let instruments_cache = self.instruments.clone();
@@ -2375,63 +2553,44 @@ impl DataClient for BinanceFuturesDataClient {
         let start_nanos = datetime_to_unix_nanos(start);
         let end_nanos = datetime_to_unix_nanos(end);
 
-        self.spawn_command(async move {
-            let Some(_update_guard) = cancel
-                .run_until_cancelled(instrument_update_lock.lock())
-                .await
-            else {
-                return;
-            };
-
-            let Some(result) = cancel
-                .run_until_cancelled(Box::pin(http.request_instruments_in_generation(
+        spawn_instrument_request(
+            &self.command_tasks,
+            sender.clone(),
+            request_id,
+            self.instrument_update_lock.clone(),
+            self.instrument_publish_lock.clone(),
+            Box::pin(async move {
+                http.request_instruments_in_generation(
                     &provider,
                     &instrument_publish_lock,
                     &cancel,
                     publish,
-                )))
+                )
                 .await
-            else {
-                return;
-            };
+                .context("failed to fetch Binance Futures instruments")
+            }),
+            move |instruments| {
+                Self::apply_requested_instruments(
+                    &instruments_cache,
+                    &instruments,
+                    &ws,
+                    &ws_public,
+                    &sender,
+                    publish,
+                );
 
-            let _publish_guard = instrument_publish_lock.lock();
-
-            if cancel.is_cancelled() {
-                return;
-            }
-
-            match result {
-                Ok(instruments) => {
-                    Self::apply_requested_instruments(
-                        &instruments_cache,
-                        &instruments,
-                        &ws,
-                        &ws_public,
-                        &sender,
-                        publish,
-                    );
-
-                    let response = DataResponse::Instruments(InstrumentsResponse::new(
-                        request_id,
-                        client_id,
-                        venue,
-                        instruments,
-                        start_nanos,
-                        end_nanos,
-                        clock.get_time_ns(),
-                        params,
-                    ));
-
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send instruments response: {e}");
-                    }
-                }
-                Err(e) => log::error!("Instruments request failed: {e:?}"),
-            }
-        });
-
-        Ok(())
+                DataResponse::Instruments(InstrumentsResponse::new(
+                    request_id,
+                    client_id,
+                    venue,
+                    instruments,
+                    start_nanos,
+                    end_nanos,
+                    clock.get_time_ns(),
+                    params,
+                ))
+            },
+        )
     }
 
     fn request_instrument(&self, request: RequestInstrument) -> anyhow::Result<()> {
@@ -2497,14 +2656,9 @@ impl DataClient for BinanceFuturesDataClient {
     }
 
     /// Requests Binance futures custom data.
-    ///
-    /// Spawned fetch failures are logged and no response is emitted, matching
-    /// the existing request-path behavior for other Binance adapter requests.
     fn request_data(&self, request: RequestCustomData) -> anyhow::Result<()> {
-        let data_type = request.data_type.clone();
-        let data_type_name = data_type.type_name().to_string();
-
-        if data_type_name == "BinanceBar" {
+        if request.data_type.type_name() == "BinanceBar" {
+            let data_type = request.data_type;
             let bar_type = parse_binance_bar_type(&data_type)?;
             anyhow::ensure!(
                 bar_type.aggregation_source() == AggregationSource::External,
@@ -2518,306 +2672,100 @@ impl DataClient for BinanceFuturesDataClient {
                 bar_type.spec().is_time_aggregated(),
                 "historical BinanceBar requests require time aggregation"
             );
+            let limit = validate_kline_limit(request.limit, BINANCE_FUTURES_KLINE_LIMIT_MAX)?;
             let http = self.http_client.clone();
-            let sender = self.data_sender.clone();
             let request_id = request.request_id;
             let client_id = request.client_id;
             let start = request.start;
             let end = request.end;
-            let limit = request.limit.map(|value| value.get() as u32);
             let params = request.params;
             let clock = self.clock;
             let venue = self.venue();
             let start_nanos = datetime_to_unix_nanos(start);
             let end_nanos = datetime_to_unix_nanos(end);
-            self.spawn_command(async move {
-                match http.request_binance_bars(bar_type, start, end, limit).await {
-                    Ok(bars) => {
-                        let response = DataResponse::Data(CustomDataResponse::new(
-                            request_id,
-                            client_id,
-                            Some(venue),
-                            data_type,
-                            binance_bars_to_custom_data(bar_type, bars),
-                            start_nanos,
-                            end_nanos,
-                            clock.get_time_ns(),
-                            params,
-                        ));
-
-                        if let Err(e) = sender.send(DataEvent::Response(response)) {
-                            log::error!("Failed to send BinanceBar response: {e}");
-                        }
-                    }
-                    Err(e) => log::error!("BinanceBar request failed for {bar_type}: {e:?}"),
-                }
-            });
-            return Ok(());
-        }
-
-        if data_type_name != "BinanceFuturesOpenInterest"
-            && data_type_name != "BinanceFuturesOpenInterestHist"
-        {
-            log::warn!("Unsupported custom data request: {data_type_name}");
-            return Ok(());
-        }
-
-        let instrument_id = Self::required_instrument_id_metadata(&data_type)?;
-
-        if instrument_id.venue != self.venue() {
-            anyhow::bail!(
-                "Binance Futures custom data requires BINANCE venue instrument, received {instrument_id}"
+            return spawn_request(
+                &self.command_tasks,
+                self.data_sender.clone(),
+                request_id,
+                "custom bar request",
+                async move {
+                    http.request_bar_batch(bar_type, start, end, limit)
+                        .await
+                        .and_then(|batch| {
+                            let batch = binance_bars_to_custom_data(
+                                bar_type,
+                                batch,
+                                start_nanos,
+                                end_nanos,
+                            );
+                            batch.into_response(|data| {
+                                DataResponse::Data(CustomDataResponse::new(
+                                    request_id,
+                                    client_id,
+                                    Some(venue),
+                                    data_type,
+                                    data,
+                                    start_nanos,
+                                    end_nanos,
+                                    clock.get_time_ns(),
+                                    params,
+                                ))
+                            })
+                        })
+                        .with_context(|| {
+                            format!("failed to request Binance Futures klines for {bar_type}")
+                        })
+                },
             );
         }
 
-        let period = if data_type_name == "BinanceFuturesOpenInterestHist" {
-            Some(Self::required_period_metadata(&data_type)?)
-        } else {
-            None
-        };
-
-        let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
-        let request_id = request.request_id;
-        let client_id = request.client_id;
-        let params = request.params;
-        let clock = self.clock;
-        let venue = self.venue();
-        let limit = request.limit.map(|n| n.get() as u32);
-        let start_nanos = datetime_to_unix_nanos(request.start);
-        let end_nanos = datetime_to_unix_nanos(request.end);
-        let start_ms = request.start.map(|dt| dt.as_millisecond());
-        let end_ms = request.end.map(|dt| dt.as_millisecond());
-
-        self.spawn_command(async move {
-            let response = if data_type_name == "BinanceFuturesOpenInterest" {
-                let response_data_type = data_type.clone();
-                let query = BinanceOpenInterestParams {
-                    symbol: format_binance_symbol(&instrument_id),
-                };
-
-                match http
-                    .open_interest(&query)
-                    .await
-                    .context("failed to request current open interest from Binance Futures")
-                {
-                    Ok(open_interest) => {
-                        let ts_init = clock.get_time_ns();
-                        let open_interest_value = match Self::parse_open_interest_decimal(
-                            "open_interest",
-                            &open_interest.open_interest,
-                        ) {
-                            Ok(value) => value,
-                            Err(e) => {
-                                log::error!(
-                                    "Current open interest request failed for {instrument_id}: {e:?}"
-                                );
-                                return;
-                            }
-                        };
-                        let ts_event = match parse_millis(
-                            open_interest.time,
-                            "Futures open interest time",
-                        ) {
-                                Ok(value) => value,
-                                Err(e) => {
-                                    log::error!(
-                                        "Current open interest request failed for {instrument_id}: {e:?}"
-                                    );
-                                    return;
-                                }
-                            };
-                        let payload = Arc::new(BinanceFuturesOpenInterest::new(
-                            instrument_id,
-                            open_interest_value,
-                            ts_event,
-                            ts_init,
-                        ));
-                        let custom = CustomData::new(payload, response_data_type.clone());
-
-                        Some(DataResponse::Data(CustomDataResponse::new(
-                            request_id,
-                            client_id,
-                            Some(venue),
-                            response_data_type,
-                            custom,
-                            start_nanos,
-                            end_nanos,
-                            ts_init,
-                            params,
-                        )))
-                    }
-                    Err(e) => {
-                        log::error!("Current open interest request failed for {instrument_id}: {e:?}");
-                        None
-                    }
-                }
-            } else {
-                let response_data_type = data_type.clone();
-                let period = period.expect("period required for historical open interest");
-                let query = match http.product_type() {
-                    BinanceProductType::UsdM => BinanceOpenInterestHistParams {
-                        symbol: Some(format_binance_symbol(&instrument_id)),
-                        pair: None,
-                        contract_type: None,
-                        period: period.clone(),
-                        start_time: start_ms,
-                        end_time: end_ms,
-                        limit,
-                    },
-                    BinanceProductType::CoinM => {
-                        let (pair, contract_type) =
-                            match Self::coinm_open_interest_hist_params(&http, &instrument_id) {
-                                Ok(values) => values,
-                                Err(e) => {
-                                    log::error!(
-                                        "Historical open interest request failed for {instrument_id}: {e:?}"
-                                    );
-                                    return;
-                                }
-                            };
-                        BinanceOpenInterestHistParams {
-                            symbol: None,
-                            pair: Some(pair),
-                            contract_type: Some(contract_type),
-                            period: period.clone(),
-                            start_time: start_ms,
-                            end_time: end_ms,
-                            limit,
-                        }
-                    }
-                    product_type => {
-                        log::error!(
-                            "Historical open interest request failed for {instrument_id}: unsupported product type {product_type:?}"
-                        );
-                        return;
-                    }
-                };
-
-                match http
-                    .open_interest_hist(&query)
-                    .await
-                    .context("failed to request historical open interest from Binance Futures")
-                {
-                    Ok(history) => {
-                        let ts_init = clock.get_time_ns();
-                        let points: Vec<BinanceFuturesOpenInterestHistPoint> = match history
-                            .into_iter()
-                            .map(|point| -> anyhow::Result<_> {
-                                Ok(BinanceFuturesOpenInterestHistPoint::new(
-                                    Self::parse_open_interest_decimal(
-                                        "sum_open_interest",
-                                        &point.sum_open_interest,
-                                    )?,
-                                    Self::parse_open_interest_decimal(
-                                        "sum_open_interest_value",
-                                        &point.sum_open_interest_value,
-                                    )?,
-                                    parse_millis(
-                                        point.timestamp,
-                                        "Futures historical open interest timestamp",
-                                    )?,
-                                ))
-                            })
-                            .collect()
-                        {
-                            Ok(points) => points,
-                            Err(e) => {
-                                log::error!(
-                                    "Historical open interest request failed for {instrument_id}: {e:?}"
-                                );
-                                return;
-                            }
-                        };
-                        let ts_event = points.last().map_or(ts_init, |point| point.ts_event);
-                        let payload = Arc::new(BinanceFuturesOpenInterestHist::new(
-                            instrument_id,
-                            period,
-                            points,
-                            ts_event,
-                            ts_init,
-                        ));
-                        let custom = CustomData::new(payload, response_data_type.clone());
-
-                        Some(DataResponse::Data(CustomDataResponse::new(
-                            request_id,
-                            client_id,
-                            Some(venue),
-                            response_data_type,
-                            custom,
-                            start_nanos,
-                            end_nanos,
-                            ts_init,
-                            params,
-                        )))
-                    }
-                    Err(e) => {
-                        log::error!(
-                            "Historical open interest request failed for {instrument_id}: {e:?}"
-                        );
-                        None
-                    }
-                }
-            };
-
-            if let Some(response) = response
-                && let Err(e) = sender.send(DataEvent::Response(response))
-            {
-                log::error!("Failed to send custom data response: {e}");
-            }
-        });
-
-        Ok(())
+        self.request_open_interest(request)
     }
 
     fn request_trades(&self, request: RequestTrades) -> anyhow::Result<()> {
-        let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
         let instrument_id = request.single_instrument_id()?;
-        let limit = request.limit.map(|n| n.get() as u32);
+        let limit = request.limit.map(|n| n.get());
+        anyhow::ensure!(
+            limit.is_none_or(|value| value <= BINANCE_TRADE_LIMIT_MAX as usize),
+            "Binance Futures trade limit must not exceed {BINANCE_TRADE_LIMIT_MAX}"
+        );
+
+        let limit = limit.map(|value| value as u32);
+        let http = self.http_client.clone();
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
         let params = request.params;
         let clock = self.clock;
-        let start_nanos = datetime_to_unix_nanos(request.start);
-        let end_nanos = datetime_to_unix_nanos(request.end);
         let start = request.start;
         let end = request.end;
-        anyhow::ensure!(
-            limit.is_none_or(|value| value <= 1000),
-            "Binance Futures trade limit must not exceed 1000"
-        );
-
-        self.spawn_command(async move {
-            let result = if start.is_some() || end.is_some() {
-                http.request_agg_trades(instrument_id, start, end, limit)
-                    .await
-            } else {
-                http.request_trades(instrument_id, limit).await
-            };
-
-            match result.context("failed to request trades from Binance Futures") {
-                Ok(trades) => {
-                    let response = DataResponse::Trades(TradesResponse::new(
-                        request_id,
-                        client_id,
-                        instrument_id,
-                        trades,
-                        start_nanos,
-                        end_nanos,
-                        clock.get_time_ns(),
-                        params,
-                    ));
-
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send trades response: {e}");
-                    }
+        spawn_request(
+            &self.command_tasks,
+            self.data_sender.clone(),
+            request_id,
+            "trade request",
+            async move {
+                let trades = if start.is_some() || end.is_some() {
+                    http.request_agg_trades(instrument_id, start, end, limit)
+                        .await
+                } else {
+                    http.request_trades(instrument_id, limit).await
                 }
-                Err(e) => log::error!("Trade request failed: {e:?}"),
-            }
-        });
+                .with_context(|| {
+                    format!("failed to request Binance Futures trades for {instrument_id}")
+                })?;
 
-        Ok(())
+                Ok(DataResponse::Trades(TradesResponse::new(
+                    request_id,
+                    client_id,
+                    instrument_id,
+                    trades,
+                    datetime_to_unix_nanos(start),
+                    datetime_to_unix_nanos(end),
+                    clock.get_time_ns(),
+                    params,
+                )))
+            },
+        )
     }
 
     fn request_funding_rates(&self, request: RequestFundingRates) -> anyhow::Result<()> {
@@ -2864,18 +2812,7 @@ impl DataClient for BinanceFuturesDataClient {
     }
 
     fn request_bars(&self, request: RequestBars) -> anyhow::Result<()> {
-        let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
         let bar_type = request.single_bar_type()?;
-        let start = request.start;
-        let end = request.end;
-        let limit = request.limit.map(|n| n.get() as u32);
-        let request_id = request.request_id;
-        let client_id = request.client_id.unwrap_or(self.client_id);
-        let params = request.params;
-        let clock = self.clock;
-        let start_nanos = datetime_to_unix_nanos(start);
-        let end_nanos = datetime_to_unix_nanos(end);
         anyhow::ensure!(
             bar_type.aggregation_source() == AggregationSource::External,
             "Binance historical bars require EXTERNAL aggregation"
@@ -2888,76 +2825,90 @@ impl DataClient for BinanceFuturesDataClient {
             bar_type.spec().is_time_aggregated(),
             "Binance historical bars require time aggregation"
         );
+        let limit = validate_kline_limit(request.limit, BINANCE_FUTURES_KLINE_LIMIT_MAX)?;
+        let http = self.http_client.clone();
+        let request_id = request.request_id;
+        let client_id = request.client_id.unwrap_or(self.client_id);
+        let params = request.params;
+        let clock = self.clock;
+        let start = request.start;
+        let end = request.end;
+        let start_nanos = datetime_to_unix_nanos(start);
+        let end_nanos = datetime_to_unix_nanos(end);
 
-        self.spawn_command(async move {
-            let result = http.request_bars(bar_type, start, end, limit).await;
-
-            match result.context("failed to request bars from Binance Futures") {
-                Ok(bars) => {
-                    let response = DataResponse::Bars(BarsResponse::new(
-                        request_id,
-                        client_id,
-                        bar_type,
-                        bars,
-                        start_nanos,
-                        end_nanos,
-                        clock.get_time_ns(),
-                        params,
-                    ));
-
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send bars response: {e}");
-                    }
-                }
-                Err(e) => log::error!("Bar request failed: {e:?}"),
-            }
-        });
-
-        Ok(())
+        spawn_request(
+            &self.command_tasks,
+            self.data_sender.clone(),
+            request_id,
+            "bar request",
+            async move {
+                http.request_bar_batch(bar_type, start, end, limit)
+                    .await
+                    .and_then(|batch| {
+                        batch
+                            .project(start_nanos, end_nanos, |_, bar| bar)
+                            .into_response(|bars| {
+                                DataResponse::Bars(BarsResponse::new(
+                                    request_id,
+                                    client_id,
+                                    bar_type,
+                                    bars,
+                                    start_nanos,
+                                    end_nanos,
+                                    clock.get_time_ns(),
+                                    params,
+                                ))
+                            })
+                    })
+                    .with_context(|| {
+                        format!("failed to request Binance Futures klines for {bar_type}")
+                    })
+            },
+        )
     }
 
     fn request_book_snapshot(&self, request: RequestBookSnapshot) -> anyhow::Result<()> {
-        let depth = request.depth.map_or(1000, |value| value.get() as u32);
-        anyhow::ensure!(
-            BINANCE_BOOK_DEPTHS.contains(&depth),
-            "invalid Binance Futures order-book depth {depth}; valid values are {BINANCE_BOOK_DEPTHS:?}"
-        );
+        let depth = request.depth.map_or(1000, NonZeroUsize::get);
+
+        let Some(depth) = resolve_book_depth(depth) else {
+            anyhow::bail!(
+                "invalid Binance Futures order-book depth {depth}; valid values are {BINANCE_BOOK_DEPTHS:?}"
+            );
+        };
+
         let http = self.http_client.clone();
         let book_sync = self.book_sync.clone();
-        let sender = self.data_sender.clone();
         let instrument_id = request.single_instrument_id()?;
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
         let params = request.params;
         let clock = self.clock;
 
-        self.spawn_command(async move {
-            let permit = book_sync.pacer().acquire(depth_request_weight(depth)).await;
+        spawn_request(
+            &self.command_tasks,
+            self.data_sender.clone(),
+            request_id,
+            "book snapshot request",
+            async move {
+                let permit = book_sync.pacer().acquire(depth_request_weight(depth)).await;
 
-            match http
-                .request_book_snapshot_with_permit(instrument_id, Some(depth), Some(permit))
-                .await
-            {
-                Ok(book) => {
-                    let response = DataResponse::Book(BookResponse::new(
-                        request_id,
-                        client_id,
-                        instrument_id,
-                        book,
-                        None,
-                        None,
-                        clock.get_time_ns(),
-                        params,
-                    ));
+                let book = http
+                    .request_book_snapshot_with_permit(instrument_id, Some(depth), Some(permit))
+                    .await
+                    .with_context(|| format!("book snapshot request failed for {instrument_id}"))?;
 
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send book snapshot response: {e}");
-                    }
-                }
-                Err(e) => log::error!("Book snapshot request failed for {instrument_id}: {e:?}"),
-            }
-        });
-        Ok(())
+                Ok(DataResponse::Book(BookResponse::new(
+                    request_id,
+                    client_id,
+                    instrument_id,
+                    book,
+                    None,
+                    None,
+                    clock.get_time_ns(),
+                    params,
+                )))
+            },
+        )
     }
 }
 
@@ -2993,14 +2944,14 @@ impl BinanceFuturesDataClient {
                 "cannot subscribe L1_MBP and L2_MBP for the same Binance Futures instrument"
             );
 
-            let depth = cmd.depth.map_or(1000, |d| d.get() as u32);
+            let depth = cmd.depth.map_or(1000, NonZeroUsize::get);
 
-            if !BINANCE_BOOK_DEPTHS.contains(&depth) {
+            let Some(depth) = resolve_book_depth(depth) else {
                 anyhow::bail!(
                     "Invalid depth {depth} for Binance Futures order book. \
                     Valid values: {BINANCE_BOOK_DEPTHS:?}"
                 );
-            }
+            };
 
             if let Some(existing) = self.book_subscriptions.load().get(&instrument_id) {
                 anyhow::ensure!(
@@ -3189,6 +3140,12 @@ impl BinanceFuturesDataClient {
             );
         }
     }
+}
+
+fn resolve_book_depth(depth: usize) -> Option<u32> {
+    BINANCE_BOOK_DEPTHS
+        .into_iter()
+        .find(|&allowed| allowed as usize == depth)
 }
 
 fn is_partial_book_depth(depth: u32) -> bool {

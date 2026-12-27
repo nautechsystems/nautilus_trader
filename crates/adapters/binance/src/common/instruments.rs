@@ -15,30 +15,23 @@
 
 //! Binance instrument selection and request completion.
 
-use std::{
-    future::Future,
-    str::FromStr,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::{future::Future, str::FromStr, sync::Arc};
 
 use ahash::AHashSet;
 use anyhow::Context;
 use nautilus_common::{
     config::ConfigError,
     live::sender::EventSender,
-    messages::{
-        DataEvent,
-        data::{DataRequestFailed, DataResponse},
-    },
+    messages::{DataEvent, data::DataResponse},
 };
 use nautilus_core::UUID4;
 use nautilus_live::task::TaskGroup;
 use nautilus_model::identifiers::InstrumentId;
 
-use crate::{common::enums::BinanceProductType, config::BinanceInstrumentProviderConfig};
+use crate::{
+    common::{enums::BinanceProductType, requests::RequestCompletion},
+    config::BinanceInstrumentProviderConfig,
+};
 
 pub(crate) const CONTRACT_TYPE_INFO_KEY: &str = "contract_type";
 
@@ -173,84 +166,29 @@ pub(crate) fn spawn_instrument_request<T: Send + 'static>(
     fetch: impl Future<Output = anyhow::Result<T>> + Send + 'static,
     respond: impl FnOnce(T) -> DataResponse + Send + 'static,
 ) -> anyhow::Result<()> {
-    let tasks = command_tasks.spawner()?;
-    let cancel = tasks.cancellation_token();
-
-    let completion = Arc::new(InstrumentRequestCompletion {
+    RequestCompletion::spawn(
+        &command_tasks.spawner()?,
         sender,
         request_id,
-        pending: AtomicBool::new(true),
-    });
+        "instrument request",
+        |cancel, completion| async move {
+            let update_guard = cancel.run_until_cancelled(update_lock.lock()).await;
+            let fetched = if update_guard.is_some() {
+                cancel.run_until_cancelled(fetch).await
+            } else {
+                None
+            };
 
-    let task_completion = Arc::clone(&completion);
+            let _publish_guard = publish_lock.lock();
 
-    let admission = tasks.spawn(async move {
-        let update_guard = cancel.run_until_cancelled(update_lock.lock()).await;
-        let fetched = if update_guard.is_some() {
-            cancel.run_until_cancelled(fetch).await
-        } else {
-            None
-        };
+            let result = match fetched {
+                Some(result) if !cancel.is_cancelled() => result.map(respond),
+                _ => Err(completion.cancellation_error()),
+            };
 
-        let _publish_guard = publish_lock.lock();
-
-        let result = match fetched {
-            Some(result) if !cancel.is_cancelled() => result.map(respond),
-            _ => Err(InstrumentRequestCompletion::cancelled()),
-        };
-
-        task_completion.complete(result);
-    });
-
-    // Keep the completion alive until admission decides whether the task owes a response
-    if admission.is_err() {
-        completion.pending.store(false, Ordering::Relaxed);
-    }
-
-    admission?;
-    Ok(())
-}
-
-struct InstrumentRequestCompletion {
-    sender: EventSender<DataEvent>,
-    request_id: UUID4,
-    pending: AtomicBool,
-}
-
-impl InstrumentRequestCompletion {
-    fn complete(&self, result: anyhow::Result<DataResponse>) {
-        if !self.pending.swap(false, Ordering::Relaxed) {
-            return;
-        }
-
-        let event = match result {
-            Ok(response) => DataEvent::Response(response),
-            Err(e) => DataEvent::RequestFailed(DataRequestFailed {
-                request_id: self.request_id,
-                reason: format!("{e:#}"),
-                response: None,
-            }),
-        };
-
-        if let Err(e) = self.sender.send(event) {
-            log::error!(
-                "Failed to complete Binance instrument request {}: {e}",
-                self.request_id
-            );
-        }
-    }
-
-    fn cancelled() -> anyhow::Error {
-        anyhow::anyhow!("Binance instrument request cancelled")
-    }
-}
-
-impl Drop for InstrumentRequestCompletion {
-    fn drop(&mut self) {
-        if *self.pending.get_mut() {
-            self.complete(Err(Self::cancelled()));
-        }
-    }
+            completion.complete(result);
+        },
+    )
 }
 
 pub(crate) fn filter_values(
@@ -314,41 +252,6 @@ mod tests {
             error.to_string(),
             "Duplicate Binance instrument BTCUSDT.BINANCE"
         );
-    }
-
-    #[rstest]
-    #[case::cancelled(false, "Binance instrument request cancelled")]
-    #[case::completed(true, "definition unavailable")]
-    fn test_dropped_instrument_request_completion(
-        #[case] completed: bool,
-        #[case] expected_reason: &str,
-    ) {
-        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
-        let request_id = UUID4::new();
-
-        let completion = InstrumentRequestCompletion {
-            sender: sender.into(),
-            request_id,
-            pending: AtomicBool::new(true),
-        };
-
-        if completed {
-            completion.complete(Err(anyhow::anyhow!("definition unavailable")));
-        }
-
-        drop(completion);
-
-        let DataEvent::RequestFailed(failure) = events.try_recv().unwrap() else {
-            panic!("expected a terminal instrument request failure");
-        };
-
-        assert_eq!(failure.request_id, request_id);
-        assert_eq!(failure.reason, expected_reason);
-        assert!(failure.response.is_none());
-        assert!(matches!(
-            events.try_recv(),
-            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
-        ));
     }
 
     #[rstest]

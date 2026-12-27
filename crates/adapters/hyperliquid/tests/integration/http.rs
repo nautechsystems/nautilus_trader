@@ -56,7 +56,7 @@ use nautilus_hyperliquid::{
 };
 use nautilus_model::{
     accounts::{Account, MarginAccount},
-    data::BarType,
+    data::{Bar, BarType},
     enums::{OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
     identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
@@ -316,21 +316,7 @@ async fn handle_info(State(state): State<TestServerState>, body: axum::body::Byt
                 .collect();
             Json(json!(rows)).into_response()
         }
-        "candleSnapshot" => Json(json!([
-            {
-                "t": 1_703_875_200_000_u64,
-                "T": 1_703_875_260_000_u64,
-                "s": "BTC",
-                "i": "1m",
-                "o": "98450.00",
-                "c": "98460.00",
-                "h": "98470.00",
-                "l": "98440.00",
-                "v": "100.5",
-                "n": 50
-            }
-        ]))
-        .into_response(),
+        "candleSnapshot" => Json(load_json("http_candle_snapshot_btc_minute.json")).into_response(),
         _ => (
             StatusCode::BAD_REQUEST,
             Json(json!({
@@ -652,6 +638,47 @@ async fn test_request_spot_balances_emits_one_per_non_zero_token() {
     assert_eq!(purr.total.as_f64(), 2000.0);
     assert_eq!(purr.locked.as_f64(), 100.0);
     assert_eq!(purr.free.as_f64(), 1900.0);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_request_bars_defaults_start_from_fixed_end() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let client = create_domain_client(&addr);
+    cache_btc_instrument(&client);
+
+    let bar_type = BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL");
+    let end_ms = 1_798_286_760_000;
+    let end = timestamp_ms(end_ms);
+    let bars = client
+        .request_bars(bar_type, None, Some(end), None)
+        .await
+        .unwrap();
+
+    let request = json!({
+        "type": "candleSnapshot",
+        "req": {
+            "coin": "BTC",
+            "interval": "1m",
+            "startTime": 1_798_226_760_000_u64,
+            "endTime": end_ms
+        }
+    });
+    assert_eq!(*state.last_request_body.lock().await, Some(request));
+    assert_eq!(
+        bars,
+        [Bar::new(
+            bar_type,
+            Price::from("49305.0"),
+            Price::from("49309.0"),
+            Price::from("49294.0"),
+            Price::from("49309.0"),
+            Quantity::from("0.02651"),
+            UnixNanos::from_millis(1_798_286_700_000),
+            UnixNanos::from_millis(1_798_286_760_000),
+        )]
+    );
 }
 
 #[rstest]

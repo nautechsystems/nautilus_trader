@@ -13,9 +13,9 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, io::ErrorKind, net::TcpListener, rc::Rc};
 
-use nautilus_common::{cache::Cache, config::ConfigError};
+use nautilus_common::{cache::Cache, config::ConfigError, live::runner::replace_data_event_sender};
 use nautilus_core::string::secret::REDACTED;
 use nautilus_live::ExecutionClientCore;
 use nautilus_model::{
@@ -25,10 +25,13 @@ use nautilus_model::{
 use nautilus_okx::{
     common::enums::{OKXContractType, OKXEnvironment, OKXInstrumentType, OKXRegion},
     config::{OKXDataClientConfig, OKXExecutionClientConfig},
+    data::OKXDataClient,
     execution::OKXExecutionClient,
     http::client::{OKXHttpClient, OKXRawHttpClient},
 };
 use rstest::rstest;
+
+const ANY_DISCOVERY_ERROR: &str = "ANY cannot be used for instrument discovery. Choose SPOT, MARGIN, SWAP, FUTURES, OPTION, or EVENTS";
 
 #[rstest]
 #[case::empty(vec![], false)]
@@ -396,10 +399,93 @@ fn test_optional_selection_duplicates(#[case] field: &str) {
 }
 
 #[rstest]
-fn test_execution_client_rejects_duplicate_types() {
+#[case::empty(vec![], None, true)]
+#[case::spot(vec![OKXInstrumentType::Spot], None, true)]
+#[case::margin(vec![OKXInstrumentType::Margin], None, true)]
+#[case::swap(vec![OKXInstrumentType::Swap], None, true)]
+#[case::futures(vec![OKXInstrumentType::Futures], None, true)]
+#[case::option(vec![OKXInstrumentType::Option], Some("BTC-USD"), true)]
+#[case::events(vec![OKXInstrumentType::Events], Some("BTC-ABOVE-DAILY"), true)]
+#[case::any(vec![OKXInstrumentType::Any], None, false)]
+#[case::mixed(vec![OKXInstrumentType::Swap, OKXInstrumentType::Any], None, false)]
+fn test_config_instrument_selections(
+    #[case] instrument_types: Vec<OKXInstrumentType>,
+    #[case] family: Option<&str>,
+    #[case] valid: bool,
+) {
+    let instrument_families = family.map(|family| vec![family.to_string()]);
+    let data = OKXDataClientConfig::builder()
+        .instrument_types(instrument_types.clone())
+        .maybe_instrument_families(instrument_families.clone())
+        .build();
+    let execution = OKXExecutionClientConfig::builder()
+        .instrument_types(instrument_types.clone())
+        .maybe_instrument_families(instrument_families.clone())
+        .build();
+
+    let serialized = toml::Value::try_from(&instrument_types).unwrap();
+    let mut selection = toml::Table::new();
+    selection.insert("instrument_types".to_string(), serialized);
+
+    if let Some(families) = &instrument_families {
+        let serialized = toml::Value::try_from(families).unwrap();
+        selection.insert("instrument_families".to_string(), serialized);
+    }
+
+    let data_decoded: OKXDataClientConfig = selection.clone().try_into().unwrap();
+    let execution_decoded: OKXExecutionClientConfig = selection.try_into().unwrap();
+
+    let expected = if valid {
+        Ok(())
+    } else {
+        Err(ConfigError::unsupported_value(
+            "instrument_types",
+            ANY_DISCOVERY_ERROR,
+        ))
+    };
+
+    for config in [data, data_decoded] {
+        assert_eq!(config.instrument_types, instrument_types);
+        assert_eq!(config.instrument_families, instrument_families);
+        assert_eq!(config.validate(), expected);
+    }
+
+    for config in [execution, execution_decoded] {
+        assert_eq!(config.instrument_types, instrument_types);
+        assert_eq!(config.instrument_families, instrument_families);
+        assert_eq!(config.validate(), expected);
+    }
+}
+
+#[rstest]
+#[case::any(vec![OKXInstrumentType::Any], Some(ConfigError::unsupported_value("instrument_types", ANY_DISCOVERY_ERROR)))]
+#[case::mixed(vec![OKXInstrumentType::Swap, OKXInstrumentType::Any], Some(ConfigError::unsupported_value("instrument_types", ANY_DISCOVERY_ERROR)))]
+#[case::duplicate(vec![OKXInstrumentType::Swap, OKXInstrumentType::Swap], Some(ConfigError::duplicate("instrument_types", None)))]
+#[case::concrete(vec![OKXInstrumentType::Spot, OKXInstrumentType::Swap], None)]
+fn test_client_validates_instrument_selection_before_network(
+    #[case] instrument_types: Vec<OKXInstrumentType>,
+    #[case] expected_error: Option<ConfigError>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let http_url = format!("http://{addr}");
+    let ws_url = format!("ws://{addr}");
+    let client_id = ClientId::from("OKX");
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(tx);
+
+    let data = OKXDataClientConfig {
+        instrument_types: instrument_types.clone(),
+        base_url_http: Some(http_url.clone()),
+        base_url_ws_public: Some(ws_url.clone()),
+        base_url_ws_business: Some(ws_url.clone()),
+        ..Default::default()
+    };
+
     let core = ExecutionClientCore::new(
         TraderId::from("TESTER-001"),
-        ClientId::from("OKX"),
+        client_id,
         Venue::from("OKX"),
         OmsType::Netting,
         AccountId::from("OKX-001"),
@@ -408,18 +494,36 @@ fn test_execution_client_rejects_duplicate_types() {
         Rc::new(RefCell::new(Cache::default())),
     );
 
-    let config = OKXExecutionClientConfig {
-        instrument_types: vec![OKXInstrumentType::Swap, OKXInstrumentType::Swap],
+    // Fail credential setup if it runs before instrument selection validation
+    let api_key = if expected_error.is_some() {
+        ""
+    } else {
+        "test_key"
+    };
+
+    let execution = OKXExecutionClientConfig {
+        instrument_types,
+        base_url_http: Some(http_url),
+        base_url_ws_private: Some(ws_url.clone()),
+        base_url_ws_business: Some(ws_url),
+        api_key: Some(api_key.into()),
+        api_secret: Some("test_secret".into()),
+        api_passphrase: Some("test_passphrase".into()),
         ..Default::default()
     };
 
-    let error = OKXExecutionClient::new(core, config)
-        .expect_err("duplicate config must fail before credentials or client setup");
+    let data_result = OKXDataClient::new(client_id, data).map(|_| ());
+    let execution_result = OKXExecutionClient::new(core, execution).map(|_| ());
+    for result in [data_result, execution_result] {
+        if let Some(expected) = &expected_error {
+            let error = result.expect_err("invalid selection must prevent client construction");
+            assert_eq!(error.downcast_ref::<ConfigError>(), Some(expected));
+        } else {
+            result.expect("valid selection must allow client construction");
+        }
+    }
 
-    assert_eq!(
-        error.downcast_ref::<ConfigError>(),
-        Some(&ConfigError::duplicate("instrument_types", None))
-    );
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 }
 
 #[rstest]

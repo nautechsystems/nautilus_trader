@@ -77,7 +77,7 @@ use crate::{
     },
     config::CoinbaseExecutionClientConfig,
     http::{
-        client::CoinbaseHttpClient,
+        client::{CoinbaseHttpClient, order_configuration_kind},
         error::Error as CoinbaseHttpError,
         parse::{is_supported_futures_asset, parse_ws_cfm_account_state},
     },
@@ -1545,6 +1545,10 @@ fn validate_order(
         return Err(OrderDeniedReason::InstrumentNotFound { instrument_id });
     }
 
+    let time_in_force = order.time_in_force();
+    order_configuration_kind(order_type, time_in_force)
+        .ok_or(OrderDeniedReason::UnsupportedTimeInForce(time_in_force))?;
+
     Ok(())
 }
 
@@ -2401,6 +2405,7 @@ mod tests {
                 CoinbaseTimeInForce as CbTif, CoinbaseTriggerStatus,
             },
         },
+        http::models::CreateOrderResponse,
         websocket::messages::WsOrderUpdate,
     };
 
@@ -2819,8 +2824,15 @@ mod tests {
         assert!(!is_coinbase_ambiguous_command_failure(&err));
     }
 
-    #[tokio::test]
-    async fn test_rate_limited_submit_retains_context() {
+    #[rstest]
+    #[case::transport(CoinbaseHttpError::transport("connection closed"))]
+    #[case::timeout(CoinbaseHttpError::Timeout)]
+    #[case::rate_limit(CoinbaseHttpError::rate_limit(Some(1_000)))]
+    #[case::server_error(CoinbaseHttpError::exchange("HTTP 503: unavailable"))]
+    #[case::malformed_ack(CoinbaseHttpError::Serde(
+        serde_json::from_value::<CreateOrderResponse>(serde_json::Value::Null).unwrap_err()
+    ))]
+    fn test_ambiguous_submit_failure_retains_context(#[case] failure: CoinbaseHttpError) {
         let (emitter, mut rx) = make_emitter();
         let order_contexts = Arc::new(Mutex::new(AHashMap::new()));
 
@@ -2834,8 +2846,7 @@ mod tests {
         order_contexts
             .lock()
             .insert("client-1".to_string(), context.clone());
-        let err = anyhow::Error::new(CoinbaseHttpError::rate_limit(Some(1_000)))
-            .context("failed to submit order");
+        let err = anyhow::Error::new(failure).context("failed to submit order");
 
         handle_coinbase_submit_failure(
             &err,
@@ -3427,6 +3438,77 @@ mod tests {
         assert_eq!(fills.len(), 2);
         assert!(spec.recovery.pending.lock().is_empty());
         assert!(spec.recovery.order_contexts.lock().is_empty());
+    }
+
+    #[rstest]
+    #[case::discovery(true)]
+    #[case::per_order(false)]
+    #[tokio::test]
+    async fn test_fill_recovery_retries_after_repeated_cursor(#[case] discovery: bool) {
+        const DISCOVERY: &str = concat!(
+            "/api/v3/brokerage/orders/historical/fills",
+            "?start_sequence_timestamp=2024-01-01T00%3A00%3A00%2B00%3A00",
+        );
+        const ORDERS: &str = "/api/v3/brokerage/orders/historical/batch";
+        const ORDER: &str = "/api/v3/brokerage/orders/historical/venue-1";
+        const FILLS: &str = "/api/v3/brokerage/orders/historical/fills?order_ids=venue-1";
+
+        let mut spec = RecoverySpec::new().await;
+        let complete = spec.state.lock().fills.clone();
+        let mut repeated = complete.clone();
+        repeated["cursor"] = "next".into();
+
+        if discovery {
+            spec.state.lock().fills = repeated;
+        } else {
+            spec.state.lock().fills_targeted = Some(repeated);
+        }
+
+        let update = make_user_order_update("1.0", "0", "112.00", "0.10", CbStatus::Filled);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            spec.recovery.handle_update(make_carrier(update)),
+        )
+        .await
+        .expect("fill recovery pagination terminates");
+
+        assert!(spec.reports().is_empty());
+        assert_eq!(spec.recovery.pending.lock().len(), 1);
+
+        {
+            let mut state = spec.state.lock();
+
+            let expected = if discovery {
+                vec![DISCOVERY.to_owned(), format!("{DISCOVERY}&cursor=next")]
+            } else {
+                vec![
+                    DISCOVERY.to_owned(),
+                    ORDERS.to_owned(),
+                    ORDER.to_owned(),
+                    FILLS.to_owned(),
+                    format!("{FILLS}&cursor=next"),
+                ]
+            };
+
+            assert_eq!(state.requests, expected);
+            state.requests.clear();
+            state.fills = complete;
+            state.fills_targeted = None;
+        }
+
+        spec.recovery.retry().await;
+        let (report, fills) = spec.bundle();
+
+        assert_eq!(report.venue_order_id, VenueOrderId::from("venue-1"));
+        assert_eq!(report.order_status, OrderStatus::Filled);
+        assert_eq!(report.filled_qty, Quantity::from("1.00000000"));
+        let trade_ids: Vec<_> = fills.iter().map(|fill| fill.trade_id.as_str()).collect();
+        assert_eq!(trade_ids, ["trade-alpha", "trade-beta"]);
+        assert!(spec.recovery.pending.lock().is_empty());
+        assert_eq!(
+            spec.state.lock().requests,
+            [DISCOVERY, ORDERS, ORDER, FILLS]
+        );
     }
 
     #[tokio::test]

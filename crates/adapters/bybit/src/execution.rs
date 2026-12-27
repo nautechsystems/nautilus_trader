@@ -115,7 +115,7 @@ use crate::{
     },
     repay::repay_blackout_delay,
     websocket::{
-        client::BybitWebSocketClient,
+        client::{BybitWebSocketClient, ConnectionEpoch},
         dispatch::{
             OrderIdentity, PendingOperation, WsDispatchState, cache_execution_fee_rates,
             cleanup_terminal, cleanup_terminal_when_ready, dispatch_quote_market_rest_report,
@@ -357,9 +357,12 @@ impl BybitExecutionClient {
         Ok(())
     }
 
-    async fn connect_private_websocket(&mut self) -> anyhow::Result<()> {
-        self.ws_private.connect().await?;
-        self.ws_private.wait_until_active(10.0).await?;
+    async fn connect_private_websocket(&mut self) -> anyhow::Result<ConnectionEpoch> {
+        let epoch = self.ws_private.connect_with_epoch().await?;
+        self.ws_private
+            .require_authenticated_on(&epoch)
+            .await
+            .context("failed to authenticate Bybit private WebSocket")?;
         log::debug!("Connected to private WebSocket");
 
         let account_id = self.core.account_id;
@@ -394,17 +397,20 @@ impl BybitExecutionClient {
 
         self.ws_private.subscribe_positions().await?;
         self.ws_private.subscribe_wallet().await?;
-        Ok(())
+        Ok(epoch)
     }
 
-    async fn connect_trade_websocket(&mut self) -> anyhow::Result<()> {
+    async fn connect_trade_websocket(&mut self) -> anyhow::Result<Option<ConnectionEpoch>> {
         if self.config.environment == BybitEnvironment::Demo {
             log::info!("Demo mode: Trade WebSocket not available, orders use HTTP REST API");
-            return Ok(());
+            return Ok(None);
         }
 
-        self.ws_trade.connect().await?;
-        self.ws_trade.wait_until_active(10.0).await?;
+        let epoch = self.ws_trade.connect_with_epoch().await?;
+        self.ws_trade
+            .require_authenticated_on(&epoch)
+            .await
+            .context("failed to authenticate Bybit trade WebSocket")?;
         log::debug!("Connected to trade WebSocket");
 
         let account_id = self.core.account_id;
@@ -429,7 +435,7 @@ impl BybitExecutionClient {
             }
         })?;
 
-        Ok(())
+        Ok(Some(epoch))
     }
 
     fn update_account_state(&self) {
@@ -1326,8 +1332,8 @@ impl ExecutionClient for BybitExecutionClient {
                 })?;
             }
 
-            self.connect_private_websocket().await?;
-            self.connect_trade_websocket().await?;
+            let private_epoch = self.connect_private_websocket().await?;
+            let trade_epoch = self.connect_trade_websocket().await?;
 
             self.apply_account_configuration().await?;
 
@@ -1346,6 +1352,17 @@ impl ExecutionClient for BybitExecutionClient {
             self.emitter.send_account_state(account_state);
 
             self.await_account_registered(30.0).await?;
+
+            anyhow::ensure!(
+                self.ws_private.is_authenticated_on(&private_epoch),
+                "Bybit private WebSocket unavailable at startup completion",
+            );
+            anyhow::ensure!(
+                trade_epoch
+                    .as_ref()
+                    .is_none_or(|epoch| self.ws_trade.is_authenticated_on(epoch)),
+                "Bybit trade WebSocket unavailable at startup completion",
+            );
 
             Ok(())
         }
@@ -4183,7 +4200,10 @@ mod tests {
 
     use axum::{
         Json, Router,
-        extract::Query,
+        extract::{
+            Query,
+            ws::{Message, WebSocket, WebSocketUpgrade},
+        },
         http::Uri,
         routing::{MethodRouter, get, post},
     };
@@ -4204,11 +4224,11 @@ mod tests {
     use nautilus_core::{Params, UUID4};
     use nautilus_execution::engine::ExecutionEngine;
     use nautilus_live::{
-        ExecutionClientCore,
+        ExecutionClientCore, SocketReconnectRegistry, SocketReconnectRequestOutcome,
         manager::{ExecutionManager, ExecutionManagerConfig},
     };
     use nautilus_model::{
-        accounts::MarginAccount,
+        accounts::{AccountAny, MarginAccount},
         enums::{AccountType, OrderSide, OrderStatus, PositionSide, TimeInForce},
         events::{AccountState, OrderEventAny, OrderUpdated},
         fees::MakerTakerFeeRates,
@@ -4267,6 +4287,474 @@ mod tests {
         );
 
         (BybitExecutionClient::new(core, config).unwrap(), cache)
+    }
+
+    const AUTH_ACCEPTED: &str = "ws_auth_success.json";
+    const AUTH_REJECTED: &str = "ws_auth_failure.json";
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum StartupSocketEvent {
+        Login,
+        Subscribe { topic: String, authenticated: bool },
+        Closed,
+    }
+
+    struct StartupSocket {
+        reply: tokio::sync::watch::Sender<Option<&'static str>>,
+        events: tokio::sync::mpsc::UnboundedReceiver<(usize, StartupSocketEvent)>,
+    }
+
+    struct StartupClient {
+        client: BybitExecutionClient,
+        cache: Rc<RefCell<Cache>>,
+        socket_registry: SocketReconnectRegistry,
+        private: StartupSocket,
+        trade: StartupSocket,
+        requests: tokio::sync::mpsc::UnboundedReceiver<&'static str>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl StartupSocket {
+        fn route(reply: Option<&'static str>) -> (MethodRouter, Self) {
+            let (reply, replies) = tokio::sync::watch::channel(reply);
+            let (events, rx) = tokio::sync::mpsc::unbounded_channel();
+            let connections = Arc::new(AtomicUsize::new(0));
+
+            let route = get(move |ws: WebSocketUpgrade| async move {
+                let connection = connections.fetch_add(1, Ordering::Relaxed);
+                ws.on_upgrade(move |socket| {
+                    serve_startup_socket(socket, replies, events, connection)
+                })
+            });
+
+            (route, Self { reply, events: rx })
+        }
+
+        async fn next_event(&mut self) -> StartupSocketEvent {
+            self.next_connection_event().await.1
+        }
+
+        async fn next_connection_event(&mut self) -> (usize, StartupSocketEvent) {
+            tokio::time::timeout(Duration::from_secs(3), self.events.recv())
+                .await
+                .expect("expected a startup WebSocket event before the test deadline")
+                .unwrap()
+        }
+
+        async fn expect_subscriptions(&mut self) {
+            let mut topics = AHashSet::from_iter(["order", "execution", "position", "wallet"]);
+            while !topics.is_empty() {
+                let event = self.next_event().await;
+
+                let StartupSocketEvent::Subscribe {
+                    topic,
+                    authenticated: true,
+                } = event
+                else {
+                    panic!("Expected authenticated subscription, found {event:?}");
+                };
+
+                topics.remove(topic.as_str());
+            }
+        }
+    }
+
+    async fn serve_startup_socket(
+        mut socket: WebSocket,
+        mut replies: tokio::sync::watch::Receiver<Option<&'static str>>,
+        events: tokio::sync::mpsc::UnboundedSender<(usize, StartupSocketEvent)>,
+        connection: usize,
+    ) {
+        let mut login_pending = false;
+        let mut authenticated = false;
+
+        loop {
+            tokio::select! {
+                message = socket.recv() => match message {
+                    Some(Ok(Message::Text(text))) => {
+                        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        match value["op"].as_str() {
+                            Some("auth") => {
+                                login_pending = true;
+                                events.send((connection, StartupSocketEvent::Login)).unwrap();
+                            }
+                            Some("subscribe") => {
+                                let topic = value["args"][0].as_str().unwrap().to_owned();
+                                let event = StartupSocketEvent::Subscribe { topic, authenticated };
+                                events.send((connection, event)).unwrap();
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                    _ => {}
+                },
+                fixture = async { replies.wait_for(Option::is_some).await.ok().and_then(|reply| *reply) }, if login_pending => {
+                    let Some(fixture) = fixture else {
+                        break;
+                    };
+                    let payload = load_test_json(fixture);
+                    if socket.send(Message::Text(payload.into())).await.is_err() {
+                        break;
+                    }
+                    login_pending = false;
+                    authenticated = fixture == AUTH_ACCEPTED;
+                }
+            }
+        }
+
+        let _ = events.send((connection, StartupSocketEvent::Closed));
+    }
+
+    async fn startup_client(
+        config: BybitExecutionClientConfig,
+        private_reply: Option<&'static str>,
+        trade_reply: Option<&'static str>,
+    ) -> StartupClient {
+        let (private_route, private) = StartupSocket::route(private_reply);
+        let (trade_route, trade) = StartupSocket::route(trade_reply);
+        let (requests, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut router = Router::new()
+            .route("/v5/private", private_route)
+            .route("/v5/trade", trade_route);
+
+        for (path, fixture) in [
+            (
+                "/v5/market/instruments-info",
+                "http_get_instruments_linear.json",
+            ),
+            ("/v5/account/fee-rate", "http_get_fee_rate.json"),
+            ("/v5/account/info", "http_get_account_info.json"),
+            ("/v5/account/wallet-balance", "http_get_wallet_balance.json"),
+        ] {
+            let body = load_test_json(fixture);
+            let requests = requests.clone();
+
+            let route = get(move || async move {
+                if matches!(path, "/v5/account/info" | "/v5/account/wallet-balance") {
+                    requests.send(path).unwrap();
+                }
+
+                body
+            });
+
+            router = router.route(path, route);
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let config = BybitExecutionClientConfig {
+            api_key: Some("test_key".into()),
+            api_secret: Some("test_secret".into()),
+            product_types: vec![BybitProductType::Linear],
+            base_url_http: Some(format!("http://{addr}")),
+            base_url_ws_private: Some(format!("ws://{addr}/v5/private")),
+            base_url_ws_trade: Some(format!("ws://{addr}/v5/trade")),
+            ..config
+        };
+
+        let socket_registry = SocketReconnectRegistry::default();
+        let (client, cache) = socket_registry.scope(|| test_execution_client_with_config(config));
+
+        StartupClient {
+            client,
+            cache,
+            socket_registry,
+            private,
+            trade,
+            requests: rx,
+            server,
+        }
+    }
+
+    fn register_startup_account(cache: &RefCell<Cache>, account_id: AccountId) {
+        let account = AccountState::new(
+            account_id,
+            AccountType::Margin,
+            vec![],
+            vec![],
+            true,
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        );
+
+        cache
+            .borrow_mut()
+            .add_account(AccountAny::Margin(MarginAccount::new(account, true)))
+            .unwrap();
+    }
+
+    #[rstest]
+    #[case::private_rejected(false, Some(AUTH_REJECTED), 30)]
+    #[case::private_unanswered(false, None, 1)]
+    #[case::trade_rejected(true, Some(AUTH_REJECTED), 30)]
+    #[case::trade_unanswered(true, None, 1)]
+    #[tokio::test]
+    async fn test_execution_startup_rolls_back_failed_authentication(
+        #[case] trade_fails: bool,
+        #[case] failed_reply: Option<&'static str>,
+        #[case] auth_timeout_secs: u64,
+    ) {
+        let (private_reply, trade_reply) = if trade_fails {
+            (Some(AUTH_ACCEPTED), failed_reply)
+        } else {
+            (failed_reply, Some(AUTH_ACCEPTED))
+        };
+
+        let config = BybitExecutionClientConfig {
+            auth_timeout_secs: Some(auth_timeout_secs),
+            ..Default::default()
+        };
+
+        let StartupClient {
+            mut client,
+            cache,
+            mut private,
+            mut trade,
+            mut requests,
+            server,
+            ..
+        } = startup_client(config, private_reply, trade_reply).await;
+        register_startup_account(&cache, client.core.account_id);
+
+        let result = tokio::time::timeout(Duration::from_secs(4), client.connect())
+            .await
+            .expect("startup must honor the configured authentication timeout");
+
+        let socket = if trade_fails { "trade" } else { "private" };
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!("failed to authenticate Bybit {socket} WebSocket"),
+        );
+        assert!(!client.is_connected());
+        assert!(client.ws_private.is_closed());
+        assert!(client.ws_trade.is_closed());
+        assert!(!client.session_tasks.is_open());
+        assert!(!client.pending_tasks.is_open());
+        assert!(client.session_tasks.is_empty());
+        assert!(client.pending_tasks.is_empty());
+        assert!(requests.is_empty());
+
+        assert_eq!(private.next_event().await, StartupSocketEvent::Login);
+
+        if trade_fails {
+            assert_eq!(trade.next_event().await, StartupSocketEvent::Login);
+            assert_eq!(trade.next_event().await, StartupSocketEvent::Closed);
+
+            loop {
+                let event = private.next_event().await;
+
+                if !matches!(
+                    event,
+                    StartupSocketEvent::Subscribe {
+                        authenticated: true,
+                        ..
+                    }
+                ) {
+                    assert_eq!(event, StartupSocketEvent::Closed);
+                    break;
+                }
+            }
+        } else {
+            assert!(trade.events.is_empty());
+            assert_eq!(private.next_event().await, StartupSocketEvent::Closed);
+        }
+
+        private.reply.send_replace(Some(AUTH_ACCEPTED));
+        trade.reply.send_replace(Some(AUTH_ACCEPTED));
+        tokio::time::timeout(Duration::from_secs(4), client.connect())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(client.is_connected());
+        assert_eq!(private.next_event().await, StartupSocketEvent::Login);
+        assert_eq!(trade.next_event().await, StartupSocketEvent::Login);
+        assert_eq!(requests.try_recv().unwrap(), "/v5/account/info");
+        assert_eq!(requests.try_recv().unwrap(), "/v5/account/wallet-balance");
+        client.disconnect().await.unwrap();
+        assert!(!client.is_connected());
+        server.abort();
+    }
+
+    #[rstest]
+    #[case::mainnet(BybitEnvironment::Mainnet)]
+    #[case::demo(BybitEnvironment::Demo)]
+    #[tokio::test]
+    async fn test_execution_startup_waits_for_authentication(
+        #[case] environment: BybitEnvironment,
+    ) {
+        let config = BybitExecutionClientConfig {
+            environment,
+            auth_timeout_secs: Some(10),
+            ..Default::default()
+        };
+
+        let StartupClient {
+            mut client,
+            cache,
+            mut private,
+            mut trade,
+            mut requests,
+            server,
+            ..
+        } = startup_client(config, None, None).await;
+        register_startup_account(&cache, client.core.account_id);
+
+        {
+            let startup = client.connect();
+            pin_mut!(startup);
+            tokio::select! {
+                result = &mut startup => panic!("Startup completed before the required logins: {result:?}"),
+                () = async {
+                    assert_eq!(private.next_event().await, StartupSocketEvent::Login);
+                    assert!(private.events.is_empty());
+                    assert!(trade.events.is_empty());
+                    private.reply.send_replace(Some(AUTH_ACCEPTED));
+
+                    if environment != BybitEnvironment::Demo {
+                        assert_eq!(trade.next_event().await, StartupSocketEvent::Login);
+                        assert!(requests.is_empty());
+                        trade.reply.send_replace(Some(AUTH_ACCEPTED));
+                    }
+                } => {}
+            }
+            startup.await.unwrap();
+        }
+
+        assert!(client.is_connected());
+        private.expect_subscriptions().await;
+        assert_eq!(requests.try_recv().unwrap(), "/v5/account/info");
+        assert_eq!(requests.try_recv().unwrap(), "/v5/account/wallet-balance");
+        assert!(trade.events.is_empty());
+        client.disconnect().await.unwrap();
+        assert!(!client.is_connected());
+        server.abort();
+    }
+
+    #[rstest]
+    #[case::private(false, "Bybit private WebSocket unavailable at startup completion")]
+    #[case::trade(true, "Bybit trade WebSocket unavailable at startup completion")]
+    #[tokio::test]
+    async fn test_execution_startup_requires_live_authenticated_sockets_at_completion(
+        #[case] stop_trade: bool,
+        #[case] expected_error: &str,
+    ) {
+        let StartupClient {
+            mut client,
+            cache,
+            private: _private,
+            trade: _trade,
+            mut requests,
+            server,
+            ..
+        } = startup_client(
+            BybitExecutionClientConfig::default(),
+            Some(AUTH_ACCEPTED),
+            Some(AUTH_ACCEPTED),
+        )
+        .await;
+        let account_id = client.core.account_id;
+
+        let ws_client = if stop_trade {
+            client.ws_trade.clone()
+        } else {
+            client.ws_private.clone()
+        };
+
+        let result = tokio::time::timeout(Duration::from_secs(4), async {
+            let startup = client.connect();
+            pin_mut!(startup);
+            tokio::select! {
+                result = &mut startup => panic!("Startup completed before registering the account: {result:?}"),
+                () = async {
+                    assert_eq!(requests.recv().await.unwrap(), "/v5/account/info");
+                    assert_eq!(requests.recv().await.unwrap(), "/v5/account/wallet-balance");
+                    assert!(ws_client.is_active());
+                    ws_client.begin_shutdown();
+                    register_startup_account(&cache, account_id);
+                } => {}
+            }
+            startup.await
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(result.unwrap_err().to_string(), expected_error);
+        assert!(!client.is_connected());
+        assert!(client.ws_private.is_closed());
+        assert!(client.ws_trade.is_closed());
+        server.abort();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_execution_startup_rejects_a_replaced_connection() {
+        let StartupClient {
+            mut client,
+            cache,
+            socket_registry,
+            mut private,
+            trade: _trade,
+            mut requests,
+            server,
+        } = startup_client(
+            BybitExecutionClientConfig::default(),
+            Some(AUTH_ACCEPTED),
+            Some(AUTH_ACCEPTED),
+        )
+        .await;
+        let client_id = client.core.client_id;
+        let account_id = client.core.account_id;
+
+        let result = tokio::time::timeout(Duration::from_secs(6), async {
+            let startup = client.connect();
+            pin_mut!(startup);
+            tokio::select! {
+                result = &mut startup => panic!("Startup completed before registering the account: {result:?}"),
+                () = async {
+                    let (initial, event) = private.next_connection_event().await;
+                    assert_eq!(event, StartupSocketEvent::Login);
+                    private.expect_subscriptions().await;
+                    assert_eq!(requests.recv().await.unwrap(), "/v5/account/info");
+                    assert_eq!(requests.recv().await.unwrap(), "/v5/account/wallet-balance");
+
+                    private.reply.send_replace(None);
+                    let handle = socket_registry.handle(client_id, Ustr::from("bybit-user-streams")).unwrap();
+                    assert_eq!(handle.request_reconnect(), SocketReconnectRequestOutcome::Accepted);
+                    loop {
+                        let (connection, event) = private.next_connection_event().await;
+                        if connection != initial + 1 {
+                            continue;
+                        }
+                        match event {
+                            StartupSocketEvent::Login => {
+                                private.reply.send_replace(Some(AUTH_ACCEPTED));
+                            }
+                            StartupSocketEvent::Subscribe { authenticated: true, .. } => break,
+                            _ => {}
+                        }
+                    }
+                    register_startup_account(&cache, account_id);
+                } => {}
+            }
+            startup.await
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Bybit private WebSocket unavailable at startup completion",
+        );
+        assert!(!client.is_connected());
+        assert!(client.ws_private.is_closed());
+        assert!(client.ws_trade.is_closed());
+        server.abort();
     }
 
     #[rstest]

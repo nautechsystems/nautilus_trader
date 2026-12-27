@@ -43,7 +43,10 @@ use nautilus_model::identifiers::InstrumentId;
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use super::{BookSequenceOutcome, BookSyncSignal, BookSyncSignalKind, recovery::BookRecovery};
+use super::{
+    BookSequenceOutcome,
+    recovery::{BookRecovery, BookSubscriptions},
+};
 use crate::{common::enums::BybitProductType, websocket::error::BybitWsError};
 
 #[derive(Clone, Debug, Default)]
@@ -199,25 +202,32 @@ impl BookSyncTracker {
             .count()
     }
 
-    pub(crate) fn take_expired_snapshots(
+    pub(crate) fn claim_expired_snapshot_recoveries(
         &self,
+        book_subscriptions: &BookSubscriptions,
         product_type: BybitProductType,
         now: Instant,
-    ) -> Vec<BookSyncSignal> {
+    ) -> Vec<(InstrumentId, u32, Arc<BookRecovery>)> {
         let mut books = self.books.lock();
+        let subscriptions = book_subscriptions.load();
 
-        let mut expired = scoped(&mut books, product_type)
+        let mut recoveries = scoped(&mut books, product_type)
             .filter_map(|(instrument_id, book)| {
-                book.sync.take_expired(now).then_some(BookSyncSignal {
-                    instrument_id: *instrument_id,
-                    kind: BookSyncSignalKind::SnapshotMissing,
-                })
+                if !book.sync.take_expired(now) {
+                    return None;
+                }
+
+                let depth = subscriptions.get(instrument_id)?.depth;
+                let recovery = book.claim()?;
+                Some((*instrument_id, depth, recovery))
             })
             .collect::<Vec<_>>();
 
+        drop(books);
+
         // Sort by instrument; the book map iterates in per-process hash order
-        expired.sort_by_key(|signal| signal.instrument_id);
-        expired
+        recoveries.sort_by_key(|(instrument_id, _, _)| *instrument_id);
+        recoveries
     }
 
     pub(crate) fn claim_subscription_recovery(
@@ -269,7 +279,10 @@ fn scoped(
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::mpsc, thread};
+    use std::{
+        sync::{Arc, mpsc},
+        thread,
+    };
 
     use nautilus_common::live::dst::time::{Duration, Instant};
     use nautilus_live::book::{
@@ -278,8 +291,11 @@ mod tests {
     use nautilus_model::identifiers::InstrumentId;
     use rstest::rstest;
 
-    use super::{BookSequenceOutcome, BookSyncSignalKind, BookSyncTracker};
-    use crate::{common::enums::BybitProductType, websocket::error::BybitWsError};
+    use super::{BookSequenceOutcome, BookSubscriptions, BookSyncTracker};
+    use crate::{
+        common::enums::BybitProductType,
+        websocket::{client::BookSubscription, error::BybitWsError},
+    };
 
     const LINEAR: &str = "BTCUSDT-LINEAR.BYBIT";
     const SPOT: &str = "BTCUSDT-SPOT.BYBIT";
@@ -579,8 +595,11 @@ mod tests {
     #[rstest]
     fn reconnect_resyncs_only_books_of_its_product_type() {
         let tracker = BookSyncTracker::default();
+        let subscriptions = BookSubscriptions::new();
         let linear = InstrumentId::from(LINEAR);
         let spot = InstrumentId::from(SPOT);
+        subscriptions.insert(linear, Arc::new(BookSubscription::new(50)));
+        subscriptions.insert(spot, Arc::new(BookSubscription::new(1)));
         synced(&tracker, linear, 100);
         synced(&tracker, spot, 200);
         let now = Instant::now();
@@ -595,20 +614,130 @@ mod tests {
 
         let linear_delta = tracker.validate_delta(linear, 101, now);
         let spot_delta = tracker.validate_delta(spot, 201, now);
-        let spot_expired =
-            tracker.take_expired_snapshots(BybitProductType::Spot, now + Duration::from_secs(10));
-        let linear_expired =
-            tracker.take_expired_snapshots(BybitProductType::Linear, now + Duration::from_secs(10));
+        let deadline = now + Duration::from_secs(10);
+        let early = tracker.claim_expired_snapshot_recoveries(
+            &subscriptions,
+            BybitProductType::Linear,
+            deadline - Duration::from_secs(1),
+        );
+        let spot_recoveries = tracker.claim_expired_snapshot_recoveries(
+            &subscriptions,
+            BybitProductType::Spot,
+            deadline,
+        );
+        let linear_recoveries = tracker.claim_expired_snapshot_recoveries(
+            &subscriptions,
+            BybitProductType::Linear,
+            deadline,
+        );
+        let repeated = tracker.claim_expired_snapshot_recoveries(
+            &subscriptions,
+            BybitProductType::Linear,
+            deadline,
+        );
 
         assert_eq!(armed, 1);
         assert_eq!(rejected, Err(BookSequenceOutcome::Suppress));
         assert_eq!(linear_delta, BookSequenceOutcome::Suppress);
         assert_eq!(spot_delta, BookSequenceOutcome::Accept);
-        assert!(spot_expired.is_empty());
-        assert_eq!(linear_expired.len(), 1);
-        assert_eq!(linear_expired[0].instrument_id, linear);
-        assert_eq!(linear_expired[0].kind, BookSyncSignalKind::SnapshotMissing);
+        assert!(early.is_empty());
+        assert!(spot_recoveries.is_empty());
+        assert_eq!(linear_recoveries.len(), 1);
+        let (instrument_id, depth, recovery) = &linear_recoveries[0];
+        assert_eq!((*instrument_id, *depth), (linear, 50));
+        assert!(recovery.is_running());
+        assert!(repeated.is_empty());
+        assert!(tracker.claim_recovery(linear).is_none());
         assert_eq!(phase(&tracker, spot), BookPhase::Synced(201));
+    }
+
+    #[rstest]
+    #[case::replay(false)]
+    #[case::successor(true)]
+    fn reconnect_deadline_cannot_displace_snapshot_or_successor(
+        #[case] resubscribed: bool,
+        #[values(false, true)] claim_first: bool,
+    ) {
+        let tracker = BookSyncTracker::default();
+        let subscriptions = BookSubscriptions::new();
+        let id = InstrumentId::from(LINEAR);
+        subscriptions.insert(id, Arc::new(BookSubscription::new(50)));
+        synced(&tracker, id, 100);
+
+        let now = Instant::now();
+        let timeout = Duration::from_secs(10);
+        tracker.reset_on_reconnect(BybitProductType::Linear);
+        assert_eq!(
+            tracker.seed_pending_snapshots(BybitProductType::Linear, timeout, now),
+            1
+        );
+
+        let deadline = now + timeout;
+
+        let claim = || {
+            tracker.claim_expired_snapshot_recoveries(
+                &subscriptions,
+                BybitProductType::Linear,
+                deadline,
+            )
+        };
+
+        let claimed = claim_first.then(claim);
+
+        let successor = if resubscribed {
+            tracker.remove(id);
+            subscriptions.insert(id, Arc::new(BookSubscription::new(200)));
+            Some(tracker.record_subscription(id, deadline, SnapshotGate::default()))
+        } else {
+            assert_eq!(tracker.accept_snapshot(id, || Ok((200, ()))), Ok(()));
+            None
+        };
+
+        assert!(claim().is_empty());
+
+        if let Some(cancel) = successor {
+            assert!(!cancel.is_cancelled());
+            assert_eq!(tracker.accept_snapshot(id, || Ok((200, ()))), Ok(()));
+        }
+
+        if let Some(recoveries) = claimed {
+            assert_eq!(recoveries.len(), 1);
+            let (instrument_id, depth, recovery) = &recoveries[0];
+            assert_eq!((*instrument_id, *depth), (id, 50));
+            assert_eq!(recovery.is_accepted(), !resubscribed);
+            assert_eq!(recovery.cancellation.is_cancelled(), resubscribed);
+            assert!(!recovery.begin_replacement());
+        }
+
+        assert_eq!(
+            tracker.validate_delta(id, 201, deadline),
+            BookSequenceOutcome::Accept
+        );
+        assert_eq!(phase(&tracker, id), BookPhase::Synced(201));
+    }
+
+    #[rstest]
+    fn expired_reconnect_deadline_releases_book_without_subscription() {
+        let tracker = BookSyncTracker::default();
+        let subscriptions = BookSubscriptions::new();
+        let id = InstrumentId::from(LINEAR);
+        synced(&tracker, id, 100);
+
+        let now = Instant::now();
+        let timeout = Duration::from_secs(10);
+        tracker.reset_on_reconnect(BybitProductType::Linear);
+        tracker.seed_pending_snapshots(BybitProductType::Linear, timeout, now);
+
+        let deadline = now + timeout;
+        let recoveries = tracker.claim_expired_snapshot_recoveries(
+            &subscriptions,
+            BybitProductType::Linear,
+            deadline,
+        );
+        let next = tracker.validate_delta(id, 101, deadline);
+
+        assert!(recoveries.is_empty());
+        assert_eq!(next, BookSequenceOutcome::Recover);
     }
 
     #[rstest]
@@ -625,8 +754,9 @@ mod tests {
     }
 
     #[rstest]
-    fn take_expired_snapshots_returns_instruments_in_sorted_order() {
+    fn claim_expired_snapshot_recoveries_returns_instruments_in_sorted_order() {
         let tracker = BookSyncTracker::default();
+        let subscriptions = BookSubscriptions::new();
         let now = Instant::now();
         let ids = [
             "SOLUSDT-LINEAR.BYBIT",
@@ -637,20 +767,24 @@ mod tests {
         .map(InstrumentId::from);
 
         for id in ids {
+            subscriptions.insert(id, Arc::new(BookSubscription::new(50)));
             synced(&tracker, id, 100);
         }
 
         tracker.reset_on_reconnect(BybitProductType::Linear);
         tracker.seed_pending_snapshots(BybitProductType::Linear, Duration::from_secs(1), now);
-        let expired =
-            tracker.take_expired_snapshots(BybitProductType::Linear, now + Duration::from_secs(1));
+        let recoveries = tracker.claim_expired_snapshot_recoveries(
+            &subscriptions,
+            BybitProductType::Linear,
+            now + Duration::from_secs(1),
+        );
 
         let mut sorted = ids.to_vec();
         sorted.sort();
         assert_eq!(
-            expired
+            recoveries
                 .iter()
-                .map(|signal| signal.instrument_id)
+                .map(|(instrument_id, _, _)| *instrument_id)
                 .collect::<Vec<_>>(),
             sorted
         );
