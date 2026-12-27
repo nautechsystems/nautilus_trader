@@ -5137,15 +5137,25 @@ async fn test_data_client_request_book_snapshot_with_depth() {
 }
 
 #[rstest]
-#[case::trades(None, None, &["300001", "300002", "300003"])]
-#[case::empty(Some((StatusCode::OK, json!([]))), None, &[])]
-#[case::epoch(None, Some(Timestamp::UNIX_EPOCH), &[])]
+#[case::trades(None, None, &["300001", "300002", "300003"], None)]
+#[case::empty(Some((StatusCode::OK, json!([]))), None, &[], None)]
+#[case::epoch(
+    None,
+    Some(Timestamp::UNIX_EPOCH),
+    &[],
+    Some("Requested window for BTC-USD-PERP.HYPERLIQUID ends before the recent trades snapshot, \
+          which starts at 2026-02-01T03:20:00.000000000Z"),
+)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_data_client_request_trades(
     #[case] recent_trades_response: Option<(StatusCode, Value)>,
     #[case] end: Option<Timestamp>,
     #[case] expected_ids: &[&str],
+    #[case] expected_warning: Option<&str>,
 ) {
+    let _capture = lock_stale_log_capture().await;
+    let logger = install_capturing_warn_logger();
+
     let state = TestServerState {
         recent_trades_response,
         ..TestServerState::default()
@@ -5209,6 +5219,14 @@ async fn test_data_client_request_trades(
         rx.try_recv().unwrap_err(),
         tokio::sync::mpsc::error::TryRecvError::Empty
     );
+
+    let messages = logger.messages();
+    let warnings: Vec<_> = messages
+        .iter()
+        .filter(|message| message.starts_with("Requested window for "))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(warnings, expected_warning.as_slice());
 }
 
 #[rstest]
@@ -5797,15 +5815,25 @@ async fn test_data_client_request_unsupported_custom_data() {
 }
 
 #[rstest]
-#[case::trades(None, None, &["300001", "300002", "300003"])]
-#[case::empty(Some((StatusCode::OK, json!([]))), None, &[])]
-#[case::epoch(None, Some(Timestamp::UNIX_EPOCH), &[])]
+#[case::trades(None, None, &["300001", "300002", "300003"], None)]
+#[case::empty(Some((StatusCode::OK, json!([]))), None, &[], None)]
+#[case::epoch(
+    None,
+    Some(Timestamp::UNIX_EPOCH),
+    &[],
+    Some("Requested window for BTC-USD-PERP.HYPERLIQUID ends before the recent public trades \
+          snapshot, which starts at 2026-02-01T03:20:00.000000000Z"),
+)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_data_client_request_public_trades(
     #[case] recent_trades_response: Option<(StatusCode, Value)>,
     #[case] end: Option<Timestamp>,
     #[case] expected_ids: &[&str],
+    #[case] expected_warning: Option<&str>,
 ) {
+    let _capture = lock_stale_log_capture().await;
+    let logger = install_capturing_warn_logger();
+
     let state = TestServerState {
         recent_trades_response,
         ..TestServerState::default()
@@ -5909,6 +5937,14 @@ async fn test_data_client_request_public_trades(
         rx.try_recv().unwrap_err(),
         tokio::sync::mpsc::error::TryRecvError::Empty
     );
+
+    let messages = logger.messages();
+    let warnings: Vec<_> = messages
+        .iter()
+        .filter(|message| message.starts_with("Requested window for "))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(warnings, expected_warning.as_slice());
 }
 
 fn recent_trades_error_state(status: StatusCode) -> TestServerState {
