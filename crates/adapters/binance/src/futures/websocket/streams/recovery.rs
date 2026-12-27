@@ -327,6 +327,8 @@ struct TrackedOrder {
     instrument_id: InstrumentId,
     order_type: OrderType,
     update: Option<OrderUpdate>,
+    /// Report from the first open orders, used if the order's own query returns none.
+    first_report: Option<OrderStatusReport>,
 }
 
 /// Open orders at the venue, with the orders tracked just before they were queried.
@@ -355,6 +357,7 @@ async fn request_open_order_snapshot(ctx: &RecoveryCtx) -> anyhow::Result<OpenOr
                 instrument_id: entry.instrument_id,
                 order_type: entry.order_type,
                 update: state.current_order_update(entry.key()),
+                first_report: None,
             };
             (*entry.key(), order)
         })
@@ -482,31 +485,32 @@ async fn refresh_open_order_snapshot(
     ctx: &RecoveryCtx,
     first: OpenOrderSnapshot,
 ) -> OpenOrderSnapshot {
-    let OpenOrderSnapshot {
-        mut tracked,
-        mut reports,
-    } = match request_open_order_snapshot(ctx).await {
-        Ok(snapshot) => snapshot,
+    let mut reports = match request_open_order_snapshot(ctx).await {
+        Ok(snapshot) => snapshot.reports,
         Err(e) => {
             log::warn!("Keeping the first open orders for recovery reconcile: {e:#}");
             return first;
         }
     };
 
-    // Keep the first capture, so orders closed or amended since then are recognized
-    tracked.extend(first.tracked);
-
-    // Tracked orders no longer listed are queried one by one, external orders are not
+    // Orders submitted since the first capture have all their events on the replacement stream
+    let mut tracked = first.tracked;
     let listed: AHashSet<(InstrumentId, VenueOrderId)> = reports
         .iter()
         .map(|report| (report.instrument_id, report.venue_order_id))
         .collect();
-    reports.extend(first.reports.into_iter().filter(|report| {
-        !listed.contains(&(report.instrument_id, report.venue_order_id))
-            && report
-                .client_order_id
-                .is_none_or(|id| !tracked.contains_key(&id))
-    }));
+
+    // Tracked orders no longer listed are queried one by one, external orders are not
+    for report in first.reports {
+        if listed.contains(&(report.instrument_id, report.venue_order_id)) {
+            continue;
+        }
+
+        match report.client_order_id.and_then(|id| tracked.get_mut(&id)) {
+            Some(order) => order.first_report = Some(report),
+            None => reports.push(report),
+        }
+    }
 
     OpenOrderSnapshot { tracked, reports }
 }
@@ -556,14 +560,14 @@ async fn request_missing_order_reports(
             match result {
                 Ok(None) => {
                     log::debug!("Order {client_order_id} not found during recovery reconcile");
-                    None
+                    order.first_report.clone()
                 }
                 Ok(report) => report,
                 Err(e) => {
                     log::error!(
                         "Failed to query order {client_order_id} during recovery reconcile, state may be stale: {e:#}"
                     );
-                    None
+                    order.first_report.clone()
                 }
             }
         });
@@ -769,7 +773,8 @@ mod tests {
         enums::{AccountType, OrderSide, OrderStatus, OrderType},
         events::account::stubs::margin_account_state,
         identifiers::{
-            AccountId, ClientOrderId, InstrumentId, PositionId, StrategyId, TraderId, VenueOrderId,
+            AccountId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, TraderId,
+            VenueOrderId,
         },
         instruments::stubs::crypto_perpetual_ethusdt,
         orders::{Order, OrderTestBuilder, stubs::TestOrderEventStubs},
@@ -1471,7 +1476,7 @@ mod tests {
     struct GapVenue {
         open_at_connect: Value,
         open: Value,
-        /// Answer to later open orders requests, null when they fail. Defaults to `open`.
+        /// Answer once the old stream has drained, null when the request fails. Defaults to `open`.
         open_after_drain: Option<Value>,
         orders: Vec<Value>,
         /// Answers to the first order queries, null for an unknown order.
@@ -1479,7 +1484,8 @@ mod tests {
         algo_orders: Vec<Value>,
         stream: Vec<Value>,
         connected: AtomicBool,
-        open_queries: AtomicUsize,
+        open_queried: AtomicBool,
+        old_stream_drained: AtomicBool,
         order_queries: AtomicUsize,
     }
 
@@ -1494,7 +1500,8 @@ mod tests {
                 algo_orders: Vec::new(),
                 stream: Vec::new(),
                 connected: AtomicBool::new(false),
-                open_queries: AtomicUsize::new(0),
+                open_queried: AtomicBool::new(false),
+                old_stream_drained: AtomicBool::new(false),
                 order_queries: AtomicUsize::new(0),
             }
         }
@@ -1515,18 +1522,18 @@ mod tests {
                 })
                 .cloned()
         };
+        let drained = venue.old_stream_drained.load(Ordering::SeqCst);
         let order = match uri.path() {
             "/fapi/v1/openOrders" if venue.connected.load(Ordering::SeqCst) => {
-                let is_first = venue.open_queries.fetch_add(1, Ordering::SeqCst) == 0;
+                venue.open_queried.store(true, Ordering::SeqCst);
                 match &venue.open_after_drain {
-                    Some(open) if !is_first => (!open.is_null()).then(|| open.clone()),
+                    Some(open) if drained => (!open.is_null()).then(|| open.clone()),
                     _ => Some(venue.open.clone()),
                 }
             }
             "/fapi/v1/openOrders" => Some(venue.open_at_connect.clone()),
             "/fapi/v1/openAlgoOrders" => {
-                let fails = venue.open_after_drain == Some(Value::Null)
-                    && venue.open_queries.load(Ordering::SeqCst) > 1;
+                let fails = drained && venue.open_after_drain == Some(Value::Null);
                 (!fails).then(|| json!([]))
             }
             "/fapi/v1/algoOrder" => find(
@@ -1772,7 +1779,7 @@ mod tests {
     async fn spawn_old_stream(ctx: &RecoveryCtx, venue: Arc<GapVenue>, updates: Vec<Value>) {
         let old_stream = async_stream::stream! {
             wait_until_async(
-                || async { venue.open_queries.load(Ordering::SeqCst) > 0 },
+                || async { venue.open_queried.load(Ordering::SeqCst) },
                 Duration::from_secs(5),
             )
             .await;
@@ -1787,6 +1794,7 @@ mod tests {
                     ))
                 };
             }
+            venue.old_stream_drained.store(true, Ordering::SeqCst);
         };
         ctx.ws_task
             .lock()
@@ -2086,6 +2094,7 @@ mod tests {
 
     #[rstest]
     #[case::request_failed(Value::Null, true)]
+    #[case::lookup_failed(json!([]), true)]
     #[case::external_order_closed(json!([]), false)]
     #[tokio::test]
     async fn test_recovery_keeps_first_open_order_report(
@@ -2093,13 +2102,14 @@ mod tests {
         #[case] tracked: bool,
     ) {
         let open = json!([venue_order("O-1", "PARTIALLY_FILLED", "4", 2_000)]);
-        let (_venue, ctx, mut events, server) = start_gap_venue(GapVenue {
+        let (venue, ctx, mut events, server) = start_gap_venue(GapVenue {
             open_at_connect: open.clone(),
             open,
             open_after_drain: Some(open_after_drain),
             ..Default::default()
         })
         .await;
+        spawn_old_stream(&ctx, venue, Vec::new()).await;
 
         if tracked {
             track_order(&ctx, ClientOrderId::from("O-1"), OrderType::Limit);
@@ -2113,6 +2123,63 @@ mod tests {
         };
         assert_eq!(report.client_order_id, Some(ClientOrderId::from("O-1")));
         assert_eq!(report.filled_qty, Quantity::from("4.000"));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_recovery_queries_open_order_closed_while_old_stream_drains() {
+        let (venue, ctx, mut events, server) = start_gap_venue(GapVenue {
+            open: json!([venue_order("O-1", "PARTIALLY_FILLED", "4", 2_000)]),
+            open_after_drain: Some(json!([])),
+            orders: vec![venue_order("O-1", "FILLED", "10", 3_000)],
+            ..Default::default()
+        })
+        .await;
+        track_order(&ctx, ClientOrderId::from("O-1"), OrderType::Limit);
+        spawn_old_stream(&ctx, venue, Vec::new()).await;
+
+        let events = recover_and_drain(&ctx, &mut events, 0).await;
+        server.abort();
+
+        let [ExecutionEvent::Report(ExecutionReport::Order(report))] = events.as_slice() else {
+            panic!("Expected one order status report, was {events:?}");
+        };
+        assert_eq!(report.order_status, OrderStatus::Filled);
+        assert_eq!(report.filled_qty, Quantity::from("10.000"));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_recovery_books_trade_of_order_submitted_while_old_stream_drains() {
+        let (venue, ctx, mut events, server) = start_gap_venue(GapVenue {
+            orders: vec![venue_order("O-1", "FILLED", "10", 3_000)],
+            stream: vec![stream_update("O-1", "TRADE", "FILLED", 1, ("10", "10"))],
+            ..Default::default()
+        })
+        .await;
+        let ctx = Arc::new(ctx);
+        let submit_ctx = ctx.clone();
+        ctx.ws_task
+            .lock()
+            .await
+            .spawn(async move {
+                wait_until_async(
+                    || async { venue.open_queried.load(Ordering::SeqCst) },
+                    Duration::from_secs(5),
+                )
+                .await;
+                track_order(&submit_ctx, ClientOrderId::from("O-1"), OrderType::Limit);
+            })
+            .unwrap();
+
+        let events = recover_and_drain(&ctx, &mut events, 1).await;
+        server.abort();
+
+        let cache = apply_to_engine("O-1", Some(OrderType::Limit), &events);
+        let cache = cache.borrow();
+        let order = cache.order(&ClientOrderId::from("O-1")).unwrap();
+        assert_eq!(order.status(), OrderStatus::Filled);
+        assert_eq!(order.trade_ids(), vec![&TradeId::from("1")]);
     }
 
     #[rstest]
