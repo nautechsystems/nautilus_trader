@@ -13,6 +13,8 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+use nautilus_common::messages::data::ensure_valid_quote_bar_params;
+
 use super::{
     BAR_AGGREGATOR_PRIORITY, BarAggregatorSubscription, BarBarHandler, BarQuoteHandler,
     BarTradeHandler, BarType, BarsResponse, ClientId, Context, ContinuousFutureRequest,
@@ -434,6 +436,14 @@ impl DataEngine {
                 "Continuous future bar subscription requires `continuous_future_transitions`, was {cmd:?}"
             )
         })?;
+
+        // The child quote subscription only logs a failure, so check before creating state
+        ensure_valid_quote_bar_params(
+            target_bar_type,
+            None,
+            cmd.params.as_ref(),
+            &self.cache.borrow(),
+        )?;
 
         self.ensure_continuous_future_target_instrument(&request);
 

@@ -16,7 +16,10 @@
 use indexmap::IndexMap;
 use nautilus_model::enums::BarIntervalType;
 
-use super::*;
+use super::{
+    spread::{generic_futures_spread, generic_futures_spread_legs},
+    *,
+};
 
 #[rstest]
 #[case::default_alignment(0)]
@@ -2232,6 +2235,256 @@ fn test_continuous_future_subscription_uses_quote_source_for_non_last_price_type
     };
 
     assert_eq!(child.instrument_ids, vec![pre_id]);
+}
+
+#[rstest]
+#[case::flag(
+    "1-TICK-BID-INTERNAL",
+    false,
+    json!({"aggregate_spread_quotes": "false"}),
+    "`aggregate_spread_quotes` parameter must be a boolean"
+)]
+#[case::flag_composite_reference(
+    "5-TICK-MID-INTERNAL@1-TICK-INTERNAL",
+    false,
+    json!({"aggregate_spread_quotes": 1}),
+    "`aggregate_spread_quotes` parameter must be a boolean"
+)]
+#[case::spread_setting(
+    "1-TICK-BID-INTERNAL",
+    true,
+    json!({"aggregate_spread_quotes": true, "update_interval_seconds": 1.0}),
+    "`update_interval_seconds` parameter must be an unsigned 64-bit integer number of seconds"
+)]
+fn test_subscribe_continuous_future_bars_rejects_invalid_quote_params(
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    #[case] bar_spec: &str,
+    #[case] spread_segment: bool,
+    #[case] quote_params: serde_json::Value,
+    #[case] expected_error: &str,
+) {
+    let _ = stub_msgbus;
+    let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
+    let pre_id = if spread_segment {
+        let spread = generic_futures_spread();
+        let spread_id = spread.id();
+        cache
+            .borrow_mut()
+            .add_instrument(InstrumentAny::FuturesSpread(spread))
+            .unwrap();
+        add_es_contract(&cache, "ES.GLBX", "ES");
+        spread_id
+    } else {
+        add_es_contract(&cache, "ESH24.GLBX", "ESH24")
+    };
+    let post_id = add_es_contract(&cache, "ESM24.GLBX", "ESM24");
+    let (data_engine, test_clock, recorder) =
+        register_continuous_future_subscription_engine(Rc::clone(&cache), 0);
+    let target_bar_type = BarType::from(format!("ES.GLBX-{bar_spec}").as_str());
+    let had_target = cache
+        .borrow()
+        .instrument(&target_bar_type.instrument_id())
+        .is_some();
+    let mut fields =
+        serde_json::to_value(continuous_future_transitions_params(10, pre_id, post_id)).unwrap();
+
+    for (key, value) in quote_params.as_object().unwrap() {
+        fields[key] = value.clone();
+    }
+    let params = params_from_json(fields);
+
+    let result = data_engine
+        .borrow_mut()
+        .execute_subscribe(SubscribeCommand::Bars(SubscribeBars::new(
+            target_bar_type,
+            Some(client_id),
+            Some(Venue::from("GLBX")),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            Some(params),
+        )));
+
+    assert_eq!(result.unwrap_err().to_string(), expected_error);
+    assert!(recorder.borrow().is_empty());
+    assert!(test_clock.borrow().timer_names().is_empty());
+    assert!(data_engine.borrow().subscribed_bars().is_empty());
+    assert_eq!(
+        cache
+            .borrow()
+            .instrument(&target_bar_type.instrument_id())
+            .is_some(),
+        had_target
+    );
+}
+
+#[rstest]
+#[case::active_segment(20, "(1)ESM4___((1))ESU4.GLBX", "ESU4.GLBX")]
+#[case::later_segment(0, "(1)ESM4___((1))ESU4.GLBX", "ESU4.GLBX")]
+#[case::later_segment_not_cached(0, "(1)ESU4___((1))ESZ4.GLBX", "ESZ4.GLBX")]
+fn test_subscribe_continuous_future_bars_checks_settings_of_spread_segments(
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    #[case] initial_ns: u64,
+    #[case] spread_segment: &str,
+    #[case] far_leg: &str,
+) {
+    let _ = stub_msgbus;
+    let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
+    let pre_id = add_es_contract(&cache, "ESH24.GLBX", "ESH24");
+    let shared_spread = generic_futures_spread();
+    let shared_id = shared_spread.id();
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::FuturesSpread(shared_spread))
+        .unwrap();
+    let segment_id = InstrumentId::from(spread_segment);
+    let (data_engine, test_clock, recorder) =
+        register_continuous_future_subscription_engine(Rc::clone(&cache), initial_ns);
+    let target_bar_type = BarType::from("ES.GLBX-1-TICK-BID-INTERNAL");
+    let venue = Venue::from("GLBX");
+    let quote_params = params_from_json(json!({
+        "aggregate_spread_quotes": true,
+        "update_interval_seconds": null,
+    }));
+    data_engine
+        .borrow_mut()
+        .execute_subscribe(SubscribeCommand::Quotes(SubscribeQuotes::new(
+            shared_id,
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            Some(quote_params.clone()),
+        )))
+        .unwrap();
+    let mut fields =
+        serde_json::to_value(continuous_future_transitions_params(10, pre_id, segment_id)).unwrap();
+    fields["aggregate_spread_quotes"] = json!(true);
+    fields["update_interval_seconds"] = json!(null);
+    let valid_params = params_from_json(fields.clone());
+    fields["update_interval_seconds"] = json!(1.0);
+    let invalid_params = params_from_json(fields);
+    let subscribe_bars = |params: Params| {
+        SubscribeCommand::Bars(SubscribeBars::new(
+            target_bar_type,
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            Some(params),
+        ))
+    };
+    let leg_handlers = |leg_id: InstrumentId| {
+        msgbus::exact_subscriber_count_quotes(switchboard::get_quotes_topic(leg_id))
+    };
+    let commands_before = recorder.borrow().len();
+
+    let result = data_engine
+        .borrow_mut()
+        .execute_subscribe(subscribe_bars(invalid_params));
+    let commands_after_rejection = recorder.borrow().len();
+    let bars_after_rejection = data_engine.borrow().subscribed_bars();
+    let timers_after_rejection = test_clock.borrow().timer_count();
+    // The subscriber releases the bars it failed to subscribe
+    data_engine
+        .borrow_mut()
+        .execute_unsubscribe(&UnsubscribeCommand::Bars(UnsubscribeBars::new(
+            target_bar_type,
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        )))
+        .unwrap();
+
+    let (near_leg, shared_far_leg) = generic_futures_spread_legs();
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "`update_interval_seconds` parameter must be an unsigned 64-bit integer number of seconds"
+    );
+    assert_eq!(commands_after_rejection, commands_before);
+    assert_eq!(bars_after_rejection, Vec::<BarType>::new());
+    assert_eq!(timers_after_rejection, 0);
+    assert_eq!(
+        [leg_handlers(near_leg), leg_handlers(shared_far_leg)],
+        [1, 1]
+    );
+
+    if segment_id != shared_id {
+        let mut spread = generic_futures_spread();
+        spread.id = segment_id;
+        cache
+            .borrow_mut()
+            .add_instrument(InstrumentAny::FuturesSpread(spread))
+            .unwrap();
+    }
+
+    data_engine
+        .borrow_mut()
+        .execute_subscribe(subscribe_bars(valid_params))
+        .unwrap();
+    let events = test_clock
+        .borrow_mut()
+        .advance_time(UnixNanos::from(20), true);
+    let handlers = test_clock.borrow().match_handlers(events);
+    for handler in handlers {
+        handler.callback.call(handler.event);
+    }
+    data_engine
+        .borrow_mut()
+        .execute_unsubscribe(&UnsubscribeCommand::Quotes(UnsubscribeQuotes::new(
+            shared_id,
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            Some(quote_params),
+        )))
+        .unwrap();
+
+    assert_eq!(leg_handlers(InstrumentId::from(far_leg)), 1);
+}
+
+#[rstest]
+fn test_subscribe_continuous_future_trade_bars_ignores_spread_quote_flag(
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
+    let pre_id = add_es_contract(&cache, "ESH24.GLBX", "ESH24");
+    let post_id = add_es_contract(&cache, "ESM24.GLBX", "ESM24");
+    let (data_engine, _test_clock, recorder) =
+        register_continuous_future_subscription_engine(cache, 0);
+    let mut fields =
+        serde_json::to_value(continuous_future_transitions_params(10, pre_id, post_id)).unwrap();
+    fields["aggregate_spread_quotes"] = json!("false");
+    let params = params_from_json(fields);
+
+    data_engine
+        .borrow_mut()
+        .execute_subscribe(SubscribeCommand::Bars(SubscribeBars::new(
+            BarType::from("ES.GLBX-1-TICK-LAST-INTERNAL"),
+            Some(client_id),
+            Some(Venue::from("GLBX")),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            Some(params),
+        )))
+        .unwrap();
+
+    assert!(matches!(
+        recorder.borrow().as_slice(),
+        [DataCommand::Subscribe(SubscribeCommand::Trades(_))]
+    ));
 }
 
 #[rstest]

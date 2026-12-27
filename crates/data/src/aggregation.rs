@@ -2785,6 +2785,7 @@ pub struct SpreadQuoteAggregator {
     vega_pricing_timeout_seconds: u64,
     vega_pricing_timeout_deadline: UnixNanos,
     price_rounder: Option<Box<dyn SpreadPriceRounder>>,
+    max_quote_age_ns: Option<u64>,
     is_running: bool,
     aggregator_weak: Option<Weak<RefCell<Self>>>,
 }
@@ -2862,9 +2863,18 @@ impl SpreadQuoteAggregator {
             vega_pricing_timeout_seconds,
             vega_pricing_timeout_deadline: UnixNanos::default(),
             price_rounder,
+            max_quote_age_ns: None,
             is_running: false,
             aggregator_weak: None,
         }
+    }
+
+    /// Sets the inclusive maximum leg quote age in nanoseconds at build time.
+    ///
+    /// With `None`, every age is eligible. Quotes initialized after the build timestamp
+    /// have age zero.
+    pub fn set_max_quote_age_ns(&mut self, max_quote_age_ns: Option<u64>) {
+        self.max_quote_age_ns = max_quote_age_ns;
     }
 
     /// Sets the weak reference to this aggregator (used when starting the timer so the callback can call back).
@@ -3067,6 +3077,16 @@ impl SpreadQuoteAggregator {
     /// Builds and sends one spread quote.
     fn build_and_send_quote(&mut self, ts_event: UnixNanos) {
         if !self.has_update {
+            return;
+        }
+
+        if let Some(max_age) = self.max_quote_age_ns
+            && self
+                .leg_ids
+                .iter()
+                .filter_map(|id| self.last_quotes.get(id))
+                .any(|quote| ts_event.as_u64().saturating_sub(quote.ts_init.as_u64()) > max_age)
+        {
             return;
         }
 
@@ -10226,6 +10246,204 @@ mod tests {
         let q = &quotes[0];
         assert_eq!(q.bid_size, Quantity::from(30));
         assert_eq!(q.ask_size, Quantity::from(20));
+    }
+
+    #[rstest]
+    #[case::unlimited(None, true)]
+    #[case::limited(Some(500), false)]
+    fn test_spread_quote_waits_for_fresh_leg_quotes(
+        #[case] max_age: Option<u64>,
+        #[case] publishes_stale: bool,
+    ) {
+        let leg_a = InstrumentId::from("AAPL.XNAS");
+        let leg_b = InstrumentId::from("MSFT.XNAS");
+        let spread_id = InstrumentId::from("SPREAD.XNAS");
+        let (handler, record) = recording_handler();
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let mut agg = SpreadQuoteAggregator::new(
+            spread_id,
+            &[(leg_a, 1), (leg_b, -1)],
+            true,
+            2,
+            0,
+            Box::new(record),
+            clock,
+            false,
+            None,
+            0,
+            true,
+            60,
+            None,
+            None,
+        );
+
+        if max_age.is_some() {
+            agg.set_max_quote_age_ns(max_age);
+        }
+        let quote = |id, bid: &str, ask: &str, bid_size, ask_size, ts| {
+            QuoteTick::new(
+                id,
+                Price::from(bid),
+                Price::from(ask),
+                Quantity::from(bid_size),
+                Quantity::from(ask_size),
+                UnixNanos::from(ts),
+                UnixNanos::from(ts),
+            )
+        };
+
+        agg.handle_quote_tick(quote(leg_a, "10.00", "10.20", 8_u64, 11_u64, 1_000_u64));
+        agg.handle_quote_tick(quote(leg_b, "11.00", "11.20", 7, 9, 2_000));
+        let pending_after_stale_leg = agg.has_update;
+        let quotes_after_stale_leg = handler.lock().clone();
+        agg.handle_quote_tick(quote(leg_a, "10.10", "10.30", 8, 11, 2_100));
+
+        let mut expected = Vec::new();
+        if publishes_stale {
+            expected.push(quote(spread_id, "-1.20", "-0.80", 8, 7, 2_000));
+        }
+
+        assert_eq!(quotes_after_stale_leg, expected);
+        assert_eq!(pending_after_stale_leg, !publishes_stale);
+        expected.push(quote(spread_id, "-1.10", "-0.70", 8, 7, 2_100));
+        assert_eq!(*handler.lock(), expected);
+        assert!(!agg.has_update);
+    }
+
+    #[rstest]
+    #[case::at_limit(Some(500), 1_000, 1_000, 1_500, true)]
+    #[case::past_limit(Some(500), 1_000, 1_000, 1_501, false)]
+    #[case::zero_matching(Some(0), 1_000, 1_000, 1_000, true)]
+    #[case::zero_past(Some(0), 1_000, 1_000, 1_001, false)]
+    #[case::zero_future(Some(0), 1_001, 1_001, 1_000, true)]
+    #[case::unlimited_future(None, 1_001, 1_001, 1_000, true)]
+    #[case::old_event_recent_init(Some(500), 1, 1_000, 1_500, true)]
+    #[case::recent_event_old_init(Some(500), 1_500, 1_000, 1_501, false)]
+    fn test_spread_quote_max_age_boundaries(
+        #[case] max_age: Option<u64>,
+        #[case] ts_event_a: u64,
+        #[case] ts_init_a: u64,
+        #[case] ts_b: u64,
+        #[case] eligible: bool,
+    ) {
+        let leg_a = InstrumentId::from("AAPL.XNAS");
+        let leg_b = InstrumentId::from("MSFT.XNAS");
+        let spread_id = InstrumentId::from("SPREAD.XNAS");
+        let (handler, record) = recording_handler();
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let mut agg = SpreadQuoteAggregator::new(
+            spread_id,
+            &[(leg_a, 1), (leg_b, -1)],
+            true,
+            2,
+            0,
+            Box::new(record),
+            clock,
+            false,
+            None,
+            0,
+            true,
+            60,
+            None,
+            None,
+        );
+
+        if max_age.is_some() {
+            agg.set_max_quote_age_ns(max_age);
+        }
+
+        agg.handle_quote_tick(QuoteTick::new(
+            leg_a,
+            Price::from("10.00"),
+            Price::from("10.20"),
+            Quantity::from(8),
+            Quantity::from(11),
+            ts_event_a.into(),
+            ts_init_a.into(),
+        ));
+        agg.handle_quote_tick(QuoteTick::new(
+            leg_b,
+            Price::from("11.00"),
+            Price::from("11.20"),
+            Quantity::from(7),
+            Quantity::from(9),
+            ts_b.into(),
+            ts_b.into(),
+        ));
+
+        let expected = if eligible {
+            vec![QuoteTick::new(
+                spread_id,
+                Price::from("-1.20"),
+                Price::from("-0.80"),
+                Quantity::from(8),
+                Quantity::from(7),
+                ts_b.into(),
+                ts_b.into(),
+            )]
+        } else {
+            Vec::new()
+        };
+
+        assert_eq!(*handler.lock(), expected);
+        assert_eq!(agg.has_update, !eligible);
+    }
+
+    #[rstest]
+    fn test_spread_quote_timer_retries_stale_legs() {
+        let leg_a = InstrumentId::from("AAPL.XNAS");
+        let leg_b = InstrumentId::from("MSFT.XNAS");
+        let spread_id = InstrumentId::from("SPREAD.XNAS");
+        let (handler, record) = recording_handler();
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let mut agg = SpreadQuoteAggregator::new(
+            spread_id,
+            &[(leg_a, 1), (leg_b, -1)],
+            true,
+            2,
+            0,
+            Box::new(record),
+            clock,
+            false,
+            Some(1),
+            0,
+            true,
+            60,
+            None,
+            None,
+        );
+        agg.set_max_quote_age_ns(Some(2_000_000_000));
+        let quote = |id, bid: &str, ask: &str, bid_size, ask_size, ts: u64| {
+            QuoteTick::new(
+                id,
+                Price::from(bid),
+                Price::from(ask),
+                Quantity::from(bid_size),
+                Quantity::from(ask_size),
+                ts.into(),
+                ts.into(),
+            )
+        };
+
+        agg.handle_quote_tick(quote(leg_a, "10.00", "10.20", 8_u64, 11_u64, 1));
+        agg.handle_quote_tick(quote(leg_b, "11.00", "11.20", 7, 9, 3_000_000_000));
+        agg.on_timer_fire(3_000_000_000_u64.into());
+        let quotes_after_stale_leg = handler.lock().clone();
+        let pending_after_stale_leg = agg.has_update;
+
+        agg.handle_quote_tick(quote(leg_a, "10.10", "10.30", 8, 11, 4_000_000_000));
+        agg.on_timer_fire(4_000_000_000_u64.into());
+        let quotes_after_recovery = handler.lock().clone();
+
+        // Both legs are still within the age limit at the next timer.
+        agg.on_timer_fire(5_000_000_000_u64.into());
+
+        let expected = vec![quote(spread_id, "-1.10", "-0.70", 8, 7, 4_000_000_000)];
+        assert!(quotes_after_stale_leg.is_empty());
+        assert!(pending_after_stale_leg);
+        assert_eq!(quotes_after_recovery, expected);
+        assert_eq!(*handler.lock(), expected);
+        assert!(!agg.has_update);
     }
 
     #[rstest]

@@ -20,7 +20,7 @@ use jiff::{SignedDuration, tz::TimeZone};
 use nautilus_common::{
     messages::data::{
         QuoteRouting, SubscribeBars, SubscribeCommand, SubscribeIndexPrices, SubscribeMarkPrices,
-        quote_routing,
+        ensure_valid_quote_bar_params, quote_routing,
     },
     msgbus::{self, MStr, Topic, TypedHandler},
     timer::TimeEventHandler,
@@ -1039,6 +1039,10 @@ impl DataEngine {
             .expect("native engine receives one bar type");
         let time_zone = time_zone_from_params(cmd.params.as_ref())?;
         let time_bars_origin_offset = origin_offset_from_params(cmd.params.as_ref())?;
+
+        // Check before the aggregator starts, as a failed quote source subscription only logs
+        ensure_valid_quote_bar_params(bar_type, None, cmd.params.as_ref(), &self.cache.borrow())?;
+
         let skip_first_non_full_bar = cmd
             .params
             .as_ref()
@@ -1073,7 +1077,7 @@ impl DataEngine {
                         &self.cache.borrow(),
                     )? == QuoteRouting::Spread
                 {
-                    self.subscribe_spread_quotes(quotes, false);
+                    self.subscribe_spread_quotes(quotes, false)?;
                 } else {
                     self.retry_source_subscription(source_command);
                 }

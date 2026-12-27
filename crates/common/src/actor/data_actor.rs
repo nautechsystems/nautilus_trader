@@ -79,12 +79,12 @@ use crate::{
         data::{
             BarsResponse, BookDeltasResponse, BookDepthResponse, BookResponse, CustomDataResponse,
             DataCommand, DataResponse, DataResponseEnvelope, FundingRatesResponse,
-            InstrumentResponse, InstrumentsResponse, IntoBarTypes, IntoInstrumentIds,
+            InstrumentResponse, InstrumentsResponse, IntoBarTypes, IntoInstrumentIds, QuoteRouting,
             QuotesResponse, RequestBars, RequestBookDeltas, RequestBookDepth, RequestBookSnapshot,
             RequestCommand, RequestCustomData, RequestFundingRates, RequestInstrument,
-            RequestInstruments, RequestQuotes, RequestTrades, SubscribeBars, SubscribeBookDeltas,
-            SubscribeBookDepth, SubscribeBookSnapshots, SubscribeCommand, SubscribeCustomData,
-            SubscribeFundingRates, SubscribeIndexPrices, SubscribeInstrument,
+            RequestInstruments, RequestQuotes, RequestTrades, SpreadQuoteParams, SubscribeBars,
+            SubscribeBookDeltas, SubscribeBookDepth, SubscribeBookSnapshots, SubscribeCommand,
+            SubscribeCustomData, SubscribeFundingRates, SubscribeIndexPrices, SubscribeInstrument,
             SubscribeInstrumentClose, SubscribeInstrumentStatus, SubscribeInstruments,
             SubscribeMarkPrices, SubscribeOptionChain, SubscribeOptionGreeks, SubscribeQuotes,
             SubscribeTrades, TradesResponse, UnsubscribeBars, UnsubscribeBookDeltas,
@@ -94,7 +94,7 @@ use crate::{
             UnsubscribeInstruments, UnsubscribeMarkPrices, UnsubscribeOptionChain,
             UnsubscribeOptionGreeks, UnsubscribeQuotes, UnsubscribeTrades,
             ensure_routable_bar_types, ensure_routable_instrument_ids, ensure_subscription_routes,
-            is_parent_subscription, quote_routing,
+            ensure_valid_quote_bar_params, is_parent_subscription, quote_routing,
         },
         system::{QueueStateChanged, ShutdownSystem, SocketStateChanged},
     },
@@ -1747,6 +1747,8 @@ pub trait DataActor {
     /// - The identifier collection is empty.
     /// - The IDs span venues without an explicit client.
     /// - The client is not external and the list mixes client, synthetic, or spread quote routes.
+    /// - The client is not external and `aggregate_spread_quotes` is neither null nor a boolean.
+    /// - The route is spread and a setting is invalid for [`SpreadQuoteParams::from_params`].
     fn subscribe_quotes(
         &mut self,
         instrument_ids: impl IntoInstrumentIds,
@@ -1768,7 +1770,7 @@ pub trait DataActor {
             client_id,
             params,
         )
-        .expect("invalid quote subscription identifier list");
+        .expect("invalid quote subscription identifier list or parameters");
     }
 
     /// Subscribe to streaming [`InstrumentAny`] data for the `venue`.
@@ -2002,7 +2004,9 @@ pub trait DataActor {
     ///
     /// # Panics
     ///
-    /// Panics if the list is empty or spans venues without an explicit client.
+    /// Panics if:
+    /// - The list is empty or spans venues without an explicit client.
+    /// - A bar type fails [`ensure_valid_quote_bar_params`].
     fn subscribe_bars(
         &mut self,
         bar_types: impl IntoBarTypes,
@@ -2030,7 +2034,7 @@ pub trait DataActor {
         });
 
         DataActorCore::subscribe_bars(self.core_mut(), handler, bar_types, client_id, params)
-            .expect("invalid bar subscription type list");
+            .expect("invalid bar subscription type list or parameters");
     }
 
     /// Subscribe to streaming [`MarkPriceUpdate`] data for one or more instruments.
@@ -5004,6 +5008,8 @@ impl DataActorCore {
     /// - The list is empty.
     /// - The IDs span venues without an explicit client.
     /// - The client is not external and the list mixes client, synthetic, or spread quote routes.
+    /// - The client is not external and `aggregate_spread_quotes` is neither null nor a boolean.
+    /// - The route is spread and a setting is invalid for [`SpreadQuoteParams::from_params`].
     pub fn subscribe_quotes(
         &mut self,
         handler: TypedHandler<QuoteTick>,
@@ -5014,12 +5020,17 @@ impl DataActorCore {
         self.check_registered();
         let instrument_ids = instrument_ids.into_instrument_ids()?;
         ensure_routable_instrument_ids(&instrument_ids, client_id.is_some())?;
-        quote_routing(
+        let routing = quote_routing(
             &instrument_ids,
             client_id.as_ref(),
             params.as_ref(),
             &self.cache_ref(),
         )?;
+
+        if routing == QuoteRouting::Spread {
+            SpreadQuoteParams::from_params(params.as_ref())?;
+        }
+
         let first_venue = instrument_ids[0].venue;
         let venue = instrument_ids
             .iter()
@@ -5417,7 +5428,9 @@ impl DataActorCore {
     ///
     /// # Errors
     ///
-    /// Returns an error if the list is empty or spans venues without an explicit client.
+    /// Returns an error if:
+    /// - The list is empty or spans venues without an explicit client.
+    /// - A bar type fails [`ensure_valid_quote_bar_params`].
     #[expect(
         clippy::needless_pass_by_value,
         reason = "preserves the owned bar handler API"
@@ -5432,6 +5445,16 @@ impl DataActorCore {
         self.check_registered();
         let bar_types = bar_types.into_bar_types()?;
         ensure_routable_bar_types(&bar_types, client_id.is_some())?;
+
+        for bar_type in &bar_types {
+            ensure_valid_quote_bar_params(
+                *bar_type,
+                client_id.as_ref(),
+                params.as_ref(),
+                &self.cache_ref(),
+            )?;
+        }
+
         let first_venue = bar_types[0].instrument_id().venue;
         let venue = bar_types
             .iter()

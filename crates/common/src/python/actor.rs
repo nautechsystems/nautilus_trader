@@ -78,8 +78,9 @@ use crate::{
     logging::{CMD, RECV},
     messages::{
         data::{
-            DataResponseEnvelope, IntoBarTypes, IntoInstrumentIds, ensure_routable_bar_types,
-            ensure_routable_instrument_ids, ensure_subscription_routes, quote_routing,
+            DataResponseEnvelope, IntoBarTypes, IntoInstrumentIds, QuoteRouting, SpreadQuoteParams,
+            ensure_routable_bar_types, ensure_routable_instrument_ids, ensure_subscription_routes,
+            ensure_valid_quote_bar_params, quote_routing,
         },
         execution::TradingCommand,
         system::{QueueStateChanged, SocketStateChanged},
@@ -1733,13 +1734,18 @@ impl PyDataActor {
         ensure_routable_instrument_ids(&instrument_ids, client_id.is_some())
             .map_err(to_pyvalue_err)?;
         let params = dict_to_params(py, params)?;
-        quote_routing(
+        let routing = quote_routing(
             &instrument_ids,
             client_id.as_ref(),
             params.as_ref(),
             &DataActorNative::cache_ref(&*self.inner()?),
         )
         .map_err(to_pyvalue_err)?;
+
+        if routing == QuoteRouting::Spread {
+            SpreadQuoteParams::from_params(params.as_ref()).map_err(to_pyvalue_err)?;
+        }
+
         DataActor::subscribe_quotes(&mut *self.inner_mut()?, instrument_ids, client_id, params);
         Ok(())
     }
@@ -1779,6 +1785,17 @@ impl PyDataActor {
         let bar_types = extract_bar_types(bar_type)?;
         ensure_routable_bar_types(&bar_types, client_id.is_some()).map_err(to_pyvalue_err)?;
         let params = dict_to_params(py, params)?;
+
+        for bar_type in &bar_types {
+            ensure_valid_quote_bar_params(
+                *bar_type,
+                client_id.as_ref(),
+                params.as_ref(),
+                &DataActorNative::cache_ref(&*self.inner()?),
+            )
+            .map_err(to_pyvalue_err)?;
+        }
+
         DataActor::subscribe_bars(&mut *self.inner_mut()?, bar_types, client_id, params);
         Ok(())
     }
@@ -3517,7 +3534,7 @@ mod tests {
         },
         instruments::{
             CurrencyPair, InstrumentAny,
-            stubs::{audusd_sim, gbpusd_sim},
+            stubs::{audusd_sim, futures_spread_es, gbpusd_sim},
         },
         orderbook::OrderBook,
         orders::{Order, OrderList, builder::OrderTestBuilder},
@@ -3871,6 +3888,92 @@ mod tests {
                 .call_method(unsubscribe.as_str(), (&ids,), Some(&kwargs))
                 .unwrap();
             assert_eq!(saver.get_messages().len(), if external { 2 } else { 0 });
+        });
+    }
+
+    #[rstest]
+    #[case::max_quote_age(
+        "max_quote_age_ns",
+        5e8,
+        "`max_quote_age_ns` parameter must be an unsigned 64-bit integer number of nanoseconds"
+    )]
+    #[case::vega_pricing_timeout(
+        "vega_pricing_timeout_seconds",
+        30.0,
+        "`vega_pricing_timeout_seconds` parameter must be an unsigned 64-bit integer number of seconds"
+    )]
+    #[case::aggregate_spread_quotes(
+        "aggregate_spread_quotes",
+        1.0,
+        "`aggregate_spread_quotes` parameter must be a boolean"
+    )]
+    fn test_python_subscribe_rejects_invalid_spread_quote_param(
+        #[case] key: &str,
+        #[case] value: f64,
+        #[case] expected_error: &str,
+        #[values(("quotes", false), ("bars", false), ("bars", true))] subscription: (&str, bool),
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+        trader_id: TraderId,
+    ) {
+        let (family, continuous) = subscription;
+        Python::initialize();
+        Python::attach(|py| {
+            let spread = futures_spread_es();
+            let spread_id = spread.id;
+            cache
+                .borrow_mut()
+                .add_instrument(InstrumentAny::FuturesSpread(spread))
+                .unwrap();
+            let actor = Py::new(py, create_registered_actor(clock, cache, trader_id)).unwrap();
+            let (handler, saver) = get_typed_into_message_saving_handler::<DataCommand>(None);
+            msgbus::register_data_command_endpoint(
+                MessagingSwitchboard::data_engine_queue_execute(),
+                handler,
+            );
+            let kwargs = PyDict::new(py);
+            let params = PyDict::new(py);
+            params.set_item("aggregate_spread_quotes", true).unwrap();
+            params.set_item(key, value).unwrap();
+
+            if continuous {
+                params
+                    .set_item("continuous_future_transitions", PyList::empty(py))
+                    .unwrap();
+            }
+            kwargs.set_item("params", &params).unwrap();
+            let target = if continuous {
+                BarType::from("ES.GLBX-1-MINUTE-BID-INTERNAL")
+                    .into_py_any(py)
+                    .unwrap()
+            } else if family == "bars" {
+                BarType::from(format!("{spread_id}-1-MINUTE-BID-INTERNAL").as_str())
+                    .into_py_any(py)
+                    .unwrap()
+            } else {
+                spread_id.into_py_any(py).unwrap()
+            };
+            let subscribe = format!("subscribe_{family}");
+
+            let error = actor
+                .bind(py)
+                .call_method(subscribe.as_str(), (&target,), Some(&kwargs))
+                .unwrap_err();
+
+            assert!(error.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+            assert_eq!(error.value(py).to_string(), expected_error);
+            actor
+                .bind(py)
+                .call_method(format!("unsubscribe_{family}").as_str(), (&target,), None)
+                .unwrap();
+            assert!(saver.get_messages().is_empty());
+
+            params.set_item(key, py.None()).unwrap();
+            actor
+                .bind(py)
+                .call_method(subscribe.as_str(), (&target,), Some(&kwargs))
+                .unwrap();
+            assert_eq!(saver.get_messages().len(), 1);
         });
     }
 

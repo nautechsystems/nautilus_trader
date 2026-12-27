@@ -19,7 +19,9 @@ use ahash::AHashSet;
 use anyhow::Context;
 use indexmap::IndexMap;
 use jiff::{SignedDuration, tz::TimeZone};
-use nautilus_common::messages::data::{DataResponse, RequestBars, RequestCommand, SubscribeBars};
+use nautilus_common::messages::data::{
+    DataResponse, PARAMS_CONTINUOUS_FUTURE_TRANSITIONS, RequestBars, RequestCommand, SubscribeBars,
+};
 use nautilus_core::{Params, UUID4, UnixNanos, datetime::get_timezone};
 use nautilus_model::{
     data::BarType,
@@ -36,7 +38,6 @@ use super::{
 
 pub(super) const CONTINUOUS_FUTURE_PARENT_REQUEST_ID: &str = "continuous_future_parent_request_id";
 
-const CONTINUOUS_FUTURE_TRANSITIONS: &str = "continuous_future_transitions";
 const CONTINUOUS_FUTURE_ADJUSTMENT_MODE: &str = "continuous_future_adjustment_mode";
 const LAST_POST_INSTRUMENT_ID: &str = "last_post_instrument_id";
 const FIRST_PRE_INSTRUMENT_ID: &str = "first_pre_instrument_id";
@@ -197,7 +198,7 @@ impl ContinuousFutureRequest {
 
     pub(super) fn child_params(&self, parent_params: Option<&Params>, parent_id: UUID4) -> Params {
         let mut child_params = parent_params.map_or_default(|params| IndexMap::clone(params));
-        child_params.shift_remove(CONTINUOUS_FUTURE_TRANSITIONS);
+        child_params.shift_remove(PARAMS_CONTINUOUS_FUTURE_TRANSITIONS);
         child_params.shift_remove(CONTINUOUS_FUTURE_ADJUSTMENT_MODE);
         child_params.shift_remove(LAST_POST_INSTRUMENT_ID);
         child_params.shift_remove(FIRST_PRE_INSTRUMENT_ID);
@@ -435,7 +436,7 @@ pub(super) fn remove_request_bar_aggregation_params(params: &mut IndexMap<String
 }
 
 pub(super) fn has_continuous_future_params(params: Option<&Params>) -> bool {
-    params.is_some_and(|params| params.contains_key(CONTINUOUS_FUTURE_TRANSITIONS))
+    params.is_some_and(|params| params.contains_key(PARAMS_CONTINUOUS_FUTURE_TRANSITIONS))
 }
 
 pub(super) fn continuous_future_request_from_bars(
@@ -445,7 +446,7 @@ pub(super) fn continuous_future_request_from_bars(
         return Ok(None);
     };
 
-    if !params.contains_key(CONTINUOUS_FUTURE_TRANSITIONS) {
+    if !params.contains_key(PARAMS_CONTINUOUS_FUTURE_TRANSITIONS) {
         return Ok(None);
     }
 
@@ -460,7 +461,7 @@ pub(super) fn continuous_future_subscription_from_bars(
         return Ok(None);
     };
 
-    if !params.contains_key(CONTINUOUS_FUTURE_TRANSITIONS) {
+    if !params.contains_key(PARAMS_CONTINUOUS_FUTURE_TRANSITIONS) {
         return Ok(None);
     }
 
@@ -503,7 +504,7 @@ fn parse_continuous_future(
     };
 
     let transitions_value = params
-        .get(CONTINUOUS_FUTURE_TRANSITIONS)
+        .get(PARAMS_CONTINUOUS_FUTURE_TRANSITIONS)
         .context("missing `continuous_future_transitions`")?;
     let adjustment_mode = parse_adjustment_mode(params.get(CONTINUOUS_FUTURE_ADJUSTMENT_MODE))
         .with_context(|| {
