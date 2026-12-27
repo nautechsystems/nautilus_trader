@@ -649,7 +649,6 @@ loc: check-tokei-installed  #-- Count Rust and Python lines of code, excluding t
 		--exclude test_data \
 		--exclude 'patches/**' \
 		--exclude crates/adapters/binance/src/spot/sbe/generated \
-		--exclude crates/serialization/generated \
 		--exclude '*.pyi'
 
 #== Dependencies
@@ -764,7 +763,7 @@ check-docsrs: check-cargo-cooldown check-hack-installed #-- Check documentation 
 	$(Q)bash scripts/ci/check-nightly-toolchain.bash docsrs "$(DOCSRS_TOOLCHAIN)"
 	cargo +$(DOCSRS_TOOLCHAIN) hack --workspace --ignore-private --ignore-unknown-features \
 		--features arrow,arrow-display,cloud,defi \
-		--features example-databento,examples,ffi,high-precision,host \
+		--features example-databento,examples,ffi,high-precision \
 		--features hypersync,indicators,live,node,persistence,plugin \
 		--features postgres,redis,replay,sbe,simulation,streaming,test-support \
 		--features tracing-bridge,transport-sockudo,turmoil \
