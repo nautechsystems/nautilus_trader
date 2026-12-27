@@ -3124,7 +3124,7 @@ impl OrderMatchingEngine {
         None
     }
 
-    fn convert_quote_to_base_quantity(&self, order: &mut OrderAny) -> bool {
+    fn convert_quote_to_base_quantity(&mut self, order: &mut OrderAny) -> bool {
         // Pick a reference price to convert the quote notional into a base quantity.
         // Priced orders use their own price (worst-case execution); marketable orders
         // use the best opposing book level.
@@ -3204,12 +3204,19 @@ impl OrderMatchingEngine {
     /// `Accepted`, `PartiallyFilled`, or `Triggered`) must be preserved.
     /// Preserves the recorded liquidity side. Subsequent fills stop at the remaining quantity.
     ///
-    /// Skips closed orders, orders with no remaining leaves, and orders whose
-    /// rejection, cancellation, or expiry is not yet applied to the cache.
+    /// Restores the cached order where there is one, with the updates and fills of this engine
+    /// which the cache does not show yet, and `order` as given otherwise.
+    ///
+    /// Skips closed orders, orders filled in full, and orders whose rejection, cancellation,
+    /// expiry, or last fill is not yet applied to the cache.
     pub fn restore_open_order(&mut self, order: &OrderAny, account_id: AccountId) {
         if self.core.order_exists(order.client_order_id()) {
             return;
         }
+
+        // Events which are not applied yet leave `order` behind this engine
+        let snapshot = self.order_snapshot(order.client_order_id());
+        let order = snapshot.as_ref().unwrap_or(order);
 
         if self.order_has_ended(order) {
             return;
@@ -3766,8 +3773,10 @@ impl OrderMatchingEngine {
             return;
         }
 
+        // A fill which closes the position resizes a reduce-only order to what it filled
         if let Some(mut updated_order) = self.order_snapshot(client_order_id)
             && updated_order.price().is_some()
+            && !self.order_has_ended(&updated_order)
         {
             self.accept_order(&mut updated_order);
 
@@ -4778,11 +4787,7 @@ impl OrderMatchingEngine {
     }
 
     fn reject_market_fill(&mut self, order: &OrderAny, error: &anyhow::Error) {
-        if matches!(
-            order.status(),
-            OrderStatus::Initialized | OrderStatus::Submitted
-        ) && !self.core.order_exists(order.client_order_id())
-        {
+        if self.awaits_acceptance(order) {
             self.generate_order_rejected(order, error.to_string().into());
         } else {
             log::warn!(
@@ -4791,6 +4796,16 @@ impl OrderMatchingEngine {
             );
             self.cancel_order(order, None);
         }
+    }
+
+    // Whether `order` is yet to be accepted, so that finding no market rejects it and does not
+    // cancel it. One in the book is accepted, even while a cache which applies events later shows
+    // it submitted
+    fn awaits_acceptance(&self, order: &OrderAny) -> bool {
+        matches!(
+            order.status(),
+            OrderStatus::Initialized | OrderStatus::Submitted
+        ) && !self.core.order_exists(order.client_order_id())
     }
 
     fn market_protection_price(&self, order: &OrderAny) -> Option<Price> {
@@ -5378,16 +5393,13 @@ impl OrderMatchingEngine {
         }
 
         if fills.is_empty() {
-            match (order.status(), order.time_in_force()) {
-                (OrderStatus::Initialized | OrderStatus::Submitted, time_in_force)
-                    if time_in_force != TimeInForce::Ioc =>
-                {
-                    self.generate_order_rejected(
-                        order,
-                        format!("No market for {}", order.instrument_id()).into(),
-                    );
-                }
-                _ => self.cancel_order(order, None),
+            if order.time_in_force() != TimeInForce::Ioc && self.awaits_acceptance(order) {
+                self.generate_order_rejected(
+                    order,
+                    format!("No market for {}", order.instrument_id()).into(),
+                );
+            } else {
+                self.cancel_order(order, None);
             }
 
             return Ok(None);
@@ -5487,7 +5499,7 @@ impl OrderMatchingEngine {
             }
 
             if fill_qty.is_zero() {
-                if fills.len() == 1 && order.status() == OrderStatus::Submitted {
+                if fills.len() == 1 && self.awaits_acceptance(order) {
                     self.generate_order_rejected(
                         order,
                         format!("No market for {}", order.instrument_id()).into(),
@@ -6015,6 +6027,7 @@ impl OrderMatchingEngine {
                         || (child.is_open() && !Self::is_awaiting_release(&child));
 
                     self.order_has_ended(&child)
+                        || child.leaves_qty().is_zero()
                         || (child.instrument_id() == self.instrument.id()
                             && was_released
                             && !self.is_resting_market_to_limit(&child, exit)
@@ -7073,9 +7086,8 @@ impl OrderMatchingEngine {
             return;
         }
 
-        let is_resting = self.core.order_exists(order.client_order_id());
         if order.is_active_local()
-            && !is_resting
+            && !self.core.order_exists(order.client_order_id())
             && !matches!(
                 (order.status(), order.order_type()),
                 (
@@ -7090,13 +7102,6 @@ impl OrderMatchingEngine {
             );
             return;
         }
-
-        // Check if order exists in OrderMatching core, and delete it if it does
-        if is_resting {
-            self.delete_core_order(order.client_order_id());
-        }
-
-        self.remove_queue_position(order.client_order_id());
 
         let venue_order_id = self.ids_generator.get_venue_order_id(order).unwrap();
         self.generate_order_canceled(order, venue_order_id);
@@ -7798,10 +7803,13 @@ impl OrderMatchingEngine {
     }
 
     // Whether `order` has ended, as far as this venue knows: a cache which applies events later
-    // can still show it open
+    // can still show it open. No leaves alone are no end: an order whose quote quantity rounds to
+    // zero in base rests until it is canceled or expires
     fn order_has_ended(&self, order: &OrderAny) -> bool {
+        let filled_qty = self.engine_filled_qty(order);
+
         order.is_closed()
-            || order.leaves_qty().is_zero()
+            || (filled_qty.non_zero() && filled_qty >= order.quantity())
             || self
                 .orders
                 .closed_order_ids
@@ -8077,7 +8085,7 @@ impl OrderMatchingEngine {
         ))
     }
 
-    fn generate_order_rejected(&self, order: &OrderAny, reason: Ustr) {
+    fn generate_order_rejected(&mut self, order: &OrderAny, reason: Ustr) {
         if order.contingency_type() == Some(ContingencyType::Oto) {
             self.orders
                 .rejected_oto_parent_ids
@@ -8233,7 +8241,7 @@ impl OrderMatchingEngine {
         self.dispatch_order_event(OrderEventAny::Updated(event));
     }
 
-    fn generate_order_canceled(&self, order: &OrderAny, venue_order_id: VenueOrderId) {
+    fn generate_order_canceled(&mut self, order: &OrderAny, venue_order_id: VenueOrderId) {
         let ts_now = self.clock.borrow().timestamp_ns();
         let account_id = order
             .account_id()
@@ -8270,7 +8278,7 @@ impl OrderMatchingEngine {
         ))
     }
 
-    fn generate_order_expired(&self, order: &OrderAny) {
+    fn generate_order_expired(&mut self, order: &OrderAny) {
         let ts_now = self.clock.borrow().timestamp_ns();
         let event = OrderEventAny::Expired(OrderExpired::new(
             order.trader_id(),
@@ -8287,7 +8295,11 @@ impl OrderMatchingEngine {
         self.dispatch_terminal_event(order, event);
     }
 
-    fn dispatch_terminal_event(&self, order: &OrderAny, event: OrderEventAny) {
+    // Takes the order out of the book first, so that no later match, expiry or command finds it
+    // there while the cache still shows it open
+    fn dispatch_terminal_event(&mut self, order: &OrderAny, event: OrderEventAny) {
+        self.delete_core_order(order.client_order_id());
+        self.remove_queue_position(order.client_order_id());
         self.orders
             .pending_oto_order_ids
             .borrow_mut()

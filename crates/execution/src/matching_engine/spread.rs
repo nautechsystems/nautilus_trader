@@ -121,16 +121,13 @@ impl OrderMatchingEngine {
         }
 
         if fills.is_empty() {
-            match (order.status(), order.time_in_force()) {
-                (OrderStatus::Initialized | OrderStatus::Submitted, time_in_force)
-                    if time_in_force != TimeInForce::Ioc =>
-                {
-                    self.generate_order_rejected(
-                        order,
-                        format!("No market for {}", order.instrument_id()).into(),
-                    );
-                }
-                _ => self.cancel_order(order, None),
+            if order.time_in_force() != TimeInForce::Ioc && self.awaits_acceptance(order) {
+                self.generate_order_rejected(
+                    order,
+                    format!("No market for {}", order.instrument_id()).into(),
+                );
+            } else {
+                self.cancel_order(order, None);
             }
 
             return Ok(());
@@ -391,7 +388,7 @@ impl OrderMatchingEngine {
     }
 
     fn prepare_fill_quantity(
-        &self,
+        &mut self,
         context: &FillContext<'_>,
         fill_qty: Quantity,
         single_fill: bool,
@@ -411,7 +408,7 @@ impl OrderMatchingEngine {
         }
 
         if fill_qty.is_zero() {
-            if single_fill && context.order.status() == OrderStatus::Submitted {
+            if single_fill && self.awaits_acceptance(context.order) {
                 self.generate_order_rejected(
                     context.order,
                     format!("No market for {}", context.order.instrument_id()).into(),
