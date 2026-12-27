@@ -524,7 +524,7 @@ create a fresh batch, and the client remains blocked. Reconcile the registry and
 before creating a new client. The same reconciliation is required after a process restart.
 In both cases, also [reconcile outstanding batches](#reconcile-before-retrying) from all submitters, including the
 interrupted change's own: a new change can sign the same nonce. Position client batches have a longer default
-deadline of 1,800 seconds. If a key may be exposed, revoke it without waiting.
+deadline of 1,800 seconds. Do not wait to [revoke a key that may be exposed](#revoke-or-rotate-access).
 :::
 
 ### Configure session trading
@@ -580,6 +580,10 @@ Configure the node accordingly:
 
 Rotate keys from the administration environment. Coordinate outstanding orders and reconciliation
 before switching credentials: **a new session does not inherit visibility into an old session's orders**.
+
+If a key may be exposed, revoke it immediately, using a new administration client if the current one is blocked by an
+unresolved change. Repeat the revocation if it fails. For a routine revocation, first confirm that no
+[position operation](#submission-coordination) batch for the wallet can still execute.
 
 To revoke a key, use the administration client created above, from an async function:
 
@@ -768,8 +772,8 @@ Do not restart and blindly retry an unknown submission. A process restart clears
 does not cancel a signed transaction. Use a single submitting process per wallet. Coordination does not extend
 across processes, external wallet tools, or `PolymarketSessionKeyClient`. Do not start a session-key change or a
 position operation while a batch signed for the other can still execute: both can sign the same nonce, and at most
-one of those batches can execute. Exception: if a session key may be exposed, revoke it without waiting, and repeat
-the revocation if it fails.
+one of those batches can execute. Exception: do not wait to
+[revoke a session key that may be exposed](#revoke-or-rotate-access).
 :::
 
 ### Recover an unknown submission
