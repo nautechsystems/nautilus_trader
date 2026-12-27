@@ -45,9 +45,9 @@ use nautilus_common::{
     messages::{
         DataEvent, SystemEvent,
         data::{
-            CustomDataResponse, DataRequestFailed, DataResponse, RequestBars, RequestBookSnapshot,
-            RequestCustomData, RequestFundingRates, RequestInstrument, RequestInstruments,
-            RequestTrades, SubscriptionError,
+            CustomDataResponse, DataRequestFailed, DataResponse, FundingRatesResponse, RequestBars,
+            RequestBookSnapshot, RequestCustomData, RequestFundingRates, RequestInstrument,
+            RequestInstruments, RequestTrades, SubscriptionError,
             subscribe::{
                 SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth, SubscribeCustomData,
                 SubscribeInstrumentStatus, SubscribeMarkPrices, SubscribeQuotes, SubscribeTrades,
@@ -65,8 +65,8 @@ use nautilus_core::{Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::{SocketReconnectRegistry, SocketReconnectRequestOutcome};
 use nautilus_model::{
     data::{
-        BarType, BookOrder, CustomData, Data, DataType, InstrumentStatus, OrderBookDelta,
-        OrderBookDeltas, QuoteTick,
+        BarType, BookOrder, CustomData, Data, DataType, FundingRateUpdate, InstrumentStatus,
+        OrderBookDelta, OrderBookDeltas, QuoteTick,
     },
     enums::{AggressorSide, BookAction, BookType, MarketStatusAction, OrderSide, RecordFlag},
     identifiers::{ClientId, InstrumentId, TradeId},
@@ -93,7 +93,13 @@ use crate::{
         BinanceFuturesLiquidation, BinanceFuturesMarkPriceUpdate, BinanceFuturesOpenInterest,
         BinanceFuturesOpenInterestHist, BinanceFuturesOpenInterestHistPoint, BinanceFuturesTicker,
     },
-    futures::{BinanceFuturesDataClient, http::client::BinanceRawFuturesHttpClient},
+    futures::{
+        BinanceFuturesDataClient,
+        http::{
+            client::BinanceRawFuturesHttpClient, error::BinanceFuturesHttpError,
+            models::BinanceFundingRate,
+        },
+    },
 };
 
 type MarketQuery = (String, HashMap<String, String>);
@@ -751,39 +757,6 @@ async fn handle_open_interest_hist(raw_query: RawQuery) -> Response {
         .into_response()
 }
 
-async fn handle_funding_rate(raw_query: RawQuery) -> Response {
-    let query = raw_query.0.unwrap_or_default();
-    let params: HashMap<String, String> = serde_urlencoded::from_str(&query).unwrap_or_default();
-
-    if params
-        .get("symbol")
-        .is_some_and(|symbol| symbol == "BTCUSDT")
-        && params.get("limit").is_some_and(|limit| limit == "2")
-    {
-        return json_response(&json!([
-            {
-                "symbol": "BTCUSDT",
-                "fundingRate": "0.00010000",
-                "fundingTime": 1_700_000_000_000_i64,
-                "markPrice": "50000.00"
-            },
-            {
-                "symbol": "BTCUSDT",
-                "fundingRate": "-0.00007500",
-                "fundingTime": 1_700_028_800_000_i64,
-                "markPrice": "50100.00"
-            }
-        ]));
-    }
-
-    (
-        StatusCode::BAD_REQUEST,
-        [("content-type", "application/json")],
-        json!({"code": -1102, "msg": "Unexpected funding rate params"}).to_string(),
-    )
-        .into_response()
-}
-
 fn futures_agg_trades_response(
     state: &DataTestServerState,
     raw_query: &RawQuery,
@@ -930,7 +903,6 @@ fn create_data_test_router(state: DataTestServerState) -> Router {
             "/futures/data/openInterestHist",
             get(handle_open_interest_hist),
         )
-        .route("/fapi/v1/fundingRate", get(handle_funding_rate))
         .route("/ws", get(handle_ws))
         .with_state(state)
 }
@@ -1304,7 +1276,7 @@ async fn test_request_open_interest_current_preserves_metadata_and_symbol_routin
     #[case] open_interest: Decimal,
     #[case] event_ms: u64,
 ) {
-    let mut peer = OpenInterestPeer::start(product).await;
+    let mut peer = FuturesRequestPeer::start_open_interest(product).await;
     let clock = get_atomic_clock_realtime();
     let instrument_id = InstrumentId::from(instrument);
     let request = open_interest_request(open_interest_data_type_for_instrument(instrument_id));
@@ -1368,7 +1340,7 @@ async fn test_request_open_interest_history_preserves_batch_and_product_routing(
     #[case] routing: &str,
     #[case] points: [BinanceFuturesOpenInterestHistPoint; 2],
 ) {
-    let mut peer = OpenInterestPeer::start(product).await;
+    let mut peer = FuturesRequestPeer::start_open_interest(product).await;
     let clock = get_atomic_clock_realtime();
     let instrument_id = InstrumentId::from(instrument);
     let request = open_interest_request(open_interest_hist_data_type_for_instrument(
@@ -1499,7 +1471,7 @@ async fn test_request_open_interest_refuses_unsupported_type_and_oversized_histo
     #[case] product: BinanceProductType,
     #[case] instrument: &str,
 ) {
-    let mut peer = OpenInterestPeer::start(product).await;
+    let mut peer = FuturesRequestPeer::start_open_interest(product).await;
     let data_type = DataType::new("UnsupportedBinanceCustomData", None, None);
     let error = peer
         .client
@@ -1529,7 +1501,7 @@ async fn test_request_open_interest_refuses_unsupported_type_and_oversized_histo
 #[rstest]
 #[tokio::test]
 async fn test_request_open_interest_history_empty_batch_and_metadata() {
-    let mut peer = OpenInterestPeer::start(BinanceProductType::UsdM).await;
+    let mut peer = FuturesRequestPeer::start_open_interest(BinanceProductType::UsdM).await;
     let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
     let data_type = open_interest_hist_data_type_for_instrument(instrument_id, "5m");
     let mut request = open_interest_request(data_type);
@@ -1574,7 +1546,7 @@ async fn test_request_open_interest_completes_http_failure(
     #[case] historical: bool,
     #[case] reason: &str,
 ) {
-    let mut peer = OpenInterestPeer::start(BinanceProductType::UsdM).await;
+    let mut peer = FuturesRequestPeer::start_open_interest(BinanceProductType::UsdM).await;
     let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
     let data_type = if historical {
         open_interest_hist_data_type_for_instrument(instrument_id, "5m")
@@ -1618,7 +1590,7 @@ async fn test_request_open_interest_completes_conversion_failure(
     #[case] value: Value,
     #[case] reason: &str,
 ) {
-    let mut peer = OpenInterestPeer::start(BinanceProductType::UsdM).await;
+    let mut peer = FuturesRequestPeer::start_open_interest(BinanceProductType::UsdM).await;
     let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
     let data_type = if historical {
         open_interest_hist_data_type_for_instrument(instrument_id, "5m")
@@ -1680,7 +1652,7 @@ async fn test_request_open_interest_history_failure_includes_all_usable_points(
     #[case] reason: &str,
     #[case] points: [BinanceFuturesOpenInterestHistPoint; 2],
 ) {
-    let mut peer = OpenInterestPeer::start(product).await;
+    let mut peer = FuturesRequestPeer::start_open_interest(product).await;
     let instrument_id = InstrumentId::from(instrument);
     let data_type = open_interest_hist_data_type_for_instrument(instrument_id, "5m");
     let mut request = open_interest_request(data_type);
@@ -1718,7 +1690,7 @@ async fn test_request_open_interest_history_failure_includes_all_usable_points(
 #[rstest]
 #[tokio::test]
 async fn test_request_open_interest_history_completes_malformed_body_failure() {
-    let mut peer = OpenInterestPeer::start(BinanceProductType::UsdM).await;
+    let mut peer = FuturesRequestPeer::start_open_interest(BinanceProductType::UsdM).await;
     let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
     let request = open_interest_request(open_interest_hist_data_type_for_instrument(
         instrument_id,
@@ -1747,7 +1719,7 @@ async fn test_request_open_interest_history_completes_malformed_body_failure() {
 #[rstest]
 #[tokio::test]
 async fn test_request_open_interest_history_completes_missing_coin_m_definition_failure() {
-    let mut peer = OpenInterestPeer::start(BinanceProductType::CoinM).await;
+    let mut peer = FuturesRequestPeer::start_open_interest(BinanceProductType::CoinM).await;
     let instrument_id = InstrumentId::from("BTCUSD_260925.BINANCE");
     let data_type = open_interest_hist_data_type_for_instrument(instrument_id, "5m");
     let request = open_interest_request(data_type);
@@ -1770,7 +1742,7 @@ async fn test_request_open_interest_history_completes_missing_coin_m_definition_
 #[rstest]
 #[tokio::test]
 async fn test_request_open_interest_shutdown_completes_current_and_history_once() {
-    let mut peer = OpenInterestPeer::start(BinanceProductType::UsdM).await;
+    let mut peer = FuturesRequestPeer::start_open_interest(BinanceProductType::UsdM).await;
     let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
     let current = open_interest_request(open_interest_data_type_for_instrument(instrument_id));
     let history = open_interest_request(open_interest_hist_data_type_for_instrument(
@@ -1878,16 +1850,32 @@ fn assert_open_interest_response<'a>(
     custom
 }
 
-type OpenInterestHttpRequest = (Uri, tokio::sync::oneshot::Sender<Response>);
+type FuturesHttpRequest = (Uri, tokio::sync::oneshot::Sender<Response>);
 
-struct OpenInterestPeer {
+struct FuturesRequestPeer {
     client: BinanceFuturesDataClient,
     events: tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
-    requests: tokio::sync::mpsc::UnboundedReceiver<OpenInterestHttpRequest>,
+    requests: tokio::sync::mpsc::UnboundedReceiver<FuturesHttpRequest>,
 }
 
-impl OpenInterestPeer {
-    async fn start(product: BinanceProductType) -> Self {
+impl FuturesRequestPeer {
+    async fn start_open_interest(product: BinanceProductType) -> Self {
+        Self::start(
+            product,
+            &[
+                "/fapi/v1/openInterest",
+                "/dapi/v1/openInterest",
+                "/futures/data/openInterestHist",
+            ],
+        )
+        .await
+    }
+
+    async fn start_funding_rates(product: BinanceProductType) -> Self {
+        Self::start(product, &["/fapi/v1/fundingRate", "/dapi/v1/fundingRate"]).await
+    }
+
+    async fn start(product: BinanceProductType, paths: &[&str]) -> Self {
         let (sender, requests) = tokio::sync::mpsc::unbounded_channel();
 
         let route = get(move |uri: Uri| {
@@ -1902,10 +1890,11 @@ impl OpenInterestPeer {
             }
         });
 
-        let router = Router::new()
-            .route("/fapi/v1/openInterest", route.clone())
-            .route("/dapi/v1/openInterest", route.clone())
-            .route("/futures/data/openInterestHist", route);
+        let mut router = Router::new();
+        for path in paths {
+            router = router.route(path, route.clone());
+        }
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -1923,7 +1912,7 @@ impl OpenInterestPeer {
         }
     }
 
-    async fn receive_request(&mut self) -> OpenInterestHttpRequest {
+    async fn receive_request(&mut self) -> FuturesHttpRequest {
         tokio::time::timeout(Duration::from_secs(5), self.requests.recv())
             .await
             .unwrap()
@@ -1941,7 +1930,7 @@ impl OpenInterestPeer {
         let event = self.receive_event().await;
 
         let DataEvent::RequestFailed(failure) = event else {
-            panic!("Expected terminal open interest failure, received {event:?}");
+            panic!("Expected a request failure, received {event:?}");
         };
 
         assert_eq!(failure.request_id, request_id);
@@ -1961,56 +1950,443 @@ impl OpenInterestPeer {
     }
 }
 
+const USD_M_FUNDING_HISTORY: FundingHistoryFixture = FundingHistoryFixture {
+    product: BinanceProductType::UsdM,
+    instrument_id: "BTCUSDT-PERP.BINANCE",
+    path: "/fapi/v1/fundingRate",
+    symbol: "BTCUSDT",
+    start: 1_797_724_800_000,
+    end: 1_798_329_600_000,
+    payload: "funding_rate_usdm.json",
+    rows: [
+        (1_797_724_800_000, dec!(0.00010000)),
+        (1_797_753_600_000, dec!(0.00010000)),
+        (1_797_782_400_000, dec!(-0.00008893)),
+        (1_797_811_200_000, dec!(0.00010000)),
+        (1_797_840_000_000, dec!(0.00007205)),
+    ],
+};
+
+const COIN_M_FUNDING_HISTORY: FundingHistoryFixture = FundingHistoryFixture {
+    product: BinanceProductType::CoinM,
+    instrument_id: "BTCUSD_PERP.BINANCE",
+    path: "/dapi/v1/fundingRate",
+    symbol: "BTCUSD_PERP",
+    start: 1_781_568_000_000,
+    end: 1_781_913_600_000,
+    payload: "funding_rate_coinm.json",
+    rows: [
+        (1_781_596_800_000, dec!(-0.00017203)),
+        (1_781_625_600_000, dec!(-0.00104930)),
+        (1_781_654_400_001, dec!(0.00033053)),
+        (1_781_683_200_001, dec!(0.00010000)),
+        (1_781_712_000_000, dec!(0.00010000)),
+    ],
+};
+
+#[derive(Debug)]
+struct FundingHistoryFixture {
+    product: BinanceProductType,
+    instrument_id: &'static str,
+    path: &'static str,
+    symbol: &'static str,
+    start: i64,
+    end: i64,
+    payload: &'static str,
+    rows: [(u64, Decimal); 5],
+}
+
+#[rstest]
+#[case::populated(true, Some(1000))]
+#[case::empty(false, None)]
+#[tokio::test]
+async fn test_request_funding_rates_completes_success(
+    #[values(USD_M_FUNDING_HISTORY, COIN_M_FUNDING_HISTORY)] fixture: FundingHistoryFixture,
+    #[case] populated: bool,
+    #[case] limit: Option<usize>,
+) {
+    let mut peer = FuturesRequestPeer::start_funding_rates(fixture.product).await;
+    let mut request = fixture.request(limit);
+    if !populated {
+        request.client_id = None;
+    }
+
+    let ts_before = get_atomic_clock_realtime().get_time_ns();
+
+    peer.client.request_funding_rates(request.clone()).unwrap();
+    let (uri, reply) = peer.receive_request().await;
+    fixture.assert_query(&uri, limit);
+
+    let body = if populated {
+        load_fixture(fixture.payload)
+    } else {
+        json!([])
+    };
+
+    reply.send(json_response(&body)).unwrap();
+
+    let event = peer.receive_event().await;
+
+    let DataEvent::Response(DataResponse::FundingRates(response)) = event else {
+        panic!("Expected a funding rates response, received {event:?}");
+    };
+
+    let rows = if populated { &fixture.rows[..] } else { &[] };
+    fixture.assert_response(&response, &request, ts_before, rows);
+
+    peer.finish().await;
+}
+
+#[rstest]
+#[case::http(false, false)]
+#[case::conversion(true, false)]
+#[case::partial(true, true)]
+#[tokio::test]
+async fn test_request_funding_rates_completes_failure(
+    #[values(USD_M_FUNDING_HISTORY, COIN_M_FUNDING_HISTORY)] fixture: FundingHistoryFixture,
+    #[case] conversion: bool,
+    #[case] partial: bool,
+) {
+    let mut peer = FuturesRequestPeer::start_funding_rates(fixture.product).await;
+    let request = fixture.request(Some(5));
+    let ts_before = get_atomic_clock_realtime().get_time_ns();
+
+    peer.client.request_funding_rates(request.clone()).unwrap();
+    let (uri, reply) = peer.receive_request().await;
+    fixture.assert_query(&uri, Some(5));
+    let (response, reason, rows) = fixture.failure_response(conversion, partial);
+    reply.send(response).unwrap();
+
+    let failure = peer.receive_failure(request.request_id).await;
+    assert_eq!(failure.reason, reason);
+
+    if partial {
+        let Some(DataResponse::FundingRates(response)) = failure.response else {
+            panic!("Expected usable funding rates in the partial response");
+        };
+
+        fixture.assert_response(&response, &request, ts_before, &rows);
+    } else {
+        assert!(failure.response.is_none());
+    }
+
+    peer.finish().await;
+}
+
+#[rstest]
+#[case::row(true)]
+#[case::payload(false)]
+#[tokio::test]
+async fn test_request_funding_rates_completes_decode_failure(
+    #[values(USD_M_FUNDING_HISTORY, COIN_M_FUNDING_HISTORY)] fixture: FundingHistoryFixture,
+    #[case] partial: bool,
+) {
+    let mut peer = FuturesRequestPeer::start_funding_rates(fixture.product).await;
+    let request = fixture.request(Some(5));
+    let ts_before = get_atomic_clock_realtime().get_time_ns();
+
+    peer.client.request_funding_rates(request.clone()).unwrap();
+
+    let (uri, reply) = peer.receive_request().await;
+    fixture.assert_query(&uri, Some(5));
+
+    let payload = if partial {
+        fixture.malformed_row_payload()
+    } else {
+        Value::Null
+    };
+
+    reply.send(json_response(&payload)).unwrap();
+
+    let failure = peer.receive_failure(request.request_id).await;
+    let context = format!(
+        "failed to request Binance Futures funding rates for {}",
+        fixture.instrument_id,
+    );
+
+    if partial {
+        let Some(DataResponse::FundingRates(response)) = failure.response else {
+            panic!("Expected usable funding rates in the partial response");
+        };
+
+        let rows = fixture.rows_without_malformed_row();
+        fixture.assert_response(&response, &request, ts_before, &rows);
+        assert_eq!(
+            failure.reason,
+            format!(
+                "{context}: failed to decode Binance Futures funding rate row: invalid type: null, expected struct BinanceFundingRate at line 1 column 4"
+            ),
+        );
+    } else {
+        assert_eq!(
+            failure.reason,
+            format!(
+                "{context}: JSON error: invalid type: null, expected a sequence at line 1 column 4"
+            ),
+        );
+        assert!(failure.response.is_none());
+    }
+
+    peer.finish().await;
+}
+
 #[rstest]
 #[tokio::test]
-async fn test_request_funding_rates_emits_response() {
-    let addr = start_data_test_server().await;
-    let base_url_http = format!("http://{addr}");
-    let base_url_ws = format!("ws://{addr}/ws");
+async fn test_request_funding_rates_completes_shutdown(
+    #[values(USD_M_FUNDING_HISTORY, COIN_M_FUNDING_HISTORY)] fixture: FundingHistoryFixture,
+) {
+    let mut peer = FuturesRequestPeer::start_funding_rates(fixture.product).await;
+    let request = fixture.request(Some(5));
 
-    let (client, mut rx) = create_test_data_client(base_url_http, base_url_ws);
-    let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
+    peer.client.request_funding_rates(request.clone()).unwrap();
+    let (uri, reply) = peer.receive_request().await;
+    fixture.assert_query(&uri, Some(5));
+    peer.client.stop().unwrap();
 
-    client
-        .request_funding_rates(RequestFundingRates::new(
-            instrument_id,
-            Some(Timestamp::from_millisecond(1_700_000_000_000).unwrap()),
-            Some(Timestamp::from_millisecond(1_700_028_800_000).unwrap()),
-            Some(NonZeroUsize::new(2).unwrap()),
-            None,
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-        ))
+    let failure = peer.receive_failure(request.request_id).await;
+    assert_eq!(failure.reason, "Binance funding rate request cancelled");
+    assert!(failure.response.is_none());
+
+    let refused = fixture.request(Some(5));
+    let error = peer.client.request_funding_rates(refused).unwrap_err();
+    assert_eq!(error.to_string(), "task group admission is closed");
+
+    peer.finish().await;
+    drop(reply);
+}
+
+#[rstest]
+#[case::above_max(1001)]
+#[cfg_attr(target_pointer_width = "64", case::wide(4_294_967_297))]
+#[tokio::test]
+async fn test_request_funding_rates_refuses_oversized_limit(
+    #[values(USD_M_FUNDING_HISTORY, COIN_M_FUNDING_HISTORY)] fixture: FundingHistoryFixture,
+    #[case] limit: usize,
+) {
+    let mut peer = FuturesRequestPeer::start_funding_rates(fixture.product).await;
+    let request = fixture.request(Some(limit));
+
+    let error = peer.client.request_funding_rates(request).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!("Binance Futures funding rate limit {limit} exceeds 1000")
+    );
+
+    peer.finish().await;
+}
+
+#[rstest]
+#[case::populated(false)]
+#[case::partial(true)]
+#[tokio::test]
+async fn test_request_funding_rates_http_result(#[case] partial: bool) {
+    let fixture = USD_M_FUNDING_HISTORY;
+    let mut peer = FuturesRequestPeer::start_funding_rates(fixture.product).await;
+    let http = peer.client.http_client.clone();
+    let request = fixture.request(Some(5));
+    let instrument_id = InstrumentId::from(fixture.instrument_id);
+
+    let task = tokio::spawn(async move {
+        http.request_funding_rates(instrument_id, request.start, request.end, Some(5))
+            .await
+    });
+
+    let (uri, reply) = peer.receive_request().await;
+    fixture.assert_query(&uri, Some(5));
+
+    let (body, reason) = if partial {
+        let (body, reason, _) = fixture.failure_response(true, true);
+        (body, Some(reason))
+    } else {
+        let body = load_fixture(fixture.payload);
+        (json_response(&body), None)
+    };
+
+    reply.send(body).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
         .unwrap();
 
-    wait_until_async(
-        || {
-            let found = rx.try_recv().is_ok_and(|event| {
-                let DataEvent::Response(mut response) = event else {
-                    return false;
-                };
+    if let Some(reason) = reason {
+        let error = result.unwrap_err();
+        assert_eq!(
+            format!("failed to request Binance Futures funding rates for {instrument_id}: {error}"),
+            reason,
+        );
+    } else {
+        let rates = result.unwrap();
+        FundingHistoryFixture::assert_rows(instrument_id, &rates, &fixture.rows);
+    }
 
-                response.trim_to_bounds();
+    peer.finish().await;
+}
 
-                let DataResponse::FundingRates(resp) = response else {
-                    return false;
-                };
+#[rstest]
+#[tokio::test]
+async fn test_request_funding_rates_http_rejects_malformed_row() {
+    let fixture = USD_M_FUNDING_HISTORY;
+    let mut peer = FuturesRequestPeer::start_funding_rates(fixture.product).await;
+    let http = peer.client.http_client.clone();
+    let request = fixture.request(Some(5));
+    let instrument_id = InstrumentId::from(fixture.instrument_id);
 
-                resp.instrument_id == instrument_id
-                    && resp.data.len() == 2
-                    && resp.data[0].rate == dec!(0.0001)
-                    && resp.data[0].ts_event == UnixNanos::from_millis(1_700_000_000_000)
-                    && resp.data[0].ts_init == resp.data[0].ts_event
-                    && resp.data[1].rate == dec!(-0.000075)
-                    && resp.data[1].ts_event == UnixNanos::from_millis(1_700_028_800_000)
-                    && resp.data[1].ts_init == resp.data[1].ts_event
-            });
-            async move { found }
-        },
-        Duration::from_secs(5),
-    )
-    .await;
+    let task = tokio::spawn(async move {
+        http.request_funding_rates(instrument_id, request.start, request.end, Some(5))
+            .await
+    });
+
+    let (uri, reply) = peer.receive_request().await;
+    fixture.assert_query(&uri, Some(5));
+    let payload = fixture.malformed_row_payload();
+    let expected_error = serde_json::from_str::<Vec<BinanceFundingRate>>(&payload.to_string())
+        .unwrap_err()
+        .to_string();
+    reply.send(json_response(&payload)).unwrap();
+
+    let error = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<BinanceFuturesHttpError>(),
+        Some(BinanceFuturesHttpError::JsonError(reason)) if *reason == expected_error
+    ));
+
+    peer.finish().await;
+}
+
+impl FundingHistoryFixture {
+    const MALFORMED_ROW_INDEX: usize = 1;
+
+    fn request(&self, limit: Option<usize>) -> RequestFundingRates {
+        RequestFundingRates::new(
+            InstrumentId::from(self.instrument_id),
+            Some(Timestamp::from_millisecond(self.start).unwrap()),
+            Some(Timestamp::from_millisecond(self.end).unwrap()),
+            limit.and_then(NonZeroUsize::new),
+            Some(ClientId::from("FUNDING-PEER")),
+            UUID4::new(),
+            UnixNanos::from(1),
+            Some(Params::new([("purpose".into(), json!("funding"))].into())),
+        )
+    }
+
+    fn failure_response(
+        &self,
+        conversion: bool,
+        partial: bool,
+    ) -> (Response, String, Vec<(u64, Decimal)>) {
+        let context = format!(
+            "failed to request Binance Futures funding rates for {}",
+            self.instrument_id,
+        );
+
+        if !conversion {
+            let response = (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({"code": -1121, "msg": "Invalid symbol."})),
+            )
+                .into_response();
+
+            return (
+                response,
+                format!("{context}: Binance error -1121 (HTTP 400): Invalid symbol."),
+                Vec::new(),
+            );
+        }
+
+        let mut payload = load_fixture(self.payload);
+        let payload = payload.as_array_mut().unwrap();
+        // Keep valid rows on both sides of the malformed row
+        let invalid_row = Self::MALFORMED_ROW_INDEX;
+        payload[invalid_row]["fundingRate"] = json!("not-a-rate");
+        let (time, _) = self.rows[invalid_row];
+        let parse_error = "not-a-rate".parse::<Decimal>().unwrap_err();
+        let reason = format!("{context}: invalid Futures funding rate at {time}: {parse_error}");
+
+        if partial {
+            let rows = self.rows_without_malformed_row();
+            (axum::Json(payload).into_response(), reason, rows)
+        } else {
+            let payload = [payload.swap_remove(invalid_row)];
+            (axum::Json(payload).into_response(), reason, Vec::new())
+        }
+    }
+
+    fn malformed_row_payload(&self) -> Value {
+        let mut payload = load_fixture(self.payload);
+        payload[Self::MALFORMED_ROW_INDEX] = Value::Null;
+        payload
+    }
+
+    fn rows_without_malformed_row(&self) -> Vec<(u64, Decimal)> {
+        let mut rows = self.rows.to_vec();
+        rows.remove(Self::MALFORMED_ROW_INDEX);
+        rows
+    }
+
+    fn assert_query(&self, uri: &Uri, limit: Option<usize>) {
+        assert_eq!(uri.path(), self.path);
+        let query: HashMap<String, String> =
+            serde_urlencoded::from_str(uri.query().unwrap()).unwrap();
+        let mut expected = HashMap::from([
+            ("symbol".to_string(), self.symbol.to_string()),
+            ("startTime".to_string(), self.start.to_string()),
+            ("endTime".to_string(), self.end.to_string()),
+        ]);
+
+        if let Some(limit) = limit {
+            expected.insert("limit".to_string(), limit.to_string());
+        }
+
+        assert_eq!(query, expected);
+    }
+
+    fn assert_response(
+        &self,
+        response: &FundingRatesResponse,
+        request: &RequestFundingRates,
+        ts_before: UnixNanos,
+        expected: &[(u64, Decimal)],
+    ) {
+        let instrument_id = InstrumentId::from(self.instrument_id);
+        assert_eq!(response.correlation_id, request.request_id);
+        assert_eq!(
+            response.client_id,
+            request.client_id.unwrap_or(*BINANCE_CLIENT_ID)
+        );
+        assert_eq!(response.instrument_id, instrument_id);
+        assert_eq!(
+            response.start,
+            Some(UnixNanos::from_millis(self.start as u64))
+        );
+        assert_eq!(response.end, Some(UnixNanos::from_millis(self.end as u64)));
+        assert_eq!(response.params, request.params);
+        assert!(
+            (ts_before..=get_atomic_clock_realtime().get_time_ns()).contains(&response.ts_init)
+        );
+        Self::assert_rows(instrument_id, &response.data, expected);
+    }
+
+    fn assert_rows(
+        instrument_id: InstrumentId,
+        rows: &[FundingRateUpdate],
+        expected: &[(u64, Decimal)],
+    ) {
+        assert_eq!(rows.len(), expected.len());
+
+        for (row, &(time, rate)) in rows.iter().zip(expected) {
+            let timestamp = UnixNanos::from_millis(time);
+            assert_eq!(row.instrument_id, instrument_id);
+            assert_eq!(row.rate, rate);
+            assert_eq!(row.interval, None);
+            assert_eq!(row.next_funding_ns, None);
+            assert_eq!(row.ts_event, timestamp);
+            assert_eq!(row.ts_init, timestamp);
+        }
+    }
 }
 
 #[rstest]

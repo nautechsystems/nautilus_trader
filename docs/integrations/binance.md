@@ -1250,16 +1250,25 @@ time alongside mark and index prices. All three subscriptions
 (`subscribe_mark_prices`, `subscribe_index_prices`, `subscribe_funding_rates`)
 share a single `@markPrice@1s` stream with ref-counted subscription management.
 
-Historical funding rates are available through `request_funding_rates`, which
-queries the
-[Get Funding Rate History](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Get-Funding-Rate-History)
-REST endpoint (`GET /fapi/v1/fundingRate` for USD-M, `GET /dapi/v1/fundingRate`
-for COIN-M). Each history row maps to a `FundingRateUpdate` with `ts_event` set
-to the funding time. The `next_funding_ns` field is `None` for historical rows
+The adapter also exposes the Mark Price Stream payload through
+[`BinanceFuturesMarkPriceUpdate`](#binancefuturesmarkpriceupdate) custom data subscriptions.
+
+Use `request_funding_rates` for historical funding rates. The endpoint is `GET /fapi/v1/fundingRate`
+for USD-M and `GET /dapi/v1/fundingRate` for COIN-M. Both accept inclusive millisecond bounds.
+See [USD-M funding rate history](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Get-Funding-Rate-History)
+and [COIN-M funding rate history](https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Rate-History-of-Perpetual-Futures).
+
+Each history row maps to a `FundingRateUpdate` with `ts_event` and `ts_init` set to the funding time.
+The response uses the adapter clock for its own `ts_init`. The row's `next_funding_ns` is `None`
 because the endpoint does not provide it.
 
-The adapter also exposes the venue payload through `BinanceFuturesMarkPriceUpdate` custom data
-subscriptions (see [Binance specific data](#binance-specific-data)).
+The adapter rejects a `limit` above 1,000 before sending the request. Each accepted request
+completes once with its original request ID.
+
+- A successful query returns matching rows or an empty collection.
+- A fetch error or shutdown cancellation completes the request as failed.
+- If a row fails to decode or convert, the request fails and includes any successfully converted rows
+  as a partial response.
 
 For Binance, `FundingRateUpdate.interval` is `None`. The Mark Price Stream and funding rate history endpoint
 do not include a funding interval field. Binance exposes `fundingIntervalHours` through the

@@ -496,6 +496,16 @@ pub struct BinanceFundingRate {
     pub index_price: Option<String>,
 }
 
+pub(crate) struct BinanceFundingRateRow(pub(crate) Result<BinanceFundingRate, serde_json::Error>);
+
+impl<'de> Deserialize<'de> for BinanceFundingRateRow {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let row = <&RawValue>::deserialize(deserializer)?;
+        let record = serde_json::from_str(row.get());
+        Ok(Self(record))
+    }
+}
+
 /// Open interest record.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

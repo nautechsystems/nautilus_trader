@@ -87,9 +87,10 @@ use crate::{
             validate_kline_limit,
         },
         consts::{
-            BINANCE_BOOK_DEPTHS, BINANCE_FUTURES_KLINE_LIMIT_MAX,
-            BINANCE_FUTURES_OPEN_INTEREST_HIST_LIMIT_MAX, BINANCE_PARTIAL_BOOK_DEPTH,
-            BINANCE_TRADE_LIMIT_MAX, BINANCE_VENUE, BINANCE_WS_HEARTBEAT_SECS,
+            BINANCE_BOOK_DEPTHS, BINANCE_FUTURES_FUNDING_RATE_LIMIT_MAX,
+            BINANCE_FUTURES_KLINE_LIMIT_MAX, BINANCE_FUTURES_OPEN_INTEREST_HIST_LIMIT_MAX,
+            BINANCE_PARTIAL_BOOK_DEPTH, BINANCE_TRADE_LIMIT_MAX, BINANCE_VENUE,
+            BINANCE_WS_HEARTBEAT_SECS,
         },
         enums::{BinanceEnvironment, BinanceProductType},
         http_weights::depth_weight_futures as depth_request_weight,
@@ -368,15 +369,6 @@ impl BinanceFuturesDataClient {
 
         if let Err(e) = self.command_tasks.spawn(future) {
             log::warn!("Skipping Binance Futures {context} after shutdown began: {e}");
-        }
-    }
-
-    fn spawn_command<F>(&self, future: F)
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
-        if let Err(e) = self.command_tasks.spawn(future) {
-            log::warn!("Skipping Binance Futures data command after shutdown began: {e}");
         }
     }
 
@@ -2769,12 +2761,23 @@ impl DataClient for BinanceFuturesDataClient {
     }
 
     fn request_funding_rates(&self, request: RequestFundingRates) -> anyhow::Result<()> {
-        let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
         let instrument_id = request.single_instrument_id()?;
+
+        let limit = match request.limit {
+            Some(limit) => {
+                let limit = limit.get();
+                anyhow::ensure!(
+                    limit <= BINANCE_FUTURES_FUNDING_RATE_LIMIT_MAX as usize,
+                    "Binance Futures funding rate limit {limit} exceeds {BINANCE_FUTURES_FUNDING_RATE_LIMIT_MAX}"
+                );
+                Some(limit as u32)
+            }
+            None => None,
+        };
+
+        let http = self.http_client.clone();
         let start = request.start;
         let end = request.end;
-        let limit = request.limit.map(|n| n.get() as u32);
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
         let params = request.params;
@@ -2782,33 +2785,45 @@ impl DataClient for BinanceFuturesDataClient {
         let start_nanos = datetime_to_unix_nanos(start);
         let end_nanos = datetime_to_unix_nanos(end);
 
-        self.spawn_command(async move {
-            match http
-                .request_funding_rates(instrument_id, start, end, limit)
-                .await
-                .context("failed to request funding rates from Binance Futures")
-            {
-                Ok(funding_rates) => {
-                    let response = DataResponse::FundingRates(FundingRatesResponse::new(
-                        request_id,
-                        client_id,
-                        instrument_id,
-                        funding_rates,
-                        start_nanos,
-                        end_nanos,
-                        clock.get_time_ns(),
-                        params,
-                    ));
+        spawn_request(
+            &self.command_tasks,
+            self.data_sender.clone(),
+            request_id,
+            "funding rate request",
+            async move {
+                let context = || {
+                    format!("failed to request Binance Futures funding rates for {instrument_id}")
+                };
 
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send funding rates response: {e}");
-                    }
+                let (funding_rates, error) = http
+                    .request_funding_rate_batch(instrument_id, start, end, limit)
+                    .await
+                    .with_context(context)?;
+                let error = error.map(|e| e.context(context()));
+
+                if funding_rates.is_empty()
+                    && let Some(e) = error
+                {
+                    return Err(e);
                 }
-                Err(e) => log::error!("Funding rates request failed for {instrument_id}: {e:?}"),
-            }
-        });
 
-        Ok(())
+                let response = DataResponse::FundingRates(FundingRatesResponse::new(
+                    request_id,
+                    client_id,
+                    instrument_id,
+                    funding_rates,
+                    start_nanos,
+                    end_nanos,
+                    clock.get_time_ns(),
+                    params,
+                ));
+
+                match error {
+                    Some(e) => Err(RequestFailure::with_response(e, response).into()),
+                    None => Ok(response),
+                }
+            },
+        )
     }
 
     fn request_bars(&self, request: RequestBars) -> anyhow::Result<()> {

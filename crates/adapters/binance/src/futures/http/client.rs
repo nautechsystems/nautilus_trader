@@ -65,8 +65,8 @@ use super::{
     error::{BinanceFuturesHttpError, BinanceFuturesHttpResult},
     models::{
         BatchOrderError, BatchOrderResult, BinanceBookTicker, BinanceCancelAllOrdersResponse,
-        BinanceFundingRate, BinanceFuturesAccountInfo, BinanceFuturesAggTrade,
-        BinanceFuturesAlgoOrder, BinanceFuturesAlgoOrderCancelResponse,
+        BinanceFundingRate, BinanceFundingRateRow, BinanceFuturesAccountInfo,
+        BinanceFuturesAggTrade, BinanceFuturesAlgoOrder, BinanceFuturesAlgoOrderCancelResponse,
         BinanceFuturesCoinExchangeInfo, BinanceFuturesCoinSymbol, BinanceFuturesCommissionRate,
         BinanceFuturesKline, BinanceFuturesMarkPrice, BinanceFuturesOrder,
         BinanceFuturesTicker24hr, BinanceFuturesTrade, BinanceFuturesUsdExchangeInfo,
@@ -1036,6 +1036,13 @@ impl BinanceRawFuturesHttpClient {
         &self,
         params: &BinanceFundingRateParams,
     ) -> BinanceFuturesHttpResult<Vec<BinanceFundingRate>> {
+        self.funding_rate_rows(params).await
+    }
+
+    async fn funding_rate_rows<T: DeserializeOwned>(
+        &self,
+        params: &BinanceFundingRateParams,
+    ) -> BinanceFuturesHttpResult<Vec<T>> {
         self.get("fundingRate", Some(params), false, false).await
     }
 
@@ -4087,20 +4094,64 @@ impl BinanceFuturesHttpClient {
         end: Option<Timestamp>,
         limit: Option<u32>,
     ) -> anyhow::Result<Vec<FundingRateUpdate>> {
-        let params = BinanceFundingRateParams {
-            symbol: Some(format_binance_symbol(&instrument_id)),
-            start_time: start.map(|dt| dt.as_millisecond()),
-            end_time: end.map(|dt| dt.as_millisecond()),
-            limit,
-        };
+        let params = funding_rate_params(instrument_id, start, end, limit);
+        let rows = self.inner.funding_rate(&params).await?;
+        let mut rates = Vec::with_capacity(rows.len());
 
-        let rates = self.inner.funding_rate(&params).await?;
-        let mut result = Vec::with_capacity(rates.len());
-        for rate in rates {
-            result.push(parse_futures_funding_rate_update(&rate, instrument_id)?);
+        for row in rows {
+            let rate = parse_futures_funding_rate_update(&row, instrument_id)?;
+            rates.push(rate);
         }
 
-        Ok(result)
+        Ok(rates)
+    }
+
+    pub(crate) async fn request_funding_rate_batch(
+        &self,
+        instrument_id: InstrumentId,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        limit: Option<u32>,
+    ) -> anyhow::Result<(Vec<FundingRateUpdate>, Option<anyhow::Error>)> {
+        let params = funding_rate_params(instrument_id, start, end, limit);
+        let rows = self
+            .inner
+            .funding_rate_rows::<BinanceFundingRateRow>(&params)
+            .await?;
+        let mut rates = Vec::with_capacity(rows.len());
+        let mut error = None;
+
+        for row in rows {
+            let rate = row
+                .0
+                .context("failed to decode Binance Futures funding rate row")
+                .and_then(|row| parse_futures_funding_rate_update(&row, instrument_id));
+
+            match rate {
+                Ok(rate) => rates.push(rate),
+                Err(e) => {
+                    error.get_or_insert(e);
+                }
+            }
+        }
+
+        Ok((rates, error))
+    }
+}
+
+fn funding_rate_params(
+    instrument_id: InstrumentId,
+    start: Option<Timestamp>,
+    end: Option<Timestamp>,
+    limit: Option<u32>,
+) -> BinanceFundingRateParams {
+    let symbol = format_binance_symbol(&instrument_id);
+
+    BinanceFundingRateParams {
+        symbol: Some(symbol),
+        start_time: start.map(|dt| dt.as_millisecond()),
+        end_time: end.map(|dt| dt.as_millisecond()),
+        limit,
     }
 }
 
