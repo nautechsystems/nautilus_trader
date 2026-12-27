@@ -37,7 +37,7 @@ use nautilus_common::{
 };
 use nautilus_core::{
     AtomicMap, Params, UUID4, UnixNanos,
-    datetime::datetime_to_unix_nanos,
+    datetime::NANOSECONDS_IN_MILLISECOND,
     serialization::deserialize_decimal_from_str,
     string::secret::SecretString,
     time::{AtomicTime, get_atomic_clock_realtime},
@@ -87,7 +87,8 @@ use crate::{
         parse::{
             bar_type_to_interval, cache_alias_for_symbol, derive_trigger_limit_price,
             determine_order_list_grouping, extract_inner_error, format_outcome_nautilus_symbol,
-            normalize_or_validate_wire_price, order_to_hyperliquid_request_with_optional_decimals,
+            history_bounds_to_nanos, normalize_or_validate_wire_price,
+            order_to_hyperliquid_request_with_optional_decimals,
             outcome_token_from_nautilus_symbol, parse_combined_account_balances_and_margins,
             parse_outcome_nautilus_symbol, parse_outcome_symbol, parse_spot_account_balances,
             parse_trigger_order_type, parse_trigger_order_type_label,
@@ -4163,10 +4164,10 @@ impl HyperliquidHttpClient {
         Ok(ReportSweep { reports, complete })
     }
 
-    /// Request historical bars for an instrument.
+    /// Returns completed historical bars for an instrument.
     ///
-    /// Fetches candle data from the Hyperliquid API and converts it to Nautilus bars.
-    /// Incomplete bars (where `end_timestamp` >= current time) are filtered out.
+    /// The inclusive bounds apply to the exact close (`ts_init`), one millisecond
+    /// after Hyperliquid's inclusive candle end. The bar's `ts_event` labels the open.
     ///
     /// # Errors
     ///
@@ -4174,6 +4175,7 @@ impl HyperliquidHttpClient {
     /// - The instrument is not found in cache.
     /// - The aggregation source differs from `EXTERNAL` or the price type differs from `LAST`.
     /// - The bar interval is unsupported by Hyperliquid.
+    /// - A supplied bound cannot be expressed in unsigned 64-bit UNIX nanoseconds.
     /// - The API request fails.
     /// - Parsing fails.
     ///
@@ -4189,75 +4191,77 @@ impl HyperliquidHttpClient {
     ) -> Result<Vec<Bar>> {
         let interval =
             bar_type_to_interval(&bar_type).map_err(|e| Error::bad_request(e.to_string()))?;
+        let (start, end) = history_bounds_to_nanos(start, end)
+            .map_err(|e| Error::bad_request(format!("{e:#}")))?;
         let instrument = self.resolve_history_instrument(bar_type.instrument_id())?;
+        let limit = limit.filter(|&limit| limit > 0).map(|limit| limit as usize);
 
-        // Use raw_symbol which has the correct Hyperliquid API format:
-        // - Perps: base currency (e.g., "BTC")
-        // - Spot PURR: slash format (e.g., "PURR/USDC")
-        // - Spot others: @{index} format (e.g., "@107")
+        self.collect_bars(&instrument, bar_type, interval, start, end, limit)
+            .await
+    }
+
+    pub(crate) async fn collect_bars(
+        &self,
+        instrument: &InstrumentAny,
+        bar_type: BarType,
+        interval: HyperliquidBarInterval,
+        start: Option<UnixNanos>,
+        end: Option<UnixNanos>,
+        limit: Option<usize>,
+    ) -> Result<Vec<Bar>> {
         let coin = instrument.raw_symbol().inner();
-
         let price_precision = instrument.price_precision();
         let size_precision = instrument.size_precision();
 
-        // Hyperliquid uses millisecond timestamps
-        let now = jiff::Timestamp::now();
-        let end_time = end.unwrap_or(now).as_millisecond() as u64;
+        let now = UnixNanos::from(jiff::Timestamp::now());
+        let end_time = end.unwrap_or(now).as_millis();
         let start_time = start.map_or_else(
             || interval.default_start_time_ms(end_time),
-            |start| start.as_millisecond() as u64,
+            // The venue excludes a candle when startTime follows its final millisecond.
+            |start| {
+                start
+                    .as_u64()
+                    .div_ceil(NANOSECONDS_IN_MILLISECOND)
+                    .saturating_sub(1)
+            },
         );
 
         let candles = self
             .info_candle_snapshot(coin.as_str(), interval, start_time, end_time)
             .await?;
 
-        // Filter out incomplete bars where end_timestamp >= current time
-        let now_ms = now.as_millisecond() as u64;
-
-        let mut bars: Vec<Bar> = candles
+        let now_ms = now.as_millis();
+        let bars: Vec<Bar> = candles
             .iter()
             .filter(|candle| candle.end_timestamp < now_ms)
-            .enumerate()
-            .filter_map(|(i, candle)| {
+            .filter_map(|candle| {
                 candle_to_bar(candle, bar_type, price_precision, size_precision)
-                    .map_err(|e| {
-                        log::error!("Failed to convert candle {i} to bar: {candle:?} error: {e}");
-                        e
-                    })
+                    .inspect_err(|e| log::warn!("Failed to convert candle to bar: {e}"))
                     .ok()
             })
+            .filter(|bar| start.is_none_or(|start| start <= bar.ts_init))
+            .filter(|bar| end.is_none_or(|end| bar.ts_init <= end))
+            .take(limit.unwrap_or(usize::MAX))
             .collect();
 
-        // 0 means no limit
-        if let Some(limit) = limit
-            && limit > 0
-            && bars.len() > limit as usize
-        {
-            bars.truncate(limit as usize);
-        }
-
-        log::debug!(
-            "Received {} bars for {} (filtered {} incomplete)",
-            bars.len(),
-            bar_type,
-            candles.len() - bars.len()
-        );
+        log::debug!("Fetched {} bars for {bar_type}", bars.len());
         Ok(bars)
     }
 
     /// Requests the recent public trade snapshot for an instrument.
     ///
-    /// Filters the bounded `recentTrades` snapshot to the requested window and
-    /// returns the trades in ascending event time. A positive `limit` keeps the
+    /// Filters the bounded `recentTrades` snapshot to the inclusive request window
+    /// and returns the trades in ascending event time. A positive `limit` keeps the
     /// newest matching trades. A zero or omitted `limit` keeps all matching trades.
     ///
     /// Returns no trades if `recentTrades` responds with HTTP 422.
     ///
     /// # Errors
     ///
-    /// Returns an error if the instrument cannot be resolved or `recentTrades`
-    /// fails with an error other than HTTP 422.
+    /// Returns an error if:
+    /// - The instrument cannot be resolved.
+    /// - A supplied bound cannot be expressed in unsigned 64-bit UNIX nanoseconds.
+    /// - `recentTrades` fails with an error other than HTTP 422.
     pub async fn request_public_trades(
         &self,
         instrument_id: InstrumentId,
@@ -4265,6 +4269,8 @@ impl HyperliquidHttpClient {
         end: Option<jiff::Timestamp>,
         limit: Option<usize>,
     ) -> Result<Vec<HyperliquidPublicTrade>> {
+        let (start, end) = history_bounds_to_nanos(start, end)
+            .map_err(|e| Error::bad_request(format!("{e:#}")))?;
         let instrument = self.resolve_history_instrument(instrument_id)?;
 
         match self
@@ -4284,8 +4290,8 @@ impl HyperliquidHttpClient {
     pub(crate) async fn collect_public_trades(
         &self,
         instrument: &InstrumentAny,
-        start: Option<jiff::Timestamp>,
-        end: Option<jiff::Timestamp>,
+        start: Option<UnixNanos>,
+        end: Option<UnixNanos>,
         limit: Option<usize>,
     ) -> Result<Vec<HyperliquidPublicTrade>> {
         let instrument_id = instrument.id();
@@ -4307,8 +4313,8 @@ impl HyperliquidHttpClient {
 
         Ok(filter_recent_public_trades(
             trades,
-            datetime_to_unix_nanos(start),
-            datetime_to_unix_nanos(end),
+            start,
+            end,
             limit.filter(|limit| *limit > 0),
             instrument_id,
         ))
@@ -4345,18 +4351,36 @@ impl HyperliquidHttpClient {
     /// Requests funding rate history for a perpetual, paging past the venue's
     /// per-response cap.
     ///
-    /// With `start`, returns up to `limit` rows from `start` onward. Without it,
-    /// returns the most recent `limit` rows (default seven days).
+    /// Applies inclusive time bounds before the limit. With `start`, a positive
+    /// `limit` keeps the earliest matches, and a zero or omitted `limit` keeps all
+    /// matches. With no `start`, the request keeps the latest matches and uses a
+    /// limit of 168 when `limit` is zero or omitted.
     ///
     /// # Errors
     ///
-    /// Returns an error if the instrument is not a perpetual, `start` is not
-    /// before `end`, or a request fails.
+    /// Returns an error if:
+    /// - The instrument is not a perpetual.
+    /// - A supplied bound cannot be expressed in unsigned 64-bit UNIX nanoseconds.
+    /// - Both bounds are supplied and `start` is at or after `end`.
+    /// - The venue request fails.
     pub async fn request_funding_rates(
         &self,
         instrument: &InstrumentAny,
         start: Option<jiff::Timestamp>,
         end: Option<jiff::Timestamp>,
+        limit: Option<usize>,
+    ) -> Result<Vec<FundingRateUpdate>> {
+        let (start, end) = history_bounds_to_nanos(start, end)
+            .map_err(|e| Error::bad_request(format!("{e:#}")))?;
+        self.collect_funding_rates(instrument, start, end, limit)
+            .await
+    }
+
+    pub(crate) async fn collect_funding_rates(
+        &self,
+        instrument: &InstrumentAny,
+        start: Option<UnixNanos>,
+        end: Option<UnixNanos>,
         limit: Option<usize>,
     ) -> Result<Vec<FundingRateUpdate>> {
         let instrument_id = instrument.id();
@@ -4372,12 +4396,14 @@ impl HyperliquidHttpClient {
         if let (Some(start), Some(end)) = (start, end)
             && start >= end
         {
+            let start = start.to_datetime_utc();
+            let end = end.to_datetime_utc();
             return Err(Error::bad_request(format!(
                 "invalid funding request range: start={start}, end={end}",
             )));
         }
 
-        let now = jiff::Timestamp::now();
+        let now = UnixNanos::from(jiff::Timestamp::now());
         let end = end.unwrap_or(now).min(now);
 
         if let Some(start) = start
@@ -4388,8 +4414,10 @@ impl HyperliquidHttpClient {
 
         let requested_limit = limit.filter(|n| *n > 0);
         let target_limit = requested_limit.unwrap_or(DEFAULT_FUNDING_RATES_LIMIT);
-        let start_was_unspecified = start.is_none();
-        let end_ms = end.as_millisecond().max(0) as u64;
+        let forward_limit = requested_limit
+            .filter(|_| start.is_some())
+            .unwrap_or(usize::MAX);
+        let end_ms = end.as_millis();
 
         let start_ms = start.map_or_else(
             || {
@@ -4397,13 +4425,12 @@ impl HyperliquidHttpClient {
                 // Hyperliquid funding interval is 1h
                 end_ms.saturating_sub((60 * 60 * 1_000_u64).saturating_mul(lookback_rows))
             },
-            |dt| dt.as_millisecond().max(0) as u64,
+            |start| start.as_u64().div_ceil(NANOSECONDS_IN_MILLISECOND),
         );
 
         let mut funding_rates = Vec::new();
         let mut cursor_ms = start_ms;
-
-        'pages: while cursor_ms <= end_ms {
+        while cursor_ms <= end_ms {
             let entries = self
                 .info_funding_history(coin.as_str(), cursor_ms, Some(end_ms))
                 .await?;
@@ -4417,24 +4444,13 @@ impl HyperliquidHttpClient {
                 .map(|entry| funding_entry_to_update(entry, instrument_id))
                 .collect();
             page.sort_by_key(|rate| rate.ts_event);
+            page.dedup_by_key(|rate| rate.ts_event);
+            let remaining = forward_limit - funding_rates.len();
+            funding_rates.extend(page.into_iter().take(remaining));
 
-            for update in page {
-                if funding_rates
-                    .last()
-                    .is_some_and(|last: &FundingRateUpdate| last.ts_event == update.ts_event)
-                {
-                    continue;
-                }
-                funding_rates.push(update);
-
-                if !start_was_unspecified
-                    && requested_limit.is_some_and(|limit| funding_rates.len() >= limit)
-                {
-                    break 'pages;
-                }
-            }
-
-            if entries.len() < HYPERLIQUID_FUNDING_HISTORY_MAX_LIMIT {
+            if funding_rates.len() == forward_limit
+                || entries.len() < HYPERLIQUID_FUNDING_HISTORY_MAX_LIMIT
+            {
                 break;
             }
 
@@ -4446,7 +4462,7 @@ impl HyperliquidHttpClient {
             cursor_ms = next_cursor_ms;
         }
 
-        if start_was_unspecified && funding_rates.len() > target_limit {
+        if start.is_none() && funding_rates.len() > target_limit {
             funding_rates = funding_rates.split_off(funding_rates.len() - target_limit);
         }
 

@@ -58,12 +58,16 @@
 //! Hyperliquid uses **mark price** for all trigger evaluations (TP/SL orders).
 
 use anyhow::Context;
+use jiff::Timestamp;
 pub use nautilus_core::serialization::{
     deserialize_decimal_from_str, deserialize_optional_decimal_from_str,
     deserialize_vec_decimal_from_str, serialize_decimal_as_str, serialize_optional_decimal_as_str,
     serialize_vec_decimal_as_str,
 };
-use nautilus_core::{UnixNanos, datetime::NANOSECONDS_IN_MILLISECOND};
+use nautilus_core::{
+    UnixNanos,
+    datetime::{NANOSECONDS_IN_MILLISECOND, try_datetime_to_unix_nanos},
+};
 use nautilus_model::{
     data::{bar::BarType, quote::QuoteTick},
     enums::{
@@ -337,6 +341,21 @@ pub fn millis_to_nanos(millis: u64) -> anyhow::Result<UnixNanos> {
         .checked_mul(NANOSECONDS_IN_MILLISECOND)
         .map(UnixNanos::from)
         .with_context(|| format!("milliseconds {millis} is out of range for `u64` nanoseconds"))
+}
+
+pub(crate) fn history_bounds_to_nanos(
+    start: Option<Timestamp>,
+    end: Option<Timestamp>,
+) -> anyhow::Result<(Option<UnixNanos>, Option<UnixNanos>)> {
+    let start = start
+        .map(try_datetime_to_unix_nanos)
+        .transpose()
+        .context("Invalid history start")?;
+    let end = end
+        .map(try_datetime_to_unix_nanos)
+        .transpose()
+        .context("Invalid history end")?;
+    Ok((start, end))
 }
 
 /// Parses an outcome (HIP-4) spot coin or token symbol into an asset ID.

@@ -283,16 +283,18 @@ impl HyperliquidHttpClient {
 
     /// Requests the recent public trade snapshot for an instrument.
     ///
-    /// Filters the bounded `recentTrades` snapshot to the requested window and
-    /// returns the trades in ascending event time. A positive `limit` keeps the
+    /// Filters the bounded `recentTrades` snapshot to the inclusive request window
+    /// and returns the trades in ascending event time. A positive `limit` keeps the
     /// newest matching trades. A zero or omitted `limit` keeps all matching trades.
     ///
     /// Returns no trades if `recentTrades` responds with HTTP 422.
     ///
     /// # Errors
     ///
-    /// Returns an error if the instrument cannot be resolved or `recentTrades`
-    /// fails with an error other than HTTP 422.
+    /// Returns an error if:
+    /// - The instrument cannot be resolved.
+    /// - A supplied bound cannot be expressed in unsigned 64-bit UNIX nanoseconds.
+    /// - `recentTrades` fails with an error other than HTTP 422.
     #[pyo3(name = "request_public_trades", signature = (instrument_id, start=None, end=None, limit=None))]
     #[gen_stub(override_return_type(type_repr = "typing.Any", imports = ("typing",)))]
     fn py_request_public_trades<'py>(
@@ -322,10 +324,10 @@ impl HyperliquidHttpClient {
         })
     }
 
-    /// Request historical bars for an instrument.
+    /// Returns completed historical bars for an instrument.
     ///
-    /// Fetches candle data from the Hyperliquid API and converts it to Nautilus bars.
-    /// Incomplete bars (where `end_timestamp` >= current time) are filtered out.
+    /// The inclusive bounds apply to the exact close (`ts_init`), one millisecond
+    /// after Hyperliquid's inclusive candle end. The bar's `ts_event` labels the open.
     ///
     /// # Errors
     ///
@@ -333,6 +335,7 @@ impl HyperliquidHttpClient {
     /// - The instrument is not found in cache.
     /// - The aggregation source differs from `EXTERNAL` or the price type differs from `LAST`.
     /// - The bar interval is unsupported by Hyperliquid.
+    /// - A supplied bound cannot be expressed in unsigned 64-bit UNIX nanoseconds.
     /// - The API request fails.
     /// - Parsing fails.
     ///

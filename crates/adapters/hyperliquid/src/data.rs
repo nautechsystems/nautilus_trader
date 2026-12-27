@@ -24,7 +24,6 @@ use std::{
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
-use jiff::Timestamp;
 use nautilus_common::{
     cache::InstrumentLookupError,
     clients::{DataClient, execute_bar_subscriptions, execute_instrument_subscriptions},
@@ -76,7 +75,7 @@ use crate::{
     common::{
         consts::HYPERLIQUID_VENUE,
         credential::{Secrets, credential_env_vars},
-        parse::{bar_type_to_interval, millis_to_nanos},
+        parse::{bar_type_to_interval, history_bounds_to_nanos, millis_to_nanos},
         status::InstrumentStatusState,
     },
     config::{HyperliquidBookFeed, HyperliquidDataClientConfig},
@@ -1655,17 +1654,28 @@ impl DataClient for HyperliquidDataClient {
         let http = self.http_client.clone();
         let start = request.start;
         let end = request.end;
-        let limit = request.limit.map(|n| n.get() as u32);
+        let limit = request.limit.map(|n| n.get());
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
         let params = request.params;
         let clock = self.clock;
-        let start_nanos = datetime_to_unix_nanos(start);
-        let end_nanos = datetime_to_unix_nanos(end);
         let instruments = Arc::clone(&self.instruments);
-
         self.spawn_request("bar request", request_id, async move {
-            let bars = request_bars_from_http(http, bar_type, start, end, limit, instruments)
+            let instrument = instruments
+                .get_cloned(&bar_type.instrument_id())
+                .context("instrument not found in cache")
+                .context("bar request failed")?;
+            let interval = bar_type_to_interval(&bar_type).context("bar request failed")?;
+            let (start_nanos, end_nanos) = history_bounds_to_nanos(start, end)?;
+            let bars = http
+                .collect_bars(
+                    &instrument,
+                    bar_type,
+                    interval,
+                    start_nanos,
+                    end_nanos,
+                    limit,
+                )
                 .await
                 .context("bar request failed")?;
 
@@ -1700,10 +1710,9 @@ impl DataClient for HyperliquidDataClient {
         let params = request.params;
         let clock = self.clock;
         let limit = request.limit.map(|n| n.get());
-        let start_nanos = datetime_to_unix_nanos(request.start);
-        let end_nanos = datetime_to_unix_nanos(request.end);
 
         self.spawn_request("trade request", request_id, async move {
+            let (start_nanos, end_nanos) = history_bounds_to_nanos(request.start, request.end)?;
             let raw_trades = http
                 .info_recent_trades(&coin)
                 .await
@@ -1760,16 +1769,15 @@ impl DataClient for HyperliquidDataClient {
         let limit = request.limit.map(|limit| limit.get());
         let start = request.start;
         let end = request.end;
-        let start_nanos = datetime_to_unix_nanos(start);
-        let end_nanos = datetime_to_unix_nanos(end);
         let venue = self.venue();
 
         self.spawn_request("public trade request", request_id, async move {
             let instrument = instruments
                 .get_cloned(&instrument_id)
                 .ok_or_else(|| InstrumentLookupError::not_found(instrument_id))?;
+            let (start_nanos, end_nanos) = history_bounds_to_nanos(start, end)?;
             let trades = http
-                .collect_public_trades(&instrument, start, end, limit)
+                .collect_public_trades(&instrument, start_nanos, end_nanos, limit)
                 .await
                 .with_context(|| format!("public trades request failed for {instrument_id}"))?;
             let data: Vec<CustomData> = trades
@@ -1812,14 +1820,11 @@ impl DataClient for HyperliquidDataClient {
         let params = request.params;
         let clock = self.clock;
         let limit = request.limit.map(|n| n.get());
-        let start_dt = request.start;
-        let end_dt = request.end;
-        let start_nanos = datetime_to_unix_nanos(start_dt);
-        let end_nanos = datetime_to_unix_nanos(end_dt);
 
         self.spawn_request("funding rate request", request_id, async move {
+            let (start_nanos, end_nanos) = history_bounds_to_nanos(request.start, request.end)?;
             let funding_rates = http
-                .request_funding_rates(&instrument, start_dt, end_dt, limit)
+                .collect_funding_rates(&instrument, start_nanos, end_nanos, limit)
                 .await
                 .with_context(|| format!("funding rates request failed for {instrument_id}"))?;
 
@@ -2731,67 +2736,6 @@ pub(crate) fn candle_to_bar(
     Ok(Bar::new(
         bar_type, open, high, low, close, volume, ts_event, ts_init,
     ))
-}
-
-/// Request bars from HTTP API.
-async fn request_bars_from_http(
-    http_client: HyperliquidHttpClient,
-    bar_type: BarType,
-    start: Option<Timestamp>,
-    end: Option<Timestamp>,
-    limit: Option<u32>,
-    instruments: Arc<AtomicMap<InstrumentId, InstrumentAny>>,
-) -> anyhow::Result<Vec<Bar>> {
-    // Get instrument details for precision
-    let instrument_id = bar_type.instrument_id();
-    let instrument = instruments
-        .load()
-        .get(&instrument_id)
-        .cloned()
-        .context("instrument not found in cache")?;
-
-    let price_precision = instrument.price_precision();
-    let size_precision = instrument.size_precision();
-    let raw_symbol = instrument.raw_symbol();
-    let coin = raw_symbol.as_str();
-
-    let interval = bar_type_to_interval(&bar_type)?;
-
-    // Hyperliquid uses millisecond timestamps
-    let now = Timestamp::now();
-    let end_time = end.unwrap_or(now).as_millisecond() as u64;
-    let start_time = start.map_or_else(
-        || interval.default_start_time_ms(end_time),
-        |start| start.as_millisecond() as u64,
-    );
-
-    let candles = http_client
-        .info_candle_snapshot(coin, interval, start_time, end_time)
-        .await
-        .context("failed to fetch candle snapshot from Hyperliquid")?;
-
-    let now_ms = now.as_millisecond() as u64;
-    let mut bars: Vec<Bar> = candles
-        .iter()
-        .filter(|candle| candle.end_timestamp < now_ms)
-        .filter_map(|candle| {
-            candle_to_bar(candle, bar_type, price_precision, size_precision)
-                .map_err(|e| {
-                    log::warn!("Failed to convert candle to bar: {e}");
-                    e
-                })
-                .ok()
-        })
-        .collect();
-
-    if let Some(limit) = limit
-        && bars.len() > limit as usize
-    {
-        bars = bars.into_iter().take(limit as usize).collect();
-    }
-
-    log::debug!("Fetched {} bars for {}", bars.len(), bar_type);
-    Ok(bars)
 }
 
 #[cfg(test)]

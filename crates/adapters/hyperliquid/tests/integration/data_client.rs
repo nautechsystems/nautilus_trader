@@ -5099,11 +5099,13 @@ async fn test_data_client_request_book_snapshot_with_depth() {
 }
 
 #[rstest]
-#[case::trades(None, &["300001", "300002", "300003"])]
-#[case::empty(Some((StatusCode::OK, json!([]))), &[])]
+#[case::trades(None, None, &["300001", "300002", "300003"])]
+#[case::empty(Some((StatusCode::OK, json!([]))), None, &[])]
+#[case::epoch(None, Some(Timestamp::UNIX_EPOCH), &[])]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_data_client_request_trades(
     #[case] recent_trades_response: Option<(StatusCode, Value)>,
+    #[case] end: Option<Timestamp>,
     #[case] expected_ids: &[&str],
 ) {
     let state = TestServerState {
@@ -5127,7 +5129,7 @@ async fn test_data_client_request_trades(
     let cmd = RequestTrades::new(
         instrument_id,
         None,
-        None,
+        end,
         None,
         Some(*HYPERLIQUID_CLIENT_ID),
         request_id,
@@ -5150,6 +5152,7 @@ async fn test_data_client_request_trades(
     assert_eq!(response.correlation_id, request_id);
     assert_eq!(response.client_id, *HYPERLIQUID_CLIENT_ID);
     assert_eq!(response.instrument_ids, [instrument_id]);
+    assert_eq!(response.end, end.map(UnixNanos::from));
     assert_eq!(
         response
             .data
@@ -5185,11 +5188,13 @@ async fn test_data_client_request_bars_filters_unfinished_candle() {
     drain_initial_events(&mut rx).await;
 
     let bar_type = BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL");
+    let limit = NonZeroUsize::new(usize::try_from(4_294_967_296_u64).unwrap_or(usize::MAX));
+
     let request = RequestBars::new(
         bar_type,
         None,
         None,
-        None,
+        limit,
         Some(*HYPERLIQUID_CLIENT_ID),
         UUID4::new(),
         UnixNanos::default(),
@@ -5283,7 +5288,7 @@ const MONTHLY_CANDLE_FIXTURE: &str = "http_candle_snapshot_btc_monthly.json";
     None,
     BAR_WINDOW_END_MS,
     1_135_200_000_000,
-    Some("http_candle_snapshot_btc_weekly.json")
+    Some(("http_candle_snapshot_btc_weekly.json", 0))
 )]
 #[case::monthly(
     "1-MONTH",
@@ -5291,24 +5296,25 @@ const MONTHLY_CANDLE_FIXTURE: &str = "http_candle_snapshot_btc_monthly.json";
     None,
     3_000_000_000_000,
     408_000_000_000,
-    Some(MONTHLY_CANDLE_FIXTURE)
+    Some((MONTHLY_CANDLE_FIXTURE, 0))
 )]
 #[case::weekly_saturation("1-WEEK", "1w", None, 600_000_000_000, 0, None)]
+#[case::epoch("1-WEEK", "1w", Some(0), 0, 0, None)]
 #[case::monthly_saturation(
     "1-MONTH",
     "1M",
     None,
     BAR_WINDOW_END_MS,
     0,
-    Some(MONTHLY_CANDLE_FIXTURE)
+    Some((MONTHLY_CANDLE_FIXTURE, 0))
 )]
 #[case::explicit_bounds(
     "1-MONTH",
     "1M",
-    Some(1_690_000_000_000),
+    Some(1_731_456_000_000),
     BAR_WINDOW_END_MS,
-    1_690_000_000_000,
-    Some(MONTHLY_CANDLE_FIXTURE)
+    1_731_455_999_999,
+    Some((MONTHLY_CANDLE_FIXTURE, 1))
 )]
 #[case::three_day(
     "3-DAY",
@@ -5316,7 +5322,7 @@ const MONTHLY_CANDLE_FIXTURE: &str = "http_candle_snapshot_btc_monthly.json";
     None,
     BAR_WINDOW_END_MS,
     1_480_800_000_000,
-    Some("http_candle_snapshot_btc_three_day.json")
+    Some(("http_candle_snapshot_btc_three_day.json", 0))
 )]
 #[tokio::test]
 async fn test_data_client_request_bars_interval_window(
@@ -5325,15 +5331,15 @@ async fn test_data_client_request_bars_interval_window(
     #[case] start_ms: Option<i64>,
     #[case] end_ms: i64,
     #[case] expected_start_ms: u64,
-    #[case] fixture: Option<&str>,
+    #[case] fixture: Option<(&str, usize)>,
 ) {
     let bar_type =
         BarType::from(format!("BTC-USD-PERP.HYPERLIQUID-{resolution}-LAST-EXTERNAL").as_str());
-    let candles = fixture.map_or_else(|| json!([]), load_json);
-    let expected = fixture.map(|_| {
-        let [row, _, _] = candles.as_array().unwrap().as_slice() else {
-            panic!("Expected three completed candles for the limit check");
-        };
+    let candles = fixture.map_or_else(|| json!([]), |(name, _)| load_json(name));
+    let expected = fixture.map(|(_, index)| {
+        let rows = candles.as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        let row = &rows[index];
 
         let open = Price::from(row["o"].as_str().unwrap());
         let high = Price::from(row["h"].as_str().unwrap());
@@ -5424,6 +5430,8 @@ enum SpawnedRequest {
 fn submit_spawned_request(
     client: &HyperliquidDataClient,
     kind: SpawnedRequest,
+    start: Option<Timestamp>,
+    end: Option<Timestamp>,
 ) -> anyhow::Result<UUID4> {
     let instrument_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
     let request_id = UUID4::new();
@@ -5433,8 +5441,8 @@ fn submit_spawned_request(
     match kind {
         SpawnedRequest::Bars => client.request_bars(RequestBars::new(
             BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL"),
-            None,
-            None,
+            start,
+            end,
             None,
             client_id,
             request_id,
@@ -5443,8 +5451,8 @@ fn submit_spawned_request(
         )),
         SpawnedRequest::Trades => client.request_trades(RequestTrades::new(
             instrument_id,
-            None,
-            None,
+            start,
+            end,
             None,
             client_id,
             request_id,
@@ -5454,8 +5462,8 @@ fn submit_spawned_request(
         SpawnedRequest::PublicTrades => client.request_data(RequestCustomData::new(
             *HYPERLIQUID_CLIENT_ID,
             public_trade_data_type(instrument_id),
-            None,
-            None,
+            start,
+            end,
             None,
             request_id,
             ts_init,
@@ -5463,8 +5471,8 @@ fn submit_spawned_request(
         )),
         SpawnedRequest::FundingRates => client.request_funding_rates(RequestFundingRates::new(
             instrument_id,
-            None,
-            None,
+            start,
+            end,
             None,
             client_id,
             request_id,
@@ -5502,7 +5510,7 @@ async fn test_data_client_request_failure_completes_request(#[case] kind: Spawne
     drain_initial_events(&mut rx).await;
 
     *state.reject_info_requests.lock().await = true;
-    let id = submit_spawned_request(&client, kind).unwrap();
+    let id = submit_spawned_request(&client, kind, None, None).unwrap();
     let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
         .expect("failed request must complete")
@@ -5520,9 +5528,61 @@ async fn test_data_client_request_failure_completes_request(#[case] kind: Spawne
 
     client.disconnect().await.unwrap();
     let before = *state.info_request_count.lock().await;
-    assert!(submit_spawned_request(&client, kind).is_err());
+    assert!(submit_spawned_request(&client, kind, None, None).is_err());
     assert_eq!(*state.info_request_count.lock().await, before);
     assert!(rx.try_recv().is_err());
+}
+
+#[rstest]
+#[case::bars(SpawnedRequest::Bars)]
+#[case::trades(SpawnedRequest::Trades)]
+#[case::public_trades(SpawnedRequest::PublicTrades)]
+#[case::funding_rates(SpawnedRequest::FundingRates)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_data_client_history_rejects_unrepresentable_bounds(#[case] kind: SpawnedRequest) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    set_data_event_sender(tx);
+    let config = create_data_client_config(addr);
+    let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+    drain_initial_events(&mut rx).await;
+    let request_count = *state.info_request_count.lock().await;
+
+    let invalid_bounds = [
+        (-1, "DateTime timestamp cannot be negative: -1"),
+        (
+            i128::from(u64::MAX) + 1,
+            "DateTime timestamp out of range for UnixNanos: 18446744073709551616",
+        ),
+    ];
+
+    for (nanos, detail) in invalid_bounds {
+        let invalid = Timestamp::from_nanosecond(nanos).unwrap();
+        for (start, end, bound) in [(Some(invalid), None, "start"), (None, Some(invalid), "end")] {
+            let request_id = submit_spawned_request(&client, kind, start, end).unwrap();
+            let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("invalid history request must complete")
+                .unwrap();
+
+            let DataEvent::RequestFailed(failure) = event else {
+                panic!("Expected invalid history request to fail, was {event:?}");
+            };
+
+            assert_eq!(failure.request_id, request_id);
+            assert_eq!(failure.reason, format!("Invalid history {bound}: {detail}"));
+            assert!(failure.response.is_none());
+        }
+    }
+
+    client.disconnect().await.unwrap();
+    assert_eq!(*state.info_request_count.lock().await, request_count);
+    assert_eq!(
+        rx.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
 }
 
 const SEEDED_BAR_TYPE: &str = "BTC-USD-PERP.HYPERLIQUID-1-TICK-LAST-INTERNAL";
@@ -5699,11 +5759,13 @@ async fn test_data_client_request_unsupported_custom_data() {
 }
 
 #[rstest]
-#[case::trades(None, &["300001", "300002", "300003"])]
-#[case::empty(Some((StatusCode::OK, json!([]))), &[])]
+#[case::trades(None, None, &["300001", "300002", "300003"])]
+#[case::empty(Some((StatusCode::OK, json!([]))), None, &[])]
+#[case::epoch(None, Some(Timestamp::UNIX_EPOCH), &[])]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_data_client_request_public_trades(
     #[case] recent_trades_response: Option<(StatusCode, Value)>,
+    #[case] end: Option<Timestamp>,
     #[case] expected_ids: &[&str],
 ) {
     let state = TestServerState {
@@ -5737,7 +5799,7 @@ async fn test_data_client_request_public_trades(
             *HYPERLIQUID_CLIENT_ID,
             data_type.clone(),
             None,
-            None,
+            end,
             None,
             request_id,
             UnixNanos::default(),
@@ -5765,6 +5827,7 @@ async fn test_data_client_request_public_trades(
     assert_eq!(response.correlation_id, request_id);
     assert_eq!(response.client_id, *HYPERLIQUID_CLIENT_ID);
     assert_eq!(response.venue, Some(*HYPERLIQUID_VENUE));
+    assert_eq!(response.end, end.map(UnixNanos::from));
     assert_eq!(data_type.identifier(), None);
     assert_eq!(response.data_type.type_name(), data_type.type_name());
     assert_eq!(response.data_type.metadata(), data_type.metadata());
@@ -6035,7 +6098,7 @@ async fn test_data_client_request_trades_endpoint_unavailable(
 
     drain_initial_events(&mut rx).await;
 
-    let request_id = submit_spawned_request(&client, kind).unwrap();
+    let request_id = submit_spawned_request(&client, kind, None, None).unwrap();
     let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
         .expect("timeout waiting for request completion")
@@ -6177,12 +6240,15 @@ async fn test_request_funding_rates_non_perp_bails() {
 }
 
 #[rstest]
+#[case::all(0, None, &[(1_769_908_800_000, "0.0000125"), (1_769_912_400_000, "-0.0000081"), (1_769_916_000_000, "0.0000033")])]
+#[case::exact(0, Some(1), &[(1_769_908_800_000, "0.0000125")])]
+#[case::fractional(1, Some(1), &[(1_769_912_400_000, "-0.0000081")])]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_request_funding_rates_emits_data_response_from_mock() {
-    // End-to-end: mock serves the on-disk `http_funding_history.json` fixture
-    // (3 entries for BTC), the exec path parses it, and emits
-    // `DataResponse::FundingRates` with 3 `FundingRateUpdate`s back on the
-    // data event channel.
+async fn test_request_funding_rates_emits_data_response_from_mock(
+    #[case] start_offset_ns: i128,
+    #[case] limit: Option<usize>,
+    #[case] expected: &[(u64, &str)],
+) {
     let state = TestServerState::default();
     let addr = start_mock_server(state).await;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
@@ -6192,19 +6258,20 @@ async fn test_request_funding_rates_emits_data_response_from_mock() {
     let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
     client.connect().await.unwrap();
 
-    // Drain instrument events emitted on connect.
-    while rx.try_recv().is_ok() {}
+    drain_initial_events(&mut rx).await;
 
     let perp_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
-    let start = jiff::Timestamp::from_millisecond(1_769_908_800_000).unwrap();
-    let end = jiff::Timestamp::from_millisecond(1_769_920_000_000).unwrap();
+    let start = Timestamp::from_nanosecond(1_769_908_800_000_000_000 + start_offset_ns).unwrap();
+    let end = Timestamp::from_millisecond(1_769_920_000_000).unwrap();
+    let request_id = UUID4::new();
+
     let cmd = RequestFundingRates::new(
         perp_id,
         Some(start),
         Some(end),
-        None,
+        limit.and_then(NonZeroUsize::new),
         Some(*HYPERLIQUID_CLIENT_ID),
-        UUID4::new(),
+        request_id,
         UnixNanos::default(),
         None,
     );
@@ -6215,25 +6282,28 @@ async fn test_request_funding_rates_emits_data_response_from_mock() {
         .expect("timeout waiting for funding rates response")
         .expect("channel closed");
 
-    match event {
-        DataEvent::Response(DataResponse::FundingRates(response)) => {
-            assert_eq!(response.instrument_id, perp_id);
-            assert_eq!(response.data.len(), 3, "fixture carries three entries");
-
-            let rates: Vec<_> = response.data.iter().map(|u| u.rate.to_string()).collect();
-            assert!(rates.iter().any(|i: &String| i == "0.0000125"));
-            assert!(rates.iter().any(|i: &String| i == "-0.0000081"));
-            assert!(rates.iter().any(|i: &String| i == "0.0000033"));
-
-            for update in response.data.iter() {
-                assert_eq!(update.interval, Some(60), "Hyperliquid funds hourly");
-                assert!(update.next_funding_ns.is_none());
-            }
-        }
-        other => panic!("expected FundingRates response, was: {other:?}"),
-    }
-
     client.disconnect().await.unwrap();
+
+    let DataEvent::Response(DataResponse::FundingRates(response)) = event else {
+        panic!("Expected FundingRates response, was: {event:?}");
+    };
+
+    assert_eq!(response.correlation_id, request_id);
+    assert_eq!(response.client_id, *HYPERLIQUID_CLIENT_ID);
+    assert_eq!(response.instrument_id, perp_id);
+    assert_eq!(response.start, Some(UnixNanos::from(start)));
+    assert_eq!(response.end, Some(UnixNanos::from(end)));
+    assert_eq!(response.data.len(), expected.len());
+
+    for (update, &(time_ms, rate)) in response.data.iter().zip(expected) {
+        let time = UnixNanos::from_millis(time_ms);
+        assert_eq!(update.instrument_id, perp_id);
+        assert_eq!(update.rate.to_string(), rate);
+        assert_eq!(update.interval, Some(60));
+        assert_eq!(update.next_funding_ns, None);
+        assert_eq!(update.ts_event, time);
+        assert_eq!(update.ts_init, time);
+    }
 }
 
 // Reconnect must install a fresh `CancellationToken` so the new

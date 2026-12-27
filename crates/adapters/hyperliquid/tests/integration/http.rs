@@ -56,7 +56,7 @@ use nautilus_hyperliquid::{
 };
 use nautilus_model::{
     accounts::{Account, MarginAccount},
-    data::{Bar, BarType},
+    data::{Bar, BarType, FundingRateUpdate},
     enums::{OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
     identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
@@ -67,6 +67,7 @@ use nautilus_network::http::{HttpClient, Method};
 #[cfg(feature = "python")]
 use pyo3::{prelude::*, types::PyDict};
 use rstest::rstest;
+use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 
@@ -316,6 +317,7 @@ async fn handle_info(State(state): State<TestServerState>, body: axum::body::Byt
                 .collect();
             Json(json!(rows)).into_response()
         }
+        "recentTrades" => Json(load_json("http_recent_trades_btc.json")).into_response(),
         "candleSnapshot" => Json(load_json("http_candle_snapshot_btc_minute.json")).into_response(),
         _ => (
             StatusCode::BAD_REQUEST,
@@ -642,6 +644,78 @@ async fn test_request_spot_balances_emits_one_per_non_zero_token() {
 
 #[rstest]
 #[tokio::test]
+async fn test_request_public_trades_preserves_epoch_end() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let client = create_domain_client(&addr);
+    cache_btc_instrument(&client);
+    let instrument_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+
+    let trades = client
+        .request_public_trades(
+            instrument_id,
+            None,
+            Some(jiff::Timestamp::UNIX_EPOCH),
+            Some(1),
+        )
+        .await
+        .unwrap();
+
+    assert!(trades.is_empty());
+    assert_eq!(*state.request_count.lock().await, 1);
+}
+
+#[rstest]
+#[case::negative(-1, "DateTime timestamp cannot be negative: -1")]
+#[case::overflow(i128::from(u64::MAX) + 1, "DateTime timestamp out of range for UnixNanos: 18446744073709551616")]
+#[tokio::test]
+async fn test_history_rejects_unrepresentable_bounds_before_http(
+    #[case] nanos: i128,
+    #[case] detail: &str,
+) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let client = create_domain_client(&addr);
+    let instrument = btc_perp_instrument();
+    let instrument_id = InstrumentId::from("20-YES-OUTCOME.HYPERLIQUID");
+    let symbol = instrument_id.symbol.as_str();
+    let bar_type = BarType::from(format!("{instrument_id}-1-MINUTE-LAST-EXTERNAL").as_str());
+    let invalid = jiff::Timestamp::from_nanosecond(nanos).unwrap();
+    for (start, end, bound) in [(Some(invalid), None, "start"), (None, Some(invalid), "end")] {
+        let errors = [
+            client
+                .request_public_trades(instrument_id, start, end, None)
+                .await
+                .unwrap_err(),
+            client
+                .request_bars(bar_type, start, end, None)
+                .await
+                .unwrap_err(),
+            client
+                .request_funding_rates(&instrument, start, end, None)
+                .await
+                .unwrap_err(),
+        ];
+
+        for error in errors {
+            assert!(
+                matches!(
+                    error,
+                    Error::BadRequest(ref message)
+                        if message == &format!("Invalid history {bound}: {detail}")
+                ),
+                "{error:?}"
+            );
+        }
+    }
+
+    assert_eq!(client.get_asset_index(symbol), None);
+    assert_eq!(client.get_price_precision(symbol), None);
+    assert_eq!(*state.request_count.lock().await, 0);
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_request_bars_defaults_start_from_fixed_end() {
     let state = TestServerState::default();
     let addr = start_mock_server(state.clone()).await;
@@ -679,6 +753,58 @@ async fn test_request_bars_defaults_start_from_fixed_end() {
             UnixNanos::from_millis(1_798_286_760_000),
         )]
     );
+}
+
+const CAPTURED_BAR_OPEN_MS: u64 = 1_798_286_700_000;
+const CAPTURED_BAR_CLOSE_MS: u64 = 1_798_286_760_000;
+const CAPTURED_BAR_OPEN_NS: i128 = 1_798_286_700_000_000_000;
+const CAPTURED_BAR_CLOSE_NS: i128 = 1_798_286_760_000_000_000;
+
+#[rstest]
+#[case::before_close(CAPTURED_BAR_OPEN_NS, CAPTURED_BAR_CLOSE_NS - 1, CAPTURED_BAR_OPEN_MS - 1, false)]
+#[case::at_close(CAPTURED_BAR_CLOSE_NS, CAPTURED_BAR_CLOSE_NS, CAPTURED_BAR_CLOSE_MS - 1, true)]
+#[case::after_close(CAPTURED_BAR_CLOSE_NS + 1, CAPTURED_BAR_CLOSE_NS + 1, CAPTURED_BAR_CLOSE_MS, false)]
+#[case::epoch(0, 0, 0, false)]
+#[tokio::test]
+async fn test_request_bars_filters_by_exact_close(
+    #[case] start_ns: i128,
+    #[case] end_ns: i128,
+    #[case] expected_wire_start: u64,
+    #[case] includes_bar: bool,
+) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let client = create_domain_client(&addr);
+    cache_btc_instrument(&client);
+    let bar_type = BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL");
+    let start = jiff::Timestamp::from_nanosecond(start_ns).unwrap();
+    let end = jiff::Timestamp::from_nanosecond(end_ns).unwrap();
+
+    let bars = client
+        .request_bars(bar_type, Some(start), Some(end), Some(1))
+        .await
+        .unwrap();
+
+    let expected: Vec<_> = includes_bar
+        .then(|| {
+            Bar::new(
+                bar_type,
+                Price::from("49305.0"),
+                Price::from("49309.0"),
+                Price::from("49294.0"),
+                Price::from("49309.0"),
+                Quantity::from("0.02651"),
+                UnixNanos::from_millis(CAPTURED_BAR_OPEN_MS),
+                UnixNanos::from_millis(CAPTURED_BAR_CLOSE_MS),
+            )
+        })
+        .into_iter()
+        .collect();
+
+    assert_eq!(bars, expected);
+    let body = state.last_request_body.lock().await.clone().unwrap();
+    assert_eq!(body["req"]["startTime"], expected_wire_start);
+    assert_eq!(body["req"]["endTime"], end.as_millisecond());
 }
 
 #[rstest]
@@ -861,7 +987,9 @@ async fn test_request_funding_rates_paginates_range(
 #[tokio::test]
 async fn test_request_funding_rates_with_start_stops_at_limit() {
     let state = TestServerState::default();
-    *state.funding_history_rows.lock().await = hourly_funding_rows(1_100);
+    let mut rows = hourly_funding_rows(1_100);
+    rows.insert(1, funding_row(FUNDING_BASE_MS + 7, "-0.0000001"));
+    *state.funding_history_rows.lock().await = rows;
     let addr = start_mock_server(state.clone()).await;
     let client = create_domain_client(&addr);
 
@@ -878,6 +1006,7 @@ async fn test_request_funding_rates_with_start_stops_at_limit() {
     // The limit is reached on the first page, so no further pages are fetched
     assert_eq!(state.funding_history_calls.load(Ordering::Relaxed), 1);
     assert_eq!(funding_rates.len(), 2);
+    assert_eq!(funding_rates[0].rate, dec!(0.0000125));
     assert_eq!(
         funding_rates[0].ts_event.as_u64(),
         (FUNDING_BASE_MS + 7) * 1_000_000
@@ -886,6 +1015,43 @@ async fn test_request_funding_rates_with_start_stops_at_limit() {
         funding_rates[1].ts_event.as_u64(),
         (FUNDING_BASE_MS + HOUR_MS + 7) * 1_000_000
     );
+}
+
+const FIRST_FUNDING_MS: u64 = 1_797_753_600_036;
+const SECOND_FUNDING_MS: u64 = 1_797_757_200_074;
+
+#[rstest]
+#[case::exact(0, FIRST_FUNDING_MS, dec!(-0.0001296153))]
+#[case::fractional(1, SECOND_FUNDING_MS, dec!(-0.0000312462))]
+#[tokio::test]
+async fn test_request_funding_rates_applies_exact_start_before_limit(
+    #[case] start_offset_ns: u64,
+    #[case] expected_ms: u64,
+    #[case] expected_rate: Decimal,
+) {
+    let state = TestServerState::default();
+    *state.funding_history_rows.lock().await = vec![
+        funding_row(FIRST_FUNDING_MS, "-0.0001296153"),
+        funding_row(SECOND_FUNDING_MS, "-0.0000312462"),
+    ];
+    let addr = start_mock_server(state.clone()).await;
+    let client = create_domain_client(&addr);
+    let instrument = btc_perp_instrument();
+    let start_ns = UnixNanos::from_millis(FIRST_FUNDING_MS).as_u64() + start_offset_ns;
+    let start = jiff::Timestamp::from_nanosecond(i128::from(start_ns)).unwrap();
+    let end = timestamp_ms(SECOND_FUNDING_MS);
+
+    let rates = client
+        .request_funding_rates(&instrument, Some(start), Some(end), Some(1))
+        .await
+        .unwrap();
+
+    let ts = UnixNanos::from_millis(expected_ms);
+    let expected = FundingRateUpdate::new(instrument.id(), expected_rate, Some(60), None, ts, ts);
+    assert_eq!(rates, [expected]);
+    assert_eq!(rates[0].ts_event, ts);
+    assert_eq!(rates[0].ts_init, ts);
+    assert_eq!(state.funding_history_calls.load(Ordering::Relaxed), 1);
 }
 
 #[rstest]

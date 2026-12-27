@@ -932,13 +932,20 @@ Mark prices, index prices, and funding rates apply to both standard and HIP-3 pe
 
 Historical quotes are unsupported.
 
+Trade, bar, and funding rate history requests apply inclusive time bounds before the row limit.
+The adapter rejects a supplied bound outside the range of unsigned 64-bit UNIX nanoseconds before
+querying Hyperliquid. When a funding rate request supplies both bounds, `start` must precede `end`.
+
+For completed historical bars, the bounds apply to the exact close (`ts_init`), one millisecond
+after Hyperliquid's inclusive candle end. The bar's `ts_event` labels the open.
+
 ### Historical trade requests
 
 The data client fetches the bounded, newest-first `recentTrades` snapshot for `RequestTrades` and for
 `RequestCustomData` with `HyperliquidPublicTrade`.
 
 - Both requests require the exact instrument ID in the data client's loaded instrument set.
-- The client returns matching trades in `[start, end]` in ascending event time. An optional `limit`
+- The client returns matching trades in ascending event time. An optional `limit`
   keeps up to that many of the most recent matches. If a request bound precedes the oldest trade in
   a nonempty snapshot, the client logs a warning and returns the available subset, which can be empty.
 
