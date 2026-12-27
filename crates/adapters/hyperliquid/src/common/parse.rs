@@ -441,9 +441,7 @@ pub fn outcome_token_from_nautilus_symbol(symbol: &str) -> Option<String> {
 /// symbols it is the leading segment before the first `-` (the base asset
 /// or sanitized base for HIP-3 perps). Returns `None` for an empty symbol.
 ///
-/// Used by `cache_instrument`, order-response report builders, and the bar
-/// lookup so all three derive the same alias and stay in sync as the symbol
-/// shape evolves.
+/// Used when caching instruments and building order response reports.
 #[must_use]
 pub fn cache_alias_for_symbol(symbol: &str) -> Option<String> {
     if let Some(token) = outcome_token_from_nautilus_symbol(symbol) {

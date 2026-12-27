@@ -124,6 +124,7 @@ use crate::{
 struct TestServerState {
     reject_info_requests: Arc<tokio::sync::Mutex<bool>>,
     serve_outcome_meta: bool,
+    spot_meta: Option<Value>,
     spot_meta_unavailable: Arc<tokio::sync::Mutex<bool>>,
     hip3_collateral_token: Arc<tokio::sync::Mutex<Option<u32>>>,
     info_request_count: Arc<tokio::sync::Mutex<usize>>,
@@ -146,6 +147,7 @@ struct TestServerState {
     // When set, `l2Book` frames carry a timestamp the adapter cannot convert
     invalid_l2_book: Arc<tokio::sync::Mutex<bool>>,
     recent_trades_response: Option<(StatusCode, Value)>,
+    recent_trades_requests: Arc<tokio::sync::Mutex<Vec<Value>>>,
     // When set, the standard perp dex lists `NEWCOIN` after its fixture assets to
     // emulate a market listed after the client connected.
     new_perp_listed: Arc<tokio::sync::Mutex<bool>>,
@@ -345,7 +347,7 @@ async fn handle_info(State(state): State<TestServerState>, body: axum::body::Byt
         "spotMeta" if *state.spot_meta_unavailable.lock().await => {
             axum::http::StatusCode::BAD_REQUEST.into_response()
         }
-        "spotMeta" => Json(spot_meta_fixture()).into_response(),
+        "spotMeta" => Json(state.spot_meta.unwrap_or_else(spot_meta_fixture)).into_response(),
         "spotMetaAndAssetCtxs" => Json(json!([spot_meta_fixture(), []])).into_response(),
         "outcomeMeta" if state.serve_outcome_meta => {
             Json(load_json("http_outcome_meta.json")).into_response()
@@ -356,6 +358,8 @@ async fn handle_info(State(state): State<TestServerState>, body: axum::body::Byt
             Json(book).into_response()
         }
         "recentTrades" => {
+            state.recent_trades_requests.lock().await.push(request_body);
+
             if let Some((status, body)) = state.recent_trades_response {
                 return (status, Json(body)).into_response();
             }
@@ -5688,6 +5692,206 @@ fn recent_trades_error_state(status: StatusCode) -> TestServerState {
         recent_trades_response: Some((status, json!({"error": "recentTrades unavailable"}))),
         ..TestServerState::default()
     }
+}
+
+fn spot_history_state() -> TestServerState {
+    let mut spot_meta = spot_meta_fixture();
+    spot_meta["tokens"].as_array_mut().unwrap().push(json!({
+        "name": "HYPE", "index": 150, "szDecimals": 2, "weiDecimals": 8,
+        "tokenId": "0x96", "isCanonical": true,
+    }));
+    spot_meta["universe"].as_array_mut().unwrap().extend([
+        json!({"name": "@107", "tokens": [150, 0], "index": 107, "isCanonical": true}),
+        json!({"name": "@232", "tokens": [150, 360], "index": 232, "isCanonical": false}),
+    ]);
+
+    TestServerState {
+        spot_meta: Some(spot_meta),
+        recent_trades_response: Some((
+            StatusCode::OK,
+            json!([{
+                "coin": "@232", "side": "B", "px": "19.123456", "sz": "1.25",
+                "hash": "0xhash", "time": 1_703_875_230_000_u64, "tid": 1234,
+                "users": ["0xbuyer", "0xseller"],
+            }]),
+        )),
+        candle_snapshot: Some(json!([{
+            "s": "@232", "i": "1m", "t": 1_703_875_200_000_u64, "T": 1_703_875_259_999_u64,
+            "o": "19.01", "h": "19.21", "l": "18.98", "c": "19.123456", "v": "2.75", "n": 2,
+        }])),
+        ..TestServerState::default()
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_http_spot_history_uses_exact_instrument() {
+    let state = spot_history_state();
+    let addr = start_mock_server(state.clone()).await;
+    let mut http = HyperliquidHttpClient::new(HyperliquidEnvironment::Testnet, 5, None).unwrap();
+    http.set_base_info_url(format!("http://{addr}/info"));
+    let instruments = http.request_instruments().await.unwrap();
+    assert!(
+        instruments.iter().any(|instrument| {
+            instrument.id() == InstrumentId::from("HYPE-USDC-SPOT.HYPERLIQUID")
+        })
+    );
+
+    for instrument in &instruments {
+        http.cache_instrument(instrument);
+    }
+
+    let instrument_id = InstrumentId::from("HYPE-USDH-SPOT.HYPERLIQUID");
+    let bar_type = BarType::from("HYPE-USDH-SPOT.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL");
+    let trades = http
+        .request_public_trades(instrument_id, None, None, None)
+        .await
+        .unwrap();
+    let bars = http.request_bars(bar_type, None, None, None).await.unwrap();
+
+    assert_eq!(
+        *state.recent_trades_requests.lock().await,
+        [json!({"type": "recentTrades", "coin": "@232"})],
+    );
+    let candles = state.candle_snapshot_requests.lock().await;
+    assert_eq!(candles.len(), 1);
+    assert_eq!(candles[0]["req"]["coin"], "@232");
+    assert_eq!(trades.len(), 1);
+    assert_eq!(trades[0].instrument_id, instrument_id);
+    assert_eq!(trades[0].price, Price::from("19.123456"));
+    assert_eq!(trades[0].trade_id, "1234");
+    assert_eq!(bars.len(), 1);
+    assert_eq!(bars[0].bar_type, bar_type);
+    assert_eq!(bars[0].close, Price::from("19.123456"));
+}
+
+#[rstest]
+#[case::missing("HYPE-EURC-SPOT.HYPERLIQUID")]
+#[case::wrong_venue("HYPE-USDH-SPOT.BYBIT")]
+#[case::noncanonical_outcome("020-YES-OUTCOME.HYPERLIQUID")]
+#[tokio::test]
+async fn test_http_history_rejects_unknown_instrument(#[case] id: &str) {
+    let state = spot_history_state();
+    let addr = start_mock_server(state.clone()).await;
+    let mut http = HyperliquidHttpClient::new(HyperliquidEnvironment::Testnet, 5, None).unwrap();
+    http.set_base_info_url(format!("http://{addr}/info"));
+    for instrument in http.request_instruments().await.unwrap() {
+        http.cache_instrument(&instrument);
+    }
+
+    let instrument_id = InstrumentId::from(id);
+    let bar_type: BarType = format!("{id}-1-MINUTE-LAST-EXTERNAL").parse().unwrap();
+    let trades = http
+        .request_public_trades(instrument_id, None, None, None)
+        .await;
+    let bars = http.request_bars(bar_type, None, None, None).await;
+
+    assert!(state.recent_trades_requests.lock().await.is_empty());
+    assert!(state.candle_snapshot_requests.lock().await.is_empty());
+    assert_eq!(http.get_asset_index("20-YES-OUTCOME"), None);
+    let expected = format!("instrument not found in cache: {instrument_id}");
+    assert!(matches!(trades, Err(Error::BadRequest(reason)) if reason == expected));
+    assert!(matches!(bars, Err(Error::BadRequest(reason)) if reason == expected));
+}
+
+#[rstest]
+#[case::matching("HYPE-USDH-SPOT.HYPERLIQUID", "HYPE-USDC-SPOT,HYPE-USDH-SPOT", true)]
+#[case::excluded("HYPE-USDH-SPOT.HYPERLIQUID", "HYPE-USDC-SPOT", false)]
+#[case::missing("HYPE-EURC-SPOT.HYPERLIQUID", "HYPE-USDC-SPOT,HYPE-USDH-SPOT", false)]
+#[case::wrong_venue("HYPE-USDH-SPOT.BYBIT", "HYPE-USDC-SPOT,HYPE-USDH-SPOT", false)]
+#[tokio::test]
+async fn test_data_client_public_trade_history_uses_loaded_scope(
+    #[case] id: &str,
+    #[case] symbols: &str,
+    #[case] in_scope: bool,
+) {
+    let state = spot_history_state();
+    let addr = start_mock_server(state.clone()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    set_data_event_sender(tx);
+    let mut config = create_data_client_config(addr);
+    let expected_symbols = symbols.split(',').collect::<Vec<_>>();
+    config.instrument_provider.filters =
+        serde_json::from_value(json!({"symbols": expected_symbols})).unwrap();
+    let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+    let mut loaded = Vec::new();
+
+    while let Ok(event) = rx.try_recv() {
+        if let DataEvent::Data(Data::Instrument(instrument)) = event {
+            loaded.push(instrument.symbol().to_string());
+        }
+    }
+
+    loaded.sort_unstable();
+    assert_eq!(loaded, expected_symbols);
+
+    let instrument_id = InstrumentId::from(id);
+    let data_type = public_trade_data_type(instrument_id);
+    let request_id = UUID4::new();
+    client
+        .request_data(RequestCustomData::new(
+            *HYPERLIQUID_CLIENT_ID,
+            data_type.clone(),
+            None,
+            None,
+            None,
+            request_id,
+            UnixNanos::default(),
+            None,
+        ))
+        .unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("timeout waiting for public trade history")
+        .expect("channel closed");
+    client.disconnect().await.unwrap();
+
+    if in_scope {
+        assert_eq!(
+            *state.recent_trades_requests.lock().await,
+            [json!({"type": "recentTrades", "coin": "@232"})],
+        );
+
+        let DataEvent::Response(DataResponse::Data(response)) = event else {
+            panic!("Expected custom data response, was: {event:?}");
+        };
+
+        let rows = response
+            .data
+            .as_ref()
+            .downcast_ref::<Vec<CustomData>>()
+            .unwrap();
+        assert_eq!(response.correlation_id, request_id);
+        assert_eq!(response.data_type, data_type);
+        assert_eq!(rows.len(), 1);
+        let trade = rows[0]
+            .data
+            .as_any()
+            .downcast_ref::<HyperliquidPublicTrade>()
+            .unwrap();
+        assert_eq!(trade.instrument_id, instrument_id);
+        assert_eq!(trade.price, Price::from("19.123456"));
+        assert_eq!(trade.trade_id, "1234");
+    } else {
+        assert!(state.recent_trades_requests.lock().await.is_empty());
+
+        let DataEvent::RequestFailed(failure) = event else {
+            panic!("Expected public trade request failure, was: {event:?}");
+        };
+
+        assert_eq!(failure.request_id, request_id);
+        assert_eq!(
+            failure.reason,
+            format!("instrument not found in cache: {instrument_id}")
+        );
+        assert!(failure.response.is_none());
+    }
+
+    assert_eq!(
+        rx.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
 }
 
 #[rstest]

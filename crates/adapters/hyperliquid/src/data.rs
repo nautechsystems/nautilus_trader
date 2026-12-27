@@ -1743,6 +1743,8 @@ impl DataClient for HyperliquidDataClient {
 
         let instrument_id = Self::custom_instrument_id(&request.data_type)?
             .context("HyperliquidPublicTrade requests require metadata['instrument_id']")?;
+        let instruments = Arc::clone(&self.instruments);
+
         let data_type = DataType::new(
             request.data_type.type_name(),
             request.data_type.metadata().cloned(),
@@ -1761,8 +1763,11 @@ impl DataClient for HyperliquidDataClient {
         let venue = self.venue();
 
         self.spawn_request("public trade request", request_id, async move {
+            let instrument = instruments
+                .get_cloned(&instrument_id)
+                .ok_or_else(|| InstrumentLookupError::not_found(instrument_id))?;
             let trades = http
-                .collect_public_trades(instrument_id, start, end, limit)
+                .collect_public_trades(&instrument, start, end, limit)
                 .await
                 .with_context(|| format!("public trades request failed for {instrument_id}"))?;
             let data: Vec<CustomData> = trades

@@ -86,10 +86,11 @@ use crate::{
         },
         parse::{
             bar_type_to_interval, cache_alias_for_symbol, derive_trigger_limit_price,
-            determine_order_list_grouping, extract_inner_error, normalize_or_validate_wire_price,
-            order_to_hyperliquid_request_with_optional_decimals,
-            parse_combined_account_balances_and_margins, parse_outcome_symbol,
-            parse_spot_account_balances, parse_trigger_order_type, parse_trigger_order_type_label,
+            determine_order_list_grouping, extract_inner_error, format_outcome_nautilus_symbol,
+            normalize_or_validate_wire_price, order_to_hyperliquid_request_with_optional_decimals,
+            outcome_token_from_nautilus_symbol, parse_combined_account_balances_and_margins,
+            parse_outcome_nautilus_symbol, parse_outcome_symbol, parse_spot_account_balances,
+            parse_trigger_order_type, parse_trigger_order_type_label,
             time_in_force_to_hyperliquid_tif, validate_market_order_time_in_force,
         },
     },
@@ -4185,23 +4186,7 @@ impl HyperliquidHttpClient {
         end: Option<jiff::Timestamp>,
         limit: Option<u32>,
     ) -> Result<Vec<Bar>> {
-        let instrument_id = bar_type.instrument_id();
-        let symbol = instrument_id.symbol;
-
-        let product_type = HyperliquidProductType::from_symbol(symbol.as_str()).ok();
-
-        // `cache_alias_for_symbol` mirrors how `cache_instrument` stores the
-        // secondary key (token form `+<encoding>` for outcomes, leading
-        // segment for perps / spots), so this lookup stays in sync.
-        let alias = cache_alias_for_symbol(symbol.as_str())
-            .map(|alias| Ustr::from(alias.as_str()))
-            .ok_or_else(|| Error::bad_request("Invalid instrument symbol"))?;
-
-        let instrument = self
-            .get_or_create_instrument(&alias, product_type)
-            .ok_or_else(|| {
-                Error::bad_request(InstrumentLookupError::not_found(instrument_id).to_string())
-            })?;
+        let instrument = self.resolve_history_instrument(bar_type.instrument_id())?;
 
         // Use raw_symbol which has the correct Hyperliquid API format:
         // - Perps: base currency (e.g., "BTC")
@@ -4280,8 +4265,10 @@ impl HyperliquidHttpClient {
         end: Option<jiff::Timestamp>,
         limit: Option<usize>,
     ) -> Result<Vec<HyperliquidPublicTrade>> {
+        let instrument = self.resolve_history_instrument(instrument_id)?;
+
         match self
-            .collect_public_trades(instrument_id, start, end, limit)
+            .collect_public_trades(&instrument, start, end, limit)
             .await
         {
             Err(e) if e.is_unprocessable_entity() => {
@@ -4296,29 +4283,19 @@ impl HyperliquidHttpClient {
 
     pub(crate) async fn collect_public_trades(
         &self,
-        instrument_id: InstrumentId,
+        instrument: &InstrumentAny,
         start: Option<jiff::Timestamp>,
         end: Option<jiff::Timestamp>,
         limit: Option<usize>,
     ) -> Result<Vec<HyperliquidPublicTrade>> {
-        let symbol = instrument_id.symbol;
-        let product_type = HyperliquidProductType::from_symbol(symbol.as_str()).ok();
-        let alias = cache_alias_for_symbol(symbol.as_str())
-            .map(|alias| Ustr::from(alias.as_str()))
-            .ok_or_else(|| Error::bad_request("Invalid instrument symbol"))?;
-        let instrument = self
-            .get_or_create_instrument(&alias, product_type)
-            .ok_or_else(|| {
-                Error::bad_request(InstrumentLookupError::not_found(instrument_id).to_string())
-            })?;
-
+        let instrument_id = instrument.id();
         let raw_trades = self
             .info_recent_trades(instrument.raw_symbol().as_ref())
             .await?;
 
         let mut trades: Vec<HyperliquidPublicTrade> = raw_trades
             .iter()
-            .filter_map(|raw| match parse_recent_public_trade(raw, &instrument) {
+            .filter_map(|raw| match parse_recent_public_trade(raw, instrument) {
                 Ok(trade) => Some(trade),
                 Err(e) => {
                     log::warn!("Skipping recent public trade for {instrument_id}: {e}");
@@ -4335,6 +4312,34 @@ impl HyperliquidHttpClient {
             limit.filter(|limit| *limit > 0),
             instrument_id,
         ))
+    }
+
+    fn resolve_history_instrument(&self, instrument_id: InstrumentId) -> Result<InstrumentAny> {
+        let not_found =
+            || Error::bad_request(InstrumentLookupError::not_found(instrument_id).to_string());
+
+        if instrument_id.venue != *HYPERLIQUID_VENUE {
+            return Err(not_found());
+        }
+
+        let symbol = instrument_id.symbol.inner();
+        self.instruments
+            .get_cloned(&symbol)
+            .or_else(|| {
+                let symbol = symbol.as_str();
+                let (index, side) = parse_outcome_nautilus_symbol(symbol)?;
+                if format_outcome_nautilus_symbol(index, side) != symbol {
+                    return None;
+                }
+
+                let token = outcome_token_from_nautilus_symbol(symbol)?;
+                self.get_or_create_instrument(
+                    &Ustr::from(token.as_str()),
+                    Some(HyperliquidProductType::Outcome),
+                )
+            })
+            .filter(|instrument| instrument.id() == instrument_id)
+            .ok_or_else(not_found)
     }
 
     /// Requests funding rate history for a perpetual, paging past the venue's
@@ -6932,6 +6937,16 @@ mod tests {
     }
 
     #[rstest]
+    fn test_resolve_history_instrument_unlisted_outcome() {
+        let client = HyperliquidHttpClient::new(HyperliquidEnvironment::Testnet, 5, None).unwrap();
+        let instrument_id = InstrumentId::from("20-NO-OUTCOME.HYPERLIQUID");
+        let instrument = client.resolve_history_instrument(instrument_id).unwrap();
+
+        assert_eq!(instrument.id(), instrument_id);
+        assert_eq!(instrument.raw_symbol(), Symbol::new("#201"));
+    }
+
+    #[rstest]
     #[case::canonical_priority(true, 99)]
     #[case::pair_index_priority(false, 232)]
     #[tokio::test]
@@ -7114,6 +7129,10 @@ mod tests {
             )
             .expect("get_or_create_instrument must resolve sanitized base for HIP-3");
         assert_eq!(resolved.id(), hip3.id());
+
+        let resolved = client.resolve_history_instrument(hip3.id()).unwrap();
+        assert_eq!(resolved.id(), hip3.id());
+        assert_eq!(resolved.raw_symbol(), Symbol::new("dex:STREAMABCD****"));
 
         let InstrumentAny::CryptoPerpetual(mut refreshed) = hip3 else {
             unreachable!();

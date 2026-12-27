@@ -935,18 +935,29 @@ Historical quotes are unsupported.
 ### Historical trade requests
 
 The data client fetches the bounded, newest-first `recentTrades` snapshot for `RequestTrades` and for
-`RequestCustomData` with `HyperliquidPublicTrade`. It filters the snapshot to `[start, end]` locally and
-keeps the most recent `limit` trades. Requests that reach before the snapshot log a warning and return
-the available subset, which can be empty.
+`RequestCustomData` with `HyperliquidPublicTrade`.
+
+- Both requests require the exact instrument ID in the data client's loaded instrument set.
+- The client returns matching trades in `[start, end]` in ascending event time. An optional `limit`
+  keeps up to that many of the most recent matches. If a request bound precedes the oldest trade in
+  a nonempty snapshot, the client logs a warning and returns the available subset, which can be empty.
 
 - **HTTP 200 with `[]`** completes either request successfully with an empty batch.
 - **HTTP 422** completes either accepted request with `DataEvent::RequestFailed`.
 
+Live trades remain available through WebSocket `trades`.
+
+### Direct HTTP history
+
+For `HyperliquidHttpClient.request_bars` and `request_public_trades`, cache the exact instrument with
+`cache_instrument`. For spot markets, use the complete pair ID, such as `HYPE-USDC-SPOT.HYPERLIQUID`.
+An unresolved ID fails before the history request. On a cache miss for an exact
+[HIP-4 outcome side-token ID](#hip-4-outcome-side-tokens), the client reconstructs the instrument
+with USDC as the quote currency.
+
 The standalone `HyperliquidHttpClient` returns an empty collection from `request_public_trades` on
 HTTP 422 in Rust and Python. Awaiting `HyperliquidHttpClient.request_trades` in Python raises `ValueError`
 because that method does not support historical market trades.
-
-Live trades remain available through WebSocket `trades`.
 
 ### Order book precision controls
 
