@@ -183,6 +183,49 @@ def test_sandbox_config_exposes_matching_knobs() -> None:
     assert config.price_protection_points == 100
 
 
+def test_sandbox_config_liquidation_is_disabled_by_default() -> None:
+    """
+    Test sandbox config liquidation is disabled by default.
+    """
+    config = SandboxExecutionClientConfig(
+        venue=Venue.from_str(SANDBOX),
+        starting_balances=[Money(100000.0, Currency.from_str("USD"))],
+    )
+
+    assert config.liquidation_enabled is False
+    assert config.liquidation_trigger_ratio == 1.0
+    assert config.liquidation_cancel_open_orders is True
+
+
+def test_sandbox_config_exposes_liquidation_options() -> None:
+    """
+    Test sandbox config exposes liquidation options.
+    """
+    config = SandboxExecutionClientConfig(
+        venue=Venue.from_str(SANDBOX),
+        starting_balances=[Money(100000.0, Currency.from_str("USD"))],
+        liquidation_enabled=True,
+        liquidation_trigger_ratio=1.2,
+        liquidation_cancel_open_orders=False,
+    )
+
+    assert config.liquidation_enabled is True
+    assert config.liquidation_trigger_ratio == 1.2
+    assert config.liquidation_cancel_open_orders is False
+
+
+def test_sandbox_config_rejects_invalid_liquidation_trigger_ratio() -> None:
+    """
+    Test sandbox config rejects invalid liquidation trigger ratio.
+    """
+    with pytest.raises(ValueError, match="liquidation_trigger_ratio"):
+        SandboxExecutionClientConfig(
+            venue=Venue.from_str(SANDBOX),
+            starting_balances=[Money(100000.0, Currency.from_str("USD"))],
+            liquidation_trigger_ratio=0.0,
+        )
+
+
 def test_sandbox_config_accepts_custom_fee_model() -> None:
     """
     Test sandbox config accepts custom fee model.
