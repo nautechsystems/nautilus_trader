@@ -60,8 +60,10 @@ use nautilus_common::{
             DataRequestFailed, DataResponse, RequestBars, RequestBookSnapshot, RequestFundingRates,
             RequestInstrument, RequestInstruments, RequestOptionChainReferencePrice, RequestTrades,
             SubscribeBars, SubscribeBookDeltas, SubscribeCustomData, SubscribeInstrument,
-            SubscribeInstrumentStatus, SubscribeInstruments, SubscribeQuotes, SubscribeTrades,
-            UnsubscribeBookDeltas, UnsubscribeCustomData, UnsubscribeQuotes, UnsubscribeTrades,
+            SubscribeInstrumentStatus, SubscribeInstruments, SubscribeMarkPrices,
+            SubscribeOptionGreeks, SubscribeQuotes, SubscribeTrades, UnsubscribeBookDeltas,
+            UnsubscribeCustomData, UnsubscribeMarkPrices, UnsubscribeOptionGreeks,
+            UnsubscribeQuotes, UnsubscribeTrades,
         },
         system::SocketState,
     },
@@ -72,7 +74,10 @@ use nautilus_core::{
 };
 use nautilus_live::{SocketReconnectRegistry, SocketReconnectRequestOutcome};
 use nautilus_model::{
-    data::{Bar, BarType, CustomData, Data, DataType, OrderBookDeltas, QuoteTick, TradeTick},
+    data::{
+        Bar, BarType, CustomData, Data, DataType, MarkPriceUpdate, OrderBookDeltas, QuoteTick,
+        TradeTick,
+    },
     enums::{AggressorSide, BookAction, BookType, MarketStatusAction, PositionSide, RecordFlag},
     identifiers::{InstrumentId, OptionSeriesId, TradeId, Venue},
     instruments::{Instrument, InstrumentAny},
@@ -101,7 +106,7 @@ struct TestServerState {
     ticker_queries: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
     ticker_response: Arc<tokio::sync::Mutex<Option<Value>>>,
     book_queries: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
-    book_updates: Arc<tokio::sync::Mutex<Vec<Value>>>,
+    stream_updates: Arc<tokio::sync::Mutex<Vec<Value>>>,
     book_snapshot_drops: Arc<AtomicUsize>,
     liquidation_frame: Arc<tokio::sync::Mutex<Option<Value>>>,
     instrument_error_categories: Arc<tokio::sync::Mutex<Vec<String>>>,
@@ -136,7 +141,7 @@ impl Default for TestServerState {
             ticker_queries: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             ticker_response: Arc::new(tokio::sync::Mutex::new(None)),
             book_queries: Arc::default(),
-            book_updates: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            stream_updates: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             book_snapshot_drops: Arc::new(AtomicUsize::new(0)),
             liquidation_frame: Arc::new(tokio::sync::Mutex::new(None)),
             instrument_error_categories: Arc::default(),
@@ -364,7 +369,7 @@ async fn handle_socket(
             break;
         }
 
-        for update in std::mem::take(&mut *state.book_updates.lock().await) {
+        for update in std::mem::take(&mut *state.stream_updates.lock().await) {
             let topic = update["topic"].as_str().unwrap();
             if state.subscriptions.lock().await.iter().any(|s| s == topic) {
                 socket
@@ -492,7 +497,7 @@ async fn handle_socket(
                                 {
                                     break;
                                 }
-                            } else if first_topic.contains("tickers") {
+                            } else if first_topic == "tickers.BTCUSDT" {
                                 let ticker_msg = load_test_data("ws_ticker_linear.json");
 
                                 if socket
@@ -2144,6 +2149,328 @@ async fn test_data_client_connect_disconnect() {
 }
 
 #[rstest]
+#[case::active(false)]
+#[case::rejected_after_stop(true)]
+#[tokio::test]
+async fn test_data_client_resubscribes_after_stop(#[case] rejected_after_stop: bool) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let mut client = BybitDataClient::new(*BYBIT_CLIENT_ID, create_test_config(addr)).unwrap();
+    let instrument = "BTCUSDT-LINEAR.BYBIT";
+    let instrument_id = InstrumentId::from(instrument);
+    let client_id = Some(*BYBIT_CLIENT_ID);
+    let ts_init = UnixNanos::default();
+    let data_type = liquidation_data_type(Some(instrument), None);
+
+    let book = SubscribeBookDeltas::new(
+        instrument_id,
+        BookType::L2_MBP,
+        client_id,
+        None,
+        UUID4::new(),
+        ts_init,
+        NonZeroUsize::new(50),
+        false,
+        None,
+        None,
+    );
+
+    let mark = SubscribeMarkPrices::new(
+        instrument_id,
+        client_id,
+        None,
+        UUID4::new(),
+        ts_init,
+        None,
+        None,
+    );
+
+    let liquidations = subscribe_custom_data(data_type.clone());
+
+    let subscribe = |client: &mut BybitDataClient| {
+        client.subscribe_book_deltas(book.clone()).unwrap();
+        client.subscribe_mark_prices(mark.clone()).unwrap();
+        client.subscribe(liquidations.clone()).unwrap();
+    };
+
+    let topics = [
+        "allLiquidation.BTCUSDT",
+        "orderbook.50.BTCUSDT",
+        "tickers.BTCUSDT",
+    ];
+
+    let expected = topics.map(|topic| (topic.to_string(), true));
+
+    client.connect().await.unwrap();
+
+    let fresh_socket = if rejected_after_stop {
+        2
+    } else {
+        subscribe(&mut client);
+        wait_until_async(
+            || async {
+                let mut observed = state.subscription_events.lock().await.clone();
+                observed.sort();
+                observed == expected
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+
+        let initial_mark = next_mark_price(&mut rx).await;
+        state
+            .socket_drops
+            .lock()
+            .await
+            .remove(&1)
+            .unwrap()
+            .send(())
+            .unwrap();
+        wait_for_socket_registrations(&state, &[2]).await;
+        let replayed_mark = next_mark_price(&mut rx).await;
+        assert_eq!(replayed_mark.instrument_id, initial_mark.instrument_id);
+        assert_eq!(replayed_mark.value, initial_mark.value);
+        assert_eq!(replayed_mark.ts_event, initial_mark.ts_event);
+        3
+    };
+
+    client.stop().unwrap();
+    assert!(client.is_disconnected());
+
+    if rejected_after_stop {
+        subscribe(&mut client);
+    }
+
+    wait_for_socket_registrations(&state, &[]).await;
+    state.subscriptions.lock().await.clear();
+    state.subscription_events.lock().await.clear();
+
+    client.connect().await.unwrap();
+    wait_for_socket_registrations(&state, &[fresh_socket]).await;
+
+    while rx.try_recv().is_ok() {}
+    assert!(state.subscription_events.lock().await.is_empty());
+    client.subscribe_book_deltas(book.clone()).unwrap();
+    client.subscribe_book_deltas(book).unwrap();
+    let snapshot = next_book_deltas(&mut rx).await;
+
+    client.subscribe_mark_prices(mark.clone()).unwrap();
+    client.subscribe_mark_prices(mark).unwrap();
+
+    let mark_update = next_mark_price(&mut rx).await;
+
+    client.subscribe(liquidations.clone()).unwrap();
+    client.subscribe(liquidations).unwrap();
+    let custom = recv_custom_data(&mut rx, 2).await;
+
+    let mut observed = state.subscription_events.lock().await.clone();
+    observed.sort();
+    assert_eq!(observed, expected);
+    assert_eq!(snapshot.instrument_id, instrument_id);
+    assert_eq!(snapshot.sequence, 987_654_321);
+    assert_eq!(snapshot.deltas[0].action, BookAction::Clear);
+    assert_eq!(mark_update.instrument_id, instrument_id);
+    assert_eq!(mark_update.value, Price::from("17217.3"));
+    assert_eq!(
+        mark_update.ts_event,
+        UnixNanos::new(1_673_272_861_686_000_000)
+    );
+    assert_eq!(custom[0].data_type, data_type);
+    assert_eq!(as_liquidation(&custom[0]).instrument_id, instrument_id);
+    assert_eq!(as_liquidation(&custom[0]).position_side, PositionSide::Long);
+    assert_eq!(custom[1].data_type, data_type);
+    assert_eq!(as_liquidation(&custom[1]).instrument_id, instrument_id);
+    assert_eq!(
+        as_liquidation(&custom[1]).position_side,
+        PositionSide::Short
+    );
+
+    client
+        .unsubscribe_book_deltas(&UnsubscribeBookDeltas::new(
+            instrument_id,
+            client_id,
+            None,
+            UUID4::new(),
+            ts_init,
+            None,
+            None,
+        ))
+        .unwrap();
+    client
+        .unsubscribe_mark_prices(&UnsubscribeMarkPrices::new(
+            instrument_id,
+            client_id,
+            None,
+            UUID4::new(),
+            ts_init,
+            None,
+            None,
+        ))
+        .unwrap();
+    client
+        .unsubscribe(&unsubscribe_custom_data(data_type))
+        .unwrap();
+    wait_for_server_topics(&state, &[]).await;
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_data_client_option_ticker_ownership_after_stop() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let mut config = create_test_config(addr);
+    config.product_types = vec![BybitProductType::Option];
+    config.base_url_ws_public = Some(format!("ws://{addr}/v5/public/option"));
+    let mut client = BybitDataClient::new(*BYBIT_CLIENT_ID, config).unwrap();
+    let instrument_id = InstrumentId::from("ETH-26JUN26-16000-P-OPTION.BYBIT");
+    let client_id = Some(*BYBIT_CLIENT_ID);
+    let ts_init = UnixNanos::default();
+
+    let quotes = SubscribeQuotes::new(
+        instrument_id,
+        client_id,
+        None,
+        UUID4::new(),
+        ts_init,
+        None,
+        None,
+    );
+
+    let greeks = SubscribeOptionGreeks::new(
+        instrument_id,
+        client_id,
+        None,
+        UUID4::new(),
+        ts_init,
+        None,
+        None,
+    );
+
+    let topic = "tickers.ETH-26JUN26-16000-P";
+    let mut ticker = load_test_data("ws_ticker_option.json");
+    ticker["topic"] = topic.into();
+    ticker["data"]["symbol"] = "ETH-26JUN26-16000-P".into();
+    ticker["data"]["askSize"] = "7".into();
+
+    client.connect().await.unwrap();
+    client.subscribe_quotes(quotes.clone()).unwrap();
+    client.subscribe_option_greeks(greeks.clone()).unwrap();
+    wait_for_server_topics(&state, &[topic]).await;
+    assert_eq!(
+        *state.subscription_events.lock().await,
+        [(topic.to_string(), true)]
+    );
+
+    client.stop().unwrap();
+    wait_for_socket_registrations(&state, &[]).await;
+    state.subscriptions.lock().await.clear();
+    state.subscription_events.lock().await.clear();
+
+    client.connect().await.unwrap();
+    wait_for_socket_registrations(&state, &[2]).await;
+    assert!(state.subscription_events.lock().await.is_empty());
+    client.subscribe_quotes(quotes).unwrap();
+    wait_for_server_topics(&state, &[topic]).await;
+    state.stream_updates.lock().await.push(ticker.clone());
+
+    let quote = next_quote(&mut rx, UnixNanos::new(1_672_917_511_074_000_000)).await;
+
+    // Stale Greeks for the first frame would arrive before the second quote
+    ticker["ts"] = 1_672_917_511_075_u64.into();
+    ticker["data"]["askPrice"] = "11".into();
+    state.stream_updates.lock().await.push(ticker.clone());
+
+    let DataEvent::Data(Data::Quote(next)) =
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    else {
+        panic!("Expected another quote before any Greeks demand");
+    };
+
+    assert_eq!(next.instrument_id, instrument_id);
+    assert_eq!(next.ask_price, Price::from("11.0"));
+    assert_eq!(next.ts_event, UnixNanos::new(1_672_917_511_075_000_000));
+
+    client.subscribe_option_greeks(greeks).unwrap();
+    ticker["ts"] = 1_672_917_511_076_u64.into();
+    state.stream_updates.lock().await.push(ticker.clone());
+
+    let greeks_ts = UnixNanos::new(1_672_917_511_076_000_000);
+
+    let first_greeks = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let DataEvent::Data(Data::OptionGreeks(greeks)) = rx.recv().await.unwrap()
+                && greeks.ts_event == greeks_ts
+            {
+                return greeks;
+            }
+        }
+    })
+    .await
+    .expect("Expected option Greeks from the frame sent after registration");
+
+    assert_eq!(quote.instrument_id, instrument_id);
+    assert_eq!(quote.ask_price, Price::from("10.0"));
+    assert_eq!(quote.ask_size, Quantity::from("7"));
+    assert_eq!(first_greeks.instrument_id, instrument_id);
+    assert!((first_greeks.mark_iv.unwrap() - 0.4896).abs() < f64::EPSILON);
+    assert_eq!(
+        *state.subscription_events.lock().await,
+        [(topic.to_string(), true)]
+    );
+
+    client
+        .unsubscribe_quotes(&UnsubscribeQuotes::new(
+            instrument_id,
+            client_id,
+            None,
+            UUID4::new(),
+            ts_init,
+            None,
+            None,
+        ))
+        .unwrap();
+    ticker["ts"] = 1_672_917_511_077_u64.into();
+    ticker["data"]["askPrice"] = "12".into();
+    state.stream_updates.lock().await.push(ticker);
+
+    let DataEvent::Data(Data::OptionGreeks(remaining_greeks)) =
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    else {
+        panic!("Releasing quotes must leave the shared ticker with only Greeks demand");
+    };
+
+    assert_eq!(remaining_greeks.instrument_id, instrument_id);
+    assert_eq!(
+        remaining_greeks.ts_event,
+        UnixNanos::new(1_672_917_511_077_000_000)
+    );
+    assert_eq!(*state.subscriptions.lock().await, [topic]);
+
+    client
+        .unsubscribe_option_greeks(&UnsubscribeOptionGreeks::new(
+            instrument_id,
+            client_id,
+            None,
+            UUID4::new(),
+            ts_init,
+            None,
+            None,
+        ))
+        .unwrap();
+    wait_for_server_topics(&state, &[]).await;
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
 #[case::linear(vec![BybitProductType::Linear], 1)]
 #[case::linear_and_spot_drop_first(vec![BybitProductType::Linear, BybitProductType::Spot], 1)]
 #[case::linear_and_spot_drop_second(vec![BybitProductType::Linear, BybitProductType::Spot], 2)]
@@ -2527,7 +2854,7 @@ async fn test_data_client_subscribe_option_book_deltas(
     delta["topic"] = expected_topic.clone().into();
     delta["data"]["s"] = "ETH-26JUN26-16000-P".into();
     delta["data"]["b"][0][1] = "2".into();
-    state.book_updates.lock().await.push(delta);
+    state.stream_updates.lock().await.push(delta);
     let update = next_book_deltas(&mut rx).await;
     let subscription_events = state.subscription_events.lock().await.clone();
     client.disconnect().await.unwrap();
@@ -2592,9 +2919,9 @@ async fn test_data_client_book_gap_resubscribes_for_fresh_snapshot() {
 
     client.subscribe_book_deltas(book).unwrap();
     let initial = next_book_deltas(&mut rx).await;
-    state.book_updates.lock().await.push(gapped);
+    state.stream_updates.lock().await.push(gapped);
     let resynced = next_book_deltas(&mut rx).await;
-    state.book_updates.lock().await.push(linked);
+    state.stream_updates.lock().await.push(linked);
     let update = next_book_deltas(&mut rx).await;
 
     for snapshot in [&initial, &resynced] {
@@ -2660,7 +2987,7 @@ async fn test_data_client_book_recovers_dropped_snapshot(#[case] after_gap: bool
         client.subscribe_book_deltas(book).unwrap();
         next_book_deltas(&mut rx).await;
         state.book_snapshot_drops.store(1, Ordering::SeqCst);
-        state.book_updates.lock().await.push(gapped);
+        state.stream_updates.lock().await.push(gapped);
     } else {
         state.book_snapshot_drops.store(1, Ordering::SeqCst);
         client.subscribe_book_deltas(book).unwrap();
@@ -2731,14 +3058,14 @@ async fn test_data_client_shared_depth_one_recovery_keeps_quotes() {
     client.subscribe_quotes(quotes).unwrap();
     next_quote(&mut rx, UnixNanos::new(1_709_891_679_000_000_000)).await;
     client.subscribe_book_deltas(book).unwrap();
-    state.book_updates.lock().await.push(snapshot);
+    state.stream_updates.lock().await.push(snapshot);
     let synced = next_book_deltas(&mut rx).await;
-    state.book_updates.lock().await.push(gapped);
+    state.stream_updates.lock().await.push(gapped);
 
     // The server answers only a subscribe with the fixture timestamp
     let resynced = next_book_deltas(&mut rx).await;
     client.unsubscribe_book_deltas(&unsubscribe_book).unwrap();
-    state.book_updates.lock().await.push(later);
+    state.stream_updates.lock().await.push(later);
     let quote = next_quote(&mut rx, UnixNanos::new(1_709_891_800_000_000_000)).await;
 
     assert_eq!(synced.deltas[0].action, BookAction::Clear);
@@ -2779,6 +3106,20 @@ async fn next_book_deltas(
     })
     .await
     .expect("timeout waiting for book deltas")
+}
+
+async fn next_mark_price(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+) -> MarkPriceUpdate {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let DataEvent::Data(Data::MarkPrice(update)) = rx.recv().await.unwrap() {
+                return update;
+            }
+        }
+    })
+    .await
+    .expect("timeout waiting for mark price")
 }
 
 #[rstest]
@@ -3491,7 +3832,7 @@ async fn test_data_client_book_quote_topic_lifetime(
     let mut snapshot = load_test_data("ws_orderbook_snapshot.json");
     snapshot["topic"] = format!("orderbook.{remaining_depth}.BTCUSDT").into();
     snapshot["ts"] = 1_709_891_700_000_u64.into();
-    state.book_updates.lock().await.push(snapshot);
+    state.stream_updates.lock().await.push(snapshot);
     let expected_ts = UnixNanos::new(1_709_891_700_000_000_000);
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -3576,7 +3917,7 @@ async fn test_data_client_failed_quote_subscription_keeps_shared_book_topic() {
     client.unsubscribe_quotes(&unsubscribe_quotes).unwrap();
     let mut snapshot = load_test_data("ws_orderbook_snapshot.json");
     snapshot["ts"] = 1_709_891_700_000_u64.into();
-    state.book_updates.lock().await.push(snapshot);
+    state.stream_updates.lock().await.push(snapshot);
     let updated = next_book_deltas(&mut rx).await;
 
     assert_eq!(

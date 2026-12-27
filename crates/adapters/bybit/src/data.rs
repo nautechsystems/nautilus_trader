@@ -546,15 +546,27 @@ impl BybitDataClient {
             self.shutdown_errors.push(e.to_string());
         }
 
-        self.quote_subs.store(AHashMap::new());
         self.session_established.store(false, Ordering::Release);
 
         if self.shutdown_errors.is_empty() {
+            self.clear_stream_subscriptions();
             Ok(())
         } else {
+            self.quote_subs.store(AHashMap::new());
             let errors = std::mem::take(&mut self.shutdown_errors);
             anyhow::bail!("Bybit data shutdown failed: {}", errors.join("; "))
         }
+    }
+
+    fn clear_stream_subscriptions(&self) {
+        self.book_subscriptions.store(AHashMap::new());
+        self.book_sync.clear();
+        self.quote_subs.store(AHashMap::new());
+        self.last_quotes.clear();
+        self.ticker_subs.store(AHashMap::new());
+        self.trade_subs.store(AHashSet::new());
+        self.option_greeks_subs.store(AHashSet::new());
+        self.liquidation_subs.store(AHashMap::new());
     }
 }
 
@@ -1219,14 +1231,7 @@ impl DataClient for BybitDataClient {
             ws_client.begin_shutdown();
         }
         self.session_established.store(false, Ordering::Relaxed);
-        self.book_subscriptions.store(AHashMap::new());
-        self.book_sync.clear();
-        self.quote_subs.store(AHashMap::new());
-        self.last_quotes.clear();
-        self.ticker_subs.store(AHashMap::new());
-        self.trade_subs.store(AHashSet::new());
-        self.option_greeks_subs.store(AHashSet::new());
-        self.liquidation_subs.store(AHashMap::new());
+        self.clear_stream_subscriptions();
         self.instrument_status_subs.store(AHashSet::new());
         self.status_cache.store(AHashMap::new());
         self.instrument_subs.store(AHashSet::new());
@@ -1461,14 +1466,7 @@ impl DataClient for BybitDataClient {
             self.shutdown_errors.push(e.to_string());
         }
 
-        self.book_subscriptions.store(AHashMap::new());
-        self.book_sync.clear();
-        self.quote_subs.store(AHashMap::new());
-        self.last_quotes.clear();
-        self.ticker_subs.store(AHashMap::new());
-        self.trade_subs.store(AHashSet::new());
-        self.option_greeks_subs.store(AHashSet::new());
-        self.liquidation_subs.store(AHashMap::new());
+        self.clear_stream_subscriptions();
         self.instrument_status_subs.store(AHashSet::new());
         self.status_cache.store(AHashMap::new());
         self.instrument_subs.store(AHashSet::new());
@@ -3484,6 +3482,49 @@ pub(crate) mod tests {
 
         assert!(debug.contains("<redacted>"));
         assert!(!debug.contains("secret99"), "{debug}");
+    }
+
+    #[tokio::test]
+    async fn test_reopening_task_groups_retires_pending_book_subscription() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        set_data_event_sender(tx);
+        let mut client =
+            BybitDataClient::new(*BYBIT_CLIENT_ID, BybitDataClientConfig::default()).unwrap();
+        let ws_client = &client.ws_clients[0];
+        let (mut commands, _, _) = book_command_channel(ws_client).await;
+        let instrument_id = InstrumentId::from("BTCUSDT-LINEAR.BYBIT");
+
+        let subscribe = SubscribeBookDeltas::new(
+            instrument_id,
+            BookType::L2_MBP,
+            Some(*BYBIT_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            false,
+            None,
+            None,
+        );
+
+        client.subscribe_book_deltas(subscribe).unwrap();
+
+        let HandlerCommand::SubscribeBook { completion, .. } =
+            tokio::time::timeout(Duration::from_secs(2), commands.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("Expected the pending book write");
+        };
+
+        assert!(client.book_subscriptions.contains_key(&instrument_id));
+
+        client.stop().unwrap();
+        client.prepare_task_groups().await.unwrap();
+
+        assert!(completion.is_closed());
+        assert!(!client.book_subscriptions.contains_key(&instrument_id));
     }
 
     #[tokio::test]
