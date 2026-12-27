@@ -1469,6 +1469,10 @@ these instruments as Nautilus `BinaryOption` instruments and preserves OKX metad
 in the instrument `info` field under the keys `series_id`, `inst_category`,
 `inst_id_code`, `state`, and `rule_type`.
 
+On public `instruments` channel updates, the definition's `info["state"]` is
+`Settling` for `settling` and `Expired` for `expired`. For either state,
+the `InstrumentStatus` event reports `NotAvailableForTrading` as its action.
+
 ### Loading event contract instruments
 
 Use `OKXInstrumentType.EVENTS` in the data or execution client config. Without `instrument_families`, the adapter requests

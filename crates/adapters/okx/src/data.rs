@@ -5148,6 +5148,100 @@ mod tests {
     }
 
     #[rstest]
+    #[case::expired(None, "Expired")]
+    #[case::unknown(Some("future_state_xyz"), "Unknown")]
+    fn ws_instruments_publishes_event_contract_lifecycle(
+        #[values(false, true)] scoped: bool,
+        #[case] terminal_wire_state: Option<&str>,
+        #[case] expected_terminal_state: &str,
+    ) {
+        let payload = test_payload("event_contract_lifecycle.json");
+        let initial: OKXInstrument = serde_json::from_value(payload["initial"].clone()).unwrap();
+        let initial = parse_instrument_any(&initial, None, None, UnixNanos::from(10))
+            .unwrap()
+            .unwrap();
+        let id = InstrumentId::from("BTC-UPDOWN-5MIN-261227-1705-1710.OKX");
+        let series = "BTC-UPDOWN-5MIN";
+        let config = OKXDataClientConfig::builder()
+            .instrument_types(vec![OKXInstrumentType::Events])
+            .maybe_instrument_families(scoped.then(|| vec![series.to_string()]))
+            .build();
+        let instruments = Arc::new(AtomicMap::new());
+        let http = offline_http_client();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let sender = sender.into();
+        assert_eq!(
+            apply_instrument_definitions(&[initial], &instruments, &http, None, None, &sender),
+            1
+        );
+        assert_eq!(instrument_events(&mut receiver).len(), 1);
+
+        let mut terminal = payload["expired"].clone();
+        if let Some(state) = terminal_wire_state {
+            terminal["state"] = json!(state);
+        }
+
+        for (row, expected_state, received_at) in [
+            (payload["settling"].clone(), "Settling", UnixNanos::from(20)),
+            (terminal, expected_terminal_state, UnixNanos::from(30)),
+        ] {
+            handle_instruments_message(
+                &sender,
+                &instruments,
+                &http,
+                &config,
+                None,
+                None,
+                OKXWsInbound::Timestamped {
+                    message: ws_instruments_message(row),
+                    received_at,
+                },
+            );
+
+            let DataEvent::Data(Data::Instrument(definition)) = receiver.try_recv().unwrap() else {
+                panic!("expected event contract definition");
+            };
+
+            let DataEvent::Data(Data::InstrumentStatus(status)) = receiver.try_recv().unwrap()
+            else {
+                panic!("expected event contract status");
+            };
+
+            let InstrumentAny::BinaryOption(option) = definition.as_ref() else {
+                panic!("expected binary option");
+            };
+
+            assert_eq!(option.id, id);
+            assert_eq!(option.raw_symbol.inner(), id.symbol.inner());
+            assert_eq!(option.description, Some(Ustr::from(series)));
+            assert_eq!(option.ts_event, received_at);
+            assert_eq!(option.ts_init, received_at);
+            let info = option.info().unwrap();
+            assert_eq!(info.get_str("series_id"), Some(series));
+            assert_eq!(info.get_u64("inst_id_code"), Some(632_811));
+            assert_eq!(info.get_str("state"), Some(expected_state));
+            assert_eq!(
+                status,
+                InstrumentStatus::new(
+                    id,
+                    MarketStatusAction::NotAvailableForTrading,
+                    received_at,
+                    received_at,
+                    None,
+                    None,
+                    Some(false),
+                    None,
+                    None,
+                )
+            );
+            assert_eq!(
+                receiver.try_recv().unwrap_err(),
+                tokio::sync::mpsc::error::TryRecvError::Empty
+            );
+        }
+    }
+
+    #[rstest]
     fn definitions_match_ignores_event_timestamps() {
         let okx_instrument: OKXInstrument =
             serde_json::from_value(swap_definition("0.1")).expect("valid OKXInstrument");

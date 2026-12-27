@@ -36,3 +36,8 @@ The fixture narrows the response's `data` array to the live row for `BTC-UPDOWN-
 OKX Global mainnet for the 2026-12-26 14:40 UTC settlement. The frame includes
 the same BTC instrument and omits `seriesId` on all three rows. The tests
 vary these captures to check field precedence, identity conflicts, and stale updates.
+
+`event_contract_lifecycle.json` contains a `live` REST instrument row followed by
+`settling` and `expired` WebSocket `instruments` rows for
+`BTC-UPDOWN-5MIN-261227-1705-1710`, captured from OKX Global mainnet on 2026-12-27.
+Both WebSocket rows omit `seriesId`.

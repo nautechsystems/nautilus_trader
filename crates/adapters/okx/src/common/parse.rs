@@ -349,6 +349,7 @@ pub fn okx_status_to_market_action(status: OKXInstrumentStatus) -> MarketStatusA
         OKXInstrumentStatus::PostOnly => MarketStatusAction::Quoting,
         OKXInstrumentStatus::Rebase => MarketStatusAction::NotAvailableForTrading,
         OKXInstrumentStatus::Settling => MarketStatusAction::NotAvailableForTrading,
+        OKXInstrumentStatus::Expired => MarketStatusAction::NotAvailableForTrading,
         OKXInstrumentStatus::Unknown => MarketStatusAction::NotAvailableForTrading,
     }
 }
@@ -6065,6 +6066,10 @@ mod tests {
     )]
     #[case(
         OKXInstrumentStatus::Settling,
+        MarketStatusAction::NotAvailableForTrading
+    )]
+    #[case(
+        OKXInstrumentStatus::Expired,
         MarketStatusAction::NotAvailableForTrading
     )]
     #[case(

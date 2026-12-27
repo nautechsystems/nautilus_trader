@@ -367,6 +367,7 @@ pub enum OKXInstrumentStatus {
     PostOnly,
     Rebase,
     Settling,
+    Expired,
     /// Unknown or future status.
     #[serde(other)]
     Unknown,
