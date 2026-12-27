@@ -24,7 +24,7 @@ use std::{
     borrow::Borrow,
     collections::HashMap,
     env,
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroUsize},
     sync::{Arc, LazyLock},
     time::Duration,
 };
@@ -4372,8 +4372,12 @@ impl HyperliquidHttpClient {
     ) -> Result<Vec<FundingRateUpdate>> {
         let (start, end) = history_bounds_to_nanos(start, end)
             .map_err(|e| Error::bad_request(format!("{e:#}")))?;
-        self.collect_funding_rates(instrument, start, end, limit)
-            .await
+        let limit = limit.and_then(NonZeroUsize::new);
+        let mut funding_rates = Vec::new();
+        self.collect_funding_rates(instrument, start, end, limit, &mut funding_rates)
+            .await?;
+        retain_latest_funding_rates(&mut funding_rates, start, limit);
+        Ok(funding_rates)
     }
 
     pub(crate) async fn collect_funding_rates(
@@ -4381,8 +4385,9 @@ impl HyperliquidHttpClient {
         instrument: &InstrumentAny,
         start: Option<UnixNanos>,
         end: Option<UnixNanos>,
-        limit: Option<usize>,
-    ) -> Result<Vec<FundingRateUpdate>> {
+        limit: Option<NonZeroUsize>,
+        funding_rates: &mut Vec<FundingRateUpdate>,
+    ) -> Result<()> {
         let instrument_id = instrument.id();
 
         if !matches!(instrument, InstrumentAny::CryptoPerpetual(_)) {
@@ -4409,26 +4414,23 @@ impl HyperliquidHttpClient {
         if let Some(start) = start
             && start >= end
         {
-            return Ok(Vec::new());
+            return Ok(());
         }
 
-        let requested_limit = limit.filter(|n| *n > 0);
-        let target_limit = requested_limit.unwrap_or(DEFAULT_FUNDING_RATES_LIMIT);
-        let forward_limit = requested_limit
+        let forward_limit = limit
             .filter(|_| start.is_some())
-            .unwrap_or(usize::MAX);
+            .map_or(usize::MAX, NonZeroUsize::get);
         let end_ms = end.as_millis();
 
         let start_ms = start.map_or_else(
             || {
-                let lookback_rows = target_limit.saturating_add(1) as u64;
+                let lookback_rows = recent_funding_rates_limit(limit).saturating_add(1) as u64;
                 // Hyperliquid funding interval is 1h
                 end_ms.saturating_sub((60 * 60 * 1_000_u64).saturating_mul(lookback_rows))
             },
             |start| start.as_u64().div_ceil(NANOSECONDS_IN_MILLISECOND),
         );
 
-        let mut funding_rates = Vec::new();
         let mut cursor_ms = start_ms;
         while cursor_ms <= end_ms {
             let entries = self
@@ -4462,11 +4464,7 @@ impl HyperliquidHttpClient {
             cursor_ms = next_cursor_ms;
         }
 
-        if start.is_none() && funding_rates.len() > target_limit {
-            funding_rates = funding_rates.split_off(funding_rates.len() - target_limit);
-        }
-
-        Ok(funding_rates)
+        Ok(())
     }
 
     /// Submits an order to the exchange.
@@ -5175,6 +5173,21 @@ impl<T> ScopedHistoryResponse<T> {
     pub(crate) const fn is_capped(&self) -> bool {
         self.raw_row_count >= HYPERLIQUID_RECENT_HISTORY_LIMIT
     }
+}
+
+pub(crate) fn retain_latest_funding_rates(
+    funding_rates: &mut Vec<FundingRateUpdate>,
+    start: Option<UnixNanos>,
+    limit: Option<NonZeroUsize>,
+) {
+    if start.is_none() {
+        let limit = recent_funding_rates_limit(limit);
+        funding_rates.drain(..funding_rates.len().saturating_sub(limit));
+    }
+}
+
+fn recent_funding_rates_limit(limit: Option<NonZeroUsize>) -> usize {
+    limit.map_or(DEFAULT_FUNDING_RATES_LIMIT, NonZeroUsize::get)
 }
 
 #[derive(Deserialize)]

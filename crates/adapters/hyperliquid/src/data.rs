@@ -81,7 +81,7 @@ use crate::{
     config::{HyperliquidBookFeed, HyperliquidDataClientConfig},
     data_types::register_hyperliquid_custom_data,
     http::{
-        client::{HyperliquidHttpClient, InstrumentFilters},
+        client::{HyperliquidHttpClient, InstrumentFilters, retain_latest_funding_rates},
         models::{HyperliquidCandle, HyperliquidFundingHistoryEntry, HyperliquidL2Book},
         parse::parse_recent_trade,
     },
@@ -267,24 +267,43 @@ impl HyperliquidDataClient {
         request_id: UUID4,
         request: impl std::future::Future<Output = anyhow::Result<DataResponse>> + Send + 'static,
     ) -> anyhow::Result<()> {
-        let tasks = self.pending_tasks.spawner()?;
-        let cancelled = tasks.cancellation_token();
-        let sender = self.data_sender.clone();
-
-        tasks.spawn(async move {
-            let result = tokio::select! {
+        self.spawn_request_task(description, request_id, move |cancelled| async move {
+            tokio::select! {
                 biased;
                 () = cancelled.cancelled() => Err(anyhow::anyhow!("Hyperliquid {description} cancelled")),
                 result = request => result,
-            };
+            }
+        })
+    }
 
-            let event = match result {
+    fn spawn_request_task<F>(
+        &self,
+        description: &'static str,
+        request_id: UUID4,
+        request: impl FnOnce(CancellationToken) -> F,
+    ) -> anyhow::Result<()>
+    where
+        F: std::future::Future<Output = anyhow::Result<DataResponse>> + Send + 'static,
+    {
+        let tasks = self.pending_tasks.spawner()?;
+        let request = request(tasks.cancellation_token());
+        let sender = self.data_sender.clone();
+
+        tasks.spawn(async move {
+            let event = match request.await {
                 Ok(response) => DataEvent::Response(response),
-                Err(e) => DataEvent::RequestFailed(DataRequestFailed {
-                    request_id,
-                    reason: format!("{e:#}"),
-                    response: None,
-                }),
+                Err(e) => {
+                    let (reason, response) = match e.downcast::<PartialResponse>() {
+                        Ok(partial) => (partial.reason, Some(partial.response)),
+                        Err(e) => (format!("{e:#}"), None),
+                    };
+
+                    DataEvent::RequestFailed(DataRequestFailed {
+                        request_id,
+                        reason,
+                        response,
+                    })
+                }
             };
 
             if let Err(e) = sender.send(event) {
@@ -1819,30 +1838,55 @@ impl DataClient for HyperliquidDataClient {
         let request_id = request.request_id;
         let params = request.params;
         let clock = self.clock;
-        let limit = request.limit.map(|n| n.get());
 
-        self.spawn_request("funding rate request", request_id, async move {
-            let (start_nanos, end_nanos) = history_bounds_to_nanos(request.start, request.end)?;
-            let funding_rates = http
-                .collect_funding_rates(&instrument, start_nanos, end_nanos, limit)
-                .await
-                .with_context(|| format!("funding rates request failed for {instrument_id}"))?;
+        let description = "funding rate request";
+        self.spawn_request_task(description, request_id, move |cancelled| async move {
+            let mut bounds = (None, None);
+            let mut funding_rates = Vec::new();
+            let result = tokio::select! {
+                biased;
+                () = cancelled.cancelled() => Err(anyhow::anyhow!("Hyperliquid {description} cancelled")),
+                result = async {
+                    bounds = history_bounds_to_nanos(request.start, request.end)?;
+                    let (start_nanos, end_nanos) = bounds;
+                    http.collect_funding_rates(
+                        &instrument, start_nanos, end_nanos, request.limit, &mut funding_rates,
+                    )
+                    .await
+                    .with_context(|| format!("funding rates request failed for {instrument_id}"))
+                } => result,
+            };
+            let (start_nanos, end_nanos) = bounds;
+            retain_latest_funding_rates(&mut funding_rates, start_nanos, request.limit);
 
-            log::debug!(
-                "Fetched {} funding rates for {instrument_id}",
-                funding_rates.len(),
-            );
+            let response = |funding_rates| {
+                DataResponse::FundingRates(FundingRatesResponse::new(
+                    request_id,
+                    client_id,
+                    instrument_id,
+                    funding_rates,
+                    start_nanos,
+                    end_nanos,
+                    clock.get_time_ns(),
+                    params,
+                ))
+            };
 
-            Ok(DataResponse::FundingRates(FundingRatesResponse::new(
-                request_id,
-                client_id,
-                instrument_id,
-                funding_rates,
-                start_nanos,
-                end_nanos,
-                clock.get_time_ns(),
-                params,
-            )))
+            match result {
+                Ok(()) => {
+                    log::debug!(
+                        "Fetched {} funding rates for {instrument_id}",
+                        funding_rates.len(),
+                    );
+                    Ok(response(funding_rates))
+                }
+                Err(e) if !funding_rates.is_empty() => Err(PartialResponse {
+                    reason: format!("{e:#}"),
+                    response: response(funding_rates),
+                }
+                .into()),
+                Err(e) => Err(e),
+            }
         })
     }
 
@@ -1891,6 +1935,13 @@ impl DataClient for HyperliquidDataClient {
             )))
         })
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{reason}")]
+struct PartialResponse {
+    reason: String,
+    response: DataResponse,
 }
 
 /// Applies fetched instruments to the client caches and both transports.

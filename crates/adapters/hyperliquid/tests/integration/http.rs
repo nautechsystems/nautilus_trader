@@ -985,6 +985,33 @@ async fn test_request_funding_rates_paginates_range(
 
 #[rstest]
 #[tokio::test]
+async fn test_request_funding_rates_returns_later_page_error() {
+    let state = TestServerState::default();
+    let mut rows = hourly_funding_rows(500);
+    rows.push(funding_row(FUNDING_BASE_MS + 500 * HOUR_MS + 7, "invalid"));
+    *state.funding_history_rows.lock().await = rows;
+    let addr = start_mock_server(state.clone()).await;
+    let client = create_domain_client(&addr);
+
+    let error = client
+        .request_funding_rates(
+            &btc_perp_instrument(),
+            Some(timestamp_ms(FUNDING_BASE_MS)),
+            Some(timestamp_ms(FUNDING_BASE_MS + 501 * HOUR_MS)),
+            None,
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(state.funding_history_calls.load(Ordering::Relaxed), 2);
+    assert!(
+        matches!(error, Error::Serde(_)),
+        "unexpected error: {error}"
+    );
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_request_funding_rates_with_start_stops_at_limit() {
     let state = TestServerState::default();
     let mut rows = hourly_funding_rows(1_100);

@@ -966,6 +966,8 @@ The standalone `HyperliquidHttpClient` returns an empty collection from `request
 HTTP 422 in Rust and Python. Awaiting `HyperliquidHttpClient.request_trades` in Python raises `ValueError`
 because that method does not support historical market trades.
 
+The Rust method `HyperliquidHttpClient::request_funding_rates` returns an error if any page fails.
+
 ### Order book precision controls
 
 To aggregate price levels on the venue, pass `n_sig_figs` and `mantissa` in `params` on
@@ -2431,6 +2433,8 @@ Partial metadata loads retain their existing best-effort behavior.
 
 Bar, trade, public trade, funding rate, and book snapshot requests also produce a failed completion
 with the original request ID when their HTTP request fails or the client shuts down.
+For funding rate requests, `DataEvent::RequestFailed` includes any matching rows from completed
+pages within the request's time bounds and row limit.
 
 ### Execution client configuration options
 

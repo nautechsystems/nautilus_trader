@@ -77,11 +77,11 @@ use nautilus_live::{
 };
 use nautilus_model::{
     data::{
-        Bar, BarType, BookOrder, CustomData, Data, DataType, InstrumentStatus, OrderBookDeltas,
-        OrderBookDepth,
+        Bar, BarType, BookOrder, CustomData, Data, DataType, FundingRateUpdate, InstrumentStatus,
+        OrderBookDeltas, OrderBookDepth,
     },
     enums::{AssetClass, BookAction, BookType, MarketStatusAction, RecordFlag},
-    identifiers::{InstrumentId, Symbol, TraderId},
+    identifiers::{ClientId, InstrumentId, Symbol, TraderId},
     instruments::{BinaryOption, Instrument, InstrumentAny},
     types::{Currency, Price, Quantity},
 };
@@ -97,6 +97,7 @@ use pyo3::{
     types::{PyDict, PyDictMethods},
 };
 use rstest::rstest;
+use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use ustr::Ustr;
 
@@ -133,6 +134,7 @@ struct TestServerState {
     last_request_type: Arc<tokio::sync::Mutex<Option<String>>>,
     candle_snapshot: Option<Value>,
     candle_snapshot_requests: Arc<tokio::sync::Mutex<Vec<Value>>>,
+    funding_history: Option<Arc<InterruptedFundingHistory>>,
     subscriptions: Arc<tokio::sync::Mutex<Vec<Value>>>,
     unsubscriptions: Arc<tokio::sync::Mutex<Vec<Value>>>,
     asset_context_updates: Arc<tokio::sync::Notify>,
@@ -168,6 +170,39 @@ struct TestServerState {
     // When set, `candleSnapshot` waits until the server has a trades subscription,
     // then responds with HTTP 422 to fail a request while it seeds that subscription.
     fail_candles_after_trades_subscription: Arc<tokio::sync::Mutex<bool>>,
+}
+
+struct InterruptedFundingHistory {
+    rows: Vec<Value>,
+    requests: Mutex<Vec<Value>>,
+    next_page_requested: tokio::sync::Notify,
+    next_page_release: Option<tokio::sync::Notify>,
+}
+
+impl InterruptedFundingHistory {
+    async fn respond(&self, request: Value) -> Response {
+        let is_first = {
+            let mut requests = self.requests.lock();
+            requests.push(request);
+            requests.len() == 1
+        };
+
+        if is_first {
+            return Json(&self.rows).into_response();
+        }
+
+        self.next_page_requested.notify_one();
+
+        if let Some(release) = &self.next_page_release {
+            release.notified().await;
+        }
+
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "funding history unavailable",
+        )
+            .into_response()
+    }
 }
 
 impl TestServerState {
@@ -353,7 +388,10 @@ async fn handle_info(State(state): State<TestServerState>, body: axum::body::Byt
         "outcomeMeta" if state.serve_outcome_meta => {
             Json(load_json("http_outcome_meta.json")).into_response()
         }
-        "fundingHistory" => Json(load_json("http_funding_history.json")).into_response(),
+        "fundingHistory" => match state.funding_history {
+            Some(history) => history.respond(request_body).await,
+            None => Json(load_json("http_funding_history.json")).into_response(),
+        },
         "l2Book" => {
             let book = load_json("http_l2_book_btc.json");
             Json(book).into_response()
@@ -6304,6 +6342,161 @@ async fn test_request_funding_rates_emits_data_response_from_mock(
         assert_eq!(update.ts_event, time);
         assert_eq!(update.ts_init, time);
     }
+}
+
+#[rstest]
+#[case::retry_exhausted(false, false)]
+#[case::shutdown(true, false)]
+#[case::shutdown_keeps_latest(true, true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_request_funding_rates_completes_with_partial_history(
+    #[case] shutdown: bool,
+    #[case] latest_only: bool,
+) {
+    const PAGE_LEN: u64 = 500;
+    const HOUR_MS: u64 = 3_600_000;
+    const START_MS: u64 = 1_769_908_800_000;
+    const END_MS: u64 = START_MS + PAGE_LEN * HOUR_MS;
+
+    let samples: Vec<_> = (0..PAGE_LEN)
+        .map(|i| {
+            let time = START_MS + i * HOUR_MS + 7;
+            let rate = Decimal::new(i64::try_from(i).unwrap() - 250, 8);
+            (time, rate)
+        })
+        .collect();
+
+    let history = Arc::new(InterruptedFundingHistory {
+        rows: samples
+            .iter()
+            .map(|(time, rate)| {
+                json!({"coin": "BTC", "fundingRate": rate.to_string(), "premium": "0.0", "time": time})
+            })
+            .collect(),
+        requests: Mutex::new(Vec::new()),
+        next_page_requested: tokio::sync::Notify::new(),
+        next_page_release: shutdown.then(tokio::sync::Notify::new),
+    });
+
+    let addr = start_mock_server(TestServerState {
+        funding_history: Some(Arc::clone(&history)),
+        ..TestServerState::default()
+    })
+    .await;
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+
+    let mut client =
+        HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, create_data_client_config(addr))
+            .unwrap();
+    client
+        .http_client
+        .set_info_retry_config(2, Duration::ZERO, Duration::ZERO);
+    client.connect().await.unwrap();
+    drain_initial_events(&mut rx).await;
+
+    let instrument_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    let client_id = ClientId::new("FUNDING-HISTORY");
+    let request_id = UUID4::new();
+    let params = Params::new([("purpose".to_owned(), json!("funding history"))].into());
+    let start = (!latest_only)
+        .then(|| Timestamp::from_nanosecond(i128::from(START_MS) * 1_000_000 + 1).unwrap());
+    let end = Timestamp::from_nanosecond(i128::from(END_MS) * 1_000_000 + 999).unwrap();
+    let limit = NonZeroUsize::new(if latest_only { 499 } else { 501 });
+    let before = client.clock.get_time_ns();
+
+    client
+        .request_funding_rates(RequestFundingRates::new(
+            instrument_id,
+            start,
+            Some(end),
+            limit,
+            Some(client_id),
+            request_id,
+            UnixNanos::from(123),
+            Some(params.clone()),
+        ))
+        .unwrap();
+
+    if let Some(release) = &history.next_page_release {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            history.next_page_requested.notified(),
+        )
+        .await
+        .expect("funding request did not reach the next page");
+        client.disconnect().await.unwrap();
+        release.notify_one();
+    }
+
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("interrupted funding request must complete")
+        .unwrap();
+
+    if !shutdown {
+        client.disconnect().await.unwrap();
+    }
+
+    let after = client.clock.get_time_ns();
+
+    let DataEvent::RequestFailed(failure) = event else {
+        panic!("expected request failure, was {event:?}");
+    };
+
+    let reason = if shutdown {
+        "Hyperliquid funding rate request cancelled".to_owned()
+    } else {
+        format!(
+            "funding rates request failed for {instrument_id}: HTTP error 503: funding history unavailable"
+        )
+    };
+
+    assert_eq!(failure.reason, reason);
+    assert_eq!(failure.request_id, request_id);
+
+    let Some(DataResponse::FundingRates(response)) = failure.response else {
+        panic!("expected partial funding history after the first page");
+    };
+
+    assert_eq!(response.correlation_id, request_id);
+    assert_eq!(response.client_id, client_id);
+    assert_eq!(response.instrument_id, instrument_id);
+    assert_eq!(response.start, start.map(UnixNanos::from));
+    assert_eq!(response.end, Some(UnixNanos::from(end)));
+    assert!((before..=after).contains(&response.ts_init));
+    assert_eq!(response.params, Some(params));
+
+    let expected = &samples[usize::from(latest_only)..];
+    assert_eq!(response.data.len(), expected.len());
+
+    for (row, &(time, rate)) in response.data.iter().zip(expected) {
+        let ts = UnixNanos::from_millis(time);
+        assert_eq!(
+            *row,
+            FundingRateUpdate::new(instrument_id, rate, Some(60), None, ts, ts)
+        );
+        assert_eq!(row.ts_event, ts);
+        assert_eq!(row.ts_init, ts);
+    }
+
+    let requests = history.requests.lock();
+
+    let expected_attempts = if shutdown { 1 } else { 3 };
+
+    let request = |start_ms| {
+        json!({
+            "type": "fundingHistory", "coin": "BTC", "startTime": start_ms, "endTime": END_MS,
+        })
+    };
+
+    assert_eq!(requests[0], request(START_MS + u64::from(!latest_only)));
+    assert_eq!(
+        requests[1..],
+        vec![request(samples.last().unwrap().0 + 1); expected_attempts]
+    );
+    assert!(rx.try_recv().is_err());
 }
 
 // Reconnect must install a fresh `CancellationToken` so the new
