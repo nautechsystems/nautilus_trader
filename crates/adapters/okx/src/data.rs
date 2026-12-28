@@ -130,13 +130,12 @@ pub struct OKXDataClient {
     session_established: AtomicBool,
     transports_started: bool,
     tasks: TaskGroup,
-    instrument_requests: TaskGroup,
+    command_tasks: TaskGroup,
     data_sender: EventSender<DataEvent>,
     // Shared instrument cache keyed by raw symbol so stream tasks, reconciliation,
     // and request paths all read and write one source of truth
     instruments_by_symbol: Arc<AtomicMap<Ustr, InstrumentAny>>,
-    // Serializes instrument diff-update-publish sequences between the stream
-    // tasks and the refresh task; only held for synchronous sections
+    // Serializes instrument updates and request publication against shutdown
     instrument_update_lock: Arc<parking_lot::Mutex<()>>,
     book_channels: Arc<AtomicMap<InstrumentId, OKXBookChannel>>,
     book_sync: BookSyncTracker,
@@ -274,7 +273,7 @@ impl OKXDataClient {
             session_established: AtomicBool::new(false),
             transports_started: false,
             tasks: TaskGroup::new(),
-            instrument_requests: TaskGroup::new(),
+            command_tasks: TaskGroup::new(),
             data_sender,
             instruments_by_symbol: Arc::new(AtomicMap::new()),
             instrument_update_lock: Arc::new(parking_lot::Mutex::default()),
@@ -567,11 +566,67 @@ impl OKXDataClient {
         }
     }
 
+    fn spawn_request(
+        &self,
+        request_id: UUID4,
+        description: &'static str,
+        request: impl Future<Output = anyhow::Result<(DataResponse, Option<OKXHistoryCoverage>)>>
+        + Send
+        + 'static,
+    ) -> anyhow::Result<()> {
+        let tasks = self.command_tasks.spawner()?;
+        let update_lock = self.instrument_update_lock.clone();
+
+        RequestCompletion::spawn(
+            &tasks,
+            self.data_sender.clone(),
+            request_id,
+            description,
+            |cancel, completion| async move {
+                let result = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => None,
+                    result = request => Some(result),
+                };
+
+                let guard = update_lock.lock();
+
+                let event = match result {
+                    None => completion.cancelled(None, &[]),
+                    Some(result) if cancel.is_cancelled() => {
+                        drop(guard);
+
+                        let response = result.ok().and_then(|(mut response, coverage)| {
+                            coverage?;
+                            response.trim_to_bounds();
+                            response
+                                .record_count()
+                                .is_some_and(|count| count > 0)
+                                .then_some(response)
+                        });
+
+                        completion.cancelled(response, &[])
+                    }
+                    Some(Ok((response, Some(coverage)))) => {
+                        history_event(request_id, response, coverage)
+                    }
+                    Some(Ok((response, None))) => DataEvent::Response(response),
+                    Some(Err(e)) => {
+                        log::error!("OKX {description} failed: {e:?}");
+                        completion.failure(format!("{e:#}"), None)
+                    }
+                };
+
+                completion.complete(event);
+            },
+        )
+    }
+
     fn begin_generation_shutdown(&self) {
         {
             let _guard = self.instrument_update_lock.lock();
             self.tasks.begin_shutdown();
-            self.instrument_requests.begin_shutdown();
+            self.command_tasks.begin_shutdown();
         }
 
         self.session_established.store(false, Ordering::Release);
@@ -1334,8 +1389,8 @@ impl OKXDataClient {
         if self.transports_started
             || !self.tasks.is_empty()
             || !self.tasks.is_open()
-            || !self.instrument_requests.is_empty()
-            || !self.instrument_requests.is_open()
+            || !self.command_tasks.is_empty()
+            || !self.command_tasks.is_open()
             || self
                 .ws_public
                 .as_ref()
@@ -1354,10 +1409,10 @@ impl OKXDataClient {
                 .context("failed to start OKX data task generation")?;
         }
 
-        if !self.instrument_requests.is_open() {
-            self.instrument_requests
+        if !self.command_tasks.is_open() {
+            self.command_tasks
                 .start_generation()
-                .context("failed to start OKX instrument request generation")?;
+                .context("failed to start OKX request generation")?;
         }
 
         self.transports_started = true;
@@ -1633,7 +1688,7 @@ impl OKXDataClient {
 
         let (task_result, request_result) = tokio::join!(
             terminate_tasks(&self.tasks, "OKX data client"),
-            terminate_tasks(&self.instrument_requests, "OKX instrument request"),
+            terminate_tasks(&self.command_tasks, "OKX data request"),
         );
 
         let public_result = if let Some(ref mut ws) = self.ws_public {
@@ -1725,26 +1780,19 @@ fn completed_response(response: DataResponse) -> DataEvent {
     DataEvent::ResponseEnvelope(DataResponseEnvelope::new(response, true, None))
 }
 
-/// The event that completes a request whose HTTP fetch failed.
-fn request_failure(request_id: UUID4, error: &anyhow::Error) -> DataEvent {
-    DataEvent::RequestFailed(DataRequestFailed {
-        request_id,
-        reason: format!("{error:#}"),
-        response: None,
-    })
-}
-
-struct InstrumentRequestCompletion {
+struct RequestCompletion {
     sender: EventSender<DataEvent>,
     request_id: UUID4,
+    description: &'static str,
     pending: AtomicBool,
 }
 
-impl InstrumentRequestCompletion {
+impl RequestCompletion {
     fn spawn<F>(
         tasks: &TaskSpawner,
         sender: EventSender<DataEvent>,
         request_id: UUID4,
+        description: &'static str,
         request: impl FnOnce(CancellationToken, Arc<Self>) -> F,
     ) -> anyhow::Result<()>
     where
@@ -1753,6 +1801,7 @@ impl InstrumentRequestCompletion {
         let completion = Arc::new(Self {
             sender,
             request_id,
+            description,
             pending: AtomicBool::new(true),
         });
 
@@ -1769,26 +1818,22 @@ impl InstrumentRequestCompletion {
         Ok(())
     }
 
-    fn complete(&self, result: Result<DataResponse, DataRequestFailed>) {
+    fn complete(&self, event: DataEvent) {
         if !self.pending.swap(false, Ordering::Relaxed) {
             return;
         }
 
-        let event = match result {
-            Ok(response) => completed_response(response),
-            Err(failure) => DataEvent::RequestFailed(failure),
-        };
-
         if let Err(e) = self.sender.send(event) {
             log::error!(
-                "Failed to complete OKX instrument request {}: {e}",
+                "Failed to complete OKX {} {}: {e}",
+                self.description,
                 self.request_id
             );
         }
     }
 
-    fn cancelled(&self, response: Option<DataResponse>, previous: &[String]) -> DataRequestFailed {
-        let mut reason = "OKX instrument request cancelled".to_string();
+    fn cancelled(&self, response: Option<DataResponse>, previous: &[String]) -> DataEvent {
+        let mut reason = format!("OKX {} cancelled", self.description);
         if !previous.is_empty() {
             reason.push_str("; ");
             reason.push_str(&previous.join("; "));
@@ -1797,19 +1842,19 @@ impl InstrumentRequestCompletion {
         self.failure(reason, response)
     }
 
-    fn failure(&self, reason: String, response: Option<DataResponse>) -> DataRequestFailed {
-        DataRequestFailed {
+    fn failure(&self, reason: String, response: Option<DataResponse>) -> DataEvent {
+        DataEvent::RequestFailed(DataRequestFailed {
             request_id: self.request_id,
             reason,
             response,
-        }
+        })
     }
 }
 
-impl Drop for InstrumentRequestCompletion {
+impl Drop for RequestCompletion {
     fn drop(&mut self) {
         if *self.pending.get_mut() {
-            self.complete(Err(self.cancelled(None, &[])));
+            self.complete(self.cancelled(None, &[]));
         }
     }
 }
@@ -2187,25 +2232,24 @@ impl DataClient for OKXDataClient {
     }
 
     async fn connect(&mut self) -> anyhow::Result<()> {
-        if self.is_connected() && self.tasks.is_open() && self.instrument_requests.is_open() {
+        if self.is_connected() && self.tasks.is_open() && self.command_tasks.is_open() {
             return Ok(());
         }
 
         let ws_public = self.ws_public.clone();
         let ws_business = self.ws_business.clone();
         let update_lock = self.instrument_update_lock.clone();
-        let setup_guard =
-            TaskGroupGuard::new(&[&self.tasks, &self.instrument_requests], move || {
-                drop(update_lock.lock());
+        let setup_guard = TaskGroupGuard::new(&[&self.tasks, &self.command_tasks], move || {
+            drop(update_lock.lock());
 
-                if let Some(ws) = ws_public {
-                    ws.begin_shutdown();
-                }
+            if let Some(ws) = ws_public {
+                ws.begin_shutdown();
+            }
 
-                if let Some(ws) = ws_business {
-                    ws.begin_shutdown();
-                }
-            });
+            if let Some(ws) = ws_business {
+                ws.begin_shutdown();
+            }
+        });
 
         if let Err(e) = self.connect_session().await {
             if let Err(teardown_error) = self.teardown_transports().await {
@@ -2226,13 +2270,13 @@ impl DataClient for OKXDataClient {
     async fn disconnect(&mut self) -> anyhow::Result<()> {
         {
             let _guard = self.instrument_update_lock.lock();
-            self.instrument_requests.begin_shutdown();
+            self.command_tasks.begin_shutdown();
         }
 
         if self.is_disconnected()
             && !self.transports_started
             && self.tasks.is_empty()
-            && self.instrument_requests.is_empty()
+            && self.command_tasks.is_empty()
             && self.ws_public.as_ref().is_none_or(|ws| !ws.has_task())
             && self.ws_business.as_ref().is_none_or(|ws| !ws.has_task())
         {
@@ -2805,7 +2849,7 @@ impl DataClient for OKXDataClient {
     }
 
     fn request_instruments(&self, request: RequestInstruments) -> anyhow::Result<()> {
-        let tasks = self.instrument_requests.spawner()?;
+        let tasks = self.command_tasks.spawner()?;
         let http = self.http_client.clone();
         let instruments_cache = self.instruments_by_symbol.clone();
         let update_lock = self.instrument_update_lock.clone();
@@ -2824,10 +2868,11 @@ impl DataClient for OKXDataClient {
         let params = request.params;
         let clock = self.clock;
 
-        InstrumentRequestCompletion::spawn(
+        RequestCompletion::spawn(
             &tasks,
             self.data_sender.clone(),
             request_id,
+            "instrument request",
             |cancel, completion| async move {
                 let mut instruments = Vec::new();
                 let mut failures = Vec::new();
@@ -2916,7 +2961,8 @@ impl DataClient for OKXDataClient {
 
                 // The engine applies unbounded failure payloads to its live cache
                 if cancelled && ((start.is_none() && end.is_none()) || instruments.is_empty()) {
-                    completion.complete(Err(completion.cancelled(None, &failures)));
+                    let event = completion.cancelled(None, &failures);
+                    completion.complete(event);
                     return;
                 }
 
@@ -2943,22 +2989,22 @@ impl DataClient for OKXDataClient {
                     params,
                 ));
 
-                let result = if cancelled {
-                    Err(completion.cancelled(Some(response), &failures))
+                let event = if cancelled {
+                    completion.cancelled(Some(response), &failures)
                 } else if failures.is_empty() {
-                    Ok(response)
+                    completed_response(response)
                 } else {
-                    Err(completion.failure(failures.join("; "), Some(response)))
+                    completion.failure(failures.join("; "), Some(response))
                 };
 
-                completion.complete(result);
+                completion.complete(event);
             },
         )
     }
 
     fn request_instrument(&self, request: RequestInstrument) -> anyhow::Result<()> {
         let instrument_id = request.single_instrument_id()?;
-        let tasks = self.instrument_requests.spawner()?;
+        let tasks = self.command_tasks.spawner()?;
         let http = self.http_client.clone();
         let instruments = self.instruments_by_symbol.clone();
         let update_lock = self.instrument_update_lock.clone();
@@ -2976,10 +3022,11 @@ impl DataClient for OKXDataClient {
         let params = request.params;
         let clock = self.clock;
 
-        InstrumentRequestCompletion::spawn(
+        RequestCompletion::spawn(
             &tasks,
             self.data_sender.clone(),
             request_id,
+            "instrument request",
             |cancel, completion| async move {
                 let mut metadata = None;
 
@@ -3002,7 +3049,8 @@ impl DataClient for OKXDataClient {
                 let _update_guard = update_lock.lock();
 
                 let Some(fetched) = fetched.filter(|_| !cancel.is_cancelled()) else {
-                    completion.complete(Err(completion.cancelled(None, &[])));
+                    let event = completion.cancelled(None, &[]);
+                    completion.complete(event);
                     return;
                 };
 
@@ -3045,15 +3093,20 @@ impl DataClient for OKXDataClient {
                     ))))
                 });
 
-                completion.complete(result.map_err(|e| {
-                    if e.downcast_ref::<OKXInstrumentDefinitionError>().is_some() {
-                        log::warn!("Instrument request skipped: {e:?}");
-                    } else {
-                        log::error!("Instrument request failed: {e:?}");
-                    }
+                let event = match result {
+                    Ok(response) => completed_response(response),
+                    Err(e) => {
+                        if e.downcast_ref::<OKXInstrumentDefinitionError>().is_some() {
+                            log::warn!("Instrument request skipped: {e:?}");
+                        } else {
+                            log::error!("Instrument request failed: {e:?}");
+                        }
 
-                    completion.failure(format!("{e:#}"), None)
-                }));
+                        completion.failure(format!("{e:#}"), None)
+                    }
+                };
+
+                completion.complete(event);
             },
         )
     }
@@ -3062,7 +3115,6 @@ impl DataClient for OKXDataClient {
         let instrument_id = request.single_instrument_id()?;
 
         let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
         let depth = request.depth.map(|n| n.get() as u32);
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
@@ -3073,48 +3125,32 @@ impl DataClient for OKXDataClient {
             .unwrap_or(false);
         let clock = self.clock;
 
-        self.spawn_task(async move {
-            let result = if rpi {
+        self.spawn_request(request_id, "book snapshot request", async move {
+            let book = if rpi {
                 http.request_rpi_book_snapshot(instrument_id, depth).await
             } else {
                 http.request_book_snapshot(instrument_id, depth).await
-            };
-
-            match result.context("failed to request book snapshot from OKX") {
-                Ok(book) => {
-                    let response = DataResponse::Book(BookResponse::new(
-                        request_id,
-                        client_id,
-                        instrument_id,
-                        book,
-                        None,
-                        None,
-                        clock.get_time_ns(),
-                        params,
-                    ));
-
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send book snapshot response: {e}");
-                    }
-                }
-                Err(e) => {
-                    log::error!("Book snapshot request failed: {e:?}");
-
-                    if let Err(e) = sender.send(request_failure(request_id, &e)) {
-                        log::error!("Failed to send book snapshot request failure: {e}");
-                    }
-                }
             }
-        });
+            .context("failed to request book snapshot from OKX")?;
 
-        Ok(())
+            let response = DataResponse::Book(BookResponse::new(
+                request_id,
+                client_id,
+                instrument_id,
+                book,
+                None,
+                None,
+                clock.get_time_ns(),
+                params,
+            ));
+            Ok((response, None))
+        })
     }
 
     fn request_trades(&self, request: RequestTrades) -> anyhow::Result<()> {
         let instrument_id = request.single_instrument_id()?;
 
         let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
         let start = request.start;
         let end = request.end;
         let limit = request.limit.map(|n| n.get() as u32);
@@ -3125,46 +3161,30 @@ impl DataClient for OKXDataClient {
         let start_nanos = datetime_to_unix_nanos(start);
         let end_nanos = datetime_to_unix_nanos(end);
 
-        self.spawn_task(async move {
-            match http
+        self.spawn_request(request_id, "trades request", async move {
+            let (trades, coverage) = http
                 .request_trades_with_coverage(instrument_id, start, end, limit)
                 .await
-                .context("failed to request trades from OKX")
-            {
-                Ok((trades, coverage)) => {
-                    let response = DataResponse::Trades(TradesResponse::new(
-                        request_id,
-                        client_id,
-                        instrument_id,
-                        trades,
-                        start_nanos,
-                        end_nanos,
-                        clock.get_time_ns(),
-                        params,
-                    ));
+                .context("failed to request trades from OKX")?;
 
-                    if let Err(e) = sender.send(history_event(request_id, response, coverage)) {
-                        log::error!("Failed to send trades response: {e}");
-                    }
-                }
-                Err(e) => {
-                    log::error!("Trade request failed: {e:?}");
-
-                    if let Err(e) = sender.send(request_failure(request_id, &e)) {
-                        log::error!("Failed to send trades request failure: {e}");
-                    }
-                }
-            }
-        });
-
-        Ok(())
+            let response = DataResponse::Trades(TradesResponse::new(
+                request_id,
+                client_id,
+                instrument_id,
+                trades,
+                start_nanos,
+                end_nanos,
+                clock.get_time_ns(),
+                params,
+            ));
+            Ok((response, Some(coverage)))
+        })
     }
 
     fn request_bars(&self, request: RequestBars) -> anyhow::Result<()> {
         let bar_type = request.single_bar_type()?;
 
         let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
         let start = request.start;
         let end = request.end;
         let limit = request.limit.map(|n| n.get() as u32);
@@ -3175,46 +3195,30 @@ impl DataClient for OKXDataClient {
         let start_nanos = datetime_to_unix_nanos(start);
         let end_nanos = datetime_to_unix_nanos(end);
 
-        self.spawn_task(async move {
-            match http
+        self.spawn_request(request_id, "bars request", async move {
+            let (bars, coverage) = http
                 .request_bars_with_coverage(bar_type, start, end, limit)
                 .await
-                .context("failed to request bars from OKX")
-            {
-                Ok((bars, coverage)) => {
-                    let response = DataResponse::Bars(BarsResponse::new(
-                        request_id,
-                        client_id,
-                        bar_type,
-                        bars,
-                        start_nanos,
-                        end_nanos,
-                        clock.get_time_ns(),
-                        params,
-                    ));
+                .context("failed to request bars from OKX")?;
 
-                    if let Err(e) = sender.send(history_event(request_id, response, coverage)) {
-                        log::error!("Failed to send bars response: {e}");
-                    }
-                }
-                Err(e) => {
-                    log::error!("Bar request failed: {e:?}");
-
-                    if let Err(e) = sender.send(request_failure(request_id, &e)) {
-                        log::error!("Failed to send bars request failure: {e}");
-                    }
-                }
-            }
-        });
-
-        Ok(())
+            let response = DataResponse::Bars(BarsResponse::new(
+                request_id,
+                client_id,
+                bar_type,
+                bars,
+                start_nanos,
+                end_nanos,
+                clock.get_time_ns(),
+                params,
+            ));
+            Ok((response, Some(coverage)))
+        })
     }
 
     fn request_funding_rates(&self, request: RequestFundingRates) -> anyhow::Result<()> {
         let instrument_id = request.single_instrument_id()?;
 
         let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
         let start = request.start;
         let end = request.end;
         let limit = request.limit.map(|n| n.get() as u32);
@@ -3225,39 +3229,24 @@ impl DataClient for OKXDataClient {
         let start_nanos = datetime_to_unix_nanos(start);
         let end_nanos = datetime_to_unix_nanos(end);
 
-        self.spawn_task(async move {
-            match http
+        self.spawn_request(request_id, "funding rates request", async move {
+            let (funding_rates, coverage) = http
                 .request_funding_rates_with_coverage(instrument_id, start, end, limit)
                 .await
-                .context("failed to request funding rates from OKX")
-            {
-                Ok((funding_rates, coverage)) => {
-                    let response = DataResponse::FundingRates(FundingRatesResponse::new(
-                        request_id,
-                        client_id,
-                        instrument_id,
-                        funding_rates,
-                        start_nanos,
-                        end_nanos,
-                        clock.get_time_ns(),
-                        params,
-                    ));
+                .context("failed to request funding rates from OKX")?;
 
-                    if let Err(e) = sender.send(history_event(request_id, response, coverage)) {
-                        log::error!("Failed to send funding rates response: {e}");
-                    }
-                }
-                Err(e) => {
-                    log::error!("Funding rates request failed: {e:?}");
-
-                    if let Err(e) = sender.send(request_failure(request_id, &e)) {
-                        log::error!("Failed to send funding rates request failure: {e}");
-                    }
-                }
-            }
-        });
-
-        Ok(())
+            let response = DataResponse::FundingRates(FundingRatesResponse::new(
+                request_id,
+                client_id,
+                instrument_id,
+                funding_rates,
+                start_nanos,
+                end_nanos,
+                clock.get_time_ns(),
+                params,
+            ));
+            Ok((response, Some(coverage)))
+        })
     }
 
     fn request_option_chain_reference_price(
@@ -3265,7 +3254,6 @@ impl DataClient for OKXDataClient {
         request: RequestOptionChainReferencePrice,
     ) -> anyhow::Result<()> {
         let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
         let series_id = request.series_id;
         let instrument_id = request.instrument_id;
         let request_id = request.request_id;
@@ -3273,37 +3261,38 @@ impl DataClient for OKXDataClient {
         let params = request.params;
         let clock = self.clock;
 
-        self.spawn_task(async move {
-            let price = match http
-                .request_option_chain_reference_price(instrument_id)
-                .await
-                .context("failed to request option-chain reference price from OKX")
-            {
-                Ok(price) => price,
-                Err(e) => {
-                    log::error!(
-                        "Option-chain reference price request failed for {series_id}: {e:?}"
-                    );
-                    None
-                }
-            };
+        self.spawn_request(
+            request_id,
+            "option-chain reference price request",
+            async move {
+                let price = match http
+                    .request_option_chain_reference_price(instrument_id)
+                    .await
+                    .context("failed to request option-chain reference price from OKX")
+                {
+                    Ok(price) => price,
+                    Err(e) => {
+                        log::error!(
+                            "Option-chain reference price request failed for {series_id}: {e:?}"
+                        );
+                        None
+                    }
+                };
 
-            let response =
-                DataResponse::OptionChainReferencePrice(OptionChainReferencePriceResponse::new(
-                    request_id,
-                    client_id,
-                    series_id,
-                    price,
-                    clock.get_time_ns(),
-                    params,
-                ));
+                let response = DataResponse::OptionChainReferencePrice(
+                    OptionChainReferencePriceResponse::new(
+                        request_id,
+                        client_id,
+                        series_id,
+                        price,
+                        clock.get_time_ns(),
+                        params,
+                    ),
+                );
 
-            if let Err(e) = sender.send(DataEvent::Response(response)) {
-                log::error!("Failed to send option-chain reference price response: {e}");
-            }
-        });
-
-        Ok(())
+                Ok((response, None))
+            },
+        )
     }
 }
 
@@ -6408,7 +6397,7 @@ mod tests {
         assert!(responses.try_recv().is_err());
         assert!(publications.try_recv().is_err());
         wait_until_async(
-            || async { client.instrument_requests.all_finished() },
+            || async { client.command_tasks.all_finished() },
             Duration::from_secs(2),
         )
         .await;
@@ -7525,7 +7514,7 @@ mod tests {
 
         assert_eq!(completed, AHashSet::from_iter([single_id, bulk_id]));
         assert_eq!(state.instrument_queries.lock().await.len(), 2);
-        assert!(client.instrument_requests.is_empty());
+        assert!(client.command_tasks.is_empty());
         assert_instrument_request_caches(&client, instrument_id, None);
         let symbol = instrument_id.symbol.inner();
         assert_eq!(client.http_client.inst_id_code(&symbol), None);
@@ -7889,10 +7878,11 @@ mod tests {
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let request_id = UUID4::new();
 
-        let admission = InstrumentRequestCompletion::spawn(
+        let admission = RequestCompletion::spawn(
             &spawner,
             sender.into(),
             request_id,
+            "instrument request",
             |_, completion| async move {
                 let _completion = completion;
                 std::future::pending::<()>().await;
@@ -7918,6 +7908,148 @@ mod tests {
         assert_eq!(
             receiver.try_recv().unwrap_err(),
             tokio::sync::mpsc::error::TryRecvError::Disconnected,
+        );
+    }
+
+    #[rstest]
+    fn dropped_market_data_request_completes_before_first_poll() {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let request_id = UUID4::new();
+
+        let completion = RequestCompletion {
+            sender: sender.into(),
+            request_id,
+            description: "book snapshot request",
+            pending: AtomicBool::new(true),
+        };
+
+        let request = async move {
+            let _completion = completion;
+            panic!("request must remain unpolled");
+        };
+
+        drop(request);
+
+        let DataEvent::RequestFailed(failure) = receiver.try_recv().unwrap() else {
+            panic!("expected the unpolled request to fail");
+        };
+
+        assert_eq!(failure.request_id, request_id);
+        assert_eq!(failure.reason, "OKX book snapshot request cancelled");
+        assert!(failure.response.is_none());
+        assert_eq!(
+            receiver.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Disconnected,
+        );
+    }
+
+    #[rstest]
+    #[case::truncated(false, Some(11), &[9, 11])]
+    #[case::cancelled_with_rows(true, Some(11), &[11])]
+    #[case::cancelled_without_rows(true, None, &[])]
+    #[tokio::test]
+    async fn market_data_history_failure_keeps_available_rows(
+        #[case] cancel: bool,
+        #[case] in_bounds: Option<u64>,
+        #[case] expected_times: &[u64],
+    ) {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        replace_data_event_sender(sender);
+        let client = OKXDataClient::new(*OKX_CLIENT_ID, OKXDataClientConfig::default()).unwrap();
+        let client = Arc::new(client);
+        let request_id = UUID4::new();
+        let instrument_id = InstrumentId::from("BTC-USDT-SWAP.OKX");
+        let start = Some(UnixNanos::from(10));
+        let end = Some(UnixNanos::from(12));
+        let ts_init = UnixNanos::from(20);
+        let params = Params::new([("history".to_string(), json!(true))].into());
+
+        let rows = [Some(9), in_bounds]
+            .into_iter()
+            .flatten()
+            .map(|timestamp| {
+                let ts = UnixNanos::from(timestamp);
+
+                FundingRateUpdate::new(
+                    instrument_id,
+                    rust_decimal_macros::dec!(0.0001),
+                    None,
+                    None,
+                    ts,
+                    ts,
+                )
+            })
+            .collect::<Vec<_>>();
+
+        let response_params = Some(params.clone());
+        let response = DataResponse::FundingRates(FundingRatesResponse::new(
+            request_id,
+            *OKX_CLIENT_ID,
+            instrument_id,
+            rows,
+            start,
+            end,
+            ts_init,
+            response_params,
+        ));
+        let shutdown = client.clone();
+
+        client
+            .spawn_request(request_id, "funding rates request", async move {
+                if cancel {
+                    shutdown.begin_generation_shutdown();
+                }
+
+                Ok((response, Some(OKXHistoryCoverage::Truncated)))
+            })
+            .unwrap();
+
+        let event = tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        terminate_tasks(&client.command_tasks, "test market data request")
+            .await
+            .unwrap();
+
+        let DataEvent::RequestFailed(failure) = event else {
+            panic!("expected failed history request, received {event:?}");
+        };
+
+        let reason = if cancel {
+            "OKX funding rates request cancelled"
+        } else {
+            "OKX page limit reached before the start of the window"
+        };
+
+        assert_eq!(failure.request_id, request_id);
+        assert_eq!(failure.reason, reason);
+
+        if expected_times.is_empty() {
+            assert!(failure.response.is_none());
+        } else {
+            let Some(DataResponse::FundingRates(rates)) = failure.response else {
+                panic!("expected the retained history payload");
+            };
+
+            let times: Vec<_> = rates
+                .data
+                .iter()
+                .map(|rate| rate.ts_init.as_u64())
+                .collect();
+            assert_eq!(times, expected_times);
+            assert_eq!(rates.correlation_id, request_id);
+            assert_eq!(rates.client_id, *OKX_CLIENT_ID);
+            assert_eq!(rates.instrument_id, instrument_id);
+            assert_eq!(rates.start, start);
+            assert_eq!(rates.end, end);
+            assert_eq!(rates.ts_init, ts_init);
+            assert_eq!(rates.params, Some(params));
+        }
+
+        assert_eq!(
+            receiver.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty,
         );
     }
 

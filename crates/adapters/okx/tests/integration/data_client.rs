@@ -44,10 +44,10 @@ use nautilus_common::{
         DataEvent, DataResponse,
         data::{
             BookResponse, InstrumentResponse, InstrumentsResponse,
-            OptionChainReferencePriceResponse, RequestBars, RequestBookSnapshot, RequestInstrument,
-            RequestInstruments, RequestOptionChainReferencePrice, RequestTrades,
-            SubscribeBookDepth, SubscribeQuotes, SubscribeTrades, UnsubscribeBookDepth,
-            UnsubscribeQuotes, UnsubscribeTrades,
+            OptionChainReferencePriceResponse, RequestBars, RequestBookSnapshot,
+            RequestFundingRates, RequestInstrument, RequestInstruments,
+            RequestOptionChainReferencePrice, RequestTrades, SubscribeBookDepth, SubscribeQuotes,
+            SubscribeTrades, UnsubscribeBookDepth, UnsubscribeQuotes, UnsubscribeTrades,
         },
     },
     testing::wait_until_async,
@@ -82,6 +82,7 @@ struct TestServerState {
     spread_queries: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
     fail_spreads: bool,
     fail_instruments: bool,
+    fail_option_summary: bool,
     fail_rpi_book: bool,
     instrument_response: Option<Value>,
     spread_response: Option<Value>,
@@ -134,6 +135,11 @@ fn create_router(state: TestServerState) -> Router {
                 let state = option_summary_state.clone();
                 async move {
                     state.option_summary_queries.lock().await.push(params);
+
+                    if state.fail_option_summary {
+                        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    }
+
                     let response = state
                         .option_summary_response
                         .lock()
@@ -770,18 +776,24 @@ async fn test_request_instrument_filter_completes_the_request(
 }
 
 #[rstest]
-#[case::valid("OPTION", "97000.125", Some("97000.125"))]
-#[case::zero("OPTION", "0", None)]
-#[case::negative("OPTION", "-1", None)]
-#[case::invalid("OPTION", "not_a_number", None)]
-#[case::non_option("SWAP", "97000.125", None)]
+#[case::valid("OPTION", "97000.125", false, Some("97000.125"))]
+#[case::zero("OPTION", "0", false, None)]
+#[case::negative("OPTION", "-1", false, None)]
+#[case::invalid("OPTION", "not_a_number", false, None)]
+#[case::non_option("SWAP", "97000.125", false, None)]
+#[case::http_failure("OPTION", "97000.125", true, None)]
 #[tokio::test]
 async fn test_option_chain_reference_price_response(
     #[case] instrument_type: &str,
     #[case] value: &str,
+    #[case] fail_option_summary: bool,
     #[case] expected: Option<&str>,
 ) {
-    let state = TestServerState::default();
+    let state = TestServerState {
+        fail_option_summary,
+        ..Default::default()
+    };
+
     *state.option_summary_response.lock().await = Some(json!({
         "code": "0",
         "msg": "",
@@ -1118,6 +1130,297 @@ async fn test_request_bars_sends_a_completed_envelope_only_for_a_covered_window(
         }
         other => panic!("unexpected event {other:?}"),
     }
+}
+
+const MARKET_DATA_ROUTES: [(&str, &str); 6] = [
+    ("/api/v5/market/books", "http_get_order_book.json"),
+    ("/api/v5/market/books-rpi", "http_get_rpi_order_book.json"),
+    ("/api/v5/market/history-trades", "http_get_trades.json"),
+    ("/api/v5/market/candles", "http_get_candlesticks.json"),
+    (
+        "/api/v5/public/funding-rate-history",
+        "http_get_funding_rate_history.json",
+    ),
+    ("/api/v5/public/opt-summary", "http_get_option_summary.json"),
+];
+
+async fn start_gated_market_data_server(
+    gate: Arc<tokio::sync::Semaphore>,
+    entered: tokio::sync::mpsc::UnboundedSender<&'static str>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let ws_state = Arc::new(WsTeardownState::default());
+    let mut router = Router::new().route(
+        "/api/v5/public/instruments",
+        get(|| async { Json(load_test_data("http_get_instruments_spot.json")) }),
+    );
+
+    for path in ["/ws/public", "/ws/business"] {
+        router = router.route(
+            path,
+            get(handle_public_ws_upgrade).with_state(ws_state.clone()),
+        );
+    }
+
+    for (path, fixture) in MARKET_DATA_ROUTES {
+        let gate = gate.clone();
+        let entered = entered.clone();
+        router = router.route(
+            path,
+            get(move || async move {
+                entered.send(path).unwrap();
+                gate.acquire().await.unwrap().forget();
+                Json(load_test_data(fixture))
+            }),
+        );
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (addr, server)
+}
+
+fn request_market_data(
+    client: &OKXDataClient,
+) -> [(UUID4, &'static str, anyhow::Result<()>); MARKET_DATA_ROUTES.len()] {
+    let [book, rpi, trades, bars, funding, option] = std::array::from_fn(|_| UUID4::new());
+    let spot_id = InstrumentId::from("BTC-USD.OKX");
+    let swap_id = InstrumentId::from("BTC-USDT-SWAP.OKX");
+    let option_id = InstrumentId::from("BTC-USD-241217-92000-C.OKX");
+    let bar_type = BarType::from("BTC-USD.OKX-1-MINUTE-LAST-EXTERNAL");
+    let series_id = OptionSeriesId::new_derived(
+        *OKX_VENUE,
+        Ustr::from("BTC"),
+        Ustr::from("USD"),
+        UnixNanos::from(1_734_393_600_000_000_000),
+    );
+    let ts_init = UnixNanos::from(42);
+    let limit = NonZeroUsize::new(1);
+    let params = Params::new([("rpi".to_string(), json!(true))].into());
+    let snapshot = |id, params| RequestBookSnapshot::new(spot_id, limit, None, id, ts_init, params);
+    let standard_request = snapshot(book, None);
+    let rpi_request = snapshot(rpi, Some(params));
+    let trades_request =
+        RequestTrades::new(spot_id, None, None, limit, None, trades, ts_init, None);
+    let bars_request = RequestBars::new(bar_type, None, None, limit, None, bars, ts_init, None);
+    let funding_request =
+        RequestFundingRates::new(swap_id, None, None, None, None, funding, ts_init, None);
+    let option_request =
+        RequestOptionChainReferencePrice::new(series_id, option_id, None, option, ts_init, None);
+
+    [
+        (
+            book,
+            "book snapshot request",
+            client.request_book_snapshot(standard_request),
+        ),
+        (
+            rpi,
+            "book snapshot request",
+            client.request_book_snapshot(rpi_request),
+        ),
+        (
+            trades,
+            "trades request",
+            client.request_trades(trades_request),
+        ),
+        (bars, "bars request", client.request_bars(bars_request)),
+        (
+            funding,
+            "funding rates request",
+            client.request_funding_rates(funding_request),
+        ),
+        (
+            option,
+            "option-chain reference price request",
+            client.request_option_chain_reference_price(option_request),
+        ),
+    ]
+}
+
+async fn assert_market_data_cancellations(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    mut expected: HashMap<UUID4, &'static str>,
+) {
+    for _ in 0..expected.len() {
+        let event = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("pending market data request must complete at shutdown");
+
+        let Some(DataEvent::RequestFailed(failure)) = event else {
+            panic!("expected market data cancellation, received {event:?}");
+        };
+
+        let description = expected
+            .remove(&failure.request_id)
+            .expect("one event per request");
+        assert_eq!(failure.reason, format!("OKX {description} cancelled"));
+        assert!(failure.response.is_none());
+    }
+}
+
+#[rstest]
+#[case::stop("stop")]
+#[case::reset("reset")]
+#[case::disconnect("disconnect")]
+#[case::dispose("dispose")]
+#[tokio::test]
+async fn shutdown_completes_gated_market_data_requests(#[case] boundary: &str) {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let (entered, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+    let (addr, server) = start_gated_market_data_server(gate.clone(), entered).await;
+    let (mut client, mut rx) = create_test_data_client(addr, false);
+    client.connect().await.unwrap();
+
+    while let Ok(event) = rx.try_recv() {
+        assert!(matches!(event, DataEvent::Data(Data::Instrument(_))));
+    }
+
+    let expected = request_market_data(&client).map(|(id, description, result)| {
+        result.unwrap();
+        (id, description)
+    });
+
+    let mut paths: Vec<_> = Vec::new();
+
+    for _ in MARKET_DATA_ROUTES {
+        let path = tokio::time::timeout(Duration::from_secs(3), arrivals.recv())
+            .await
+            .expect("request must reach its HTTP gate")
+            .unwrap();
+        paths.push(path);
+    }
+
+    let mut expected_paths = MARKET_DATA_ROUTES.map(|(path, _)| path);
+    paths.sort_unstable();
+    expected_paths.sort_unstable();
+    assert_eq!(paths, expected_paths);
+
+    let failures = assert_market_data_cancellations(&mut rx, expected.into());
+
+    if boundary == "disconnect" {
+        let mut disconnect = std::pin::pin!(client.disconnect());
+        assert!(futures_util::poll!(disconnect.as_mut()).is_pending());
+        failures.await;
+        gate.add_permits(MARKET_DATA_ROUTES.len());
+        disconnect.await.unwrap();
+    } else {
+        match boundary {
+            "stop" => client.stop().unwrap(),
+            "reset" => client.reset().unwrap(),
+            "dispose" => client.dispose().unwrap(),
+            _ => unreachable!(),
+        }
+
+        failures.await;
+        gate.add_permits(MARKET_DATA_ROUTES.len());
+    }
+
+    for (_, _, result) in request_market_data(&client) {
+        assert!(result.is_err());
+    }
+
+    client.disconnect().await.unwrap();
+    assert_eq!(
+        arrivals.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
+    assert_eq!(
+        rx.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
+
+    client.connect().await.unwrap();
+
+    let responses = [
+        ("Book", None),
+        ("Book", None),
+        ("Trades", Some(1)),
+        ("Bars", Some(1)),
+        ("FundingRates", Some(2)),
+        ("OptionChainReferencePrice", None),
+    ];
+
+    let mut expected: HashMap<_, _> = request_market_data(&client)
+        .into_iter()
+        .zip(responses)
+        .map(|((id, _, result), response)| {
+            result.unwrap();
+            (id, response)
+        })
+        .collect();
+
+    gate.add_permits(MARKET_DATA_ROUTES.len());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !expected.is_empty() {
+            match rx.recv().await.unwrap() {
+                DataEvent::Response(response) => {
+                    let summary = (response.kind(), response.record_count());
+                    assert_eq!(expected.remove(response.correlation_id()), Some(summary));
+                    assert_eq!(response.client_id(), &*OKX_CLIENT_ID);
+                }
+                DataEvent::Data(Data::Instrument(_)) => {}
+                other => panic!("unexpected event after reconnect: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("new request generation must complete all six requests");
+
+    client.disconnect().await.unwrap();
+    assert_eq!(
+        rx.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn dropping_client_completes_pending_market_data_request() {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let (entered, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+    let (addr, server) = start_gated_market_data_server(gate.clone(), entered).await;
+    let (client, mut rx) = create_test_data_client(addr, false);
+
+    let request_id = UUID4::new();
+    let instrument_id = InstrumentId::from("BTC-USDT-SWAP.OKX");
+
+    let request = RequestFundingRates::new(
+        instrument_id,
+        None,
+        None,
+        None,
+        None,
+        request_id,
+        UnixNanos::default(),
+        None,
+    );
+
+    client.request_funding_rates(request).unwrap();
+
+    let route = tokio::time::timeout(Duration::from_secs(3), arrivals.recv())
+        .await
+        .expect("request must reach its HTTP gate");
+    assert_eq!(route, Some("/api/v5/public/funding-rate-history"));
+
+    // Leave the admitted request as the only sender on the original channel
+    let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(sender);
+    drop(client);
+
+    let expected = HashMap::from([(request_id, "funding rates request")]);
+    assert_market_data_cancellations(&mut rx, expected).await;
+    gate.add_permits(1);
+
+    let event = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .expect("all original senders must be dropped");
+    assert!(
+        event.is_none(),
+        "unexpected duplicate completion: {event:?}"
+    );
+    server.abort();
 }
 
 #[rstest]

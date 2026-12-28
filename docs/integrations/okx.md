@@ -1689,11 +1689,15 @@ which would drop every definition.
 If `load_spreads`, `instrument_types`, `instrument_families`, or `contract_types` excludes the requested
 instrument, the data client's `request_instrument` emits `DataRequestFailed` with the reason and no definition.
 
-Stopping, disconnecting, resetting, or disposing of the data client cancels pending instrument requests.
-While the data event receiver is open, the client emits one `DataRequestFailed` per canceled request with
-its original request ID and cancellation reason. A canceled `request_instruments` call can include
-definitions it already fetched when a valid `start` or `end` sets a response time bound. The data client
-rejects new instrument requests until it reconnects.
+Stopping, disconnecting, resetting, or disposing of the data client cancels pending requests for
+instruments, book snapshots, trades, bars, funding rates, and option-chain reference prices. While the data
+event receiver is open, the client emits one `DataRequestFailed` per canceled request with its original
+request ID and cancellation reason. The client returns an error for new requests of these types until it
+reconnects, and the data engine completes them as failed.
+
+A canceled `request_instruments` call can include definitions it already fetched when a valid `start` or
+`end` sets a response time bound. A canceled history request can include in-window rows if the fetch
+returns data before the client handles cancellation.
 
 Each data type has its own page limits:
 
