@@ -44,7 +44,7 @@ use nautilus_live::{
 };
 use nautilus_model::{
     data::BarType,
-    enums::{AggregationSource, OrderSide, OrderType, TimeInForce, TriggerType},
+    enums::{OrderSide, OrderType, TimeInForce, TriggerType},
     identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     types::{Price, Quantity},
@@ -76,9 +76,8 @@ use crate::{
         },
         instruments::{option_definition_is_stale, validate_cached_option_price},
         parse::{
-            bar_spec_to_bybit_interval, ensure_supported_live_bar_price_type, extract_base_coin,
-            extract_raw_symbol, map_time_in_force, spot_leverage, spot_market_unit,
-            trigger_direction,
+            extract_base_coin, extract_raw_symbol, live_bar_type_to_bybit_interval,
+            map_time_in_force, spot_leverage, spot_market_unit, trigger_direction,
         },
         rate_limit::{
             BYBIT_OPTION_SUBSCRIPTION_LIMIT, BybitRateLimiter, batch_send_limit, batch_weight,
@@ -1594,45 +1593,22 @@ impl BybitWebSocketClient {
         Self::validate_option_subscription_count(occupied + usize::from(!already_occupied))
     }
 
-    /// Subscribes to kline/candlestick updates for a specific instrument.
+    /// Subscribes to bar updates for an instrument and interval.
+    ///
+    /// Bybit klines require `EXTERNAL` aggregation, `LAST` prices, and a supported interval.
     ///
     /// # Errors
     ///
-    /// Returns an error if the subscription request fails.
+    /// Returns an error if:
+    /// - The client targets an options stream or the bar type uses an option instrument.
+    /// - The bar type does not meet the kline requirements.
+    /// - The client cannot queue the subscription.
     ///
     /// # References
     ///
     /// <https://bybit-exchange.github.io/docs/v5/websocket/public/kline>
     pub async fn subscribe_bars(&self, bar_type: BarType) -> BybitWsResult<()> {
-        if self.product_type == Some(BybitProductType::Option) {
-            return Err(BybitWsError::ClientError(
-                "Bybit does not support kline/bar data for options".to_string(),
-            ));
-        }
-
-        let spec = bar_type.spec();
-
-        ensure_supported_live_bar_price_type(bar_type)
-            .map_err(|e| BybitWsError::ClientError(e.to_string()))?;
-
-        if bar_type.aggregation_source() != AggregationSource::External {
-            return Err(BybitWsError::ClientError(format!(
-                "Invalid bar type: Bybit bars only support EXTERNAL aggregation source, received {}",
-                bar_type.aggregation_source()
-            )));
-        }
-
-        let interval = bar_spec_to_bybit_interval(spec.aggregation, spec.step.get() as u64)
-            .map_err(|e| BybitWsError::ClientError(e.to_string()))?;
-
-        let instrument_id = bar_type.instrument_id();
-        let raw_symbol = extract_raw_symbol(instrument_id.symbol.as_str());
-        let topic = format!(
-            "{}.{}.{raw_symbol}",
-            BybitWsPublicChannel::Kline.as_ref(),
-            interval
-        );
-
+        let topic = self.bar_topic(bar_type)?;
         let _guard = self.subscription_guard.lock().await;
 
         // Coordinate with reference counting to avoid duplicate cache entries
@@ -1643,23 +1619,16 @@ impl BybitWebSocketClient {
         self.subscribe_locked(vec![topic]).await
     }
 
-    /// Unsubscribes from kline/candlestick updates for a specific instrument.
+    /// Releases one subscription to bar updates for an instrument and interval.
+    ///
+    /// Other subscriptions to the same topic stay active.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the client or bar type does not meet the kline requirements in
+    /// [`Self::subscribe_bars`].
     pub async fn unsubscribe_bars(&self, bar_type: BarType) -> BybitWsResult<()> {
-        ensure_supported_live_bar_price_type(bar_type)
-            .map_err(|e| BybitWsError::ClientError(e.to_string()))?;
-
-        let spec = bar_type.spec();
-        let interval = bar_spec_to_bybit_interval(spec.aggregation, spec.step.get() as u64)
-            .map_err(|e| BybitWsError::ClientError(e.to_string()))?;
-
-        let instrument_id = bar_type.instrument_id();
-        let raw_symbol = extract_raw_symbol(instrument_id.symbol.as_str());
-        let topic = format!(
-            "{}.{}.{raw_symbol}",
-            BybitWsPublicChannel::Kline.as_ref(),
-            interval
-        );
-
+        let topic = self.bar_topic(bar_type)?;
         let _guard = self.subscription_guard.lock().await;
 
         // Coordinate with reference counting to preserve cache for other subscribers
@@ -1668,6 +1637,18 @@ impl BybitWebSocketClient {
         }
 
         self.unsubscribe_locked(vec![topic], None).await
+    }
+
+    fn bar_topic(&self, bar_type: BarType) -> BybitWsResult<String> {
+        let interval = live_bar_type_to_bybit_interval(bar_type, self.product_type)
+            .map_err(|e| BybitWsError::ClientError(e.to_string()))?;
+
+        let instrument_id = bar_type.instrument_id();
+        let raw_symbol = extract_raw_symbol(instrument_id.symbol.as_str());
+        Ok(format!(
+            "{}.{interval}.{raw_symbol}",
+            BybitWsPublicChannel::Kline.as_ref()
+        ))
     }
 
     /// Subscribes to order updates.
@@ -3829,23 +3810,106 @@ pub(crate) mod tests {
         commands.try_recv().unwrap_err();
     }
 
+    #[rstest]
+    #[case::price(
+        "BTCUSDT-LINEAR.BYBIT-1-MINUTE-INDEX-EXTERNAL",
+        "Invalid bar type: Bybit bars only support LAST price type, received INDEX"
+    )]
+    #[case::interval(
+        "BTCUSDT-LINEAR.BYBIT-2-MINUTE-LAST-EXTERNAL",
+        "Bybit only supports minute intervals 1, 3, 5, 15, 30 (use HOUR for >= 60)"
+    )]
+    #[case::source(
+        "BTCUSDT-LINEAR.BYBIT-1-MINUTE-LAST-INTERNAL",
+        "Invalid bar type: Bybit bars only support EXTERNAL aggregation source, received INTERNAL"
+    )]
+    #[case::option(
+        "BTC-27MAR26-70000-P-OPTION.BYBIT-1-MINUTE-LAST-EXTERNAL",
+        "Bybit does not support kline/bar data for options"
+    )]
     #[tokio::test]
-    async fn test_unsubscribe_index_bars_preserves_last_subscription() {
+    async fn test_invalid_bar_operation_preserves_external_subscription(
+        #[case] bar_type: &str,
+        #[case] reason: &str,
+        #[values(true, false)] subscribe: bool,
+    ) {
         let client = BybitWebSocketClient::new_public(None, 20);
-        let last_type = BarType::from("BTCUSDT-LINEAR.BYBIT-1-MINUTE-LAST-EXTERNAL");
-        let index_type = BarType::from("BTCUSDT-LINEAR.BYBIT-1-MINUTE-INDEX-EXTERNAL");
-        let topic = "kline.1.BTCUSDT".to_string();
-        assert!(client.subscriptions.add_reference(&topic));
-        client.bar_types_cache.insert(topic.clone(), last_type);
+        let (mut commands, sender, subscriptions) = book_command_channel(&client).await;
+        let external = BarType::from("BTCUSDT-LINEAR.BYBIT-1-MINUTE-LAST-EXTERNAL");
+        let invalid = BarType::from(bar_type);
+        let topic = "kline.1.BTCUSDT";
+        client.subscribe_bars(external).await.unwrap();
 
-        let error = client.unsubscribe_bars(index_type).await.unwrap_err();
+        let HandlerCommand::Subscribe { topics } = commands.try_recv().unwrap() else {
+            panic!("Expected the initial bar subscription");
+        };
+
+        assert_eq!(topics.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&topics[0]).unwrap()["args"],
+            json!([topic])
+        );
+        subscriptions.confirm_subscribe(topic);
+
+        let result = if subscribe {
+            client.subscribe_bars(invalid).await
+        } else {
+            client.unsubscribe_bars(invalid).await
+        };
 
         assert_eq!(
-            error.to_string(),
-            "Client error: Invalid bar type: Bybit bars only support LAST price type, received INDEX"
+            result.unwrap_err().to_string(),
+            format!("Client error: {reason}")
         );
-        assert_eq!(client.subscriptions.get_reference_count(&topic), 1);
-        assert_eq!(client.bar_types_cache.get_cloned(&topic), Some(last_type));
+        assert_eq!(subscriptions.get_reference_count(topic), 1);
+        assert_eq!(client.bar_types_cache.len(), 1);
+        assert_eq!(
+            client.bar_types_cache.get_cloned(&topic.to_string()),
+            Some(external)
+        );
+        assert!(subscriptions.pending_subscribe_topics().is_empty());
+        assert!(subscriptions.pending_unsubscribe_topics().is_empty());
+        assert!(commands.is_empty());
+
+        let sender = sender.read().await.clone();
+        replay_public_subscriptions(&subscriptions, &client.subscription_guard, &sender).await;
+
+        let HandlerCommand::Subscribe { topics } = commands.try_recv().unwrap() else {
+            panic!("Expected the external bar subscription replay");
+        };
+
+        assert_eq!(topics.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&topics[0]).unwrap()["args"],
+            json!([topic])
+        );
+        assert!(commands.is_empty());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_option_socket_rejects_linear_bar_operations() {
+        let client = BybitWebSocketClient::new_public_with(
+            BybitProductType::Option,
+            BybitEnvironment::Testnet,
+            None,
+            20,
+            TransportBackend::default(),
+            None,
+        );
+        let (commands, _, subscriptions) = book_command_channel(&client).await;
+        let bar_type = BarType::from("BTCUSDT-LINEAR.BYBIT-1-MINUTE-LAST-EXTERNAL");
+
+        let subscribe = client.subscribe_bars(bar_type).await.unwrap_err();
+        let unsubscribe = client.unsubscribe_bars(bar_type).await.unwrap_err();
+        let reason = "Client error: Bybit does not support kline/bar data for options";
+
+        assert_eq!(subscribe.to_string(), reason);
+        assert_eq!(unsubscribe.to_string(), reason);
+        assert!(client.bar_types_cache.is_empty());
+        assert!(subscriptions.all_topics().is_empty());
+        assert!(subscriptions.pending_unsubscribe_topics().is_empty());
+        assert!(commands.is_empty());
     }
 
     #[tokio::test]

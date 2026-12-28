@@ -85,8 +85,8 @@ use crate::{
         enums::BybitProductType,
         instruments::{economics_differ, option_price_grid_differ},
         parse::{
-            INSTRUMENT_TAGS_KEY, ensure_supported_historical_bar_price_type,
-            ensure_supported_live_bar_price_type, extract_raw_symbol, make_bybit_symbol,
+            INSTRUMENT_TAGS_KEY, ensure_supported_historical_bar_price_type, extract_raw_symbol,
+            live_bar_type_to_bybit_interval, make_bybit_symbol,
         },
         status::{diff_and_emit_statuses, emit_status},
     },
@@ -1746,13 +1746,10 @@ impl DataClient for BybitDataClient {
 
     fn subscribe_bars(&mut self, cmd: SubscribeBars) -> anyhow::Result<()> {
         execute_bar_subscriptions(&cmd.bar_types, |bar_type| {
-            ensure_supported_live_bar_price_type(bar_type)?;
+            live_bar_type_to_bybit_interval(bar_type, None)?;
 
             let instrument_id = bar_type.instrument_id();
             let product_type = Self::get_product_type_for_instrument(instrument_id);
-            if product_type == BybitProductType::Option {
-                anyhow::bail!("Bybit does not support kline/bar data for options");
-            }
 
             let ws = self.get_ws_client_for_product(product_type)?.clone();
             self.spawn_ws(
@@ -1991,7 +1988,7 @@ impl DataClient for BybitDataClient {
 
     fn unsubscribe_bars(&mut self, cmd: &UnsubscribeBars) -> anyhow::Result<()> {
         execute_bar_subscriptions(&cmd.bar_types, |bar_type| {
-            ensure_supported_live_bar_price_type(bar_type)?;
+            live_bar_type_to_bybit_interval(bar_type, None)?;
 
             let instrument_id = bar_type.instrument_id();
             let product_type = Self::get_product_type_for_instrument(instrument_id);
@@ -5947,13 +5944,36 @@ pub(crate) mod tests {
     }
 
     #[rstest]
+    #[case::price(
+        "BTCUSDT-LINEAR.BYBIT-1-MINUTE-INDEX-EXTERNAL",
+        "Invalid bar type: Bybit bars only support LAST price type, received INDEX"
+    )]
+    #[case::interval(
+        "BTCUSDT-LINEAR.BYBIT-2-MINUTE-LAST-EXTERNAL",
+        "Bybit only supports minute intervals 1, 3, 5, 15, 30 (use HOUR for >= 60)"
+    )]
+    #[case::source(
+        "BTCUSDT-LINEAR.BYBIT-1-MINUTE-LAST-INTERNAL",
+        "Invalid bar type: Bybit bars only support EXTERNAL aggregation source, received INTERNAL"
+    )]
+    #[case::option(
+        "BTC-27MAR26-70000-P-OPTION.BYBIT-1-MINUTE-LAST-EXTERNAL",
+        "Bybit does not support kline/bar data for options"
+    )]
+    #[case::unconfigured(
+        "BTCUSD-INVERSE.BYBIT-1-MINUTE-LAST-EXTERNAL",
+        "No Bybit WebSocket client configured for Inverse"
+    )]
     #[tokio::test]
-    async fn test_index_bar_subscription_rejects_before_dispatch() {
+    async fn test_live_bar_subscription_rejects_before_dispatch(
+        #[case] bar_type: &str,
+        #[case] reason: &str,
+    ) {
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         set_data_event_sender(sender);
         let mut client =
             BybitDataClient::new(*BYBIT_CLIENT_ID, BybitDataClientConfig::default()).unwrap();
-        let bar_type = BarType::from("BTCUSDT-LINEAR.BYBIT-1-MINUTE-INDEX-EXTERNAL");
+        let bar_type = BarType::from(bar_type);
 
         let subscribe = SubscribeBars::new(
             bar_type,
@@ -5975,19 +5995,16 @@ pub(crate) mod tests {
             None,
         );
 
-        let reason = "Invalid bar type: Bybit bars only support LAST price type, received INDEX";
+        let subscribe_result = client.subscribe_bars(subscribe);
+        let unsubscribe_result = client.unsubscribe_bars(&unsubscribe);
+        for result in [subscribe_result, unsubscribe_result] {
+            let error = result.unwrap_err().downcast::<SubscriptionError>().unwrap();
+            assert_eq!(error.source.to_string(), reason);
+            assert_eq!(error.bar_types_accepted, []);
+            assert_eq!(error.instrument_ids_accepted, []);
+        }
 
-        assert_eq!(
-            client.subscribe_bars(subscribe).unwrap_err().to_string(),
-            reason
-        );
-        assert_eq!(
-            client
-                .unsubscribe_bars(&unsubscribe)
-                .unwrap_err()
-                .to_string(),
-            reason
-        );
+        assert!(client.command_tasks.is_empty());
     }
 
     #[rstest]

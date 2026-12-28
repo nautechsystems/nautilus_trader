@@ -61,9 +61,9 @@ use nautilus_common::{
             RequestInstrument, RequestInstruments, RequestOptionChainReferencePrice, RequestTrades,
             SubscribeBars, SubscribeBookDeltas, SubscribeCustomData, SubscribeInstrument,
             SubscribeInstrumentStatus, SubscribeInstruments, SubscribeMarkPrices,
-            SubscribeOptionGreeks, SubscribeQuotes, SubscribeTrades, UnsubscribeBookDeltas,
-            UnsubscribeCustomData, UnsubscribeMarkPrices, UnsubscribeOptionGreeks,
-            UnsubscribeQuotes, UnsubscribeTrades,
+            SubscribeOptionGreeks, SubscribeQuotes, SubscribeTrades, SubscriptionError,
+            UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeCustomData, UnsubscribeMarkPrices,
+            UnsubscribeOptionGreeks, UnsubscribeQuotes, UnsubscribeTrades,
         },
         system::SocketState,
     },
@@ -4423,6 +4423,85 @@ async fn test_data_client_live_bar_timestamp(#[case] on_close: bool, #[case] exp
     client.disconnect().await.unwrap();
     assert_eq!(bar.bar_type, bar_type);
     assert_eq!(bar.ts_event, UnixNanos::from(expected));
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_live_bar_batches_only_dispatch_accepted_members() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    set_data_event_sender(tx);
+    let mut client = BybitDataClient::new(*BYBIT_CLIENT_ID, create_test_config(addr)).unwrap();
+    client.connect().await.unwrap();
+
+    let first = BarType::from("BTCUSDT-LINEAR.BYBIT-1-MINUTE-LAST-EXTERNAL");
+    let unsupported = BarType::from("BTCUSDT-LINEAR.BYBIT-2-MINUTE-LAST-EXTERNAL");
+    let last = BarType::from("BTCUSDT-LINEAR.BYBIT-3-MINUTE-LAST-EXTERNAL");
+    let retained = BarType::from("BTCUSDT-LINEAR.BYBIT-5-MINUTE-LAST-EXTERNAL");
+    let internal = BarType::from("BTCUSDT-LINEAR.BYBIT-5-MINUTE-LAST-INTERNAL");
+
+    let command = SubscribeBars::new(
+        [first, unsupported, retained, last],
+        Some(*BYBIT_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    let unsubscribe = UnsubscribeBars::new(
+        [first, internal, last],
+        Some(*BYBIT_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    let error = client
+        .subscribe_bars(command)
+        .unwrap_err()
+        .downcast::<SubscriptionError>()
+        .unwrap();
+    assert_eq!(
+        error.source.to_string(),
+        "Bybit only supports minute intervals 1, 3, 5, 15, 30 (use HOUR for >= 60)"
+    );
+    assert_eq!(error.bar_types_accepted, [first, retained, last]);
+    assert_eq!(error.instrument_ids_accepted, []);
+
+    let retained_topic = "kline.5.BTCUSDT";
+    let expected_topics = ["kline.1.BTCUSDT", "kline.3.BTCUSDT", retained_topic];
+    wait_until_async(
+        || async {
+            let mut topics = state.subscriptions.lock().await.clone();
+            topics.sort_unstable();
+            topics == expected_topics
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let error = client
+        .unsubscribe_bars(&unsubscribe)
+        .unwrap_err()
+        .downcast::<SubscriptionError>()
+        .unwrap();
+    assert_eq!(
+        error.source.to_string(),
+        "Invalid bar type: Bybit bars only support EXTERNAL aggregation source, received INTERNAL"
+    );
+    assert_eq!(error.bar_types_accepted, [first, last]);
+    assert_eq!(error.instrument_ids_accepted, []);
+    wait_for_server_topics(&state, &[retained_topic]).await;
+
+    client
+        .unsubscribe_bars(&unsubscribe.with_bar_types(retained))
+        .unwrap();
+    wait_for_server_topics(&state, &[]).await;
+    client.disconnect().await.unwrap();
 }
 
 #[rstest]

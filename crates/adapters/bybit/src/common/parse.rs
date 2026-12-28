@@ -209,9 +209,9 @@ use nautilus_model::{
         Bar, BarType, BookOrder, FundingRateUpdate, OrderBookDelta, OrderBookDeltas, TradeTick,
     },
     enums::{
-        AccountType, AggressorSide, AssetClass, BarAggregation, BookAction, ExerciseStyle,
-        LiquiditySide, OptionKind, OrderSide, OrderStatus, OrderType, PositionSide, PriceType,
-        RecordFlag, SettlementType, TimeInForce, TriggerType,
+        AccountType, AggregationSource, AggressorSide, AssetClass, BarAggregation, BookAction,
+        ExerciseStyle, LiquiditySide, OptionKind, OrderSide, OrderStatus, OrderType, PositionSide,
+        PriceType, RecordFlag, SettlementType, TimeInForce, TriggerType,
     },
     events::account::state::AccountState,
     identifiers::{
@@ -323,13 +323,31 @@ pub(crate) fn ensure_supported_historical_bar_price_type(bar_type: BarType) -> a
     Ok(())
 }
 
-pub(crate) fn ensure_supported_live_bar_price_type(bar_type: BarType) -> anyhow::Result<()> {
-    let price_type = bar_type.spec().price_type;
+pub(crate) fn live_bar_type_to_bybit_interval(
+    bar_type: BarType,
+    socket_product: Option<BybitProductType>,
+) -> anyhow::Result<BybitKlineInterval> {
+    let symbol = bar_type.instrument_id().symbol;
     anyhow::ensure!(
-        price_type == PriceType::Last,
-        "Invalid bar type: Bybit bars only support LAST price type, received {price_type}"
+        socket_product != Some(BybitProductType::Option)
+            && BybitProductType::from_suffix(symbol.as_str()) != Some(BybitProductType::Option),
+        "Bybit does not support kline/bar data for options"
     );
-    Ok(())
+
+    let spec = bar_type.spec();
+    anyhow::ensure!(
+        spec.price_type == PriceType::Last,
+        "Invalid bar type: Bybit bars only support LAST price type, received {}",
+        spec.price_type
+    );
+
+    let source = bar_type.aggregation_source();
+    anyhow::ensure!(
+        source == AggregationSource::External,
+        "Invalid bar type: Bybit bars only support EXTERNAL aggregation source, received {source}"
+    );
+
+    bar_spec_to_bybit_interval(spec.aggregation, spec.step.get() as u64)
 }
 
 /// Converts a Nautilus bar aggregation and step to a Bybit kline interval.
