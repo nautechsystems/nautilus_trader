@@ -375,6 +375,28 @@ When partial rows are available, `on_historical_trades()` receives them before `
 reports `failure_reason`.
 See [Historical completion](../concepts/actors.md#historical-completion).
 
+### Instrument status
+
+The adapter maps the [documented Deribit instrument states](https://docs.deribit.com/subscriptions/market-data/instrumentstatekindcurrency)
+to `InstrumentStatus` events. The `is_trading` flag is true only for `TRADING`.
+
+| Deribit state | Market status action        | Meaning                                       |
+| ------------- | --------------------------- | --------------------------------------------- |
+| `open`        | `TRADING`                   | The order book accepts orders.                |
+| `settlement`  | `PAUSE`                     | Trading pauses during settlement or delivery. |
+| `delivered`   | `CLOSE`                     | The contract has expired and settled.         |
+| `inactive`    | `SUSPEND`                   | Deribit has deactivated the order book.       |
+| `locked`      | `HALT`                      | The order book accepts cancellations only.    |
+| `halted`      | `HALT`                      | An error has halted trading.                  |
+| `archivized`  | `NOT_AVAILABLE_FOR_TRADING` | Deribit has archived the expired instrument.  |
+
+After [daily settlement](https://support.deribit.com/hc/en-us/articles/29734325712413-Settlement)
+at 08:00 UTC, contracts that have not expired normally reopen.
+
+The adapter also accepts the legacy states `created` (`PRE_OPEN`), `started` (`TRADING`),
+`settled` and `closed` (`CLOSE`), and `terminated` (`NOT_AVAILABLE_FOR_TRADING`).
+For an unknown state, the adapter logs a warning and skips that notification.
+
 ### Notification coalescing
 
 Deribit documents a minimum 10 ms send interval for the channels below, with an immediate send

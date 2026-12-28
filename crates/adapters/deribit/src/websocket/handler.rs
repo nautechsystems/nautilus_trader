@@ -28,6 +28,7 @@ use std::{
 };
 
 use ahash::{AHashMap, AHashSet};
+use anyhow::Context;
 use futures_util::{StreamExt, future::BoxFuture};
 use indexmap::IndexMap;
 use nautilus_common::{
@@ -78,7 +79,7 @@ use super::{
     },
     messages::{
         DeribitAuthResult, DeribitBookMsg, DeribitCancelAllByInstrumentParams, DeribitCancelParams,
-        DeribitChartMsg, DeribitEditParams, DeribitHeartbeatParams, DeribitInstrumentStateMsg,
+        DeribitChartMsg, DeribitEditParams, DeribitHeartbeatParams, DeribitInstrumentLifecycleMsg,
         DeribitJsonRpcRequest, DeribitJsonRpcResponse, DeribitOrderMsg, DeribitOrderParams,
         DeribitOrderResponse, DeribitPerpetualMsg, DeribitPortfolioMsg, DeribitQuoteMsg,
         DeribitSubscribeParams, DeribitTickerMsg, DeribitTradeMsg, DeribitUserTradeMsg,
@@ -101,7 +102,6 @@ use crate::{
     common::{
         account::PortfolioState,
         consts::{DERIBIT_RATE_LIMIT_KEY_ORDER, DERIBIT_VENUE, DERIBIT_WS_SUBSCRIPTION_KEY},
-        enums::DeribitInstrumentState,
         parse::{parse_portfolio_to_account_state, use_cost_for_bar_volume},
     },
     data_types::DeribitVolatilityIndex,
@@ -2433,48 +2433,8 @@ impl DeribitWsFeedHandler {
                             }
                         }
                         DeribitWsChannel::InstrumentState => {
-                            match serde_json::from_str::<DeribitInstrumentStateMsg>(data.get()) {
-                                Ok(state_msg) => {
-                                    log::debug!(
-                                        "Instrument state change: {} -> {} (timestamp: {})",
-                                        state_msg.instrument_name,
-                                        state_msg.state,
-                                        state_msg.timestamp
-                                    );
-
-                                    let instrument_id = if let Some(instrument) =
-                                        instruments.get(&state_msg.instrument_name)
-                                    {
-                                        instrument.id()
-                                    } else {
-                                        log::debug!(
-                                            "Instrument '{}' not in cache, constructing ID",
-                                            state_msg.instrument_name
-                                        );
-
-                                        InstrumentId::new(
-                                            Symbol::new(state_msg.instrument_name),
-                                            *DERIBIT_VENUE,
-                                        )
-                                    };
-
-                                    let action = MarketStatusAction::from(state_msg.state);
-                                    let is_trading =
-                                        Some(state_msg.state == DeribitInstrumentState::Started);
-                                    let ts_event = UnixNanos::from(state_msg.timestamp * 1_000_000);
-
-                                    let status = InstrumentStatus::new(
-                                        instrument_id,
-                                        action,
-                                        ts_event,
-                                        ts_init,
-                                        None,
-                                        None,
-                                        is_trading,
-                                        None,
-                                        None,
-                                    );
-
+                            match Self::parse_instrument_status(data, &instruments, ts_init) {
+                                Ok(status) => {
                                     return Some(NautilusWsMessage::InstrumentStatus(status));
                                 }
                                 Err(e) => {
@@ -2868,6 +2828,60 @@ impl DeribitWsFeedHandler {
             }
             DeribitWsMessage::Reconnected => Some(NautilusWsMessage::Reconnected),
         }
+    }
+
+    fn parse_instrument_status(
+        data: &RawValue,
+        instruments: &AHashMap<Ustr, InstrumentAny>,
+        ts_init: UnixNanos,
+    ) -> anyhow::Result<InstrumentStatus> {
+        let DeribitInstrumentLifecycleMsg {
+            instrument_name,
+            state,
+            timestamp,
+        } = serde_json::from_str(data.get())?;
+
+        log::debug!(
+            "Instrument state change: {:?} -> {state} (timestamp: {timestamp})",
+            instrument_name.as_str()
+        );
+
+        let action = MarketStatusAction::try_from(state).map_err(|_| {
+            anyhow::anyhow!(
+                "unrecognized instrument state for {:?}",
+                instrument_name.as_str()
+            )
+        })?;
+
+        let ts_event = UnixNanos::from_millis_checked(timestamp)
+            .with_context(|| format!("invalid instrument status timestamp {timestamp}"))?;
+
+        let instrument_id = if let Some(instrument) = instruments.get(&instrument_name) {
+            instrument.id()
+        } else {
+            let symbol = Symbol::new_checked(instrument_name)?;
+
+            log::debug!(
+                "Instrument {:?} not in cache, constructing ID",
+                instrument_name.as_str()
+            );
+
+            InstrumentId::new(symbol, *DERIBIT_VENUE)
+        };
+
+        let is_trading = Some(action == MarketStatusAction::Trading);
+
+        Ok(InstrumentStatus::new(
+            instrument_id,
+            action,
+            ts_event,
+            ts_init,
+            None,
+            None,
+            is_trading,
+            None,
+            None,
+        ))
     }
 
     fn handle_unsubscribe_acknowledgement(
@@ -3992,6 +4006,7 @@ mod tests {
             testing::{load_test_json, routed_spot_instrument},
         },
         http::models::{DeribitInstrument, DeribitJsonRpcResponse},
+        websocket::messages::DeribitInstrumentLifecycleState,
     };
 
     fn routing_test_handler() -> DeribitWsFeedHandler {
@@ -4217,6 +4232,154 @@ mod tests {
             "params": { "channel": channel, "data": data }
         })
         .to_string()
+    }
+
+    #[rstest]
+    #[case::settlement(
+        0,
+        "BTC-PERPETUAL-CACHED.DERIBIT",
+        1_797_926_400_757_000_000,
+        MarketStatusAction::Pause,
+        false
+    )]
+    #[case::open(
+        1,
+        "BTC-PERPETUAL-CACHED.DERIBIT",
+        1_797_926_433_071_000_000,
+        MarketStatusAction::Trading,
+        true
+    )]
+    #[case::delivered(
+        2,
+        "BTC-22DEC26.DERIBIT",
+        1_797_926_432_304_000_000,
+        MarketStatusAction::Close,
+        false
+    )]
+    #[tokio::test]
+    async fn instrument_state_emits_observed_status(
+        #[case] index: usize,
+        #[case] instrument_id: &str,
+        #[case] ts_event: u64,
+        #[case] action: MarketStatusAction,
+        #[case] is_trading: bool,
+    ) {
+        let mut handler = routing_test_handler();
+        let ts_init = UnixNanos::from(1_797_926_433_123_456_789);
+        handler.clock = Box::leak(Box::new(AtomicTime::new(false, ts_init)));
+        let raw_symbol = Ustr::from("BTC-PERPETUAL");
+
+        let InstrumentAny::CryptoPerpetual(mut instrument) = handler
+            .instruments_cache
+            .load()
+            .get(&raw_symbol)
+            .unwrap()
+            .clone()
+        else {
+            panic!("expected cached BTC-PERPETUAL");
+        };
+
+        instrument.id = InstrumentId::from("BTC-PERPETUAL-CACHED.DERIBIT");
+        let instrument = InstrumentAny::CryptoPerpetual(instrument);
+        handler.instruments_cache.insert(raw_symbol, instrument);
+
+        let json = load_test_json("ws_instrument_state.json");
+        let messages: Vec<&RawValue> = serde_json::from_str(&json).unwrap();
+        let message = messages[index].get();
+
+        let Some(NautilusWsMessage::InstrumentStatus(status)) =
+            handler.process_raw_message(message).await
+        else {
+            panic!("expected instrument status for {message}");
+        };
+
+        assert_eq!(status.instrument_id, InstrumentId::from(instrument_id));
+        assert_eq!(status.ts_event.as_u64(), ts_event);
+        assert_eq!(status.ts_init, ts_init);
+        assert_eq!(status.action, action);
+        assert_eq!(status.is_trading, Some(is_trading));
+        assert_eq!(status.reason, None);
+        assert_eq!(status.trading_event, None);
+        assert_eq!(status.is_quoting, None);
+        assert_eq!(status.is_short_sell_restricted, None);
+    }
+
+    #[rstest]
+    #[case::inactive("inactive", MarketStatusAction::Suspend, false)]
+    #[case::locked("locked", MarketStatusAction::Halt, false)]
+    #[case::halted("halted", MarketStatusAction::Halt, false)]
+    #[case::archivized("archivized", MarketStatusAction::NotAvailableForTrading, false)]
+    #[case::created("created", MarketStatusAction::PreOpen, false)]
+    #[case::started("started", MarketStatusAction::Trading, true)]
+    #[case::settled("settled", MarketStatusAction::Close, false)]
+    #[case::closed("closed", MarketStatusAction::Close, false)]
+    #[case::terminated("terminated", MarketStatusAction::NotAvailableForTrading, false)]
+    #[tokio::test]
+    async fn instrument_state_emits_documented_and_legacy_status(
+        #[case] state: &str,
+        #[case] action: MarketStatusAction,
+        #[case] is_trading: bool,
+    ) {
+        let mut handler = routing_test_handler();
+        let data = serde_json::json!({
+            "instrument_name": "BTC-PERPETUAL",
+            "state": state,
+            "timestamp": 1_553_080_940_000_u64,
+        });
+        let message = subscription("instrument.state.future.BTC", &data);
+
+        let Some(NautilusWsMessage::InstrumentStatus(status)) =
+            handler.process_raw_message(&message).await
+        else {
+            panic!("expected instrument status for {state}");
+        };
+
+        assert_eq!(
+            status.instrument_id,
+            InstrumentId::from("BTC-PERPETUAL.DERIBIT")
+        );
+        assert_eq!(status.ts_event.as_u64(), 1_553_080_940_000_000_000);
+        assert_eq!(status.action, action);
+        assert_eq!(status.is_trading, Some(is_trading));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn instrument_state_rejects_unknown_state() {
+        let mut handler = routing_test_handler();
+        let data = serde_json::json!({
+            "instrument_name": "BTC-PERPETUAL",
+            "state": "archived",
+            "timestamp": 1_553_080_940_000_u64,
+        });
+        let message = subscription("instrument.state.future.BTC", &data);
+        let msg = serde_json::from_value::<DeribitInstrumentLifecycleMsg>(data).unwrap();
+
+        assert!(matches!(
+            MarketStatusAction::try_from(msg.state),
+            Err(DeribitInstrumentLifecycleState::Unknown)
+        ));
+        assert!(handler.process_raw_message(&message).await.is_none());
+    }
+
+    #[rstest]
+    #[case::empty_symbol("", 1_553_080_940_000)]
+    #[case::negative_timestamp("BTC-PERPETUAL", -1)]
+    #[case::timestamp_overflow("BTC-PERPETUAL", 18_446_744_073_710)]
+    #[tokio::test]
+    async fn instrument_state_rejects_invalid_fields(
+        #[case] instrument_name: &str,
+        #[case] timestamp: i64,
+    ) {
+        let mut handler = routing_test_handler();
+        let data = serde_json::json!({
+            "instrument_name": instrument_name,
+            "state": "open",
+            "timestamp": timestamp,
+        });
+        let message = subscription("instrument.state.future.BTC", &data);
+
+        assert!(handler.process_raw_message(&message).await.is_none());
     }
 
     #[rstest]
