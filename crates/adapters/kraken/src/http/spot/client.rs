@@ -74,10 +74,10 @@ use crate::{
             KrakenProductType, product_type_from_symbol,
         },
         parse::{
-            bar_type_to_spot_interval, normalize_currency_code, normalize_spot_symbol, parse_bar,
-            parse_fill_report, parse_order_status_report, parse_spot_instrument,
-            parse_tokenized_instrument, parse_trade_tick_from_array, parse_venue_order_id,
-            truncate_cl_ord_id,
+            bar_type_to_spot_interval, echoed_client_order_id, normalize_currency_code,
+            normalize_spot_symbol, parse_bar, parse_fill_report, parse_order_status_report,
+            parse_spot_instrument, parse_tokenized_instrument, parse_trade_tick_from_array,
+            parse_venue_order_id, truncate_cl_ord_id,
         },
         urls::get_kraken_http_base_url,
     },
@@ -818,7 +818,18 @@ impl KrakenSpotRawHttpClient {
         &self,
         trades: Option<bool>,
         userref: Option<i64>,
-        cl_ord_id: Option<&str>,
+    ) -> anyhow::Result<IndexMap<String, SpotOrder>, KrakenHttpError> {
+        self.get_open_orders_filtered(SpotOrderParams {
+            trades,
+            userref,
+            ..Default::default()
+        })
+        .await
+    }
+
+    async fn get_open_orders_filtered(
+        &self,
+        params: SpotOrderParams<'_>,
     ) -> anyhow::Result<IndexMap<String, SpotOrder>, KrakenHttpError> {
         if self.credential.is_none() {
             return Err(KrakenHttpError::AuthenticationError(
@@ -826,29 +837,7 @@ impl KrakenSpotRawHttpClient {
             ));
         }
 
-        let mut params: Vec<(&str, String)> = Vec::new();
-        if let Some(trades_flag) = trades {
-            params.push(("trades", trades_flag.to_string()));
-        }
-
-        if let Some(userref_val) = userref {
-            params.push(("userref", userref_val.to_string()));
-        }
-
-        if let Some(cl_ord_id_val) = cl_ord_id {
-            params.push(("cl_ord_id", cl_ord_id_val.to_string()));
-        }
-
-        let body = if params.is_empty() {
-            None
-        } else {
-            let encoded = serde_urlencoded::to_string(&params).map_err(|e| {
-                KrakenHttpError::RequestNotStarted(format!(
-                    "Failed to serialize OpenOrders params: {e}"
-                ))
-            })?;
-            Some(encoded.into_bytes())
-        };
+        let body = params.body()?;
 
         let response: KrakenResponse<SpotOpenOrdersResult> = self
             .send_request(Method::POST, "/0/private/OpenOrders", body, true)
@@ -862,7 +851,6 @@ impl KrakenSpotRawHttpClient {
     }
 
     /// Requests closed orders history (requires authentication).
-    #[expect(clippy::too_many_arguments)]
     pub async fn get_closed_orders(
         &self,
         trades: Option<bool>,
@@ -871,7 +859,22 @@ impl KrakenSpotRawHttpClient {
         end: Option<i64>,
         ofs: Option<i32>,
         closetime: Option<String>,
-        cl_ord_id: Option<&str>,
+    ) -> anyhow::Result<IndexMap<String, SpotOrder>, KrakenHttpError> {
+        self.get_closed_orders_filtered(SpotOrderParams {
+            trades,
+            userref,
+            start,
+            end,
+            ofs,
+            closetime: closetime.as_deref(),
+            cl_ord_id: None,
+        })
+        .await
+    }
+
+    async fn get_closed_orders_filtered(
+        &self,
+        params: SpotOrderParams<'_>,
     ) -> anyhow::Result<IndexMap<String, SpotOrder>, KrakenHttpError> {
         if self.credential.is_none() {
             return Err(KrakenHttpError::AuthenticationError(
@@ -879,45 +882,7 @@ impl KrakenSpotRawHttpClient {
             ));
         }
 
-        let mut params: Vec<(&str, String)> = Vec::new();
-        if let Some(trades_flag) = trades {
-            params.push(("trades", trades_flag.to_string()));
-        }
-
-        if let Some(userref_val) = userref {
-            params.push(("userref", userref_val.to_string()));
-        }
-
-        if let Some(start_val) = start {
-            params.push(("start", start_val.to_string()));
-        }
-
-        if let Some(end_val) = end {
-            params.push(("end", end_val.to_string()));
-        }
-
-        if let Some(ofs_val) = ofs {
-            params.push(("ofs", ofs_val.to_string()));
-        }
-
-        if let Some(closetime_val) = closetime {
-            params.push(("closetime", closetime_val));
-        }
-
-        if let Some(cl_ord_id_val) = cl_ord_id {
-            params.push(("cl_ord_id", cl_ord_id_val.to_string()));
-        }
-
-        let body = if params.is_empty() {
-            None
-        } else {
-            let encoded = serde_urlencoded::to_string(&params).map_err(|e| {
-                KrakenHttpError::RequestNotStarted(format!(
-                    "Failed to serialize ClosedOrders params: {e}"
-                ))
-            })?;
-            Some(encoded.into_bytes())
-        };
+        let body = params.body()?;
 
         let response: KrakenResponse<SpotClosedOrdersResult> = self
             .send_request(Method::POST, "/0/private/ClosedOrders", body, true)
@@ -1377,6 +1342,15 @@ impl KrakenSpotRawHttpClient {
     }
 }
 
+impl SpotOrderParams<'_> {
+    fn body(&self) -> Result<Option<Vec<u8>>, KrakenHttpError> {
+        let encoded = serde_urlencoded::to_string(self).map_err(|e| {
+            KrakenHttpError::RequestNotStarted(format!("Failed to serialize order filters: {e}"))
+        })?;
+        Ok((!encoded.is_empty()).then(|| encoded.into_bytes()))
+    }
+}
+
 #[derive(Clone)]
 enum RequestBody {
     Form(Option<Vec<u8>>),
@@ -1444,12 +1418,25 @@ pub(crate) type SpotBatchOrder = (
 );
 
 /// Order status reports from a spot read, with what the read covered.
+#[derive(Default)]
 pub(crate) struct SpotOrderReports {
     pub(crate) reports: Vec<OrderStatusReport>,
+    // A cl_ord_id is only a hint until the execution client checks the order cache
+    pub(crate) echoes: AHashMap<VenueOrderId, ClientOrderId>,
     pub(crate) coverage: ReportCoverage,
     /// The Kraken order type of each open order read. A report's order type cannot tell a
     /// trailing stop from a fixed one.
     pub(crate) open_order_types: Vec<(VenueOrderId, KrakenOrderType)>,
+}
+
+impl SpotOrderReports {
+    fn push(&mut self, report: OrderStatusReport, order: &SpotOrder) {
+        if let Some(echoed) = echoed_client_order_id(order.cl_ord_id.as_deref()) {
+            self.echoes.insert(report.venue_order_id, echoed);
+        }
+
+        self.reports.push(report);
+    }
 }
 
 /// High-level HTTP client for the Kraken Spot REST API.
@@ -2435,9 +2422,7 @@ impl KrakenSpotHttpClient {
         const PAGE_SIZE: i32 = 50;
 
         let ts_init = self.generate_ts_init();
-        let mut all_reports = Vec::new();
-        let mut coverage = ReportCoverage::default();
-        let mut open_order_types = Vec::new();
+        let mut read = SpotOrderReports::default();
 
         // A scoped read for an instrument this client does not hold can match nothing, so return
         // before the request rather than falling through and reporting every instrument's rows.
@@ -2449,19 +2434,19 @@ impl KrakenSpotHttpClient {
                 .is_none()
         {
             if product_type_from_symbol(target_id.symbol.as_str()) == KrakenProductType::Spot {
-                coverage.truncate(None);
+                read.coverage.truncate(None);
             }
 
-            return Ok(SpotOrderReports {
-                reports: all_reports,
-                coverage,
-                open_order_types,
-            });
+            return Ok(read);
         }
 
         let open_orders = self
             .inner
-            .get_open_orders(Some(true), None, cl_ord_id)
+            .get_open_orders_filtered(SpotOrderParams {
+                trades: Some(true),
+                cl_ord_id,
+                ..Default::default()
+            })
             .await?;
 
         for (order_id, order) in &open_orders {
@@ -2473,7 +2458,7 @@ impl KrakenSpotHttpClient {
                     Some(inst) if inst.id() != *target_id => continue,
                     // Unresolved, the row may be the scoped instrument's own
                     None => {
-                        coverage.skip(order_id);
+                        read.coverage.skip(order_id);
                         continue;
                     }
                     Some(_) => {}
@@ -2495,16 +2480,13 @@ impl KrakenSpotHttpClient {
                         anyhow::anyhow!("OpenOrders: failed to parse order {order_id}: {e}")
                     })?;
 
-            open_order_types.push((report.venue_order_id, order.descr.ordertype));
-            all_reports.push(report);
+            read.open_order_types
+                .push((report.venue_order_id, order.descr.ordertype));
+            read.push(report, order);
         }
 
         if open_only {
-            return Ok(SpotOrderReports {
-                reports: all_reports,
-                coverage,
-                open_order_types,
-            });
+            return Ok(read);
         }
 
         // Kraken API expects Unix timestamps in seconds
@@ -2518,21 +2500,20 @@ impl KrakenSpotHttpClient {
                 log::warn!(
                     "ClosedOrders pagination hit the cap of {MAX_REPORT_PAGES} pages; returning a truncated set and marking it incomplete"
                 );
-                coverage.truncate(None);
+                read.coverage.truncate(None);
                 break;
             }
 
             let closed_orders = self
                 .inner
-                .get_closed_orders(
-                    Some(true),
-                    None,
-                    start_ts,
-                    end_ts,
-                    Some(offset),
-                    None,
+                .get_closed_orders_filtered(SpotOrderParams {
+                    trades: Some(true),
+                    start: start_ts,
+                    end: end_ts,
+                    ofs: Some(offset),
                     cl_ord_id,
-                )
+                    ..Default::default()
+                })
                 .await?;
 
             if closed_orders.is_empty() {
@@ -2548,7 +2529,7 @@ impl KrakenSpotHttpClient {
                         Some(inst) if inst.id() != *target_id => continue,
                         // Unresolved, the row may be the scoped instrument's own
                         None => {
-                            coverage.skip(order_id);
+                            read.coverage.skip(order_id);
                             continue;
                         }
                         Some(_) => {}
@@ -2562,15 +2543,15 @@ impl KrakenSpotHttpClient {
                         "ClosedOrders: instrument not in cache for pair {}, skipping order {order_id}",
                         order.descr.pair
                     );
-                    coverage.skip(order_id);
+                    read.coverage.skip(order_id);
                     continue;
                 };
 
                 match parse_order_status_report(order_id, order, &instrument, account_id, ts_init) {
-                    Ok(report) => all_reports.push(report),
+                    Ok(report) => read.push(report, order),
                     Err(e) => {
                         log::warn!("Failed to parse order {order_id}: {e}");
-                        coverage.skip(order_id);
+                        read.coverage.skip(order_id);
                     }
                 }
             }
@@ -2578,11 +2559,7 @@ impl KrakenSpotHttpClient {
             offset += PAGE_SIZE;
         }
 
-        Ok(SpotOrderReports {
-            reports: all_reports,
-            coverage,
-            open_order_types,
-        })
+        Ok(read)
     }
 
     /// Requests fill/trade reports from Kraken.

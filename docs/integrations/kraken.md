@@ -889,9 +889,8 @@ not rejected, and the streams or reconciliation resolve the order. On Futures, t
 a venue order ID, so if a submitted order's stream frames are lost too and no open check (`open_check_interval_secs`)
 reads it before the in-flight retries run out, `SubmissionRecoveryPolicy::ResolveLocally` closes it locally, even while
 the venue holds it; the default `SubmissionRecoveryPolicy::RetainUnresolved` instead leaves it unresolved for later
-venue evidence. On Spot, `query_order` and single-order lookups without a venue order ID query `OpenOrders` and
-`ClosedOrders` filtered by the order's shortened `cl_ord_id` and map the echoed ID back to the full cached client order
-ID when it matches uniquely on instrument, side, and placement time.
+venue evidence. On Spot, `query_order` and single-order status lookups without a venue order ID read
+`OpenOrders` and `ClosedOrders` filtered by the `cl_ord_id` sent to Kraken.
 
 A trade or fill ID that is empty, blank, not ASCII, or longer than 36 characters is handled like an unrepresentable
 venue order ID: a report row carrying one counts as unparsable, and a stream fill or public trade carrying one is
@@ -946,6 +945,15 @@ page, with a cap of 500 pages per read. Reaching the cap logs a warning:
 ### Spot reconciliation
 
 #### Order status reports
+
+The Spot execution client identifies an order by its cached venue order ID (`txid`) first. Kraken can
+reuse a `cl_ord_id` after an order closes. Whether the ID is full or shortened, it must match one
+submitted order on the account that has no venue order ID. The instrument and side must match, and
+Kraken's placement time must be no earlier than five seconds before the order's creation.
+
+If the row matches no cached order, or more than one match is possible in either direction, the
+report keeps its `txid` and leaves `client_order_id` empty. An ambiguous lookup by client order ID
+fails so reconciliation can retry without treating the order as missing.
 
 - Open orders: Fetches all currently active orders.
 - Closed orders: Fetches historical orders with pagination support.

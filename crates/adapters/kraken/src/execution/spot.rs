@@ -29,7 +29,7 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use jiff::Timestamp;
 use nautilus_common::{
-    cache::{Cache, InstrumentLookupError},
+    cache::InstrumentLookupError,
     clients::ExecutionClient,
     live::runner::get_exec_event_sender,
     messages::execution::{
@@ -85,7 +85,10 @@ use crate::{
     config::KrakenExecutionClientConfig,
     http::{
         KrakenSpotCancelOrderBatchParams, KrakenSpotCancelOrderParamsBuilder, KrakenSpotHttpClient,
-        spot::{client::KRAKEN_SPOT_DEFAULT_RATE_LIMIT_PER_SECOND, models::SpotBatchOrderResponse},
+        spot::{
+            client::{KRAKEN_SPOT_DEFAULT_RATE_LIMIT_PER_SECOND, SpotOrderReports},
+            models::SpotBatchOrderResponse,
+        },
     },
     websocket::{
         dispatch::{
@@ -102,9 +105,7 @@ use crate::{
     },
 };
 
-/// Allowance for skew between the node's clock, which stamps an order's creation, and the venue's,
-/// which stamps its placement, kept short so an older order whose client order ID shortens alike
-/// stays unattributed.
+/// Maximum clock skew between local order creation and an earlier Kraken placement.
 const SPOT_ORDER_MATCH_CLOCK_SKEW: DurationNanos = DurationNanos::from_secs(5);
 
 /// Kraken Spot execution client.
@@ -323,85 +324,20 @@ impl KrakenSpotExecutionClient {
         }
     }
 
-    /// Resolves each REST order report's `client_order_id` to its full Nautilus ID.
-    ///
-    /// A report whose venue order ID is indexed in cache takes that order's ID. Otherwise its
-    /// echoed `cl_ord_id` must match exactly one submitted, unindexed cached order on the same
-    /// instrument and side, placed no earlier than `SPOT_ORDER_MATCH_CLOCK_SKEW` before that
-    /// order's creation, and no other venue order may match it. A report that matches no order
-    /// this way carries no client order ID, since reconciliation would match the echo by ID alone.
-    fn name_order_reports(&self, reports: &mut [OrderStatusReport]) {
+    fn cached_venue_order_id(&self, id: ClientOrderId) -> Option<VenueOrderId> {
         let cache = self.core.cache();
-        let unindexed_orders: Vec<(ClientOrderId, String, InstrumentId, OrderSide, UnixNanos)> =
-            cache
-                .orders_refs(
-                    Some(&self.core.venue),
-                    None,
-                    None,
-                    Some(&self.core.account_id),
-                    None,
-                )
-                .into_iter()
-                .filter(|order| order.venue_order_id().is_none() && order.ts_submitted().is_some())
-                .map(|order| {
-                    let cid = order.client_order_id();
-                    (
-                        cid,
-                        truncate_cl_ord_id(&cid),
-                        order.instrument_id(),
-                        order.order_side(),
-                        order.ts_init(),
-                    )
-                })
-                .collect();
+        cache
+            .venue_order_id(&id)
+            .copied()
+            .or_else(|| cache.order_ref(&id)?.venue_order_id())
+    }
 
-        let mut venues_by_order: AHashMap<ClientOrderId, AHashSet<VenueOrderId>> = AHashMap::new();
-
-        for report in reports.iter_mut() {
-            if let Some(owner) = cache.client_order_id(&report.venue_order_id) {
-                report.client_order_id = Some(*owner);
-                continue;
-            }
-
-            let Some(echoed) = report.client_order_id.take() else {
-                continue;
-            };
-
-            let matches: Vec<ClientOrderId> = unindexed_orders
-                .iter()
-                .filter(|(cid, shortened, instrument_id, side, created)| {
-                    (*cid == echoed || shortened == echoed.as_str())
-                        && *instrument_id == report.instrument_id
-                        && report.order_side == Some(*side)
-                        && report
-                            .ts_accepted
-                            .saturating_add(SPOT_ORDER_MATCH_CLOCK_SKEW)
-                            >= *created
-                })
-                .map(|(cid, ..)| *cid)
-                .collect();
-
-            for cid in &matches {
-                venues_by_order
-                    .entry(*cid)
-                    .or_default()
-                    .insert(report.venue_order_id);
-            }
-
-            if let [cid] = matches.as_slice() {
-                report.client_order_id = Some(*cid);
-            }
-        }
-
-        for report in reports {
-            if report.client_order_id.is_some_and(|cid| {
-                venues_by_order
-                    .get(&cid)
-                    .is_some_and(|venues| venues.len() > 1)
-            }) {
-                report.client_order_id = None;
-            }
-        }
+    fn name_order_reports(
+        &self,
+        read: &mut SpotOrderReports,
+        instrument_id: Option<&InstrumentId>,
+    ) {
+        SpotOrderMatcher::new(&self.core, instrument_id, Some(read)).resolve(read);
     }
 
     fn reconcile_dispatch_closes(&self, reports: &[OrderStatusReport]) {
@@ -1668,17 +1604,19 @@ impl ExecutionClient for KrakenSpotExecutionClient {
         );
 
         let account_id = self.core.account_id;
-        let cached = cached_order_for_status_command(&self.core.cache(), cmd);
-        let queried = SpotQueriedOrder::new(cmd, cached.as_ref());
-        let cl_ord_id_filter = if queried.venue_order_id.is_none() {
-            queried.client_order_id.as_ref().map(truncate_cl_ord_id)
-        } else {
-            None
-        };
+        let venue_order_id = cmd.venue_order_id.or_else(|| {
+            cmd.client_order_id
+                .and_then(|id| self.cached_venue_order_id(id))
+        });
+        let cl_ord_id = cmd
+            .client_order_id
+            .as_ref()
+            .filter(|_| venue_order_id.is_none())
+            .map(truncate_cl_ord_id);
 
         // Scoped to the command's instrument, so an unresolvable open order on another pair is out
         // of scope for this lookup rather than failing it.
-        let read = self
+        let mut read = self
             .http
             .request_order_status_reports_checked(
                 account_id,
@@ -1686,17 +1624,13 @@ impl ExecutionClient for KrakenSpotExecutionClient {
                 None,
                 None,
                 false,
-                cl_ord_id_filter.as_deref(),
+                cl_ord_id.as_deref(),
             )
             .await?;
         self.ws_dispatch_state
             .record_order_report_types(&read.open_order_types, &read.reports);
-        let (reports, coverage) = (read.reports, read.coverage);
-
-        let matched = {
-            let cache = self.core.cache();
-            queried.find_report(&cache, &self.core, &reports)?
-        };
+        let matcher = SpotOrderMatcher::new(&self.core, cmd.instrument_id.as_ref(), Some(&read));
+        let matched = matcher.find_report(&mut read, venue_order_id, cmd.client_order_id)?;
 
         if matched.is_some() {
             self.reconcile_dispatch_closes(matched.as_slice());
@@ -1705,11 +1639,12 @@ impl ExecutionClient for KrakenSpotExecutionClient {
 
         // Absence answers that the venue has no such order, so it needs a read that rules the
         // order out; otherwise reconciliation defers.
+        let cached = cached_order_for_status_command(&self.core.cache(), cmd);
         absent_unless_unread(
-            &coverage,
-            queried.venue_order_id,
+            &read.coverage,
+            venue_order_id,
             cached.as_ref().map(earliest_venue_time),
-            &status_command_label(cmd, queried.venue_order_id),
+            &status_command_label(cmd, venue_order_id),
         )
     }
 
@@ -1737,7 +1672,7 @@ impl ExecutionClient for KrakenSpotExecutionClient {
                 None,
             )
             .await?;
-        self.name_order_reports(&mut read.reports);
+        self.name_order_reports(&mut read, cmd.instrument_id.as_ref());
         self.ws_dispatch_state
             .record_order_report_types(&read.open_order_types, &read.reports);
         self.reconcile_dispatch_closes(&read.reports);
@@ -1804,12 +1739,12 @@ impl ExecutionClient for KrakenSpotExecutionClient {
         // Read closed orders as well as open ones, matching the shared default. An order that
         // reached a terminal state while the node was down is only visible through ClosedOrders.
         // The lookback cutoff and the closed-order page cap bound the read.
-        let read = self
+        let mut read = self
             .http
             .request_order_status_reports_checked(account_id, None, start, None, false, None)
             .await?;
-        let (mut order_reports, orders_coverage) = (read.reports, read.coverage);
-        self.name_order_reports(&mut order_reports);
+        self.name_order_reports(&mut read, None);
+        let (order_reports, orders_coverage) = (read.reports, read.coverage);
         self.ws_dispatch_state.align_restored_orders(&order_reports);
         self.ws_dispatch_state
             .record_order_report_types(&read.open_order_types, &order_reports);
@@ -1915,157 +1850,37 @@ impl ExecutionClient for KrakenSpotExecutionClient {
         let http = self.http.clone();
         let emitter = self.emitter.clone();
         let ws_dispatch_state = Arc::clone(&self.ws_dispatch_state);
-
-        let cached = self.core.cache().order_owned(&client_order_id);
         let venue_order_id = cmd
             .venue_order_id
-            .or_else(|| cached.as_ref().and_then(Order::venue_order_id));
-
-        if let Some(venue_order_id) = venue_order_id {
-            let cached_client_order_id =
-                self.core.cache().client_order_id(&venue_order_id).copied();
-
-            self.spawn_task("query_order", async move {
-                // Scoped to the queried instrument, so an unresolvable open order on another pair is
-                // out of scope for this lookup rather than failing it.
-                let read = http
-                    .request_order_status_reports_checked(
-                        account_id,
-                        Some(instrument_id),
-                        None,
-                        None,
-                        true,
-                        None,
-                    )
-                    .await
-                    .context("Failed to query order")?;
-
-                ws_dispatch_state
-                    .record_order_report_types(&read.open_order_types, &read.reports);
-                match read
-                    .reports
-                    .into_iter()
-                    .find(|r| r.venue_order_id == venue_order_id)
-                {
-                    Some(mut report) => {
-                        report.client_order_id = cached_client_order_id;
-                        emitter.send_order_status_report(report);
-                    }
-                    None => log::warn!(
-                        "No open order {venue_order_id} found for {instrument_id}; no report emitted"
-                    ),
-                }
-                Ok(())
-            });
-
-            return Ok(());
-        }
-
-        // Without a venue order ID, filter OpenOrders and ClosedOrders by the shortened
-        // client order ID, so a REST order that is already resting or closed is found.
-        let cl_ord_id = truncate_cl_ord_id(&client_order_id);
-        let cached_meta = cached
-            .as_ref()
-            .map(|order| (order.instrument_id(), order.order_side(), order.ts_init()));
-        let (owned_by_other, competing_unindexed) = {
-            let cache = self.core.cache();
-            let mut owned = AHashSet::new();
-            let mut competing = Vec::new();
-
-            for order in cache.orders_refs(
-                Some(&self.core.venue),
-                Some(&instrument_id),
-                None,
-                Some(&account_id),
-                None,
-            ) {
-                let other_cid = order.client_order_id();
-                if other_cid == client_order_id {
-                    continue;
-                }
-
-                if let Some(vid) = order.venue_order_id() {
-                    owned.insert(vid);
-                } else if order.ts_submitted().is_some()
-                    && (other_cid.as_str() == cl_ord_id
-                        || truncate_cl_ord_id(&other_cid) == cl_ord_id)
-                {
-                    competing.push((order.order_side(), order.ts_init()));
-                }
-            }
-            (owned, competing)
-        };
+            .or_else(|| self.cached_venue_order_id(client_order_id));
+        let matcher = SpotOrderMatcher::for_query(&self.core, &instrument_id, venue_order_id);
 
         self.spawn_task("query_order", async move {
-            let read = http
+            let cl_ord_id = venue_order_id
+                .is_none()
+                .then(|| truncate_cl_ord_id(&client_order_id));
+            let mut read = http
                 .request_order_status_reports_checked(
                     account_id,
                     Some(instrument_id),
                     None,
                     None,
-                    false,
-                    Some(&cl_ord_id),
+                    venue_order_id.is_some(),
+                    cl_ord_id.as_deref(),
                 )
                 .await
                 .context("Failed to query order")?;
 
             ws_dispatch_state.record_order_report_types(&read.open_order_types, &read.reports);
 
-            let matches: Vec<OrderStatusReport> = read
-                .reports
-                .into_iter()
-                .filter(|r| {
-                    !owned_by_other.contains(&r.venue_order_id)
-                        && r.client_order_id.is_some_and(|echoed| {
-                            echoed == client_order_id || echoed.as_str() == cl_ord_id
-                        })
-                        && cached_meta.is_none_or(|(inst, side, created)| {
-                            r.instrument_id == inst
-                                && r.order_side == Some(side)
-                                && r.ts_accepted
-                                    .saturating_add(SPOT_ORDER_MATCH_CLOCK_SKEW)
-                                    >= created
-                        })
-                })
-                .collect();
-
-            let Some(mut first) = matches.first().cloned() else {
-                log::warn!(
-                    "No order matching client_order_id={client_order_id} found for {instrument_id}; \
-                     no report emitted"
-                );
-                return Ok(());
-            };
-
-            if matches
-                .iter()
-                .any(|r| r.venue_order_id != first.venue_order_id)
+            if let Some(report) =
+                matcher.find_report(&mut read, venue_order_id, Some(client_order_id))?
             {
-                log::warn!(
-                    "Multiple venue orders match client_order_id={client_order_id} for \
-                     {instrument_id}; deferring rather than emitting an ambiguous report"
-                );
-                return Ok(());
+                emitter.send_order_status_report(report);
+            } else {
+                log::warn!("No order found for {client_order_id} on {instrument_id}");
             }
 
-            if competing_unindexed.iter().any(|&(other_side, other_created)| {
-                first.order_side == Some(other_side)
-                    && first
-                        .ts_accepted
-                        .saturating_add(SPOT_ORDER_MATCH_CLOCK_SKEW)
-                        >= other_created
-            }) {
-                log::warn!(
-                    "Venue order {} echoing {:?} could also belong to another cached order on \
-                     {instrument_id}; deferring rather than emitting an ambiguous report",
-                    first.venue_order_id,
-                    first.client_order_id,
-                );
-                return Ok(());
-            }
-
-            first.client_order_id = Some(client_order_id);
-            emitter.send_order_status_report(first);
             Ok(())
         });
 
@@ -2620,120 +2435,231 @@ fn with_startup_read_fills(
     fill_reports
 }
 
-/// The Spot order a single-order status lookup asks about, and how a venue row is tied to it.
-struct SpotQueriedOrder {
-    venue_order_id: Option<VenueOrderId>,
-    client_order_id: Option<ClientOrderId>,
-    cached: Option<(InstrumentId, OrderSide, UnixNanos)>,
+/// The order data needed by both the execution thread and a spawned `query_order` task.
+#[derive(Default)]
+struct SpotOrderMatcher {
+    owners: AHashMap<VenueOrderId, ClientOrderId>,
+    pending: AHashMap<String, Vec<SpotOrderCandidate>>,
 }
 
-impl SpotQueriedOrder {
-    fn new(cmd: &GenerateOrderStatusReport, cached: Option<&OrderAny>) -> Self {
-        Self {
-            venue_order_id: cmd
-                .venue_order_id
-                .or_else(|| cached.and_then(Order::venue_order_id)),
-            client_order_id: cmd
-                .client_order_id
-                .or_else(|| cached.map(Order::client_order_id)),
-            cached: cached
-                .map(|order| (order.instrument_id(), order.order_side(), order.ts_init())),
+struct SpotOrderCandidate {
+    id: ClientOrderId,
+    instrument_id: InstrumentId,
+    side: OrderSide,
+    created: UnixNanos,
+}
+
+impl SpotOrderCandidate {
+    fn matches(&self, report: &OrderStatusReport) -> bool {
+        report.instrument_id == self.instrument_id
+            && report.order_side == Some(self.side)
+            && report
+                .ts_accepted
+                .saturating_add(SPOT_ORDER_MATCH_CLOCK_SKEW)
+                >= self.created
+    }
+}
+
+impl SpotOrderMatcher {
+    fn for_query(
+        core: &ExecutionClientCore,
+        instrument_id: &InstrumentId,
+        venue_order_id: Option<VenueOrderId>,
+    ) -> Self {
+        if let Some(txid) = venue_order_id
+            && let Some(&id) = core.cache().client_order_id(&txid)
+        {
+            let mut matcher = Self::default();
+            matcher.owners.insert(txid, id);
+            return matcher;
         }
+
+        Self::new(core, Some(instrument_id), None)
+    }
+
+    fn new(
+        core: &ExecutionClientCore,
+        instrument_id: Option<&InstrumentId>,
+        read: Option<&SpotOrderReports>,
+    ) -> Self {
+        let cache = core.cache();
+        let mut matcher = Self::default();
+
+        if let Some(read) = read {
+            for report in &read.reports {
+                let txid = report.venue_order_id;
+                if let Some(&owner) = cache.client_order_id(&txid) {
+                    matcher.owners.insert(txid, owner);
+                }
+            }
+
+            if read
+                .echoes
+                .keys()
+                .all(|txid| matcher.owners.contains_key(txid))
+            {
+                return matcher;
+            }
+        }
+
+        for id in cache.iter_client_order_ids(
+            Some(&core.venue),
+            instrument_id,
+            None,
+            Some(&core.account_id),
+        ) {
+            let Some(order) = cache.order_ref(&id) else {
+                continue;
+            };
+
+            if let Some(txid) = cache
+                .venue_order_id(&id)
+                .copied()
+                .or_else(|| order.venue_order_id())
+            {
+                // A spawned query cannot borrow the cache after the HTTP read
+                if read.is_none() {
+                    matcher.owners.insert(txid, id);
+                    for alias in order.venue_order_ids() {
+                        matcher.owners.insert(*alias, id);
+                    }
+                }
+                continue;
+            }
+
+            if order.ts_submitted().is_none() {
+                continue;
+            }
+
+            matcher
+                .pending
+                .entry(truncate_cl_ord_id(&id))
+                .or_default()
+                .push(SpotOrderCandidate {
+                    id,
+                    instrument_id: order.instrument_id(),
+                    side: order.order_side(),
+                    created: order.ts_init(),
+                });
+        }
+
+        matcher
+    }
+
+    /// An indexed txid is authoritative. Otherwise the order and the txid must each
+    /// have exactly one possible match, even across the open and closed reads.
+    fn resolve(&self, read: &mut SpotOrderReports) -> AHashSet<ClientOrderId> {
+        let mut inferred = AHashMap::new();
+        let mut ambiguous = AHashSet::new();
+
+        for report in &mut read.reports {
+            let txid = report.venue_order_id;
+            report.client_order_id = self.owners.get(&txid).copied();
+            if report.client_order_id.is_some() {
+                continue;
+            }
+
+            let Some(orders) = read
+                .echoes
+                .get(&txid)
+                .and_then(|echo| self.pending.get(echo.as_str()))
+            else {
+                continue;
+            };
+
+            for order in orders {
+                if !order.matches(report) {
+                    continue;
+                }
+
+                if let Some(previous) = report.client_order_id.replace(order.id) {
+                    ambiguous.insert(previous);
+                    ambiguous.insert(order.id);
+                }
+
+                if inferred
+                    .insert(order.id, txid)
+                    .is_some_and(|other| other != txid)
+                {
+                    ambiguous.insert(order.id);
+                }
+            }
+        }
+
+        for report in &mut read.reports {
+            if report
+                .client_order_id
+                .is_some_and(|id| ambiguous.contains(&id))
+            {
+                report.client_order_id = None;
+            }
+        }
+
+        ambiguous
     }
 
     fn find_report(
         &self,
-        cache: &Cache,
-        core: &ExecutionClientCore,
-        reports: &[OrderStatusReport],
+        read: &mut SpotOrderReports,
+        venue_order_id: Option<VenueOrderId>,
+        client_order_id: Option<ClientOrderId>,
     ) -> anyhow::Result<Option<OrderStatusReport>> {
-        if let Some(venue_order_id) = self.venue_order_id {
-            return Ok(reports
-                .iter()
-                .find(|report| report.venue_order_id == venue_order_id)
-                .cloned()
-                .map(|mut report| {
-                    report.client_order_id = cache.client_order_id(&venue_order_id).copied();
-                    report
-                }));
+        let ambiguous = self.resolve(read);
+
+        // A fill between OpenOrders and ClosedOrders can put the same txid in both
+        if let Some(txid) = venue_order_id {
+            return Ok(read
+                .reports
+                .drain(..)
+                .rfind(|report| report.venue_order_id == txid));
         }
 
-        let Some(client_order_id) = self.client_order_id else {
+        let Some(id) = client_order_id else {
             return Ok(None);
         };
-        let expected_echo = truncate_cl_ord_id(&client_order_id);
 
-        let matches_report = |report: &OrderStatusReport| -> bool {
-            let indexed_for_another = cache
-                .client_order_id(&report.venue_order_id)
-                .is_some_and(|owner| *owner != client_order_id);
+        if ambiguous.contains(&id) {
+            anyhow::bail!("Ambiguous Kraken Spot order for client_order_id={id}");
+        }
 
-            if indexed_for_another {
-                return false;
+        let echoed = truncate_cl_ord_id(&id);
+        let candidate = self
+            .pending
+            .get(&echoed)
+            .and_then(|orders| orders.iter().find(|order| order.id == id));
+
+        for report in &read.reports {
+            let txid = report.venue_order_id;
+            if self.owners.contains_key(&txid) {
+                continue;
             }
-            let echoes_id = report.client_order_id.is_some_and(|echoed| {
-                echoed == client_order_id || echoed.as_str() == expected_echo
-            });
-            echoes_id
-                && self.cached.is_none_or(|(inst, side, created)| {
-                    report.instrument_id == inst
-                        && report.order_side == Some(side)
-                        && report
-                            .ts_accepted
-                            .saturating_add(SPOT_ORDER_MATCH_CLOCK_SKEW)
-                            >= created
-                })
-        };
 
-        let mut candidates = reports.iter().filter(|report| matches_report(report));
-        let Some(first) = candidates.next() else {
-            return Ok(None);
-        };
-
-        if candidates.any(|report| report.venue_order_id != first.venue_order_id) {
-            anyhow::bail!(
-                "Reports of several venue orders carry the client order ID of order \
-                 {client_order_id}; deferring rather than taking one of them",
-            );
+            match read.echoes.get(&txid) {
+                // A filtered row with no usable echo cannot establish absence
+                None if candidate.is_none_or(|order| order.matches(report)) => {
+                    read.coverage.skip(txid.as_str());
+                }
+                Some(echo) if candidate.is_none() && echo.as_str() == echoed => {
+                    anyhow::bail!(
+                        "No cached submission to verify Kraken Spot client_order_id={id}"
+                    );
+                }
+                _ => {}
+            }
         }
 
-        let competing_other = cache
-            .orders_refs(
-                Some(&core.venue),
-                Some(&first.instrument_id),
-                None,
-                Some(&core.account_id),
-                None,
-            )
-            .into_iter()
-            .find(|other| {
-                let other_cid = other.client_order_id();
-                other_cid != client_order_id
-                    && other.ts_submitted().is_some()
-                    && other.venue_order_id().is_none()
-                    && first.order_side == Some(other.order_side())
-                    && first
-                        .ts_accepted
-                        .saturating_add(SPOT_ORDER_MATCH_CLOCK_SKEW)
-                        >= other.ts_init()
-                    && (first.client_order_id == Some(other_cid)
-                        || truncate_cl_ord_id(&other_cid) == expected_echo)
-            });
-
-        if let Some(other) = competing_other {
-            anyhow::bail!(
-                "Report of venue order {} carrying {:?} could belong to cached order {} or \
-                 order {client_order_id}; deferring until the cache ties the venue order to one \
-                 of them",
-                first.venue_order_id,
-                first.client_order_id,
-                other.client_order_id(),
-            );
+        let matched = read
+            .reports
+            .drain(..)
+            .rfind(|report| report.client_order_id == Some(id));
+        if let Some(report) = &matched
+            && !read.coverage.is_complete()
+            && !self.owners.contains_key(&report.venue_order_id)
+        {
+            anyhow::bail!("Incomplete Kraken Spot order read for client_order_id={id}");
         }
 
-        let mut report = first.clone();
-        report.client_order_id = Some(client_order_id);
-        Ok(Some(report))
+        Ok(matched)
     }
 }
 
@@ -2830,13 +2756,12 @@ mod tests {
     use nautilus_live::ExecutionEventEmitter;
     use nautilus_model::{
         enums::{LiquiditySide, OrderSide, OrderStatus, OrderType, TimeInForce},
-        events::{OrderAccepted, OrderEventAny, OrderSubmitted},
         identifiers::{
             AccountId, ClientOrderId, InstrumentId, StrategyId, Symbol, TradeId, TraderId,
             VenueOrderId,
         },
         instruments::{CurrencyPair, InstrumentAny},
-        orders::{LimitOrder, Order, OrderAny},
+        orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
         reports::{FillReport, OrderStatusReport},
         types::{Currency, Money, Price, Quantity},
     };
@@ -2845,11 +2770,12 @@ mod tests {
 
     use super::{
         AccountType, ClientId, CommandFailure, ExecutionClientCore, KrakenSpotExecutionClient,
-        OmsType, StartupReadFill, batch_cancel_item_for_spot, cancel_order_for_spot,
-        handle_cancel_failure, resolve_leverage, resolve_use_ws_trade, with_startup_read_fills,
+        OmsType, SpotOrderReports, StartupReadFill, batch_cancel_item_for_spot,
+        cancel_order_for_spot, handle_cancel_failure, resolve_leverage, resolve_use_ws_trade,
+        with_startup_read_fills,
     };
     use crate::{
-        common::{consts::KRAKEN_VENUE, enums::KrakenProductType, parse::truncate_cl_ord_id},
+        common::{consts::KRAKEN_VENUE, enums::KrakenProductType},
         config::KrakenExecutionClientConfig,
         factories::KrakenExecutionClientFactory,
         http::{KrakenHttpError, KrakenSpotHttpClient},
@@ -3346,205 +3272,102 @@ mod tests {
         assert_eq!(trade_ids, expected);
     }
 
-    fn spot_order_json_entry(
-        cl_ord_id: Option<&str>,
-        status: &str,
-        opentm: f64,
-        vol_exec: &str,
-        cost: &str,
-    ) -> serde_json::Value {
-        let mut entry = json!({
-            "refid": null,
-            "userref": 0,
-            "status": status,
-            "opentm": opentm,
-            "starttm": 0.0,
-            "expiretm": 0.0,
-            "descr": {
-                "pair": "XBTUSDT",
-                "type": "buy",
-                "ordertype": "limit",
-                "price": "50000.00",
-                "price2": "0",
-                "leverage": "none",
-                "order": "buy 0.50000000 XBTUSDT @ limit 50000.00",
-                "close": ""
-            },
-            "vol": "0.50000000",
-            "vol_exec": vol_exec,
-            "cost": cost,
-            "fee": "0.00000",
-            "price": if vol_exec == "0.00000000" { "0.00000" } else { "50000.00" },
-            "stopprice": "0.00000",
-            "limitprice": "0.00000",
-            "misc": "",
-            "oflags": "fciq"
-        });
+    const LONG_ID: &str = "O2026022700232100400";
+    const SHORT_ID: &str = "O26022700232100400";
+    const PLACED: f64 = 1_700_000_101.0;
 
-        if let Some(id) = cl_ord_id {
-            entry["cl_ord_id"] = json!(id);
+    fn spot_order_row(id: &str, status: &str, placed: f64) -> serde_json::Value {
+        let mut fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/http_open_orders.json")).unwrap();
+        let mut row = fixture["result"]["open"]["O26VBY-ISGAE-JP5TLU"].take();
+        row["cl_ord_id"] = json!(id);
+        row["opentm"] = json!(placed);
+        row["status"] = json!(status);
+
+        if status == "closed" {
+            row["vol_exec"] = row["vol"].clone();
+            row["price"] = row["descr"]["price"].clone();
+            row["cost"] = json!("14750.00");
         }
-        entry
+
+        row
     }
 
-    fn add_submitted_spot_order(
+    fn cache_spot_order(
         cache: &Rc<RefCell<Cache>>,
-        client_order_id: ClientOrderId,
+        id: ClientOrderId,
         side: OrderSide,
-        ts_init: UnixNanos,
-    ) -> OrderAny {
-        let order = LimitOrder::new(
-            TraderId::from("TRADER-001"),
-            StrategyId::from("S-001"),
-            InstrumentId::from(TEST_INSTRUMENT_ID),
-            client_order_id,
-            side,
-            Quantity::from("0.50000000"),
-            Price::from("50000.00"),
-            TimeInForce::Gtc,
-            None,
-            true,
-            false,
-            false,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            UUID4::new(),
-            ts_init,
-        );
-        let order_any = OrderAny::Limit(order);
+        created: UnixNanos,
+        txid: Option<&str>,
+    ) {
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(TraderId::from("TRADER-001"))
+            .strategy_id(StrategyId::from("S-001"))
+            .instrument_id(InstrumentId::from(TEST_INSTRUMENT_ID))
+            .client_order_id(id)
+            .side(side)
+            .quantity(Quantity::from("0.50000000"))
+            .price(Price::from("29500.00"))
+            .ts_init(created)
+            .build();
+        let mut cache = cache.borrow_mut();
+        let account_id = AccountId::from("KRAKEN-001");
         cache
-            .borrow_mut()
-            .add_order(
-                order_any.clone(),
-                None,
-                Some(ClientId::from("KRAKEN")),
-                false,
-            )
+            .add_order(order.clone(), None, Some(ClientId::from("KRAKEN")), false)
             .unwrap();
-        let submitted = OrderSubmitted::new(
-            order_any.trader_id(),
-            order_any.strategy_id(),
-            order_any.instrument_id(),
-            order_any.client_order_id(),
-            AccountId::from("KRAKEN-001"),
-            UUID4::new(),
-            ts_init,
-            ts_init,
-        );
         cache
-            .borrow_mut()
-            .update_order(&OrderEventAny::Submitted(submitted))
+            .update_order(&TestOrderEventStubs::submitted(&order, account_id))
             .unwrap();
-        order_any
+
+        if let Some(txid) = txid {
+            let accepted =
+                TestOrderEventStubs::accepted(&order, account_id, VenueOrderId::from(txid));
+            cache.update_order(&accepted).unwrap();
+        }
     }
 
-    fn accept_cached_spot_order(
-        cache: &Rc<RefCell<Cache>>,
-        order: &OrderAny,
-        venue_order_id: &str,
-        ts_event: UnixNanos,
-    ) {
-        let accepted = OrderAccepted::new(
-            order.trader_id(),
-            order.strategy_id(),
-            order.instrument_id(),
-            order.client_order_id(),
-            VenueOrderId::from(venue_order_id),
-            AccountId::from("KRAKEN-001"),
-            UUID4::new(),
-            ts_event,
-            ts_event,
-            false,
+    fn cache_buy(cache: &Rc<RefCell<Cache>>, id: &str, txid: Option<&str>) {
+        cache_spot_order(
+            cache,
+            ClientOrderId::new(id),
+            OrderSide::Buy,
+            UnixNanos::from(1_700_000_100_000_000_000_u64),
+            txid,
         );
-        cache
-            .borrow_mut()
-            .update_order(&OrderEventAny::Accepted(accepted))
-            .unwrap();
     }
 
     async fn spot_client_with_order_endpoints(
-        open_orders_json: serde_json::Value,
-        closed_orders_json: serde_json::Value,
+        open: serde_json::Value,
+        closed: serde_json::Value,
     ) -> (
         KrakenSpotExecutionClient,
         tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
         Rc<RefCell<Cache>>,
         Arc<tokio::sync::Mutex<Vec<(String, String)>>>,
     ) {
-        let requests: Arc<tokio::sync::Mutex<Vec<(String, String)>>> =
-            Arc::new(tokio::sync::Mutex::new(Vec::new()));
-        let open_reqs = Arc::clone(&requests);
-        let closed_reqs = Arc::clone(&requests);
-        let open_body = open_orders_json.to_string();
-        let closed_served = Arc::new(AtomicUsize::new(0));
-        let closed_body = closed_orders_json.to_string();
-
+        let requests = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
         let router = Router::new()
             .route(
-                "/0/private/OpenOrders",
-                post(move |body: String| {
-                    let open_reqs = Arc::clone(&open_reqs);
-                    let open_body = open_body.clone();
+                "/0/private/{endpoint}",
+                post(move |axum::extract::Path(endpoint): axum::extract::Path<String>, body: String| {
+                    let recorded = Arc::clone(&recorded);
+                    let open = open.clone();
+                    let closed = closed.clone();
                     async move {
-                        open_reqs
-                            .lock()
-                            .await
-                            .push(("/0/private/OpenOrders".to_string(), body));
-                        (
-                            StatusCode::OK,
-                            [("content-type", "application/json")],
-                            open_body,
-                        )
-                    }
-                }),
-            )
-            .route(
-                "/0/private/ClosedOrders",
-                post(move |body: String| {
-                    let closed_reqs = Arc::clone(&closed_reqs);
-                    let closed_served = Arc::clone(&closed_served);
-                    let closed_body = closed_body.clone();
-                    async move {
-                        closed_reqs
-                            .lock()
-                            .await
-                            .push(("/0/private/ClosedOrders".to_string(), body));
-                        let page = if closed_served.fetch_add(1, Ordering::Relaxed) == 0 {
-                            closed_body
-                        } else {
-                            json!({"error": [], "result": {"closed": {}, "count": 0}}).to_string()
+                        let result = match endpoint.as_str() {
+                            "OpenOrders" => json!({"open": open}),
+                            "ClosedOrders" if body.contains("ofs=0") => {
+                                json!({"closed": closed, "count": closed.as_object().unwrap().len()})
+                            }
+                            "ClosedOrders" => json!({"closed": {}, "count": 0}),
+                            "TradesHistory" => json!({"trades": {}, "count": 0}),
+                            "Balance" => json!({}),
+                            _ => panic!("Unexpected endpoint {endpoint}"),
                         };
-                        (StatusCode::OK, [("content-type", "application/json")], page)
+                        recorded.lock().await.push((endpoint, body));
+                        axum::Json(json!({"error": [], "result": result}))
                     }
-                }),
-            )
-            .route(
-                "/0/private/TradesHistory",
-                post(|| async {
-                    (
-                        StatusCode::OK,
-                        [("content-type", "application/json")],
-                        json!({"error": [], "result": {"trades": {}, "count": 0}}).to_string(),
-                    )
-                }),
-            )
-            .route(
-                "/0/private/Balance",
-                post(|| async {
-                    (
-                        StatusCode::OK,
-                        [("content-type", "application/json")],
-                        json!({"error": [], "result": {}}).to_string(),
-                    )
                 }),
             );
 
@@ -3579,567 +3402,427 @@ mod tests {
         (client, rx, cache, requests)
     }
 
-    #[tokio::test]
-    async fn test_spot_generate_order_status_report_finds_closed_order_by_client_order_id() {
-        let full_id = ClientOrderId::new("O2026022700232100400");
-        let shortened = truncate_cl_ord_id(&full_id);
-        assert_eq!(shortened, "O26022700232100400");
-
-        let open_json = json!({"error": [], "result": {"open": {}}});
-        let closed_json = json!({
-            "error": [],
-            "result": {
-                "closed": {
-                    "OCLOSE-AAAAA-AAAAAA": spot_order_json_entry(
-                        Some(&shortened),
-                        "closed",
-                        1_700_000_101.0,
-                        "0.50000000",
-                        "25000.00",
-                    ),
-                },
-                "count": 1,
-            }
-        });
-        let (client, _rx, cache, requests) =
-            spot_client_with_order_endpoints(open_json, closed_json).await;
-        add_submitted_spot_order(
-            &cache,
-            full_id,
-            OrderSide::Buy,
-            UnixNanos::from(1_700_000_100_000_000_000_u64),
-        );
-
-        let cmd = GenerateOrderStatusReport::new(
+    fn order_status_command(id: Option<&str>, txid: Option<&str>) -> GenerateOrderStatusReport {
+        GenerateOrderStatusReport::new(
             UUID4::new(),
             UnixNanos::default(),
             Some(InstrumentId::from(TEST_INSTRUMENT_ID)),
-            Some(full_id),
+            id.map(ClientOrderId::new),
+            txid.map(VenueOrderId::from),
             None,
             None,
-            None,
-        );
-        let report = client
-            .generate_order_status_report(&cmd)
-            .await
-            .unwrap()
-            .expect("closed order matched by cl_ord_id");
+        )
+    }
 
+    fn query_command(id: &str, txid: Option<&str>) -> QueryOrder {
+        QueryOrder::new(
+            TraderId::from("TRADER-001"),
+            None,
+            StrategyId::from("S-001"),
+            InstrumentId::from(TEST_INSTRUMENT_ID),
+            ClientOrderId::new(id),
+            txid.map(VenueOrderId::from),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn test_spot_startup_leaves_reused_and_unknown_ids_unset() {
+        let (client, _, cache, _) = spot_client_with_order_endpoints(
+            json!({
+                "O-OWNER": spot_order_row("reused", "open", PLACED),
+                "O-NEW": spot_order_row(SHORT_ID, "open", PLACED),
+                "O-EXTERNAL": spot_order_row("another-tool", "open", PLACED),
+            }),
+            json!({
+                "O-OLD": spot_order_row(SHORT_ID, "closed", PLACED - 1.0),
+                "O-REUSED": spot_order_row("reused", "closed", PLACED - 1.0),
+            }),
+        )
+        .await;
+        cache_buy(&cache, "reused", Some("O-OWNER"));
+        cache_buy(&cache, LONG_ID, None);
+
+        let mass = client.generate_mass_status(None).await.unwrap().unwrap();
+        let reports = mass.order_reports();
+        assert_eq!(reports.len(), 5);
         assert_eq!(
-            report.venue_order_id,
-            VenueOrderId::from("OCLOSE-AAAAA-AAAAAA")
-        );
-        assert_eq!(report.client_order_id, Some(full_id));
-        assert_eq!(report.order_status, OrderStatus::Filled);
-
-        let recorded = requests.lock().await;
-        assert!(
-            recorded
-                .iter()
-                .any(|(path, body)| path == "/0/private/OpenOrders"
-                    && body.contains("cl_ord_id=O26022700232100400")),
-            "expected cl_ord_id filter on OpenOrders, received {recorded:?}"
-        );
-        assert!(
-            recorded
-                .iter()
-                .any(|(path, body)| path == "/0/private/ClosedOrders"
-                    && body.contains("cl_ord_id=O26022700232100400")),
-            "expected cl_ord_id filter on ClosedOrders, received {recorded:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_spot_generate_order_status_report_ignores_older_order_with_same_shortened_id() {
-        let full_id = ClientOrderId::new("O2026022700232100400");
-        let shortened = truncate_cl_ord_id(&full_id);
-
-        let open_json = json!({"error": [], "result": {"open": {}}});
-        let closed_json = json!({
-            "error": [],
-            "result": {
-                "closed": {
-                    "OOLDER-AAAAA-AAAAAA": spot_order_json_entry(
-                        Some(&shortened),
-                        "closed",
-                        1_700_000_000.0,
-                        "0.50000000",
-                        "25000.00",
-                    ),
-                },
-                "count": 1,
-            }
-        });
-        let (client, _rx, cache, _requests) =
-            spot_client_with_order_endpoints(open_json, closed_json).await;
-        add_submitted_spot_order(
-            &cache,
-            full_id,
-            OrderSide::Buy,
-            UnixNanos::from(1_700_000_100_000_000_000_u64),
+            reports[&VenueOrderId::from("O-OWNER")].client_order_id,
+            Some(ClientOrderId::new("reused"))
         );
 
-        let cmd = GenerateOrderStatusReport::new(
-            UUID4::new(),
-            UnixNanos::default(),
-            Some(InstrumentId::from(TEST_INSTRUMENT_ID)),
-            Some(full_id),
-            None,
-            None,
-            None,
-        );
-        let report = client.generate_order_status_report(&cmd).await.unwrap();
-        assert!(
-            report.is_none(),
-            "older colliding row must not match: {report:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_spot_generate_order_status_report_defers_on_ambiguous_client_order_id() {
-        let full_id = ClientOrderId::new("O2026022700232100400");
-        let shortened = truncate_cl_ord_id(&full_id);
-
-        let open_json = json!({"error": [], "result": {"open": {}}});
-        let closed_json = json!({
-            "error": [],
-            "result": {
-                "closed": {
-                    "OAMBIG-11111-111111": spot_order_json_entry(
-                        Some(&shortened),
-                        "closed",
-                        1_700_000_101.0,
-                        "0.50000000",
-                        "25000.00",
-                    ),
-                    "OAMBIG-22222-222222": spot_order_json_entry(
-                        Some(&shortened),
-                        "closed",
-                        1_700_000_102.0,
-                        "0.50000000",
-                        "25000.00",
-                    ),
-                },
-                "count": 2,
-            }
-        });
-        let (client, _rx, cache, _requests) =
-            spot_client_with_order_endpoints(open_json, closed_json).await;
-        add_submitted_spot_order(
-            &cache,
-            full_id,
-            OrderSide::Buy,
-            UnixNanos::from(1_700_000_100_000_000_000_u64),
-        );
-
-        let cmd = GenerateOrderStatusReport::new(
-            UUID4::new(),
-            UnixNanos::default(),
-            Some(InstrumentId::from(TEST_INSTRUMENT_ID)),
-            Some(full_id),
-            None,
-            None,
-            None,
-        );
-        let result = client.generate_order_status_report(&cmd).await;
-        assert!(
-            result.is_err(),
-            "ambiguous matching venue orders must defer with error, was {result:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_spot_generate_order_status_report_defers_when_echo_matches_another_cached_order()
-    {
-        let long_id = ClientOrderId::new("O2026022700232100400");
-        let shortened = truncate_cl_ord_id(&long_id);
-        let colliding_short_id = ClientOrderId::new(&shortened);
-
-        let open_json = json!({"error": [], "result": {"open": {}}});
-        let closed_json = json!({
-            "error": [],
-            "result": {
-                "closed": {
-                    "OCOLLD-11111-111111": spot_order_json_entry(
-                        Some(&shortened),
-                        "closed",
-                        1_700_000_101.0,
-                        "0.50000000",
-                        "25000.00",
-                    ),
-                },
-                "count": 1,
-            }
-        });
-        let (client, _rx, cache, _requests) =
-            spot_client_with_order_endpoints(open_json, closed_json).await;
-        add_submitted_spot_order(
-            &cache,
-            long_id,
-            OrderSide::Buy,
-            UnixNanos::from(1_700_000_100_000_000_000_u64),
-        );
-        add_submitted_spot_order(
-            &cache,
-            colliding_short_id,
-            OrderSide::Buy,
-            UnixNanos::from(1_700_000_100_000_000_000_u64),
-        );
-
-        let cmd = GenerateOrderStatusReport::new(
-            UUID4::new(),
-            UnixNanos::default(),
-            Some(InstrumentId::from(TEST_INSTRUMENT_ID)),
-            Some(long_id),
-            None,
-            None,
-            None,
-        );
-        let result = client.generate_order_status_report(&cmd).await;
-        assert!(
-            result.is_err(),
-            "report matching another cached order's full ID must defer, was {result:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_spot_query_order_with_venue_order_id_names_report_by_cached_owner() {
-        let owner_id = ClientOrderId::new("O2026022700232100409");
-        let owner_short = truncate_cl_ord_id(&owner_id);
-
-        let open_json = json!({
-            "error": [],
-            "result": {
-                "open": {
-                    "VOWNED-11111-111111": spot_order_json_entry(
-                        Some(&owner_short),
-                        "open",
-                        1_700_000_101.0,
-                        "0.00000000",
-                        "0.00",
-                    ),
-                }
-            }
-        });
-        let closed_json = json!({"error": [], "result": {"closed": {}, "count": 0}});
-        let (client, mut rx, cache, _requests) =
-            spot_client_with_order_endpoints(open_json, closed_json).await;
-        let owner_order = add_submitted_spot_order(
-            &cache,
-            owner_id,
-            OrderSide::Buy,
-            UnixNanos::from(1_700_000_100_000_000_000_u64),
-        );
-        accept_cached_spot_order(
-            &cache,
-            &owner_order,
-            "VOWNED-11111-111111",
-            UnixNanos::from(1_700_000_100_000_000_000_u64),
-        );
-
-        client
-            .query_order(QueryOrder::new(
-                TraderId::from("TRADER-001"),
+        for txid in ["O-OLD", "O-NEW", "O-REUSED", "O-EXTERNAL"] {
+            assert_eq!(
+                reports[&VenueOrderId::from(txid)].client_order_id,
                 None,
-                StrategyId::from("S-001"),
-                InstrumentId::from(TEST_INSTRUMENT_ID),
-                ClientOrderId::new("O-OTHER-1"),
-                Some(VenueOrderId::from("VOWNED-11111-111111")),
-                UUID4::new(),
-                UnixNanos::default(),
-                None,
-                None,
-            ))
-            .unwrap();
-
-        let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
-            .await
-            .expect("timed out waiting for order status report")
-            .expect("event channel closed");
-        let ExecutionEvent::Report(ExecutionReport::Order(report)) = event else {
-            panic!("expected order status report, received {event:?}");
-        };
-        assert_eq!(report.client_order_id, Some(owner_id));
-    }
-
-    #[rstest]
-    #[case::open(false, OrderStatus::Accepted)]
-    #[case::closed(true, OrderStatus::Filled)]
-    #[tokio::test]
-    async fn test_spot_query_order_without_venue_order_id_finds_open_and_closed_orders(
-        #[case] is_closed: bool,
-        #[case] expected_status: OrderStatus,
-    ) {
-        let full_id = ClientOrderId::new("O2026022700232100400");
-        let shortened = truncate_cl_ord_id(&full_id);
-
-        let (open_json, closed_json) = if is_closed {
-            (
-                json!({"error": [], "result": {"open": {}}}),
-                json!({
-                    "error": [],
-                    "result": {
-                        "closed": {
-                            "OQUERY-CLOSE-111111": spot_order_json_entry(
-                                Some(&shortened),
-                                "closed",
-                                1_700_000_101.0,
-                                "0.50000000",
-                                "25000.00",
-                            ),
-                        },
-                        "count": 1,
-                    }
-                }),
-            )
-        } else {
-            (
-                json!({
-                    "error": [],
-                    "result": {
-                        "open": {
-                            "OQUERY-OPEN1-111111": spot_order_json_entry(
-                                Some(&shortened),
-                                "open",
-                                1_700_000_101.0,
-                                "0.00000000",
-                                "0.00",
-                            ),
-                        }
-                    }
-                }),
-                json!({"error": [], "result": {"closed": {}, "count": 0}}),
-            )
-        };
-        let (client, mut rx, cache, requests) =
-            spot_client_with_order_endpoints(open_json, closed_json).await;
-        add_submitted_spot_order(
-            &cache,
-            full_id,
-            OrderSide::Buy,
-            UnixNanos::from(1_700_000_100_000_000_000_u64),
-        );
-
-        client
-            .query_order(QueryOrder::new(
-                TraderId::from("TRADER-001"),
-                None,
-                StrategyId::from("S-001"),
-                InstrumentId::from(TEST_INSTRUMENT_ID),
-                full_id,
-                None,
-                UUID4::new(),
-                UnixNanos::default(),
-                None,
-                None,
-            ))
-            .expect("query_order without venue_order_id should succeed");
-
-        let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
-            .await
-            .expect("timed out waiting for order status report")
-            .expect("event channel closed");
-        let ExecutionEvent::Report(ExecutionReport::Order(report)) = event else {
-            panic!("expected order status report, received {event:?}");
-        };
-        assert_eq!(report.client_order_id, Some(full_id));
-        assert_eq!(report.order_status, expected_status);
-        let expected_vid = if is_closed {
-            VenueOrderId::from("OQUERY-CLOSE-111111")
-        } else {
-            VenueOrderId::from("OQUERY-OPEN1-111111")
-        };
-        assert_eq!(report.venue_order_id, expected_vid);
-
-        let recorded = requests.lock().await;
-        assert!(
-            recorded
-                .iter()
-                .any(|(path, body)| path == "/0/private/OpenOrders"
-                    && body.contains("cl_ord_id=O26022700232100400")),
-            "expected cl_ord_id filter on OpenOrders, received {recorded:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_spot_reports_leave_ambiguous_echo_without_client_order_id() {
-        let long_id = ClientOrderId::new("O2026022700232100400");
-        let shortened = truncate_cl_ord_id(&long_id);
-        let entry =
-            || spot_order_json_entry(Some(&shortened), "open", 1_700_000_101.0, "0.00000000", "0");
-
-        // One row that could belong to either of two cached orders, then two rows for one order
-        for (extra_order, open) in [
-            (true, json!({"OAMBIG-11111-111111": entry()})),
-            (
-                false,
-                json!({"OAMBIG-11111-111111": entry(), "OAMBIG-22222-222222": entry()}),
-            ),
-        ] {
-            let (client, _rx, cache, _requests) = spot_client_with_order_endpoints(
-                json!({"error": [], "result": {"open": open}}),
-                json!({"error": [], "result": {"closed": {}, "count": 0}}),
-            )
-            .await;
-            let created = UnixNanos::from(1_700_000_100_000_000_000_u64);
-            add_submitted_spot_order(&cache, long_id, OrderSide::Buy, created);
-
-            if extra_order {
-                let short_id = ClientOrderId::new(&shortened);
-                add_submitted_spot_order(&cache, short_id, OrderSide::Buy, created);
-            }
-
-            let cmd = GenerateOrderStatusReports::new(
-                UUID4::new(),
-                UnixNanos::default(),
-                true,
-                Some(InstrumentId::from(TEST_INSTRUMENT_ID)),
-                None,
-                None,
-                None,
-                None,
+                "{txid}"
             );
-            let reports = client.generate_order_status_reports(&cmd).await.unwrap();
-
-            assert!(!reports.is_empty());
-            assert!(reports.iter().all(|r| r.client_order_id.is_none()));
         }
     }
 
     #[tokio::test]
-    async fn test_spot_reports_restore_full_client_order_id_in_bulk_and_mass_status() {
-        let indexed_id = ClientOrderId::new("O2026022700232100401");
-        let indexed_short = truncate_cl_ord_id(&indexed_id);
-        let inflight_id = ClientOrderId::new("O2026022700232100402");
-        let inflight_short = truncate_cl_ord_id(&inflight_id);
-
-        let open_json = json!({"error": [], "result": {"open": {}}});
-        let closed_json = json!({
-            "error": [],
-            "result": {
-                "closed": {
-                    "VINDEX-AAAAA-AAAAAA": spot_order_json_entry(
-                        Some(&indexed_short),
-                        "closed",
-                        1_700_000_050.0,
-                        "0.50000000",
-                        "25000.00",
-                    ),
-                    "VINFLT-AAAAA-AAAAAA": spot_order_json_entry(
-                        Some(&inflight_short),
-                        "closed",
-                        1_700_000_101.0,
-                        "0.50000000",
-                        "25000.00",
-                    ),
-                    "VOLDER-AAAAA-AAAAAA": spot_order_json_entry(
-                        Some(&inflight_short),
-                        "closed",
-                        1_700_000_000.0,
-                        "0.50000000",
-                        "25000.00",
-                    ),
-                },
-                "count": 3,
+    async fn test_spot_full_id_checks_row_and_cache_index() {
+        let (client, _, cache, _) = spot_client_with_order_endpoints(json!({}), json!({})).await;
+        let id = ClientOrderId::new("12345678-1234-4321-9876-123456789abc");
+        let created = UnixNanos::from(10_000_000_000_u64);
+        cache_spot_order(&cache, id, OrderSide::Sell, created, None);
+        let mut row = startup_order_row("0", false);
+        row.client_order_id = Some(id);
+        row.ts_accepted = UnixNanos::from(5_000_000_000_u64);
+        let resolve = |mut row: OrderStatusReport| {
+            let mut read = SpotOrderReports::default();
+            if let Some(echoed) = row.client_order_id.take() {
+                read.echoes.insert(row.venue_order_id, echoed);
             }
-        });
+            read.reports.push(row);
+            client.name_order_reports(&mut read, None);
+            read.reports[0].client_order_id
+        };
 
-        let (client, _rx, cache, _requests) =
-            spot_client_with_order_endpoints(open_json.clone(), closed_json.clone()).await;
-        let indexed_order = add_submitted_spot_order(
-            &cache,
-            indexed_id,
-            OrderSide::Buy,
-            UnixNanos::from(1_700_000_050_000_000_000_u64),
-        );
-        accept_cached_spot_order(
-            &cache,
-            &indexed_order,
-            "VINDEX-AAAAA-AAAAAA",
-            UnixNanos::from(1_700_000_050_000_000_000_u64),
-        );
-        add_submitted_spot_order(
-            &cache,
-            inflight_id,
-            OrderSide::Buy,
-            UnixNanos::from(1_700_000_100_000_000_000_u64),
+        assert_eq!(resolve(row.clone()), Some(id));
+        let mut older = row.clone();
+        older.ts_accepted = UnixNanos::from(4_999_999_999_u64);
+        assert_eq!(resolve(older), None);
+        let mut buy = row.clone();
+        buy.order_side = Some(OrderSide::Buy);
+        assert_eq!(resolve(buy), None);
+        let mut other_pair = row.clone();
+        other_pair.instrument_id = InstrumentId::from("ETH/USDT.KRAKEN");
+        assert_eq!(resolve(other_pair), None);
+
+        // The index may know the txid before the acceptance reaches the order
+        let txid = VenueOrderId::new("O-ACCEPTED");
+        cache
+            .borrow_mut()
+            .add_venue_order_id(&id, &txid, false)
+            .unwrap();
+        assert_eq!(resolve(row.clone()), None);
+        row.venue_order_id = txid;
+        row.client_order_id = None;
+        assert_eq!(resolve(row), Some(id));
+    }
+
+    #[tokio::test]
+    async fn test_spot_unknown_echo_cannot_identify_an_external_order() {
+        let id = "another-tool";
+        let (client, mut rx, _, requests) = spot_client_with_order_endpoints(
+            json!({"O-EXTERNAL": spot_order_row(id, "open", PLACED)}),
+            json!({}),
+        )
+        .await;
+        let reports = client
+            .http
+            .request_order_status_reports(client.core.account_id, None, None, None, true)
+            .await
+            .unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].venue_order_id, VenueOrderId::from("O-EXTERNAL"));
+        assert_eq!(reports[0].client_order_id, None);
+
+        let cmd = order_status_command(Some(id), None);
+        let error = client.generate_order_status_report(&cmd).await.unwrap_err();
+        assert!(
+            error.to_string().contains("No cached submission"),
+            "{error:#}"
         );
 
-        let bulk_cmd = GenerateOrderStatusReports::new(
+        client.query_order(query_command(id, None)).unwrap();
+        client.pending_tasks.begin_shutdown();
+        client
+            .pending_tasks
+            .finish_shutdown(Duration::from_secs(2), Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(requests.lock().await.len(), 5);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[rstest]
+    #[case::shortened(LONG_ID, SHORT_ID)]
+    #[case::full("trade+A&B", "trade+A&B")]
+    #[tokio::test]
+    async fn test_spot_generate_order_status_report_finds_closed_order_by_client_order_id(
+        #[case] id: &str,
+        #[case] echoed: &str,
+    ) {
+        let (client, _, cache, requests) = spot_client_with_order_endpoints(
+            json!({}),
+            json!({"O-CLOSED": spot_order_row(echoed, "closed", PLACED)}),
+        )
+        .await;
+        cache_buy(&cache, id, None);
+
+        let cmd = order_status_command(Some(id), None);
+        let report = client
+            .generate_order_status_report(&cmd)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.venue_order_id, VenueOrderId::from("O-CLOSED"));
+        assert_eq!(report.client_order_id, Some(ClientOrderId::new(id)));
+        assert_eq!(report.order_status, OrderStatus::Filled);
+
+        let recorded = requests.lock().await;
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded[0].0, "OpenOrders");
+        assert_eq!(recorded[1].0, "ClosedOrders");
+        assert_eq!(recorded[2].0, "ClosedOrders");
+
+        for ((_, body), offset) in recorded.iter().zip([None, Some("0"), Some("50")]) {
+            let fields: AHashMap<String, String> = serde_urlencoded::from_str(body).unwrap();
+            assert_eq!(fields["cl_ord_id"], echoed);
+            assert_eq!(fields["trades"], "true");
+            assert_eq!(fields.get("ofs").map(String::as_str), offset);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_spot_generate_order_status_report_ignores_older_order_with_same_shortened_id() {
+        let (client, _, cache, _) = spot_client_with_order_endpoints(
+            json!({}),
+            json!({"O-OLDER": spot_order_row(SHORT_ID, "closed", PLACED - 100.0)}),
+        )
+        .await;
+        cache_buy(&cache, LONG_ID, None);
+
+        let cmd = order_status_command(Some(LONG_ID), None);
+        assert!(
+            client
+                .generate_order_status_report(&cmd)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[rstest]
+    #[case::two_txids(false)]
+    #[case::two_cached_orders(true)]
+    #[tokio::test]
+    async fn test_spot_generate_order_status_report_defers_on_ambiguous_client_order_id(
+        #[case] two_cached_orders: bool,
+    ) {
+        let mut closed = json!({"O-FIRST": spot_order_row(SHORT_ID, "closed", PLACED)});
+        if !two_cached_orders {
+            closed["O-SECOND"] = spot_order_row(SHORT_ID, "closed", PLACED + 1.0);
+        }
+
+        let (client, _, cache, _) = spot_client_with_order_endpoints(json!({}), closed).await;
+        cache_buy(&cache, LONG_ID, None);
+        if two_cached_orders {
+            cache_buy(&cache, SHORT_ID, None);
+        }
+
+        let cmd = order_status_command(Some(LONG_ID), None);
+        let error = client.generate_order_status_report(&cmd).await.unwrap_err();
+        assert!(error.to_string().contains("Ambiguous"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn test_spot_filtered_row_without_echo_does_not_prove_absence() {
+        let mut row = spot_order_row(SHORT_ID, "open", PLACED);
+        row.as_object_mut().unwrap().remove("cl_ord_id");
+        let (client, _, cache, _) =
+            spot_client_with_order_endpoints(json!({"O-OPEN": row}), json!({})).await;
+        cache_buy(&cache, LONG_ID, None);
+
+        let cmd = order_status_command(Some(LONG_ID), None);
+        let error = client.generate_order_status_report(&cmd).await.unwrap_err();
+        assert!(error.to_string().contains("does not rule"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn test_spot_client_id_lookup_defers_when_another_row_cannot_be_read() {
+        let mut unresolved = spot_order_row(SHORT_ID, "closed", PLACED);
+        unresolved["descr"]["pair"] = json!("NOSUCHPAIR");
+        let (client, _, cache, _) = spot_client_with_order_endpoints(
+            json!({"O-OPEN": spot_order_row(SHORT_ID, "open", PLACED)}),
+            json!({"O-UNRESOLVED": unresolved}),
+        )
+        .await;
+        cache_buy(&cache, LONG_ID, None);
+
+        let cmd = order_status_command(Some(LONG_ID), None);
+        let error = client.generate_order_status_report(&cmd).await.unwrap_err();
+        assert!(error.to_string().contains("Incomplete"), "{error:#}");
+
+        let known = order_status_command(None, Some("O-OPEN"));
+        let report = client
+            .generate_order_status_report(&known)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.venue_order_id, VenueOrderId::from("O-OPEN"));
+    }
+
+    #[rstest]
+    #[case::indexed(Some("O-OWNER"))]
+    #[case::alias(Some("O-REPLACEMENT"))]
+    #[case::unindexed(None)]
+    #[tokio::test]
+    async fn test_spot_query_order_with_venue_order_id_names_report_by_cached_owner(
+        #[case] indexed: Option<&str>,
+    ) {
+        let (client, mut rx, cache, _) = spot_client_with_order_endpoints(
+            json!({"O-OWNER": spot_order_row(SHORT_ID, "open", PLACED)}),
+            json!({}),
+        )
+        .await;
+        let owner = ClientOrderId::new(LONG_ID);
+        cache_buy(&cache, LONG_ID, indexed);
+
+        if indexed == Some("O-REPLACEMENT") {
+            cache
+                .borrow_mut()
+                .index_venue_order_id(&owner, &VenueOrderId::from("O-OWNER"))
+                .unwrap();
+        }
+
+        let cmd = order_status_command(None, Some("O-OWNER"));
+        let report = client
+            .generate_order_status_report(&cmd)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.client_order_id, Some(owner));
+
+        client
+            .query_order(query_command("other", Some("O-OWNER")))
+            .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let ExecutionEvent::Report(ExecutionReport::Order(report)) = event else {
+            panic!("expected order status report, received {event:?}");
+        };
+        assert_eq!(report.client_order_id, Some(owner));
+    }
+
+    #[rstest]
+    #[case::open(true, false, OrderStatus::Accepted)]
+    #[case::closed(false, true, OrderStatus::Filled)]
+    #[case::filled_during_read(true, true, OrderStatus::Filled)]
+    #[tokio::test]
+    async fn test_spot_query_order_without_venue_order_id_finds_open_and_closed_orders(
+        #[case] is_open: bool,
+        #[case] is_closed: bool,
+        #[case] expected_status: OrderStatus,
+    ) {
+        let mut open = json!({});
+        let mut closed = json!({});
+
+        if is_open {
+            open["O-QUERY"] = spot_order_row(SHORT_ID, "open", PLACED);
+        }
+
+        if is_closed {
+            closed["O-QUERY"] = spot_order_row(SHORT_ID, "closed", PLACED);
+        }
+
+        let (client, mut rx, cache, requests) =
+            spot_client_with_order_endpoints(open, closed).await;
+        cache_buy(&cache, LONG_ID, None);
+        client.query_order(query_command(LONG_ID, None)).unwrap();
+
+        let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let ExecutionEvent::Report(ExecutionReport::Order(report)) = event else {
+            panic!("expected order status report, received {event:?}");
+        };
+        assert_eq!(report.client_order_id, Some(ClientOrderId::new(LONG_ID)));
+        assert_eq!(report.order_status, expected_status);
+        assert_eq!(report.venue_order_id, VenueOrderId::from("O-QUERY"));
+
+        let recorded = requests.lock().await;
+        assert_eq!(recorded[0].0, "OpenOrders");
+        assert_eq!(recorded[1].0, "ClosedOrders");
+        assert!(
+            recorded
+                .iter()
+                .all(|(_, body)| body.contains("cl_ord_id=O26022700232100400"))
+        );
+    }
+
+    fn bulk_command(open_only: bool) -> GenerateOrderStatusReports {
+        GenerateOrderStatusReports::new(
             UUID4::new(),
             UnixNanos::default(),
-            false,
+            open_only,
             Some(InstrumentId::from(TEST_INSTRUMENT_ID)),
             None,
             None,
             None,
             None,
-        );
-        let bulk = client
-            .generate_order_status_reports(&bulk_cmd)
+        )
+    }
+
+    #[rstest]
+    #[case::two_txids(false)]
+    #[case::two_cached_orders(true)]
+    #[tokio::test]
+    async fn test_spot_reports_leave_ambiguous_echo_without_client_order_id(
+        #[case] two_cached_orders: bool,
+    ) {
+        let mut open = json!({"O-FIRST": spot_order_row(SHORT_ID, "open", PLACED)});
+        if !two_cached_orders {
+            open["O-SECOND"] = spot_order_row(SHORT_ID, "open", PLACED);
+        }
+
+        let (client, _, cache, _) = spot_client_with_order_endpoints(open, json!({})).await;
+        cache_buy(&cache, LONG_ID, None);
+        if two_cached_orders {
+            cache_buy(&cache, SHORT_ID, None);
+        }
+
+        let reports = client
+            .generate_order_status_reports(&bulk_command(true))
             .await
             .unwrap();
-        let bulk_by_vid: AHashMap<VenueOrderId, Option<ClientOrderId>> = bulk
-            .into_iter()
-            .map(|r| (r.venue_order_id, r.client_order_id))
-            .collect();
-        assert_eq!(
-            bulk_by_vid.get(&VenueOrderId::from("VINDEX-AAAAA-AAAAAA")),
-            Some(&Some(indexed_id))
-        );
-        assert_eq!(
-            bulk_by_vid.get(&VenueOrderId::from("VINFLT-AAAAA-AAAAAA")),
-            Some(&Some(inflight_id))
-        );
-        assert_eq!(
-            bulk_by_vid.get(&VenueOrderId::from("VOLDER-AAAAA-AAAAAA")),
-            Some(&None)
-        );
+        assert_eq!(reports.len(), if two_cached_orders { 1 } else { 2 });
+        assert!(reports.iter().all(|r| r.client_order_id.is_none()));
+    }
 
-        let (mass_client, _rx2, cache2, _requests2) =
-            spot_client_with_order_endpoints(open_json, closed_json).await;
-        let indexed_order2 = add_submitted_spot_order(
-            &cache2,
-            indexed_id,
-            OrderSide::Buy,
-            UnixNanos::from(1_700_000_050_000_000_000_u64),
-        );
-        accept_cached_spot_order(
-            &cache2,
-            &indexed_order2,
-            "VINDEX-AAAAA-AAAAAA",
-            UnixNanos::from(1_700_000_050_000_000_000_u64),
-        );
-        add_submitted_spot_order(
-            &cache2,
-            inflight_id,
-            OrderSide::Buy,
-            UnixNanos::from(1_700_000_100_000_000_000_u64),
-        );
+    #[tokio::test]
+    async fn test_spot_reports_restore_full_client_order_id_in_bulk_and_mass_status() {
+        let indexed = "O2026022700232100401";
+        let closed = json!({
+            "O-INDEXED": spot_order_row("O26022700232100401", "closed", PLACED),
+            "O-INFLIGHT": spot_order_row(SHORT_ID, "closed", PLACED),
+            "O-OLDER": spot_order_row(SHORT_ID, "closed", PLACED - 100.0),
+        });
+        let (client, _, cache, _) = spot_client_with_order_endpoints(json!({}), closed).await;
+        cache_buy(&cache, indexed, Some("O-INDEXED"));
+        cache_buy(&cache, LONG_ID, None);
 
-        let mass = mass_client
-            .generate_mass_status(None)
+        let bulk = client
+            .generate_order_status_reports(&bulk_command(false))
             .await
-            .unwrap()
-            .expect("mass status");
-        let reports = mass.order_reports();
-        assert_eq!(
-            reports
-                .get(&VenueOrderId::from("VINDEX-AAAAA-AAAAAA"))
-                .and_then(|r| r.client_order_id),
-            Some(indexed_id)
-        );
-        assert_eq!(
-            reports
-                .get(&VenueOrderId::from("VINFLT-AAAAA-AAAAAA"))
-                .and_then(|r| r.client_order_id),
-            Some(inflight_id)
-        );
-        assert_eq!(
-            reports
-                .get(&VenueOrderId::from("VOLDER-AAAAA-AAAAAA"))
-                .and_then(|r| r.client_order_id),
-            None
-        );
+            .unwrap();
+        let mass = client.generate_mass_status(None).await.unwrap().unwrap();
+        assert_eq!(bulk.len(), 3);
+        assert_eq!(mass.order_reports().len(), 3);
+
+        for (txid, expected) in [
+            ("O-INDEXED", Some(indexed)),
+            ("O-INFLIGHT", Some(LONG_ID)),
+            ("O-OLDER", None),
+        ] {
+            let txid = VenueOrderId::from(txid);
+            let row = bulk.iter().find(|r| r.venue_order_id == txid).unwrap();
+            assert_eq!(row.client_order_id, expected.map(ClientOrderId::new));
+            assert_eq!(
+                mass.order_reports()[&txid].client_order_id,
+                row.client_order_id
+            );
+        }
     }
 }
