@@ -1842,7 +1842,7 @@ impl LiveNode {
             (Ok(()), result) => result,
             (Err(e), Ok(())) => Err(e.into()),
             (Err(e), Err(stop_error)) => {
-                // Python converts the outer display message, so preserve both diagnostics there.
+                // Some callers print only the outer message, so preserve both diagnostics there
                 let diagnostic = format!("{e}; {stop_error}");
                 log::error!("{diagnostic}");
                 Err(anyhow::Error::new(e).context(diagnostic))
@@ -2339,7 +2339,7 @@ impl LiveNode {
             (Ok(()), result) => result,
             (Err(e), Ok(())) => Err(e),
             (Err(e), Err(finalize_err)) => {
-                anyhow::bail!("{e}; failed to finalize startup abort: {finalize_err}")
+                anyhow::bail!("{e:#}; failed to finalize startup abort: {finalize_err}")
             }
         }
     }
@@ -7647,7 +7647,7 @@ mod tests {
     impl DataActor for FailingStartActor {
         fn on_start(&mut self) -> anyhow::Result<()> {
             get_data_event_sender().send(stub_data_event()).unwrap();
-            anyhow::bail!("actor startup failed")
+            Err(anyhow::anyhow!("venue refused").context("actor startup failed"))
         }
     }
 
@@ -7672,7 +7672,10 @@ mod tests {
         };
 
         let error = result.unwrap_err();
-        assert!(error.to_string().contains("actor startup failed"));
+        assert_eq!(
+            error.to_string(),
+            "Failed to start trader: actor startup failed: venue refused"
+        );
         assert_eq!(node.kernel.data_engine().data_count(), expected_count);
         node.dispose();
     }
@@ -7702,7 +7705,7 @@ mod tests {
             .unwrap();
 
         let startup = if failed {
-            Err(anyhow::anyhow!("connection failed"))
+            Err(anyhow::anyhow!("venue refused").context("connection failed"))
         } else {
             Ok(())
         };
@@ -7712,7 +7715,12 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("timeout_disconnection"));
-        assert_eq!(error.to_string().contains("connection failed"), failed);
+        assert_eq!(
+            error
+                .to_string()
+                .contains("connection failed: venue refused"),
+            failed
+        );
         let messages = received.get_messages();
 
         let [failure] = messages.as_slice() else {

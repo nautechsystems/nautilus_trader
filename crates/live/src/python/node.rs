@@ -612,7 +612,7 @@ impl PyNodeRun {
 
             if let Poll::Ready(result) = poll {
                 if let Err(e) = result {
-                    log::error!("Hosted run failed during inline shutdown: {e}");
+                    log::error!("Hosted run failed during inline shutdown: {e:#}");
                 }
 
                 self.restore_node(Some(py));
@@ -662,14 +662,14 @@ impl PyNodeRun {
                 }
 
                 if let Err(e) = &result {
-                    log::error!("Hosted run failed: {e}");
+                    log::error!("Hosted run failed: {e:#}");
                 }
 
                 if let Some(raised) = self.pending_throw.take() {
                     // Shutdown finished, so the injected exception is now honored. Reporting
                     // success here would break `asyncio.timeout`, `wait_for`, and task groups.
                     if let Err(e) = result {
-                        let shutdown_error = to_pyruntime_err(e);
+                        let shutdown_error = to_pyruntime_err(format_args!("{e:#}"));
                         shutdown_error.set_cause(py, raised.cause(py));
                         raised.set_cause(py, Some(shutdown_error));
                     }
@@ -677,7 +677,7 @@ impl PyNodeRun {
                     return Err(raised);
                 }
 
-                result.map_err(to_pyruntime_err)?;
+                result.map_err(|e| to_pyruntime_err(format_args!("{e:#}")))?;
                 cleanup?;
                 Ok(None)
             }

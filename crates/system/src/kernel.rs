@@ -917,7 +917,7 @@ impl NautilusKernel {
             self.order_emulator.stop();
             let save_result = self.save_trader_state();
 
-            let mut errors = vec![format!("Failed to start trader: {start_err}")];
+            let mut errors = vec![format!("Failed to start trader: {start_err:#}")];
             if let Err(e) = stop_result {
                 errors.push(format!("failed to stop partial trader start: {e}"));
             }
