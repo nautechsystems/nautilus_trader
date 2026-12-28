@@ -46,6 +46,7 @@ impl DataClientAdapter {
         cmd: DefiSubscribeCommand,
         retain_on_failure: bool,
     ) {
+        let command_id = cmd.command_id();
         #[rustfmt::skip]
         let key = match &cmd {
             DefiSubscribeCommand::Blocks(command) => DefiSubscriptionKey::Blocks(command.chain),
@@ -55,38 +56,25 @@ impl DataClientAdapter {
             DefiSubscribeCommand::PoolFeeCollects(command) => DefiSubscriptionKey::PoolFeeCollects(command.instrument_id),
             DefiSubscribeCommand::PoolFlashEvents(command) => DefiSubscriptionKey::PoolFlashEvents(command.instrument_id),
         };
-        #[rustfmt::skip]
-        let active = match &key {
-            DefiSubscriptionKey::Blocks(chain) => self.subscriptions_blocks.contains(chain),
-            DefiSubscriptionKey::Pool(id) => self.subscriptions_pools.contains(id),
-            DefiSubscriptionKey::PoolSwaps(id) => self.subscriptions_pool_swaps.contains(id),
-            DefiSubscriptionKey::PoolLiquidityUpdates(id) => self.subscriptions_pool_liquidity_updates.contains(id),
-            DefiSubscriptionKey::PoolFeeCollects(id) => self.subscriptions_pool_fee_collects.contains(id),
-            DefiSubscriptionKey::PoolFlashEvents(id) => self.subscriptions_pool_flash.contains(id),
-        };
 
-        if active {
-            self.subscriptions_active_defi
-                .retain(key, cmd.command_id(), cmd);
+        if self.has_active_defi_subscription(&key) {
+            self.subscriptions_active_defi.retain(key, command_id, cmd);
             return;
         }
 
         if self.is_stopped {
             log::debug!(
-                "Skipped DeFi subscribe after stop: client_id={}, command_id={}",
+                "Skipped DeFi subscribe after stop: client_id={}, command_id={command_id}",
                 self.client_id(),
-                cmd.command_id()
             );
 
             if retain_on_failure {
-                self.subscriptions_active_defi
-                    .retain(key, cmd.command_id(), cmd);
+                self.subscriptions_active_defi.retain(key, command_id, cmd);
             }
 
             return;
         }
 
-        let command_id = cmd.command_id();
         let retained = cmd.clone();
         #[rustfmt::skip]
         let result = match cmd {
@@ -99,16 +87,14 @@ impl DataClientAdapter {
         };
 
         if let Err(e) = result {
-            let subscription = format!("{key:?}");
-
             if retain_on_failure {
                 self.subscriptions_active_defi
-                    .retain(key, retained.command_id(), retained);
+                    .retain(key, command_id, retained);
             }
 
             log_command_error(
                 &format_args!(
-                    "DefiSubscribe {} {subscription} command {command_id}",
+                    "DefiSubscribe {} {key:?} command {command_id}",
                     self.client_id()
                 ),
                 &e,
@@ -119,8 +105,9 @@ impl DataClientAdapter {
         if let Some(subscription) = self.subscriptions_active_defi.get_mut(&key) {
             subscription.command = retained.clone();
         }
+
         self.subscriptions_active_defi
-            .retain(key, retained.command_id(), retained);
+            .retain(key, command_id, retained);
     }
 
     #[inline]
@@ -163,6 +150,19 @@ impl DataClientAdapter {
             );
         } else {
             self.subscriptions_active_defi.remove(&key);
+        }
+    }
+
+    #[must_use]
+    #[rustfmt::skip]
+    fn has_active_defi_subscription(&self, key: &DefiSubscriptionKey) -> bool {
+        match key {
+            DefiSubscriptionKey::Blocks(chain) => self.subscriptions_blocks.contains(chain),
+            DefiSubscriptionKey::Pool(id) => self.subscriptions_pools.contains(id),
+            DefiSubscriptionKey::PoolSwaps(id) => self.subscriptions_pool_swaps.contains(id),
+            DefiSubscriptionKey::PoolLiquidityUpdates(id) => self.subscriptions_pool_liquidity_updates.contains(id),
+            DefiSubscriptionKey::PoolFeeCollects(id) => self.subscriptions_pool_fee_collects.contains(id),
+            DefiSubscriptionKey::PoolFlashEvents(id) => self.subscriptions_pool_flash.contains(id),
         }
     }
 

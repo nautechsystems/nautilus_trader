@@ -46,44 +46,6 @@ use crate::engine::{
     },
 };
 
-/// Extracts the block position tuple from a `DexPoolData` event.
-fn get_event_block_position(event: &DexPoolData) -> (u64, u32, u32) {
-    match event {
-        DexPoolData::Swap(s) => (s.block, s.transaction_index, s.log_index),
-        DexPoolData::LiquidityUpdate(u) => (u.block, u.transaction_index, u.log_index),
-        DexPoolData::FeeCollect(c) => (c.block, c.transaction_index, c.log_index),
-        DexPoolData::FeeProtocolUpdate(u) => (u.block, u.transaction_index, u.log_index),
-        DexPoolData::FeeProtocolCollect(c) => (c.block, c.transaction_index, c.log_index),
-        DexPoolData::Flash(f) => (f.block, f.transaction_index, f.log_index),
-    }
-}
-
-/// Converts buffered `DefiData` events to `DexPoolData` and sorts by block position.
-fn convert_and_sort_buffered_events(buffered_events: Vec<DefiData>) -> Vec<DexPoolData> {
-    let mut events: Vec<DexPoolData> = buffered_events
-        .into_iter()
-        .filter_map(|event| match event {
-            DefiData::PoolSwap(swap) => Some(DexPoolData::Swap(swap)),
-            DefiData::PoolLiquidityUpdate(update) => Some(DexPoolData::LiquidityUpdate(update)),
-            DefiData::PoolFeeCollect(collect) => Some(DexPoolData::FeeCollect(collect)),
-            DefiData::PoolFeeProtocolUpdate(update) => Some(DexPoolData::FeeProtocolUpdate(update)),
-            DefiData::PoolFeeProtocolCollect(collect) => {
-                Some(DexPoolData::FeeProtocolCollect(collect))
-            }
-            DefiData::PoolFlash(flash) => Some(DexPoolData::Flash(flash)),
-            _ => None,
-        })
-        .collect();
-
-    events.sort_by(|a, b| {
-        let pos_a = get_event_block_position(a);
-        let pos_b = get_event_block_position(b);
-        pos_a.cmp(&pos_b)
-    });
-
-    events
-}
-
 impl DataEngine {
     /// Returns all blockchains for which blocks subscriptions exist.
     #[must_use]
@@ -121,45 +83,48 @@ impl DataEngine {
         self.collect_subscriptions(|client| &client.subscriptions_pool_flash)
     }
 
-    /// Handles a subscribe command, updating internal state and forwarding to the client.
+    /// Handles a DeFi subscribe command, forwarding it to the target client and initializing a
+    /// pool updater for pool subscriptions.
     ///
-    /// # Errors
-    ///
-    /// Returns an error if the subscription is invalid (e.g., synthetic instrument for book data),
-    /// or if the underlying client operation fails.
+    /// Logs routing and client failures and returns `Ok(())`.
+    #[expect(
+        clippy::missing_errors_doc,
+        reason = "routing and client failures are logged and the method always returns Ok(())"
+    )]
     pub fn execute_defi_subscribe(&mut self, cmd: DefiSubscribeCommand) -> anyhow::Result<()> {
-        if let Some(client_id) = cmd.client_id()
-            && self.is_external_client(*client_id)
+        let client_id = cmd.client_id().copied();
+        if let Some(client_id) = client_id
+            && self.is_external_client(client_id)
         {
             if self.config().debug {
                 log::debug!("Skipping defi subscribe for external client {client_id}: {cmd:?}");
             }
+
             return Ok(());
         }
 
-        let Some(client) = self.get_client(cmd.client_id(), cmd.venue()) else {
+        let Some(client) = self.get_client(client_id.as_ref(), cmd.venue()) else {
             log::error!(
-                "Cannot handle command: no client found for client_id={:?}, venue={:?}",
-                cmd.client_id(),
+                "Cannot handle command: no client found for client_id={client_id:?}, venue={:?}",
                 cmd.venue(),
             );
             return Ok(());
         };
 
         #[rustfmt::skip]
-        let pool = match &cmd {
-            DefiSubscribeCommand::Pool(cmd) => Some((cmd.instrument_id, cmd.client_id)),
-            DefiSubscribeCommand::PoolSwaps(cmd) => Some((cmd.instrument_id, cmd.client_id)),
-            DefiSubscribeCommand::PoolLiquidityUpdates(cmd) => Some((cmd.instrument_id, cmd.client_id)),
-            DefiSubscribeCommand::PoolFeeCollects(cmd) => Some((cmd.instrument_id, cmd.client_id)),
-            DefiSubscribeCommand::PoolFlashEvents(cmd) => Some((cmd.instrument_id, cmd.client_id)),
+        let instrument_id = match &cmd {
+            DefiSubscribeCommand::Pool(cmd) => Some(cmd.instrument_id),
+            DefiSubscribeCommand::PoolSwaps(cmd) => Some(cmd.instrument_id),
+            DefiSubscribeCommand::PoolLiquidityUpdates(cmd) => Some(cmd.instrument_id),
+            DefiSubscribeCommand::PoolFeeCollects(cmd) => Some(cmd.instrument_id),
+            DefiSubscribeCommand::PoolFlashEvents(cmd) => Some(cmd.instrument_id),
             DefiSubscribeCommand::Blocks(_) => None, // No pool setup needed for blocks
         };
 
         log::info!("Forwarding subscription to client {}", client.client_id);
         client.execute_defi_subscribe_with_retained(cmd, true);
 
-        if let Some((instrument_id, client_id)) = pool {
+        if let Some(instrument_id) = instrument_id {
             self.setup_pool_updater(&instrument_id, client_id.as_ref());
         }
 
@@ -255,21 +220,7 @@ impl DataEngine {
                 msgbus::publish_defi_block(topic, &block);
             }
             DefiData::Pool(pool) => self.handle_pool(&pool),
-            DefiData::PoolSnapshot(snapshot) => {
-                // Replayed snapshots carry no request identity, so any pending bootstrap accepts them
-                if !self
-                    .pool_snapshot_pending
-                    .contains_key(&snapshot.instrument_id)
-                {
-                    log::warn!(
-                        "Received unexpected pool snapshot for {} (not in pending set)",
-                        snapshot.instrument_id
-                    );
-                    return;
-                }
-
-                self.hydrate_pool_profiler(&snapshot);
-            }
+            DefiData::PoolSnapshot(snapshot) => self.handle_pool_snapshot(&snapshot),
             DefiData::PoolSwap(swap) => {
                 let instrument_id = swap.instrument_id;
                 self.buffer_pool_event(instrument_id, "swap event", || {
@@ -298,44 +249,20 @@ impl DataEngine {
                 msgbus::publish_defi_collect(topic, &collect);
             }
             DefiData::PoolFeeProtocolUpdate(update) => {
-                let instrument_id = update.instrument_id;
-                // A protocol-fee change is profiler infrastructure, not a subscriber data stream:
-                // it only needs to keep the profiler's `fee_protocol` consistent for swap and flash
-                // fee splitting. Buffer until the snapshot lands, otherwise apply in place.
-                if self.pool_snapshot_pending.contains_key(&instrument_id) {
-                    log::debug!(
-                        "Buffering fee protocol update for {instrument_id} (waiting for snapshot)"
-                    );
-                    self.pool_event_buffers
-                        .entry(instrument_id)
-                        .or_default()
-                        .push(DefiData::PoolFeeProtocolUpdate(update));
-                } else if let Some(profiler) =
-                    self.cache().borrow_mut().pool_profiler_mut(&instrument_id)
-                    && let Err(e) = profiler.process_fee_protocol_update(&update)
-                {
-                    log::error!("Failed to process pool fee protocol update: {e}");
-                }
+                self.handle_pool_protocol_fee_event(
+                    update.instrument_id,
+                    "fee protocol update",
+                    update,
+                    PoolProfiler::process_fee_protocol_update,
+                );
             }
             DefiData::PoolFeeProtocolCollect(collect) => {
-                let instrument_id = collect.instrument_id;
-                // A protocol-fee withdrawal is profiler infrastructure, not a subscriber data
-                // stream: it only decrements the profiler's accrued protocol-fee balances. Buffer
-                // until the snapshot lands, otherwise apply in place.
-                if self.pool_snapshot_pending.contains_key(&instrument_id) {
-                    log::debug!(
-                        "Buffering fee protocol collect event for {instrument_id} (waiting for snapshot)"
-                    );
-                    self.pool_event_buffers
-                        .entry(instrument_id)
-                        .or_default()
-                        .push(DefiData::PoolFeeProtocolCollect(collect));
-                } else if let Some(profiler) =
-                    self.cache().borrow_mut().pool_profiler_mut(&instrument_id)
-                    && let Err(e) = profiler.process_fee_protocol_collect(&collect)
-                {
-                    log::error!("Failed to process pool fee protocol collect event: {e}");
-                }
+                self.handle_pool_protocol_fee_event(
+                    collect.instrument_id,
+                    "fee protocol collect event",
+                    collect,
+                    PoolProfiler::process_fee_protocol_collect,
+                );
             }
             DefiData::PoolFlash(flash) => {
                 let instrument_id = flash.instrument_id;
@@ -349,6 +276,25 @@ impl DataEngine {
         }
     }
 
+    fn handle_pool_protocol_fee_event<T>(
+        &mut self,
+        instrument_id: InstrumentId,
+        event_name: &str,
+        event: T,
+        apply: fn(&mut PoolProfiler, &T) -> anyhow::Result<()>,
+    ) where
+        T: Into<DefiData>,
+    {
+        // Protocol-fee events are profiler infrastructure rather than subscriber streams
+        if self.pool_snapshot_pending.contains_key(&instrument_id) {
+            self.push_buffered_pool_event(instrument_id, event_name, event.into());
+        } else if let Some(profiler) = self.cache().borrow_mut().pool_profiler_mut(&instrument_id)
+            && let Err(e) = apply(profiler, &event)
+        {
+            log::error!("Failed to process pool {event_name}: {e}");
+        }
+    }
+
     fn buffer_pool_event(
         &mut self,
         instrument_id: InstrumentId,
@@ -357,12 +303,21 @@ impl DataEngine {
     ) {
         // Subscribers receive events immediately; only hydration needs the buffered copy
         if self.pool_snapshot_pending.contains_key(&instrument_id) {
-            log::debug!("Buffering {event_name} for {instrument_id} (waiting for snapshot)");
-            self.pool_event_buffers
-                .entry(instrument_id)
-                .or_default()
-                .push(event());
+            self.push_buffered_pool_event(instrument_id, event_name, event());
         }
+    }
+
+    fn push_buffered_pool_event(
+        &mut self,
+        instrument_id: InstrumentId,
+        event_name: &str,
+        event: DefiData,
+    ) {
+        log::debug!("Buffering {event_name} for {instrument_id} (waiting for snapshot)");
+        self.pool_event_buffers
+            .entry(instrument_id)
+            .or_default()
+            .push(event);
     }
 
     fn handle_pool(&mut self, pool: &Pool) {
@@ -390,6 +345,22 @@ impl DataEngine {
 
         let topic = defi::switchboard::get_defi_pool_topic(pool.instrument_id);
         msgbus::publish_defi_pool(topic, pool);
+    }
+
+    fn handle_pool_snapshot(&mut self, snapshot: &PoolSnapshot) {
+        // Replayed snapshots carry no request identity, so any pending bootstrap accepts them
+        if !self
+            .pool_snapshot_pending
+            .contains_key(&snapshot.instrument_id)
+        {
+            log::warn!(
+                "Received unexpected pool snapshot for {} (not in pending set)",
+                snapshot.instrument_id
+            );
+            return;
+        }
+
+        self.hydrate_pool_profiler(snapshot);
     }
 
     pub(crate) fn handle_pool_snapshot_response(&mut self, response: &PoolSnapshotResponse) {
@@ -485,12 +456,8 @@ impl DataEngine {
             return;
         }
 
-        // Create updater and subscribe to topics
         self.pool_snapshot_pending.remove(&instrument_id);
-        let updater = Rc::new(PoolUpdater::new(&instrument_id, Rc::clone(self.cache())));
-
-        self.subscribe_pool_updater_topics(instrument_id, Rc::clone(&updater));
-        self.pool_updaters.insert(instrument_id, updater);
+        self.install_pool_updater(instrument_id);
 
         log::info!("Pool profiler setup completed for {instrument_id}, now processing live events");
     }
@@ -525,36 +492,29 @@ impl DataEngine {
         msgbus::subscribe_defi_flash(flash_topic.into(), flash_handler, priority);
     }
 
-    /// Applies buffered events to a pool profiler, filtering to events after the snapshot.
-    ///
-    /// Returns the count of successfully applied events.
     fn apply_buffered_events_to_profiler(
         profiler: &mut PoolProfiler,
         events: Vec<DexPoolData>,
         snapshot_block: &BlockPosition,
         instrument_id: InstrumentId,
     ) -> usize {
+        let snapshot_pos = (
+            snapshot_block.number,
+            snapshot_block.transaction_index,
+            snapshot_block.log_index,
+        );
+
         let mut applied_count = 0;
 
         for event in events {
-            let event_block = get_event_block_position(&event);
+            if get_event_block_position(&event) <= snapshot_pos {
+                continue;
+            }
 
-            // Only apply events that occurred after the snapshot
-            let is_after_snapshot = event_block.0 > snapshot_block.number
-                || (event_block.0 == snapshot_block.number
-                    && event_block.1 > snapshot_block.transaction_index)
-                || (event_block.0 == snapshot_block.number
-                    && event_block.1 == snapshot_block.transaction_index
-                    && event_block.2 > snapshot_block.log_index);
-
-            if is_after_snapshot {
-                if let Err(e) = profiler.process(&event) {
-                    log::error!(
-                        "Failed to apply buffered event to profiler for {instrument_id}: {e}"
-                    );
-                } else {
-                    applied_count += 1;
-                }
+            if let Err(e) = profiler.process(&event) {
+                log::error!("Failed to apply buffered event to profiler for {instrument_id}: {e}");
+            } else {
+                applied_count += 1;
             }
         }
 
@@ -562,7 +522,6 @@ impl DataEngine {
     }
 
     fn setup_pool_updater(&mut self, instrument_id: &InstrumentId, client_id: Option<&ClientId>) {
-        // Early return if updater already exists or we are in the middle of setting it up.
         if self.pool_updaters.contains_key(instrument_id)
             || self.pool_snapshot_pending.contains_key(instrument_id)
         {
@@ -572,53 +531,45 @@ impl DataEngine {
 
         log::info!("Setting up pool updater for {instrument_id}");
 
-        // Check cache state and ensure profiler exists
-        {
-            let mut cache = self.cache().borrow_mut();
-
-            if cache.pool_profiler(instrument_id).is_some() {
-                // Profiler already exists, proceed to create updater
-                log::debug!("Pool profiler already exists for {instrument_id}");
-            } else if let Some(pool) = cache.pool(instrument_id) {
-                // Pool exists but no profiler, create profiler from pool
-                let pool = Arc::new(pool.clone());
-                let mut pool_profiler = PoolProfiler::new(Arc::clone(&pool));
-
-                if let Some(initial_sqrt_price_x96) = pool.initial_sqrt_price_x96 {
-                    if let Err(e) = pool_profiler.initialize(initial_sqrt_price_x96) {
-                        log::error!("Failed to initialize pool profiler for {instrument_id}: {e}");
-                        drop(cache);
-                        return;
-                    }
-                    log::debug!(
-                        "Initialized pool profiler for {instrument_id} with sqrt_price {initial_sqrt_price_x96}"
-                    );
-                } else {
-                    log::debug!("Created pool profiler for {instrument_id}");
-                }
-
-                if let Err(e) = cache.add_pool_profiler(pool_profiler) {
-                    log::error!("Failed to add pool profiler for {instrument_id}: {e}");
-                    drop(cache);
-                    return;
-                }
-                drop(cache);
-            } else {
-                // Neither profiler nor pool exists, request snapshot
-                drop(cache);
-
+        if self.cache().borrow().pool_profiler(instrument_id).is_some() {
+            log::debug!("Pool profiler already exists for {instrument_id}");
+        } else {
+            let Some(pool) = self.cache().borrow().pool(instrument_id).cloned() else {
                 self.request_pool_snapshot(instrument_id, client_id);
+                return;
+            };
+
+            if !self.create_pool_profiler(*instrument_id, pool) {
                 return;
             }
         }
 
-        // Profiler exists, create updater and subscribe to topics
-        let updater = Rc::new(PoolUpdater::new(instrument_id, Rc::clone(self.cache())));
-
-        self.subscribe_pool_updater_topics(*instrument_id, Rc::clone(&updater));
-        self.pool_updaters.insert(*instrument_id, updater);
-
+        self.install_pool_updater(*instrument_id);
         log::debug!("Created PoolUpdater for instrument ID {instrument_id}");
+    }
+
+    fn create_pool_profiler(&self, instrument_id: InstrumentId, pool: Pool) -> bool {
+        let initial_sqrt_price_x96 = pool.initial_sqrt_price_x96;
+        let mut pool_profiler = PoolProfiler::new(Arc::new(pool));
+        if let Some(initial_sqrt_price_x96) = initial_sqrt_price_x96 {
+            if let Err(e) = pool_profiler.initialize(initial_sqrt_price_x96) {
+                log::error!("Failed to initialize pool profiler for {instrument_id}: {e}");
+                return false;
+            }
+
+            log::debug!(
+                "Initialized pool profiler for {instrument_id} with sqrt_price {initial_sqrt_price_x96}"
+            );
+        } else {
+            log::debug!("Created pool profiler for {instrument_id}");
+        }
+
+        if let Err(e) = self.cache().borrow_mut().add_pool_profiler(pool_profiler) {
+            log::error!("Failed to add pool profiler for {instrument_id}: {e}");
+            return false;
+        }
+
+        true
     }
 
     fn request_pool_snapshot(
@@ -643,8 +594,14 @@ impl DataEngine {
             log::debug!("Requested pool snapshot for {instrument_id}");
             self.pool_snapshot_pending
                 .insert(*instrument_id, request_id);
-            self.pool_event_buffers.entry(*instrument_id).or_default();
         }
+    }
+
+    fn install_pool_updater(&mut self, instrument_id: InstrumentId) {
+        let updater = Rc::new(PoolUpdater::new(&instrument_id, Rc::clone(self.cache())));
+
+        self.subscribe_pool_updater_topics(instrument_id, Rc::clone(&updater));
+        self.pool_updaters.insert(instrument_id, updater);
     }
 
     fn release_pool_updater(&mut self, instrument_id: &InstrumentId) {
@@ -687,6 +644,35 @@ impl DataEngine {
         let flash_handler = TypedHandler(Rc::new(PoolFlashHandler::new(updater)));
         msgbus::unsubscribe_defi_flash(flash_topic.into(), &flash_handler);
     }
+}
+
+fn convert_and_sort_buffered_events(buffered_events: Vec<DefiData>) -> Vec<DexPoolData> {
+    let mut events: Vec<DexPoolData> = buffered_events
+        .into_iter()
+        .filter_map(|event| match event {
+            DefiData::PoolSwap(swap) => Some(DexPoolData::Swap(swap)),
+            DefiData::PoolLiquidityUpdate(update) => Some(DexPoolData::LiquidityUpdate(update)),
+            DefiData::PoolFeeCollect(collect) => Some(DexPoolData::FeeCollect(collect)),
+            DefiData::PoolFeeProtocolUpdate(update) => Some(DexPoolData::FeeProtocolUpdate(update)),
+            DefiData::PoolFeeProtocolCollect(collect) => {
+                Some(DexPoolData::FeeProtocolCollect(collect))
+            }
+            DefiData::PoolFlash(flash) => Some(DexPoolData::Flash(flash)),
+            _ => None,
+        })
+        .collect();
+
+    events.sort_by_key(get_event_block_position);
+
+    events
+}
+
+fn get_event_block_position(event: &DexPoolData) -> (u64, u32, u32) {
+    (
+        event.block_number(),
+        event.transaction_index(),
+        event.log_index(),
+    )
 }
 
 #[cfg(test)]
@@ -1246,5 +1232,22 @@ mod tests {
             profiler.last_processed_event.as_ref().map(|p| p.number),
             Some(1002)
         );
+    }
+
+    #[rstest]
+    fn test_setup_pool_updater_init_failure_does_not_cache_profiler_or_install_updater() {
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let (mut pool, _) = make_initialized_pool_and_swap();
+        let instrument_id = pool.instrument_id;
+        pool.initial_tick = pool.initial_tick.map(|tick| tick + 1);
+        cache.borrow_mut().add_pool(pool).unwrap();
+
+        let mut engine = DataEngine::new(clock, Rc::clone(&cache), None);
+        engine.setup_pool_updater(&instrument_id, None);
+
+        assert!(cache.borrow().pool_profiler(&instrument_id).is_none());
+        assert!(!engine.pool_updaters.contains_key(&instrument_id));
+        assert!(!engine.pool_snapshot_pending.contains_key(&instrument_id));
     }
 }
