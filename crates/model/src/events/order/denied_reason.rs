@@ -25,6 +25,7 @@
 use rust_decimal::Decimal;
 use strum::{AsRefStr, Display, EnumDiscriminants, EnumIter, EnumString};
 use thiserror::Error;
+use ustr::Ustr;
 
 use crate::{
     enums::{OrderSide, OrderType, TimeInForce, TrailingOffsetType},
@@ -89,6 +90,28 @@ pub enum OrderDeniedReason {
         field: OrderPriceField,
         /// The submitted price.
         price: Price,
+    },
+
+    /// The price is not on the instrument's tick scheme grid.
+    ///
+    /// `below` and `above` are the nearest valid prices, `NONE` outside the grid. They are boxed
+    /// so that high-precision prices do not grow every [`OrderDeniedReason`].
+    #[error(
+        "PRICE_NOT_ON_TICK_SCHEME: field={field}, price={price}, tick_scheme={tick_scheme}, below={}, above={}",
+        .below.as_ref().map_or_else(|| "NONE".to_string(), ToString::to_string),
+        .above.as_ref().map_or_else(|| "NONE".to_string(), ToString::to_string)
+    )]
+    PriceNotOnTickScheme {
+        /// The price field being validated.
+        field: OrderPriceField,
+        /// The submitted price.
+        price: Price,
+        /// The instrument's tick scheme name.
+        tick_scheme: Ustr,
+        /// The nearest valid price below the submitted price.
+        below: Option<Box<Price>>,
+        /// The nearest valid price above the submitted price.
+        above: Option<Box<Price>>,
     },
 
     /// The quantity precision exceeds the instrument maximum.
@@ -488,6 +511,7 @@ impl OrderDeniedCode {
         match self {
             Self::PricePrecisionExceedsMaximum => "The price precision exceeds the instrument maximum.",
             Self::PriceNotPositive => "The price is not positive.",
+            Self::PriceNotOnTickScheme => "The price is not on the instrument's tick scheme grid.",
             Self::QuantityPrecisionExceedsMaximum => "The quantity precision exceeds the instrument maximum.",
             Self::QuantityConversionFailed => "The order quantity could not be converted for risk checks.",
             Self::QuantityExceedsMaximum => "The effective order quantity exceeds the instrument maximum.",
@@ -604,6 +628,28 @@ mod tests {
             }
             .to_string(),
             "PRICE_NOT_POSITIVE: field=TRIGGER_PRICE, price=-0.1"
+        );
+        assert_eq!(
+            OrderDeniedReason::PriceNotOnTickScheme {
+                field: OrderPriceField::Price,
+                price: Price::from("1.005"),
+                tick_scheme: Ustr::from("TIERED_0:0.0001_1:0.01"),
+                below: Some(Box::new(Price::from("1.000"))),
+                above: Some(Box::new(Price::from("1.010"))),
+            }
+            .to_string(),
+            "PRICE_NOT_ON_TICK_SCHEME: field=PRICE, price=1.005, tick_scheme=TIERED_0:0.0001_1:0.01, below=1.000, above=1.010"
+        );
+        assert_eq!(
+            OrderDeniedReason::PriceNotOnTickScheme {
+                field: OrderPriceField::TriggerPrice,
+                price: Price::from("1000.5"),
+                tick_scheme: Ustr::from("BETFAIR"),
+                below: Some(Box::new(Price::from("1000.0"))),
+                above: None,
+            }
+            .to_string(),
+            "PRICE_NOT_ON_TICK_SCHEME: field=TRIGGER_PRICE, price=1000.5, tick_scheme=BETFAIR, below=1000.0, above=NONE"
         );
         assert_eq!(
             OrderDeniedReason::QuantityConversionFailed {
@@ -932,6 +978,13 @@ mod tests {
             OrderDeniedReason::PriceNotPositive {
                 field: OrderPriceField::TriggerPrice,
                 price: Price::from("0.00"),
+            },
+            OrderDeniedReason::PriceNotOnTickScheme {
+                field: OrderPriceField::Price,
+                price: Price::from("1.005"),
+                tick_scheme: Ustr::from("BETFAIR"),
+                below: None,
+                above: None,
             },
             OrderDeniedReason::QuantityPrecisionExceedsMaximum {
                 quantity: Quantity::from("1.00"),

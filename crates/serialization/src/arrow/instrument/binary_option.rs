@@ -161,10 +161,16 @@ impl EncodeToRecordBatch for BinaryOption {
                     ArrowError::InvalidArgumentError(format!("Unknown tick scheme {tick_scheme}"))
                 })?;
 
-                let definition = TickSchemeDefinition::from(scheme);
-                let json = serde_json::to_string(&definition)
-                    .map_err(|e| ArrowError::InvalidArgumentError(e.to_string()))?;
-                tick_scheme_definition_builder.append_value(json);
+                // An open-ended scheme is defined by its name, and a definition of its expanded
+                // ticks would lose the tail
+                if matches!(&scheme, TickScheme::Tiered(tiered) if tiered.is_open_ended()) {
+                    tick_scheme_definition_builder.append_null();
+                } else {
+                    let definition = TickSchemeDefinition::from(scheme);
+                    let json = serde_json::to_string(&definition)
+                        .map_err(|e| ArrowError::InvalidArgumentError(e.to_string()))?;
+                    tick_scheme_definition_builder.append_value(json);
+                }
             } else {
                 tick_scheme_builder.append_null();
                 tick_scheme_definition_builder.append_null();

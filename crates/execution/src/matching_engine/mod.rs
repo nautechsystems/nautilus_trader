@@ -6957,6 +6957,7 @@ impl OrderMatchingEngine {
 
         let (new_trigger_price, new_price) = match trailing_stop_calculate(
             self.instrument.price_increment(),
+            self.instrument.tick_scheme_rule(),
             order.trigger_price(),
             order,
             bid,

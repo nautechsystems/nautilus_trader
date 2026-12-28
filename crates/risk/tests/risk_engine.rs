@@ -14503,6 +14503,556 @@ fn test_modify_order_with_invalid_price_precision_then_rejects(
     );
 }
 
+const TIERED_AUDUSD_TICK_SCHEME: &str = "TIERED_0:0.00001_1:0.0001";
+
+fn instrument_audusd_tiered(instrument_audusd: InstrumentAny) -> InstrumentAny {
+    let InstrumentAny::CurrencyPair(mut pair) = instrument_audusd else {
+        panic!("expected a currency pair");
+    };
+    pair.tick_scheme = Some(Ustr::from(TIERED_AUDUSD_TICK_SCHEME));
+    InstrumentAny::CurrencyPair(pair)
+}
+
+#[rstest]
+#[case::below_band_edge(OrderType::Limit, "0.99999", None)]
+#[case::on_band_edge(OrderType::Limit, "1.00000", None)]
+#[case::above_band_edge(OrderType::Limit, "1.00010", None)]
+#[case::off_band(
+    OrderType::Limit,
+    "1.00005",
+    Some(
+        "PRICE_NOT_ON_TICK_SCHEME: field=PRICE, price=1.00005, tick_scheme=TIERED_0:0.00001_1:0.0001, below=1.00000, above=1.00010"
+    )
+)]
+#[case::trigger_on_band(OrderType::StopMarket, "1.00020", None)]
+#[case::trigger_off_band(
+    OrderType::StopMarket,
+    "1.00015",
+    Some(
+        "PRICE_NOT_ON_TICK_SCHEME: field=TRIGGER_PRICE, price=1.00015, tick_scheme=TIERED_0:0.00001_1:0.0001, below=1.00010, above=1.00020"
+    )
+)]
+#[allow(clippy::too_many_arguments)]
+fn test_submit_order_checks_price_against_tick_scheme(
+    strategy_id_ema_cross: StrategyId,
+    client_id_binance: ClientId,
+    trader_id: TraderId,
+    instrument_audusd: InstrumentAny,
+    process_order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
+    execute_order_event_handler: TypedIntoMessageSavingHandler<TradingCommand>,
+    cash_account_state_million_usd: AccountState,
+    quote_audusd: QuoteTick,
+    mut simple_cache: Cache,
+    #[case] order_type: OrderType,
+    #[case] price: &str,
+    #[case] expected_reason: Option<&str>,
+) {
+    let instrument = instrument_audusd_tiered(instrument_audusd);
+    simple_cache.add_instrument(instrument.clone()).unwrap();
+    simple_cache
+        .add_account(AccountAny::Cash(cash_account(
+            cash_account_state_million_usd,
+        )))
+        .unwrap();
+    simple_cache.add_quote(quote_audusd).unwrap();
+
+    let mut risk_engine =
+        get_risk_engine(Some(Rc::new(RefCell::new(simple_cache))), None, None, false);
+    let mut builder = OrderTestBuilder::new(order_type);
+    builder
+        .instrument_id(instrument.id())
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("1000"));
+    if order_type == OrderType::Limit {
+        builder.price(Price::from(price));
+    } else {
+        builder.trigger_price(Price::from(price));
+    }
+    let order = builder.build();
+    risk_engine
+        .cache()
+        .borrow_mut()
+        .add_order(order.clone(), None, Some(client_id_binance), false)
+        .unwrap();
+    let submit_order = SubmitOrder::new(
+        trader_id,
+        Some(client_id_binance),
+        strategy_id_ema_cross,
+        instrument.id(),
+        order.client_order_id(),
+        order.init_event().clone(),
+        None,
+        None,
+        None, // params
+        UUID4::new(),
+        risk_engine.clock().borrow().timestamp_ns(),
+        None, // correlation_id
+        None, // causation_id
+    );
+
+    risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
+
+    let denied = get_process_order_event_handler_messages(&process_order_event_handler);
+    let sent = get_execute_order_event_handler_messages(&execute_order_event_handler);
+
+    match expected_reason {
+        Some(reason) => {
+            assert_eq!(denied.len(), 1);
+            assert_eq!(denied[0].event_type(), OrderEventType::Denied);
+            assert_eq!(denied[0].message(), Some(Ustr::from(reason)));
+            assert!(sent.is_empty());
+        }
+        None => {
+            assert!(denied.is_empty());
+            assert_eq!(sent.len(), 1);
+        }
+    }
+}
+
+const TIERED_ES_OPTION_TICK_SCHEME: &str = "TIERED_0:0.05_5:0.1_20:0.25_100:0.5";
+
+#[rstest]
+#[case::sell(OrderSide::Sell, ("7.30", "7.35"), ("7.20", "7.25"), "7.20")]
+#[case::buy(OrderSide::Buy, ("7.25", "7.30"), ("7.35", "7.40"), "7.40")]
+fn test_emulated_trailing_stop_limit_releases_on_tick_scheme(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[case] side: OrderSide,
+    #[case] trail_quote: (&'static str, &'static str),
+    #[case] trigger_quote: (&'static str, &'static str),
+    #[case] expected_price: &'static str,
+) {
+    std::thread::spawn(move || {
+        let mut perpetual = crypto_perpetual_ethusdt;
+        perpetual.price_increment = Price::from("0.05");
+        perpetual.tick_scheme = Some(Ustr::from(TIERED_ES_OPTION_TICK_SCHEME));
+        let instrument = InstrumentAny::CryptoPerpetual(perpetual);
+        let flow = EmulatedExecution::new(&instrument, false, RiskEngineConfig::default());
+        let order = OrderTestBuilder::new(OrderType::TrailingStopLimit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("O-TRAILING-SCHEME"))
+            .side(side)
+            .quantity(Quantity::from("10.000"))
+            .trailing_offset(dec!(0.10))
+            .trailing_offset_type(TrailingOffsetType::Price)
+            .limit_offset(dec!(0.05))
+            .trigger_type(TriggerType::BidAsk)
+            .emulation_trigger(TriggerType::BidAsk)
+            .build();
+        flow.submit(&order, None);
+
+        for (bid, ask) in [trail_quote, trigger_quote] {
+            let quote = QuoteTick::new(
+                instrument.id(),
+                Price::from(bid),
+                Price::from(ask),
+                Quantity::from(5),
+                Quantity::from(7),
+                UnixNanos::default(),
+                UnixNanos::default(),
+            );
+            flow.cache.borrow_mut().add_quote(quote).unwrap();
+            flow.emulator.borrow_mut().on_quote_tick(quote);
+            drain_trading_cmd_queue();
+        }
+
+        let cache = flow.cache.borrow();
+        let released = cache.order(&order.client_order_id()).unwrap();
+        assert_eq!(released.status(), OrderStatus::Released);
+        assert_eq!(released.order_type(), OrderType::Limit);
+        assert_eq!(released.price(), Some(Price::from(expected_price)));
+        assert_eq!(*flow.submitted.borrow(), vec![order.client_order_id()]);
+    })
+    .join()
+    .unwrap();
+}
+
+#[rstest]
+#[case::negative_on_band_step("TIERED_0:0.05_5:0.1", "-1.00", None)]
+#[case::negative_off_band_step("TIERED_0:0.05_5:0.1", "-1.03", None)]
+#[case::positive_off_band(
+    "TIERED_0:0.05_5:0.1",
+    "7.25",
+    Some(
+        "PRICE_NOT_ON_TICK_SCHEME: field=TRIGGER_PRICE, price=7.25, tick_scheme=TIERED_0:0.05_5:0.1, below=7.20, above=7.30"
+    )
+)]
+#[case::negative_off_fixed_grid(
+    "FIXED_PRECISION_1",
+    "-1.03",
+    Some(
+        "PRICE_NOT_ON_TICK_SCHEME: field=TRIGGER_PRICE, price=-1.03, tick_scheme=FIXED_PRECISION_1, below=-1.10, above=-1.00"
+    )
+)]
+#[allow(clippy::too_many_arguments)]
+fn test_submit_futures_negative_trigger_against_tick_scheme(
+    strategy_id_ema_cross: StrategyId,
+    client_id_binance: ClientId,
+    trader_id: TraderId,
+    instrument_futures: InstrumentAny,
+    process_order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
+    execute_order_event_handler: TypedIntoMessageSavingHandler<TradingCommand>,
+    mut cash_account_state_million_usd: AccountState,
+    mut simple_cache: Cache,
+    #[case] tick_scheme: &str,
+    #[case] trigger_price: &str,
+    #[case] expected_reason: Option<&str>,
+) {
+    let InstrumentAny::FuturesContract(mut future) = instrument_futures else {
+        panic!("expected a futures contract");
+    };
+    future.tick_scheme = Some(Ustr::from(tick_scheme));
+    let instrument = InstrumentAny::FuturesContract(future);
+    simple_cache.add_instrument(instrument.clone()).unwrap();
+    cash_account_state_million_usd.account_id =
+        AccountId::from(format!("{}-001", instrument.id().venue).as_str());
+    simple_cache
+        .add_account(AccountAny::Cash(cash_account(
+            cash_account_state_million_usd,
+        )))
+        .unwrap();
+    let mut risk_engine =
+        get_risk_engine(Some(Rc::new(RefCell::new(simple_cache))), None, None, false);
+    let order = OrderTestBuilder::new(OrderType::StopMarket)
+        .instrument_id(instrument.id())
+        .side(OrderSide::Buy)
+        .trigger_price(Price::from(trigger_price))
+        .quantity(Quantity::from("1"))
+        .build();
+    risk_engine
+        .cache()
+        .borrow_mut()
+        .add_order(order.clone(), None, Some(client_id_binance), false)
+        .unwrap();
+    let submit_order = SubmitOrder::new(
+        trader_id,
+        Some(client_id_binance),
+        strategy_id_ema_cross,
+        instrument.id(),
+        order.client_order_id(),
+        order.init_event().clone(),
+        None,
+        None,
+        None, // params
+        UUID4::new(),
+        risk_engine.clock().borrow().timestamp_ns(),
+        None, // correlation_id
+        None, // causation_id
+    );
+
+    risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
+
+    let denied = get_process_order_event_handler_messages(&process_order_event_handler);
+    let sent = get_execute_order_event_handler_messages(&execute_order_event_handler);
+
+    match expected_reason {
+        Some(reason) => {
+            assert_eq!(denied.len(), 1);
+            assert_eq!(denied[0].event_type(), OrderEventType::Denied);
+            assert_eq!(denied[0].message(), Some(Ustr::from(reason)));
+            assert!(sent.is_empty());
+        }
+        None => {
+            assert!(denied.is_empty());
+            assert_eq!(sent.len(), 1);
+        }
+    }
+}
+
+#[rstest]
+#[case::stop_limit_both_on_grid(TIERED_AUDUSD_TICK_SCHEME, Some("1.00010"), Some("1.00020"), None)]
+#[case::stop_limit_price_off_grid(
+    TIERED_AUDUSD_TICK_SCHEME,
+    Some("1.00015"),
+    Some("1.00020"),
+    Some(
+        "PRICE_NOT_ON_TICK_SCHEME: field=PRICE, price=1.00015, tick_scheme=TIERED_0:0.00001_1:0.0001, below=1.00010, above=1.00020"
+    )
+)]
+#[case::stop_limit_trigger_off_grid(
+    TIERED_AUDUSD_TICK_SCHEME,
+    Some("1.00010"),
+    Some("1.00025"),
+    Some(
+        "PRICE_NOT_ON_TICK_SCHEME: field=TRIGGER_PRICE, price=1.00025, tick_scheme=TIERED_0:0.00001_1:0.0001, below=1.00020, above=1.00030"
+    )
+)]
+#[case::tail_on_grid(TIERED_AUDUSD_TICK_SCHEME, Some("12.34560"), None, None)]
+#[case::tail_off_grid(
+    TIERED_AUDUSD_TICK_SCHEME,
+    Some("12.34565"),
+    None,
+    Some(
+        "PRICE_NOT_ON_TICK_SCHEME: field=PRICE, price=12.34565, tick_scheme=TIERED_0:0.00001_1:0.0001, below=12.34560, above=12.34570"
+    )
+)]
+#[case::below_first_tick(
+    "TIERED_1:0.01",
+    Some("0.50000"),
+    None,
+    Some(
+        "PRICE_NOT_ON_TICK_SCHEME: field=PRICE, price=0.50000, tick_scheme=TIERED_1:0.01, below=NONE, above=1.00000"
+    )
+)]
+#[case::betfair_on_ladder("BETFAIR", Some("2.02000"), None, None)]
+#[case::betfair_off_ladder(
+    "BETFAIR",
+    Some("2.01000"),
+    None,
+    Some(
+        "PRICE_NOT_ON_TICK_SCHEME: field=PRICE, price=2.01000, tick_scheme=BETFAIR, below=2.00000, above=2.02000"
+    )
+)]
+#[case::fixed_precision_on_grid("FIXED_PRECISION_3", Some("1.00100"), None, None)]
+#[case::fixed_precision_off_grid(
+    "FIXED_PRECISION_3",
+    Some("1.00150"),
+    None,
+    Some(
+        "PRICE_NOT_ON_TICK_SCHEME: field=PRICE, price=1.00150, tick_scheme=FIXED_PRECISION_3, below=1.00100, above=1.00200"
+    )
+)]
+#[case::forex_on_grid("FOREX_3DECIMAL", Some("1.00200"), None, None)]
+#[case::forex_off_grid(
+    "FOREX_3DECIMAL",
+    Some("1.00250"),
+    None,
+    Some(
+        "PRICE_NOT_ON_TICK_SCHEME: field=PRICE, price=1.00250, tick_scheme=FOREX_3DECIMAL, below=1.00200, above=1.00300"
+    )
+)]
+#[allow(clippy::too_many_arguments)]
+fn test_submit_order_checks_prices_against_named_tick_scheme(
+    client_id_binance: ClientId,
+    instrument_audusd: InstrumentAny,
+    process_order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
+    execute_order_event_handler: TypedIntoMessageSavingHandler<TradingCommand>,
+    cash_account_state_million_usd: AccountState,
+    quote_audusd: QuoteTick,
+    mut simple_cache: Cache,
+    #[case] tick_scheme: &str,
+    #[case] price: Option<&str>,
+    #[case] trigger_price: Option<&str>,
+    #[case] expected_reason: Option<&str>,
+) {
+    let InstrumentAny::CurrencyPair(mut pair) = instrument_audusd else {
+        panic!("expected a currency pair");
+    };
+    pair.tick_scheme = Some(Ustr::from(tick_scheme));
+    let instrument = InstrumentAny::CurrencyPair(pair);
+    simple_cache.add_instrument(instrument.clone()).unwrap();
+    simple_cache
+        .add_account(AccountAny::Cash(cash_account(
+            cash_account_state_million_usd,
+        )))
+        .unwrap();
+    simple_cache.add_quote(quote_audusd).unwrap();
+    let mut risk_engine =
+        get_risk_engine(Some(Rc::new(RefCell::new(simple_cache))), None, None, false);
+    let order_type = if trigger_price.is_some() {
+        OrderType::StopLimit
+    } else {
+        OrderType::Limit
+    };
+    let mut builder = OrderTestBuilder::new(order_type);
+    builder
+        .instrument_id(instrument.id())
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("1000"));
+    if let Some(price) = price {
+        builder.price(Price::from(price));
+    }
+
+    if let Some(trigger_price) = trigger_price {
+        builder.trigger_price(Price::from(trigger_price));
+    }
+    let order = builder.build();
+    risk_engine
+        .cache()
+        .borrow_mut()
+        .add_order(order.clone(), None, Some(client_id_binance), false)
+        .unwrap();
+
+    risk_engine.execute(submit_order_command(&order));
+
+    let denied = get_process_order_event_handler_messages(&process_order_event_handler);
+    let sent = get_execute_order_event_handler_messages(&execute_order_event_handler);
+
+    match expected_reason {
+        Some(reason) => {
+            assert_eq!(denied.len(), 1);
+            assert_eq!(denied[0].event_type(), OrderEventType::Denied);
+            assert_eq!(denied[0].message(), Some(Ustr::from(reason)));
+            assert!(sent.is_empty());
+        }
+        None => {
+            assert!(denied.is_empty());
+            assert_eq!(sent.len(), 1);
+        }
+    }
+}
+
+#[rstest]
+#[allow(clippy::too_many_arguments)]
+fn test_submit_order_list_with_price_off_tick_scheme_then_denies(
+    strategy_id_ema_cross: StrategyId,
+    client_id_binance: ClientId,
+    trader_id: TraderId,
+    instrument_audusd: InstrumentAny,
+    process_order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
+    execute_order_event_handler: TypedIntoMessageSavingHandler<TradingCommand>,
+    cash_account_state_million_usd: AccountState,
+    quote_audusd: QuoteTick,
+    mut simple_cache: Cache,
+) {
+    let instrument = instrument_audusd_tiered(instrument_audusd);
+    simple_cache.add_instrument(instrument.clone()).unwrap();
+    simple_cache
+        .add_account(AccountAny::Cash(cash_account(
+            cash_account_state_million_usd,
+        )))
+        .unwrap();
+    simple_cache.add_quote(quote_audusd).unwrap();
+    let orders = [("O-001", "1.00010"), ("O-002", "1.00015")].map(|(id, price)| {
+        OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from(id))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1000"))
+            .price(Price::from(price))
+            .build()
+    });
+
+    for order in &orders {
+        simple_cache
+            .add_order(order.clone(), None, Some(client_id_binance), true)
+            .unwrap();
+    }
+    let mut risk_engine =
+        get_risk_engine(Some(Rc::new(RefCell::new(simple_cache))), None, None, false);
+    let list = OrderList::new(
+        OrderListId::new("1"),
+        instrument.id(),
+        strategy_id_ema_cross,
+        orders.iter().map(Order::client_order_id).collect(),
+        risk_engine.clock().borrow().timestamp_ns(),
+    );
+    let submit_list = SubmitOrderList::new(
+        trader_id,
+        Some(client_id_binance),
+        strategy_id_ema_cross,
+        list,
+        orders.iter().map(|o| o.init_event().clone()).collect(),
+        None,
+        None,
+        None, // params
+        UUID4::new(),
+        risk_engine.clock().borrow().timestamp_ns(),
+        None, // correlation_id
+        None, // causation_id
+    );
+
+    risk_engine.execute(TradingCommand::SubmitOrderList(submit_list));
+
+    let denied = get_process_order_event_handler_messages(&process_order_event_handler);
+    let sent = get_execute_order_event_handler_messages(&execute_order_event_handler);
+    let reasons: Vec<(ClientOrderId, Option<Ustr>)> = denied
+        .iter()
+        .map(|event| (event.client_order_id(), event.message()))
+        .collect();
+    assert_eq!(
+        reasons,
+        vec![
+            (
+                ClientOrderId::from("O-002"),
+                Some(Ustr::from(
+                    "PRICE_NOT_ON_TICK_SCHEME: field=PRICE, price=1.00015, tick_scheme=TIERED_0:0.00001_1:0.0001, below=1.00010, above=1.00020"
+                )),
+            ),
+            (
+                ClientOrderId::from("O-001"),
+                Some(Ustr::from("ORDER_LIST_DENIED: 1")),
+            ),
+        ]
+    );
+    assert!(sent.is_empty());
+}
+
+#[rstest]
+#[allow(clippy::too_many_arguments)]
+fn test_modify_order_off_tick_scheme_then_rejects(
+    strategy_id_ema_cross: StrategyId,
+    client_id_binance: ClientId,
+    trader_id: TraderId,
+    client_order_id: ClientOrderId,
+    instrument_audusd: InstrumentAny,
+    venue_order_id: VenueOrderId,
+    process_order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
+    cash_account_state_million_usd: AccountState,
+    mut simple_cache: Cache,
+) {
+    let instrument = instrument_audusd_tiered(instrument_audusd);
+    simple_cache.add_instrument(instrument.clone()).unwrap();
+    simple_cache
+        .add_account(AccountAny::Cash(cash_account(
+            cash_account_state_million_usd,
+        )))
+        .unwrap();
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("100"))
+        .price(Price::from("1.00010"))
+        .build();
+    order
+        .apply(OrderEventAny::Submitted(order_submitted(&order)))
+        .unwrap();
+    order
+        .apply(OrderEventAny::Accepted(order_accepted(
+            &order,
+            Some(venue_order_id),
+            None,
+        )))
+        .unwrap();
+    simple_cache
+        .add_order(order, None, Some(client_id_binance), true)
+        .unwrap();
+
+    let mut risk_engine =
+        get_risk_engine(Some(Rc::new(RefCell::new(simple_cache))), None, None, false);
+    let modify_order = ModifyOrder::new(
+        trader_id,
+        Some(client_id_binance),
+        strategy_id_ema_cross,
+        instrument.id(),
+        client_order_id,
+        Some(venue_order_id),
+        None,
+        Some(Price::from("1.00011")),
+        None,
+        UUID4::new(),
+        risk_engine.clock().borrow().timestamp_ns(),
+        None,
+        None, // correlation_id
+        None, // causation_id
+    );
+
+    risk_engine.execute(TradingCommand::ModifyOrder(modify_order));
+
+    let saved_process_messages =
+        get_process_order_event_handler_messages(&process_order_event_handler);
+    assert_eq!(saved_process_messages.len(), 1);
+    assert_eq!(
+        saved_process_messages[0].event_type(),
+        OrderEventType::ModifyDenied
+    );
+    assert_eq!(
+        saved_process_messages[0].message().unwrap(),
+        Ustr::from(
+            "PRICE_NOT_ON_TICK_SCHEME: field=PRICE, price=1.00011, tick_scheme=TIERED_0:0.00001_1:0.0001, below=1.00010, above=1.00020"
+        )
+    );
+}
+
 #[rstest]
 fn test_modify_order_with_invalid_quantity_precision_then_rejects(
     strategy_id_ema_cross: StrategyId,

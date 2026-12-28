@@ -2276,4 +2276,28 @@ mod tests {
         use nautilus_model::instruments::stubs::tokenized_asset_aaplx;
         roundtrip_case(&InstrumentAny::TokenizedAsset(tokenized_asset_aaplx()));
     }
+
+    #[rstest]
+    #[case::upper("TIERED_0:0.01_10:0.05")]
+    #[case::lower("tiered_0:0.01_10:0.05")]
+    fn test_roundtrip_binary_option_with_open_ended_tick_scheme(#[case] name: &str) {
+        use nautilus_model::instruments::stubs::binary_option;
+        let mut option = binary_option();
+        option.tick_scheme = Some(Ustr::from(name));
+        let instrument = InstrumentAny::BinaryOption(option);
+        let metadata = instrument.metadata();
+
+        let record_batch =
+            InstrumentAny::encode_batch(&metadata, std::slice::from_ref(&instrument)).unwrap();
+        let decoded = encode_decode_instrument(&instrument);
+
+        let definitions = record_batch
+            .column_by_name("tick_scheme_definition")
+            .unwrap();
+        assert_eq!(definitions.null_count(), 1);
+        let InstrumentAny::BinaryOption(decoded) = decoded else {
+            panic!("expected a binary option");
+        };
+        assert_eq!(decoded.tick_scheme, Some(Ustr::from(name)));
+    }
 }

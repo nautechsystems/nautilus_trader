@@ -304,8 +304,9 @@ impl BettingInstrument {
         )
     }
 
+    // Betfair line markets price line values on their own ladder, not on the odds ladder
     fn uses_betfair_tick_scheme(&self) -> bool {
-        self.id.venue.as_str() == BETFAIR_TICK_SCHEME_NAME
+        self.id.venue.as_str() == BETFAIR_TICK_SCHEME_NAME && self.betting_type != "LINE"
     }
 }
 
@@ -556,6 +557,21 @@ mod tests {
         assert_eq!(betting.next_bid_price(2.027, 2), Some(Price::from("1.99")));
         assert_eq!(betting.next_bid_prices(1.102, 20).len(), 10);
         assert_eq!(betting.next_ask_prices(1.102, 20).len(), 20);
+    }
+
+    #[rstest]
+    fn test_betfair_line_market_no_tick_scheme(mut betting: BettingInstrument) {
+        betting.betting_type = ustr::Ustr::from("LINE");
+        betting.max_price = None;
+        betting.min_price = None;
+
+        assert!(betting.tick_scheme().is_none());
+        assert!(betting.min_price().is_none());
+        assert!(betting.max_price().is_none());
+        assert_eq!(
+            betting.next_bid_price(150.5, 0),
+            Some(Price::from("150.50"))
+        );
     }
 
     #[rstest]

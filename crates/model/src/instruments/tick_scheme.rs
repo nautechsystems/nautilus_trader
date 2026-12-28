@@ -204,6 +204,12 @@ pub const SIGNIFICANT_FIGURES_TICK_SCHEME_DIGITS: u32 = 5;
 
 static SIGNIFICANT_FIGURES_TICK_SCHEME: TickScheme = TickScheme::SignificantFigures;
 
+/// Prefix of a name that describes its own open-ended tiered scheme, see [`TieredTickScheme`].
+pub const TIERED_TICK_SCHEME_PREFIX: &str = "TIERED_";
+
+// Bounds the ticks a `TIERED_` name expands to below its last band
+const TIERED_NAME_TICKS_MAX: usize = 1_000_000;
+
 const BETFAIR_PRICE_TIERS: [(f64, f64, f64); 10] = [
     (1.01, 2.0, 0.01),
     (2.0, 3.0, 0.02),
@@ -371,10 +377,18 @@ impl Display for FixedTickScheme {
 /// Stores expanded ticks as raw fixed-point integers for exact comparison
 /// and fast binary search. Each tier defines a (start, stop, step) range
 /// that is expanded at construction.
+///
+/// A name such as `TIERED_0:0.0001_1:0.01` describes its own open-ended scheme. Each
+/// `_`-separated band is `low:step`, with strictly increasing lows. A band holds the prices from
+/// its low in steps up to the next band's low, and the last band continues without bound, past
+/// the ticks that [`Self::ticks`] and [`Self::max_price`] report. Such a name resolves wherever
+/// it is read, without prior registration, so instruments that carry it can be persisted and
+/// restored in any process.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TieredTickScheme {
     ticks: Vec<PriceRaw>,
     precision: u8,
+    tail_step: Option<PriceRaw>,
 }
 
 impl TieredTickScheme {
@@ -412,6 +426,7 @@ impl TieredTickScheme {
         Ok(Self {
             ticks,
             precision: price_precision,
+            tail_step: None,
         })
     }
 
@@ -455,6 +470,73 @@ impl TieredTickScheme {
         Ok(Self {
             ticks: raw_ticks,
             precision: price_precision,
+            tail_step: None,
+        })
+    }
+
+    /// Returns whether the last band continues without bound, which only a `TIERED_` name
+    /// describes.
+    #[must_use]
+    pub fn is_open_ended(&self) -> bool {
+        self.tail_step.is_some()
+    }
+
+    // Expands `(low, step)` bands exactly at the finest precision they use, the last band
+    // continuing without bound
+    fn from_bands(bands: &[(Decimal, Decimal)]) -> Option<Self> {
+        let scale = bands
+            .iter()
+            .flat_map(|(low, step)| [low.normalize().scale(), step.normalize().scale()])
+            .max()?;
+        let precision = u8::try_from(scale)
+            .ok()
+            .filter(|precision| *precision <= FIXED_PRECISION)?;
+        let raw = |value: Decimal| {
+            Price::from_decimal_dp(value, precision)
+                .ok()
+                .map(|price| price.raw)
+        };
+
+        // Counting the ticks first rejects a name over the cap without expanding it
+        let mut tick_count: usize = 1;
+
+        for (index, &(low, step)) in bands.iter().enumerate() {
+            if step <= Decimal::ZERO || index > 0 && bands[index - 1].0 >= low {
+                return None;
+            }
+
+            if let Some(&(next_low, _)) = bands.get(index + 1) {
+                let band_ticks = next_low.checked_sub(low)?.checked_div(step)?.ceil();
+                tick_count = tick_count.checked_add(usize::try_from(band_ticks).ok()?)?;
+                if tick_count > TIERED_NAME_TICKS_MAX + 1 {
+                    return None;
+                }
+            }
+        }
+
+        let mut ticks = Vec::with_capacity(tick_count);
+        let mut tail_step = None;
+
+        for (index, &(low, step)) in bands.iter().enumerate() {
+            let (low, step) = (raw(low)?, raw(step)?);
+            let Some(&(next_low, _)) = bands.get(index + 1) else {
+                ticks.push(low);
+                tail_step = Some(step);
+                break;
+            };
+
+            let next_low = raw(next_low)?;
+            let mut tick = low;
+            while tick < next_low {
+                ticks.push(tick);
+                tick = tick.checked_add(step)?;
+            }
+        }
+
+        Some(Self {
+            ticks,
+            precision,
+            tail_step,
         })
     }
 
@@ -653,20 +735,39 @@ impl TickSchemeRule for TieredTickScheme {
 impl TieredTickScheme {
     fn next_price_from_raw(&self, side: OrderSide, raw: PriceRaw, n: i32) -> Option<Price> {
         let n = usize::try_from(n).ok()?;
+        let last_index = self.ticks.len() - 1;
+        let last = self.ticks[last_index];
 
-        let target = match side {
-            OrderSide::Buy => self
+        // Past the last tick an open-ended scheme indexes its tail grid from the last tick
+        let target = match (side, self.tail_step) {
+            (OrderSide::Buy, Some(step)) if raw > last => last_index
+                .checked_add(usize::try_from(raw.checked_sub(last)? / step).ok()?)?
+                .checked_sub(n)?,
+            (OrderSide::Sell, Some(step)) if raw > last => {
+                let distance = raw.checked_sub(last)?;
+                let offset = distance / step + PriceRaw::from(distance % step != 0);
+                last_index
+                    .checked_add(usize::try_from(offset).ok()?)?
+                    .checked_add(n)?
+            }
+            (OrderSide::Buy, _) => self
                 .ticks
                 .partition_point(|&tick| tick <= raw)
                 .checked_sub(1)?
                 .checked_sub(n)?,
-            OrderSide::Sell => self
+            (OrderSide::Sell, _) => self
                 .ticks
                 .partition_point(|&tick| tick < raw)
                 .checked_add(n)?,
         };
 
-        self.ticks.get(target).map(|_| self.price_at(target))
+        if target <= last_index {
+            return Some(self.price_at(target));
+        }
+
+        let steps = PriceRaw::try_from(target - last_index).ok()?;
+        let raw = last.checked_add(self.tail_step?.checked_mul(steps)?)?;
+        Price::from_raw_checked(raw, self.precision).ok()
     }
 }
 
@@ -780,6 +881,10 @@ impl FromStr for TickScheme {
                     return Ok((*scheme).clone());
                 }
 
+                if let Some(scheme) = register_tiered_name(name) {
+                    return Ok(scheme.clone());
+                }
+
                 Err(TickSchemeError::UnknownName {
                     name: s.to_string(),
                 })
@@ -814,13 +919,38 @@ pub fn tick_scheme_rule_from_name(name: &str) -> Option<&'static dyn TickSchemeR
                     .map(|scheme| scheme as &dyn TickSchemeRule)
             })
             .or_else(|| {
-                TICK_SCHEMES
+                let name = name.to_ascii_uppercase();
+                let registered = TICK_SCHEMES
                     .read()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .get(&name.to_ascii_uppercase())
-                    .map(|scheme| *scheme as &dyn TickSchemeRule)
+                    .get(&name)
+                    .copied();
+                registered
+                    .or_else(|| register_tiered_name(&name))
+                    .map(|scheme| scheme as &dyn TickSchemeRule)
             })
     }
+}
+
+// Registers the scheme an uppercase `TIERED_` name describes on first use; concurrent first
+// uses keep the scheme registered first
+fn register_tiered_name(name: &str) -> Option<&'static TickScheme> {
+    let bands = name
+        .strip_prefix(TIERED_TICK_SCHEME_PREFIX)?
+        .split('_')
+        .map(|band| {
+            let (low, step) = band.split_once(':')?;
+            Some((Decimal::from_str(low).ok()?, Decimal::from_str(step).ok()?))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let scheme = TieredTickScheme::from_bands(&bands)?;
+
+    let mut schemes = TICK_SCHEMES.write().unwrap_or_else(PoisonError::into_inner);
+    Some(
+        *schemes
+            .entry(name.to_string())
+            .or_insert_with(|| Box::leak(Box::new(TickScheme::Tiered(scheme)))),
+    )
 }
 
 /// Registers a named tick scheme for the lifetime of the process.
@@ -1178,6 +1308,102 @@ mod tests {
 
     use super::*;
     use crate::instruments::{CurrencyPair, Instrument, stubs::currency_pair_btcusdt};
+
+    #[rstest]
+    #[case::below_band_edge(0.99995, "0.9999", "1.0000")]
+    #[case::on_band_edge(1.0, "1.0000", "1.0000")]
+    #[case::above_band_edge(1.00005, "1.0000", "1.0100")]
+    #[case::open_band(250_000.005, "250000.0000", "250000.0100")]
+    fn tiered_name_navigates_open_ended_bands(
+        #[case] value: f64,
+        #[case] bid: &str,
+        #[case] ask: &str,
+    ) {
+        let rule = tick_scheme_rule_from_name("TIERED_0:0.0001_1:0.01").unwrap();
+
+        assert_eq!(rule.next_bid_price(value, 0, 4), Some(Price::from(bid)));
+        assert_eq!(rule.next_ask_price(value, 0, 4), Some(Price::from(ask)));
+    }
+
+    #[rstest]
+    fn tiered_name_steps_across_bands() {
+        let rule = tick_scheme_rule_from_name("tiered_0:0.05_5:0.1_20:0.25_100:0.5").unwrap();
+
+        assert_eq!(rule.next_ask_price(4.95, 1, 2), Some(Price::from("5.00")));
+        assert_eq!(rule.next_ask_price(4.95, 2, 2), Some(Price::from("5.10")));
+        assert_eq!(rule.next_bid_price(5.1, 2, 2), Some(Price::from("4.95")));
+        assert_eq!(rule.next_bid_price(100.0, 1, 2), Some(Price::from("99.75")));
+        assert_eq!(rule.next_ask_price(99.8, 1, 2), Some(Price::from("100.50")));
+        assert_eq!(rule.next_bid_price(-0.01, 0, 2), None);
+        assert_eq!(
+            rule.next_price_from_decimal(OrderSide::Buy, Decimal::new(100_026, 2), 1, 2),
+            Some(Price::from("999.50"))
+        );
+        assert_eq!(
+            rule.next_price_from_decimal(OrderSide::Sell, Decimal::new(100_026, 2), 0, 2),
+            Some(Price::from("1000.50"))
+        );
+    }
+
+    #[rstest]
+    fn tiered_name_resolves_to_one_registered_scheme() {
+        let name = "TIERED_0:0.001_0.25:0.005_10:0.01";
+        #[allow(
+            clippy::needless_collect,
+            reason = "every thread starts before any is joined"
+        )]
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    std::ptr::from_ref(tick_scheme_rule_from_name(name).unwrap()).cast::<()>()
+                        as usize
+                })
+            })
+            .collect();
+        let rules: Vec<usize> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let scheme = get_tick_scheme(name).unwrap();
+        let TickScheme::Tiered(tiered) = &scheme else {
+            panic!("expected a tiered scheme");
+        };
+
+        assert!(rules.iter().all(|rule| *rule == rules[0]));
+        assert_eq!(tiered.precision(), 3);
+        assert_eq!(tiered.tick_count(), 250 + 1950 + 1);
+        assert_eq!(tiered.max_price(), Price::from("10.000"));
+        assert_eq!(
+            TickScheme::from_str(&name.to_lowercase()),
+            Ok(scheme.clone())
+        );
+        assert_eq!(
+            register_tick_scheme(name, scheme),
+            Err(TickSchemeError::DuplicateName {
+                name: name.to_string()
+            })
+        );
+        assert!(list_tick_schemes().contains(&name.to_string()));
+    }
+
+    #[rstest]
+    #[case::no_bands("TIERED_")]
+    #[case::missing_step("TIERED_0")]
+    #[case::zero_step("TIERED_0:0")]
+    #[case::negative_step("TIERED_0:-0.01")]
+    #[case::decreasing_lows("TIERED_1:0.01_0:0.0001")]
+    #[case::repeated_low("TIERED_0:0.01_0:0.02")]
+    #[case::not_a_number("TIERED_0:abc")]
+    #[case::too_many_ticks("TIERED_0:0.000001_10:1")]
+    #[case::finer_than_fixed_precision("TIERED_0:0.0000000000000000000000000001")]
+    #[case::tick_count_overflows("TIERED_0:0.000000001_79228162514264337593543950335:1")]
+    fn tiered_name_rejects_malformed_bands(#[case] name: &str) {
+        assert!(tick_scheme_rule_from_name(name).is_none());
+        assert_eq!(
+            TickScheme::from_str(name),
+            Err(TickSchemeError::UnknownName {
+                name: name.to_string()
+            })
+        );
+        assert!(check_tick_scheme(Some(name)).is_err());
+    }
 
     #[rstest]
     #[case(1.07)]

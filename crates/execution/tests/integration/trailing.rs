@@ -43,7 +43,7 @@ fn test_calculate_with_invalid_order_type() {
         .quantity(Quantity::from(1))
         .build();
 
-    let result = trailing_stop_calculate(Price::new(0.01, 2), None, &order, None, None, None);
+    let result = trailing_stop_calculate(Price::new(0.01, 2), None, None, &order, None, None, None);
 
     let error = result.unwrap_err();
 
@@ -74,7 +74,7 @@ fn test_calculate_with_last_price_no_last(
         .quantity(Quantity::from(1))
         .build();
 
-    let result = trailing_stop_calculate(Price::new(0.01, 2), None, &order, None, None, None);
+    let result = trailing_stop_calculate(Price::new(0.01, 2), None, None, &order, None, None, None);
 
     let error = result.unwrap_err();
 
@@ -108,6 +108,7 @@ fn test_calculate_with_bid_ask_no_bid_ask(
     let result = trailing_stop_calculate(
         Price::from("0.01"),
         None,
+        None,
         &order,
         bid.map(Price::from),
         ask.map(Price::from),
@@ -132,7 +133,7 @@ fn test_calculate_with_unsupported_trigger_type() {
         .quantity(Quantity::from(1))
         .build();
 
-    let result = trailing_stop_calculate(Price::new(0.01, 2), None, &order, None, None, None);
+    let result = trailing_stop_calculate(Price::new(0.01, 2), None, None, &order, None, None, None);
 
     let error = result.unwrap_err();
 
@@ -184,6 +185,7 @@ fn test_trailing_stop_market_last_price(
     let result = trailing_stop_calculate(
         Price::new(0.01, 2),
         None,
+        None,
         &order,
         None,
         None,
@@ -219,6 +221,7 @@ fn test_trailing_stop_market_default_uses_bid_ask(
     let result = trailing_stop_calculate(
         Price::new(0.01, 2),
         None,
+        None,
         &order,
         Some(Price::new(bid, 2)),
         Some(Price::new(ask, 2)),
@@ -252,6 +255,7 @@ fn test_trailing_stop_market_basis_points(
 
     let result = trailing_stop_calculate(
         Price::new(0.01, 2),
+        None,
         None,
         &order,
         None,
@@ -288,6 +292,7 @@ fn test_trailing_stop_market_bid_ask(
     let result = trailing_stop_calculate(
         Price::new(0.01, 2),
         None,
+        None,
         &order,
         Some(Price::new(bid, 2)),
         Some(Price::new(ask, 2)),
@@ -321,6 +326,7 @@ fn test_trailing_stop_market_ticks(
 
     let result = trailing_stop_calculate(
         Price::new(0.01, 2),
+        None,
         None,
         &order,
         None,
@@ -358,6 +364,7 @@ fn test_trailing_stop_last_or_bid_ask(
     let result = trailing_stop_calculate(
         Price::new(0.01, 2),
         None,
+        None,
         &order,
         Some(Price::new(bid, 2)),
         Some(Price::new(ask, 2)),
@@ -390,6 +397,7 @@ fn test_trailing_stop_market_last_price_move_in_favor(
     let (maybe_trigger, _) = trailing_stop_calculate(
         Price::new(0.01, 2),
         None,
+        None,
         &order,
         None,
         None,
@@ -416,6 +424,7 @@ fn test_trailing_stop_limit_last_price_buy_improve_trigger_and_limit() {
 
     let (new_trigger, new_limit) = trailing_stop_calculate(
         Price::new(0.01, 2),
+        None,
         None,
         &order,
         None,
@@ -444,6 +453,7 @@ fn test_trailing_stop_limit_last_price_sell_improve() {
 
     let (new_trigger, new_limit) = trailing_stop_calculate(
         Price::new(0.01, 2),
+        None,
         None,
         &order,
         None,
@@ -477,6 +487,7 @@ fn test_no_update_when_candidate_worse(
 
     let (maybe_trigger, _) = trailing_stop_calculate(
         Price::new(0.01, 2),
+        None,
         None,
         &order,
         None,
@@ -519,6 +530,7 @@ fn test_calculate_with_last_uses_decimal_math(
 ) {
     let price = trailing_stop_calculate_with_last(
         Price::from("0.01"),
+        None,
         trailing_offset_type,
         side,
         offset,
@@ -545,6 +557,7 @@ fn test_calculate_with_last_basis_points_is_a_share_of_the_price_magnitude(
 ) {
     let price = trailing_stop_calculate_with_last(
         Price::from("0.01"),
+        None,
         TrailingOffsetType::BasisPoints,
         side,
         dec!(100),
@@ -646,6 +659,7 @@ fn test_calculate_with_last_rounds_to_price_increment(
 ) {
     let price = trailing_stop_calculate_with_last(
         Price::from(price_increment),
+        None,
         trailing_offset_type,
         side,
         offset,
@@ -691,6 +705,7 @@ fn test_calculate_with_bid_ask_uses_decimal_math(
 ) {
     let price = trailing_stop_calculate_with_bid_ask(
         Price::from("0.01"),
+        None,
         trailing_offset_type,
         side,
         offset,
@@ -718,6 +733,7 @@ fn test_trailing_stop_limit_basis_points_buy_improve() {
 
     let (new_trigger, new_limit) = trailing_stop_calculate(
         Price::new(0.01, 2),
+        None,
         None,
         &order,
         None,
@@ -751,6 +767,7 @@ fn test_trigger_override_takes_precedence(
 
     let result = trailing_stop_calculate(
         Price::from("0.01"),
+        None,
         Some(Price::from(override_price)),
         &order,
         None,
@@ -788,6 +805,7 @@ fn test_trailing_limit_prices_improve_independently(
 
     let result = trailing_stop_calculate(
         Price::from("0.01"),
+        None,
         None,
         &order,
         None,
@@ -831,6 +849,7 @@ fn test_trailing_limit_last_or_bid_ask_keeps_best_prices(
 
     let result = trailing_stop_calculate(
         Price::from("0.01"),
+        None,
         None,
         &order,
         Some(Price::from("100.00")),
@@ -880,6 +899,7 @@ fn test_trailing_prices_initialize_from_market(
     let result = trailing_stop_calculate(
         Price::from("0.01"),
         None,
+        None,
         &order,
         Some(Price::from("100.00")),
         Some(Price::from("101.00")),
@@ -910,6 +930,7 @@ fn test_last_or_bid_ask_checks_quote_calculation_before_last(#[case] order_type:
 
     let error = trailing_stop_calculate(
         Price::from("0.01"),
+        None,
         None,
         &order,
         Some(Price::from("100.00")),
@@ -945,6 +966,7 @@ fn test_last_or_bid_ask_requires_last(#[case] order_type: OrderType) {
     let error = trailing_stop_calculate(
         Price::from("0.01"),
         None,
+        None,
         &order,
         Some(Price::from("100.00")),
         Some(Price::from("101.00")),
@@ -957,9 +979,38 @@ fn test_last_or_bid_ask_requires_last(#[case] order_type: OrderType) {
 }
 
 #[rstest]
+#[case::sell_rounds_down(OrderSide::Sell, "7.30", "7.20")]
+#[case::buy_rounds_up(OrderSide::Buy, "7.30", "7.40")]
+#[case::sell_on_grid(OrderSide::Sell, "7.15", "7.10")]
+#[case::buy_across_band(OrderSide::Buy, "4.95", "5.00")]
+#[case::sell_below_first_tick(OrderSide::Sell, "0.02", "-0.05")]
+#[case::buy_below_first_tick(OrderSide::Buy, "-5.00", "-4.95")]
+fn test_calculate_with_last_rounds_onto_tick_scheme(
+    #[case] side: OrderSide,
+    #[case] last: &str,
+    #[case] expected: &str,
+) {
+    let tick_scheme = nautilus_model::instruments::tick_scheme_rule_from_name(
+        "TIERED_0:0.05_5:0.1_20:0.25_100:0.5",
+    );
+
+    let price = trailing_stop_calculate_with_last(
+        Price::from("0.05"),
+        tick_scheme,
+        TrailingOffsetType::Price,
+        side,
+        dec!(0.05),
+        Price::from(last),
+    );
+
+    assert_eq!(price, Ok(Price::from(expected)));
+}
+
+#[rstest]
 fn test_calculate_with_unsupported_offset_type() {
     let last_error = trailing_stop_calculate_with_last(
         Price::from("0.01"),
+        None,
         TrailingOffsetType::PriceTier,
         OrderSide::Buy,
         dec!(1),
@@ -968,6 +1019,7 @@ fn test_calculate_with_unsupported_offset_type() {
     .unwrap_err();
     let quote_error = trailing_stop_calculate_with_bid_ask(
         Price::from("0.01"),
+        None,
         TrailingOffsetType::PriceTier,
         OrderSide::Sell,
         dec!(2),
@@ -999,9 +1051,11 @@ fn test_calculate_price_error_preserves_source() {
         .build();
 
     let errors = [
-        trailing_stop_calculate(increment, None, &order, None, None, Some(quote)).unwrap_err(),
+        trailing_stop_calculate(increment, None, None, &order, None, None, Some(quote))
+            .unwrap_err(),
         trailing_stop_calculate_with_last(
             increment,
+            None,
             TrailingOffsetType::Price,
             OrderSide::Buy,
             dec!(1),
@@ -1010,6 +1064,7 @@ fn test_calculate_price_error_preserves_source() {
         .unwrap_err(),
         trailing_stop_calculate_with_bid_ask(
             increment,
+            None,
             TrailingOffsetType::Price,
             OrderSide::Buy,
             dec!(1),

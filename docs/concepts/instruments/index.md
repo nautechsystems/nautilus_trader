@@ -171,6 +171,22 @@ register_tick_scheme(
 )
 ```
 
+A tiered scheme can also be written as its name, such as `TIERED_0:0.0001_1:0.01`. Each
+`_`-separated band is `low:step`, with strictly increasing lows, and the last band continues without
+bound. These names resolve without registration, including when loading saved instrument
+definitions. A name that expands to more than 1,000,000 ticks below its last band is unknown.
+
+### Order price checks
+
+The risk engine denies an order price or trigger price that is off the instrument's tick scheme with
+`PRICE_NOT_ON_TICK_SCHEME`. It does not check:
+
+- `SIGNIFICANT_FIGURES_5`, whose adapter rounds prices before submitting.
+- A betting instrument without a stored `BETFAIR` scheme.
+- A negative price below a tiered grid.
+
+An instrument without a tick scheme gets no grid check.
+
 ### Registration and lookup
 
 - **Names**: ASCII, trimmed, and case-insensitive.

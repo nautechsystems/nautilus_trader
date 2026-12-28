@@ -16,8 +16,11 @@
 use nautilus_common::{clock::VirtualClock, msgbus::stubs::get_typed_into_message_saving_handler};
 use nautilus_core::UnixNanos;
 use nautilus_model::{
-    accounts::CashAccount, identifiers::ClientOrderId, instruments::stubs::audusd_sim,
-    orders::OrderTestBuilder, types::money::MONEY_RAW_MAX,
+    accounts::CashAccount,
+    identifiers::ClientOrderId,
+    instruments::stubs::{audusd_sim, betting},
+    orders::OrderTestBuilder,
+    types::money::MONEY_RAW_MAX,
 };
 use rstest::{fixture, rstest};
 use rust_decimal_macros::dec;
@@ -259,4 +262,45 @@ fn test_submit_orders_reject_invalid_notional_limit(mut engine: RiskEngine) {
             )
         );
     }
+}
+
+#[rstest]
+#[case::classic(Some("BETFAIR"), true)]
+#[case::no_stored_scheme(None, false)]
+#[case::line_range(Some("TIERED_1.5:1"), false)]
+fn test_check_price_enforces_only_the_stored_classic_betting_ladder(
+    #[case] tick_scheme: Option<&str>,
+    #[case] denied: bool,
+) {
+    let mut instrument = betting();
+    instrument.tick_scheme = tick_scheme.map(Ustr::from);
+
+    let reason = RiskEngine::check_price(
+        &InstrumentAny::Betting(instrument),
+        Some(Price::from("2.01")),
+        OrderPriceField::Price,
+    );
+
+    let expected = denied.then(|| OrderDeniedReason::PriceNotOnTickScheme {
+        field: OrderPriceField::Price,
+        price: Price::from("2.01"),
+        tick_scheme: Ustr::from("BETFAIR"),
+        below: Some(Box::new(Price::from("2.00"))),
+        above: Some(Box::new(Price::from("2.02"))),
+    });
+    assert_eq!(reason, expected);
+}
+
+#[rstest]
+fn test_check_price_skips_significant_figures_scheme() {
+    let mut pair = audusd_sim();
+    pair.tick_scheme = Some(Ustr::from("SIGNIFICANT_FIGURES"));
+
+    let reason = RiskEngine::check_price(
+        &InstrumentAny::CurrencyPair(pair),
+        Some(Price::from("1.23456")),
+        OrderPriceField::Price,
+    );
+
+    assert_eq!(reason, None);
 }

@@ -16,6 +16,7 @@
 use nautilus_core::correctness::CorrectnessError;
 use nautilus_model::{
     enums::{OrderSide, OrderType, TrailingOffsetType, TriggerType},
+    instruments::TickSchemeRule,
     orders::{Order, OrderAny},
     types::Price,
 };
@@ -27,6 +28,10 @@ use thiserror::Error;
 /// `trigger_px` is an optional **override** for the trigger price already carried inside
 /// `order`.  If `Some(_)`, it takes priority over the value on the order itself, otherwise
 /// the function falls back to the value stored on the order.
+///
+/// With a `tick_scheme`, prices land on its grid, rounded away from the market: down for a
+/// sell and up for a buy. Without one, or where the grid has no tick on that side, they land on
+/// the nearest multiple of `price_increment`.
 ///
 /// `Default`, `BidAsk`, and `LastOrBidAsk` require both `bid` and `ask`.
 /// `LastOrBidAsk` evaluates the quote first, then requires `last`.
@@ -43,6 +48,7 @@ use thiserror::Error;
 /// - the calculated price cannot be represented as a [`Price`].
 pub fn trailing_stop_calculate(
     price_increment: Price,
+    tick_scheme: Option<&dyn TickSchemeRule>,
     trigger_px: Option<Price>,
     order: &OrderAny,
     bid: Option<Price>,
@@ -80,6 +86,7 @@ pub fn trailing_stop_calculate(
     let compute = |offset: Decimal, basis: Price| {
         trailing_stop_calculate_with_last(
             price_increment,
+            tick_scheme,
             trailing_offset_type,
             order_side,
             offset,
@@ -128,12 +135,15 @@ pub fn trailing_stop_calculate(
 /// A [`TrailingOffsetType::BasisPoints`] offset is a share of the magnitude of `last`, so the
 /// price stays on the protective side of `last` when `last` is negative.
 ///
+/// With a `tick_scheme`, the price lands on its grid, rounded down for a sell and up for a buy.
+///
 /// # Errors
 ///
 /// Returns an error if the offset type is unsupported or the calculated price cannot be
 /// represented as a [`Price`].
 pub fn trailing_stop_calculate_with_last(
     price_increment: Price,
+    tick_scheme: Option<&dyn TickSchemeRule>,
     trailing_offset_type: TrailingOffsetType,
     side: OrderSide,
     offset: Decimal,
@@ -155,6 +165,21 @@ pub fn trailing_stop_calculate_with_last(
         OrderSide::Buy => last + offset,
         OrderSide::Sell => last - offset,
     };
+
+    // A tiered grid starting at zero has no ticks for the negative prices some instruments allow
+    let tick_scheme = tick_scheme.filter(|scheme| {
+        !price.is_sign_negative()
+            || scheme
+                .next_price_from_decimal(OrderSide::Buy, price, 0, price_increment.precision)
+                .is_some()
+    });
+
+    // Rounding away from the market keeps the price at least as far as the offset asks
+    if let Some(tick) = tick_scheme.and_then(|scheme| {
+        scheme.next_price_from_decimal(side.opposite(), price, 0, price_increment.precision)
+    }) {
+        return Ok(tick);
+    }
 
     let rounded = Price::from_decimal_dp(price, price_increment.precision)?;
     let increment_raw = price_increment.raw().abs();
@@ -179,12 +204,15 @@ pub fn trailing_stop_calculate_with_last(
 
 /// Calculates the trailing stop price using bid and ask prices.
 ///
+/// With a `tick_scheme`, the price lands on its grid, rounded down for a sell and up for a buy.
+///
 /// # Errors
 ///
 /// Returns an error if the offset type is unsupported or the calculated price cannot be
 /// represented as a [`Price`].
 pub fn trailing_stop_calculate_with_bid_ask(
     price_increment: Price,
+    tick_scheme: Option<&dyn TickSchemeRule>,
     trailing_offset_type: TrailingOffsetType,
     side: OrderSide,
     offset: Decimal,
@@ -192,7 +220,14 @@ pub fn trailing_stop_calculate_with_bid_ask(
     ask: Price,
 ) -> Result<Price, TrailingStopError> {
     let basis = quote_basis(side, bid, ask);
-    trailing_stop_calculate_with_last(price_increment, trailing_offset_type, side, offset, basis)
+    trailing_stop_calculate_with_last(
+        price_increment,
+        tick_scheme,
+        trailing_offset_type,
+        side,
+        offset,
+        basis,
+    )
 }
 
 /// An error calculating a trailing stop order's trigger or limit price.

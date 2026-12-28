@@ -56,9 +56,15 @@ use nautilus_model::{
         OrderUpdated, PositionEvent,
     },
     identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, Venue},
-    instruments::{Instrument, InstrumentAny},
+    instruments::{
+        Instrument, InstrumentAny,
+        tick_scheme::{
+            BETFAIR_TICK_SCHEME_NAME, SIGNIFICANT_FIGURES_TICK_SCHEME_NAME,
+            tick_scheme_rule_from_name,
+        },
+    },
     orders::{LIMIT_ORDER_TYPES, Order, OrderAny, STOP_ORDER_TYPES},
-    types::{Currency, Money, Price, Quantity, quantity::QuantityRaw},
+    types::{Currency, Money, Price, Quantity, fixed::FIXED_PRECISION, quantity::QuantityRaw},
 };
 use nautilus_portfolio::Portfolio;
 use rust_decimal::Decimal;
@@ -1853,7 +1859,51 @@ impl RiskEngine {
             });
         }
 
+        if let Some(tick_scheme) = Self::enforced_tick_scheme(instrument)
+            && let Some(rule) = tick_scheme_rule_from_name(tick_scheme.as_str())
+        {
+            // The grid is checked at full precision, since a scheme can be finer than the
+            // instrument's precision; the nearest prices are shown at it when they fit
+            let value = price_val.as_decimal();
+            let below = rule.next_price_from_decimal(OrderSide::Buy, value, 0, FIXED_PRECISION);
+
+            // A tiered scheme starting at zero leaves the negative prices of classes that allow
+            // them unchecked, rather than denying every one
+            if below.is_none() && price_val.is_negative() {
+                return None;
+            }
+
+            if below.is_none_or(|below| below.as_decimal() != value) {
+                let nearest = |side| {
+                    rule.next_price_from_decimal(side, value, 0, instrument.price_precision())
+                        .or_else(|| rule.next_price_from_decimal(side, value, 0, FIXED_PRECISION))
+                };
+                return Some(OrderDeniedReason::PriceNotOnTickScheme {
+                    field,
+                    price: price_val,
+                    tick_scheme,
+                    below: nearest(OrderSide::Buy).map(Box::new),
+                    above: nearest(OrderSide::Sell).map(Box::new),
+                });
+            }
+        }
+
         None
+    }
+
+    // Returns the tick scheme that is certain to be the grid the venue enforces
+    fn enforced_tick_scheme(instrument: &InstrumentAny) -> Option<Ustr> {
+        match instrument {
+            // Without a stored scheme a betting instrument only assumes the classic ladder, and
+            // the other Betfair ladders are not enforced
+            InstrumentAny::Betting(betting) => betting
+                .tick_scheme
+                .filter(|name| name.eq_ignore_ascii_case(BETFAIR_TICK_SCHEME_NAME)),
+            // The adapter that sets significant figures can round prices itself before submitting
+            _ => instrument
+                .tick_scheme()
+                .filter(|name| !name.eq_ignore_ascii_case(SIGNIFICANT_FIGURES_TICK_SCHEME_NAME)),
+        }
     }
 
     fn check_quantity(
@@ -2529,6 +2579,7 @@ impl AccountRisk<'_> {
         {
             return trailing_stop_calculate_with_last(
                 self.instrument.price_increment(),
+                self.instrument.tick_scheme_rule(),
                 offset_type,
                 order.order_side(),
                 trailing_offset,
@@ -2545,6 +2596,7 @@ impl AccountRisk<'_> {
         {
             return trailing_stop_calculate_with_bid_ask(
                 self.instrument.price_increment(),
+                self.instrument.tick_scheme_rule(),
                 offset_type,
                 order.order_side(),
                 trailing_offset,

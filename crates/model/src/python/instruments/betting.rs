@@ -29,7 +29,7 @@ use ustr::Ustr;
 use crate::{
     enums::{AssetClass, InstrumentClass},
     identifiers::{InstrumentId, Symbol},
-    instruments::BettingInstrument,
+    instruments::{BettingInstrument, tick_scheme::BETFAIR_TICK_SCHEME_NAME},
     types::{Currency, Money, Price, Quantity},
 };
 
@@ -350,7 +350,18 @@ impl BettingInstrument {
     #[staticmethod]
     #[pyo3(name = "from_dict")]
     fn py_from_dict(py: Python<'_>, values: Py<PyDict>) -> PyResult<Self> {
-        crate::python::instruments::from_dict_instrument_pyo3(py, values)
+        let mut betting: Self = crate::python::instruments::from_dict_instrument_pyo3(py, values)?;
+
+        // A saved dict can hold the odds ladder for a line market, whose values are not on it
+        if betting.betting_type == "LINE"
+            && betting
+                .tick_scheme
+                .is_some_and(|name| name.eq_ignore_ascii_case(BETFAIR_TICK_SCHEME_NAME))
+        {
+            betting.tick_scheme = None;
+        }
+
+        Ok(betting)
     }
 
     #[pyo3(name = "to_dict")]
@@ -415,10 +426,9 @@ impl BettingInstrument {
             None => dict.set_item("min_price", py.None())?,
         }
 
-        dict.set_item(
-            "tick_scheme",
-            crate::python::instruments::tick_scheme_to_py(self),
-        )?;
+        // The stored scheme, not the default the betting type resolves to, so a round trip
+        // keeps an instrument without a scheme on its default
+        dict.set_item("tick_scheme", self.tick_scheme.map(|name| name.to_string()))?;
         Ok(dict.into())
     }
 }
@@ -438,6 +448,53 @@ mod tests {
             let values: Py<PyDict> = values.extract(py).unwrap();
             let new_betting = BettingInstrument::py_from_dict(py, values).unwrap();
             assert_eq!(betting, new_betting);
+        });
+    }
+
+    // Earlier releases wrote the default `BETFAIR` scheme into the dict of every betting type
+    #[rstest]
+    #[case::odds("ODDS", "BETFAIR", Some("BETFAIR"))]
+    #[case::line("LINE", "BETFAIR", None)]
+    #[case::line_own_scheme("LINE", "FIXED_PRECISION_2", Some("FIXED_PRECISION_2"))]
+    fn test_from_dict_drops_betfair_tick_scheme_of_line_market(
+        mut betting: BettingInstrument,
+        #[case] betting_type: &str,
+        #[case] saved: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        betting.betting_type = ustr::Ustr::from(betting_type);
+        betting.tick_scheme = Some(ustr::Ustr::from(saved));
+        Python::initialize();
+        Python::attach(|py| {
+            let values = betting.py_to_dict(py).unwrap();
+            let values: Py<PyDict> = values.extract(py).unwrap();
+            let loaded = BettingInstrument::py_from_dict(py, values).unwrap();
+            assert_eq!(loaded.tick_scheme, expected.map(ustr::Ustr::from));
+        });
+    }
+
+    #[rstest]
+    #[case::none(None)]
+    #[case::finest(Some("FIXED_PRECISION_2"))]
+    fn test_dict_round_trip_keeps_stored_tick_scheme(
+        mut betting: BettingInstrument,
+        #[case] tick_scheme: Option<&str>,
+    ) {
+        betting.tick_scheme = tick_scheme.map(ustr::Ustr::from);
+        Python::initialize();
+        Python::attach(|py| {
+            let values = betting.py_to_dict(py).unwrap();
+            let values: Py<PyDict> = values.extract(py).unwrap();
+            let written: Option<String> = values
+                .bind(py)
+                .get_item("tick_scheme")
+                .unwrap()
+                .unwrap()
+                .extract()
+                .unwrap();
+            let new_betting = BettingInstrument::py_from_dict(py, values).unwrap();
+            assert_eq!(written.as_deref(), tick_scheme);
+            assert_eq!(new_betting.tick_scheme, betting.tick_scheme);
         });
     }
 }

@@ -48,7 +48,7 @@ use nautilus_model::{
         OrderModifyDenied, OrderReleased, OrderUpdated,
     },
     identifiers::{ClientOrderId, ExecAlgorithmId, InstrumentId, PositionId, StrategyId},
-    instruments::{Instrument, InstrumentAny},
+    instruments::{Instrument, InstrumentAny, tick_scheme_rule_from_name},
     orders::{LimitOrder, MarketOrder, Order, OrderAny},
     types::{Price, Quantity},
 };
@@ -1577,8 +1577,16 @@ impl OrderEmulator {
             self.refresh_matching_core_entry(order, trigger_instrument_id);
         }
 
+        let tick_scheme = self
+            .cache
+            .borrow()
+            .instrument(&trigger_instrument_id)
+            .and_then(|instrument| instrument.tick_scheme())
+            .and_then(|name| tick_scheme_rule_from_name(name.as_str()));
+
         let (new_trigger_px, new_limit_px) = match trailing_stop_calculate(
             price_increment,
+            tick_scheme,
             order.trigger_price(),
             order,
             bid,

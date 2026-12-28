@@ -494,6 +494,18 @@ Betfair uses a tiered tick scheme with varying increments across price ranges:
 
 Minimum price is 1.01, maximum is 1000.00.
 
+This table is the classic ladder. The adapter sets each instrument's tick scheme from the market's
+price ladder type:
+
+| Ladder type  | Tick scheme                   | Price range                            |
+| ------------ | ----------------------------- | -------------------------------------- |
+| `CLASSIC`    | `BETFAIR`                     | 1.01 - 1000.00                         |
+| `FINEST`     | `FIXED_PRECISION_2`           | Betting instrument default.            |
+| `LINE_RANGE` | `TIERED_{minimum}:{interval}` | The market's line minimum and maximum. |
+
+A stream market definition without a ladder type keeps the scheme and price range of the instrument
+already held. The risk engine denies an off-grid order price only for a stored `BETFAIR` scheme.
+
 ## Order modification
 
 - Price and size cannot change atomically. These require separate operations.

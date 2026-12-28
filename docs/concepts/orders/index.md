@@ -234,7 +234,8 @@ An absent trailing offset type is represented by `None` and is invalid for a tra
 
 - **`PRICE`**: Uses a price difference.
 - **`BASIS_POINTS`**: Uses a percentage difference in basis points, where 100 basis points equals 1%.
-- **`TICKS`**: Uses a number of ticks.
+- **`TICKS`**: Uses a number of the instrument's `price_increment`. On an instrument with a tick
+  scheme, the resulting price is then rounded onto the scheme, away from the market.
 - **`PRICE_TIER`**: Uses a venue-specific price tier.
 
 ### Contingent orders

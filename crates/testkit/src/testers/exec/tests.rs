@@ -5151,3 +5151,96 @@ fn test_on_start_rejects_bypassed_zero_book_depth(
     assert!(result.is_err());
     assert!(result.unwrap_err().to_string().contains("book_depth"));
 }
+
+#[fixture]
+fn instrument_banded() -> InstrumentAny {
+    let mut perpetual = crypto_perpetual_ethusdt();
+    perpetual.min_price = None;
+    perpetual.max_price = None;
+    perpetual.price_increment = Price::from("0.05");
+    perpetual.tick_scheme = Some(Ustr::from("TIERED_0:0.05_5:0.1_20:0.25_100:0.5"));
+    InstrumentAny::CryptoPerpetual(perpetual)
+}
+
+#[rstest]
+#[case::inside_band(("7.30", "7.40"), "7.20", "7.50")]
+#[case::across_bands(("5.00", "5.10"), "4.95", "5.20")]
+fn test_maintain_limit_orders_step_on_tick_scheme(
+    mut config: ExecTesterConfig,
+    instrument_banded: InstrumentAny,
+    #[case] quote: (&str, &str),
+    #[case] expected_buy: &str,
+    #[case] expected_sell: &str,
+) {
+    config.tob_offset_ticks = 1;
+    let cache = create_cache_with_instrument(&instrument_banded);
+    let mut tester = ExecTester::new(config);
+    register_exec_tester(&mut tester, cache);
+    tester.price_offset = Some(tester.get_price_offset(&instrument_banded));
+    tester.instrument = Some(instrument_banded);
+
+    tester.maintain_orders(Price::from(quote.0), Price::from(quote.1));
+
+    let buy = tester.buy_order.expect("buy order submitted");
+    let sell = tester.sell_order.expect("sell order submitted");
+    assert_eq!(buy.price(), Some(Price::from(expected_buy)));
+    assert_eq!(sell.price(), Some(Price::from(expected_sell)));
+}
+
+#[rstest]
+fn test_maintain_stop_orders_step_on_tick_scheme(
+    mut config: ExecTesterConfig,
+    instrument_banded: InstrumentAny,
+) {
+    config.enable_limit_buys = false;
+    config.enable_limit_sells = false;
+    config.enable_stop_buys = true;
+    config.enable_stop_sells = true;
+    config.stop_order_type = OrderType::StopLimit;
+    config.stop_offset_ticks = 1;
+    config.stop_limit_offset_ticks = Some(1);
+    let cache = create_cache_with_instrument(&instrument_banded);
+    let mut tester = ExecTester::new(config);
+    register_exec_tester(&mut tester, cache);
+    tester.instrument = Some(instrument_banded);
+
+    tester.maintain_orders(Price::from("7.30"), Price::from("7.40"));
+
+    let buy = tester.buy_stop_order.expect("buy stop order submitted");
+    let sell = tester.sell_stop_order.expect("sell stop order submitted");
+    assert_eq!(buy.trigger_price(), Some(Price::from("7.50")));
+    assert_eq!(buy.price(), Some(Price::from("7.60")));
+    assert_eq!(sell.trigger_price(), Some(Price::from("7.20")));
+    assert_eq!(sell.price(), Some(Price::from("7.10")));
+}
+
+#[rstest]
+fn test_submit_bracket_order_steps_on_tick_scheme(
+    mut config: ExecTesterConfig,
+    instrument_banded: InstrumentAny,
+) {
+    config.enable_brackets = true;
+    config.bracket_offset_ticks = 1;
+    let instrument_id = instrument_banded.id();
+    let cache = create_cache_with_instrument(&instrument_banded);
+    let mut tester = ExecTester::new(config);
+    register_exec_tester(&mut tester, cache.clone());
+    tester.instrument = Some(instrument_banded);
+
+    tester
+        .submit_bracket_order(OrderSide::Buy, Price::from("7.30"))
+        .expect("bracket submission");
+
+    let cache_ref = cache.borrow();
+    let orders = cache_ref.orders(None, Some(&instrument_id), None, None, None);
+    let sl = orders
+        .iter()
+        .find(|o| o.order_side() == OrderSide::Sell && o.order_type() == OrderType::StopMarket)
+        .expect("SL stop-market present");
+    let tp = orders
+        .iter()
+        .find(|o| o.order_side() == OrderSide::Sell && o.order_type() == OrderType::Limit)
+        .expect("TP limit present");
+    assert_eq!(tp.price(), Some(Price::from("7.40")));
+    assert_eq!(sl.trigger_price(), Some(Price::from("7.20")));
+}

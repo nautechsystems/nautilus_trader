@@ -88,7 +88,9 @@ use crate::{
         },
         config::BetfairStreamConfig,
         error::BetfairStreamError,
-        messages::{MarketChange, MarketDataFilter, StreamMarketFilter, StreamMessage},
+        messages::{
+            MarketChange, MarketDataFilter, MarketDefinition, StreamMarketFilter, StreamMessage,
+        },
         parse::{
             make_trade_tick, parse_betfair_starting_prices, parse_betfair_ticker,
             parse_bsp_book_deltas, parse_cricket_match, parse_instrument_closes,
@@ -372,7 +374,12 @@ impl BetfairDataClient {
                                 ts_init,
                                 min_notional,
                             ) {
-                                Ok(new_instruments) => {
+                                Ok(mut new_instruments) => {
+                                    keep_held_price_ladder(
+                                        &mut new_instruments,
+                                        def,
+                                        &instruments.load(),
+                                    );
                                     instruments.rcu(|m| {
                                         for inst in &new_instruments {
                                             m.insert(inst.id(), inst.clone());
@@ -1525,6 +1532,35 @@ fn refresh_stream_sessions(
     }
 }
 
+// A definition without a ladder type would give the default ladder, so an instrument already held,
+// such as a FINEST or LINE_RANGE market from the catalogue, keeps its scheme and price bounds
+fn keep_held_price_ladder(
+    instruments: &mut [InstrumentAny],
+    def: &MarketDefinition,
+    held: &AHashMap<InstrumentId, InstrumentAny>,
+) {
+    if def
+        .price_ladder_definition
+        .as_ref()
+        .and_then(|ladder| ladder.ladder_type)
+        .is_some()
+    {
+        return;
+    }
+
+    for instrument in instruments {
+        let id = instrument.id();
+
+        if let (InstrumentAny::Betting(new), Some(InstrumentAny::Betting(held))) =
+            (instrument, held.get(&id))
+        {
+            new.tick_scheme = held.tick_scheme;
+            new.min_price = held.min_price;
+            new.max_price = held.max_price;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use nautilus_core::UnixNanos;
@@ -1603,6 +1639,50 @@ mod tests {
         }
 
         panic!("expected {} custom data", std::any::type_name::<T>());
+    }
+
+    // A stream definition without a ladder type keeps the ladder of the instrument already held,
+    // here a FINEST market, rather than replacing it with the default ladder
+    #[rstest]
+    #[case::no_ladder_definition(None, "FIXED_PRECISION_2")]
+    #[case::ladder_without_type(Some("{}"), "FIXED_PRECISION_2")]
+    #[case::classic(Some(r#"{"type":"CLASSIC"}"#), "BETFAIR")]
+    fn test_stream_definition_without_ladder_keeps_held_ladder(
+        #[case] ladder: Option<&str>,
+        #[case] expected: &str,
+    ) {
+        let definition = |ladder: Option<&str>| {
+            let ladder = ladder.map_or(String::new(), |ladder| {
+                format!(r#","priceLadderDefinition":{ladder}"#)
+            });
+            format!(
+                r#"{{"op":"mcm","id":1,"pt":1627617202953,"ct":"SUB_IMAGE","mc":[{{"id":"1.2","marketDefinition":{{"bspMarket":false,"turnInPlayEnabled":false,"persistenceEnabled":false,"marketBaseRate":5,"eventId":"1","eventTypeId":"1","numberOfWinners":1,"bettingType":"ODDS","marketType":"WIN","marketTime":"2021-07-30T03:55:00.000Z","bspReconciled":false,"complete":true,"inPlay":false,"crossMatching":false,"runnersVoidable":false,"numberOfActiveRunners":1,"betDelay":0,"status":"OPEN","runners":[{{"status":"ACTIVE","sortPriority":1,"id":201}}],"regulators":["MR_INT"],"discountAllowed":true,"timezone":"UTC","openDate":"2021-07-30T02:45:00.000Z","version":1{ladder}}}}}]}}"#
+            )
+        };
+        let instruments = Arc::new(AtomicMap::new());
+        let (data_tx, _data_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (reconnect_tx, _reconnect_rx) = tokio::sync::mpsc::unbounded_channel();
+        let clock = Box::leak(Box::new(AtomicTime::new(false, UnixNanos::default())));
+        let tasks = TaskGroup::new().spawner().unwrap();
+        let handler = BetfairDataClient::create_stream_handler(
+            data_tx.into(),
+            Arc::clone(&instruments),
+            Currency::GBP(),
+            None,
+            reconnect_tx,
+            BookSyncTracker::default(),
+            Arc::new(OnceLock::new()),
+            Duration::ZERO,
+            tasks,
+            clock,
+        );
+
+        handler(stream_decode(definition(Some(r#"{"type":"FINEST"}"#)).as_bytes()).unwrap());
+        handler(stream_decode(definition(ladder).as_bytes()).unwrap());
+
+        let held = instruments.load();
+        let schemes: Vec<_> = held.values().map(Instrument::tick_scheme).collect();
+        assert_eq!(schemes, vec![Some(ustr::Ustr::from(expected))]);
     }
 
     #[rstest]

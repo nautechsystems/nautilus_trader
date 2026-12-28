@@ -23,7 +23,13 @@ use nautilus_model::{
     enums::AccountType,
     events::AccountState,
     identifiers::{AccountId, InstrumentId, Symbol},
-    instruments::{BettingInstrument, InstrumentAny},
+    instruments::{
+        BettingInstrument, InstrumentAny,
+        tick_scheme::{
+            BETFAIR_TICK_SCHEME_NAME, FIXED_PRECISION_TICK_SCHEME_PREFIX,
+            TIERED_TICK_SCHEME_PREFIX, tick_scheme_rule_from_name,
+        },
+    },
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
 use rust_decimal::{Decimal, prelude::ToPrimitive};
@@ -34,6 +40,7 @@ use super::{
         BETFAIR_CUSTOMER_ORDER_REF_MAX_LEN, BETFAIR_PRICE_PRECISION, BETFAIR_QUANTITY_PRECISION,
         BETFAIR_VENUE, DEFAULT_BETTING_TYPE, DEFAULT_MARKET_TYPE,
     },
+    enums::PriceLadderType,
     types::SelectionId,
 };
 use crate::{
@@ -205,6 +212,21 @@ pub fn parse_market_catalogue(
         ),
     };
 
+    let (tick_scheme, min_price, max_price) =
+        catalogue
+            .description
+            .as_ref()
+            .map_or((None, None, None), |desc| {
+                parse_price_ladder(
+                    desc.price_ladder_description
+                        .as_ref()
+                        .and_then(|ladder| ladder.ladder_type),
+                    desc.line_range_info
+                        .as_ref()
+                        .map(|range| (range.min_unit_value, range.max_unit_value, range.interval)),
+                )
+            });
+
     let market_name = Ustr::from(&catalogue.market_name);
     let market_start_time = catalogue
         .market_start_time
@@ -248,6 +270,9 @@ pub fn parse_market_catalogue(
             .price_increment(price_increment)
             .size_increment(size_increment)
             .maybe_min_notional(min_notional)
+            .maybe_min_price(min_price)
+            .maybe_max_price(max_price)
+            .maybe_tick_scheme(tick_scheme)
             // margin_init (pre-funded)
             .margin_init(Decimal::ONE)
             .margin_maint(Decimal::ONE)
@@ -335,6 +360,17 @@ pub fn parse_market_definition(
     let size_increment = parse_betfair_quantity(tick)?;
 
     let market_id_ustr = Ustr::from(market_id);
+    let line_range = def
+        .line_min_unit
+        .zip(def.line_max_unit)
+        .zip(def.line_interval)
+        .map(|((min, max), interval)| (min, max, interval));
+    let (tick_scheme, min_price, max_price) = parse_price_ladder(
+        def.price_ladder_definition
+            .as_ref()
+            .and_then(|ladder| ladder.ladder_type),
+        line_range,
+    );
 
     let mut instruments = Vec::with_capacity(runners.len());
 
@@ -370,6 +406,9 @@ pub fn parse_market_definition(
             .price_increment(price_increment)
             .size_increment(size_increment)
             .maybe_min_notional(min_notional)
+            .maybe_min_price(min_price)
+            .maybe_max_price(max_price)
+            .maybe_tick_scheme(tick_scheme)
             .margin_init(Decimal::ONE)
             .margin_maint(Decimal::ONE)
             .ts_event(ts_event)
@@ -386,6 +425,42 @@ pub fn parse_market_definition(
     }
 
     Ok(instruments)
+}
+
+/// Returns the tick scheme, minimum price, and maximum price of a Betfair price ladder.
+///
+/// A line range ladder steps by its interval from its minimum line value. A ladder that is not
+/// known, or a line range without its range, sets nothing, leaving the instrument default.
+fn parse_price_ladder(
+    ladder_type: Option<PriceLadderType>,
+    line_range: Option<(Decimal, Decimal, Decimal)>,
+) -> (Option<Ustr>, Option<Price>, Option<Price>) {
+    match (ladder_type, line_range) {
+        (Some(PriceLadderType::Classic), _) => {
+            (Some(Ustr::from(BETFAIR_TICK_SCHEME_NAME)), None, None)
+        }
+        (Some(PriceLadderType::Finest), _) => (
+            Some(Ustr::from(&format!(
+                "{FIXED_PRECISION_TICK_SCHEME_PREFIX}{BETFAIR_PRICE_PRECISION}"
+            ))),
+            None,
+            None,
+        ),
+        (Some(PriceLadderType::LineRange), Some((min, max, interval))) => {
+            let (min, interval) = (min.normalize(), interval.normalize());
+            let tick_scheme = format!("{TIERED_TICK_SCHEME_PREFIX}{min}:{interval}");
+            let tick_scheme = (min.scale().max(interval.scale())
+                <= u32::from(BETFAIR_PRICE_PRECISION)
+                && tick_scheme_rule_from_name(&tick_scheme).is_some())
+            .then(|| Ustr::from(&tick_scheme));
+            (
+                tick_scheme,
+                parse_betfair_price(min).ok(),
+                parse_betfair_price(max).ok(),
+            )
+        }
+        _ => (None, None, None),
+    }
 }
 
 /// Parses a Betfair [`AccountFundsResponse`] into a Nautilus [`AccountState`].
@@ -504,6 +579,7 @@ pub fn extract_selection_id(
 
 #[cfg(test)]
 mod tests {
+    use nautilus_model::instruments::Instrument;
     use rstest::rstest;
     use serde_json::Value;
 
@@ -727,6 +803,99 @@ mod tests {
             }
         } else {
             panic!("expected MarketChange message");
+        }
+    }
+
+    #[rstest]
+    #[case::classic("ODDS", Some("CLASSIC"), None, Some("BETFAIR"), Some(("1.01", "1000.00")), 2.02, Some("2.02"))]
+    #[case::finest("ODDS", Some("FINEST"), None, Some("FIXED_PRECISION_2"), Some(("1.01", "1000.00")), 2.01, Some("2.01"))]
+    #[case::line_range(
+        "LINE",
+        Some("LINE_RANGE"),
+        Some(("0.5", "300.5", "1")),
+        Some("TIERED_0.5:1"),
+        Some(("0.50", "300.50")),
+        150.5,
+        Some("150.50")
+    )]
+    #[case::line_range_without_range(
+        "LINE",
+        Some("LINE_RANGE"),
+        None,
+        None,
+        None,
+        150.5,
+        Some("150.50")
+    )]
+    #[case::unknown_ladder("ODDS", None, None, Some("BETFAIR"), Some(("1.01", "1000.00")), 2.02, Some("2.02"))]
+    fn test_parse_market_sets_tick_scheme_from_price_ladder(
+        #[case] betting_type: &str,
+        #[case] ladder_type: Option<&str>,
+        #[case] line_range: Option<(&str, &str, &str)>,
+        #[case] expected_scheme: Option<&str>,
+        #[case] expected_price_range: Option<(&str, &str)>,
+        #[case] price: f64,
+        #[case] expected_bid: Option<&str>,
+    ) {
+        let ladder = ladder_type.map_or(Value::Null, |ladder| serde_json::json!({"type": ladder}));
+        let mut catalogue: Value =
+            serde_json::from_str(&load_test_json("rest/list_market_catalogue.json")).unwrap();
+        let description = &mut catalogue["description"];
+        description["bettingType"] = Value::from(betting_type);
+        description["priceLadderDescription"] = ladder.clone();
+        description["lineRangeInfo"] = line_range.map_or(Value::Null, |(min, max, interval)| {
+            serde_json::json!({
+                "minUnitValue": min.parse::<f64>().unwrap(),
+                "maxUnitValue": max.parse::<f64>().unwrap(),
+                "interval": interval.parse::<f64>().unwrap(),
+            })
+        });
+        let catalogue: MarketCatalogue = serde_json::from_value(catalogue).unwrap();
+
+        let mut message: Value =
+            serde_json::from_str(&load_test_json("stream/mcm_SUB_IMAGE.json")).unwrap();
+        let definition = &mut message["mc"][0]["marketDefinition"];
+        definition["bettingType"] = Value::from(betting_type);
+        definition["priceLadderDefinition"] = ladder;
+        if let Some((min, max, interval)) = line_range {
+            definition["lineMinUnit"] = Value::from(min.parse::<f64>().unwrap());
+            definition["lineMaxUnit"] = Value::from(max.parse::<f64>().unwrap());
+            definition["lineInterval"] = Value::from(interval.parse::<f64>().unwrap());
+        }
+        let StreamMessage::MarketChange(message) = serde_json::from_value(message).unwrap() else {
+            panic!("expected MarketChange message");
+        };
+        let change = &message.mc.as_ref().unwrap()[0];
+
+        let instruments = [
+            parse_market_catalogue(&catalogue, Currency::GBP(), UnixNanos::default(), None)
+                .unwrap()
+                .remove(0),
+            parse_market_definition(
+                &change.id,
+                change.market_definition.as_ref().unwrap(),
+                Currency::GBP(),
+                UnixNanos::default(),
+                UnixNanos::default(),
+                None,
+            )
+            .unwrap()
+            .remove(0),
+        ];
+
+        for instrument in instruments {
+            assert_eq!(
+                instrument.tick_scheme().map(|scheme| scheme.to_string()),
+                expected_scheme.map(String::from)
+            );
+            assert_eq!(
+                instrument.min_price().zip(instrument.max_price()),
+                expected_price_range.map(|(min, max)| (Price::from(min), Price::from(max)))
+            );
+            assert_eq!(
+                instrument.next_bid_price(price, 0),
+                expected_bid.map(Price::from)
+            );
         }
     }
 

@@ -1148,17 +1148,27 @@ impl ExecTester {
             OrderSide::Sell => best_ask?,
         };
 
-        let price = shift_price_ticks(
-            reference_price,
-            grid_side.opposite(),
-            offset_ticks,
-            instrument,
-        );
+        let use_tick_scheme =
+            self.config.trigger_limit_order_maintenance_once && instrument.tick_scheme().is_some();
+        let price = if use_tick_scheme {
+            // Offset by price increments, then snap onto the scheme below
+            shift_price_increments(
+                reference_price,
+                grid_side.opposite(),
+                offset_ticks,
+                instrument,
+            )
+        } else {
+            shift_price_ticks(
+                reference_price,
+                grid_side.opposite(),
+                offset_ticks,
+                instrument,
+            )
+        };
 
         let clamp = self.config.clamp_to_instrument_price_range;
         let price = clamp_price_to_range(price, instrument, clamp);
-        let use_tick_scheme =
-            self.config.trigger_limit_order_maintenance_once && instrument.tick_scheme().is_some();
         let clamped_zero = clamp && price.is_zero() && instrument.min_price() == Some(price);
         if !(price.is_positive() || use_tick_scheme && clamped_zero) {
             log_warn!("Skipping {side} limit order with non-positive price {price}");
@@ -2154,8 +2164,36 @@ fn split_position_quantity(
     Ok((close_quantity, residual))
 }
 
-/// Moves `base` by `ticks` price increments, up for a buy and down for a sell.
+/// Moves `base` by `ticks` tick scheme steps, or price increments without a scheme, up for a buy
+/// and down for a sell.
 fn shift_price_ticks(
+    base: Price,
+    side: OrderSide,
+    ticks: u64,
+    instrument: &InstrumentAny,
+) -> Price {
+    scheme_price_ticks(base, side, ticks, instrument)
+        .unwrap_or_else(|| shift_price_increments(base, side, ticks, instrument))
+}
+
+// Steps along the tick scheme, whose ticks need not be multiples of the price increment
+fn scheme_price_ticks(
+    base: Price,
+    side: OrderSide,
+    ticks: u64,
+    instrument: &InstrumentAny,
+) -> Option<Price> {
+    instrument.tick_scheme_rule()?;
+    // The scheme's ask side steps up, which is the direction of a buy here
+    instrument.next_price_from_decimal(
+        side.opposite(),
+        base.as_decimal(),
+        i32::try_from(ticks).ok()?,
+    )
+}
+
+/// Moves `base` by `ticks` price increments, up for a buy and down for a sell.
+fn shift_price_increments(
     base: Price,
     side: OrderSide,
     ticks: u64,
