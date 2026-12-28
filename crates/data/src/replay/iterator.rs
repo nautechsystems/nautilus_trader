@@ -40,6 +40,39 @@ pub enum ReplayPoll<T> {
     Complete,
 }
 
+/// An opaque, full-width replay ordering key, excluding stream priority.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ReplayKey {
+    ts: UnixNanos,
+    block_number: u64,
+    transaction_index: u32,
+    log_index: u32,
+    phase: u8,
+}
+
+impl ReplayKey {
+    /// Returns the lowest key at the given timestamp.
+    #[must_use]
+    pub fn lowest(ts: UnixNanos) -> Self {
+        Self {
+            ts,
+            ..Self::default()
+        }
+    }
+
+    /// Returns the ordering key of a replay row.
+    #[must_use]
+    pub fn of(data: DataRef<'_>) -> Self {
+        replay_key(data)
+    }
+
+    /// Returns the key's replay timestamp.
+    #[must_use]
+    pub const fn timestamp(self) -> UnixNanos {
+        self.ts
+    }
+}
+
 /// A source supplying batches to ordered replay.
 ///
 /// Ready batches must be nonempty. Omitted frontiers retain earlier promises; known frontiers
@@ -86,19 +119,7 @@ impl DataIterator {
     /// Creates a new empty [`DataIterator`].
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            streams: AHashMap::new(),
-            names: AHashMap::new(),
-            priorities: AHashMap::new(),
-            heap: BinaryHeap::new(),
-            single_priority: None,
-            next_priority_counter: 0,
-            sources: IndexMap::new(),
-            source_mode: false,
-            started: false,
-            refresh: false,
-            fault: None,
-        }
+        Self::default()
     }
 
     /// Adds (or replaces) a named data stream.
@@ -111,7 +132,9 @@ impl DataIterator {
             return;
         }
 
-        data.sort_by_key(|item| replay_key(DataRef::from(item)));
+        if !data.is_sorted_by_key(|item| replay_key(DataRef::from(item))) {
+            data.sort_by_key(|item| replay_key(DataRef::from(item)));
+        }
 
         self.add_stream(name, Some(ReplayBatch::from_data(data)), append_data);
     }
@@ -162,8 +185,7 @@ impl DataIterator {
         };
 
         let data = cursor.poll(name)?;
-        self.add_stream(name, data, append_data);
-        let priority = self.priorities[name];
+        let priority = self.add_stream(name, data, append_data);
         self.sources.insert(priority, cursor);
         self.source_mode = true;
         self.refresh = true;
@@ -215,18 +237,13 @@ impl DataIterator {
                     .expect("registered batches are nonempty");
                 replay_key(data)
             },
-            |ts| ReplayKey {
-                ts,
-                ..ReplayKey::default()
-            },
+            ReplayKey::lowest,
         );
 
-        let first = data.get(0).expect("refill batch is nonempty");
+        let first = replay_key(data.get(0).expect("refill batch is nonempty"));
         anyhow::ensure!(
-            replay_key(first) >= last,
-            "Replay stream '{name}' moved backward across batches: {:?} after {:?}",
-            replay_key(first),
-            last
+            first >= last,
+            "Replay stream '{name}' moved backward across batches: {first:?} after {last:?}"
         );
 
         self.streams
@@ -235,31 +252,34 @@ impl DataIterator {
         Ok(())
     }
 
-    fn add_stream(&mut self, name: &str, data: Option<ReplayBatch>, append_data: bool) {
+    fn add_stream(&mut self, name: &str, data: Option<ReplayBatch>, append_data: bool) -> i32 {
         self.record_mutation();
 
-        let priority = if let Some(p) = self.priorities.get(name) {
-            // Replace existing stream - remove previous traces then re-insert below.
-            *p
+        let priority = if let Some(&priority) = self.priorities.get(name) {
+            self.streams.remove(&priority);
+            self.sources.shift_remove(&priority);
+            priority
         } else {
             self.next_priority_counter += 1;
 
-            let sign = if append_data { 1 } else { -1 };
-            sign * self.next_priority_counter
-        };
+            let priority = if append_data {
+                self.next_priority_counter
+            } else {
+                -self.next_priority_counter
+            };
 
-        // Remove old state if any
-        self.remove_data(name, true);
+            self.names.insert(priority, name.to_string());
+            self.priorities.insert(name.to_string(), priority);
+            priority
+        };
 
         if let Some(data) = data {
             self.streams
                 .insert(priority, ReplayCursor { data, index: 0 });
         }
 
-        self.names.insert(priority, name.to_string());
-        self.priorities.insert(name.to_string(), priority);
-
         self.rebuild_heap();
+        priority
     }
 
     /// Removes a named data stream.
@@ -451,22 +471,18 @@ impl DataIterator {
     /// Pending and faulted replay never report successful completion.
     #[must_use]
     pub fn is_done(&self) -> bool {
-        if self.fault.is_some()
-            || self
+        self.fault.is_none()
+            && self
                 .sources
                 .values()
-                .any(|s| s.state != SourceState::Complete)
-        {
-            return false;
-        }
-
-        if let Some(priority) = self.single_priority {
-            self.streams
-                .get(&priority)
-                .is_none_or(|cursor| cursor.index >= cursor.data.len())
-        } else {
-            self.heap.is_empty()
-        }
+                .all(|s| s.state == SourceState::Complete)
+            && match self.single_priority {
+                Some(priority) => self
+                    .streams
+                    .get(&priority)
+                    .is_none_or(|cursor| cursor.index >= cursor.data.len()),
+                None => self.heap.is_empty(),
+            }
     }
 
     #[inline]
@@ -511,7 +527,6 @@ impl DataIterator {
     fn refresh_sources(&mut self) -> anyhow::Result<()> {
         for index in 0..self.sources.len() {
             let (priority, source) = self.sources.get_index(index).expect("source index exists");
-
             let needs_poll = match source.state {
                 SourceState::Exhausted => true,
                 SourceState::Pending => self
@@ -520,24 +535,29 @@ impl DataIterator {
                 SourceState::Buffered | SourceState::Complete => false,
             };
 
-            if needs_poll {
-                let priority = *priority;
-                let name = &self.names[&priority];
-                let source = self
-                    .sources
-                    .get_index_mut(index)
-                    .expect("source index exists")
-                    .1;
-                let batch = source.poll(name)?;
-                self.streams.remove(&priority);
+            if !needs_poll {
+                continue;
+            }
 
-                if let Some(data) = batch {
+            let priority = *priority;
+            let name = &self.names[&priority];
+            let source = self
+                .sources
+                .get_index_mut(index)
+                .expect("source index exists")
+                .1;
+            let batch = source.poll(name)?;
+            match batch {
+                Some(data) => {
                     self.streams
                         .insert(priority, ReplayCursor { data, index: 0 });
                 }
-
-                self.rebuild_heap();
+                None => {
+                    self.streams.remove(&priority);
+                }
             }
+
+            self.rebuild_heap();
         }
 
         self.refresh = self
@@ -553,7 +573,6 @@ impl DataIterator {
             return ControlFlow::Continue(());
         }
 
-        let head = self.peek_ready().map(replay_key);
         let mut frontier = None;
 
         for source in self.sources.values() {
@@ -568,7 +587,10 @@ impl DataIterator {
             frontier = Some(frontier.map_or(bound, |previous: ReplayKey| previous.min(bound)));
         }
 
-        match frontier.filter(|bound| head.is_none_or(|head| head >= *bound)) {
+        match frontier.filter(|bound| {
+            self.peek_ready()
+                .is_none_or(|head| replay_key(head) >= *bound)
+        }) {
             Some(bound) => ControlFlow::Break(Some(bound)),
             None => ControlFlow::Continue(()),
         }
@@ -611,24 +633,16 @@ impl DataIterator {
 
         self.started = true;
 
-        let source = if exhausted {
-            self.sources.get_mut(&priority)
-        } else {
+        let name = if !exhausted {
             None
-        };
-
-        let source_owned = source.is_some();
-        if exhausted && let Some(source) = source {
+        } else if let Some(source) = self.sources.get_mut(&priority) {
             let key = replay_key(cursor.data.get(index).expect("selected row exists"));
             source.bound = Some(source.bound.map_or(key, |bound| bound.max(key)));
             source.state = SourceState::Exhausted;
             self.refresh = true;
-        }
-
-        let name = if exhausted && !source_owned {
-            self.names.get(&priority).map(String::as_str)
-        } else {
             None
+        } else {
+            self.names.get(&priority).map(String::as_str)
         };
 
         Some((&mut cursor.data, index, name))
@@ -729,36 +743,92 @@ struct ReplayCursor {
     index: usize,
 }
 
-/// An opaque, full-width replay ordering key, excluding stream priority.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub struct ReplayKey {
-    ts: UnixNanos,
-    block_number: u64,
-    transaction_index: u32,
-    log_index: u32,
-    phase: u8,
+#[derive(Debug, PartialEq, Eq)]
+struct HeapEntry {
+    key: ReplayKey,
+    priority: i32,
+    index: usize,
 }
 
-impl ReplayKey {
-    /// Returns the lowest key at the given timestamp.
-    #[must_use]
-    pub fn lowest(ts: UnixNanos) -> Self {
-        Self {
-            ts,
-            ..Self::default()
+impl Ord for HeapEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // min-heap on replay key, then priority sign (+/-) then index
+        self.key
+            .cmp(&other.key)
+            .then_with(|| self.priority.cmp(&other.priority))
+            .then_with(|| self.index.cmp(&other.index))
+            .reverse() // BinaryHeap is max by default -> reverse for min behavior
+    }
+}
+
+impl PartialOrd for HeapEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn sort_batch(batch: &mut ReplayBatch) {
+    match batch {
+        ReplayBatch::Typed(data) => sort_by_replay_key(data),
+        ReplayBatch::Compatibility(data) => {
+            sort_view_by_replay_key(data, |item| DataRef::from(item));
         }
+        ReplayBatch::BookDeltas { .. } => {}
     }
+}
 
-    /// Returns the ordering key of a replay row.
-    #[must_use]
-    pub fn of(data: DataRef<'_>) -> Self {
-        replay_key(data)
+fn sort_by_replay_key(batch: &mut DataBatch) {
+    match batch {
+        DataBatch::Instrument(data) => {
+            sort_view_by_replay_key(data, |item| DataRef::Instrument(item));
+        }
+        DataBatch::BookDelta(data) => {
+            sort_view_by_replay_key(data, |item| DataRef::BookDelta(item));
+        }
+        DataBatch::BookDeltas(data) => {
+            sort_view_by_replay_key(data, |item| DataRef::BookDeltas(item));
+        }
+        DataBatch::BookDepth(data) => {
+            sort_view_by_replay_key(data, |item| DataRef::BookDepth(item));
+        }
+        DataBatch::Quote(data) => sort_view_by_replay_key(data, |item| DataRef::Quote(item)),
+        DataBatch::Trade(data) => sort_view_by_replay_key(data, |item| DataRef::Trade(item)),
+        DataBatch::Bar(data) => sort_view_by_replay_key(data, |item| DataRef::Bar(item)),
+        DataBatch::MarkPrice(data) => {
+            sort_view_by_replay_key(data, |item| DataRef::MarkPrice(item));
+        }
+        DataBatch::IndexPrice(data) => {
+            sort_view_by_replay_key(data, |item| DataRef::IndexPrice(item));
+        }
+        DataBatch::FundingRate(data) => {
+            sort_view_by_replay_key(data, |item| DataRef::FundingRate(item));
+        }
+        DataBatch::OptionGreeks(data) => {
+            sort_view_by_replay_key(data, |item| DataRef::OptionGreeks(item));
+        }
+        DataBatch::InstrumentStatus(data) => {
+            sort_view_by_replay_key(data, |item| DataRef::InstrumentStatus(item));
+        }
+        DataBatch::InstrumentClose(data) => {
+            sort_view_by_replay_key(data, |item| DataRef::InstrumentClose(item));
+        }
+        DataBatch::Custom(data) => sort_view_by_replay_key(data, |item| DataRef::Custom(item)),
+        #[cfg(feature = "defi")]
+        DataBatch::Defi(data) => sort_view_by_replay_key(data, |item| DataRef::Defi(item)),
+        #[cfg(not(feature = "defi"))]
+        #[allow(
+            unreachable_patterns,
+            reason = "DeFi variants can exist without this crate's defi feature"
+        )]
+        _ => {}
     }
+}
 
-    /// Returns the key's replay timestamp.
-    #[must_use]
-    pub const fn timestamp(self) -> UnixNanos {
-        self.ts
+// `as_ref` takes a closure because `DataRef`'s lifetime is an enum parameter, so its constructors
+// cannot coerce to this higher-ranked fn pointer.
+fn sort_view_by_replay_key<T: Clone>(view: &mut BatchView<T>, as_ref: fn(&T) -> DataRef<'_>) {
+    if !view.is_sorted_by_key(|item| replay_key(as_ref(item))) {
+        view.make_mut().sort_by_key(|item| replay_key(as_ref(item)));
     }
 }
 
@@ -796,96 +866,6 @@ fn replay_key(data: DataRef<'_>) -> ReplayKey {
         transaction_index,
         log_index,
         phase,
-    }
-}
-
-fn sort_by_replay_key(batch: &mut DataBatch) {
-    match batch {
-        DataBatch::Instrument(data) => {
-            sort_view_by_replay_key(data, |item| DataRef::Instrument(item));
-        }
-        DataBatch::Custom(data) => sort_view_by_replay_key(data, |item| DataRef::Custom(item)),
-        DataBatch::BookDelta(data) => {
-            sort_view_by_replay_key(data, |item| DataRef::BookDelta(item));
-        }
-        DataBatch::BookDeltas(data) => {
-            sort_view_by_replay_key(data, |item| DataRef::BookDeltas(item));
-        }
-        DataBatch::BookDepth(data) => {
-            sort_view_by_replay_key(data, |item| DataRef::BookDepth(item));
-        }
-        DataBatch::Quote(data) => sort_view_by_replay_key(data, |item| DataRef::Quote(item)),
-        DataBatch::Trade(data) => sort_view_by_replay_key(data, |item| DataRef::Trade(item)),
-        DataBatch::Bar(data) => sort_view_by_replay_key(data, |item| DataRef::Bar(item)),
-        DataBatch::MarkPrice(data) => {
-            sort_view_by_replay_key(data, |item| DataRef::MarkPrice(item));
-        }
-        DataBatch::IndexPrice(data) => {
-            sort_view_by_replay_key(data, |item| DataRef::IndexPrice(item));
-        }
-        DataBatch::FundingRate(data) => {
-            sort_view_by_replay_key(data, |item| DataRef::FundingRate(item));
-        }
-        DataBatch::OptionGreeks(data) => {
-            sort_view_by_replay_key(data, |item| DataRef::OptionGreeks(item));
-        }
-        DataBatch::InstrumentStatus(data) => {
-            sort_view_by_replay_key(data, |item| DataRef::InstrumentStatus(item));
-        }
-        DataBatch::InstrumentClose(data) => {
-            sort_view_by_replay_key(data, |item| DataRef::InstrumentClose(item));
-        }
-        #[cfg(feature = "defi")]
-        DataBatch::Defi(data) => sort_view_by_replay_key(data, |item| DataRef::Defi(item)),
-        #[cfg(not(feature = "defi"))]
-        #[allow(
-            unreachable_patterns,
-            reason = "DeFi variants can exist without this crate's defi feature"
-        )]
-        _ => {}
-    }
-}
-
-// `as_ref` takes a closure because `DataRef`'s lifetime is an enum parameter, so its constructors
-// cannot coerce to this higher-ranked fn pointer.
-fn sort_view_by_replay_key<T: Clone>(view: &mut BatchView<T>, as_ref: fn(&T) -> DataRef<'_>) {
-    if !view.is_sorted_by_key(|item| replay_key(as_ref(item))) {
-        view.make_mut().sort_by_key(|item| replay_key(as_ref(item)));
-    }
-}
-
-/// Internal convenience struct to keep heap entries ordered by replay key and priority.
-#[derive(Debug, PartialEq, Eq)]
-struct HeapEntry {
-    key: ReplayKey,
-    priority: i32,
-    index: usize,
-}
-
-impl Ord for HeapEntry {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // min-heap on replay key, then priority sign (+/-) then index
-        self.key
-            .cmp(&other.key)
-            .then_with(|| self.priority.cmp(&other.priority))
-            .then_with(|| self.index.cmp(&other.index))
-            .reverse() // BinaryHeap is max by default -> reverse for min behavior
-    }
-}
-
-impl PartialOrd for HeapEntry {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-fn sort_batch(batch: &mut ReplayBatch) {
-    match batch {
-        ReplayBatch::Typed(data) => sort_by_replay_key(data),
-        ReplayBatch::Compatibility(data) => {
-            sort_view_by_replay_key(data, |item| DataRef::from(item));
-        }
-        ReplayBatch::BookDeltas { .. } => {}
     }
 }
 

@@ -19,23 +19,18 @@ use nautilus_core::UnixNanos;
 use nautilus_model::data::{BatchView, Data, DataBatch, DataRef, OrderBookDeltas};
 
 macro_rules! collect_batch {
-    ($data:expr, $data_variant:ident, $batch_variant:ident) => {
-        ReplayBatch::Typed(DataBatch::$batch_variant(BatchView::from(
-            $data
-                .into_iter()
-                .map(|item| match item {
-                    Data::$data_variant(value) => value,
-                    _ => unreachable!("data kind changed during batch conversion"),
-                })
-                .collect::<Vec<_>>(),
-        )))
+    ($data:expr, $variant:ident) => {
+        collect_batch!(@map $data, $variant, |value| value)
     };
-    ($data:expr, $data_variant:ident, $batch_variant:ident, boxed) => {
-        ReplayBatch::Typed(DataBatch::$batch_variant(BatchView::from(
+    ($data:expr, $variant:ident, boxed) => {
+        collect_batch!(@map $data, $variant, |value| *value)
+    };
+    (@map $data:expr, $variant:ident, |$value:ident| $extract:expr) => {
+        ReplayBatch::Typed(DataBatch::$variant(BatchView::from(
             $data
                 .into_iter()
                 .map(|item| match item {
-                    Data::$data_variant(value) => *value,
+                    Data::$variant($value) => $extract,
                     _ => unreachable!("data kind changed during batch conversion"),
                 })
                 .collect::<Vec<_>>(),
@@ -72,32 +67,41 @@ impl ReplayBatch {
         let Some(first) = data.first() else {
             return Self::Compatibility(BatchView::from(data));
         };
-        let kind = DataKind::from(first);
-        if data.iter().any(|item| DataKind::from(item) != kind) {
+
+        let kind = std::mem::discriminant(first);
+
+        if data
+            .iter()
+            .skip(1)
+            .any(|item| std::mem::discriminant(item) != kind)
+        {
             return Self::Compatibility(BatchView::from(data));
         }
 
-        match kind {
-            DataKind::Instrument => collect_batch!(data, Instrument, Instrument, boxed),
-            DataKind::BookDelta => collect_batch!(data, BookDelta, BookDelta),
-            DataKind::BookDeltas => collect_batch!(data, BookDeltas, BookDeltas, boxed),
-            DataKind::BookDepth => collect_batch!(data, BookDepth, BookDepth, boxed),
-            DataKind::Quote => collect_batch!(data, Quote, Quote),
-            DataKind::Trade => collect_batch!(data, Trade, Trade),
-            DataKind::Bar => collect_batch!(data, Bar, Bar),
-            DataKind::MarkPrice => collect_batch!(data, MarkPrice, MarkPrice),
-            DataKind::IndexPrice => collect_batch!(data, IndexPrice, IndexPrice),
-            DataKind::FundingRate => collect_batch!(data, FundingRate, FundingRate),
-            DataKind::OptionGreeks => collect_batch!(data, OptionGreeks, OptionGreeks),
-            DataKind::InstrumentStatus => {
-                collect_batch!(data, InstrumentStatus, InstrumentStatus)
-            }
-            DataKind::InstrumentClose => {
-                collect_batch!(data, InstrumentClose, InstrumentClose)
-            }
-            DataKind::Custom => Self::Compatibility(BatchView::from(data)),
+        match first {
+            Data::Instrument(_) => collect_batch!(data, Instrument, boxed),
+            Data::BookDelta(_) => collect_batch!(data, BookDelta),
+            Data::BookDeltas(_) => collect_batch!(data, BookDeltas, boxed),
+            Data::BookDepth(_) => collect_batch!(data, BookDepth, boxed),
+            Data::Quote(_) => collect_batch!(data, Quote),
+            Data::Trade(_) => collect_batch!(data, Trade),
+            Data::Bar(_) => collect_batch!(data, Bar),
+            Data::MarkPrice(_) => collect_batch!(data, MarkPrice),
+            Data::IndexPrice(_) => collect_batch!(data, IndexPrice),
+            Data::FundingRate(_) => collect_batch!(data, FundingRate),
+            Data::OptionGreeks(_) => collect_batch!(data, OptionGreeks),
+            Data::InstrumentStatus(_) => collect_batch!(data, InstrumentStatus),
+            Data::InstrumentClose(_) => collect_batch!(data, InstrumentClose),
+            Data::Custom(_) => Self::Compatibility(BatchView::from(data)),
             #[cfg(feature = "defi")]
-            DataKind::Defi => collect_batch!(data, Defi, Defi, boxed),
+            Data::Defi(_) => collect_batch!(data, Defi, boxed),
+            // Compatibility storage keeps the original `Data` values
+            #[cfg(not(feature = "defi"))]
+            #[allow(
+                unreachable_patterns,
+                reason = "DeFi variants can exist without this crate's defi feature"
+            )]
+            _ => Self::Compatibility(BatchView::from(data)),
         }
     }
 
@@ -151,56 +155,6 @@ impl ReplayBatch {
 
     pub(crate) fn get_owned(&self, index: usize) -> Option<Data> {
         self.get(index).map(|data| data.to_owned_data())
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DataKind {
-    Instrument,
-    BookDelta,
-    BookDeltas,
-    BookDepth,
-    Quote,
-    Trade,
-    Bar,
-    MarkPrice,
-    IndexPrice,
-    FundingRate,
-    OptionGreeks,
-    InstrumentStatus,
-    InstrumentClose,
-    Custom,
-    #[cfg(feature = "defi")]
-    Defi,
-}
-
-impl From<&Data> for DataKind {
-    fn from(data: &Data) -> Self {
-        match data {
-            Data::Instrument(_) => Self::Instrument,
-            Data::BookDelta(_) => Self::BookDelta,
-            Data::BookDeltas(_) => Self::BookDeltas,
-            Data::BookDepth(_) => Self::BookDepth,
-            Data::Quote(_) => Self::Quote,
-            Data::Trade(_) => Self::Trade,
-            Data::Bar(_) => Self::Bar,
-            Data::MarkPrice(_) => Self::MarkPrice,
-            Data::IndexPrice(_) => Self::IndexPrice,
-            Data::FundingRate(_) => Self::FundingRate,
-            Data::OptionGreeks(_) => Self::OptionGreeks,
-            Data::InstrumentStatus(_) => Self::InstrumentStatus,
-            Data::InstrumentClose(_) => Self::InstrumentClose,
-            Data::Custom(_) => Self::Custom,
-            #[cfg(feature = "defi")]
-            Data::Defi(_) => Self::Defi,
-            // Compatibility storage keeps the original `Data` values
-            #[cfg(not(feature = "defi"))]
-            #[allow(
-                unreachable_patterns,
-                reason = "DeFi variants can exist without this crate's defi feature"
-            )]
-            _ => Self::Custom,
-        }
     }
 }
 

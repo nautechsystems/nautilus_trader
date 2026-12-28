@@ -13,12 +13,12 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::{cell::Cell, collections::VecDeque, rc::Rc};
+use std::{cell::Cell, collections::VecDeque, rc::Rc, sync::Arc};
 
 use nautilus_core::UnixNanos;
 use nautilus_data::replay::{DataIterator, ReplayBatch, ReplayKey, ReplayPoll, ReplaySource};
 use nautilus_model::{
-    data::{Data, DataBatch, HasTsInit, QuoteTick, stubs::stub_deltas},
+    data::{BatchView, Data, DataBatch, HasTsInit, QuoteTick, stubs::stub_deltas},
     identifiers::InstrumentId,
 };
 use rstest::rstest;
@@ -330,6 +330,113 @@ fn test_source_replacement_preserves_priority_and_drops_previous_source() {
             (InstrumentId::from("SECOND.SIM"), UnixNanos::from(10)),
         ]
     );
+}
+
+#[rstest]
+fn test_static_replacement_drops_pending_source_and_preserves_priority() {
+    let old_dropped = Rc::new(Cell::new(false));
+    let mut it = DataIterator::new();
+    it.add_source(
+        "first",
+        Box::new(DropTrackingSource::new(
+            vec![Step::Pending(None)],
+            Rc::clone(&old_dropped),
+        )),
+        true,
+    )
+    .unwrap();
+    it.add_data("second", vec![quote("SECOND.SIM", 10)], true);
+
+    it.add_data("first", vec![quote("STATIC.SIM", 10)], true);
+
+    assert!(old_dropped.get());
+    assert_eq!(
+        collect_sequence(&mut it),
+        vec![
+            (InstrumentId::from("STATIC.SIM"), UnixNanos::from(10)),
+            (InstrumentId::from("SECOND.SIM"), UnixNanos::from(10)),
+        ]
+    );
+    assert!(it.is_done());
+}
+
+#[rstest]
+#[case::complete(vec![Step::Complete], ReplayPoll::Complete, true)]
+#[case::pending(
+    vec![Step::Pending(None), Step::Pending(None), Step::Complete],
+    ReplayPoll::Pending { frontier: None },
+    false,
+)]
+fn test_unbuffered_source_replacement_evicts_previous_buffered_batch(
+    #[case] steps: Vec<Step>,
+    #[case] expected: ReplayPoll<Data>,
+    #[case] expected_done: bool,
+) {
+    let mut it = DataIterator::new();
+    it.add_data("stream", vec![quote("STATIC.SIM", 10)], true);
+    it.add_source("stream", Box::new(ScriptSource::new(steps)), true)
+        .unwrap();
+
+    assert_eq!(it.next().unwrap(), expected);
+    assert_eq!(it.is_done(), expected_done);
+    assert_eq!(it.next().unwrap(), ReplayPoll::Complete);
+    assert!(it.is_done());
+}
+
+#[rstest]
+fn test_source_replacement_releases_batch_before_dropping_source() {
+    #[expect(
+        clippy::rc_buffer,
+        reason = "BatchView requires shared Arc<Vec<_>> storage"
+    )]
+    struct SharedBatchSource {
+        backing: Option<Arc<Vec<QuoteTick>>>,
+        batch_released_on_drop: Rc<Cell<bool>>,
+    }
+
+    impl ReplaySource for SharedBatchSource {
+        fn poll_batch(&mut self) -> anyhow::Result<ReplayPoll<ReplayBatch>> {
+            let backing = self.backing.as_ref().expect("backing retained until drop");
+            let view = BatchView::from(Arc::clone(backing));
+            Ok(ReplayPoll::Ready(ReplayBatch::Typed(DataBatch::Quote(
+                view,
+            ))))
+        }
+    }
+
+    impl Drop for SharedBatchSource {
+        fn drop(&mut self) {
+            let backing = self.backing.take().expect("backing present on drop");
+            self.batch_released_on_drop
+                .set(Arc::try_unwrap(backing).is_ok());
+        }
+    }
+
+    let batch_released_on_drop = Rc::new(Cell::new(false));
+    let mut it = DataIterator::new();
+    it.add_source(
+        "stream",
+        Box::new(SharedBatchSource {
+            backing: Some(Arc::new(vec![quote_tick("OLD.SIM", 10)])),
+            batch_released_on_drop: Rc::clone(&batch_released_on_drop),
+        }),
+        true,
+    )
+    .unwrap();
+
+    it.add_source(
+        "stream",
+        Box::new(ScriptSource::new(vec![
+            Step::Batch(vec![20]),
+            Step::Complete,
+        ])),
+        true,
+    )
+    .unwrap();
+
+    assert!(batch_released_on_drop.get());
+    assert_eq!(collect_ts(&mut it), vec![20]);
+    assert!(it.is_done());
 }
 
 #[rstest]
