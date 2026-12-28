@@ -70,9 +70,9 @@ use crate::{
         consts::{BYBIT_NAUTILUS_BROKER_ID, BYBIT_WS_TOPIC_DELIMITER},
         credential::Credential,
         enums::{
-            BybitBboSideType, BybitEnvironment, BybitOrderSide, BybitOrderSmpType, BybitOrderType,
-            BybitPositionIdx, BybitProductType, BybitTpSlMode, BybitWsOrderRequestOp,
-            resolve_trigger_type,
+            BybitBboSideType, BybitEnvironment, BybitKlineInterval, BybitOrderSide,
+            BybitOrderSmpType, BybitOrderType, BybitPositionIdx, BybitProductType, BybitTpSlMode,
+            BybitWsOrderRequestOp, resolve_trigger_type,
         },
         instruments::{option_definition_is_stale, validate_cached_option_price},
         parse::{
@@ -124,6 +124,7 @@ pub struct BybitWebSocketClient {
     connect_lock: Arc<tokio::sync::Mutex<()>>,
     subscriptions: SubscriptionState,
     subscription_guard: Arc<tokio::sync::Mutex<()>>,
+    replay_guard: Arc<Mutex<()>>,
     option_subscriptions: Option<Arc<Mutex<OptionSubscriptions>>>,
     rate_limiter: BybitRateLimiter,
     recv_window_ms: Arc<AtomicU64>,
@@ -219,6 +220,7 @@ impl Clone for BybitWebSocketClient {
             connect_lock: Arc::clone(&self.connect_lock),
             subscriptions: self.subscriptions.clone(),
             subscription_guard: Arc::clone(&self.subscription_guard),
+            replay_guard: Arc::clone(&self.replay_guard),
             option_subscriptions: self.option_subscriptions.clone(),
             rate_limiter: self.rate_limiter.clone(),
             recv_window_ms: Arc::clone(&self.recv_window_ms),
@@ -310,6 +312,7 @@ impl BybitWebSocketClient {
             connect_lock: Arc::new(tokio::sync::Mutex::new(())),
             subscriptions: SubscriptionState::new(BYBIT_WS_TOPIC_DELIMITER),
             subscription_guard: Arc::new(tokio::sync::Mutex::new(())),
+            replay_guard: Arc::new(Mutex::new(())),
             option_subscriptions: (product_type == BybitProductType::Option)
                 .then(|| Arc::new(Mutex::new(OptionSubscriptions::default()))),
             rate_limiter,
@@ -412,6 +415,7 @@ impl BybitWebSocketClient {
             connect_lock: Arc::new(tokio::sync::Mutex::new(())),
             subscriptions: SubscriptionState::new(BYBIT_WS_TOPIC_DELIMITER),
             subscription_guard: Arc::new(tokio::sync::Mutex::new(())),
+            replay_guard: Arc::new(Mutex::new(())),
             option_subscriptions: None,
             rate_limiter,
             recv_window_ms: Arc::new(AtomicU64::new(5_000)),
@@ -471,6 +475,7 @@ impl BybitWebSocketClient {
             connect_lock: Arc::new(tokio::sync::Mutex::new(())),
             subscriptions: SubscriptionState::new(BYBIT_WS_TOPIC_DELIMITER),
             subscription_guard: Arc::new(tokio::sync::Mutex::new(())),
+            replay_guard: Arc::new(Mutex::new(())),
             option_subscriptions: None,
             rate_limiter,
             recv_window_ms: Arc::new(AtomicU64::new(5_000)),
@@ -623,6 +628,7 @@ impl BybitWebSocketClient {
         let signal = Arc::clone(&self.signal);
         let subscriptions = self.subscriptions.clone();
         let subscription_guard = Arc::clone(&self.subscription_guard);
+        let replay_guard = Arc::clone(&self.replay_guard);
         let credential = self.credential.clone();
         let requires_auth = self.requires_auth;
         let cmd_tx_for_reconnect = cmd_tx.clone();
@@ -666,6 +672,7 @@ impl BybitWebSocketClient {
                             replay_public_subscriptions(
                                 &subscriptions,
                                 &subscription_guard,
+                                &replay_guard,
                                 &cmd_tx_for_reconnect,
                             )
                             .await;
@@ -1397,21 +1404,21 @@ impl BybitWebSocketClient {
         self.unsubscribe_locked(vec![topic], None).await
     }
 
-    pub(crate) fn queue_option_trade_subscription(
+    pub(crate) fn queue_trade_subscription(
         &self,
         instrument_id: InstrumentId,
         subscribe: bool,
-        publish: impl FnOnce(),
+        publish: impl Fn(bool),
     ) -> BybitWsResult<()> {
         let topic = self.trade_topic(instrument_id);
-        self.queue_option_subscription(&topic, subscribe, || {
-            if subscribe {
+        self.queue_data_subscription(&topic, subscribe, |active| {
+            if active {
                 self.trade_subs.insert(instrument_id);
             } else {
                 self.trade_subs.remove(&instrument_id);
             }
 
-            publish();
+            publish(active);
         })
     }
 
@@ -1483,20 +1490,82 @@ impl BybitWebSocketClient {
         publish: impl FnOnce(),
     ) -> BybitWsResult<()> {
         let topic = ticker_topic(instrument_id);
-        self.queue_option_subscription(&topic, subscribe, publish)
+        let sender = self.subscription_sender()?;
+        self.update_option_subscription(&sender, &topic, subscribe, publish)
     }
 
-    fn queue_option_subscription(
+    fn subscription_sender(
+        &self,
+    ) -> BybitWsResult<
+        tokio::sync::RwLockReadGuard<'_, tokio::sync::mpsc::UnboundedSender<HandlerCommand>>,
+    > {
+        self.cmd_tx.try_read().map_err(|_| {
+            BybitWsError::Send("WebSocket handler sender is being replaced".to_string())
+        })
+    }
+
+    fn queue_data_subscription(
         &self,
         topic: &str,
         subscribe: bool,
-        publish: impl FnOnce(),
+        publish: impl Fn(bool),
     ) -> BybitWsResult<()> {
-        let sender = self.cmd_tx.try_read().map_err(|_| {
-            BybitWsError::Send("WebSocket handler sender is being replaced".to_string())
-        })?;
+        let sender = self.subscription_sender()?;
 
-        self.update_option_subscription(&sender, topic, subscribe, publish)
+        if self.option_subscriptions.is_some() {
+            return self
+                .update_option_subscription(&sender, topic, subscribe, || publish(subscribe));
+        }
+
+        // Order local intent and the queued command with the reconnect snapshot and replay
+        let _guard = self.replay_guard.lock();
+
+        if !subscribe {
+            let payload = subscription_payload(topic.to_string(), BybitWsOperation::Unsubscribe)?;
+
+            if !self.subscriptions.remove_reference(topic) {
+                return Ok(());
+            }
+
+            let cmd = HandlerCommand::Unsubscribe {
+                topics: vec![payload],
+            };
+
+            self.subscriptions.mark_unsubscribe(topic);
+            publish(false);
+
+            if self.signal.load(Ordering::Relaxed) || sender.send(cmd).is_err() {
+                self.subscriptions.confirm_unsubscribe(topic);
+            }
+
+            return Ok(());
+        }
+
+        self.ensure_subscription_sender(&sender)?;
+
+        if self.subscriptions.get_reference_count(topic) == 0 {
+            let payload = subscription_payload(topic.to_string(), BybitWsOperation::Subscribe)?;
+
+            let cmd = HandlerCommand::Subscribe {
+                topics: vec![payload],
+            };
+
+            self.subscriptions.mark_subscribe(topic);
+            publish(true);
+
+            if let Err(e) = sender.send(cmd) {
+                publish(false);
+                self.subscriptions.mark_unsubscribe(topic);
+                self.subscriptions.confirm_unsubscribe(topic);
+                return Err(BybitWsError::Send(format!(
+                    "Failed to send subscribe command: {e}"
+                )));
+            }
+        }
+
+        self.subscriptions.add_reference(topic);
+
+        Ok(())
     }
 
     fn update_option_subscription(
@@ -1521,11 +1590,7 @@ impl BybitWebSocketClient {
         };
 
         if subscribe {
-            if self.signal.load(Ordering::Relaxed) || sender.is_closed() {
-                return Err(BybitWsError::Send(
-                    "Failed to send subscribe command: channel closed".to_string(),
-                ));
-            }
+            self.ensure_subscription_sender(sender)?;
 
             if self.subscriptions.get_reference_count(topic) == 0 {
                 self.validate_option_topic_limit(topic)?;
@@ -1557,6 +1622,19 @@ impl BybitWebSocketClient {
         }
 
         publish();
+        Ok(())
+    }
+
+    fn ensure_subscription_sender(
+        &self,
+        sender: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
+    ) -> BybitWsResult<()> {
+        if self.signal.load(Ordering::Relaxed) || sender.is_closed() {
+            return Err(BybitWsError::Send(
+                "Failed to send subscribe command: channel closed".to_string(),
+            ));
+        }
+
         Ok(())
     }
 
@@ -1608,7 +1686,7 @@ impl BybitWebSocketClient {
     ///
     /// <https://bybit-exchange.github.io/docs/v5/websocket/public/kline>
     pub async fn subscribe_bars(&self, bar_type: BarType) -> BybitWsResult<()> {
-        let topic = self.bar_topic(bar_type)?;
+        let topic = self.validated_bar_topic(bar_type)?;
         let _guard = self.subscription_guard.lock().await;
 
         // Coordinate with reference counting to avoid duplicate cache entries
@@ -1628,7 +1706,7 @@ impl BybitWebSocketClient {
     /// Returns an error if the client or bar type does not meet the kline requirements in
     /// [`Self::subscribe_bars`].
     pub async fn unsubscribe_bars(&self, bar_type: BarType) -> BybitWsResult<()> {
-        let topic = self.bar_topic(bar_type)?;
+        let topic = self.validated_bar_topic(bar_type)?;
         let _guard = self.subscription_guard.lock().await;
 
         // Coordinate with reference counting to preserve cache for other subscribers
@@ -1639,16 +1717,26 @@ impl BybitWebSocketClient {
         self.unsubscribe_locked(vec![topic], None).await
     }
 
-    fn bar_topic(&self, bar_type: BarType) -> BybitWsResult<String> {
+    pub(crate) fn queue_bar_subscription(
+        &self,
+        bar_type: BarType,
+        interval: BybitKlineInterval,
+        subscribe: bool,
+    ) -> BybitWsResult<()> {
+        let topic = bar_topic(bar_type, interval);
+        self.queue_data_subscription(&topic, subscribe, |active| {
+            if active {
+                self.bar_types_cache.insert(topic.clone(), bar_type);
+            } else {
+                self.bar_types_cache.remove(&topic);
+            }
+        })
+    }
+
+    fn validated_bar_topic(&self, bar_type: BarType) -> BybitWsResult<String> {
         let interval = live_bar_type_to_bybit_interval(bar_type, self.product_type)
             .map_err(|e| BybitWsError::ClientError(e.to_string()))?;
-
-        let instrument_id = bar_type.instrument_id();
-        let raw_symbol = extract_raw_symbol(instrument_id.symbol.as_str());
-        Ok(format!(
-            "{}.{interval}.{raw_symbol}",
-            BybitWsPublicChannel::Kline.as_ref()
-        ))
+        Ok(bar_topic(bar_type, interval))
     }
 
     /// Subscribes to order updates.
@@ -2682,9 +2770,11 @@ pub(crate) struct ConnectionEpoch {
 async fn replay_public_subscriptions(
     subscriptions: &SubscriptionState,
     subscription_guard: &tokio::sync::Mutex<()>,
+    replay_guard: &Mutex<()>,
     cmd_tx: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
 ) {
     let _guard = subscription_guard.lock().await;
+    let _replay = replay_guard.lock();
     let topics = subscriptions.reset_after_reconnect();
     replay_subscriptions(topics, cmd_tx);
 }
@@ -2750,6 +2840,15 @@ fn orderbook_topic(instrument_id: InstrumentId, depth: u32) -> String {
     format!(
         "{}.{depth}.{raw_symbol}",
         BybitWsPublicChannel::OrderBook.as_ref()
+    )
+}
+
+fn bar_topic(bar_type: BarType, interval: BybitKlineInterval) -> String {
+    let instrument_id = bar_type.instrument_id();
+    let raw_symbol = extract_raw_symbol(instrument_id.symbol.as_str());
+    format!(
+        "{}.{interval}.{raw_symbol}",
+        BybitWsPublicChannel::Kline.as_ref()
     )
 }
 
@@ -3763,6 +3862,122 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn test_trade_subscription_rolls_back_if_sender_closes_during_registration() {
+        let client = BybitWebSocketClient::new_public(None, 20);
+        let instrument_id = InstrumentId::from("BTCUSDT-LINEAR.BYBIT");
+        let (commands, _, subscriptions) = book_command_channel(&client).await;
+        let commands = std::cell::RefCell::new(commands);
+        let active = std::cell::Cell::new(false);
+        let result = client.queue_trade_subscription(instrument_id, true, |subscribed| {
+            active.set(subscribed);
+
+            if subscribed {
+                commands.borrow_mut().close();
+            }
+        });
+
+        assert!(matches!(result, Err(BybitWsError::Send(_))));
+        assert!(!active.get());
+        assert!(client.trade_subs.is_empty());
+        assert_eq!(subscriptions.get_reference_count("publicTrade.BTCUSDT"), 0);
+        assert!(subscriptions.all_topics().is_empty());
+        assert!(subscriptions.pending_unsubscribe_topics().is_empty());
+        assert!(commands.borrow().is_empty());
+    }
+
+    #[rstest]
+    #[case::trade(true, "publicTrade.BTCUSDT")]
+    #[case::bar(false, "kline.1.BTCUSDT")]
+    #[tokio::test]
+    async fn test_subscription_state_at_handler_wake(#[case] trade: bool, #[case] topic: &str) {
+        use std::task::{Context, Wake, Waker};
+
+        struct SubscriptionWake {
+            client: BybitWebSocketClient,
+            snapshots: std::sync::mpsc::Sender<(bool, bool, bool)>,
+        }
+
+        impl Wake for SubscriptionWake {
+            fn wake(self: Arc<Self>) {
+                self.snapshots
+                    .send((
+                        self.client.replay_guard.is_locked(),
+                        !self.client.trade_subs.is_empty(),
+                        !self.client.bar_types_cache.is_empty(),
+                    ))
+                    .unwrap();
+            }
+        }
+
+        let client = BybitWebSocketClient::new_public(None, 20);
+        let (mut commands, sender, subscriptions) = book_command_channel(&client).await;
+        let sender = sender.read().await.clone();
+        let bar = BarType::from("BTCUSDT-LINEAR.BYBIT-1-MINUTE-LAST-EXTERNAL");
+
+        let update = |subscribe| {
+            if trade {
+                client.queue_trade_subscription(bar.instrument_id(), subscribe, |_| ())
+            } else {
+                client.queue_bar_subscription(bar, BybitKlineInterval::Minute1, subscribe)
+            }
+            .unwrap();
+        };
+
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        let waker = Waker::from(Arc::new(SubscriptionWake {
+            client: client.clone(),
+            snapshots: tx,
+        }));
+
+        let mut cx = Context::from_waker(&waker);
+        assert!(commands.poll_recv(&mut cx).is_pending());
+
+        let mut check = |active: bool| {
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                (true, active && trade, active && !trade)
+            );
+
+            let topics = match commands.try_recv().unwrap() {
+                HandlerCommand::Subscribe { topics } if active => topics,
+                HandlerCommand::Unsubscribe { topics } if !active => topics,
+                _ => panic!("Unexpected subscription command for {topic}"),
+            };
+
+            assert_eq!(topics.len(), 1);
+            assert_eq!(
+                serde_json::from_str::<Value>(&topics[0]).unwrap()["args"],
+                json!([topic])
+            );
+            assert!(commands.poll_recv(&mut cx).is_pending());
+        };
+
+        let replay = || {
+            replay_public_subscriptions(
+                &subscriptions,
+                &client.subscription_guard,
+                &client.replay_guard,
+                &sender,
+            )
+        };
+
+        update(true);
+        check(true);
+        replay().await;
+        check(true);
+
+        let guard = client.subscription_guard.lock().await;
+        let mut replay = std::pin::pin!(replay());
+        assert!(futures_util::poll!(&mut replay).is_pending());
+        update(false);
+        check(false);
+        drop(guard);
+        replay.await;
+        assert!(commands.is_empty());
+    }
+
+    #[tokio::test]
     async fn test_public_replay_waits_for_final_quote_release() {
         let ws_client = BybitWebSocketClient::new_public(None, 20);
         let instrument_id = InstrumentId::from("BTCUSDT-LINEAR.BYBIT");
@@ -3788,6 +4003,7 @@ pub(crate) mod tests {
         let mut replay = std::pin::pin!(replay_public_subscriptions(
             &subscriptions,
             &ws_client.subscription_guard,
+            &ws_client.replay_guard,
             &sender,
         ));
         assert!(futures_util::poll!(&mut unsubscribe).is_pending());
@@ -3872,7 +4088,13 @@ pub(crate) mod tests {
         assert!(commands.is_empty());
 
         let sender = sender.read().await.clone();
-        replay_public_subscriptions(&subscriptions, &client.subscription_guard, &sender).await;
+        replay_public_subscriptions(
+            &subscriptions,
+            &client.subscription_guard,
+            &client.replay_guard,
+            &sender,
+        )
+        .await;
 
         let HandlerCommand::Subscribe { topics } = commands.try_recv().unwrap() else {
             panic!("Expected the external bar subscription replay");
