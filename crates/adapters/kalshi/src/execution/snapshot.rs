@@ -214,17 +214,7 @@ pub(super) async fn collect_recovery_snapshot(
 
     let mut orders = collect_orders_window(http, account, None, Some(start), max_pages).await?;
 
-    let resting = collect_orders_live(
-        http,
-        &OrdersQuery {
-            status: Some(OrderStatusFilter::Resting),
-            exchange_index: account.exchange_index,
-            subaccount: account.subaccount,
-            ..Default::default()
-        },
-        max_pages,
-    )
-    .await?;
+    let resting = collect_resting_orders(http, account, None, max_pages).await?;
 
     for order in resting.into_values() {
         merge(&mut orders, order.order_id.clone(), order)?;
