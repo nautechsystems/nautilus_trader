@@ -1673,24 +1673,23 @@ one currency, or leave it unset to retrieve the full mapping. For example, the `
 
 ## Historical requests
 
-Bar, trade, and funding rate requests report whether OKX returned the whole requested window. The data
-client turns this coverage into one of three events:
+The OKX data client can return trades, bars, or funding rates without certifying that the source
+covers the requested window.
 
-| Coverage   | Condition                                                  | Event                                      |
-| ---------- | ---------------------------------------------------------- | ------------------------------------------ |
-| Complete   | Pagination reached `start`.                                | Completed `DataResponseEnvelope`.          |
-| Truncated  | The page cap stopped pagination before `start` or `limit`. | `DataRequestFailed` with the rows fetched. |
-| Unverified | Any other result.                                          | Plain `DataResponse`.                      |
+| Coverage   | Condition                                            | Event                                      |
+| ---------- | ---------------------------------------------------- | ------------------------------------------ |
+| Complete   | The source meets the checks for the data type below. | Completed `DataResponseEnvelope`.          |
+| Truncated  | A page cap cut the request short.                    | `DataRequestFailed` with the rows fetched. |
+| Unverified | Any other result.                                    | Plain `DataResponse`.                      |
 
-A window the page cap did not stop is unverified when the request has no `start`, met its `limit`, or OKX
-returned no rows back to `start`.
+Without `start`, coverage stays unverified unless the page cap truncates the request.
 
 Only a complete window is written back to a catalog when the request sets `params={"update_catalog": True}`.
 The data engine rejects a request that sets both `update_catalog` and `limit` before it reaches OKX, so set
 `start` and leave `limit` unset. See [catalog write-back](../concepts/data/catalog.md#reading-data).
 
 A truncated request fails with the reason `OKX page limit reached before the start of the window`. For bars
-and funding rates, request the window again in smaller parts with both `start` and `end` set. An HTTP error,
+and funding rates, split the window within the available history and set both `start` and `end`. An HTTP error,
 or a bar or funding rate that fails to parse, fails the request with the error as the reason and without rows.
 
 The data client emits a completed `DataResponseEnvelope` for successful instrument requests. The `update_catalog`
@@ -1713,26 +1712,89 @@ A canceled `request_instruments` call can include definitions it already fetched
 `end` sets a response time bound. A canceled history request can include in-window rows if the fetch
 returns data before the client handles cancellation.
 
-Each data type has its own page limits:
+### Trade history
 
-- **Trades**: `GET /api/v5/market/history-trades` returns up to 100 trades per page.
-  - Without time bounds, the adapter requests one page unless `limit` exceeds 100.
-  - The adapter walks back from the newest trade by trade ID for up to 500 pages, including pages newer
-    than `end`. A request can reach at most the 50,000 most recent trades. Splitting an older window
-    does not prevent truncation.
-  - The adapter returns trades oldest first. It compares the millisecond trade timestamps against
-    inclusive bounds at nanosecond precision. If you set both bounds, `start` must precede `end`.
-    The adapter caps a future `end` at the current time.
-  - A trade that fails to parse makes an otherwise complete window unverified.
-- **Bars**: the adapter walks back from `end`, or from the current time when `end` is not set. Pages less
-  than two hours old use `GET /api/v5/market/candles` with up to 300 bars a page. Older pages use
-  `GET /api/v5/market/history-candles` with up to 100 bars a page. The adapter requests at most 500 pages.
-  A window is complete when its oldest bar closes in the first bar slot at or after `start`. Monthly bars
-  and windows that hold an unconfirmed candle are never reported complete.
-- **Funding rates**: the adapter requests one page of `GET /api/v5/public/funding-rate-history`, up to
-  400 records, which is the OKX maximum and default. The window is complete when the page holds at least
-  two records and its oldest record is within one funding interval of `start`. A full page whose oldest
-  record is still after `start` is truncated. Any `limit` leaves the window unverified.
+[`GET /api/v5/market/history-trades`](https://www.okx.com/docs-v5/en/#order-book-trading-market-data-get-trades-history)
+covers the last three months. The default and maximum page size is 100 trades. Without time bounds,
+the adapter requests one page unless `limit` exceeds 100. With only `end`, it seeks 100 matching trades
+by default.
+
+The adapter walks back from the newest trade by trade ID for up to 500 pages, including pages newer
+than `end`. A request can reach at most the 50,000 most recent trades. Splitting an older window
+does not prevent truncation.
+
+The adapter returns trades oldest first. It compares the millisecond trade timestamps against inclusive
+bounds at nanosecond precision. If you set both bounds, `start` must precede `end`. The adapter caps
+a future `end` at the current time.
+
+**Coverage** requires a trade strictly earlier than `start`. If the adapter reaches `limit` before
+it finds such a trade, it stops and leaves coverage unverified.
+
+If the adapter cannot decode a page, the request fails without returning rows. After decoding a page,
+the adapter skips trades it cannot convert to `TradeTick`. A skipped trade makes an otherwise complete
+window unverified.
+
+### Bar history
+
+OKX defaults to 100 candles and allows up to 300 per request on both endpoints. The adapter pages
+backward. For each page, it first chooses an endpoint by the age of the cursor relative to the time
+the request began. A page can span the two-hour boundary.
+
+- For a cursor less than two hours old, the adapter requests up to 300 bars from
+  [`GET /api/v5/market/candles`](https://www.okx.com/docs-v5/en/#order-book-trading-market-data-get-candlesticks),
+  which covers the latest 1,440 candles.
+- For a cursor at least two hours old, the adapter requests up to 100 bars from
+  [`GET /api/v5/market/history-candles`](https://www.okx.com/docs-v5/en/#order-book-trading-market-data-get-candlesticks-history).
+  OKX limits one-second history to the last three months.
+
+During pagination, the adapter caps each page at the remaining `limit`. Its 500-page budget counts
+non-empty replies, including repeats. Empty replies can raise the HTTP request count above 500.
+Pagination stops after three consecutive attempts that add no bars. Adding bars resets the count.
+
+**Latest bars** use neither time bound. The adapter starts without a cursor. After each page that adds
+bars, it sets `after` to the oldest candle's open time in milliseconds and keeps only earlier opens on
+the next page.
+
+- An **empty first page** triggers a request for up to 100 historical bars without a cursor.
+  If both replies are empty, the adapter stops immediately.
+- An **empty later page from the recent endpoint** triggers a history request with the same `after`
+  and page size, up to 300. Two empty replies count as one attempt without progress, as does a repeated
+  page. The adapter retries at the same cursor.
+- An **empty page requested directly from history** stops pagination immediately.
+
+**Time bounds** apply to the bar close (`ts_init`) and are inclusive. If you set both bounds, `start`
+must precede `end`. A future `start` returns no bars. The adapter caps a future `end` at the current time.
+
+With both bounds, pagination starts at `end`. With only `start`, it starts at the current time.
+With only `end`, the adapter sets the cursor 1 ms before `end`, then moves it back if necessary to
+keep it at least one bar or one minute behind the current time, whichever is longer.
+For monthly bars, the adapter uses 30 days per month for this adjustment.
+
+With either bound, an empty page stops pagination. For example, the latest 1,440 one-second candles
+span only 24 minutes. A request with `end` one hour ago can return no bars even when the history
+endpoint has them.
+
+If you set both bounds and pagination finds no matching bars, the adapter makes one final request
+for 300 candles with `before` set to `end`. It uses history only if `end` is at least 101 days old.
+Otherwise it uses the recent endpoint. The adapter still filters the result by close time and applies `limit`.
+
+**Coverage** requires the oldest returned bar to close in `[start, start + bar duration)`.
+The adapter never certifies coverage for monthly bars or for results that include an unconfirmed
+bar or reach `limit`.
+
+### Funding rate history
+
+OKX documents up to three months of history for
+[`GET /api/v5/public/funding-rate-history`](https://www.okx.com/docs-v5/en/#public-data-rest-api-get-funding-rate-history).
+The endpoint can return older records, but do not rely on their availability. The adapter requests
+one page of up to 400 records, the OKX maximum and default. Any explicit `limit` leaves coverage unverified.
+
+The adapter checks **coverage** when you set `start` and omit `limit`. A full page whose oldest record
+falls after `start` indicates truncation. Otherwise, coverage requires at least two source records and an
+oldest timestamp strictly earlier than `start` plus the interval between the two oldest records.
+
+The adapter widens the millisecond query bounds by 1 ms to include settlements at either bound. It
+checks coverage before trimming any record just before a `start` with sub-millisecond precision.
 
 ## Rate limiting
 

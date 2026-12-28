@@ -4272,14 +4272,10 @@ impl OKXHttpClient {
                 now_ms
             };
 
-            // Choose endpoint based on how old the data is:
-            // - Use regular endpoint for recent data (< 1 hour old)
-            // - Use history endpoint for older data (> 1 hour old)
-            // This avoids the "gap" where history endpoint has no recent data
-            // and regular endpoint has limited depth
+            // History can lag behind recent candles, and the recent endpoint has limited depth
             let age_ms = now_ms.saturating_sub(pivot_ms);
             let age_hours = age_ms / (60 * 60 * 1000);
-            let using_history = age_hours > 1; // Use history if data is > 1 hour old
+            let using_history = age_hours > 1;
             let page_ceiling = if using_history { HISTORY_PAGE_CAP } else { 300 };
             let remaining = limit
                 .filter(|&l| l > 0) // Treat limit=0 as no limit
