@@ -3740,14 +3740,13 @@ impl OKXHttpClient {
         };
 
         let mode = match (start, end) {
-            (None, None) => Mode::Latest,
-            (Some(_), None) => Mode::Backward,
-            (None, Some(_)) => Mode::Backward,
+            (None, None) if limit.is_none_or(|n| n <= OKX_TRADES_MAX_LIMIT) => Mode::Latest,
             (Some(_), Some(_)) => Mode::Range,
+            _ => Mode::Backward,
         };
 
-        let start_ms = start.map(jiff::Timestamp::as_millisecond);
-        let end_ms = end.map(jiff::Timestamp::as_millisecond);
+        let start_ns = start.map(Timestamp::as_nanosecond);
+        let end_ns = end.map(Timestamp::as_nanosecond);
 
         let inst = self.instrument_from_cache_by_id(instrument_id)?;
 
@@ -3757,7 +3756,7 @@ impl OKXHttpClient {
             let mut before_trade_id: Option<String> = None;
             let mut pages = 0_usize;
             let mut page_results: Vec<Vec<TradeTick>> = Vec::new();
-            let mut seen_trades: AHashSet<(String, i64)> = AHashSet::new();
+            let mut seen_trades = AHashSet::new();
             let mut unique_count = 0_usize;
             let mut consecutive_empty_pages = 0_usize;
             let mut coverage = OKXHistoryCoverage::Unverified;
@@ -3776,12 +3775,6 @@ impl OKXHttpClient {
             );
 
             loop {
-                // A limit met on the last allowed page is a complete answer, not a cut one
-                if effective_limit < u32::MAX && unique_count >= effective_limit as usize {
-                    log::debug!("Reached effective limit: unique_count={unique_count}");
-                    break;
-                }
-
                 if pages >= max_pages {
                     log::warn!("Hit page limit of {max_pages}");
                     coverage = OKXHistoryCoverage::Truncated;
@@ -3850,24 +3843,20 @@ impl OKXHttpClient {
                         parse_millisecond_timestamp(r.ts),
                     ) {
                         Ok(trade) => {
-                            let ts_ms = trade.ts_event.as_i64() / 1_000_000;
+                            let ts_ns = i128::from(trade.ts_event.as_u64());
 
-                            if let Some(e_ms) = end_ms
-                                && ts_ms > e_ms
-                            {
+                            if end_ns.is_some_and(|end| ts_ns > end) {
                                 filtered_out += 1;
                                 continue;
                             }
 
-                            if let Some(s_ms) = start_ms
-                                && ts_ms < s_ms
-                            {
+                            if start_ns.is_some_and(|start| ts_ns < start) {
                                 hit_start_boundary = true;
                                 filtered_out += 1;
                                 break;
                             }
 
-                            let trade_key = (trade.trade_id.to_string(), trade.ts_event.as_i64());
+                            let trade_key = (trade.trade_id, trade.ts_event);
                             if seen_trades.insert(trade_key) {
                                 unique_count += 1;
                                 page_trades.push(trade);
@@ -3948,7 +3937,7 @@ impl OKXHttpClient {
 
                 before_trade_id = oldest_trade_id;
 
-                if hit_start_boundary {
+                if hit_start_boundary || unique_count >= effective_limit as usize {
                     break;
                 }
 
@@ -3982,9 +3971,7 @@ impl OKXHttpClient {
             return Ok((out, coverage));
         }
 
-        let req_limit = limit
-            .unwrap_or(OKX_TRADES_MAX_LIMIT)
-            .min(OKX_TRADES_MAX_LIMIT);
+        let req_limit = limit.unwrap_or(OKX_TRADES_MAX_LIMIT);
         let params = GetTradesParamsBuilder::default()
             .inst_id(instrument_id.symbol.inner())
             .limit(req_limit)
@@ -9083,14 +9070,17 @@ mod tests {
     }
 
     #[rstest]
-    #[case::no_limit(None, OKXHistoryCoverage::Truncated)]
-    #[case::limit_met_on_the_last_page(Some(300), OKXHistoryCoverage::Unverified)]
+    #[case::no_limit(false, None, OKXHistoryCoverage::Truncated)]
+    #[case::limit_met_on_the_last_page(false, Some(300), OKXHistoryCoverage::Unverified)]
+    #[case::latest_at_cap(true, Some(300), OKXHistoryCoverage::Unverified)]
+    #[case::latest_over_cap(true, Some(301), OKXHistoryCoverage::Truncated)]
     #[tokio::test]
     async fn test_request_trades_paged_at_the_page_cap(
+        #[case] latest: bool,
         #[case] limit: Option<u32>,
         #[case] expected: OKXHistoryCoverage,
     ) {
-        // One trade a millisecond: three pages reach 300 ms back, the start is a day back
+        let start = (!latest).then(|| Timestamp::now() - jiff::SignedDuration::from_hours(24));
         let now_ms = Timestamp::now().as_millisecond();
 
         let router = axum::Router::new().route(
@@ -9143,13 +9133,7 @@ mod tests {
         }
 
         let (trades, coverage) = client
-            .request_trades_paged(
-                InstrumentId::from("BTC-USD.OKX"),
-                Some(Timestamp::now() - jiff::SignedDuration::from_hours(24)),
-                None,
-                limit,
-                3,
-            )
+            .request_trades_paged(InstrumentId::from("BTC-USD.OKX"), start, None, limit, 3)
             .await
             .unwrap();
 

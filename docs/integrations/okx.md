@@ -1715,11 +1715,15 @@ returns data before the client handles cancellation.
 
 Each data type has its own page limits:
 
-- **Trades**: `GET /api/v5/market/history-trades` returns up to 100 trades a page. The adapter walks back
-  from the newest trade by trade ID and requests at most 500 pages, including pages newer than `end`. A
-  request therefore reaches at most the 50,000 most recent trades. A window older than that stays
-  truncated, and splitting it does not help. A trade that fails to parse makes an otherwise complete
-  window unverified.
+- **Trades**: `GET /api/v5/market/history-trades` returns up to 100 trades per page.
+  - Without time bounds, the adapter requests one page unless `limit` exceeds 100.
+  - The adapter walks back from the newest trade by trade ID for up to 500 pages, including pages newer
+    than `end`. A request can reach at most the 50,000 most recent trades. Splitting an older window
+    does not prevent truncation.
+  - The adapter returns trades oldest first. It compares the millisecond trade timestamps against
+    inclusive bounds at nanosecond precision. If you set both bounds, `start` must precede `end`.
+    The adapter caps a future `end` at the current time.
+  - A trade that fails to parse makes an otherwise complete window unverified.
 - **Bars**: the adapter walks back from `end`, or from the current time when `end` is not set. Pages less
   than two hours old use `GET /api/v5/market/candles` with up to 300 bars a page. Older pages use
   `GET /api/v5/market/history-candles` with up to 100 bars a page. The adapter requests at most 500 pages.

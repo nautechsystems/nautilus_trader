@@ -307,13 +307,14 @@ pub struct GetTradesParams {
     #[serde(rename = "type")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pagination_type: Option<u8>,
-    /// Pagination: fetch records after this cursor (trade ID or timestamp).
+    /// Requests trades older than this trade ID or timestamp.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
-    /// Pagination: fetch records before this cursor (trade ID or timestamp).
+    /// Requests trades newer than this trade ID. OKX does not accept timestamps for `before`.
+    /// Without `after`, OKX returns the latest trades.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub before: Option<String>,
-    /// Maximum number of records to return (default 100, max 1000).
+    /// Trade count limit per page. The default and maximum are both 100.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
 }

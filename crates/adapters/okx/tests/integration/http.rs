@@ -29,8 +29,9 @@ use std::{
 use axum::{
     Router,
     body::Bytes,
-    extract::Query,
+    extract::{Query, Request},
     http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header::RETRY_AFTER},
+    middleware::map_request,
     response::{IntoResponse, Json},
     routing::{get, post},
 };
@@ -11243,6 +11244,87 @@ async fn history_trades_client(router: Router) -> OKXHttpClient {
     }
 
     client
+}
+
+const LATEST_TRADES_ONE_PAGE: &[&str] = &["instId=BTC-USD&limit=100"];
+const LATEST_TRADES_TWO_PAGES: &[&str] = &[
+    "instId=BTC-USD&type=1&limit=100",
+    "instId=BTC-USD&type=1&after=999901&limit=1",
+];
+
+#[rstest]
+#[case::default(None, 1, LATEST_TRADES_ONE_PAGE)]
+#[case::zero(Some(0), 1, LATEST_TRADES_ONE_PAGE)]
+#[case::one_page(Some(100), 0, LATEST_TRADES_ONE_PAGE)]
+#[case::two_pages(Some(101), 1, LATEST_TRADES_TWO_PAGES)]
+#[case::same_millisecond(Some(101), 0, LATEST_TRADES_TWO_PAGES)]
+#[tokio::test]
+async fn test_request_trades_latest_mode_pagination(
+    #[case] limit: Option<u32>,
+    #[case] spacing_ms: i64,
+    #[case] expected_queries: &[&str],
+) {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let router =
+        history_trades_router(spacing_ms, 0).layer(map_request(move |request: Request| {
+            if let Some(query) = request.uri().query() {
+                let query = query.to_string();
+                tx.send(query).unwrap();
+            }
+
+            async move { request }
+        }));
+
+    let client = history_trades_client(router).await;
+    let instrument_id = InstrumentId::from("BTC-USD.OKX");
+
+    let (trades, coverage) = client
+        .request_trades_with_coverage(instrument_id, None, None, limit)
+        .await
+        .unwrap();
+
+    let queries: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    let count = limit.filter(|&n| n != 0).unwrap_or(100) as usize;
+    assert_eq!(queries, expected_queries);
+    assert_eq!(coverage, OKXHistoryCoverage::Unverified);
+    assert_eq!(trades.len(), count);
+
+    let newest = trades.last().unwrap().ts_event.as_i64();
+
+    for (offset, trade) in (0_i64..).zip(trades.iter().rev()) {
+        let id = (NEWEST_TRADE_ID - offset).to_string();
+        let ts = newest - offset * spacing_ms * 1_000_000;
+        assert_eq!(trade.trade_id.as_str(), id);
+        assert_eq!(trade.ts_event.as_i64(), ts);
+        assert_eq!(trade.ts_init, trade.ts_event);
+    }
+}
+
+#[rstest]
+#[case::exact_start(0, 2)]
+#[case::one_nanosecond_later(1, 1)]
+#[tokio::test]
+async fn test_request_trades_filters_at_the_exact_start(
+    #[case] offset_ns: i64,
+    #[case] expected_count: usize,
+) {
+    let client = history_trades_client(history_trades_router(1, 0)).await;
+    let instrument_id = InstrumentId::from("BTC-USD.OKX");
+    let latest = client
+        .request_trades(instrument_id, None, None, Some(2))
+        .await
+        .unwrap();
+    let start = latest[0].ts_event.to_datetime_utc() + SignedDuration::from_nanos(offset_ns);
+    let end = latest[1].ts_event.to_datetime_utc();
+
+    let (trades, coverage) = client
+        .request_trades_with_coverage(instrument_id, Some(start), Some(end), None)
+        .await
+        .unwrap();
+
+    assert_eq!(coverage, OKXHistoryCoverage::Complete);
+    assert_eq!(trades, latest[2 - expected_count..]);
 }
 
 #[rstest]
