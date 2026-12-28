@@ -31,7 +31,9 @@ use ahash::AHashMap;
 use anyhow::Context;
 use jiff::{SignedDuration, civil::Date, tz::TimeZone};
 use nautilus_common::{
+    cache::Cache,
     clock::{Clock, VirtualClock},
+    greeks::{GreeksCalculator, InstrumentGreeksParams},
     timer::{TimeEvent, TimeEventCallback, TimerSchedule},
 };
 use nautilus_core::{
@@ -49,7 +51,7 @@ use nautilus_model::{
         ContinuousFutureAdjustmentType, OrderSide, PriceType,
     },
     identifiers::InstrumentId,
-    instruments::{FixedTickScheme, tick_scheme::price_limit_raw},
+    instruments::{FixedTickScheme, TickSchemeRule, tick_scheme::price_limit_raw},
     types::{
         Price, Quantity,
         fixed::{
@@ -2628,6 +2630,33 @@ impl VegaProvider for MapVegaProvider {
     }
 }
 
+/// Leg vegas from cached Greeks when the cache holds them for every leg, otherwise calculated for
+/// every leg, so one quote never mixes their units.
+pub(crate) struct GreeksVegaProvider {
+    pub(crate) calculator: GreeksCalculator,
+    pub(crate) cache: Rc<RefCell<Cache>>,
+    pub(crate) leg_ids: Vec<InstrumentId>,
+}
+
+impl VegaProvider for GreeksVegaProvider {
+    fn vega_for_leg(&self, instrument_id: InstrumentId) -> Option<f64> {
+        let use_cached = {
+            let cache = self.cache.borrow();
+            self.leg_ids.iter().all(|id| cache.greeks(id).is_some())
+        };
+
+        InstrumentGreeksParams::builder()
+            .instrument_id(instrument_id)
+            .use_cached_greeks(use_cached)
+            .percent_greeks(true)
+            .vega_time_weight_base(30)
+            .build()
+            .calculate(&self.calculator)
+            .ok()
+            .map(|greeks| greeks.vega)
+    }
+}
+
 /// Rounder that uses a fixed tick size, including for negative prices.
 ///
 /// Rejects a requested output precision different from its construction precision.
@@ -2665,6 +2694,73 @@ impl SpreadPriceRounder for FixedTickSchemeRounder {
         Ok((
             round_raw_spread_price(raw_bid, step, precision, OrderSide::Buy)?,
             round_raw_spread_price(raw_ask, step, precision, OrderSide::Sell)?,
+        ))
+    }
+}
+
+/// Rounds spread prices on a tick scheme, mirroring its grid around zero for negative prices.
+pub(crate) struct TickSchemePriceRounder {
+    scheme: &'static dyn TickSchemeRule,
+}
+
+impl TickSchemePriceRounder {
+    pub(crate) const fn new(scheme: &'static dyn TickSchemeRule) -> Self {
+        Self { scheme }
+    }
+
+    fn round_price(&self, raw: i128, precision: u8, side: OrderSide) -> anyhow::Result<Price> {
+        let negative = raw < 0;
+        let (raw, side) = if negative {
+            (
+                raw.checked_neg()
+                    .context("spread price rounding overflow")?,
+                side.opposite(),
+            )
+        } else {
+            (raw, side)
+        };
+
+        // At the upper end of high precision, Decimal cannot represent every raw value.
+        // Start on the opposite side of the limit and compare candidate ticks in raw units.
+        let limit = match Decimal::try_from_i128_with_scale(raw, u32::from(FIXED_PRECISION)) {
+            Ok(limit) => limit,
+            Err(_) => {
+                round_raw_spread_price(raw, 10, FIXED_PRECISION - 1, side.opposite())?.as_decimal()
+            }
+        };
+
+        let mut n = 0;
+
+        loop {
+            let price = self
+                .scheme
+                .next_price_from_decimal(side, limit, n, precision)
+                .context("spread price has no eligible tick on registered scheme")?;
+            #[allow(clippy::useless_conversion, reason = "PriceRaw can be i64 or i128")]
+            let price_raw = i128::from(price.raw());
+            let eligible = match side {
+                OrderSide::Buy => price_raw <= raw,
+                OrderSide::Sell => price_raw >= raw,
+            };
+
+            if eligible {
+                return Ok(if negative { -price } else { price });
+            }
+            n += 1;
+        }
+    }
+}
+
+impl SpreadPriceRounder for TickSchemePriceRounder {
+    fn round_prices(
+        &self,
+        raw_bid: i128,
+        raw_ask: i128,
+        precision: u8,
+    ) -> anyhow::Result<(Price, Price)> {
+        Ok((
+            self.round_price(raw_bid, precision, OrderSide::Buy)?,
+            self.round_price(raw_ask, precision, OrderSide::Sell)?,
         ))
     }
 }
@@ -3411,6 +3507,11 @@ mod tests {
     use nautilus_core::UnixNanos;
     #[cfg(feature = "defi")]
     use nautilus_model::identifiers::TradeId;
+    #[cfg(feature = "high-precision")]
+    use nautilus_model::instruments::{
+        TickScheme, TieredTickScheme,
+        tick_scheme::{register_tick_scheme, tick_scheme_rule_from_name},
+    };
     use nautilus_model::{
         data::{BarSpecification, BarType, QuoteTick},
         enums::{AggregationSource, AggressorSide, BarAggregation, PriceType},
@@ -6059,6 +6160,36 @@ mod tests {
 
         assert!(handler.lock().is_empty());
         assert_eq!(agg.quote_build_error.as_deref(), Some(expected_error));
+    }
+
+    #[cfg(feature = "high-precision")]
+    #[rstest]
+    fn test_registered_spread_rounder_preserves_raw_ticks_beyond_decimal_mantissa() {
+        const NAME: &str = "TEST_SPREAD_HIGH_PRECISION_RAW_TICKS";
+        let raw = 10_i128.pow(29);
+        let ticks = [1, 3, 5].map(|offset| Price::from_raw(raw + offset, FIXED_PRECISION));
+        let scheme = TieredTickScheme::from_ticks(ticks.to_vec(), FIXED_PRECISION).unwrap();
+        register_tick_scheme(NAME, TickScheme::Tiered(scheme)).unwrap();
+        let rounder = TickSchemePriceRounder::new(tick_scheme_rule_from_name(NAME).unwrap());
+
+        assert_eq!(
+            rounder
+                .round_prices(raw + 2, raw + 4, FIXED_PRECISION)
+                .unwrap(),
+            (ticks[0], ticks[2])
+        );
+        assert_eq!(
+            rounder
+                .round_prices(raw + 3, raw + 3, FIXED_PRECISION)
+                .unwrap(),
+            (ticks[1], ticks[1])
+        );
+        assert_eq!(
+            rounder
+                .round_prices(-raw - 4, -raw - 2, FIXED_PRECISION)
+                .unwrap(),
+            (-ticks[2], -ticks[0])
+        );
     }
 
     #[rstest]

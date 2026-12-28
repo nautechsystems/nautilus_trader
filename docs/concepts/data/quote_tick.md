@@ -32,8 +32,17 @@ A negative ratio reverses those execution sides.
 
 Net leg prices use exact fixed-point arithmetic, preserving precision when large opposing leg
 contributions cancel. The spread bid rounds down and the ask rounds up, including for negative
-spread prices. Aggregation uses the spread price precision when no tick-scheme rounder is supplied.
-A fixed tick rounder requires a tick representable at the spread price precision.
+spread prices. The data engine rounds on the spread instrument's registered tick scheme, or on its
+price increment when the instrument names no registered scheme. A negative price rounds on the
+scheme grid mirrored around zero. The engine suppresses a quote when the grid has no eligible tick.
+
+A `SpreadQuoteAggregator` built without a rounder rounds at the spread price precision. A fixed tick
+rounder requires a tick representable at the spread price precision.
+
+For option spreads, the data engine weights prices by leg vega. It uses cached Greeks, as stored,
+only when the cache holds them for every leg, so all cached Greeks must share one unit. Otherwise it
+calculates percent vega weighted to a 30-day base for every leg, which needs each leg and its
+underlying in the cache with their prices.
 
 Vega-weighted prices round outward to the next eligible tick. A calculated price that differs from
 a price at the spread price precision only by floating-point error counts as that price. This applies

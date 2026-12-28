@@ -13,13 +13,17 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use nautilus_common::messages::data::SpreadQuoteParams;
+use nautilus_common::{greeks::GreeksCalculator, messages::data::SpreadQuoteParams};
+use nautilus_model::instruments::tick_scheme::tick_scheme_rule_from_name;
 
 use super::{
     BAR_AGGREGATOR_PRIORITY, DataCommand, DataEngine, Debug, GENERIC_SPREAD_ID_SEPARATOR,
     Instrument, InstrumentAny, InstrumentId, QuoteTick, Rc, RefCell, SpreadQuoteAggregator,
     SpreadQuoteHandler, SubscribeCommand, SubscribeQuotes, TypedHandler, UUID4, UnsubscribeQuotes,
     log_error_on_cache_insert, msgbus, parse_generic_spread_id_legs, switchboard,
+};
+use crate::aggregation::{
+    FixedTickSchemeRounder, GreeksVegaProvider, SpreadPriceRounder, TickSchemePriceRounder,
 };
 
 impl DataEngine {
@@ -64,6 +68,14 @@ impl DataEngine {
             return Ok(());
         }
 
+        let rounder = match spread_price_rounder(&instrument) {
+            Ok(rounder) => rounder,
+            Err(e) => {
+                log::error!("Cannot create spread quote aggregator for {instrument_id}: {e}");
+                return Ok(());
+            }
+        };
+
         let cache = Rc::clone(&self.cache);
 
         let handler = Box::new(move |quote: QuoteTick| {
@@ -100,8 +112,12 @@ impl DataEngine {
             params.quote_build_delay,
             params.disable_vega_pricing,
             params.vega_pricing_timeout_seconds,
-            None,
-            None,
+            Some(Box::new(GreeksVegaProvider {
+                calculator: GreeksCalculator::new(Rc::clone(&self.cache), Rc::clone(&self.clock)),
+                cache: Rc::clone(&self.cache),
+                leg_ids: legs.iter().map(|(leg_id, _)| *leg_id).collect(),
+            })),
+            Some(rounder),
         );
         aggregator.set_max_quote_age_ns(params.max_quote_age_ns);
         let aggregator = Rc::new(RefCell::new(aggregator));
@@ -211,6 +227,20 @@ fn spread_instrument_legs(instrument: &InstrumentAny) -> Option<Vec<(InstrumentI
     }
 
     parse_generic_spread_id_legs(&instrument_id).ok()
+}
+
+fn spread_price_rounder(instrument: &InstrumentAny) -> anyhow::Result<Box<dyn SpreadPriceRounder>> {
+    if let Some(scheme) = instrument
+        .tick_scheme()
+        .and_then(|name| tick_scheme_rule_from_name(name.as_str()))
+    {
+        return Ok(Box::new(TickSchemePriceRounder::new(scheme)));
+    }
+
+    Ok(Box::new(FixedTickSchemeRounder::new(
+        instrument.price_increment(),
+        instrument.price_precision(),
+    )?))
 }
 
 #[derive(Debug)]
