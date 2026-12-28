@@ -1531,6 +1531,10 @@ exits with a conditional take-profit, set `bracket_contingency_type` to `OCO` an
 `bracket_tp_order_type` to `MARKET_IF_TOUCHED` or `LIMIT_IF_TOUCHED`, as supported by the adapter.
 For Lighter, use `OCO` and `MARKET_IF_TOUCHED`; see [contingent orders](../integrations/lighter.md#contingent-orders).
 
+The tester marks both exits `reduce_only`. For a venue that does not support the reduce-only flag, set
+`bracket_exit_reduce_only` to `False`; an exit can then open a position if it fills after the position
+closes.
+
 Match the pre-fill checks to the adapter's bracket behavior. If the venue accepts the take-profit
 and stop-loss at submission, verify both are accepted. If the adapter stages the exits locally,
 verify both are linked to the entry, remain `INITIALIZED`, and have no venue order IDs before the
@@ -2475,6 +2479,7 @@ The Rust builder uses equivalent defaults.
 | `bracket_entry_order_type`                      | `OrderType`           | `LIMIT`                | 6              |
 | `bracket_contingency_type`                      | `ContingencyType`     | `OUO`                  | 6              |
 | `bracket_tp_order_type`                         | `OrderType`           | `LIMIT`                | 6              |
+| `bracket_exit_reduce_only`                      | `bool`                | `True`                 | 6              |
 | `bracket_offset_ticks`                          | `PositiveInt`         | `500`                  | 6              |
 | `modify_orders_to_maintain_tob_offset`          | `bool`                | `False`                | 4              |
 | `modify_stop_orders_to_maintain_offset`         | `bool`                | `False`                | 4              |
