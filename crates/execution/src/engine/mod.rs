@@ -55,8 +55,8 @@ use nautilus_common::{
         },
     },
     msgbus::{
-        self, MStr, MessagingSwitchboard, Pattern, TypedIntoHandler, get_message_bus, switchboard,
-        typed_handler::ShareableMessageHandler,
+        self, MStr, MessagingSwitchboard, Pattern, TypedHandler, TypedIntoHandler, get_message_bus,
+        switchboard, typed_handler::ShareableMessageHandler,
     },
     runner::{
         TradingCommandMessage, capture_trading_cmd, trading_cmd_is_dispatching,
@@ -75,9 +75,9 @@ use nautilus_model::{
         AccountType, ContingencyType, OmsType, OrderStatus, OrderType, PositionSide, TimeInForce,
     },
     events::{
-        OrderCancelDenied, OrderDenied, OrderDeniedReason, OrderEvent, OrderEventAny,
-        OrderFillVoided, OrderFilled, OrderInitialized, OrderModifyDenied, PositionChanged,
-        PositionClosed, PositionEvent, PositionOpened,
+        OrderAccepted, OrderCancelDenied, OrderDenied, OrderDeniedReason, OrderEvent,
+        OrderEventAny, OrderFillVoided, OrderFilled, OrderInitialized, OrderModifyDenied,
+        PositionChanged, PositionClosed, PositionEvent, PositionOpened,
     },
     identifiers::{
         AccountId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, PositionId, StrategyId,
@@ -109,6 +109,9 @@ const TIMER_SNAPSHOT_POSITIONS: &str = "ExecEngine_SNAPSHOT_POSITIONS";
 const TIMER_PURGE_CLOSED_ORDERS: &str = "ExecEngine_PURGE_CLOSED_ORDERS";
 const TIMER_PURGE_CLOSED_POSITIONS: &str = "ExecEngine_PURGE_CLOSED_POSITIONS";
 const TIMER_PURGE_ACCOUNT_EVENTS: &str = "ExecEngine_PURGE_ACCOUNT_EVENTS";
+const EXEC_CHECK_ORDER_ACKNOWLEDGEMENT: &str = "ExecEngine.check_order_acknowledgement";
+
+type OrderAcknowledgementCheck = (OrderAccepted, Cell<bool>);
 
 /// Central execution engine responsible for orchestrating order routing and execution.
 ///
@@ -231,7 +234,7 @@ impl ExecutionEngine {
             }),
         );
 
-        let weak3 = weak;
+        let weak3 = weak.clone();
         msgbus::register_execution_report_endpoint(
             MessagingSwitchboard::exec_engine_reconcile_execution_report(),
             TypedIntoHandler::from(move |report: ExecutionReport| {
@@ -240,6 +243,18 @@ impl ExecutionEngine {
                 }
             }),
         );
+
+        get_message_bus()
+            .borrow_mut()
+            .endpoint_map::<OrderAcknowledgementCheck>()
+            .register(
+                EXEC_CHECK_ORDER_ACKNOWLEDGEMENT.into(),
+                TypedHandler::from(move |(event, apply): &OrderAcknowledgementCheck| {
+                    if let Some(engine) = weak.upgrade() {
+                        apply.set(engine.borrow().order_needs_acknowledgement(event));
+                    }
+                }),
+            );
     }
 
     /// Returns the total count of trading commands received by the engine.
@@ -1579,6 +1594,48 @@ impl ExecutionEngine {
     /// Ordinary private fills and price restatements still apply to positions.
     pub fn process(&mut self, event: &OrderEventAny) {
         self.handle_event(event);
+    }
+
+    /// Checks whether the execution engine on the current thread needs this acknowledgement.
+    ///
+    /// An acceptance or fill in the order's history makes the acknowledgement redundant.
+    /// Call before sending the order event so a redundant acknowledgement cannot be captured.
+    #[must_use]
+    pub fn should_dispatch_order_acknowledgement(event: &OrderAccepted) -> bool {
+        let handler = get_message_bus()
+            .borrow_mut()
+            .endpoint_map::<OrderAcknowledgementCheck>()
+            .get(EXEC_CHECK_ORDER_ACKNOWLEDGEMENT.into())
+            .cloned();
+        let Some(handler) = handler else {
+            log::error!(
+                "Cannot dispatch order acknowledgement: no execution engine registered for {event}"
+            );
+            return false;
+        };
+
+        // Resolve before the order event reaches the bus tap and any capture sink
+        let check = (*event, Cell::new(false));
+        handler.handle(&check);
+        check.1.get()
+    }
+
+    fn order_needs_acknowledgement(&self, event: &OrderAccepted) -> bool {
+        let cache = self.cache.borrow();
+        let order = cache.order_ref(&event.client_order_id).or_else(|| {
+            cache
+                .client_order_id(&event.venue_order_id)
+                .and_then(|id| cache.order_ref(id))
+        });
+        let Some(order) = order else {
+            log::error!(
+                "Cannot apply event to any order: {} and {} not found in the cache",
+                event.client_order_id,
+                event.venue_order_id,
+            );
+            return false;
+        };
+        order.ts_accepted().is_none()
     }
 
     /// Projects a reconciled fill onto its order without applying position or portfolio economics.

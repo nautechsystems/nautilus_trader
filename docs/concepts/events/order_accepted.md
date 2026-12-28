@@ -6,6 +6,10 @@ and publishes it on the `MessageBus`.
 
 Typical transition: `SUBMITTED` -> `ACCEPTED`. Handler: `on_order_accepted`.
 
+An execution adapter can send `ExecutionEvent::OrderAcknowledged` for its first acknowledgement.
+The live runtime dispatches an `OrderAccepted` only if the order has yet to record an acceptance
+or a fill. Redundant acknowledgements are discarded before they reach the message bus.
+
 ## Fields
 
 Beyond the [common Python order event fields](index.md#common-python-order-event-fields),

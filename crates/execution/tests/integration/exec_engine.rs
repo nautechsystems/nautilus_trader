@@ -2070,6 +2070,178 @@ fn test_batch_modify_orders_routes_to_client_batch_modify_orders(
 }
 
 #[rstest]
+#[case::submitted(OrderStatus::Submitted, false, true, true)]
+#[case::accepted(OrderStatus::Accepted, true, true, false)]
+#[case::pending_cancel_before_acceptance(OrderStatus::PendingCancel, false, true, true)]
+#[case::pending_cancel_after_acceptance(OrderStatus::PendingCancel, true, true, false)]
+#[case::pending_update_before_acceptance(OrderStatus::PendingUpdate, false, true, true)]
+#[case::pending_update_after_acceptance(OrderStatus::PendingUpdate, true, true, false)]
+#[case::partially_filled_without_acceptance(OrderStatus::PartiallyFilled, false, true, false)]
+#[case::reconciliation_pending_cancel(OrderStatus::PendingCancel, true, false, true)]
+fn test_process_conditional_order_acceptance(
+    mut execution_engine: ExecutionEngine,
+    #[case] initial_status: OrderStatus,
+    #[case] prior_acceptance: bool,
+    #[case] first_acceptance_only: bool,
+    #[case] applied: bool,
+) {
+    let (instrument, order) = prepare_initialized_market_order_with_account(
+        &execution_engine,
+        CashAccount::default().into(),
+    );
+    let account_id = AccountId::test_default();
+    let venue_order_id = VenueOrderId::test_default();
+    execution_engine.process(&TestOrderEventStubs::submitted(&order, account_id));
+
+    if prior_acceptance {
+        execution_engine.process(&TestOrderEventStubs::accepted(
+            &order,
+            account_id,
+            venue_order_id,
+        ));
+    }
+
+    let pending_venue_order_id = prior_acceptance.then_some(venue_order_id);
+
+    match initial_status {
+        OrderStatus::PendingCancel | OrderStatus::PartiallyFilled => {
+            execution_engine.process(&OrderEventAny::PendingCancel(build_order_pending_cancel(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                order.client_order_id(),
+                account_id,
+                pending_venue_order_id,
+            )));
+        }
+        OrderStatus::PendingUpdate => {
+            execution_engine.process(&OrderEventAny::PendingUpdate(build_order_pending_update(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                order.client_order_id(),
+                account_id,
+                pending_venue_order_id,
+            )));
+        }
+        _ => {}
+    }
+
+    if initial_status == OrderStatus::PartiallyFilled {
+        let fill = OrderFilledTestBuilder::new(&order, &instrument)
+            .last_qty(Quantity::from(40_000))
+            .ts_event(UnixNanos::from(41))
+            .build();
+        execution_engine.process(&fill);
+        execution_engine.process(&OrderEventAny::CancelRejected(build_order_cancel_rejected(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            account_id,
+            Some(venue_order_id),
+        )));
+    }
+
+    let before = cached_order_or(&execution_engine, &order);
+    assert_eq!(before.status(), initial_status);
+    let event_count = execution_engine.event_count();
+    let OrderEventAny::Accepted(mut accepted) =
+        TestOrderEventStubs::accepted(&order, account_id, venue_order_id)
+    else {
+        unreachable!()
+    };
+    accepted.ts_event = UnixNanos::from(53);
+    accepted.reconciliation = !first_acceptance_only;
+
+    let engine = Rc::new(RefCell::new(execution_engine));
+    ExecutionEngine::register_msgbus_handlers(&engine);
+    let resolved = OrderEventAny::Accepted(accepted);
+    if !first_acceptance_only || ExecutionEngine::should_dispatch_order_acknowledgement(&accepted) {
+        msgbus::send_order_event(
+            MessagingSwitchboard::exec_engine_process(),
+            resolved.clone(),
+        );
+    }
+
+    let execution_engine = engine.borrow();
+    let after = cached_order_or(&execution_engine, &order);
+    let mut expected_events = before.events();
+    if applied {
+        expected_events.push(&resolved);
+    }
+    assert_eq!(after.events(), expected_events);
+    assert_eq!(
+        execution_engine.event_count(),
+        event_count + u64::from(applied)
+    );
+    assert_eq!(
+        after.status(),
+        if applied {
+            OrderStatus::Accepted
+        } else {
+            initial_status
+        },
+    );
+    assert_eq!(
+        after.ts_accepted(),
+        if applied {
+            Some(accepted.ts_event)
+        } else {
+            before.ts_accepted()
+        },
+    );
+}
+
+#[rstest]
+#[case::missing("V-MISSING", false)]
+#[case::matched_by_venue_id("V-CACHED", true)]
+fn test_order_acknowledgement_resolves_venue_id_or_logs_missing_order(
+    mut execution_engine: ExecutionEngine,
+    #[case] incoming_venue_id: &str,
+    #[case] matched: bool,
+) {
+    capture_reconciliation_logs();
+    let (_, order) = prepare_initialized_market_order_with_account(
+        &execution_engine,
+        CashAccount::default().into(),
+    );
+    let account_id = AccountId::test_default();
+    execution_engine.process(&TestOrderEventStubs::submitted(&order, account_id));
+    execution_engine.process(&TestOrderEventStubs::accepted(
+        &order,
+        account_id,
+        VenueOrderId::from("V-CACHED"),
+    ));
+    let engine = Rc::new(RefCell::new(execution_engine));
+    ExecutionEngine::register_msgbus_handlers(&engine);
+    let OrderEventAny::Accepted(mut event) =
+        TestOrderEventStubs::accepted(&order, account_id, VenueOrderId::from(incoming_venue_id))
+    else {
+        unreachable!()
+    };
+    event.client_order_id = ClientOrderId::from("O-MISSING");
+
+    assert!(!ExecutionEngine::should_dispatch_order_acknowledgement(
+        &event
+    ));
+
+    let logs = take_reconciliation_logs();
+    if matched {
+        assert_eq!(logs, []);
+    } else {
+        assert_eq!(
+            logs,
+            [(
+                Level::Error,
+                "Cannot apply event to any order: O-MISSING and V-MISSING not found in the cache"
+                    .to_string()
+            )],
+        );
+    }
+}
+
+#[rstest]
 fn test_counters_increment_and_reset(mut execution_engine: ExecutionEngine) {
     assert_eq!(execution_engine.command_count(), 0);
     assert_eq!(execution_engine.event_count(), 0);
