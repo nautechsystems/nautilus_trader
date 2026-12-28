@@ -125,11 +125,11 @@ impl OptionChainManager {
         // Initial active set for msgbus handlers (subset of all instruments).
         // When ATM is unknown (ATM-based ranges), this is empty - deferred until bootstrap.
         let active_instrument_ids = aggregator.instrument_ids();
-        let all_instrument_ids = aggregator.all_instrument_ids();
+        let total_instruments = aggregator.instruments().len();
         // Fixed ranges never wait for ATM, even before their first matching listing
         let bootstrapped = matches!(cmd.strike_range, StrikeRange::Fixed(_))
             || !active_instrument_ids.is_empty()
-            || (cmd.atm_reference.is_none() && all_instrument_ids.is_empty());
+            || (cmd.atm_reference.is_none() && total_instruments == 0);
 
         let raw_mode = cmd.snapshot_interval_ms.is_none();
 
@@ -157,46 +157,12 @@ impl OptionChainManager {
 
         {
             let mut manager = manager_rc.borrow_mut();
-            if cmd.leg_source != OptionChainLegSource::Trades {
-                manager.quote_handler = Some(TypedHandler::new(OptionChainQuoteHandler::new(
-                    &manager_rc,
-                    series_id,
-                    slot,
-                )));
-            }
-
-            if cmd.leg_source != OptionChainLegSource::Quotes {
-                let weak = WeakCell::from(Rc::downgrade(&manager_rc));
-                manager.trade_handler = Some(TypedHandler::from_with_id(
-                    format!("OptionChainTradeHandler({series_id},{slot})"),
-                    move |trade| {
-                        if let Some(manager) = weak.upgrade() {
-                            manager.borrow_mut().handle_trade(trade);
-                        }
-                    },
-                ));
-            }
-
-            manager.greeks_handler = Some(TypedHandler::new(OptionChainGreeksHandler::new(
-                &manager_rc,
-                series_id,
-                slot,
-            )));
-            manager.reference = cmd.atm_reference.map(|source| {
-                ReferenceSubscription::new(
-                    source,
-                    &manager_rc,
-                    Ustr::from(&format!("OptionChainReference({series_id},{slot})")),
-                    msgbus_priority,
-                    clock.borrow().timestamp_ns(),
-                )
-            });
-
+            manager.setup_handlers(&manager_rc, cmd);
             manager.register_handlers_for_instruments_bulk(&active_instrument_ids);
             manager.forward_client_subscriptions(client, &active_instrument_ids);
             manager.timer_name = cmd
                 .snapshot_interval_ms
-                .map(|ms| Self::setup_timer(&manager_rc, series_id, slot, ms, clock));
+                .map(|ms| manager.setup_timer(&manager_rc, ms));
         }
 
         let mode_str = match cmd.snapshot_interval_ms {
@@ -204,9 +170,8 @@ impl OptionChainManager {
             None => "mode=raw".to_string(),
         };
         log::info!(
-            "Subscribed option chain for {series_id} ({} active/{} total instruments, {mode_str})",
+            "Subscribed option chain for {series_id} ({} active/{total_instruments} total instruments, {mode_str})",
             active_instrument_ids.len(),
-            all_instrument_ids.len(),
         );
 
         manager_rc
@@ -214,6 +179,43 @@ impl OptionChainManager {
 
     pub(crate) const fn slot(&self) -> usize {
         self.slot
+    }
+
+    fn setup_handlers(&mut self, manager_rc: &Rc<RefCell<Self>>, cmd: &SubscribeOptionChain) {
+        let series_id = self.aggregator.series_id();
+        let slot = self.slot;
+        if self.leg_source != OptionChainLegSource::Trades {
+            let handler = OptionChainQuoteHandler::new(manager_rc, series_id, slot);
+            self.quote_handler = Some(TypedHandler::new(handler));
+        }
+
+        if self.leg_source != OptionChainLegSource::Quotes {
+            let weak = WeakCell::from(Rc::downgrade(manager_rc));
+            self.trade_handler = Some(TypedHandler::from_with_id(
+                format!("OptionChainTradeHandler({series_id},{slot})"),
+                move |trade| {
+                    if let Some(manager) = weak.upgrade() {
+                        manager.borrow_mut().handle_trade(trade);
+                    }
+                },
+            ));
+        }
+
+        let greeks_handler = OptionChainGreeksHandler::new(manager_rc, series_id, slot);
+        self.greeks_handler = Some(TypedHandler::new(greeks_handler));
+
+        self.reference = cmd.atm_reference.map(|source| {
+            let handler_id = Ustr::from(&format!("OptionChainReference({series_id},{slot})"));
+            let ts_init = self.clock.borrow().timestamp_ns();
+
+            ReferenceSubscription::new(
+                source,
+                manager_rc,
+                handler_id,
+                self.msgbus_priority,
+                ts_init,
+            )
+        });
     }
 
     /// Forwards subscribe commands to the data client for all instruments.
@@ -238,18 +240,14 @@ impl OptionChainManager {
     }
 
     /// Sets up the snapshot timer for periodic publishing.
-    fn setup_timer(
-        manager_rc: &Rc<RefCell<Self>>,
-        series_id: OptionSeriesId,
-        slot: usize,
-        interval_ms: u64,
-        clock: &Rc<RefCell<dyn Clock>>,
-    ) -> Ustr {
+    fn setup_timer(&self, manager_rc: &Rc<RefCell<Self>>, interval_ms: u64) -> Ustr {
+        let series_id = self.aggregator.series_id();
+        let slot = self.slot;
         let interval_ns = DurationNanos::from_millis(interval_ms);
         let publisher = OptionChainSlicePublisher::new(manager_rc);
         let timer_name = Ustr::from(&format!("OptionChain|{series_id}|{slot}"));
 
-        let now_ns = clock.borrow().timestamp_ns();
+        let now_ns = self.clock.borrow().timestamp_ns();
         let start_time_ns = now_ns
             .floor(interval_ns)
             .checked_add(interval_ns)
@@ -258,7 +256,7 @@ impl OptionChainManager {
         let callback_fn: Rc<dyn Fn(TimeEvent)> = Rc::new(move |event| publisher.publish(&event));
         let callback = TimeEventCallback::from(callback_fn);
 
-        clock
+        self.clock
             .borrow_mut()
             .set_timer_ns(
                 &timer_name,

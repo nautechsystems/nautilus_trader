@@ -37,37 +37,6 @@ use super::{
     constants::{DEFAULT_REBALANCE_COOLDOWN, DEFAULT_REBALANCE_HYSTERESIS},
 };
 
-#[derive(Debug)]
-struct StrikeObservations {
-    instrument_id: InstrumentId,
-    latest: OptionStrikeData,
-    aliases: Vec<(InstrumentId, OptionStrikeData)>,
-}
-
-impl StrikeObservations {
-    fn get_mut(&mut self, id: InstrumentId) -> Option<&mut OptionStrikeData> {
-        if self.instrument_id == id {
-            Some(&mut self.latest)
-        } else {
-            self.aliases
-                .iter_mut()
-                .find(|(alias, _)| *alias == id)
-                .map(|(_, data)| data)
-        }
-    }
-
-    fn select(&mut self, id: InstrumentId, retain_previous: bool) {
-        if let Some(index) = self.aliases.iter().position(|(alias, _)| *alias == id) {
-            let (_, data) = self.aliases.remove(index);
-            let previous_id = std::mem::replace(&mut self.instrument_id, id);
-            let previous = std::mem::replace(&mut self.latest, data);
-            if retain_previous {
-                self.aliases.push((previous_id, previous));
-            }
-        }
-    }
-}
-
 /// Accumulates quotes, trades, and Greeks and builds snapshots for an option series.
 ///
 /// The active set is a subset of the series catalog, which includes contracts
@@ -218,17 +187,12 @@ impl OptionChainAggregator {
             OptionKind::Put => &mut self.put_buffer,
         };
 
-        if remove_buffer {
+        if remove_buffer
+            || buffer
+                .get_mut(&strike)
+                .is_some_and(|data| !data.remove(*instrument_id))
+        {
             buffer.remove(&strike);
-        } else if let Some(data) = buffer.get_mut(&strike) {
-            if data.instrument_id != *instrument_id {
-                data.aliases.retain(|(id, _)| id != instrument_id);
-            } else if let Some((id, observations)) = data.aliases.pop() {
-                data.instrument_id = id;
-                data.latest = observations;
-            } else if data.latest.trade.is_some() {
-                buffer.remove(&strike);
-            }
         }
 
         true
@@ -538,10 +502,6 @@ impl OptionChainAggregator {
     /// Creates a point-in-time snapshot from accumulated buffers, applying strike filtering.
     ///
     /// Buffers retain the latest observations across snapshots.
-    ///
-    /// # Panics
-    ///
-    /// Panics if strike prices cannot be compared (NaN values).
     pub fn snapshot(&self, ts_init: UnixNanos) -> OptionChainSlice {
         let atm_price = self.atm_tracker.atm_price();
 
@@ -560,21 +520,20 @@ impl OptionChainAggregator {
                 .collect(),
         };
 
-        // Build filtered snapshot (clone from buffers)
-        let mut calls = BTreeMap::new();
+        let collect_buffer = |buffer: &BTreeMap<Price, StrikeObservations>| {
+            let mut filtered = BTreeMap::new();
 
-        for (strike, data) in &self.call_buffer {
-            if active_strikes.contains(strike) {
-                calls.insert(*strike, data.latest.clone());
+            for (strike, data) in buffer {
+                if active_strikes.contains(strike) {
+                    filtered.insert(*strike, data.latest.clone());
+                }
             }
-        }
-        let mut puts = BTreeMap::new();
 
-        for (strike, data) in &self.put_buffer {
-            if active_strikes.contains(strike) {
-                puts.insert(*strike, data.latest.clone());
-            }
-        }
+            filtered
+        };
+
+        let calls = collect_buffer(&self.call_buffer);
+        let puts = collect_buffer(&self.put_buffer);
 
         OptionChainSlice {
             series_id: self.series_id,
@@ -616,27 +575,8 @@ impl OptionChainAggregator {
             return None;
         }
 
-        if !self.is_delta() {
-            // Hysteresis check: price must cross hysteresis fraction of the gap to next strike
-            if let Some(last_strike) = self.last_atm_strike
-                && self.hysteresis > 0.0
-            {
-                // Find the next strike in the direction of price movement
-                let next_strike = match atm_price.cmp(&last_strike) {
-                    Ordering::Greater => all_strikes.iter().find(|s| **s > last_strike),
-                    Ordering::Less => all_strikes.iter().rev().find(|s| **s < last_strike),
-                    Ordering::Equal => None,
-                };
-
-                if let Some(next) = next_strike {
-                    let progress = (atm_price.as_decimal() - last_strike.as_decimal()).abs();
-                    let gap = (next.as_decimal() - last_strike.as_decimal()).abs();
-                    let progress_ratio = (progress / gap).to_f64().unwrap_or(f64::MAX);
-                    if progress_ratio < self.hysteresis {
-                        return None;
-                    }
-                }
-            }
+        if !self.is_delta() && self.within_hysteresis_band(atm_price, &all_strikes) {
+            return None;
         }
 
         // Cooldown check
@@ -648,6 +588,31 @@ impl OptionChainAggregator {
         }
 
         Some(self.rebalance_to(atm_price, &all_strikes))
+    }
+
+    fn within_hysteresis_band(&self, atm_price: Price, all_strikes: &[Price]) -> bool {
+        let Some(last_strike) = self.last_atm_strike else {
+            return false;
+        };
+
+        if self.hysteresis <= 0.0 {
+            return false;
+        }
+
+        let next_strike = match atm_price.cmp(&last_strike) {
+            Ordering::Greater => all_strikes.iter().find(|s| **s > last_strike),
+            Ordering::Less => all_strikes.iter().rev().find(|s| **s < last_strike),
+            Ordering::Equal => return false,
+        };
+
+        let Some(next) = next_strike else {
+            return false;
+        };
+
+        let progress = (atm_price.as_decimal() - last_strike.as_decimal()).abs();
+        let gap = (next.as_decimal() - last_strike.as_decimal()).abs();
+        let progress_ratio = (progress / gap).to_f64().unwrap_or(f64::MAX);
+        progress_ratio < self.hysteresis
     }
 
     pub(super) fn check_delta_catalog_rebalance(&self) -> Option<RebalanceAction> {
@@ -729,6 +694,53 @@ pub struct RebalanceAction {
     pub add: Vec<InstrumentId>,
     /// Instruments to unsubscribe from (no longer in range).
     pub remove: Vec<InstrumentId>,
+}
+
+#[derive(Debug)]
+struct StrikeObservations {
+    instrument_id: InstrumentId,
+    latest: OptionStrikeData,
+    aliases: Vec<(InstrumentId, OptionStrikeData)>,
+}
+
+impl StrikeObservations {
+    fn get_mut(&mut self, id: InstrumentId) -> Option<&mut OptionStrikeData> {
+        if self.instrument_id == id {
+            Some(&mut self.latest)
+        } else {
+            self.aliases
+                .iter_mut()
+                .find(|(alias, _)| *alias == id)
+                .map(|(_, data)| data)
+        }
+    }
+
+    fn select(&mut self, id: InstrumentId, retain_previous: bool) {
+        if let Some(index) = self.aliases.iter().position(|(alias, _)| *alias == id) {
+            let (_, data) = self.aliases.remove(index);
+            let previous_id = std::mem::replace(&mut self.instrument_id, id);
+            let previous = std::mem::replace(&mut self.latest, data);
+            if retain_previous {
+                self.aliases.push((previous_id, previous));
+            }
+        }
+    }
+
+    // Returns false when the strike entry should be evicted from the buffer
+    fn remove(&mut self, id: InstrumentId) -> bool {
+        if self.instrument_id != id {
+            self.aliases.retain(|(alias, _)| *alias != id);
+            return true;
+        }
+
+        if let Some((alias, observations)) = self.aliases.pop() {
+            self.instrument_id = alias;
+            self.latest = observations;
+            return true;
+        }
+
+        self.latest.trade.is_none()
+    }
 }
 
 #[cfg(test)]
@@ -955,6 +967,68 @@ mod tests {
         assert_eq!(entry.quote, None);
         assert_eq!(entry.greeks, None);
         assert_eq!(entry.trade, Some(trade));
+    }
+
+    #[rstest]
+    fn test_remove_instrument_evicts_trade_entry_with_sibling() {
+        let (mut agg, call_id, _) = make_aggregator();
+        let sibling_id = InstrumentId::from("BTC-20240101-50000-C2.DERIBIT");
+        let strike = Price::from("50000");
+
+        let trade = TradeTick::new(
+            call_id,
+            Price::from("99.00"),
+            Quantity::from("1"),
+            AggressorSide::Buy,
+            TradeId::from("retiring"),
+            2.into(),
+            2.into(),
+        );
+
+        assert!(agg.add_instrument(sibling_id, strike, OptionKind::Call));
+        assert!(agg.update_trade(&trade));
+        assert_eq!(
+            agg.snapshot(trade.ts_init).get_call(&strike).unwrap().trade,
+            Some(trade)
+        );
+
+        assert!(agg.remove_instrument(&call_id));
+        assert!(agg.snapshot(3.into()).get_call(&strike).is_none());
+        assert!(agg.call_buffer.is_empty());
+    }
+
+    #[rstest]
+    fn test_remove_instrument_prunes_non_primary_alias() {
+        let (mut agg, call_id, _) = make_aggregator();
+        let alias_id = InstrumentId::from("BTC-20240101-50000-C2.DERIBIT");
+        let sibling_id = InstrumentId::from("BTC-20240101-50000-C3.DERIBIT");
+        let strike = Price::from("50000");
+        let call_quote = make_quote(call_id, "100.00", "101.00");
+
+        let alias_trade = TradeTick::new(
+            alias_id,
+            Price::from("102.00"),
+            Quantity::from("1"),
+            AggressorSide::Buy,
+            TradeId::from("alias-primary"),
+            2.into(),
+            2.into(),
+        );
+
+        assert!(agg.add_instrument(alias_id, strike, OptionKind::Call));
+        assert!(agg.add_instrument(sibling_id, strike, OptionKind::Call));
+        agg.update_quote(&call_quote);
+        assert!(agg.update_trade(&alias_trade));
+
+        assert!(agg.remove_instrument(&call_id));
+        assert_eq!(
+            agg.snapshot(3.into()).get_call(&strike).unwrap().trade,
+            Some(alias_trade)
+        );
+
+        assert!(agg.remove_instrument(&alias_id));
+        assert!(agg.snapshot(4.into()).get_call(&strike).is_none());
+        assert!(agg.call_buffer.is_empty());
     }
 
     #[rstest]
