@@ -35,9 +35,12 @@ use axum::{
 };
 use futures_util::StreamExt;
 use nautilus_bybit::{
-    common::enums::{
-        BybitBboSideType, BybitEnvironment, BybitOrderSide, BybitOrderType, BybitProductType,
-        BybitTimeInForce, BybitTriggerType,
+    common::{
+        consts::{BYBIT_CLIENT_ID, BYBIT_VENUE},
+        enums::{
+            BybitBboSideType, BybitEnvironment, BybitOrderSide, BybitOrderType, BybitProductType,
+            BybitTimeInForce, BybitTriggerType,
+        },
     },
     http::client::BybitHttpClient,
     websocket::{
@@ -49,6 +52,7 @@ use nautilus_bybit::{
     },
 };
 use nautilus_common::testing::wait_until_async;
+use nautilus_live::{SocketControl, SocketReconnectRegistry, SocketReconnectRequestOutcome};
 use nautilus_model::{
     data::BarType,
     identifiers::InstrumentId,
@@ -335,33 +339,16 @@ async fn handle_socket(mut socket: WebSocket, state: TestServerState) {
                             }
                         }
 
-                        // Send a sample data message for the first topic
                         if let Some(topics) = args
-                            && let Some(first_topic) = topics.first().and_then(|t| t.as_str())
+                            && let Some(first_topic) =
+                                topics.first().and_then(serde_json::Value::as_str)
+                            && let Some(frame) = subscription_frame(first_topic)
+                            && socket
+                                .send(Message::Text(frame.to_string().into()))
+                                .await
+                                .is_err()
                         {
-                            if first_topic.contains("publicTrade") {
-                                // Send a trade message
-                                let trade_msg = load_test_data("ws_public_trade.json");
-
-                                if socket
-                                    .send(Message::Text(trade_msg.to_string().into()))
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            } else if first_topic.contains("orderbook") {
-                                // Send an orderbook message
-                                let orderbook_msg = load_test_data("ws_orderbook_snapshot.json");
-
-                                if socket
-                                    .send(Message::Text(orderbook_msg.to_string().into()))
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            }
+                            break;
                         }
                     }
                     Some("unsubscribe") => {
@@ -574,6 +561,20 @@ fn create_test_router(state: TestServerState) -> Router {
         .route("/v5/trade", get(handle_websocket))
         .route("/v5/account/fee-rate", get(handle_attribution_fee_rates))
         .with_state(state)
+}
+
+fn subscription_frame(topic: &str) -> Option<serde_json::Value> {
+    if topic.contains("publicTrade") {
+        Some(load_test_data("ws_public_trade.json"))
+    } else if topic == "kline.5.BTCUSDT" {
+        let mut kline = load_test_data("ws_kline.json");
+        kline["data"][0]["confirm"] = json!(true);
+        Some(kline)
+    } else if topic.contains("orderbook") {
+        Some(load_test_data("ws_orderbook_snapshot.json"))
+    } else {
+        None
+    }
 }
 
 async fn start_test_server()
@@ -2339,8 +2340,10 @@ async fn test_unsubscribed_private_channel_not_resubscribed_after_disconnect() {
 }
 
 #[rstest]
+#[case::raw(false)]
+#[case::typed(true)]
 #[tokio::test]
-async fn test_subscribe_after_close_and_connect_resends_topic() {
+async fn test_subscribe_after_close_and_connect_resends_topic(#[case] typed: bool) {
     let (addr, state) = start_test_server().await.unwrap();
     let ws_url = format!("ws://{addr}/v5/public/linear");
 
@@ -2352,26 +2355,148 @@ async fn test_subscribe_after_close_and_connect_resends_topic() {
         TransportBackend::default(),
         None,
     );
-    let topics = vec!["publicTrade.BTCUSDT".to_string()];
+    let observer = client.clone();
+    let instrument_id = InstrumentId::from("BTCUSDT-LINEAR.BYBIT");
+    let bar_type = BarType::from("BTCUSDT-LINEAR.BYBIT-5-MINUTE-LAST-EXTERNAL");
+    let trade_topic = "publicTrade.BTCUSDT";
+    let bar_topic = "kline.5.BTCUSDT";
+    let mut expected = vec![(trade_topic.to_string(), true)];
+    if typed {
+        expected.push((bar_topic.to_string(), true));
+    }
+
+    for _ in 0..2 {
+        client.connect().await.unwrap();
+        assert_eq!(
+            (
+                observer.trade_subs().load().len(),
+                observer.bar_types_cache().load().len()
+            ),
+            (0, 0)
+        );
+
+        if typed {
+            observer.subscribe_trades(instrument_id).await.unwrap();
+            observer.subscribe_bars(bar_type).await.unwrap();
+            let trades = observer.trade_subs().load();
+            let bars = observer.bar_types_cache().load();
+            assert_eq!((trades.len(), trades.contains(&instrument_id)), (1, true));
+            assert_eq!((bars.len(), bars.get(bar_topic)), (1, Some(&bar_type)));
+
+            let mut stream = std::pin::pin!(client.stream());
+
+            let Some(BybitWsMessage::Trade(trade)) =
+                tokio::time::timeout(Duration::from_secs(5), stream.next())
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected a trade after typed registration");
+            };
+
+            assert_eq!(trade.data.len(), 1);
+            assert_eq!(trade.data[0].s.as_str(), "BTCUSDT");
+            assert_eq!(trade.data[0].i, "9dc75fca-4bdd-4773-9f78-6f5d7ab2a110");
+
+            let Some(BybitWsMessage::Kline(kline)) =
+                tokio::time::timeout(Duration::from_secs(5), stream.next())
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected a kline after typed registration");
+            };
+
+            assert_eq!(kline.topic.as_str(), bar_topic);
+            assert_eq!(kline.data.len(), 1);
+            assert_eq!(kline.data[0].start, 1_672_324_800_000);
+            assert!(kline.data[0].confirm);
+        } else {
+            client
+                .subscribe(vec![trade_topic.to_string()])
+                .await
+                .unwrap();
+        }
+
+        let events = wait_for_subscription_events(&state, Duration::from_secs(5), |events| {
+            events.len() == expected.len()
+        })
+        .await;
+
+        assert_eq!(events, expected);
+
+        client.close().await.unwrap();
+        state.clear_subscription_events().await;
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_automatic_reconnect_preserves_typed_metadata() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let registry = SocketReconnectRegistry::default();
+    let endpoint = "bybit-linear-data-streams";
+    let control =
+        SocketControl::with_registry(*BYBIT_CLIENT_ID, Some(*BYBIT_VENUE), endpoint, &registry);
+    let mut client = BybitWebSocketClient::new_public_with(
+        BybitProductType::Linear,
+        BybitEnvironment::Testnet,
+        Some(format!("ws://{addr}/v5/public/linear")),
+        20,
+        TransportBackend::default(),
+        None,
+    )
+    .with_socket_control(control);
+    let instrument_id = InstrumentId::from("BTCUSDT-LINEAR.BYBIT");
+    let bar_type = BarType::from("BTCUSDT-LINEAR.BYBIT-5-MINUTE-LAST-EXTERNAL");
 
     client.connect().await.unwrap();
-    client.subscribe(topics.clone()).await.unwrap();
+    let stream = std::pin::pin!(client.stream());
+    client.subscribe_trades(instrument_id).await.unwrap();
+    client.subscribe_bars(bar_type).await.unwrap();
     wait_until_async(
-        || async { !state.subscription_events.lock().await.is_empty() },
+        || async { client.subscription_count() == 2 },
         Duration::from_secs(5),
     )
     .await;
-    client.close().await.unwrap();
     state.clear_subscription_events().await;
 
-    client.connect().await.unwrap();
-    client.subscribe(topics).await.unwrap();
-    let events =
-        wait_for_subscription_events(&state, Duration::from_secs(5), |events| !events.is_empty())
+    let handle = registry
+        .handle(*BYBIT_CLIENT_ID, Ustr::from(endpoint))
+        .unwrap();
+    assert_eq!(
+        handle.request_reconnect(),
+        SocketReconnectRequestOutcome::Accepted
+    );
+    let reconnected = tokio::time::timeout(
+        Duration::from_secs(5),
+        stream.any(|message| std::future::ready(matches!(message, BybitWsMessage::Reconnected))),
+    )
+    .await
+    .unwrap();
+    assert!(reconnected);
+
+    let mut replayed =
+        wait_for_subscription_events(&state, Duration::from_secs(5), |events| events.len() == 2)
             .await;
-
-    assert_eq!(events, vec![("publicTrade.BTCUSDT".to_string(), true)]);
-
+    replayed.sort_unstable();
+    wait_until_async(
+        || async { client.subscription_count() == 2 },
+        Duration::from_secs(5),
+    )
+    .await;
+    let trades = client.trade_subs().load();
+    let bars = client.bar_types_cache().load();
+    assert_eq!((trades.len(), trades.contains(&instrument_id)), (1, true));
+    assert_eq!(
+        (bars.len(), bars.get("kline.5.BTCUSDT")),
+        (1, Some(&bar_type))
+    );
+    assert_eq!(
+        replayed,
+        [
+            ("kline.5.BTCUSDT".to_string(), true),
+            ("publicTrade.BTCUSDT".to_string(), true)
+        ]
+    );
     client.close().await.unwrap();
 }
 

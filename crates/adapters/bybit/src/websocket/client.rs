@@ -29,7 +29,7 @@ use std::{
     time::Duration,
 };
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use arc_swap::ArcSwap;
 #[cfg(test)]
 use nautilus_common::live::get_runtime;
@@ -610,6 +610,8 @@ impl BybitWebSocketClient {
             let _guard = self.subscription_guard.lock().await;
             let mut command_sender = self.cmd_tx.write().await;
             self.subscriptions.clear();
+            self.trade_subs.store(AHashSet::new());
+            self.bar_types_cache.store(AHashMap::new());
 
             if let Some(options) = &self.option_subscriptions {
                 options.lock().clear();
@@ -896,7 +898,10 @@ impl BybitWebSocketClient {
             return Ok(());
         }
         let _guard = self.subscription_guard.lock().await;
+        self.subscribe_locked(topics).await
+    }
 
+    async fn subscribe_locked(&self, topics: Vec<String>) -> BybitWsResult<()> {
         log::debug!("Subscribing to topics: {topics:?}");
 
         let cmd = {
@@ -991,13 +996,21 @@ impl BybitWebSocketClient {
             return Ok(());
         }
 
+        let _guard = self.subscription_guard.lock().await;
+        self.unsubscribe_locked(topics, book).await
+    }
+
+    async fn unsubscribe_locked(
+        &self,
+        topics: Vec<String>,
+        book: Option<&BookSubscription>,
+    ) -> BybitWsResult<()> {
         log::debug!("Attempting to unsubscribe from topics: {topics:?}");
 
         if self.signal.load(Ordering::Relaxed) {
             log::debug!("Shutdown signal detected, skipping unsubscribe");
             return Ok(());
         }
-        let _guard = self.subscription_guard.lock().await;
 
         if book.is_some_and(|book| !book.registered.swap(false, Ordering::Relaxed)) {
             return Ok(());
@@ -1363,8 +1376,8 @@ impl BybitWebSocketClient {
     ///
     /// <https://bybit-exchange.github.io/docs/v5/websocket/public/trade>
     pub async fn subscribe_trades(&self, instrument_id: InstrumentId) -> BybitWsResult<()> {
-        self.trade_subs.insert(instrument_id);
         let raw_symbol = extract_raw_symbol(instrument_id.symbol.as_str());
+
         // Bybit option trades use baseCoin topic (e.g. publicTrade.BTC)
         let topic_symbol = match self.product_type {
             Some(BybitProductType::Option) => extract_base_coin(raw_symbol),
@@ -1374,12 +1387,14 @@ impl BybitWebSocketClient {
             "{}.{topic_symbol}",
             BybitWsPublicChannel::PublicTrade.as_ref()
         );
-        self.subscribe(vec![topic]).await
+
+        let _guard = self.subscription_guard.lock().await;
+        self.trade_subs.insert(instrument_id);
+        self.subscribe_locked(vec![topic]).await
     }
 
     /// Unsubscribes from public trade updates for a specific instrument.
     pub async fn unsubscribe_trades(&self, instrument_id: InstrumentId) -> BybitWsResult<()> {
-        self.trade_subs.remove(&instrument_id);
         let raw_symbol = extract_raw_symbol(instrument_id.symbol.as_str());
         let topic_symbol = match self.product_type {
             Some(BybitProductType::Option) => extract_base_coin(raw_symbol),
@@ -1389,7 +1404,10 @@ impl BybitWebSocketClient {
             "{}.{topic_symbol}",
             BybitWsPublicChannel::PublicTrade.as_ref()
         );
-        self.unsubscribe(vec![topic]).await
+
+        let _guard = self.subscription_guard.lock().await;
+        self.trade_subs.remove(&instrument_id);
+        self.unsubscribe_locked(vec![topic], None).await
     }
 
     /// Subscribes to public liquidation updates for a specific instrument.
@@ -1578,12 +1596,14 @@ impl BybitWebSocketClient {
             interval
         );
 
+        let _guard = self.subscription_guard.lock().await;
+
         // Coordinate with reference counting to avoid duplicate cache entries
         if self.subscriptions.get_reference_count(&topic) == 0 {
             self.bar_types_cache.insert(topic.clone(), bar_type);
         }
 
-        self.subscribe(vec![topic]).await
+        self.subscribe_locked(vec![topic]).await
     }
 
     /// Unsubscribes from kline/candlestick updates for a specific instrument.
@@ -1603,12 +1623,14 @@ impl BybitWebSocketClient {
             interval
         );
 
+        let _guard = self.subscription_guard.lock().await;
+
         // Coordinate with reference counting to preserve cache for other subscribers
         if self.subscriptions.get_reference_count(&topic) == 1 {
             self.bar_types_cache.remove(&topic);
         }
 
-        self.unsubscribe(vec![topic]).await
+        self.unsubscribe_locked(vec![topic], None).await
     }
 
     /// Subscribes to order updates.
@@ -3232,6 +3254,12 @@ pub(crate) mod tests {
         let url = format!("ws://{addr}");
         let mut ws_client = BybitWebSocketClient::new_public(Some(url), 30);
         let observer = ws_client.clone();
+        let published = ws_client.clone();
+        let prior_bar = BarType::from("ETHUSDT-LINEAR.BYBIT-5-MINUTE-LAST-EXTERNAL");
+        ws_client.trade_subs.insert(prior_bar.instrument_id());
+        ws_client
+            .bar_types_cache
+            .insert("kline.5.ETHUSDT".to_string(), prior_bar);
         let expected = serde_json::json!({
             "op": "subscribe",
             "args": [
@@ -3246,7 +3274,11 @@ pub(crate) mod tests {
         race_command_with_publication(
             Arc::clone(&ws_client.cmd_tx),
             ws_client.connect(),
-            move || command,
+            move || {
+                assert!(published.trade_subs.load().is_empty());
+                assert!(published.bar_types_cache.load().is_empty());
+                command
+            },
             || observer.is_active(),
         )
         .await
@@ -3259,6 +3291,132 @@ pub(crate) mod tests {
             .expect("startup command must reach server")
             .unwrap();
         assert_eq!(payload, expected);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_typed_registration_during_sender_publication() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let mut client = BybitWebSocketClient::new_public(Some(url), 30);
+        let observer = client.clone();
+        let instrument = InstrumentId::from("BTCUSDT-LINEAR.BYBIT");
+        let bar_type = BarType::from("BTCUSDT-LINEAR.BYBIT-1-MINUTE-LAST-EXTERNAL");
+
+        let server = tokio::spawn(async move {
+            let mut socket = accept_option_socket(&listener).await;
+            let mut topics = Vec::new();
+
+            for _ in 0..2 {
+                let frame = socket.next().await.unwrap().unwrap();
+                let payload: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                assert_eq!(payload["op"], "subscribe");
+                let args = payload["args"].as_array().unwrap();
+                assert_eq!(args.len(), 1);
+                topics.push(args[0].as_str().unwrap().to_string());
+            }
+
+            (socket, topics)
+        });
+
+        let sender = Arc::clone(&client.cmd_tx);
+
+        {
+            let publication = sender.read().await;
+            let mut connect = std::pin::pin!(client.connect());
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    assert!(futures_util::poll!(&mut connect).is_pending());
+
+                    if sender.try_read().is_err() {
+                        break;
+                    }
+
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("connect must wait to publish its sender");
+
+            let mut subscribe = std::pin::pin!(async {
+                tokio::try_join!(
+                    observer.subscribe_trades(instrument),
+                    observer.subscribe_bars(bar_type)
+                )
+            });
+            assert!(futures_util::poll!(&mut subscribe).is_pending());
+            drop(publication);
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::try_join!(connect, subscribe)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        }
+
+        let (_socket, mut topics) = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        topics.sort_unstable();
+        assert_eq!(topics, ["kline.1.BTCUSDT", "publicTrade.BTCUSDT"]);
+        let trades = observer.trade_subs.load();
+        let bars = observer.bar_types_cache.load();
+        assert_eq!((trades.len(), trades.contains(&instrument)), (1, true));
+        assert_eq!(
+            (bars.len(), bars.get("kline.1.BTCUSDT")),
+            (1, Some(&bar_type))
+        );
+        client.close().await.unwrap();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_typed_metadata_waits_for_subscription_registration() {
+        let client = BybitWebSocketClient::new_public(None, 20);
+        let observer = client.clone();
+        let (_commands, _, subscriptions) = book_command_channel(&client).await;
+        let instrument_id = InstrumentId::from("BTCUSDT-LINEAR.BYBIT");
+        let bar_type = BarType::from("BTCUSDT-LINEAR.BYBIT-1-MINUTE-LAST-EXTERNAL");
+        let trade_topic = "publicTrade.BTCUSDT";
+        let bar_topic = "kline.1.BTCUSDT";
+
+        let guard = client.subscription_guard.lock().await;
+        let mut subscribe = std::pin::pin!(async {
+            tokio::try_join!(
+                observer.subscribe_trades(instrument_id),
+                observer.subscribe_bars(bar_type)
+            )
+        });
+        assert!(futures_util::poll!(&mut subscribe).is_pending());
+        assert!(observer.trade_subs.load().is_empty());
+        assert!(observer.bar_types_cache.load().is_empty());
+        assert!(subscriptions.all_topics().is_empty());
+        drop(guard);
+        subscribe.await.unwrap();
+
+        let guard = client.subscription_guard.lock().await;
+        let mut unsubscribe = std::pin::pin!(async {
+            tokio::try_join!(
+                observer.unsubscribe_trades(instrument_id),
+                observer.unsubscribe_bars(bar_type)
+            )
+        });
+        assert!(futures_util::poll!(&mut unsubscribe).is_pending());
+        assert!(observer.trade_subs.contains(&instrument_id));
+        assert_eq!(
+            observer.bar_types_cache.load().get(bar_topic).copied(),
+            Some(bar_type)
+        );
+        assert_eq!(subscriptions.get_reference_count(trade_topic), 1);
+        assert_eq!(subscriptions.get_reference_count(bar_topic), 1);
+        drop(guard);
+        unsubscribe.await.unwrap();
+
+        assert!(observer.trade_subs.load().is_empty());
+        assert!(observer.bar_types_cache.load().is_empty());
+        assert!(subscriptions.all_topics().is_empty());
     }
 
     #[rstest]
