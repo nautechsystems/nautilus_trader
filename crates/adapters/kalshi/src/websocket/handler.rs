@@ -143,9 +143,9 @@ impl KalshiWsHandler {
         self.expire_pending();
 
         let closed = self.ws_client.is_closed();
-        if closed && report_disconnect {
+        if closed {
             // The disconnect command can arrive after the expiry drain sampled the queue
-            self.forward_disconnect();
+            self.forward_disconnect(report_disconnect);
         }
         closed
     }
@@ -171,7 +171,9 @@ impl KalshiWsHandler {
 
         match command {
             HandlerCommand::Reconcile => self.reconcile().await,
-            HandlerCommand::Disconnected => self.forward_disconnect(),
+            HandlerCommand::Disconnected { report_disconnect } => {
+                self.forward_disconnect(report_disconnect);
+            }
             HandlerCommand::Snapshot { topic, markets } => self.snapshot(topic, markets).await,
             HandlerCommand::BookSnapshot {
                 topic,
@@ -187,13 +189,22 @@ impl KalshiWsHandler {
         }
     }
 
-    fn forward_disconnect(&self) {
+    fn forward_disconnect(&self, report_disconnect: bool) {
+        if self.cancellation.is_cancelled() || !self.owns_connection() {
+            return;
+        }
+
         // Stop and handler-initiated reconnect clear readiness before closing the socket
-        if !self.cancellation.is_cancelled()
-            && self.owns_connection()
-            && self.shared.ready.swap(false, Ordering::AcqRel)
-        {
+        if report_disconnect && self.shared.ready.swap(false, Ordering::AcqRel) {
             self.error("Kalshi WebSocket transport disconnected");
+        }
+
+        if self
+            .pending
+            .values()
+            .any(|pending| matches!(pending.operation, KalshiOperation::Subscribe { .. }))
+        {
+            self.shared.disconnect_notify.notify_waiters();
         }
     }
 
@@ -937,7 +948,9 @@ impl KalshiWsHandler {
 
 pub(super) enum HandlerCommand {
     Reconcile,
-    Disconnected,
+    Disconnected {
+        report_disconnect: bool,
+    },
     Snapshot {
         topic: String,
         markets: Vec<String>,
@@ -1059,7 +1072,11 @@ mod expiry_tests {
                     .epoch_handler(Arc::new(|_, _| {}))
                     .state_sink(SocketStateSink::new(move |state| {
                         if state == SocketState::Disconnected {
-                            sender.send(HandlerCommand::Disconnected).unwrap();
+                            sender
+                                .send(HandlerCommand::Disconnected {
+                                    report_disconnect: true,
+                                })
+                                .unwrap();
                         }
                     }))
                     .connect()
@@ -1078,7 +1095,7 @@ mod expiry_tests {
             let before_close = handler.receiver.len();
             assert!(ws_client.request_reconnect());
             while !ws_client.is_closed() {
-                task::yield_now().await;
+                time::sleep(Duration::from_millis(1)).await;
             }
             assert_eq!(handler.receiver.len(), 1);
 
