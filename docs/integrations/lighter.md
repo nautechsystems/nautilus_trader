@@ -587,7 +587,8 @@ Before trading, approve the integrator with a non-maker-only key on the same acc
 
 To revoke approval on either mainnet when leaving the adapter, send `ApproveIntegrator` with
 `approval_expiry = 0` and zero maximum fees. The next execution-client startup with a non-maker-only
-key renews zero-fee approval on every tier of either mainnet. The commands below support Lighter Mainnet only.
+key renews zero-fee approval on every tier of either mainnet. The commands below support Lighter only,
+not Robinhood, and select Mainnet by default.
 
 ```bash
 export LIGHTER_API_KEY_INDEX=5
@@ -596,6 +597,9 @@ export LIGHTER_ACCOUNT_INDEX=123456
 cargo run -p nautilus-lighter --bin lighter-integrator-revoke           # Lighter Mainnet
 ```
 
+The command accepts at most one argument, `mainnet` (default) or `testnet`, and rejects unknown or extra
+arguments.
+
 Script source:
 [`crates/adapters/lighter/bin/integrator_revoke.rs`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/lighter/bin/integrator_revoke.rs).
 
@@ -603,11 +607,33 @@ Script source:
 # Python (PyO3 binding) - reads the same env vars as the Rust bin
 from nautilus_trader.adapters.lighter import revoke_lighter_integrator
 
-await revoke_lighter_integrator()  # Lighter Mainnet (default)
+print(await revoke_lighter_integrator())  # Lighter Mainnet (default)
 ```
 
-The Rust command displays the action and waits for Enter before signing or sending. Abort with `Ctrl+C`
-if it is wrong. The Python binding does not prompt; review the active environment variables before calling it.
+- **Rust command**: Displays the action and waits for confirmation before it contacts the venue. Only Enter
+  on an empty line confirms. On any other text or at the end of input, it sends nothing and exits with an
+  error. Abort with `Ctrl+C` if the action is wrong.
+- **Python binding**: Does not prompt. Review the active environment variables before calling it.
+
+#### Checking the result
+
+Both return once the venue accepts the transaction. A submitted revocation is
+[not proof that the venue executed it](https://docs.lighter.xyz/developers/getting-started/core-concepts#transaction-lifecycle).
+Look up the transaction hash from the output on the selected network's
+[REST URL](#deployments-and-environments):
+
+```bash
+curl "https://mainnet.zklighter.elliot.ai/api/v1/tx?by=hash&value=TX_HASH"
+```
+
+The [`status`](https://docs.lighter.xyz/developers/reference/data-structures-constants-and-errors#transaction-status-mapping)
+is `2` when the venue executed the transaction, `0` when it failed, and `1` or `3` while it is pending.
+With status `2`, an error in the `ae` field of `event_info` also means that the revocation failed.
+
+If the submission fails, the outcome can be unknown. The error of the Rust command names the transaction
+hash and nonce. Follow
+[Retrying safely](https://docs.lighter.xyz/developers/getting-started/core-concepts#retrying-safely) before
+you retry.
 
 ## Data subscriptions
 

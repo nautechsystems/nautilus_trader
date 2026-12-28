@@ -17,6 +17,7 @@ mod data_client;
 mod env;
 mod exec_client;
 mod http;
+mod integrator_revoke;
 mod python;
 mod websocket;
 

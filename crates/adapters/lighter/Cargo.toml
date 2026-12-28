@@ -169,7 +169,7 @@ path = "bin/flatten.rs"
 doc = false
 test = false
 
-# cargo run -p nautilus-lighter --bin lighter-integrator-revoke [testnet]
+# cargo run -p nautilus-lighter --bin lighter-integrator-revoke [mainnet|testnet]
 [[bin]]
 name = "lighter-integrator-revoke"
 path = "bin/integrator_revoke.rs"
