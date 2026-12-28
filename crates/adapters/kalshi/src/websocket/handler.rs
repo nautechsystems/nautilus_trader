@@ -17,13 +17,15 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, Weak, atomic::Ordering},
     time::Duration,
 };
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use nautilus_common::live::dst::time;
-use nautilus_network::{RECONNECTED, transport::Message, websocket::WebSocketClient};
+use nautilus_network::{
+    RECONNECTED, error::SendError, transport::Message, websocket::WebSocketClient,
+};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -155,7 +157,7 @@ impl KalshiWsHandler {
             pending.book_cancel.is_none() && pending.deadline <= time::Instant::now()
         }) {
             self.error("Kalshi WebSocket command acknowledgement timed out");
-            self.recover();
+            self.recover(None);
         }
     }
 
@@ -189,7 +191,7 @@ impl KalshiWsHandler {
         }
     }
 
-    fn forward_disconnect(&self, report_disconnect: bool) {
+    fn forward_disconnect(&mut self, report_disconnect: bool) {
         if self.cancellation.is_cancelled() || !self.owns_connection() {
             return;
         }
@@ -199,12 +201,17 @@ impl KalshiWsHandler {
             self.error("Kalshi WebSocket transport disconnected");
         }
 
-        if self
-            .pending
-            .values()
-            .any(|pending| matches!(pending.operation, KalshiOperation::Subscribe { .. }))
-        {
-            self.shared.disconnect_notify.notify_waiters();
+        let state = self
+            .shared
+            .state
+            .lock()
+            .expect("client state lock is not poisoned");
+
+        if !self.ws_client.is_active() && state.disconnect_notify.upgrade().is_some() {
+            // The inactive writer cannot confirm its startup subscriptions
+            self.pending.retain(|_, pending| {
+                !matches!(pending.operation, KalshiOperation::Subscribe { .. })
+            });
         }
     }
 
@@ -326,20 +333,23 @@ impl KalshiWsHandler {
             },
         );
 
-        if !matches!(
-            time::timeout(
-                timeout,
-                self.ws_client
-                    .send_text_on_connection(wire, None, self.epoch)
-            )
-            .await,
-            Ok(Ok(()))
-        ) {
+        let result = time::timeout(
+            timeout,
+            self.ws_client
+                .send_text_on_connection(wire, None, self.epoch),
+        )
+        .await;
+
+        if !matches!(result, Ok(Ok(()))) {
             if self.owns_connection() {
                 self.error("Kalshi WebSocket command send failed");
             }
 
-            self.recover();
+            let send_error = match &result {
+                Ok(Err(e)) => Some(e),
+                _ => None,
+            };
+            self.recover(send_error);
             return false;
         }
 
@@ -499,7 +509,7 @@ impl KalshiWsHandler {
 
         let Some(active) = self.active.get(&topic) else {
             if self.blocked.contains_key(&topic) {
-                self.recover();
+                self.recover(None);
             }
 
             return Err(KalshiWsError::Client(
@@ -872,7 +882,7 @@ impl KalshiWsHandler {
         }
 
         if terminal {
-            self.recover();
+            self.recover(None);
             return true;
         }
 
@@ -884,20 +894,26 @@ impl KalshiWsHandler {
         self.shared.subscriptions.mark_failure(&pending.topic);
 
         if retry_replay {
-            self.recover();
+            self.recover(None);
         } else {
             self.blocked.insert(pending.topic, pending.desired);
         }
         true
     }
 
-    fn recover(&mut self) {
+    fn recover(&mut self, send_error: Option<&SendError>) {
         self.shared.ready.store(false, Ordering::Release);
         self.shared.auth.invalidate();
         self.pending.clear();
 
+        let state = self
+            .shared
+            .state
+            .lock()
+            .expect("client state lock is not poisoned");
+
         if self.owns_connection() {
-            let _ = self.ws_client.request_reconnect();
+            state.request_reconnect(&self.ws_client, send_error);
         }
     }
 
@@ -910,7 +926,7 @@ impl KalshiWsHandler {
     }
 
     fn publish_ready(&self) {
-        let state = self
+        let mut state = self
             .shared
             .state
             .lock()
@@ -928,6 +944,7 @@ impl KalshiWsHandler {
             });
 
         if ready && !self.shared.ready.swap(true, Ordering::AcqRel) {
+            state.disconnect_notify = Weak::new();
             let _ = self.shared.events.send(KalshiWsEvent::Ready {
                 generation: self.generation,
             });
