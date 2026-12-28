@@ -3265,19 +3265,14 @@ impl DataClient for OKXDataClient {
             request_id,
             "option-chain reference price request",
             async move {
-                let price = match http
+                let price = http
                     .request_option_chain_reference_price(instrument_id)
                     .await
-                    .context("failed to request option-chain reference price from OKX")
-                {
-                    Ok(price) => price,
-                    Err(e) => {
-                        log::error!(
-                            "Option-chain reference price request failed for {series_id}: {e:?}"
-                        );
-                        None
-                    }
-                };
+                    .with_context(|| {
+                        format!(
+                            "failed to request OKX option-chain reference price for {series_id}"
+                        )
+                    })?;
 
                 let response = DataResponse::OptionChainReferencePrice(
                     OptionChainReferencePriceResponse::new(

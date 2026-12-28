@@ -1446,6 +1446,20 @@ validate the parameter and select one convention for the slice. A chain that ope
 uses the client's default coverage of both conventions.
 :::
 
+### Option chain reference price
+
+For a [dynamic strike range](../concepts/options.md#bootstrap-and-rebalancing) with the default ATM source,
+the data engine requests a reference price when it finds an eligible cached option. The OKX data client
+looks up that option's forward price (`fwdPx`) in the
+[option summary](https://www.okx.com/docs-v5/en/#public-data-rest-api-get-option-market-data).
+The engine uses the price to select the initial strikes.
+
+- **No price.** If no row matches or the forward price is empty or non-positive, the request succeeds
+  without a price. The engine starts the live Greeks fallback immediately.
+- **Failed request.** If the lookup fails, the client emits `DataRequestFailed` with the original request
+  ID and reason. This includes a non-empty `fwdPx` that fails decimal parsing or a positive value that
+  cannot fit in a `Price`. A pending chain starts the live Greeks fallback 30 seconds after the request starts.
+
 ### Position Greeks
 
 OKX position payloads include position-level Black-Scholes Greeks (`delta_bs`, `gamma_bs`,

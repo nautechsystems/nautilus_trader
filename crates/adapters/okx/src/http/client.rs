@@ -3184,9 +3184,15 @@ impl OKXHttpClient {
 
     /// Requests the reference price for an OKX option-chain bootstrap.
     ///
+    /// Returns `Ok(None)` if no option matches or the forward price is empty or non-positive.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the HTTP request fails or the option symbol is invalid.
+    /// Returns an error if:
+    /// - The option symbol is invalid.
+    /// - The option summary request or response decoding fails.
+    /// - The matching option's non-empty `fwdPx` fails decimal parsing.
+    /// - The positive forward price exceeds the range of [`Price`].
     pub(crate) async fn request_option_chain_reference_price(
         &self,
         instrument_id: InstrumentId,
@@ -3209,16 +3215,19 @@ impl OKXHttpClient {
                 continue;
             }
 
-            let decimal = match Decimal::from_str(&summary.fwd_px) {
-                Ok(decimal) if decimal > Decimal::ZERO => decimal,
-                Ok(_) => return Ok(None),
-                Err(e) => {
-                    log::warn!("Invalid OKX option-chain reference price for {instrument_id}: {e}");
-                    return Ok(None);
-                }
-            };
+            if summary.fwd_px.is_empty() {
+                return Ok(None);
+            }
 
-            return Price::from_decimal(decimal).map(Some).map_err(Into::into);
+            let invalid_price = || format!("invalid fwdPx for {instrument_id}");
+            let decimal = Decimal::from_str(&summary.fwd_px).with_context(invalid_price)?;
+            if decimal <= Decimal::ZERO {
+                return Ok(None);
+            }
+
+            return Price::from_decimal(decimal)
+                .map(Some)
+                .with_context(invalid_price);
         }
 
         Ok(None)

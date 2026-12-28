@@ -43,9 +43,8 @@ use nautilus_common::{
     messages::{
         DataEvent, DataResponse,
         data::{
-            BookResponse, InstrumentResponse, InstrumentsResponse,
-            OptionChainReferencePriceResponse, RequestBars, RequestBookSnapshot,
-            RequestFundingRates, RequestInstrument, RequestInstruments,
+            BookResponse, InstrumentResponse, InstrumentsResponse, RequestBars,
+            RequestBookSnapshot, RequestFundingRates, RequestInstrument, RequestInstruments,
             RequestOptionChainReferencePrice, RequestTrades, SubscribeBookDepth, SubscribeQuotes,
             SubscribeTrades, UnsubscribeBookDepth, UnsubscribeQuotes, UnsubscribeTrades,
         },
@@ -56,7 +55,7 @@ use nautilus_core::{Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     data::{BarType, Data},
     enums::BookType,
-    identifiers::{InstrumentId, OptionSeriesId},
+    identifiers::{ClientId, InstrumentId, OptionSeriesId},
     instruments::{Instrument, InstrumentAny},
     types::{Price, Quantity},
 };
@@ -70,6 +69,7 @@ use nautilus_okx::{
 };
 use nautilus_testkit::events::collect_data_events_until_response;
 use rstest::rstest;
+use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 use ustr::Ustr;
 
@@ -77,14 +77,13 @@ use ustr::Ustr;
 struct TestServerState {
     instrument_queries: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
     option_summary_queries: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
-    option_summary_response: Arc<tokio::sync::Mutex<Option<Value>>>,
     rpi_book_queries: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
     spread_queries: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
     fail_spreads: bool,
     fail_instruments: bool,
-    fail_option_summary: bool,
     fail_rpi_book: bool,
     instrument_response: Option<Value>,
+    option_summary_response: Option<Value>,
     spread_response: Option<Value>,
 }
 
@@ -136,17 +135,10 @@ fn create_router(state: TestServerState) -> Router {
                 async move {
                     state.option_summary_queries.lock().await.push(params);
 
-                    if state.fail_option_summary {
-                        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    match state.option_summary_response {
+                        Some(response) => Json(response).into_response(),
+                        None => (StatusCode::INTERNAL_SERVER_ERROR, "unavailable").into_response(),
                     }
-
-                    let response = state
-                        .option_summary_response
-                        .lock()
-                        .await
-                        .clone()
-                        .unwrap_or_else(|| load_test_data("http_get_option_summary.json"));
-                    Json(response).into_response()
                 }
             }),
         )
@@ -407,22 +399,6 @@ fn book_response(events: &[DataEvent]) -> Option<&BookResponse> {
         DataEvent::Response(DataResponse::Book(response)) => Some(response),
         _ => None,
     })
-}
-
-fn option_chain_reference_price_response(
-    events: &[DataEvent],
-) -> &OptionChainReferencePriceResponse {
-    events
-        .iter()
-        .find_map(|event| match event {
-            DataEvent::Response(DataResponse::OptionChainReferencePrice(response)) => {
-                Some(response)
-            }
-            _ => None,
-        })
-        .unwrap_or_else(|| {
-            panic!("expected DataResponse::OptionChainReferencePrice, received {events:?}")
-        })
 }
 
 #[rstest]
@@ -776,86 +752,137 @@ async fn test_request_instrument_filter_completes_the_request(
 }
 
 #[rstest]
-#[case::valid("OPTION", "97000.125", false, Some("97000.125"))]
-#[case::zero("OPTION", "0", false, None)]
-#[case::negative("OPTION", "-1", false, None)]
-#[case::invalid("OPTION", "not_a_number", false, None)]
-#[case::non_option("SWAP", "97000.125", false, None)]
-#[case::http_failure("OPTION", "97000.125", true, None)]
+#[case::valid(
+    Some(option_summary("valid")),
+    Ok(Some(Price::from_decimal(dec!(48291.85018936337323)).unwrap())),
+)]
+#[case::exact(
+    Some(option_summary_with(1, "fwdPx", "97000.125")),
+    Ok(Some(Price::from("97000.125")))
+)]
+#[case::invalid_other_option(
+    Some(option_summary_with(0, "fwdPx", "not_a_number")),
+    Ok(Some(Price::from_decimal(dec!(48291.85018936337323)).unwrap())),
+)]
+#[case::empty(Some(option_summary("empty")), Ok(None))]
+#[case::unavailable(Some(option_summary_with(1, "fwdPx", "")), Ok(None))]
+#[case::zero(Some(option_summary_with(1, "fwdPx", "0")), Ok(None))]
+#[case::negative(Some(option_summary_with(1, "fwdPx", "-1")), Ok(None))]
+#[case::non_option(Some(option_summary_with(1, "instType", "SWAP")), Ok(None))]
+#[case::unmatched(
+    Some(option_summary_with(1, "instId", "BTC-USD-261231-45500-P")),
+    Ok(None)
+)]
+#[case::invalid(
+    Some(option_summary_with(1, "fwdPx", "not_a_number")),
+    Err("invalid fwdPx for BTC-USD-261230-45500-P.OKX: Invalid decimal: unknown character".to_string())
+)]
+#[case::whitespace(
+    Some(option_summary_with(1, "fwdPx", " ")),
+    Err("invalid fwdPx for BTC-USD-261230-45500-P.OKX: Invalid decimal: unknown character".to_string())
+)]
+#[case::overflow(
+    Some(option_summary_with(1, "fwdPx", "999999999999999999")),
+    Err(format!(
+        "invalid fwdPx for BTC-USD-261230-45500-P.OKX: {}",
+        Price::from_decimal(dec!(999999999999999999)).unwrap_err()
+    ))
+)]
+#[case::provider_error(
+    Some(option_summary("error")),
+    Err("OKX error 51000: Parameter expTime error".to_string())
+)]
+#[case::http_failure(
+    None,
+    Err("Temporary HTTP status code 500 Internal Server Error: unavailable".to_string())
+)]
 #[tokio::test]
 async fn test_option_chain_reference_price_response(
-    #[case] instrument_type: &str,
-    #[case] value: &str,
-    #[case] fail_option_summary: bool,
-    #[case] expected: Option<&str>,
+    #[case] option_summary_response: Option<Value>,
+    #[case] expected: Result<Option<Price>, String>,
 ) {
     let state = TestServerState {
-        fail_option_summary,
+        option_summary_response,
         ..Default::default()
     };
 
-    *state.option_summary_response.lock().await = Some(json!({
-        "code": "0",
-        "msg": "",
-        "data": [{
-            "instType": instrument_type,
-            "instId": "BTC-USD-241217-92000-C",
-            "uly": "BTC-USD",
-            "bidVol": "0.45",
-            "askVol": "0.46",
-            "markVol": "0.455",
-            "fwdPx": value,
-            "ts": "1734166000000"
-        }]
-    }));
     let addr = start_test_server(state.clone()).await;
-    let (client, mut rx) = create_test_data_client(addr, false);
-    let series_id = OptionSeriesId::new_derived(
-        *OKX_VENUE,
-        Ustr::from("BTC"),
-        Ustr::from("USD"),
-        UnixNanos::from(1_734_393_600_000_000_000),
-    );
-    let instrument_id = InstrumentId::from("BTC-USD-241217-92000-C.OKX");
-    let params = Params::new([("test-case".to_string(), json!(instrument_type))].into());
+    let (mut client, mut rx) = create_test_data_client(addr, false);
+    let series_id =
+        OptionSeriesId::from_expiry("OKX", "BTC", "USD", "2026-12-30T08:00:00Z", None).unwrap();
+    let instrument_id = InstrumentId::from("BTC-USD-261230-45500-P.OKX");
+    let client_id = ClientId::new("OKX-OPTIONS");
+    let params = Params::new([("test-case".to_string(), json!("reference-price"))].into());
+    let request_id = UUID4::new();
 
     let request = RequestOptionChainReferencePrice::new(
         series_id,
         instrument_id,
-        Some(*OKX_CLIENT_ID),
-        UUID4::new(),
+        Some(client_id),
+        request_id,
         UnixNanos::from(42),
         Some(params.clone()),
     );
 
-    let request_id = request.request_id;
     let clock = get_atomic_clock_realtime();
     let before_ns = clock.get_time_ns();
 
     client
         .request_option_chain_reference_price(request)
-        .expect("request option-chain reference price");
-    let events =
-        collect_data_events_until_response(&mut rx, request_id, Duration::from_secs(5)).await;
+        .unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("option-chain reference price request was never completed")
+        .expect("data event channel closed");
     let after_ns = clock.get_time_ns();
-    let response = option_chain_reference_price_response(&events);
-    let queries = state.option_summary_queries.lock().await;
+    client.disconnect().await.unwrap();
 
-    assert_eq!(response.correlation_id, request_id);
-    assert_eq!(response.client_id, *OKX_CLIENT_ID);
-    assert_eq!(response.series_id, series_id);
-    assert_eq!(response.price, expected.map(Price::from));
-    assert!(response.ts_init >= before_ns && response.ts_init <= after_ns);
-    assert_eq!(response.params, Some(params));
-    assert_eq!(queries.len(), 1);
+    match (expected, event) {
+        (Ok(price), DataEvent::Response(DataResponse::OptionChainReferencePrice(response))) => {
+            assert_eq!(response.correlation_id, request_id);
+            assert_eq!(response.client_id, client_id);
+            assert_eq!(response.series_id, series_id);
+            assert_eq!(response.price, price);
+            assert_eq!(
+                response.price.map(|p| p.precision),
+                price.map(|p| p.precision)
+            );
+            assert!((before_ns..=after_ns).contains(&response.ts_init));
+            assert_eq!(response.params, Some(params));
+        }
+        (Err(reason), DataEvent::RequestFailed(failure)) => {
+            assert_eq!(failure.request_id, request_id);
+            assert!(failure.response.is_none());
+            let expected = format!(
+                "failed to request OKX option-chain reference price for {series_id}: {reason}"
+            );
+            assert_eq!(failure.reason, expected);
+        }
+        (expected, event) => panic!("expected {expected:?}, received {event:?}"),
+    }
+
     assert_eq!(
-        queries[0].get("instFamily").map(String::as_str),
-        Some("BTC-USD")
+        rx.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
     );
+    let queries = state.option_summary_queries.lock().await;
     assert_eq!(
-        queries[0].get("expTime").map(String::as_str),
-        Some("241217")
+        *queries,
+        [HashMap::from([
+            ("instFamily".to_string(), "BTC-USD".to_string()),
+            ("expTime".to_string(), "261230".to_string()),
+        ])]
     );
+}
+
+fn option_summary(name: &str) -> Value {
+    load_test_data("option_summary_responses.json")[name].take()
+}
+
+fn option_summary_with(row: usize, field: &str, value: &str) -> Value {
+    let mut response = option_summary("valid");
+    response["data"][row][field] = json!(value);
+    response
 }
 
 #[rstest]
