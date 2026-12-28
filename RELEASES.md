@@ -5,6 +5,7 @@ Released on TBD (UTC).
 ### Enhancements
 
 - Added `DataActor` streaming data subscriptions and unsubscriptions without a native core
+- Added support for `Strategy` order, position, query, portfolio, and market exit calls without a native core
 - Added `StrategyConfig.cancel_algo_orders_on_start` to request cancellation of algorithm orders on start
 - Added support for Binance Global Spot order book snapshots up to 7,500 levels per side
 
