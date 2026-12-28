@@ -18,14 +18,19 @@
 //! Each account summary snapshot can also drain one `reqAccountUpdates` dump. If TWS leaves
 //! the dump open, the adapter cancels it at the request timeout, logs the failure, and still
 //! uses the summary. Each later snapshot can start a fresh dump with its own timeout.
+//!
+//! Without a configured base currency, the balances of the account state are the cash of IB's
+//! ledger in each currency, which `reqAccountUpdatesMulti` serves beside the account summary.
+//! The summary still supplies the free balance of the base currency, the margins, and `info`.
 
 use std::{sync::Arc, time::Duration};
 
 use anyhow::Context;
 use ibapi::{
     accounts::{
-        AccountGroup, AccountId as IbAccountId, AccountSummary, AccountSummarySnapshot,
-        AccountSummarySnapshots, AccountSummaryTags, AccountUpdate, AccountValue,
+        AccountGroup, AccountId as IbAccountId, AccountMultiValue, AccountSummary,
+        AccountSummarySnapshot, AccountSummarySnapshots, AccountSummaryTags, AccountUpdate,
+        AccountUpdateMulti, AccountValue, LedgerOnly,
     },
     client::Client,
     contracts::Contract,
@@ -38,15 +43,21 @@ use nautilus_common::live::get_runtime;
 use nautilus_core::Params;
 use nautilus_live::task::TaskGroup;
 use nautilus_model::{
+    enums::CurrencyType,
+    events::account::state::{
+        BALANCES_ACCRUED_INFO_KEY, BALANCES_ARE_CASH_INFO_KEY, BALANCES_ARE_EQUITY_INFO_KEY,
+        BALANCES_SNAPSHOT_COMPLETE_INFO_KEY,
+    },
     identifiers::AccountId,
     types::{AccountBalance, Currency, MarginBalance, Money},
 };
+use parking_lot::Mutex;
 use rust_decimal::Decimal;
 use ustr::Ustr;
 
 use crate::common::{
     consts::CONNECTIVITY_RESTORED_DATA_LOST_CODE,
-    resubscribing::{data_lost, resubscribing},
+    resubscribing::{cancel_recovery_subscription, data_lost, resubscribing},
 };
 
 /// Derives the raw IB account code sent to TWS from the configured `account_id`.
@@ -69,6 +80,9 @@ pub(crate) fn ib_account_code(configured: Option<&str>, account_id: AccountId) -
 
 // Rows of one IB refresh batch arrive within milliseconds of each other.
 const ACCOUNT_SUMMARY_QUIET: Duration = Duration::from_secs(1);
+
+// Ledger rows that change within this window of the first one go into one account state
+const ACCOUNT_LEDGER_WINDOW: Duration = Duration::from_secs(1);
 
 // Ceiling of the delay between reopens after a reopen is lost to another connection loss. It
 // equals the ceiling of ibapi's transport reconnect delay, which the reopens followed in the
@@ -95,6 +109,114 @@ struct AccountSummaryAccumulator {
     balances: Vec<AccountSummaryBalance>,
     margins: Vec<MarginBalance>,
     info: IndexMap<String, serde_json::Value>,
+}
+
+// Amounts of one account's ledger in each currency
+#[derive(Clone, Default)]
+struct AccountLedger {
+    cash: IndexMap<Currency, Decimal>,
+    accrued_interest: IndexMap<Currency, Decimal>,
+    accrued_dividends: IndexMap<Currency, Decimal>,
+}
+
+impl AccountLedger {
+    // Returns `true` if the row changes an amount
+    fn merge(&mut self, ib_account: Ustr, value: &AccountMultiValue) -> bool {
+        // The `BASE` rows convert all currencies into the base currency
+        if value.account != ib_account.as_str() || value.currency == "BASE" {
+            return false;
+        }
+
+        let amounts = match value.base_key() {
+            "CashBalance" => &mut self.cash,
+            "AccruedCash" => &mut self.accrued_interest,
+            "NetDividend" => &mut self.accrued_dividends,
+            _ => return false,
+        };
+        let row = parse_currency(&value.currency)
+            .and_then(|currency| Ok((currency, parse_balance_decimal(&value.value)?)));
+
+        match row {
+            Ok((currency, amount)) => amounts.insert(currency, amount) != Some(amount),
+            Err(e) => {
+                log::warn!("Failed to parse account ledger row {}: {e}", value.key);
+                false
+            }
+        }
+    }
+
+    // Returns the interest and dividends each currency has accrued and not yet received as cash
+    fn accrued(&self) -> IndexMap<Currency, Decimal> {
+        let mut accrued = self.accrued_interest.clone();
+        for (&currency, &amount) in &self.accrued_dividends {
+            *accrued.entry(currency).or_default() += amount;
+        }
+        accrued.retain(|_, amount| !amount.is_zero());
+        accrued
+    }
+}
+
+// Marks a summary whose balance total is `NetLiquidation`, which holds every holding
+fn equity_snapshot((balances, margins, info): AccountSnapshot) -> AccountSnapshot {
+    let info = info.map(|info| {
+        let mut info = (*info).clone();
+
+        // Without the tag, the total is another amount of the summary
+        if info.contains_key(AccountSummaryTags::NET_LIQUIDATION) {
+            info.insert(BALANCES_ARE_EQUITY_INFO_KEY.to_string(), true.into());
+        }
+        Params::new(info)
+    });
+    (balances, margins, info)
+}
+
+// Returns `summary` with the cash of `ledger` as its balances
+fn cash_snapshot(
+    summary: &AccountSnapshot,
+    ledger: &AccountLedger,
+) -> anyhow::Result<AccountSnapshot> {
+    let (summary_balances, margins, info) = summary;
+    anyhow::ensure!(
+        !ledger.cash.is_empty(),
+        "IB account ledger has no cash balance"
+    );
+
+    let mut balances = ledger
+        .cash
+        .iter()
+        .map(|(&currency, &cash)| {
+            // The summary reports the account's base currency, where IB's available funds are
+            // free to use whatever the cash is
+            let free = summary_balances
+                .iter()
+                .find(|balance| balance.currency == currency)
+                .map_or_else(
+                    || cash.max(Decimal::ZERO),
+                    |balance| balance.free.as_decimal(),
+                );
+            AccountBalance::from_total_and_free(cash, free, currency)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    balances.sort_by(|a, b| a.currency.code.as_str().cmp(b.currency.code.as_str()));
+
+    let mut info: IndexMap<String, serde_json::Value> =
+        info.as_deref().cloned().unwrap_or_default();
+    info.insert(BALANCES_SNAPSHOT_COMPLETE_INFO_KEY.to_string(), true.into());
+    info.insert(BALANCES_ARE_CASH_INFO_KEY.to_string(), true.into());
+
+    let accrued = ledger.accrued();
+    if !accrued.is_empty() {
+        info.insert(
+            BALANCES_ACCRUED_INFO_KEY.to_string(),
+            accrued
+                .iter()
+                .map(|(currency, amount)| (currency.code.to_string(), amount.to_string().into()))
+                .collect::<serde_json::Map<_, _>>()
+                .into(),
+        );
+    }
+
+    Ok((balances, margins.clone(), Some(Params::new(info))))
 }
 
 fn account_summary_group() -> AccountGroup {
@@ -130,6 +252,108 @@ pub async fn subscribe_account_summary(
         .context("IB account summary ended before its first snapshot")??;
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     account_snapshot(client, ib_account, &snapshot, remaining).await
+}
+
+/// Reads one account state, with the balances [`stream_account_state`] publishes.
+///
+/// # Errors
+///
+/// Returns an error if the account summary fails, or, without a `base_currency`, if the account
+/// ledger fails or has no cash balance.
+pub async fn subscribe_account_state(
+    client: &Arc<Client>,
+    ib_account: Ustr,
+    base_currency: Option<Currency>,
+    timeout: Duration,
+) -> anyhow::Result<AccountSnapshot> {
+    if base_currency.is_some() {
+        return subscribe_account_summary(client, ib_account, timeout)
+            .await
+            .map(equity_snapshot);
+    }
+
+    // Both run to their end, so a failed ledger read does not drop the summary before its cancel
+    let (summary, ledger) = tokio::join!(
+        subscribe_account_summary(client, ib_account, timeout),
+        read_account_ledger(client, ib_account, timeout),
+    );
+    cash_snapshot(&summary?, &ledger?)
+}
+
+/// Streams the account state: delivers the first one, then one per change.
+///
+/// Without a `base_currency`, the balances are the cash IB holds in each currency, so a state needs
+/// both the account summary and the account ledger. With one, the states are those of
+/// [`stream_account_summary`].
+///
+/// # Errors
+///
+/// Returns an error if a subscription fails, or if its first data does not arrive within
+/// `timeout`, in which case the subscription stays open.
+pub async fn stream_account_state<F>(
+    client: &Arc<Client>,
+    ib_account: Ustr,
+    base_currency: Option<Currency>,
+    timeout: Duration,
+    session_tasks: &TaskGroup,
+    on_snapshot: F,
+) -> anyhow::Result<()>
+where
+    F: Fn(AccountSnapshot) + Send + 'static,
+{
+    if base_currency.is_some() {
+        return stream_account_summary(
+            client,
+            ib_account,
+            timeout,
+            session_tasks,
+            move |summary| {
+                on_snapshot(equity_snapshot(summary));
+            },
+        )
+        .await;
+    }
+
+    let summaries = Arc::new(Mutex::new(CashAccountState {
+        summary: None,
+        ledger: None,
+        on_snapshot,
+    }));
+    let ledgers = Arc::clone(&summaries);
+
+    let (summary, ledger) = tokio::join!(
+        stream_account_summary(client, ib_account, timeout, session_tasks, move |summary| {
+            let mut state = summaries.lock();
+            state.summary = Some(summary);
+            state.publish();
+        },),
+        stream_account_ledger(client, ib_account, timeout, session_tasks, move |ledger| {
+            let mut state = ledgers.lock();
+            state.ledger = ledger;
+            state.publish();
+        }),
+    );
+    summary.and(ledger)
+}
+
+// The latest summary and ledger, which together make an account state
+struct CashAccountState<F> {
+    summary: Option<AccountSnapshot>,
+    ledger: Option<AccountLedger>,
+    on_snapshot: F,
+}
+
+impl<F: Fn(AccountSnapshot)> CashAccountState<F> {
+    fn publish(&self) {
+        let (Some(summary), Some(ledger)) = (&self.summary, &self.ledger) else {
+            return;
+        };
+
+        match cash_snapshot(summary, ledger) {
+            Ok(snapshot) => (self.on_snapshot)(snapshot),
+            Err(e) => log::warn!("Failed to build account snapshot: {e}"),
+        }
+    }
 }
 
 /// Subscribe to account summary, deliver the first snapshot, and keep the subscription open.
@@ -357,7 +581,7 @@ impl AccountSummaryStream {
             }
 
             if let Some(delay) = self.reopen_delays.as_mut().map(next_reopen_delay)
-                && let Err(e) = self.wait_reopen_delay(delay).await
+                && let Err(e) = wait_reopen_delay(&mut self.notices, delay).await
             {
                 return e;
             }
@@ -399,19 +623,22 @@ impl AccountSummaryStream {
             Err(_) => Err(ibapi::Error::Shutdown),
         }
     }
+}
 
-    // The client closes its notice stream when it shuts down, which ends the delay
-    async fn wait_reopen_delay(&mut self, delay: Duration) -> Result<(), ibapi::Error> {
-        let delay = tokio::time::sleep(delay);
-        tokio::pin!(delay);
+// The client closes its notice stream when it shuts down, which ends the delay
+async fn wait_reopen_delay(
+    notices: &mut NoticeStream,
+    delay: Duration,
+) -> Result<(), ibapi::Error> {
+    let delay = tokio::time::sleep(delay);
+    tokio::pin!(delay);
 
-        loop {
-            tokio::select! {
-                () = &mut delay => return Ok(()),
-                event = self.notices.next() => {
-                    if event.is_none() {
-                        return Err(ibapi::Error::Shutdown);
-                    }
+    loop {
+        tokio::select! {
+            () = &mut delay => return Ok(()),
+            event = notices.next() => {
+                if event.is_none() {
+                    return Err(ibapi::Error::Shutdown);
                 }
             }
         }
@@ -733,6 +960,205 @@ fn finalize_account_summary_balances(
     Ok(balances)
 }
 
+// Reads the account ledger up to IB's end marker. Dropping the subscription sends the cancel
+async fn read_account_ledger(
+    client: &Arc<Client>,
+    ib_account: Ustr,
+    timeout: Duration,
+) -> anyhow::Result<AccountLedger> {
+    let account = IbAccountId(ib_account.to_string());
+    let read = async {
+        let mut subscription = client
+            .account_updates_multi(LedgerOnly::Yes)
+            .account(&account)
+            .subscribe()
+            .await
+            .context("Failed to subscribe to the account ledger")?;
+        let mut ledger = AccountLedger::default();
+
+        while let Some(result) = subscription.next().await {
+            match result? {
+                SubscriptionItem::Data(AccountUpdateMulti::AccountMultiValue(value)) => {
+                    ledger.merge(ib_account, &value);
+                }
+                SubscriptionItem::Data(AccountUpdateMulti::End) => {
+                    return Ok::<_, anyhow::Error>(ledger);
+                }
+                SubscriptionItem::Notice(notice) => {
+                    log::warn!("IB notice on the account ledger: {notice}");
+                }
+                SubscriptionItem::Gap(gap) => return Err(ibapi::Error::Gap(gap).into()),
+            }
+        }
+        Err(ibapi::Error::UnexpectedEndOfStream.into())
+    };
+    within_request_timeout(read, "account ledger", timeout).await?
+}
+
+// Delivers the ledger once it is complete and after each change, and `None` once it is no longer
+// current. Returns when the first one arrives. After `timeout` it returns an error and leaves the
+// stream open
+async fn stream_account_ledger<F>(
+    client: &Arc<Client>,
+    ib_account: Ustr,
+    timeout: Duration,
+    session_tasks: &TaskGroup,
+    on_ledger: F,
+) -> anyhow::Result<()>
+where
+    F: Fn(Option<AccountLedger>) + Send + 'static,
+{
+    let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+    let client = Arc::clone(client);
+    let cancel = session_tasks.cancellation_token();
+
+    let future = async move {
+        tokio::select! {
+            () = cancel.cancelled() => {}
+            () = forward_account_ledger(&client, ib_account, timeout, first_tx, on_ledger) => {}
+        }
+    };
+    session_tasks
+        .spawn(future)
+        .context("Failed to register IB account ledger task")?;
+
+    tokio::time::timeout(timeout, first_rx)
+        .await
+        .map_err(|_| request_timeout_error("account ledger", timeout))?
+        .context("IB account ledger ended before its end marker")
+}
+
+// Reads the ledger request, which `resubscribing` sends again after a reconnect or a 1101. A
+// request that ends is sent again after the delay of the account summary. One that fell behind, as
+// rows may be lost, and one sent again which IB does not end within `timeout` are sent at once
+async fn forward_account_ledger<F>(
+    client: &Client,
+    ib_account: Ustr,
+    timeout: Duration,
+    first: tokio::sync::oneshot::Sender<()>,
+    on_ledger: F,
+) where
+    F: Fn(Option<AccountLedger>),
+{
+    let account = IbAccountId(ib_account.to_string());
+    // Ends the delay before a new request when the client shuts down
+    let mut notices = client.notice_stream();
+    let mut reopen_delays = (1, 2);
+    let mut first = Some(first);
+
+    loop {
+        let opened = Mutex::new(None);
+        let mut items = resubscribing(client, &opened, || {
+            client
+                .account_updates_multi(LedgerOnly::Yes)
+                .account(&account)
+                .subscribe()
+        });
+        let mut ledger = AccountLedger::default();
+        let mut complete = false;
+        let mut publish_at = None;
+        // When a request sent again must have ended. The caller bounds the wait for the first one
+        let request_deadline = || tokio::time::Instant::now() + timeout;
+        let mut end_by = first.is_none().then(request_deadline);
+
+        let at_once = loop {
+            // A ledger is published only when complete, and only an incomplete one has an end due
+            let next = match publish_at.or(end_by) {
+                Some(deadline) => tokio::time::timeout_at(deadline, items.next()).await,
+                None => Ok(items.next().await),
+            };
+            let Ok(item) = next else {
+                if !complete {
+                    log::warn!(
+                        "IB did not end the account ledger request within {timeout:?}; requesting it again"
+                    );
+                    break true;
+                }
+                on_ledger(Some(ledger.clone()));
+                publish_at = None;
+                continue;
+            };
+            let Some(item) = item else {
+                log::warn!("IB account ledger stream ended for account: {ib_account}");
+                break false;
+            };
+
+            match item {
+                Ok(SubscriptionItem::Data(AccountUpdateMulti::AccountMultiValue(value))) => {
+                    if ledger.merge(ib_account, &value) && complete {
+                        publish_at.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + ACCOUNT_LEDGER_WINDOW
+                        });
+                    }
+                }
+                Ok(SubscriptionItem::Data(AccountUpdateMulti::End)) => {
+                    complete = true;
+                    publish_at = None;
+                    end_by = None;
+                    reopen_delays = (1, 2);
+                    on_ledger(Some(ledger.clone()));
+
+                    if let Some(first) = first.take() {
+                        // The caller may have stopped waiting
+                        let _ = first.send(());
+                    }
+                }
+                // The request opened again sends the whole ledger, without the currencies now gone
+                Ok(SubscriptionItem::Gap(Gap::Reconnected)) => {
+                    ledger = AccountLedger::default();
+                    complete = false;
+                    publish_at = None;
+                    end_by = Some(request_deadline());
+                    on_ledger(None);
+                }
+                Ok(SubscriptionItem::Notice(notice))
+                    if notice.code == CONNECTIVITY_RESTORED_DATA_LOST_CODE =>
+                {
+                    ledger = AccountLedger::default();
+                    complete = false;
+                    publish_at = None;
+                    end_by = Some(request_deadline());
+                    on_ledger(None);
+                }
+                Ok(SubscriptionItem::Gap(gap @ Gap::Lagged { .. })) => {
+                    log::info!("IB account ledger fell behind ({gap}); requesting it again");
+                    break true;
+                }
+                Ok(SubscriptionItem::Notice(notice)) => {
+                    log::warn!("IB notice on the account ledger: {notice}");
+                }
+                Ok(SubscriptionItem::Gap(gap)) => {
+                    log::debug!("IB gap on the account ledger: {gap}");
+                }
+                Err(e) => {
+                    log::warn!("Error receiving the account ledger: {e}");
+                    break false;
+                }
+            }
+        };
+
+        on_ledger(None);
+        // TWS keeps a request open while a clone of its subscription lives
+        let replaced = opened.lock().take();
+        if let Some(subscription) = replaced {
+            cancel_recovery_subscription(subscription).await;
+        }
+        drop(items);
+
+        if client.wait_connected().await.is_err() {
+            break;
+        }
+
+        if !at_once {
+            let delay = next_reopen_delay(&mut reopen_delays);
+
+            if wait_reopen_delay(&mut notices, delay).await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
 /// Subscribe to PnL updates for the account.
 ///
 /// This spawns a background task to handle PnL updates.
@@ -886,7 +1312,14 @@ fn parse_balance_decimal(value: &str) -> anyhow::Result<Decimal> {
 
 fn parse_currency(currency: &str) -> anyhow::Result<Currency> {
     anyhow::ensure!(!currency.is_empty(), "Account summary currency was empty");
-    Ok(Currency::from(currency))
+    if let Some(currency) = Currency::try_from_str(currency) {
+        return Ok(currency);
+    }
+
+    // IB holds cash in currencies the registry does not list, such as AED
+    let unlisted = Currency::new_checked(currency, 2, 0, currency, CurrencyType::Fiat)?;
+    Currency::register(unlisted, false)?;
+    Ok(unlisted)
 }
 
 #[cfg(test)]
@@ -895,7 +1328,7 @@ mod tests {
 
     use ibapi::{
         Client, RateLimiter,
-        accounts::{AccountSummary, AccountSummarySnapshot, AccountValue},
+        accounts::{AccountMultiValue, AccountSummary, AccountSummarySnapshot, AccountValue},
         notices::NoticeEvent,
         subscriptions::Gap,
     };
@@ -903,24 +1336,33 @@ mod tests {
     use nautilus_core::Params;
     use nautilus_live::task::TaskGroup;
     use nautilus_model::{
+        enums::CurrencyType,
+        events::account::state::{
+            BALANCES_ACCRUED_INFO_KEY, BALANCES_ARE_CASH_INFO_KEY, BALANCES_ARE_EQUITY_INFO_KEY,
+            BALANCES_SNAPSHOT_COMPLETE_INFO_KEY,
+        },
         identifiers::AccountId,
         types::{AccountBalance, Currency, MarginBalance, Money},
     };
     use rstest::rstest;
     use rust_decimal::Decimal;
+    use rust_decimal_macros::dec;
     use ustr::Ustr;
 
     use super::{
-        AccountSummaryStream, AccountSummaryTags, accumulate_account_summary,
-        finalize_account_summary_balances, ib_account_code, is_notice_lag_refresh,
-        merge_account_summary_balance, merge_account_summary_margin,
+        AccountLedger, AccountSnapshot, AccountSummaryStream, AccountSummaryTags,
+        accumulate_account_summary, cash_snapshot, equity_snapshot,
+        finalize_account_summary_balances, forward_account_ledger, ib_account_code,
+        is_notice_lag_refresh, merge_account_summary_balance, merge_account_summary_margin,
         merge_account_updates_snapshot, merge_account_value, next_reopen_delay,
-        open_position_contracts, parse_currency, stream_account_summary,
-        subscribe_account_summary_snapshots, subscribe_pnl,
+        open_position_contracts, parse_currency, stream_account_ledger, stream_account_state,
+        stream_account_summary, subscribe_account_state, subscribe_account_summary_snapshots,
+        subscribe_pnl, wait_reopen_delay,
     };
     use crate::stubs::{
-        accept_fake_tws, error_frame, frame_message_id, proto_bytes_field, proto_frame,
-        proto_varint_field, proto_varint_value, read_ib_frame, serve_unanswering_venue,
+        accept_fake_tws, account_ledger_frames, account_ledger_row, error_frame, frame_message_id,
+        proto_bytes_field, proto_frame, proto_varint_field, proto_varint_value, read_ib_frame,
+        serve_unanswering_venue,
     };
 
     // Reads that TWS never ends fail at the request timeout instead of holding connect: the
@@ -1640,7 +2082,7 @@ mod tests {
 
         let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             tokio::join!(
-                stream.wait_reopen_delay(std::time::Duration::from_secs(3_600)),
+                wait_reopen_delay(&mut stream.notices, std::time::Duration::from_secs(3_600)),
                 client.disconnect()
             )
         })
@@ -2349,6 +2791,862 @@ mod tests {
                     serde_json::Value::from("1000.50")
                 ),
             ]
+        );
+    }
+
+    fn ledger_value(account: &str, key: &str, value: &str, currency: &str) -> AccountMultiValue {
+        AccountMultiValue {
+            account: account.to_string(),
+            key: key.to_string(),
+            value: value.to_string(),
+            currency: currency.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn account_ledger(rows: &[(&str, &str, &str)]) -> AccountLedger {
+        let mut ledger = AccountLedger::default();
+        for &(key, value, currency) in rows {
+            ledger.merge(
+                Ustr::from("DU123"),
+                &ledger_value("DU123", key, value, currency),
+            );
+        }
+        ledger
+    }
+
+    // A summary of a paper account with a USD base currency
+    fn usd_summary() -> AccountSnapshot {
+        (
+            vec![
+                AccountBalance::from_total_and_free(
+                    dec!(717572.60),
+                    dec!(689371.21),
+                    Currency::USD(),
+                )
+                .unwrap(),
+            ],
+            vec![MarginBalance::new(
+                Money::from("27984.64 USD"),
+                Money::from("22899.02 USD"),
+                None,
+            )],
+            Some(Params::new(IndexMap::from([(
+                "NetLiquidation".to_string(),
+                "717572.60".into(),
+            )]))),
+        )
+    }
+
+    fn balance(total: &str, locked: &str, free: &str) -> AccountBalance {
+        AccountBalance::new(Money::from(total), Money::from(locked), Money::from(free))
+    }
+
+    // The ledger rows of a paper account, with a dividend and a currency IB lists accrued interest
+    // for but no cash added
+    #[rstest]
+    fn test_account_balances_report_cash_per_currency() {
+        let mut ledger = account_ledger(&[
+            ("$LEDGER-CashBalance", "464217.0236", "USD"),
+            ("$LEDGER-CashBalance", "-194.72", "EUR"),
+            ("CashBalance", "-4061.332", "HKD"),
+            ("$LEDGER-CashBalance", "-88.796", "GBP"),
+            ("$LEDGER-CashBalance", "463377.5241", "BASE"),
+            ("$LEDGER-TotalCashBalance", "1.00", "CHF"),
+            ("$LEDGER-StockMarketValue", "253976.08", "USD"),
+            ("$LEDGER-AccruedCash", "216.75", "USD"),
+            ("$LEDGER-AccruedCash", "0.00", "EUR"),
+            ("$LEDGER-AccruedCash", "-7.80", "HKD"),
+            ("$LEDGER-AccruedCash", "1.25", "CHF"),
+            ("$LEDGER-AccruedCash", "215.75", "BASE"),
+            ("$LEDGER-NetDividend", "0.00", "USD"),
+            ("$LEDGER-NetDividend", "12.50", "GBP"),
+        ]);
+        let other_account = ledger.merge(
+            Ustr::from("DU123"),
+            &ledger_value("DU456", "CashBalance", "1.00", "NOK"),
+        );
+        let summary = usd_summary();
+
+        let (balances, margins, info) = cash_snapshot(&summary, &ledger).unwrap();
+
+        assert!(!other_account);
+        assert_eq!(
+            balances,
+            vec![
+                balance("-194.72 EUR", "-194.72 EUR", "0 EUR"),
+                balance("-88.80 GBP", "-88.80 GBP", "0 GBP"),
+                balance("-4061.33 HKD", "-4061.33 HKD", "0 HKD"),
+                balance("464217.02 USD", "0 USD", "464217.02 USD"),
+            ]
+        );
+        assert_eq!(margins, summary.1);
+        let info = info.unwrap();
+        assert_eq!(info.get_str("NetLiquidation"), Some("717572.60"));
+        assert_eq!(
+            info.get_bool(BALANCES_SNAPSHOT_COMPLETE_INFO_KEY),
+            Some(true)
+        );
+        assert_eq!(info.get_bool(BALANCES_ARE_CASH_INFO_KEY), Some(true));
+        assert_eq!(
+            info.get(BALANCES_ACCRUED_INFO_KEY),
+            Some(&serde_json::json!({
+                "CHF": "1.25",
+                "GBP": "12.50",
+                "HKD": "-7.80",
+                "USD": "216.75",
+            }))
+        );
+    }
+
+    #[rstest]
+    #[case::base_negative("USD", "-500", balance("-500 USD", "-1500 USD", "1000 USD"))]
+    #[case::base_above_available("USD", "5000", balance("5000 USD", "4000 USD", "1000 USD"))]
+    #[case::other_positive("EUR", "300", balance("300 EUR", "0 EUR", "300 EUR"))]
+    #[case::other_negative("EUR", "-300", balance("-300 EUR", "-300 EUR", "0 EUR"))]
+    fn test_account_free_balance_follows_the_base_currency(
+        #[case] currency: &str,
+        #[case] cash: &str,
+        #[case] expected: AccountBalance,
+    ) {
+        let summary = (
+            vec![
+                AccountBalance::from_total_and_free(dec!(10000), dec!(1000), Currency::USD())
+                    .unwrap(),
+            ],
+            Vec::new(),
+            None,
+        );
+        let ledger = account_ledger(&[("CashBalance", cash, currency)]);
+
+        let (balances, _, info) = cash_snapshot(&summary, &ledger).unwrap();
+
+        assert_eq!(balances, vec![expected]);
+        assert_eq!(info.unwrap().get(BALANCES_ACCRUED_INFO_KEY), None);
+    }
+
+    #[rstest]
+    fn test_account_state_needs_a_cash_balance() {
+        let ledger = account_ledger(&[("AccruedCash", "1.25", "USD")]);
+
+        let error = cash_snapshot(&usd_summary(), &ledger).unwrap_err();
+
+        assert_eq!(error.to_string(), "IB account ledger has no cash balance");
+    }
+
+    #[rstest]
+    fn test_account_ledger_registers_unlisted_currency() {
+        let ledger = account_ledger(&[("CashBalance", "10.50", "AED")]);
+
+        let aed = Currency::try_from_str("AED").unwrap();
+        assert_eq!((aed.precision, aed.currency_type), (2, CurrencyType::Fiat));
+        assert_eq!(ledger.cash, IndexMap::from([(aed, dec!(10.50))]));
+    }
+
+    // Returns the ID of the next account ledger request
+    async fn read_ledger_request(socket: &mut tokio::net::TcpStream) -> i32 {
+        loop {
+            let frame = read_ib_frame(socket).await.unwrap();
+
+            if frame_message_id(&frame) == 276 {
+                return proto_varint_value(&frame[5..]);
+            }
+        }
+    }
+
+    // The ledger is delivered whole: at IB's end marker, then once per batch of changed rows.
+    // After a 1101 the request sent again replaces it, without the currency that is gone
+    #[rstest]
+    #[tokio::test]
+    async fn test_account_ledger_stream_delivers_whole_ledgers() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (update_tx, update_rx) = tokio::sync::oneshot::channel::<()>();
+        let (lose_tx, lose_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let mut socket = accept_fake_tws(&listener).await;
+            let request_id = read_ledger_request(&mut socket).await;
+            let rows = [("CashBalance", "100", "USD"), ("CashBalance", "-5", "HKD")];
+
+            for frame in account_ledger_frames(request_id, "DU123", &rows) {
+                socket.write_all(&frame).await.unwrap();
+            }
+            update_rx.await.unwrap();
+            let changes: Vec<u8> = [("CashBalance", "200", "USD"), ("CashBalance", "-6", "HKD")]
+                .into_iter()
+                .flat_map(|row| account_ledger_row(request_id, "DU123", row))
+                .collect();
+            socket.write_all(&changes).await.unwrap();
+            lose_rx.await.unwrap();
+            socket
+                .write_all(&error_frame(
+                    -1,
+                    1101,
+                    "Connectivity between IB and TWS has been restored- data lost.",
+                ))
+                .await
+                .unwrap();
+            let request_id = read_ledger_request(&mut socket).await;
+
+            for frame in
+                account_ledger_frames(request_id, "DU123", &[("CashBalance", "300", "USD")])
+            {
+                socket.write_all(&frame).await.unwrap();
+            }
+
+            while read_ib_frame(&mut socket).await.is_some() {}
+        });
+
+        let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+        let tasks = TaskGroup::new();
+        let (ledger_tx, mut ledgers) = tokio::sync::mpsc::unbounded_channel();
+        let timeout = std::time::Duration::from_secs(10);
+        stream_account_ledger(
+            &client,
+            Ustr::from("DU123"),
+            timeout,
+            &tasks,
+            move |ledger| {
+                ledger_tx.send(ledger.map(|ledger| ledger.cash)).unwrap();
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut next = async || {
+            tokio::time::timeout(timeout, ledgers.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let first = next().await;
+        update_tx.send(()).unwrap();
+        let updated = next().await;
+        lose_tx.send(()).unwrap();
+        let lost = next().await;
+        let restored = next().await;
+        tasks.cancellation_token().cancel();
+        client.disconnect().await;
+        server.await.unwrap();
+
+        let usd = Currency::USD();
+        let hkd = Currency::HKD();
+        assert_eq!(
+            first,
+            Some(IndexMap::from([(usd, dec!(100)), (hkd, dec!(-5))]))
+        );
+        assert_eq!(
+            updated,
+            Some(IndexMap::from([(usd, dec!(200)), (hkd, dec!(-6))]))
+        );
+        assert_eq!(lost, None);
+        assert_eq!(restored, Some(IndexMap::from([(usd, dec!(300))])));
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum LedgerFault {
+        Error,
+        Decode,
+        NoticeLag,
+        RowLag,
+    }
+
+    // The frames that end or gap the ledger request `request_id`
+    fn ledger_fault_frames(fault: LedgerFault, request_id: i32) -> Vec<u8> {
+        // More than ibapi's capacity of 1024 for the notice fan-out and for a subscription
+        const FRAMES: usize = 1_100;
+
+        match fault {
+            LedgerFault::Error => error_frame(request_id, 322, "Error processing request"),
+            LedgerFault::Decode => {
+                // A key that is not UTF-8
+                let mut row = Vec::new();
+                proto_varint_field(&mut row, 1, request_id as u64);
+                proto_bytes_field(&mut row, 4, &[0xff, 0xfe]);
+                proto_frame(273, &row)
+            }
+            LedgerFault::NoticeLag => {
+                error_frame(-1, 2104, "Market data farm connection is OK").repeat(FRAMES)
+            }
+            LedgerFault::RowLag => {
+                account_ledger_row(request_id, "DU123", ("CashBalance", "1", "CHF")).repeat(FRAMES)
+            }
+        }
+    }
+
+    // A ledger that ends or drops rows is requested again, and replaces the one before it, without
+    // the currency that is gone
+    #[rstest]
+    #[case::error(LedgerFault::Error)]
+    #[case::decode(LedgerFault::Decode)]
+    #[case::notice_lag(LedgerFault::NoticeLag)]
+    #[case::row_lag(LedgerFault::RowLag)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_account_ledger_stream_requests_the_ledger_again(#[case] fault: LedgerFault) {
+        use tokio::io::AsyncWriteExt;
+
+        const MARKER: &str = "Test fault sent";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (fault_tx, fault_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let mut socket = accept_fake_tws(&listener).await;
+            let request_id = read_ledger_request(&mut socket).await;
+            let rows = [("CashBalance", "100", "USD"), ("CashBalance", "-5", "HKD")];
+
+            for frame in account_ledger_frames(request_id, "DU123", &rows) {
+                socket.write_all(&frame).await.unwrap();
+            }
+            fault_rx.await.unwrap();
+            let fault = ledger_fault_frames(fault, request_id);
+            socket.write_all(&fault).await.unwrap();
+            socket
+                .write_all(&error_frame(-1, 2104, MARKER))
+                .await
+                .unwrap();
+            let request_id = read_ledger_request(&mut socket).await;
+
+            for frame in
+                account_ledger_frames(request_id, "DU123", &[("CashBalance", "300", "USD")])
+            {
+                socket.write_all(&frame).await.unwrap();
+            }
+
+            while read_ib_frame(&mut socket).await.is_some() {}
+        });
+
+        let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+        let mut notices = client.notice_stream();
+        let tasks = TaskGroup::new();
+        let (ledger_tx, mut ledgers) = tokio::sync::mpsc::unbounded_channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release = parking_lot::Mutex::new(Some(release_rx));
+        let timeout = std::time::Duration::from_secs(10);
+        // The first ledger is delivered before the call returns, and its callback blocks, so the
+        // fault goes out while the call is still running
+        let subscribed = stream_account_ledger(
+            &client,
+            Ustr::from("DU123"),
+            timeout,
+            &tasks,
+            move |ledger| {
+                ledger_tx.send(ledger.map(|ledger| ledger.cash)).unwrap();
+
+                // Holds the reader of the first ledger back until the fault has arrived, so a
+                // flood of frames leaves it behind
+                if let Some(release) = release.lock().take() {
+                    release.recv().unwrap();
+                }
+            },
+        );
+        let faulted = async {
+            let first = tokio::time::timeout(timeout, ledgers.recv()).await.unwrap();
+            fault_tx.send(()).unwrap();
+
+            while let Some(event) = notices.next().await {
+                if matches!(&event, NoticeEvent::Notice(notice) if notice.message == MARKER) {
+                    break;
+                }
+            }
+            release_tx.send(()).unwrap();
+            first
+        };
+        let (subscribed, first) = tokio::join!(subscribed, faulted);
+        subscribed.unwrap();
+
+        let mut next = async || {
+            tokio::time::timeout(timeout, ledgers.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let delivered = [first.unwrap(), next().await, next().await];
+        tasks.cancellation_token().cancel();
+        client.disconnect().await;
+        server.await.unwrap();
+
+        let usd = Currency::USD();
+        let hkd = Currency::HKD();
+        assert_eq!(
+            delivered,
+            [
+                Some(IndexMap::from([(usd, dec!(100)), (hkd, dec!(-5))])),
+                None,
+                Some(IndexMap::from([(usd, dec!(300))])),
+            ]
+        );
+    }
+
+    // The client closes its notice stream at shutdown, which ends the wait before the next request
+    #[tokio::test]
+    async fn test_account_ledger_stream_ends_at_shutdown_before_the_next_request() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut socket = accept_fake_tws(&listener).await;
+            let request_id = read_ledger_request(&mut socket).await;
+
+            for frame in
+                account_ledger_frames(request_id, "DU123", &[("CashBalance", "100", "USD")])
+            {
+                socket.write_all(&frame).await.unwrap();
+            }
+            socket
+                .write_all(&ledger_fault_frames(LedgerFault::Error, request_id))
+                .await
+                .unwrap();
+            let mut ledger_requests = 1;
+
+            while let Some(frame) = read_ib_frame(&mut socket).await {
+                ledger_requests += i32::from(frame_message_id(&frame) == 276);
+            }
+            ledger_requests
+        });
+
+        let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+        let tasks = TaskGroup::new();
+        let (ledger_tx, mut ledgers) = tokio::sync::mpsc::unbounded_channel();
+        let timeout = std::time::Duration::from_secs(10);
+        stream_account_ledger(
+            &client,
+            Ustr::from("DU123"),
+            timeout,
+            &tasks,
+            move |ledger| {
+                // The receiver is gone once the test has ended
+                let _ = ledger_tx.send(ledger.map(|ledger| ledger.cash));
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut next = async || tokio::time::timeout(timeout, ledgers.recv()).await.unwrap();
+        let first = next().await;
+        let invalidated = next().await;
+        client.disconnect().await;
+        // The task drops its callback, and so the sender, when it ends
+        let ended = next().await;
+        let ledger_requests = server.await.unwrap();
+
+        assert_eq!(
+            first,
+            Some(Some(IndexMap::from([(Currency::USD(), dec!(100))])))
+        );
+        assert_eq!(invalidated, Some(None));
+        assert_eq!(ended, None);
+        assert_eq!(ledger_requests, 1);
+    }
+
+    // A request sent again gets `timeout` to reach IB's end marker, whether the adapter or a 1101
+    // caused it, and is then sent once more. Shutdown ends that wait
+    #[tokio::test]
+    async fn test_account_ledger_stream_requests_an_unended_ledger_again() {
+        use std::time::Duration;
+
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            sync::mpsc,
+            time,
+        };
+
+        // ReqAccountUpdatesMulti and CancelAccountUpdatesMulti
+        const REQUEST: i32 = 276;
+        const CANCEL: i32 = 277;
+
+        // Keeps the runtime busy, so the paused clock only moves when the test advances it
+        async fn received<T>(receiver: &mut mpsc::UnboundedReceiver<T>) -> T {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+
+            loop {
+                if let Ok(item) = receiver.try_recv() {
+                    return item;
+                }
+                assert!(std::time::Instant::now() < deadline, "nothing arrived");
+                tokio::task::yield_now().await;
+            }
+        }
+        async fn assert_nothing_sent(frames: &mut mpsc::UnboundedReceiver<(i32, i32)>) {
+            let until = std::time::Instant::now() + Duration::from_millis(100);
+
+            while std::time::Instant::now() < until {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(frames.try_recv().ok(), None);
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (frame_tx, mut frames) = mpsc::unbounded_channel();
+        let (send_tx, mut send_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+
+        let server = tokio::spawn(async move {
+            let socket = accept_fake_tws(&listener).await;
+            let (mut reader, mut writer) = socket.into_split();
+
+            tokio::spawn(async move {
+                while let Some(bytes) = send_rx.recv().await {
+                    writer.write_all(&bytes).await.unwrap();
+                }
+            });
+
+            while let Ok(length) = reader.read_u32().await {
+                let mut frame = vec![0; length as usize];
+                reader.read_exact(&mut frame).await.unwrap();
+                let id = frame_message_id(&frame);
+
+                if id == REQUEST || id == CANCEL {
+                    frame_tx
+                        .send((id, proto_varint_value(&frame[5..])))
+                        .unwrap();
+                }
+            }
+        });
+
+        let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+        let (ledger_tx, mut ledgers) = mpsc::unbounded_channel();
+        let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+        let timeout = Duration::from_secs(10);
+        let ledger = |request_id, cash| {
+            account_ledger_frames(request_id, "DU123", &[("CashBalance", cash, "USD")]).concat()
+        };
+        // Runs on the test's runtime, whose clock the test controls
+        let forwarder = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move {
+                forward_account_ledger(
+                    &client,
+                    Ustr::from("DU123"),
+                    timeout,
+                    first_tx,
+                    move |ledger| {
+                        ledger_tx.send(ledger.map(|ledger| ledger.cash)).unwrap();
+                    },
+                )
+                .await;
+            }
+        });
+        let (_, first_id) = frames.recv().await.unwrap();
+        send_tx.send(ledger(first_id, "100")).unwrap();
+        first_rx.await.unwrap();
+
+        send_tx
+            .send(error_frame(first_id, 322, "Error processing request"))
+            .unwrap();
+        // The request that ended is sent again after its delay, and IB sends no end marker
+        let mut sent = vec![frames.recv().await.unwrap()];
+
+        while sent.last().unwrap().0 != REQUEST {
+            sent.push(frames.recv().await.unwrap());
+        }
+        let second_id = sent.last().unwrap().1;
+        time::pause();
+        send_tx
+            .send(account_ledger_row(
+                second_id,
+                "DU123",
+                ("CashBalance", "200", "USD"),
+            ))
+            .unwrap();
+        time::advance(timeout.saturating_sub(Duration::from_secs(1))).await;
+        assert_nothing_sent(&mut frames).await;
+        time::advance(Duration::from_secs(2)).await;
+        let cancel_second = received(&mut frames).await;
+        let (_, third_id) = received(&mut frames).await;
+        send_tx.send(ledger(third_id, "300")).unwrap();
+
+        let mut delivered = Vec::new();
+
+        while delivered.last() != Some(&Some(IndexMap::from([(Currency::USD(), dec!(300))]))) {
+            delivered.push(received(&mut ledgers).await);
+        }
+        // The end marker ends the wait
+        time::advance(timeout * 2).await;
+        assert_nothing_sent(&mut frames).await;
+
+        send_tx
+            .send(error_frame(
+                -1,
+                1101,
+                "Connectivity between IB and TWS has been restored- data lost.",
+            ))
+            .unwrap();
+        let cancel_third = received(&mut frames).await;
+        let (_, fourth_id) = received(&mut frames).await;
+        // The ledger is withheld, so the timeout of the request sent for the 1101 runs
+        assert_eq!(received(&mut ledgers).await, None);
+        time::advance(timeout + Duration::from_secs(1)).await;
+        let cancel_fourth = received(&mut frames).await;
+        let fifth = received(&mut frames).await;
+
+        time::resume();
+        client.disconnect().await;
+        // Well before the request's timeout
+        tokio::time::timeout(Duration::from_secs(5), forwarder)
+            .await
+            .unwrap()
+            .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(cancel_second, (CANCEL, second_id));
+        assert_eq!(cancel_third, (CANCEL, third_id));
+        assert_eq!(cancel_fourth, (CANCEL, fourth_id));
+        assert_eq!(fifth.0, REQUEST);
+        assert_eq!(
+            delivered,
+            [
+                Some(IndexMap::from([(Currency::USD(), dec!(100))])),
+                None,
+                None,
+                Some(IndexMap::from([(Currency::USD(), dec!(300))])),
+            ]
+        );
+    }
+
+    // While the ledger is requested again, a new summary must not publish the cash of the old one
+    #[tokio::test]
+    async fn test_account_state_waits_for_the_ledger_that_is_requested_again() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (fault_tx, fault_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let mut socket = accept_fake_tws(&listener).await;
+            let (mut summary_id, mut ledger_id, mut dumped) = (None, None, false);
+
+            while summary_id.is_none() || ledger_id.is_none() || !dumped {
+                let frame = read_ib_frame(&mut socket).await.unwrap();
+
+                match frame_message_id(&frame) {
+                    262 => {
+                        let request_id = proto_varint_value(&frame[5..]);
+                        let rows = [("NetLiquidation", "1000"), ("AvailableFunds", "50")];
+                        send_account_summary(&mut socket, request_id, &rows).await;
+                        summary_id = Some(request_id);
+                    }
+                    206 if frame.get(5) == Some(&1) => {
+                        socket.write_all(&proto_frame(254, &[])).await.unwrap();
+                        dumped = true;
+                    }
+                    276 => {
+                        let request_id = proto_varint_value(&frame[5..]);
+                        let rows = [("CashBalance", "100", "USD")];
+
+                        for frame in account_ledger_frames(request_id, "DU123", &rows) {
+                            socket.write_all(&frame).await.unwrap();
+                        }
+                        ledger_id = Some(request_id);
+                    }
+                    _ => {}
+                }
+            }
+            fault_rx.await.unwrap();
+            let fault = ledger_fault_frames(LedgerFault::Error, ledger_id.unwrap());
+            socket.write_all(&fault).await.unwrap();
+
+            // The cancel of the failed request shows that the ledger has seen the error
+            while frame_message_id(&read_ib_frame(&mut socket).await.unwrap()) != 277 {}
+            let mut request_id = None;
+
+            // The account updates dump of the second summary shows that the first was handled
+            for net_liquidation in ["2000", "3000"] {
+                let rows = [
+                    ("NetLiquidation", net_liquidation),
+                    ("AvailableFunds", "50"),
+                ];
+                send_account_summary(&mut socket, summary_id.unwrap(), &rows).await;
+
+                loop {
+                    let frame = read_ib_frame(&mut socket).await.unwrap();
+
+                    match frame_message_id(&frame) {
+                        276 => request_id = Some(proto_varint_value(&frame[5..])),
+                        206 if frame.get(5) == Some(&1) => break,
+                        _ => {}
+                    }
+                }
+                socket.write_all(&proto_frame(254, &[])).await.unwrap();
+            }
+
+            while let Some(frame) = read_ib_frame(&mut socket).await {
+                if frame_message_id(&frame) == 276 {
+                    request_id = Some(proto_varint_value(&frame[5..]));
+                }
+
+                if let Some(request_id) = request_id.take() {
+                    let rows = [("CashBalance", "300", "USD")];
+
+                    for frame in account_ledger_frames(request_id, "DU123", &rows) {
+                        socket.write_all(&frame).await.unwrap();
+                    }
+                }
+            }
+        });
+
+        let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+        let tasks = TaskGroup::new();
+        let (state_tx, mut states) = tokio::sync::mpsc::unbounded_channel();
+        let timeout = std::time::Duration::from_secs(10);
+        stream_account_state(
+            &client,
+            Ustr::from("DU123"),
+            None,
+            timeout,
+            &tasks,
+            move |(balances, _, _)| {
+                // The receiver is gone once the test has ended
+                let _ = state_tx.send(balances);
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut next = async || {
+            tokio::time::timeout(timeout, states.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let first = next().await;
+        fault_tx.send(()).unwrap();
+        let second = next().await;
+        tasks.cancellation_token().cancel();
+        client.disconnect().await;
+        server.await.unwrap();
+
+        assert_eq!(first, vec![balance("100 USD", "50 USD", "50 USD")]);
+        assert_eq!(second, vec![balance("300 USD", "250 USD", "50 USD")]);
+    }
+
+    // Answers the account summary, the account updates dump, and the account ledger until the
+    // client closes, and returns the message IDs it received
+    async fn serve_account_state(listener: tokio::net::TcpListener) -> Vec<i32> {
+        use tokio::io::AsyncWriteExt;
+
+        let mut socket = accept_fake_tws(&listener).await;
+        let mut requests = Vec::new();
+
+        while let Some(frame) = read_ib_frame(&mut socket).await {
+            let message_id = frame_message_id(&frame);
+            requests.push(message_id);
+
+            match message_id {
+                262 => {
+                    let request_id = proto_varint_value(&frame[5..]);
+                    let rows = [
+                        ("NetLiquidation", "717572.60"),
+                        ("AvailableFunds", "689371.21"),
+                    ];
+                    send_account_summary(&mut socket, request_id, &rows).await;
+                }
+                206 if frame.get(5) == Some(&1) => {
+                    socket.write_all(&proto_frame(254, &[])).await.unwrap();
+                }
+                276 => {
+                    let request_id = proto_varint_value(&frame[5..]);
+                    let rows = [
+                        ("CashBalance", "464217.0236", "USD"),
+                        ("CashBalance", "-194.72", "EUR"),
+                    ];
+
+                    for frame in account_ledger_frames(request_id, "DU123", &rows) {
+                        socket.write_all(&frame).await.unwrap();
+                    }
+                }
+                _ => {}
+            }
+        }
+        requests
+    }
+
+    #[rstest]
+    #[case::cash_per_currency(
+        None,
+        vec![
+            balance("-194.72 EUR", "-194.72 EUR", "0 EUR"),
+            balance("464217.02 USD", "0 USD", "464217.02 USD"),
+        ],
+        true
+    )]
+    #[case::base_currency(
+        Some(Currency::USD()),
+        vec![balance("717572.60 USD", "28201.39 USD", "689371.21 USD")],
+        false
+    )]
+    #[tokio::test]
+    async fn test_account_state_reads_the_ledger_without_a_base_currency(
+        #[case] base_currency: Option<Currency>,
+        #[case] expected: Vec<AccountBalance>,
+        #[case] reads_ledger: bool,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_account_state(listener));
+        let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+        let tasks = TaskGroup::new();
+        let (state_tx, mut states) = tokio::sync::mpsc::unbounded_channel();
+        let timeout = std::time::Duration::from_secs(10);
+
+        stream_account_state(
+            &client,
+            Ustr::from("DU123"),
+            base_currency,
+            timeout,
+            &tasks,
+            move |snapshot| state_tx.send(snapshot).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let streamed = tokio::time::timeout(timeout, states.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        tasks.cancellation_token().cancel();
+        let queried = subscribe_account_state(&client, Ustr::from("DU123"), base_currency, timeout)
+            .await
+            .unwrap();
+        client.disconnect().await;
+        let requests = server.await.unwrap();
+
+        for (balances, _, info) in [streamed, queried] {
+            let info = info.unwrap();
+            assert_eq!(balances, expected);
+            assert_eq!(
+                info.get_bool(BALANCES_ARE_CASH_INFO_KEY),
+                reads_ledger.then_some(true)
+            );
+            assert_eq!(
+                info.get_bool(BALANCES_ARE_EQUITY_INFO_KEY),
+                (!reads_ledger).then_some(true)
+            );
+        }
+        assert_eq!(requests.contains(&276), reads_ledger);
+    }
+
+    // A total taken from another tag is not the account's equity
+    #[rstest]
+    #[case::net_liquidation("NetLiquidation", Some(true))]
+    #[case::total_cash("TotalCashValue", None)]
+    fn test_equity_snapshot_marks_a_net_liquidation_total(
+        #[case] tag: &str,
+        #[case] expected: Option<bool>,
+    ) {
+        let info = Params::new(IndexMap::from([(tag.to_string(), "1000".into())]));
+
+        let (_, _, info) = equity_snapshot((vec![], vec![], Some(info)));
+
+        assert_eq!(
+            info.unwrap().get_bool(BALANCES_ARE_EQUITY_INFO_KEY),
+            expected
         );
     }
 }

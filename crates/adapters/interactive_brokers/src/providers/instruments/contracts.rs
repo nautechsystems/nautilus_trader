@@ -2104,8 +2104,16 @@ impl InteractiveBrokersInstrumentProvider {
         owner != instrument_id && self.instruments.contains_key(&owner)
     }
 
+    // Position reports leave out forex pairs, so an absent report does not mean a pair is flat
     pub(crate) fn has_position_report_coverage(&self, instrument_id: InstrumentId) -> bool {
-        self.conflicting_occ_listing_owner(instrument_id).is_none()
+        !self.has_conflicting_occ_listing_owner(instrument_id)
+            && self
+                .instrument_id_to_ib_contract(&instrument_id)
+                .is_none_or(|contract| contract.security_type != Some(SecurityType::ForexPair))
+    }
+
+    pub(crate) fn has_conflicting_occ_listing_owner(&self, instrument_id: InstrumentId) -> bool {
+        self.conflicting_occ_listing_owner(instrument_id).is_some()
     }
 
     pub(crate) fn conflicting_occ_execution_owner(

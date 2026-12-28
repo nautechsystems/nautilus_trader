@@ -107,8 +107,8 @@ pub(super) use ustr::Ustr;
 
 pub(super) use super::{
     account::{
-        AccountSnapshot, ib_account_code, open_position_contracts, stream_account_summary,
-        subscribe_account_summary,
+        AccountSnapshot, ib_account_code, open_position_contracts, stream_account_state,
+        subscribe_account_state,
     },
     fill_matcher::FillMatcher,
     order_meaning::{
@@ -2147,22 +2147,23 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
         log::debug!("Starting IB order update stream");
         self.start_order_updates_since(startup_outages).await?;
 
-        // Subscribe to account summary and keep it open so the account state follows the broker
-        // Wait for the initial account summary to load before proceeding
+        // Subscribe to the account state and keep it open so it follows the broker
+        // Wait for the initial account state to load before proceeding
         let account_id = self.core.account_id;
-        log::debug!("Subscribing to IB account summary for {account_id}");
+        log::debug!("Subscribing to IB account state for {account_id}");
 
         let send_account_state = self.account_state_sender();
 
-        stream_account_summary(
+        stream_account_state(
             &client,
             self.ib_account,
+            self.core.base_currency,
             Duration::from_secs(self.config.request_timeout),
             &self.session_tasks,
             send_account_state,
         )
         .await
-        .context("Failed to receive the initial IB account summary")?;
+        .context("Failed to receive the initial IB account state")?;
         self.await_account_registered().await?;
 
         log::debug!("Requesting IB open position contracts");
@@ -2481,6 +2482,7 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
 
         let client_clone = client.as_arc().clone();
         let ib_account = self.ib_account;
+        let base_currency = self.core.base_currency;
         let request_timeout_secs = self.config.request_timeout;
         let send_account_state = self.account_state_sender();
         let account_query_lock = Arc::clone(&self.account_query_lock);
@@ -2488,7 +2490,10 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
         let future = async move {
             let _turn = account_query_lock.lock().await;
             let timeout_dur = Duration::from_secs(request_timeout_secs);
-            match subscribe_account_summary(&client_clone, ib_account, timeout_dur).await {
+            let state =
+                subscribe_account_state(&client_clone, ib_account, base_currency, timeout_dur);
+
+            match state.await {
                 Ok(snapshot) => send_account_state(snapshot),
                 Err(e) => log::error!("Failed to query account state: {e}"),
             }

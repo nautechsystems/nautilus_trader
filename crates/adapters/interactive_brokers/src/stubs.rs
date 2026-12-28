@@ -319,6 +319,37 @@ pub(crate) fn error_frame(request_id: i32, code: i32, message: &str) -> Vec<u8> 
     proto_frame(204, &body)
 }
 
+// One row of an account ledger request for `account`, as its key, value, and currency
+pub(crate) fn account_ledger_row(
+    request_id: i32,
+    account: &str,
+    (key, value, currency): (&str, &str, &str),
+) -> Vec<u8> {
+    let mut row = Vec::new();
+    proto_varint_field(&mut row, 1, request_id as u64);
+    proto_bytes_field(&mut row, 2, account.as_bytes());
+    proto_bytes_field(&mut row, 4, key.as_bytes());
+    proto_bytes_field(&mut row, 5, value.as_bytes());
+    proto_bytes_field(&mut row, 6, currency.as_bytes());
+    proto_frame(273, &row)
+}
+
+// The rows of an account ledger request and its end marker
+pub(crate) fn account_ledger_frames(
+    request_id: i32,
+    account: &str,
+    rows: &[(&str, &str, &str)],
+) -> Vec<Vec<u8>> {
+    let mut frames: Vec<Vec<u8>> = rows
+        .iter()
+        .map(|&row| account_ledger_row(request_id, account, row))
+        .collect();
+    let mut end = Vec::new();
+    proto_varint_field(&mut end, 1, request_id as u64);
+    frames.push(proto_frame(274, &end));
+    frames
+}
+
 // Answers the handshake, then sends `notice`, if any, at the first request and nothing else, as
 // TWS does with requests sent during an internet outage
 pub(crate) async fn serve_unanswering_venue(

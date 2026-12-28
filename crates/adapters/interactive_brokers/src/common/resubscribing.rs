@@ -233,7 +233,7 @@ where
     }))
 }
 
-async fn cancel_recovery_subscription<T>(subscription: Subscription<T>)
+pub(crate) async fn cancel_recovery_subscription<T>(subscription: Subscription<T>)
 where
     T: Resubscribable + Send + Sync + 'static,
 {

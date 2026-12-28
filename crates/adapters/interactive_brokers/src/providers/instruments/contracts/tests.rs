@@ -3970,3 +3970,35 @@ fn test_startup_resolves_bag_from_spread_definition_in_nautilus_cache(
         Some(owner)
     );
 }
+
+#[rstest]
+#[case::forex(Some(SecurityType::ForexPair), false)]
+#[case::crypto(Some(SecurityType::Crypto), true)]
+#[case::stock(Some(SecurityType::Stock), true)]
+#[case::unknown_contract(None, true)]
+fn test_position_report_coverage_excludes_forex(
+    #[case] security_type: Option<SecurityType>,
+    #[case] expected: bool,
+) {
+    let provider = InteractiveBrokersInstrumentProvider::new(
+        InteractiveBrokersInstrumentProviderConfig::default(),
+    )
+    .unwrap();
+    let instrument_id = InstrumentId::from("EUR/USD.IDEALPRO");
+
+    if security_type.is_some() {
+        provider.insert_test_contract(
+            instrument_id,
+            Contract {
+                contract_id: 12_087_792,
+                security_type,
+                ..Default::default()
+            },
+        );
+    }
+
+    assert_eq!(
+        provider.has_position_report_coverage(instrument_id),
+        expected
+    );
+}

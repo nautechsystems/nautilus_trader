@@ -258,9 +258,9 @@ impl IbReportContext {
     ) -> anyhow::Result<InstrumentId> {
         if let Some(instrument_id) =
             order_reference(order_ref).and_then(|reference| self.order_instruments.get(&reference))
-            && self
+            && !self
                 .instrument_provider
-                .has_position_report_coverage(*instrument_id)
+                .has_conflicting_occ_listing_owner(*instrument_id)
             && self.instrument_provider.contract_identifies_instrument(
                 contract,
                 *instrument_id,
@@ -1071,6 +1071,12 @@ impl IbReportClient {
                             continue;
                         }
 
+                        // TWS's `CASH` rows are its virtual FX positions, which need not match the
+                        // account's cash or executions. The currencies held are account balances
+                        if position.contract.security_type == Some(SecurityType::ForexPair) {
+                            continue;
+                        }
+
                         // A position the provider cannot build has no instrument a strategy could
                         // hold, so it is omitted rather than failing the other positions. One whose
                         // lookup failed or timed out fails the report, as the engine would read its
@@ -1634,7 +1640,10 @@ fn contract_is_unsupported(error: &anyhow::Error) -> bool {
 mod tests {
     use nautilus_common::messages::{DataEvent, execution::GenerateOrderStatusReportBuilder};
     use nautilus_model::{
-        data::Data, enums::ContingencyType, instruments::stubs::equity_aapl, types::Money,
+        data::Data,
+        enums::ContingencyType,
+        instruments::stubs::{audusd_sim, equity_aapl},
+        types::Money,
     };
     use rstest::rstest;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2373,6 +2382,75 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![InstrumentId::from("AAPL.XNAS")]
         );
+        assert_eq!(details_requests, 1);
+    }
+
+    // The `CASH` row IB reports for a currency traded on IDEALPRO is no position, so its
+    // contract is not looked up either
+    #[rstest]
+    #[tokio::test]
+    async fn test_position_reports_skip_forex_rows() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let mut eur_usd = Vec::new();
+        proto_varint_field(&mut eur_usd, 1, 12_087_792);
+        proto_bytes_field(&mut eur_usd, 2, b"EUR");
+        proto_bytes_field(&mut eur_usd, 3, b"CASH");
+        proto_bytes_field(&mut eur_usd, 8, b"IDEALPRO");
+        proto_bytes_field(&mut eur_usd, 10, b"USD");
+        proto_bytes_field(&mut eur_usd, 11, b"EUR.USD");
+
+        let server = tokio::spawn(serve_listing_venue(
+            listener,
+            ListingReplies {
+                primary_exchange: Some("NASDAQ"),
+                positions: vec![eur_usd, smart_stock_contract()],
+                ..Default::default()
+            },
+            done_rx,
+        ));
+        let provider = Arc::new(
+            InteractiveBrokersInstrumentProvider::new(
+                InteractiveBrokersInstrumentProviderConfig::default(),
+            )
+            .unwrap(),
+        );
+        // Without the skip the row resolves to this pair and is reported
+        provider.insert_test_instrument(audusd_sim().into(), 12_087_792, 1);
+        let command = GeneratePositionStatusReportsBuilder::default()
+            .ts_init(UnixNanos::new(1))
+            .build()
+            .unwrap();
+
+        let (reports, details_requests) = tokio::time::timeout(Duration::from_secs(10), async {
+            let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+            let report_client = IbReportClient::new(
+                Arc::clone(&client),
+                IbReportContext::new(
+                    provider,
+                    AccountId::from("IB-DU123"),
+                    AHashMap::new(),
+                    AHashSet::new(),
+                ),
+                Ustr::from("DU123"),
+                Duration::from_secs(2),
+                true,
+            );
+            let reports = report_client
+                .generate_position_status_reports(&command)
+                .await
+                .unwrap();
+            client.disconnect().await;
+            done_tx.send(()).unwrap();
+            (reports, server.await.unwrap())
+        })
+        .await
+        .unwrap();
+
+        let observed: Vec<InstrumentId> =
+            reports.iter().map(|report| report.instrument_id).collect();
+        assert_eq!(observed, vec![InstrumentId::from("AAPL.XNAS")]);
         assert_eq!(details_requests, 1);
     }
 

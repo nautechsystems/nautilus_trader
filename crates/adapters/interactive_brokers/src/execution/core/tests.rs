@@ -117,9 +117,9 @@ use crate::{
     providers::instruments::OCC_LISTING_BY_ID,
     stubs::{
         ChannelSubscription, accept_fake_tws, accept_fake_tws_with_accounts,
-        accept_fake_tws_with_startup_frames, error_frame, frame_message_id, proto_bytes_field,
-        proto_double_field, proto_frame, proto_varint_field, proto_varint_value, read_ib_frame,
-        serve_unanswering_venue,
+        accept_fake_tws_with_startup_frames, account_ledger_frames, account_ledger_row,
+        error_frame, frame_message_id, proto_bytes_field, proto_double_field, proto_frame,
+        proto_varint_field, proto_varint_value, read_ib_frame, serve_unanswering_venue,
     },
 };
 
@@ -26132,6 +26132,11 @@ async fn serve_order_lists_venue_completing(
                 vec![proto_frame(264, &end)]
             }
             206 if frame.get(5) == Some(&1) => vec![proto_frame(254, &[])],
+            REQUEST_ACCOUNT_LEDGER => account_ledger_frames(
+                proto_varint_value(&frame[5..]),
+                "DU123",
+                &[("CashBalance", "0", "USD")],
+            ),
             216 | REQUEST_OPEN_ORDERS => open_orders
                 .iter()
                 .cloned()
@@ -32104,6 +32109,14 @@ async fn serve_unloaded_contract_venue_slowly(
                 proto_varint_field(&mut end, 1, request_id);
                 vec![proto_frame(263, &row), proto_frame(264, &end)]
             }
+            // Rows for the placeholder account and for the handshake's account
+            REQUEST_ACCOUNT_LEDGER => {
+                let request_id = proto_varint_value(&frame[5..]);
+                let row = ("CashBalance", "100.00", "USD");
+                let mut frames = vec![account_ledger_row(request_id, "DU123", row)];
+                frames.extend(account_ledger_frames(request_id, "001", &[row]));
+                frames
+            }
             206 if frame.get(5) == Some(&1) => vec![proto_frame(254, &[])],
             _ => Vec::new(),
         };
@@ -33025,6 +33038,7 @@ const REQUEST_ALL_OPEN_ORDERS: i32 = 216;
 const REQUEST_CONTRACT_DETAILS: i32 = 209;
 const REQUEST_COMPLETED_ORDERS: i32 = 299;
 const REQUEST_ACCOUNT_SUMMARY: i32 = 262;
+const REQUEST_ACCOUNT_LEDGER: i32 = 276;
 const REQUEST_CANCEL_ACCOUNT_SUMMARY: i32 = 63;
 
 #[rstest]
@@ -33132,7 +33146,7 @@ async fn connect_fails_without_initial_account_summary() {
     let requests = server.await.unwrap();
     let error = format!("{:#}", result.unwrap_err());
     assert!(
-        error.starts_with("Failed to receive the initial IB account summary: "),
+        error.starts_with("Failed to receive the initial IB account state: "),
         "{error}"
     );
     assert!(!client.is_connected());
@@ -33255,6 +33269,10 @@ async fn query_account_merges_only_complete_supplemental_updates(
                 ),
             ),
             (
+                REQUEST_ACCOUNT_LEDGER,
+                (Duration::ZERO, Some(query_account_ledger_frames)),
+            ),
+            (
                 206,
                 (
                     Duration::ZERO,
@@ -33357,6 +33375,11 @@ fn query_account_summary_frames(request_id: i32) -> Vec<Vec<u8>> {
     frames
 }
 
+// The cash of the account `query_account_summary_frames` reports
+fn query_account_ledger_frames(request_id: i32) -> Vec<Vec<u8>> {
+    account_ledger_frames(request_id, "DU123", &[("CashBalance", "1000", "USD")])
+}
+
 // Serves account queries as TWS does beside the account stream, which holds one of the two
 // account summary slots: a summary that arrives while another is open draws error 322. The first
 // `unanswered` summaries get no rows, and the others get them 200 ms after the request. Returns
@@ -33433,6 +33456,11 @@ async fn serve_account_queries(
             }
             206 => {
                 for reply in complete_account_update_frames(0) {
+                    write.lock().await.write_all(&reply).await.unwrap();
+                }
+            }
+            REQUEST_ACCOUNT_LEDGER => {
+                for reply in query_account_ledger_frames(proto_varint_value(&frame[5..])) {
                     write.lock().await.write_all(&reply).await.unwrap();
                 }
             }
@@ -33647,7 +33675,10 @@ async fn serve_scripted_recovery_venue(
         let Some(reply) = reply else {
             continue;
         };
-        let request_id = if matches!(message_id, REQUEST_EXECUTIONS | REQUEST_ACCOUNT_SUMMARY) {
+        let request_id = if matches!(
+            message_id,
+            REQUEST_EXECUTIONS | REQUEST_ACCOUNT_SUMMARY | REQUEST_ACCOUNT_LEDGER
+        ) {
             proto_varint_value(&frame[5..])
         } else {
             0

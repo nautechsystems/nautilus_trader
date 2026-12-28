@@ -1404,27 +1404,61 @@ what-if order is denied.
 
 ### Account state
 
-The connect fails when the initial account summary does not arrive, or when the engine has not registered
+The connect fails when the initial account state does not arrive, or when the engine has not registered
 the account within 30 seconds of it.
 
-On connect and on each account query, the execution client reads one `reqAccountSummary`
-snapshot for the configured account and maps its tags to typed balances and margins. It then
-reads one `reqAccountUpdates` snapshot for the same account and cancels that stream once IB
-signals the download end. Every raw tag and key from both snapshots lands in `AccountState.info`
-under its IB name, so values IB publishes only on `updateAccountValue` (for example
-`PostExpirationExcess` and `PostExpirationMargin`) are readable from Python alongside the summary
-tags such as `TotalCashValue`. A key reported once per currency keeps the last value IB sends.
+On connect and on each account query, the execution client reads one `reqAccountSummary` snapshot
+for the configured account and maps its tags to typed margins, and to the balance of an account with
+a `base_currency`. It then reads one `reqAccountUpdates` snapshot for the same account and cancels
+that stream once IB signals the download end. Every raw tag and key from both snapshots lands in
+`AccountState.info` under its IB name, so values IB publishes only on `updateAccountValue` (for
+example `PostExpirationExcess` and `PostExpirationMargin`) are readable from Python alongside the
+summary tags such as `TotalCashValue`. A key reported once per currency keeps the last value IB
+sends.
 
 TWS allows two `reqAccountSummary` requests at a time, and the client keeps one open for account
 updates. Account queries therefore run one at a time: a query made while another runs waits for it,
 and a query whose request gets no answer within `request_timeout` cancels it before the next one
 starts.
 
-The account has no base currency by default and keeps one balance per currency. Set `base_currency`
-to the account's base currency, the currency IB reports the summary tags in, for a single-currency
-account. The portfolio then converts P&L in other currencies with exchange rates from the cache, as
-for any account with a base currency. The client logs an error if IB reports a balance in another
-currency.
+The account has no base currency by default. The client then publishes one balance for each currency
+in IB's account ledger, which it reads with `reqAccountUpdatesMulti` beside the account summary:
+
+| Balance field          | Value                                                                     |
+| ---------------------- | ------------------------------------------------------------------------- |
+| Total                  | Cash IB holds in the currency, negative when the account has borrowed it. |
+| Free, base currency    | `AvailableFunds`, limited to the total when the total is positive.        |
+| Free, other currencies | The total, or zero when the total is negative.                            |
+
+Margins are in the account's base currency, and `NetLiquidation` and the other summary tags are in
+`AccountState.info`. A balance does not include the value of stocks or options, futures options among
+them; `portfolio.equity()` adds it at their mark price, as
+[reported cash balances](../concepts/portfolio.md#reported-cash-balances) describes. A balance already
+holds the open profit or loss of futures, so `equity()` adds nothing for them. That profit or loss is
+as of the last ledger update, about three minutes apart. Query `equity()` with the venue `IB` or the
+venue of any open position: each counts the holdings on every venue.
+
+When the ledger request ends or loses data, the client requests it again and publishes no account
+state until the whole ledger has arrived. It also repeats such a request when IB does not end it within
+`request_timeout`.
+
+IB counts accrued interest (`AccruedCash`) and accrued dividends (`NetDividend`) in net liquidation
+before it pays them. They are in no balance and are never free. `AccountState.info` lists their sum
+for each currency under `balances_accrued`, and `portfolio.equity()` adds it, also for a currency
+with no cash.
+
+Set `base_currency` to the account's base currency, the currency IB reports the summary tags in, to
+get one balance in that currency whose total is `NetLiquidation`. Use it also for an account that
+holds several currencies, as `NetLiquidation` covers them all. The balance is marked as
+[equity](../concepts/portfolio.md#reported-equity-balances), so `portfolio.equity()` returns it and
+adds nothing. The portfolio converts P&L in other currencies with exchange rates from the cache, as for
+any account with a base currency. The client logs an error if IB reports the balance in another
+currency, which means that `base_currency` is not the account's base currency.
+
+| `base_currency` | Balances                  | `portfolio.equity()`                          | As of                                                 |
+| --------------- | ------------------------- | --------------------------------------------- | ----------------------------------------------------- |
+| Unset           | Cash in each currency     | Per currency: cash, holdings, and accruals    | Cash: the last ledger update. Holdings: cached prices |
+| Set             | One, in the base currency | One figure in the base currency: the IB total | IB's last account summary                             |
 
 ## Reconciliation
 
@@ -1462,9 +1496,17 @@ Mass status requests query three independent IB sources:
   nothing more, which fails the position report and the position read at connect at once, with
   that notice. The position report also fails when the positions, with the instrument lookups they
   need, do not end within `request_timeout`, and the fill report when the executions do not. At
-  connect, the position read, the account updates read, and the first account summary fail the same
-  way with a warning, and connect goes on; the account summary subscription stays open and delivers
-  the account state when TWS answers.
+  connect, the position read, the account updates read, and the first account state fail the same
+  way with a warning, and connect goes on; the account summary and ledger subscriptions stay open and
+  deliver the account state when TWS answers.
+
+The adapter reports no position for a forex pair. IB's `CASH` position rows are TWS's virtual FX
+position, which can differ from the account's cash and executions, and the currencies held are
+account balances. A forex position therefore comes from fills. With `reconciliation_lookback_mins`
+set, fills read at startup cannot open or add to a forex position (see
+[bounded history safety](../concepts/execution/reconciliation_startup.md#bounded-history-safety)),
+so keep forex positions in a persisted cache. Without it, reconciliation rebuilds them from the
+fills IB returns, which reach back 7 days at most.
 
 Position updates do not create synthetic order status reports. If IB returns a position without
 matching order or fill history, the execution engine can adopt the position from the position report
