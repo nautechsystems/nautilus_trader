@@ -59,7 +59,8 @@ pub struct PortfolioConfig {
     #[builder(default = true)]
     pub bar_updates: bool,
     /// If calculations should be converted into each account's base currency.
-    /// This setting is only effective for accounts with a specified base currency.
+    /// Also enables snapshot equity conversion to the single funding currency for
+    /// cash or wallet accounts without a base currency.
     #[serde(default = "default_true")]
     #[builder(default = true)]
     pub convert_to_account_base_currency: bool,

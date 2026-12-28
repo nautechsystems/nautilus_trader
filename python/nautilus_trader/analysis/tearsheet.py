@@ -1161,8 +1161,7 @@ def _collect_snapshot_equity(
     target_currency: str | None,
     one_day_ns: int,
 ) -> tuple[dict[str, pd.Series], set[str]] | None:
-    observed_currencies = set()
-    equity_by_account: dict[str, pd.Series] = {}
+    snapshots_by_account: dict[str, list[PortfolioSnapshot]] = {}
 
     for venue in venues:
         account = cache.account_for_venue(venue)
@@ -1170,18 +1169,32 @@ def _collect_snapshot_equity(
             return None
 
         account_id = str(account.id)
-        if account_id in equity_by_account:
+        if account_id in snapshots_by_account:
             continue
 
         snapshots = portfolio.snapshots(account.id)
         if not snapshots:
             return None
 
+        snapshots_by_account[account_id] = snapshots
+
+    # Use the same measure of equity across every account and snapshot.
+    has_whole_value = all(
+        _can_resolve_whole_equity(snapshot, target_currency)
+        for snapshots in snapshots_by_account.values()
+        for snapshot in snapshots
+        if not getattr(snapshot, "unpriced_instruments", [])
+    )
+    observed_currencies = set()
+    equity_by_account: dict[str, pd.Series] = {}
+
+    for account_id, snapshots in snapshots_by_account.items():
         result = _snapshot_equity_series(
             snapshots=snapshots,
             target_currency=target_currency,
             account_id=account_id,
             one_day_ns=one_day_ns,
+            use_base_equity=has_whole_value,
         )
 
         if result is None:
@@ -1202,16 +1215,28 @@ def _snapshot_equity_series(
     target_currency: str | None,
     account_id: str,
     one_day_ns: int,
+    *,
+    use_base_equity: bool | None = None,
 ) -> tuple[pd.Series, set[str]] | None:
     values = []
     timestamps = []
     observed_currencies = set()
+    usable = [
+        snapshot for snapshot in snapshots if not getattr(snapshot, "unpriced_instruments", [])
+    ]
 
-    for snapshot in snapshots:
-        if getattr(snapshot, "unpriced_instruments", []):
-            continue
+    if use_base_equity is None:
+        use_base_equity = all(
+            _can_resolve_whole_equity(snapshot, target_currency) for snapshot in usable
+        )
 
-        resolved = _resolve_snapshot_equity(snapshot, target_currency)
+    for snapshot in usable:
+        resolved = _resolve_snapshot_equity(
+            snapshot,
+            target_currency,
+            use_base_equity=use_base_equity,
+        )
+
         if resolved is None:
             return None
 
@@ -1238,11 +1263,32 @@ def _snapshot_equity_series(
     return series.sort_index().groupby(level=0).last(), observed_currencies
 
 
+def _can_resolve_whole_equity(
+    snapshot: PortfolioSnapshot,
+    target_currency: str | None,
+) -> bool:
+    total_equity = snapshot.total_equity
+    if len(total_equity) == 1 and (
+        target_currency is None or total_equity[0].currency.code == target_currency
+    ):
+        return True
+
+    # A declared base currency's headline may omit equity in other currencies.
+    base_equity = snapshot.base_currency_equity
+    return (
+        base_equity is not None
+        and getattr(snapshot, "base_currency", None) is None
+        and (target_currency is None or base_equity.currency.code == target_currency)
+    )
+
+
 def _resolve_snapshot_equity(
     snapshot: PortfolioSnapshot,
     target_currency: str | None,
+    *,
+    use_base_equity: bool = True,
 ) -> tuple[float, str] | None:
-    base_equity = snapshot.base_currency_equity
+    base_equity = snapshot.base_currency_equity if use_base_equity else None
     total_equity = snapshot.total_equity
 
     if target_currency is not None:
@@ -1254,7 +1300,8 @@ def _resolve_snapshot_equity(
             return None
         return matching[0].as_double(), target_currency
 
-    if len(total_equity) != 1:
+    # With a base currency, the headline leaves out equity in other currencies
+    if len(total_equity) != 1 and (base_equity is None or snapshot.base_currency is not None):
         return None
 
     if base_equity is not None:

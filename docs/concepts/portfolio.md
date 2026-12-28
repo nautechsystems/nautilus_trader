@@ -206,12 +206,34 @@ If no current xrate is available for a required conversion, the Portfolio carrie
 lists its source currency in `stale_currencies`. If no valid rate has ever been available, the position is
 unpriceable and flagged through the missing-price tracker. It is not silently valued at a 1.0 rate.
 
+### Funding currency conversion
+
+A spot purchase splits the equity of a cash account over two currencies, and a backtest cash account that
+trades spot pairs cannot set a base currency. When a snapshot of a Cash or Wallet account holds more than one
+currency and conversion is enabled, `base_currency_equity` is the whole account valued in its funding currency:
+
+- The funding currency is the only currency with a non-zero starting balance. An account funded with USDT that
+  buys BTC is valued in USDT.
+- Each other balance is valued through its spot pair into the funding currency, such as `BTCUSDT`, with the
+  [price fallback](#price-fallback) for a long or short position according to the sign of the balance. A pair on
+  the account's own venue takes precedence.
+- The value is `None` when the account was funded in several currencies, or when a held currency has no such
+  pair or no price. A pair without a price also appears in `unpriced_instruments`.
+
+`total_equity` always keeps the native amounts.
+
+In live trading, starting balances come from the first account state used to initialize the account,
+not necessarily from its original funding. If a node restarts while the account holds both BTC and USDT,
+and that state contains both non-zero balances, the funding currency can no longer be inferred. The snapshot
+may then have no resolved total, even if it had one before the restart.
+
 ### Snapshot valuation metadata
 
 `PortfolioSnapshot.total_equity` always provides the per-currency MTM breakdown.
 When base-currency conversion is enabled and the account has a base currency,
-`base_currency_equity` provides the headline scalar in that currency. It is `None`
-when conversion is disabled or the account has no base currency.
+`base_currency_equity` provides the headline scalar in that currency. An account without a base currency
+follows the [funding currency](#funding-currency-conversion) rules. The value is `None` when conversion is
+disabled.
 
 `is_stale` is true when the snapshot uses a carried price or xrate, or excludes a
 position that has never had all required valuation inputs. The related fields identify
@@ -399,10 +421,16 @@ when present, position returns otherwise.
 
 ### Multi-currency accounts
 
-Portfolio returns require each account's snapshot equity to resolve to one common currency. Base-currency
-conversion normally provides that scalar. When snapshots expose multiple currencies or accounts resolve to
-different currencies, the analyzer falls back to position returns. An explicit tearsheet currency can select
-matching per-currency equity where available.
+Portfolio returns require each account's snapshot equity to resolve to one common currency. Conversion to the
+base currency, or to the [funding currency](#funding-currency-conversion) of an account without one, normally
+provides that scalar. When a snapshot does not resolve or accounts resolve to different currencies, the
+analyzer falls back to position returns. An explicit tearsheet currency can select matching per-currency
+equity where available.
+
+:::warning
+Annualized statistics such as the Sharpe ratio treat each return as one trading day. Position returns hold one
+value per closed position, so annualized statistics calculated from them do not describe the account.
+:::
 
 For multi-currency portfolio returns, convert balances to a common currency first. Then calculate percentage
 changes externally.
