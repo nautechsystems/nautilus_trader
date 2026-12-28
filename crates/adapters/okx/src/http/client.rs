@@ -3363,14 +3363,14 @@ impl OKXHttpClient {
             .first()
             .ok_or_else(|| anyhow::anyhow!("No order book returned from OKX"))?;
 
-        let ts_event = UnixNanos::from(snapshot.ts * NANOSECONDS_IN_MILLISECOND);
-        let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
+        let ts_event = parse_millisecond_timestamp(snapshot.ts);
+        let mut book = new_snapshot_book(instrument_id, snapshot.seq_id, ts_event);
 
         for (i, level) in snapshot.bids.iter().enumerate() {
             let price = parse_price(&level.0, price_precision)?;
             let size = parse_quantity(&level.1, size_precision)?;
             let order = BookOrder::new(OrderSide::Buy, price, size, i as u64);
-            book.add(order, 0, i as u64, ts_event);
+            book.add(order, 0, snapshot.seq_id, ts_event);
         }
 
         let bids_len = snapshot.bids.len();
@@ -3379,7 +3379,7 @@ impl OKXHttpClient {
             let price = parse_price(&level.0, price_precision)?;
             let size = parse_quantity(&level.1, size_precision)?;
             let order = BookOrder::new(OrderSide::Sell, price, size, (bids_len + i) as u64);
-            book.add(order, 0, (bids_len + i) as u64, ts_event);
+            book.add(order, 0, snapshot.seq_id, ts_event);
         }
 
         log::debug!(
@@ -3419,14 +3419,14 @@ impl OKXHttpClient {
         let snapshot = resp
             .first()
             .ok_or_else(|| anyhow::anyhow!("No RPI order book returned from OKX"))?;
-        let ts_event = UnixNanos::from(snapshot.ts * NANOSECONDS_IN_MILLISECOND);
-        let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
+        let ts_event = parse_millisecond_timestamp(snapshot.ts);
+        let mut book = new_snapshot_book(instrument_id, snapshot.seq_id, ts_event);
 
         for (i, level) in snapshot.bids.iter().enumerate() {
             let price = Price::from_decimal_dp(level.0, price_precision)?;
             let size = Quantity::from_decimal_dp(level.1, size_precision)?;
             let order = BookOrder::new(OrderSide::Buy, price, size, i as u64);
-            book.add(order, 0, i as u64, ts_event);
+            book.add(order, 0, snapshot.seq_id, ts_event);
         }
 
         let bids_len = snapshot.bids.len();
@@ -3436,7 +3436,7 @@ impl OKXHttpClient {
             let size = Quantity::from_decimal_dp(level.1, size_precision)?;
             let index = (bids_len + i) as u64;
             let order = BookOrder::new(OrderSide::Sell, price, size, index);
-            book.add(order, 0, index, ts_event);
+            book.add(order, 0, snapshot.seq_id, ts_event);
         }
 
         log::debug!(
@@ -3478,11 +3478,11 @@ impl OKXHttpClient {
             .first()
             .ok_or_else(|| anyhow::anyhow!("No order book returned from OKX"))?;
 
-        let ts_event = UnixNanos::from(snapshot.ts * NANOSECONDS_IN_MILLISECOND);
+        let ts_event = parse_millisecond_timestamp(snapshot.ts);
         let total_levels = snapshot.bids.len() + snapshot.asks.len();
         let mut deltas = Vec::with_capacity(total_levels + 1);
 
-        let mut clear = OrderBookDelta::clear(instrument_id, 0, ts_event, ts_event);
+        let mut clear = OrderBookDelta::clear(instrument_id, snapshot.seq_id, ts_event, ts_event);
         if total_levels == 0 {
             clear.flags |= RecordFlag::F_LAST as u8;
         }
@@ -3506,7 +3506,7 @@ impl OKXHttpClient {
                 BookAction::Add,
                 order,
                 flags,
-                0,
+                snapshot.seq_id,
                 ts_event,
                 ts_event,
             ));
@@ -3529,7 +3529,7 @@ impl OKXHttpClient {
                 BookAction::Add,
                 order,
                 flags,
-                0,
+                snapshot.seq_id,
                 ts_event,
                 ts_event,
             ));
@@ -8285,6 +8285,13 @@ fn is_algo_order_error_code(code: &str) -> bool {
         && code
             .split('_')
             .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn new_snapshot_book(instrument_id: InstrumentId, sequence: u64, ts_event: UnixNanos) -> OrderBook {
+    let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
+    book.sequence = sequence;
+    book.ts_last = ts_event;
+    book
 }
 
 fn parse_historical_candlestick(

@@ -46,8 +46,8 @@ use nautilus_live::execution::failure::CommandFailure;
 use nautilus_model::{
     data::{Bar, BarType},
     enums::{
-        AccountType, LiquiditySide, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce,
-        TriggerType,
+        AccountType, BookAction, BookType, LiquiditySide, OrderSide, OrderStatus, OrderType,
+        PositionSide, RecordFlag, TimeInForce, TriggerType,
     },
     events::account::state::BALANCES_SNAPSHOT_COMPLETE_INFO_KEY,
     identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, VenueOrderId},
@@ -9221,18 +9221,15 @@ async fn test_http_empty_response_data() {
     assert!(result.is_empty());
 }
 
-#[tokio::test]
-async fn test_request_book_snapshot() {
+async fn book_snapshot_client(books: Value, rpi: Value) -> OKXHttpClient {
     let router = Router::new()
         .route(
-            "/api/v5/public/instruments",
-            get(|| async {
-                Json(load_test_data("http_get_instruments_swap.json")).into_response()
-            }),
+            "/api/v5/market/books",
+            get(move || async move { Json(books) }),
         )
         .route(
-            "/api/v5/market/books",
-            get(|| async { Json(load_test_data("http_get_order_book.json")).into_response() }),
+            "/api/v5/market/books-rpi",
+            get(move || async move { Json(rpi) }),
         );
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -9243,10 +9240,8 @@ async fn test_request_book_snapshot() {
             .unwrap();
     });
 
-    wait_for_server(addr, "/api/v5/public/instruments").await;
-
     let base_url = format!("http://{addr}");
-    let client = OKXHttpClient::new(
+    OKXHttpClient::new(
         Some(base_url),
         60,
         3,
@@ -9255,19 +9250,162 @@ async fn test_request_book_snapshot() {
         OKXEnvironment::Live,
         None,
     )
-    .unwrap();
+    .unwrap()
+}
 
+#[tokio::test]
+async fn test_request_book_snapshot_without_sequence() {
+    let response = load_test_data("http_get_order_book.json");
+    let client = book_snapshot_client(response, okx_response(&[])).await;
     for instrument in load_swap_instruments_any() {
         client.cache_instrument(instrument);
     }
 
+    let instrument_id = InstrumentId::from("BTC-USDT-SWAP.OKX");
     let book = client
-        .request_book_snapshot(InstrumentId::from("BTC-USDT-SWAP.OKX"), Some(5))
+        .request_book_snapshot(instrument_id, Some(5))
+        .await
+        .unwrap();
+    let batch = client
+        .request_orderbook_snapshot(instrument_id, Some(5))
         .await
         .unwrap();
 
     assert_eq!(book.bids(None).count(), 3);
     assert_eq!(book.asks(None).count(), 3);
+    assert_eq!(book.sequence, 0);
+    assert_eq!(book.ts_last, UnixNanos::from(1_704_067_200_000_000_000));
+    assert_eq!(batch.sequence, 0);
+    assert_eq!(batch.deltas.len(), 7);
+    assert!(batch.deltas.iter().all(|delta| delta.sequence == 0));
+}
+
+#[rstest]
+#[case::both_sides(2, 2)]
+#[case::bids_only(3, 0)]
+#[case::asks_only(0, 2)]
+#[case::empty(0, 0)]
+#[tokio::test]
+async fn test_request_book_snapshot_metadata(#[case] bids: usize, #[case] asks: usize) {
+    let mut response = load_test_data("http_get_order_book.json");
+    let snapshot = &mut response["data"][0];
+    let sequence = 370_394_879_112_u64;
+    snapshot["seqId"] = json!(sequence);
+    snapshot["ts"] = json!("1798487316107");
+    snapshot["bids"].as_array_mut().unwrap().truncate(bids);
+    snapshot["asks"].as_array_mut().unwrap().truncate(asks);
+    let mut rpi = response.clone();
+    rpi["data"][0]["seqId"] = json!(1);
+    rpi["data"][0]["ts"] = json!("1798487316407");
+    let client = book_snapshot_client(response, rpi).await;
+    let instrument = load_instruments_any().remove(0);
+    let instrument_id = instrument.id();
+    client.cache_instrument(instrument);
+
+    let standard = client
+        .request_book_snapshot(instrument_id, Some(3))
+        .await
+        .unwrap();
+    let rpi = client
+        .request_rpi_book_snapshot(instrument_id, Some(3))
+        .await
+        .unwrap();
+    let batch = client
+        .request_orderbook_snapshot(instrument_id, Some(3))
+        .await
+        .unwrap();
+
+    let ts = UnixNanos::from(1_798_487_316_107_000_000);
+    let rpi_ts = UnixNanos::from(1_798_487_316_407_000_000);
+
+    let bid_levels = [
+        (OrderSide::Buy, "41006.7", "0.48792100"),
+        (OrderSide::Buy, "41006.6", "0.23970000"),
+        (OrderSide::Buy, "41006.5", "1.12500000"),
+    ];
+
+    let ask_levels = [
+        (OrderSide::Sell, "41006.8", "0.60038921"),
+        (OrderSide::Sell, "41006.9", "0.30178218"),
+    ];
+
+    let levels = bid_levels[..bids].iter().chain(&ask_levels[..asks]);
+
+    for (book, sequence, ts) in [(standard, sequence, ts), (rpi, 1, rpi_ts)] {
+        assert_eq!(book.instrument_id, instrument_id);
+        assert_eq!(book.book_type, BookType::L2_MBP);
+        assert_eq!(book.sequence, sequence);
+        assert_eq!(book.ts_last, ts);
+        assert_eq!(book.update_count, (bids + asks) as u64);
+        assert_eq!(book.bids(None).count(), bids);
+        assert_eq!(book.asks(None).count(), asks);
+        let actual = book.bids(None).chain(book.asks(None));
+        for (level, &(side, price, size)) in actual.zip(levels.clone()) {
+            assert_eq!(level.side(), side);
+            assert_eq!(level.price.value, Price::from(price));
+            assert_eq!(level.price.value.precision, 1);
+            assert_eq!(level.size_decimal(), Quantity::from(size).as_decimal());
+            assert_eq!(level.first().unwrap().size.precision, 8);
+        }
+    }
+
+    let snapshot = RecordFlag::F_SNAPSHOT as u8;
+    let last = snapshot | RecordFlag::F_LAST as u8;
+    assert_eq!(batch.instrument_id, instrument_id);
+    assert_eq!(batch.sequence, sequence);
+    assert_eq!(batch.ts_event, ts);
+    assert_eq!(batch.ts_init, ts);
+    assert_eq!(batch.flags, last);
+    assert_eq!(batch.deltas.len(), bids + asks + 1);
+
+    for (i, delta) in batch.deltas.iter().enumerate() {
+        assert_eq!(delta.instrument_id, instrument_id);
+        assert_eq!(delta.sequence, sequence);
+        assert_eq!(delta.ts_event, ts);
+        assert_eq!(delta.ts_init, ts);
+        assert_eq!(delta.flags, if i == bids + asks { last } else { snapshot });
+    }
+
+    let clear = &batch.deltas[0];
+    assert_eq!(clear.action, BookAction::Clear);
+    assert_eq!(clear.order.side, None);
+    assert_eq!(clear.order.order_id, 0);
+
+    for (i, (delta, &(side, price, size))) in batch.deltas[1..].iter().zip(levels).enumerate() {
+        assert_eq!(delta.action, BookAction::Add);
+        assert_eq!(delta.order.order_id, i as u64);
+        assert_eq!(delta.order.side, Some(side));
+        assert_eq!(delta.order.price, Price::from(price));
+        assert_eq!(delta.order.price.precision, 1);
+        assert_eq!(delta.order.size, Quantity::from(size));
+        assert_eq!(delta.order.size.precision, 8);
+    }
+}
+
+#[tokio::test]
+async fn test_request_book_snapshot_empty_response() {
+    let empty = okx_response(&[]);
+    let client = book_snapshot_client(empty.clone(), empty).await;
+    let instrument = load_instruments_any().remove(0);
+    let instrument_id = instrument.id();
+    client.cache_instrument(instrument);
+
+    let standard = client
+        .request_book_snapshot(instrument_id, None)
+        .await
+        .unwrap_err();
+    let rpi = client
+        .request_rpi_book_snapshot(instrument_id, None)
+        .await
+        .unwrap_err();
+    let deltas = client
+        .request_orderbook_snapshot(instrument_id, None)
+        .await
+        .unwrap_err();
+
+    assert_eq!(standard.to_string(), "No order book returned from OKX");
+    assert_eq!(rpi.to_string(), "No RPI order book returned from OKX");
+    assert_eq!(deltas.to_string(), "No order book returned from OKX");
 }
 
 #[tokio::test]

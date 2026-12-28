@@ -142,6 +142,23 @@ See [Historical requests](#historical-requests) for the effect of setting `end`.
   subscriptions. Suspension, expiry, and delisting arrive as `InstrumentStatus` events through the instruments
   channel.
 
+## REST order book snapshots
+
+REST snapshots preserve OKX's sequence ID (`seqId`) and book generation time (`ts`, converted from
+milliseconds to nanoseconds), even when the book is empty.
+
+- **Order books** from `request_book_snapshot` expose these values as `OrderBook.sequence` and `ts_last`.
+  This applies to standard and [RPI](#rpi-market-data) requests, including direct calls to the Rust
+  HTTP client's `request_book_snapshot` and `request_rpi_book_snapshot`.
+- **Standard snapshot deltas** from `OKXHttpClient.request_orderbook_snapshot` share the same `sequence`,
+  `ts_event`, and `ts_init` across the `OrderBookDeltas` batch, its leading `Clear`, and all `Add` deltas.
+
+If a standard snapshot omits `seqId`, both the book and the deltas use zero.
+Serializing the raw `OKXOrderBookSnapshot` includes `seqId` even when its value is zero.
+
+In Rust, set `seq_id` in `OKXOrderBookSnapshot` literals. Use `0` if the sequence is unknown.
+Include `seq_id` in exhaustive patterns or use `..` to ignore it.
+
 ## Order book subscriptions
 
 Rust and Python v2 support the following subscriptions for L2 market-by-price (`L2_MBP`) books:

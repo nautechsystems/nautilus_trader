@@ -472,6 +472,9 @@ pub struct OKXOrderBookSnapshot {
     /// Timestamp in milliseconds.
     #[serde(deserialize_with = "deserialize_string_to_u64")]
     pub ts: u64,
+    /// Snapshot sequence ID, or zero if OKX omits `seqId`.
+    #[serde(default)]
+    pub seq_id: u64,
 }
 
 /// Represents an order book snapshot from the GET /api/v5/market/books-rpi endpoint.
@@ -1911,6 +1914,17 @@ mod tests {
 
     use super::*;
     use crate::common::enums::OKXChaseType;
+
+    #[rstest]
+    fn test_order_book_snapshot_without_sequence() {
+        let response: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/http_get_order_book.json")).unwrap();
+        let snapshot: OKXOrderBookSnapshot =
+            serde_json::from_value(response["data"][0].clone()).unwrap();
+
+        assert_eq!(snapshot.seq_id, 0);
+        assert_eq!(serde_json::to_value(snapshot).unwrap()["seqId"], 0);
+    }
 
     #[rstest]
     fn test_place_chase_trigger_serialization() {
