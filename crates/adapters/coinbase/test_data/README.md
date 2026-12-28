@@ -36,3 +36,15 @@ closed limit orders on `BTC-USDC`:
 The IDs in `order_id`, `client_order_id`, `user_id` (REST only), and `retail_portfolio_id` are replacement
 values. All other fields hold the values that Coinbase sent, and the channel files keep its key spelling,
 `reject_Reason`.
+
+## Rejected Create Order captures
+
+These files hold the `POST /api/v3/brokerage/orders` responses that the Coinbase Advanced Trade production
+API sent on 2026-12-28 for two rejected limit orders on `BTC-USDC`:
+
+| File                                     | Order                                 |
+| ---------------------------------------- | ------------------------------------- |
+| `http_create_order_fok_unfilled.json`    | `FOK`, not post-only, unfilled        |
+| `http_create_order_post_only_cross.json` | `GTC`, post-only, crossing the market |
+
+All fields hold the values that Coinbase sent. Both responses contain the same `error_response`.

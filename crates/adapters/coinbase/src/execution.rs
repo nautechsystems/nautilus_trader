@@ -74,6 +74,7 @@ use crate::{
     http::{
         client::{CoinbaseHttpClient, order_configuration_kind, supports_quote_quantity},
         error::Error as CoinbaseHttpError,
+        models::CreateOrderResponse,
         parse::{is_supported_futures_asset, parse_ws_cfm_account_state},
     },
     websocket::{
@@ -1020,16 +1021,10 @@ impl ExecutionClient for CoinbaseExecutionClient {
                             || response.failure_reason.clone(),
                             |e| format!("{}: {}", e.error, e.message),
                         );
-                        // `INVALID_LIMIT_PRICE_POST_ONLY` is Coinbase's reject
-                        // code when a `post_only` order would have crossed
-                        // the spread by the time it reached the matching
-                        // engine. Mark the rejection so strategies can react
-                        // (typically: re-quote at the new TOB).
-                        let due_post_only = reason.contains("INVALID_LIMIT_PRICE_POST_ONLY")
-                            || response.error_response.as_ref().is_some_and(|e| {
-                                e.preview_failure_reason == "PREVIEW_INVALID_LIMIT_PRICE_POSTONLY"
-                                    || e.new_order_failure_reason == "INVALID_LIMIT_PRICE_POST_ONLY"
-                            });
+
+                        // Coinbase also sends this code for orders that are not post-only
+                        let due_post_only = post_only && is_coinbase_post_only_rejection(&response);
+
                         // Order never made it to the venue: drop the cached
                         // metadata so the map does not grow unbounded with
                         // dead entries.
@@ -1582,6 +1577,20 @@ fn validate_order(
     }
 
     Ok(())
+}
+
+fn is_coinbase_post_only_rejection(response: &CreateOrderResponse) -> bool {
+    const CODE: &str = "INVALID_LIMIT_PRICE_POST_ONLY";
+
+    match &response.error_response {
+        Some(e) => {
+            e.error == CODE
+                || e.message.contains(CODE)
+                || e.preview_failure_reason == "PREVIEW_INVALID_LIMIT_PRICE_POST_ONLY"
+                || e.new_order_failure_reason == CODE
+        }
+        None => response.failure_reason == CODE,
+    }
 }
 
 fn handle_coinbase_submit_failure(
@@ -2433,7 +2442,9 @@ mod tests {
     use nautilus_model::{
         accounts::CashAccount,
         enums::{AccountType, OrderSide},
-        events::{AccountState, OrderEventAny, OrderPendingCancel, OrderPendingUpdate},
+        events::{
+            AccountState, OrderEventAny, OrderPendingCancel, OrderPendingUpdate, OrderRejected,
+        },
         identifiers::{Symbol, TraderId, Venue},
         instruments::{
             CurrencyPair,
@@ -2457,7 +2468,6 @@ mod tests {
                 CoinbaseTimeInForce as CbTif, CoinbaseTriggerStatus,
             },
         },
-        http::models::CreateOrderResponse,
         websocket::messages::{CoinbaseWsMessage, WsOrderUpdate},
     };
 
@@ -6144,6 +6154,229 @@ mod tests {
                 "/api/v3/brokerage/orders/edit".to_string(),
             ]
         );
+    }
+
+    #[rstest]
+    #[case::fok_unfilled(CREATE_FOK_UNFILLED, TimeInForce::Fok, false)]
+    #[case::post_only_cross(CREATE_POST_ONLY_CROSS, TimeInForce::Gtc, true)]
+    #[tokio::test]
+    async fn test_submit_rejection_sets_due_post_only_for_post_only_order(
+        #[case] response: &str,
+        #[case] time_in_force: TimeInForce,
+        #[case] post_only: bool,
+    ) {
+        let response = serde_json::from_str(response).unwrap();
+        let reason = "INVALID_LIMIT_PRICE_POST_ONLY: Invalid limit price for post-only order";
+
+        assert_submit_rejected(response, time_in_force, post_only, reason, post_only).await;
+    }
+
+    #[rstest]
+    #[case::error("error", "INVALID_LIMIT_PRICE_POST_ONLY", true)]
+    #[case::message("message", "Refused: INVALID_LIMIT_PRICE_POST_ONLY", true)]
+    #[case::preview(
+        "preview_failure_reason",
+        "PREVIEW_INVALID_LIMIT_PRICE_POST_ONLY",
+        true
+    )]
+    #[case::new_order("new_order_failure_reason", "INVALID_LIMIT_PRICE_POST_ONLY", true)]
+    #[case::other_error("error", "POST_ONLY_NOT_ALLOWED_WITH_FOK", false)]
+    #[case::other_message("message", "Invalid limit price for post-only order", false)]
+    #[case::other_preview("preview_failure_reason", "PREVIEW_INVALID_LIMIT_PRICE", false)]
+    #[case::other_new_order("new_order_failure_reason", "INVALID_LIMIT_PRICE", false)]
+    #[tokio::test]
+    async fn test_submit_rejection_reads_post_only_code_from_error_response(
+        #[case] field: &str,
+        #[case] value: &str,
+        #[case] is_post_only_code: bool,
+        #[values(false, true)] post_only: bool,
+    ) {
+        let mut response = serde_json::json!({
+            "success": false,
+            "error_response": {
+                "error": "UNKNOWN_FAILURE_REASON",
+                "message": "Order refused",
+                "error_details": "",
+                "preview_failure_reason": "UNKNOWN_PREVIEW_FAILURE_REASON",
+                "new_order_failure_reason": "UNKNOWN_FAILURE_REASON",
+            },
+        });
+        let fields = &mut response["error_response"];
+        fields[field] = value.into();
+        let reason = format!(
+            "{}: {}",
+            fields["error"].as_str().unwrap(),
+            fields["message"].as_str().unwrap()
+        );
+        let due_post_only = post_only && is_post_only_code;
+
+        assert_submit_rejected(
+            response,
+            TimeInForce::Gtc,
+            post_only,
+            &reason,
+            due_post_only,
+        )
+        .await;
+    }
+
+    #[rstest]
+    #[case::post_only("INVALID_LIMIT_PRICE_POST_ONLY", true)]
+    #[case::other("INSUFFICIENT_FUND", false)]
+    #[tokio::test]
+    async fn test_submit_rejection_reads_failure_reason_without_error_response(
+        #[case] failure_reason: &str,
+        #[case] is_post_only_code: bool,
+        #[values(false, true)] post_only: bool,
+    ) {
+        let response = serde_json::json!({"success": false, "failure_reason": failure_reason});
+        let due_post_only = post_only && is_post_only_code;
+
+        assert_submit_rejected(
+            response,
+            TimeInForce::Gtc,
+            post_only,
+            failure_reason,
+            due_post_only,
+        )
+        .await;
+    }
+
+    #[rstest]
+    #[case::transport(true, &[])]
+    #[case::decode(false, &["/api/v3/brokerage/orders"])]
+    #[tokio::test]
+    async fn test_submit_failure_without_venue_outcome_emits_no_rejection(
+        #[case] fail_transport: bool,
+        #[case] requests: &[&str],
+    ) {
+        let mut response: serde_json::Value = serde_json::from_str(CREATE_POST_ONLY_CROSS).unwrap();
+        response.as_object_mut().unwrap().remove("success");
+        let mut spec = RecoverySpec::new().await;
+        if fail_transport {
+            spec.server.abort();
+            assert!((&mut spec.server).await.unwrap_err().is_cancelled());
+        }
+
+        let (order, _node) = submit_limit_order(&mut spec, response, TimeInForce::Gtc, true).await;
+        let submitted = spec.rx.try_recv().unwrap();
+
+        assert!(matches!(
+            submitted,
+            ExecutionEvent::Order(OrderEventAny::Submitted(_))
+        ));
+        assert!(spec.rx.try_recv().is_err());
+        assert_eq!(spec.state.lock().requests, requests);
+        assert!(
+            spec.recovery
+                .order_contexts
+                .lock()
+                .contains_key(order.client_order_id().as_str())
+        );
+    }
+
+    const CREATE_FOK_UNFILLED: &str =
+        include_str!("../test_data/http_create_order_fok_unfilled.json");
+
+    const CREATE_POST_ONLY_CROSS: &str =
+        include_str!("../test_data/http_create_order_post_only_cross.json");
+
+    async fn assert_submit_rejected(
+        response: serde_json::Value,
+        time_in_force: TimeInForce,
+        post_only: bool,
+        reason: &str,
+        due_post_only: bool,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let started = get_atomic_clock_realtime().get_time_ns();
+
+        let (order, _node) =
+            submit_limit_order(&mut spec, response, time_in_force, post_only).await;
+        let submitted = spec.rx.try_recv().unwrap();
+        let rejected = spec.rx.try_recv().unwrap();
+
+        let ExecutionEvent::Order(OrderEventAny::Rejected(event)) = rejected else {
+            panic!("expected OrderRejected, was {rejected:?}");
+        };
+
+        let expected = OrderRejected::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            AccountId::from("COINBASE-001"),
+            Ustr::from(&format!("submit-order-rejected: {reason}")),
+            event.event_id,
+            event.ts_event,
+            event.ts_init,
+            false,
+            due_post_only,
+        );
+
+        assert!(matches!(
+            submitted,
+            ExecutionEvent::Order(OrderEventAny::Submitted(_))
+        ));
+        assert_eq!(event, expected);
+        assert!(started <= event.ts_event);
+        assert!(event.ts_event <= event.ts_init);
+        assert!(spec.rx.try_recv().is_err());
+        assert_eq!(spec.state.lock().requests, ["/api/v3/brokerage/orders"]);
+        assert!(spec.recovery.order_contexts.lock().is_empty());
+    }
+
+    async fn submit_limit_order(
+        spec: &mut RecoverySpec,
+        response: serde_json::Value,
+        time_in_force: TimeInForce,
+        post_only: bool,
+    ) -> (OrderAny, LiveNode) {
+        spec.state.lock().orders.insert("orders".into(), response);
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(TraderId::from("TRADER-001"))
+            .strategy_id(StrategyId::from("STRATEGY-007"))
+            .instrument_id(InstrumentId::from("BTC-USD.COINBASE"))
+            .client_order_id(ClientOrderId::from("client-1"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1.00000000"))
+            .price(Price::from("100.00"))
+            .time_in_force(time_in_force)
+            .post_only(post_only)
+            .build();
+        let node = recovery_node();
+        node.kernel()
+            .cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+        spec.attach(&node);
+
+        let client = spec.client.as_mut().unwrap();
+        client.http_client = spec.recovery.http_client.clone();
+        client.instruments_cache = Arc::clone(&spec.recovery.instruments);
+        client.order_contexts = Arc::clone(&spec.recovery.order_contexts);
+        client
+            .submit_order(SubmitOrder::from_order(
+                &order,
+                order.trader_id(),
+                None,
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+            ))
+            .unwrap();
+        wait_until_async(
+            || {
+                let finished = client.pending_tasks.all_finished();
+                async move { finished }
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+
+        client.await_pending_tasks().await.unwrap();
+        (order, node)
     }
 
     const CANCELED: (&str, &str) = (

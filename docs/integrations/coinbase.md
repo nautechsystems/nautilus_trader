@@ -679,6 +679,15 @@ timeout, rate-limit response, decode failure, or HTTP 5xx does not prove
 rejection. The adapter leaves the order in flight and retains its submit
 metadata until the user channel or reconciliation resolves it.
 
+For a `success=false` response, `OrderRejected.due_post_only` is `true` only if both conditions hold:
+
+- The order was submitted as post-only.
+- The response carries `INVALID_LIMIT_PRICE_POST_ONLY` or `PREVIEW_INVALID_LIMIT_PRICE_POST_ONLY`.
+
+Coinbase also returns these codes for some orders that are not post-only, such as an unfilled `LIMIT FOK`
+order, where the flag stays `false`. A strategy can react to a `true` flag by quoting again at the new top
+of book.
+
 #### Quantity units
 
 The adapter sends quantities as `base_size` by default. Only `MARKET` buys accept a quote amount
@@ -801,11 +810,6 @@ Blank values and `REJECT_REASON_UNSPECIFIED` set no reason. Events use the reaso
   `UNKNOWN` when there is none. `OrderExpired` has no reason field.
 - **Orders the adapter tracks.** The adapter emits `OrderCanceled` without a reason. It tracks every
   cached order for its account, including an external order that it saw open before the cancellation.
-
-A `submit_order` rejection carrying `INVALID_LIMIT_PRICE_POST_ONLY` (or the
-preview/new-order equivalent) is emitted with `due_post_only = true` so
-strategies can react to post-only crossings (typically by re-quoting against
-the new TOB).
 
 On reconnect, the client refreshes account state. Fill discovery runs throughout the connection.
 It uses the venue timestamp recorded before the first connection as its cutoff, with no fixed
