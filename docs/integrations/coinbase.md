@@ -1,9 +1,9 @@
 # Coinbase
 
 Coinbase was founded in 2012 and is one of the largest US-regulated cryptocurrency exchanges. Its Advanced
-Trade API offers spot, perpetual swap, and dated futures trading. This adapter supports live market data
-ingest and order execution on both spot (Cash) and CFM derivatives (Margin) accounts through a shared
-execution client, with the account type selected by the factory (see [Execution scope](#execution-scope)).
+Trade API offers spot, perpetual-style futures, and dated futures trading. This adapter supports live
+market data and order execution. Each execution client scopes submissions and reconciliation reports
+to spot (Cash) or CFM derivatives (Margin). See [Execution scope](#execution-scope) for the connection limit.
 
 ## Overview
 
@@ -30,6 +30,22 @@ Python surface available from `nautilus_trader.adapters.coinbase`:
 - `COINBASE`, `COINBASE_CLIENT_ID`, and `COINBASE_VENUE`
 
 ## Examples
+
+:::warning[The execution examples trade with real funds by default]
+To connect without placing orders or sending shutdown cancellations or closes, set `DRY_RUN = True`
+in Python or `DRY_RUN = true` in Rust before you run the example.
+
+Both testers target live `BTC-USDC` and claim external orders for that instrument.
+
+- **Python** (`exec_tester.py`) bypasses the risk engine, submits a market IOC buy on the first quote,
+  and maintains post-only limit buys.
+- **Rust** (`node_exec_tester.rs`) quotes both sides with post-only limit orders.
+- **On stop**, both testers request [cancel-all](#cancellation) for the instrument, which can affect
+  other strategies. Without waiting for cancellations, they submit market orders to close cached
+  positions for that instrument under the tester's strategy ID. These can include exposure from
+  [claimed external orders](../concepts/execution/reconciliation.md#order-ownership-and-tags).
+
+:::
 
 - [Python examples](https://github.com/nautechsystems/nautilus_trader/tree/develop/examples/live/coinbase/)
 - [Rust examples](https://github.com/nautechsystems/nautilus_trader/tree/develop/crates/adapters/coinbase/examples/)
@@ -61,7 +77,7 @@ The following product types are supported:
 | Product Type        | Supported | Notes                                             |
 | ------------------- | --------- | ------------------------------------------------- |
 | Spot                | ✓         | USD, USDC, and USDT-quoted spot pairs.            |
-| Perpetual contracts | ✓         | USD-margined perpetual swaps on the FCM venue.    |
+| Perpetual contracts | ✓         | USD-margined perpetual-style futures.             |
 | Futures contracts   | ✓         | Dated delivery futures (nano BTC, nano ETH, etc). |
 
 ## Symbology
@@ -75,21 +91,23 @@ symbol. The instrument ID is `{product_id}.COINBASE`.
 | Perpetual    | `{contract_code}-{ddMMMyy}-CDE` | `BIP-20DEC30-CDE` (BTC PERP).      |
 | Dated future | `{contract_code}-{ddMMMyy}-CDE` | `BIT-24APR26-CDE` (BTC Apr 2026).  |
 
-The `-CDE` suffix denotes the Coinbase Derivatives Exchange (FCM venue).
-Perpetuals carry an exchange-assigned far-future expiry (e.g. `20DEC30`) but
-are classified as `CryptoPerpetual` based on the presence of an ongoing
-funding rate. Dated futures are classified as `CryptoFuture`.
+The `-CDE` suffix denotes Coinbase Derivatives Exchange. Coinbase can return a far-future `contract_expiry`
+for a perpetual-style future such as `BIP-20DEC30-CDE`. The date in the product ID does not
+establish the contract's expiry or final settlement date. Check the
+[contract specifications](https://help.coinbase.com/en/derivatives/perpetual-style-futures/contract-specifications)
+for the product you trade.
 
-The adapter resolves the product type structurally from API metadata
-(`future_product_details.contract_expiry_type` and, when that is `EXPIRING`, the presence of a non-empty
-`future_product_details.funding_rate` as a perpetual-only structural signal). The fallback heuristic checks
-`display_name` for `PERP` or `Perpetual` substrings.
+Coinbase can mark both dated and perpetual-style futures as `EXPIRING`. The adapter uses ongoing
+funding to distinguish them. It classifies a supported futures product as `CryptoPerpetual` if
+`future_product_details.contract_expiry_type` is `PERPETUAL` or `future_product_details.funding_rate`
+is nonempty, even when the expiry type is `EXPIRING`. It also checks `display_name` for `PERP` or
+`Perpetual` as a fallback. Otherwise, it uses `CryptoFuture`.
 
 Examples of full Nautilus instrument IDs:
 
 - `BTC-USD.COINBASE` (spot Bitcoin/USD).
 - `ETH-USDC.COINBASE` (spot Ether/USDC).
-- `BIP-20DEC30-CDE.COINBASE` (BTC perpetual swap).
+- `BIP-20DEC30-CDE.COINBASE` (BTC perpetual-style future).
 - `BIT-24APR26-CDE.COINBASE` (BTC dated future, Apr 2026).
 
 ### Aliased products (USDC and USD)
@@ -116,10 +134,10 @@ The adapter records the `product_id -> alias` map at instrument bootstrap.
   details and fill history. Fill commissions use that instrument's quote currency. An alias-side order
   remains associated with its submitted instrument.
 
-A strategy holding only USDC can therefore trade `BTC-USDC.COINBASE` end to
-end without referencing the canonical `BTC-USD`. Settlement currency is
-determined by the submitted `product_id`, so an order placed on
-`BTC-USDC.COINBASE` always debits or credits the USDC wallet.
+You can use `BTC-USDC.COINBASE` for both market data and execution without subscribing to `BTC-USD` yourself.
+The shared book does not tell you which wallet Coinbase debits or credits. Check product eligibility,
+available balances in the [key's portfolio](#checking-the-keys-portfolio), and the settlement details
+for your trades.
 
 ## Environments
 
@@ -419,7 +437,7 @@ to that range, so filtering can leave fewer trades within the original bounds. S
 
 The adapter polls the public REST `/market/products/{id}` endpoint at `derivatives_poll_interval_secs`
 (default 15 s). It emits a [`FundingRateUpdate`](../concepts/data/funding_rate_update.md) when
-`funding_rate` in the FCM `future_product_details` payload parses as a decimal.
+`funding_rate` in the `future_product_details` payload parses as a decimal.
 
 The update can include two optional fields.
 
@@ -445,11 +463,8 @@ when its last instrument unsubscribes.
 
 ## Orders capability
 
-The tables below describe the Coinbase **venue** order surface. The shipped
-[`CoinbaseExecutionClient`](#execution-scope) handles spot or CFM derivatives
-based on the configured `account_type`. Coinbase order capabilities differ
-between Spot and Derivatives (perpetuals and dated futures share the same
-FCM order surface).
+The tables describe how the adapter handles orders. Coinbase determines whether it accepts
+each request for the product and account.
 
 ### Execution scope
 
@@ -465,13 +480,26 @@ type. The product family is selected by the `account_type` field on
 Other account types are rejected at factory creation. OMS is always
 `Netting` because the venue does not expose hedge mode.
 
-The Margin client requests the futures catalog and loads supported crypto contracts. `submit_order`
-denies orders whose instrument is absent from the client's execution cache.
+:::warning[One execution client per Coinbase user]
+Coinbase documents a limit of one connection per user for the
+[`user` channel](https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/websocket/user).
+Each execution client opens its own connection and subscribes to all products. Run only one
+execution client at a time for the same Coinbase user, even across Cash and Margin accounts.
+:::
 
-Run one execution client per scope. For both spot and CFM activity on the same trader, create two clients with
-distinct `account_type` values and `account_id`s. Configure an explicit `COINBASE` venue route or a default
-client (see [Execution client routing](../concepts/live.md#execution-client-routing)). When submitting orders,
-pass the intended `client_id`.
+If a node registers multiple Coinbase execution clients for **different users**, give each client
+distinct `account_id` and `client_id` values. The node requires an explicit `COINBASE` venue route or
+a default client even if you pass the intended `client_id` on every submission.
+[Local routing](../concepts/live.md#execution-client-routing) does not change the Coinbase limit.
+
+`submit_order` denies orders until the execution cache contains the instrument.
+
+- **Initial load.** The Margin client requests the futures catalog with `product_type=FUTURE` and
+  loads supported crypto contracts. Both Cash and Margin clients reuse initialized caches on reconnect.
+- **Live updates.** A running execution client accepts new and updated definitions for its product
+  family. When [periodic refresh](#data-client-configuration-options) is enabled, the data client
+  polls `/market/products` without a product type filter. The result can differ from the futures
+  catalog. It publishes new instruments and updates when tracked fields such as price or size increments change.
 
 ### Order types
 
@@ -526,15 +554,15 @@ force. For a time-in-force value outside this matrix, the adapter emits `OrderDe
 
 ### Advanced order features
 
-| Feature            | Spot | Perpetual | Future | Notes                                                                                          |
-| ------------------ | ---- | --------- | ------ | ---------------------------------------------------------------------------------------------- |
-| Order Modification | ✓    | -         | -      | Open GTC variants only; Coinbase rejects futures-venue edits with `CANNOT_EDIT_FUTURES_ORDER`. |
-| Bracket Orders     | -    | -         | -      | *Not currently implemented*. Venue exposes `trigger_bracket_gtc` / `trigger_bracket_gtd`.      |
-| OCO Orders         | -    | -         | -      | *Not supported by Coinbase* as a distinct order type.                                          |
-| Iceberg Orders     | -    | -         | -      | *Not supported by Coinbase*.                                                                   |
-| TWAP Orders        | -    | -         | -      | *Not currently implemented*. Venue exposes `twap_limit_gtd`.                                   |
-| Scaled Orders      | -    | -         | -      | *Not currently implemented*. Venue exposes `scaled_limit_gtc`.                                 |
-| SOR LIMIT IOC      | -    | -         | -      | *Not currently implemented*. Venue exposes `sor_limit_ioc` for smart-order-routed LIMIT IOC.   |
+| Feature            | Spot | Perpetual | Future | Notes                                                                                         |
+| ------------------ | ---- | --------- | ------ | --------------------------------------------------------------------------------------------- |
+| Order Modification | (✓)  | (✓)       | (✓)    | The client sends REST [edit requests](#order-modification). Check eligibility for your order. |
+| Bracket Orders     | -    | -         | -      | *Not currently implemented*. Venue exposes `trigger_bracket_gtc` / `trigger_bracket_gtd`.     |
+| OCO Orders         | -    | -         | -      | *Not supported by Coinbase* as a distinct order type.                                         |
+| Iceberg Orders     | -    | -         | -      | *Not supported by Coinbase*.                                                                  |
+| TWAP Orders        | -    | -         | -      | *Not currently implemented*. Venue exposes `twap_limit_gtd`.                                  |
+| Scaled Orders      | -    | -         | -      | *Not currently implemented*. Venue exposes `scaled_limit_gtc`.                                |
+| SOR LIMIT IOC      | -    | -         | -      | *Not currently implemented*. Venue exposes `sor_limit_ioc` for smart-order-routed LIMIT IOC.  |
 
 See the [Create Order reference](https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/rest-api/orders/create-order)
 and [Edit Order reference](https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/rest-api/orders/edit-order)
@@ -542,17 +570,26 @@ for the underlying venue specification.
 
 ### Position controls (derivatives)
 
-| Control       | Notes                                       |
-| ------------- | ------------------------------------------- |
-| Leverage      | Set per order; default `1.0`.               |
-| Margin type   | Set per order: cross (default) or isolated. |
-| Position mode | One-way only; hedge mode is not exposed.    |
+| Control       | Adapter behavior                                             |
+| ------------- | ------------------------------------------------------------ |
+| Leverage      | Sends `leverage` when you set `default_leverage`.            |
+| Margin type   | Sends `margin_type` when you set `default_margin_type`.      |
+| Position mode | Uses one-way netting. The client does not expose hedge mode. |
+
+On each submission, the Margin client sends the fields you configure. The Cash client omits both.
+For `CoinbaseMarginType`, use `Cross` or `Isolated` in Rust and `CROSS` or `ISOLATED` in Python.
+The Create Order schema lists defaults of `1.0` and `CROSS` and describes `MarginType` for INTX
+perpetuals. Do not assume these fields let you select leverage or isolated margin for CFM contracts.
+Check Coinbase's [US derivatives margin requirements](https://help.coinbase.com/en/coinbase/derivatives/us-derivatives-leverage-margin)
+for the contract and side.
 
 ### Batch operations
 
+The client sends one `Create Order` request per individual order that passes local checks.
+
 | Operation    | Notes                                                                                                                                         |
 | ------------ | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| Batch Submit | Not supported. Each order is one `Create Order` request.                                                                                      |
+| Batch Submit | Not supported. `submit_order_list` emits `OrderDenied` (`UNSUPPORTED_ORDER_LIST`) for each order and sends no `Create Order` requests.        |
 | Batch Modify | Not supported. Each edit is one `Edit Order` request.                                                                                         |
 | Batch Cancel | `POST /api/v3/brokerage/orders/batch_cancel` accepts an `order_ids` array. No documented max size; per-order success/failure in the response. |
 
@@ -560,15 +597,25 @@ for the underlying venue specification.
 
 | Feature              | Spot | Perpetual | Future | Notes                                       |
 | -------------------- | ---- | --------- | ------ | ------------------------------------------- |
-| Query open orders    | ✓    | ✓         | ✓      | List all active orders.                     |
+| Query open orders    | ✓    | ✓         | ✓      | Active orders within the query scope.       |
 | Query order history  | ✓    | ✓         | ✓      | Historical order data with cursor paging.   |
 | Order status updates | ✓    | ✓         | ✓      | Real-time state changes via `user` channel. |
 | Trade history        | ✓    | ✓         | ✓      | Execution and fill reports.                 |
 
-Bulk order reports include working and in-flight orders regardless of when they were created.
-The creation-time window applies only to closed orders. For open-only and time-bounded checks,
-the client queries each active status separately because Coinbase rejects combined active status
-filters. An order that changes status during the scan can fall between those requests.
+The adapter omits `order_placement_source` from
+[List Orders](https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/rest-api/orders/list-orders).
+Coinbase defaults to `RETAIL_ADVANCED`. Even after the client reads every page, orders from other
+placement sources can be absent. This limit also applies to [cancel-all](#cancellation) and the
+[cleanup binary](#diagnostic-binaries).
+
+If Coinbase returns `has_next: true` with an empty `cursor`, both cancellation scans stop with
+the orders collected so far. The same early stop affects lookups by client order ID alone and
+the order history scan for [fill discovery](#user-websocket-channel).
+
+Within that scope, bulk order reports include working and in-flight orders regardless of when they
+were created. The creation-time window applies only to closed orders. For open-only and time-bounded
+checks, the client queries each active status separately to avoid Coinbase rejecting combined active
+status filters. An order that changes status during the scan can fall between those requests.
 
 Direct bulk reports and unbounded mass status fail if any page of a required order or fill query
 fails. The adapter rejects a page that requires a valid proof token (`proof_token_required: true`),
@@ -581,9 +628,9 @@ even if the page is empty. See [Bounded mass status](#bounded-mass-status) for p
 
 ### Derivatives trading
 
-Coinbase derivatives trade through the FCM (Futures Commission Merchant) venue. The exec client submits orders
-through the same `POST /orders` endpoint used for spot. Per-order `leverage` and `margin_type` (`CROSS` or
-`ISOLATED`) defaults come from `CoinbaseExecutionClientConfig.default_leverage` and `default_margin_type`.
+The Margin client submits Coinbase Financial Markets (CFM) orders through the same `POST /orders`
+endpoint as spot. The futures catalog uses `product_venue: "FCM"` (Futures Commission Merchant)
+for these products. See [Position controls](#position-controls-derivatives) for the optional order fields.
 Margin balances update from both the REST `cfm/balance_summary` endpoint (connect-time snapshot,
 `query_account`, and on WebSocket reconnect) and the authenticated `futures_balance_summary` WebSocket
 channel. Position reports come from the REST `cfm/positions` endpoints.
@@ -646,16 +693,21 @@ If you specify a quote amount for any of these orders, neither client sends an H
 
 ### Order modification
 
-`modify_order` posts to `/orders/edit` with the typed `EditOrderRequest`.
-Coinbase supports edits on open GTC variants only, and rejects edits on
-futures-venue orders with `CANNOT_EDIT_FUTURES_ORDER`, so modification is
-effectively spot-only. Other order types must use cancel-replace.
+`modify_order` requires a venue order ID and at least one of `price`, `quantity`, or `trigger_price`.
+Otherwise the client emits `OrderModifyDenied` without sending a request.
 
-Coinbase's `/orders/edit` requires both `price` and `size` even when only one changes. It reads an omitted
-`size` as 0 and rejects it with `INVALID_EDITED_SIZE` or `CANNOT_EDIT_TO_BELOW_FILLED_SIZE`. The exec client
-auto-fills missing fields from the cached order, so strategies can call `modify_order(price=X)` without
-repeating the current quantity. Values from the `ModifyOrder` command win. Otherwise the cached order's
-current `price` and `quantity` are used.
+Coinbase's [Edit Order schema](https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/rest-api/orders/edit-order)
+requires `price` and `size`. The client posts an `EditOrderRequest` to `/orders/edit` using the requested
+values. It fills in missing price or quantity from the cached order when available. For a price-only edit, the
+client uses the cached quantity. It sends a supplied `trigger_price` as `stop_price`.
+
+If a request omits `size`, Coinbase can treat it as zero and reject the edit with
+`INVALID_EDITED_SIZE` or `CANNOT_EDIT_TO_BELOW_FILLED_SIZE`.
+
+Plan edits only for eligible open GTC orders (`LIMIT` and some `STOP_LIMIT` configurations).
+Confirm eligibility with Coinbase first. Possible rejections include `CANNOT_EDIT_FUTURES_ORDER`.
+If you must cancel and replace an order, confirm that the original can no longer fill and account
+for any fills before you submit the replacement.
 
 Venue edit failures emit `OrderModifyRejected` with the typed `EditOrderResponse`
 reason (preferring `edit_failure_reason`, falling back to `preview_failure_reason`).
@@ -664,18 +716,30 @@ an update, query result, or reconciliation resolves it.
 
 ### Cancellation
 
-- `cancel_order` posts a single-id `batch_cancel`. An explicit per-order venue failure surfaces as
-  `OrderCancelRejected`. A whole-request transport failure with unknown venue outcome leaves the order in
-  `PENDING_CANCEL` for reconciliation.
-- `cancel_all_orders` lists open orders via REST without the `OPEN`-only filter (because Coinbase's `OPEN`
-  filter excludes `PENDING` and `QUEUED` orders that are still cancelable), filters locally to
-  `{Accepted, Triggered, PendingUpdate, PartiallyFilled}` and the requested side, then chunks `batch_cancel`
-  calls in groups of 100. Per-order venue failures emit `OrderCancelRejected`. Whole-request failures with
-  unknown venue outcome leave affected orders pending reconciliation.
-- `batch_cancel_orders` splits repeated venue order IDs into separate requests so each reply
-  identifies one command UUID. Other chunks contain up to 100 orders. It surfaces explicit per-order
-  venue failures as `OrderCancelRejected`. Transport failures with unknown
-  venue outcome leave affected orders pending reconciliation.
+The client uses [Cancel Orders](https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/rest-api/orders/cancel-order)
+for all three commands. The commands can return before the REST calls finish. Coinbase's per-order
+`success: true` confirms submission of the cancellation request.
+Check the order's final status and fills before assuming it stopped trading.
+
+**Explicit IDs.** `cancel_order` targets one venue order ID. `batch_cancel_orders` uses the supplied
+venue order IDs. Neither command lists orders. A missing venue ID causes `OrderCancelDenied` for
+that order. The batch continues with the other IDs.
+
+**Cancel-all.** `cancel_all_orders` can cancel other strategies' orders for the requested instrument.
+It queries [order history](#order-querying) without a strategy or `OPEN` filter.
+
+- The scan can include `PENDING`, `QUEUED`, and `EDIT_QUEUED` orders. The client selects reports
+  with status `Accepted`, `Triggered`, `PendingUpdate`, or `PartiallyFilled` and applies the
+  requested side, if any.
+- If the scan fails, the client logs the error and sends no cancellations or per-order rejections.
+  The HTTP client skips orders it cannot map to instruments or parse into reports.
+
+For batch cancel and cancel-all, each request contains at most 100 IDs. The client sends
+repeated venue order IDs in separate requests to correlate each response with its command UUID.
+
+An explicit per-order failure emits `OrderCancelRejected` when the client can match it to a client
+order ID. If an HTTP failure leaves the venue outcome unknown, an order in `PENDING_CANCEL`
+stays pending until a venue update or reconciliation resolves it.
 
 ### User WebSocket channel
 
@@ -719,15 +783,20 @@ preview/new-order equivalent) is emitted with `due_post_only = true` so
 strategies can react to post-only crossings (typically by re-quoting against
 the new TOB).
 
-On reconnect, the client refreshes account state. Fill discovery runs throughout the connection from
-the venue timestamp recorded before its first connection, with no fixed lookback window. Each scan
-also pages through the account's full REST order history, then filters for filled orders whose last
-fill is at or after that timestamp. A closed order can therefore hold recovery pending before its
-fills appear in the trade history. Each poll reprocesses matching orders, including already reconciled
-orders and orders that fill and close while disconnected. Each target requires a REST order read and
-its complete fill history. REST usage depends on the account's full order history and grows with
-activity during the client instance; see [Rate limiting](#rate-limiting). Pending targets and published
-recovery state survive disconnects of the same client instance.
+On reconnect, the client refreshes account state. Fill discovery runs throughout the connection.
+It uses the venue timestamp recorded before the first connection as its cutoff, with no fixed
+lookback window. Each scan checks two sources for instruments in the execution cache.
+
+- **Orders.** The client pages through [order history](#order-querying). It selects reports with
+  positive filled quantity and a last fill time at or after the cutoff. A missing or invalid last
+  fill time falls back to the report's acceptance time.
+- **Fills.** The client reads fills since the cutoff. If an observed fill's order is absent from
+  the selected reports, the client requests that order by venue ID.
+
+A closed order can hold recovery pending until its fills appear in the trade history. Each poll
+reprocesses matching orders, including already reconciled orders and orders that fill and close
+while disconnected. Pending targets and published recovery state survive disconnects of the
+same client instance. See [Rate limiting](#rate-limiting) for the cost of these reads.
 
 ### Fill deduplication
 
@@ -774,9 +843,14 @@ from the REST `cfm/positions` (list) and `cfm/positions/{product_id}` (single) e
 After a successful bulk position check, the engine can infer flatness from a Margin client's omission
 only for futures in that client's execution cache.
 
-Open orders and historical fills are reconciled from REST via
-`generate_order_status_report(s)` and `generate_fill_reports` on connect
-and on the standard reconciliation interval set by `LiveExecutionEngineConfig`.
+When enabled, startup reconciliation requests REST order and fill history as part of mass status.
+Runtime open-order and position checks use separate optional intervals in `LiveExecutionEngineConfig`.
+
+- An open-order check (`generate_order_status_reports`) can trigger a targeted REST query
+  (`generate_order_status_report`) and a lookup for missing fills (`generate_fill_reports`).
+- If a position check finds a discrepancy, the engine can also request REST fill history to resolve it.
+
+The adapter also polls for [fills](#user-websocket-channel) independently of these checks.
 
 Cash reports cover spot instruments. Margin reports cover supported CFM derivatives. The client drops
 out-of-scope records with a debug log and resolves in-scope instruments from its execution cache.
@@ -816,9 +890,10 @@ When the REST limit is exceeded, Coinbase returns HTTP `429` with this body:
 }
 ```
 
-Each recovery poll pages through fills since the first connection and the account's full order
-history. It also reads each matching filled order and its complete fill history. This costs at least
-two discovery requests plus two requests per filled order, before pagination and HTTP retries.
+Each recovery poll reads fills since the first connection and pages through
+[order history](#order-querying). It also reads each matching filled order
+and its complete fill history. This costs at least two discovery requests plus two requests per
+filled order, before pagination and HTTP retries.
 The default five-second interval corresponds to 720 polls per hour before delays. Raise `retry_delay_max_ms`
 to reduce this REST usage; targeted order queries and user updates can trigger additional scans.
 
@@ -897,8 +972,8 @@ It also limits how long a subscription command waits for an active connection du
 | `retry_delay_initial_ms` | `100`          | Initial retry delay (at least 1 ms).                                                                 |
 | `retry_delay_max_ms`     | `5,000`        | HTTP retry cap and recovery polling interval (milliseconds). See the bounds below.                   |
 | `account_type`           | `Cash`         | `Cash` for spot or `Margin` for CFM derivatives. See [Execution scope](#execution-scope).            |
-| `default_margin_type`    | `None`         | Default `CoinbaseMarginType` (`Cross` or `Isolated`) applied to derivatives orders. Ignored on Cash. |
-| `default_leverage`       | `None`         | Default leverage applied to derivatives orders. Ignored on Cash.                                     |
+| `default_margin_type`    | `None`         | Optional margin type sent on Margin orders. See [Position controls](#position-controls-derivatives). |
+| `default_leverage`       | `None`         | Optional leverage sent on Margin orders. See [Position controls](#position-controls-derivatives).    |
 | `retail_portfolio_id`    | `None`         | Legacy order field. Leave unset for CDP keys. See [Portfolios](#portfolios).                         |
 | `transport_backend`      | `Sockudo`      | WebSocket transport backend.                                                                         |
 
@@ -932,8 +1007,6 @@ The current Python examples show how to pair these configs with
 
 ### Venue-side
 
-- Order modification is restricted to open GTC orders and is rejected on futures-venue orders with
-  `CANNOT_EDIT_FUTURES_ORDER`. Everything else must use cancel-replace.
 - OCO orders are not exposed as a distinct order type.
 - Trailing stop, MARKET_IF_TOUCHED, LIMIT_IF_TOUCHED, and iceberg orders are
   not supported by Coinbase.
@@ -947,11 +1020,9 @@ The current Python examples show how to pair these configs with
 
 ### Adapter-side
 
-- **One product family per client.** Submission, modification, cancellation,
-  and report generation are filtered to the configured product family (spot
-  under `AccountType::Cash`; perp + dated futures under `AccountType::Margin`).
-  Orders whose instrument falls outside the bootstrapped cache are denied.
-  See [Execution scope](#execution-scope).
+- **One product family per client.** The [execution scope](#execution-scope) limits submissions
+  and reconciliation reports. Do not rely on it to restrict edits or [cancellations](#cancellation)
+  to a product family.
 - **Position reports are always empty for Cash accounts.** Coinbase spot has
   no positions. Derivatives (CFM) position reports come from `cfm/positions`
   and appear only on Margin clients.
@@ -961,11 +1032,6 @@ The current Python examples show how to pair these configs with
   It retains that enrichment until a closed REST status is published. The lookup adds latency.
   The metadata supplies external order status reports; known orders use native lifecycle events.
   See [User WebSocket channel](#user-websocket-channel) for amendments and fill recovery.
-- **Cancel-all and batch-cancel REST list failures are logged only.** If the list-open-orders REST call fails,
-  no per-order `OrderCancelRejected` is emitted. Orders remain in `PendingCancel` until the next
-  reconciliation recovers them. Mirrors the Bybit adapter pattern.
-- **Newly listed products require a reconnect to be tradeable.** The instrument cache is populated on connect.
-  Products listed after that are not in the cache and `submit_order` will deny them.
 - **MARKET orders default to IOC.** A `MarketOrder` constructed with the Nautilus default `TimeInForce::Gtc`
   is mapped to `market_market_ioc` at the venue. Explicit `TimeInForce::Ioc` is honored. `TimeInForce::Fok`
   routes to `market_market_fok`, which Coinbase documents as perpetuals-only and rejects at runtime on spot
@@ -985,11 +1051,26 @@ account hygiene:
   `/orders/preview` for `BTC-USD` and `BTC-USDC`, and surfaces per-product
   gating flags. Run it with `cargo run --bin coinbase-http-private --package nautilus-coinbase`
   when you need order previews.
-- `coinbase-cancel-all-open` cancels every open order on the authenticated
-  CDP key. Useful between test runs to clear resting orders.
+- `coinbase-cancel-all-open` sends live cancellation requests. Use it between test runs only
+  if you intend to cancel any resting orders the scan finds.
 
 The two authenticated binaries read `COINBASE_API_KEY` and
 `COINBASE_API_SECRET` from the environment.
+
+:::warning[The cleanup binary can cancel unrelated orders and leave others open]
+
+- **Scope.** `coinbase-cancel-all-open` scans the authenticated key's [order history](#order-querying)
+  without an instrument or strategy filter. It loads spot instruments first but can look up other products.
+- **Limit.** The binary selects at most 100 `OPEN` orders before skipping orders it cannot map or parse.
+  It excludes `PENDING`, `QUEUED`, and `EDIT_QUEUED` orders.
+- **Successful exit.** The binary logs individual cancellation failures and can still exit successfully.
+  It does not confirm closure or close positions.
+- **Failed exit.** If the scan fails, the binary sends no cancellations. If the batch request fails,
+  Coinbase may already have received it. Check the outcome before retrying.
+
+Before treating the account as flat, independently check Coinbase for remaining orders across
+products and placement sources. Check recent fills, spot wallet balances, and open derivatives positions.
+:::
 
 ## Contributing
 
