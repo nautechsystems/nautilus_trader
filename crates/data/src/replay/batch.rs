@@ -219,25 +219,20 @@ mod tests {
             },
         },
         identifiers::InstrumentId,
+        instruments::{InstrumentAny, stubs::equity_aapl},
         types::Price,
-    };
-    #[cfg(feature = "defi")]
-    use nautilus_model::{
-        defi::{
-            DefiData,
-            data::block::BlockPosition,
-            pool_analysis::snapshot::{PoolAnalytics, PoolSnapshot, PoolState},
-        },
-        identifiers::{Symbol, Venue},
     };
     use rstest::rstest;
 
     use super::*;
+    #[cfg(feature = "defi")]
+    use crate::replay::fixtures::{defi_pool_snapshot, defi_snapshot};
 
     #[rstest]
     fn test_homogeneous_data_uses_typed_storage_for_every_non_defi_static_variant() {
         let instrument_id = InstrumentId::from("ETHUSDT-PERP.BINANCE");
         let data = vec![
+            Data::Instrument(Box::new(InstrumentAny::Equity(equity_aapl()))),
             Data::BookDelta(stub_delta()),
             Data::BookDeltas(Box::new(stub_deltas())),
             Data::BookDepth(Box::new(stub_depth10())),
@@ -273,7 +268,11 @@ mod tests {
             Data::InstrumentStatus(stub_instrument_status()),
             Data::InstrumentClose(stub_instrument_close()),
         ];
-        assert_eq!(data.len(), 12, "every static Data variant needs a case");
+        assert_eq!(
+            data.len(),
+            13,
+            "every typed static Data variant needs a case"
+        );
 
         for item in data {
             let batch = ReplayBatch::from_data(vec![item]);
@@ -281,7 +280,8 @@ mod tests {
             assert_eq!(batch.len(), 1);
 
             match (&batch, batch.get(0)) {
-                (ReplayBatch::Typed(DataBatch::BookDelta(_)), Some(DataRef::BookDelta(_)))
+                (ReplayBatch::Typed(DataBatch::Instrument(_)), Some(DataRef::Instrument(_)))
+                | (ReplayBatch::Typed(DataBatch::BookDelta(_)), Some(DataRef::BookDelta(_)))
                 | (ReplayBatch::Typed(DataBatch::BookDeltas(_)), Some(DataRef::BookDeltas(_)))
                 | (ReplayBatch::Typed(DataBatch::BookDepth(_)), Some(DataRef::BookDepth(_)))
                 | (ReplayBatch::Typed(DataBatch::Quote(_)), Some(DataRef::Quote(_)))
@@ -308,11 +308,24 @@ mod tests {
     }
 
     #[rstest]
+    fn test_empty_data_uses_empty_compatibility_batch() {
+        let mut batch = ReplayBatch::from_data(Vec::new());
+
+        assert!(matches!(batch, ReplayBatch::Compatibility(_)));
+        assert_eq!(batch.len(), 0);
+        assert!(batch.get(0).is_none());
+        assert_eq!(batch.get_owned(0), None);
+        assert_eq!(batch.take_owned(0), None);
+        assert_eq!(batch.ts_consumed(), None);
+    }
+
+    #[rstest]
     fn test_homogeneous_data_preserves_item_order() {
         let first = QuoteTick {
             ts_init: UnixNanos::from(7),
             ..QuoteTick::default()
         };
+
         let second = QuoteTick {
             ts_init: UnixNanos::from(3),
             ..QuoteTick::default()
@@ -321,14 +334,11 @@ mod tests {
         let batch = ReplayBatch::from_data(vec![Data::Quote(first), Data::Quote(second)]);
 
         assert_eq!(batch.len(), 2);
-        assert!(matches!(
-            batch.get(0),
-            Some(DataRef::Quote(quote)) if quote.ts_init == UnixNanos::from(7)
-        ));
-        assert!(matches!(
-            batch.get(1),
-            Some(DataRef::Quote(quote)) if quote.ts_init == UnixNanos::from(3)
-        ));
+        assert!(matches!(batch.get(0), Some(DataRef::Quote(q)) if q == &first));
+        assert!(matches!(batch.get(1), Some(DataRef::Quote(q)) if q == &second));
+        assert!(batch.get(2).is_none());
+        assert_eq!(batch.get_owned(0), Some(Data::Quote(first)));
+        assert_eq!(batch.ts_consumed(), None);
     }
 
     #[rstest]
@@ -363,6 +373,7 @@ mod tests {
         let deltas_len = deltas.deltas.len();
         let deltas_ptr = deltas.deltas.as_ptr();
         let batch = ReplayBatch::from_data(vec![Data::BookDeltas(Box::new(deltas))]);
+
         let Some(DataRef::BookDeltas(converted)) = batch.get(0) else {
             panic!("expected deltas batch item");
         };
@@ -376,30 +387,62 @@ mod tests {
         assert_eq!(converted.deltas.as_ptr(), deltas_ptr);
     }
 
+    #[rstest]
+    fn test_book_deltas_take_owned_moves_once_and_records_ts_consumed() {
+        let mut deltas = Box::new(stub_deltas());
+        deltas.ts_init = UnixNanos::from(42);
+        let expected = deltas.clone();
+        let box_ptr = std::ptr::from_ref(deltas.as_ref());
+        let rows_ptr = deltas.deltas.as_ptr();
+
+        let mut batch = ReplayBatch::from_book_deltas(deltas);
+
+        assert_eq!(batch.len(), 1);
+
+        let Some(DataRef::BookDeltas(peeked)) = batch.get(0) else {
+            panic!("expected book deltas batch item");
+        };
+
+        assert_eq!(peeked.instrument_id, expected.instrument_id);
+        assert_eq!(peeked.deltas, expected.deltas);
+        assert_eq!(peeked.flags, expected.flags);
+        assert_eq!(peeked.sequence, expected.sequence);
+        assert_eq!(peeked.ts_event, expected.ts_event);
+        assert_eq!(peeked.ts_init, expected.ts_init);
+        assert!(batch.get(1).is_none());
+        assert_eq!(batch.ts_consumed(), None);
+        assert_eq!(batch.take_owned(1), None);
+        assert_eq!(batch.len(), 1);
+
+        let Some(Data::BookDeltas(taken)) = batch.take_owned(0) else {
+            panic!("expected owned book deltas");
+        };
+
+        assert_eq!(std::ptr::from_ref(taken.as_ref()), box_ptr);
+        assert_eq!(taken.deltas.as_ptr(), rows_ptr);
+        assert_eq!(taken.instrument_id, expected.instrument_id);
+        assert_eq!(taken.deltas, expected.deltas);
+        assert_eq!(taken.flags, expected.flags);
+        assert_eq!(taken.sequence, expected.sequence);
+        assert_eq!(taken.ts_event, expected.ts_event);
+        assert_eq!(taken.ts_init, expected.ts_init);
+        assert_eq!(batch.len(), 0);
+        assert!(batch.get(0).is_none());
+        assert_eq!(batch.take_owned(0), None);
+        assert_eq!(batch.ts_consumed(), Some(UnixNanos::from(42)));
+    }
+
     #[cfg(feature = "defi")]
     #[rstest]
     fn test_defi_data_uses_typed_storage() {
-        let instrument_id = InstrumentId::new(Symbol::from("ETH/USDC"), Venue::from("UNISWAPV3"));
-        let snapshot = PoolSnapshot::new(
-            instrument_id,
-            PoolState::default(),
-            Vec::new(),
-            Vec::new(),
-            PoolAnalytics::default(),
-            BlockPosition::new(12, "0xabc".to_string(), 3, 4),
-            UnixNanos::from(5),
-            UnixNanos::from(6),
-        );
-        let expected = snapshot.clone();
-        let batch =
-            ReplayBatch::from_data(vec![Data::Defi(Box::new(DefiData::PoolSnapshot(snapshot)))]);
+        let expected = defi_pool_snapshot(5, 6, 12, "0xabc", 3, 4);
+        let batch = ReplayBatch::from_data(vec![defi_snapshot(5, 6, 12, "0xabc", 3, 4)]);
 
         assert!(matches!(batch, ReplayBatch::Typed(DataBatch::Defi(_))));
         assert_eq!(batch.len(), 1);
         assert!(matches!(
             batch.get(0),
-            Some(DataRef::Defi(DefiData::PoolSnapshot(snapshot)))
-                if snapshot == &expected
+            Some(DataRef::Defi(snapshot)) if snapshot == &expected
         ));
     }
 }
