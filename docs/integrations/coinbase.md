@@ -787,6 +787,21 @@ fills when complete fill coverage exceeds it or a terminal `Filled` report estab
 Quote-sized market orders wait for terminal REST totals, then normalize their quantity to base units
 before publishing fills. Order statuses `PENDING`, `QUEUED`, and `OPEN` map to `OrderStatus::Accepted`.
 
+`OrderStatusReport.cancel_reason` carries the reason that Coinbase gives for three statuses. Reports with
+any other status carry none:
+
+- **Canceled or expired.** The REST `cancel_message` or the user-channel `cancel_reason`, such as
+  `User requested cancel` or `Order expired`.
+- **Rejected.** The REST `reject_message`, or the REST `reject_reason` when the message has no usable value.
+  For the user channel, its reject reason.
+
+Blank values and `REJECT_REASON_UNSPECIFIED` set no reason. Events use the reason as follows:
+
+- **Reconciled reports.** `OrderCanceled` takes the reason when there is one. `OrderRejected` takes it, or
+  `UNKNOWN` when there is none. `OrderExpired` has no reason field.
+- **Orders the adapter tracks.** The adapter emits `OrderCanceled` without a reason. It tracks every
+  cached order for its account, including an external order that it saw open before the cancellation.
+
 A `submit_order` rejection carrying `INVALID_LIMIT_PRICE_POST_ONLY` (or the
 preview/new-order equivalent) is emitted with `due_post_only = true` so
 strategies can react to post-only crossings (typically by re-quoting against

@@ -20,3 +20,19 @@ These fields hold replacement values:
 
 All other fields hold the values that Coinbase sent, including the different `end_time` values in the two
 `user` channel files.
+
+## Canceled and expired order captures
+
+These files hold payloads that the Coinbase Advanced Trade production API sent on 2026-12-28 for two
+closed limit orders on `BTC-USDC`:
+
+| File                       | Source                                                    | Order                |
+| -------------------------- | --------------------------------------------------------- | -------------------- |
+| `http_order_canceled.json` | REST `GET /api/v3/brokerage/orders/historical/{order_id}` | `GTC`, user canceled |
+| `http_order_expired.json`  | REST `GET /api/v3/brokerage/orders/historical/{order_id}` | `GTD`, expired       |
+| `ws_user_canceled.json`    | WebSocket `user` channel                                  | `GTC`, user canceled |
+| `ws_user_expired.json`     | WebSocket `user` channel                                  | `GTD`, expired       |
+
+The IDs in `order_id`, `client_order_id`, `user_id` (REST only), and `retail_portfolio_id` are replacement
+values. All other fields hold the values that Coinbase sent, and the channel files keep its key spelling,
+`reject_Reason`.

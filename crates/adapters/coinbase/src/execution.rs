@@ -1976,6 +1976,7 @@ impl UserOrderRecovery {
                     let mut accepted = report.clone();
                     if accepted.order_status != OrderStatus::Rejected {
                         accepted.order_status = OrderStatus::Accepted;
+                        accepted.cancel_reason = None;
                     }
 
                     accepted.filled_qty = Quantity::zero(report.filled_qty.precision);
@@ -5837,6 +5838,170 @@ mod tests {
     }
 
     #[rstest]
+    #[case::canceled(CANCELED, "CANCELLED", OrderStatus::Canceled, "User requested cancel")]
+    #[case::expired(EXPIRED, "EXPIRED", OrderStatus::Expired, "Order expired")]
+    #[case::rejected(CANCELED, "FAILED", OrderStatus::Rejected, "Order would be post-only")]
+    #[tokio::test]
+    async fn test_external_terminal_recovery_carries_venue_reason(
+        #[case] (user_message, rest_order): (&str, &str),
+        #[case] status: &str,
+        #[case] expected: OrderStatus,
+        #[case] reason: &str,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let node = recovery_node();
+        let carrier = setup_external_order(&spec, &node, user_message, rest_order, false);
+        {
+            let mut state = spec.state.lock();
+            state.order["order"]["status"] = status.into();
+            if expected == OrderStatus::Rejected {
+                state.order["order"]["reject_message"] = reason.into();
+            }
+            state.fills["fills"].as_array_mut().unwrap().clear();
+        }
+
+        spec.recovery.handle_update(carrier).await;
+        let reports = spec.reports();
+        apply_recovery_reports(&node, &reports);
+
+        let [ExecutionReport::Order(first), ExecutionReport::Order(last)] = reports.as_slice()
+        else {
+            panic!("expected two order reports, was {reports:?}");
+        };
+
+        let cache = node.kernel().cache.borrow();
+        let order = cache.order(&ClientOrderId::from("TEST-1")).unwrap();
+        let events = order.events();
+        assert_eq!(last.order_status, expected);
+        assert_eq!(last.cancel_reason.as_deref(), Some(reason));
+        assert_eq!(order.status(), expected);
+
+        if expected == OrderStatus::Rejected {
+            assert_eq!(first.order_status, OrderStatus::Rejected);
+            assert_eq!(first.cancel_reason.as_deref(), Some(reason));
+        } else {
+            assert_eq!(first.order_status, OrderStatus::Accepted);
+            assert_eq!(first.cancel_reason, None);
+        }
+
+        match events.as_slice() {
+            [
+                OrderEventAny::Initialized(_),
+                OrderEventAny::Accepted(_),
+                OrderEventAny::Canceled(event),
+            ] => assert_eq!(event.reason, Some(Ustr::from(reason))),
+            [
+                OrderEventAny::Initialized(_),
+                OrderEventAny::Accepted(_),
+                OrderEventAny::Expired(_),
+            ] => assert_eq!(expected, OrderStatus::Expired),
+            [
+                OrderEventAny::Initialized(_),
+                OrderEventAny::Rejected(event),
+            ] => {
+                assert_eq!(event.reason, Ustr::from(reason));
+                assert!(event.due_post_only);
+            }
+            other => panic!("unexpected events: {other:?}"),
+        }
+    }
+
+    #[rstest]
+    #[case::canceled("CANCELLED")]
+    #[case::rejected("FAILED")]
+    #[tokio::test]
+    async fn test_channel_report_reconciles_with_venue_reason(#[case] status: &str) {
+        let spec = RecoverySpec::new().await;
+        let node = recovery_node();
+        let (user_message, rest_order) = CANCELED;
+        let mut payload: serde_json::Value = serde_json::from_str(user_message).unwrap();
+        let fields = &mut payload["events"][0]["orders"][0];
+        fields["status"] = status.into();
+        fields["reject_Reason"] = "HOLD_FAILURE".into();
+        let user_message = payload.to_string();
+        let carrier = setup_external_order(&spec, &node, &user_message, rest_order, false);
+
+        let report = prepare_user_order_report(carrier, Some(make_limit_context())).unwrap();
+        node.kernel()
+            .exec_engine
+            .borrow_mut()
+            .reconcile_order_status_report(&report);
+
+        let cache = node.kernel().cache.borrow();
+        let order = cache.order(&ClientOrderId::from("TEST-1")).unwrap();
+        match (status, order.events().last().unwrap()) {
+            ("CANCELLED", OrderEventAny::Canceled(event)) => {
+                assert_eq!(event.reason, Some(Ustr::from("User requested cancel")));
+            }
+            ("FAILED", OrderEventAny::Rejected(event)) => {
+                assert_eq!(event.reason, Ustr::from("HOLD_FAILURE"));
+                assert!(!event.due_post_only);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[rstest]
+    #[case::canceled("CANCELLED", CbStatus::Cancelled)]
+    #[case::rejected("FAILED", CbStatus::Failed)]
+    #[tokio::test]
+    async fn test_known_order_recovery_uses_reason_for_rejection_only(
+        #[case] rest_status: &str,
+        #[case] status: CbStatus,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        {
+            let mut state = spec.state.lock();
+            state.order["order"]["status"] = rest_status.into();
+            state.order["order"]["filled_size"] = "0".into();
+            state.order["order"]["cancel_message"] = "User requested cancel".into();
+            state.order["order"]["reject_message"] = "Hold failed".into();
+            state.fills["fills"].as_array_mut().unwrap().clear();
+        }
+
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(TraderId::from("TRADER-001"))
+            .strategy_id(StrategyId::from("STRATEGY-007"))
+            .instrument_id(InstrumentId::from("BTC-USD.COINBASE"))
+            .client_order_id(ClientOrderId::from("client-1"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1.00000000"))
+            .price(Price::from("10000.00"))
+            .build();
+
+        let factory = OrderEventFactory::new(
+            TraderId::from("TRADER-001"),
+            AccountId::from("COINBASE-001"),
+            AccountType::Cash,
+            None,
+        );
+        let submitted = factory.generate_order_submitted(&order, UnixNanos::from(10));
+        order.apply(submitted).unwrap();
+        let node = recovery_node();
+        node.kernel()
+            .cache
+            .borrow_mut()
+            .add_order(order, None, None, false)
+            .unwrap();
+        spec.attach(&node);
+
+        let update = make_user_order_update("0", "1.0", "0", "0", status);
+        spec.recovery.handle_update(make_carrier(update)).await;
+        spec.apply(&node);
+
+        let cache = node.kernel().cache.borrow();
+        let order = cache.order(&ClientOrderId::from("client-1")).unwrap();
+        match (rest_status, order.events().last().unwrap()) {
+            ("CANCELLED", OrderEventAny::Canceled(event)) => assert_eq!(event.reason, None),
+            ("FAILED", OrderEventAny::Rejected(event)) => {
+                assert_eq!(event.reason, Ustr::from("Hold failed"));
+                assert!(!event.due_post_only);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[rstest]
     #[case::gtc(TimeInForce::Gtc, CbTif::GoodUntilCancelled)]
     #[case::gtd(TimeInForce::Gtd, CbTif::GoodUntilDateTime)]
     #[tokio::test]
@@ -5981,6 +6146,16 @@ mod tests {
         );
     }
 
+    const CANCELED: (&str, &str) = (
+        include_str!("../test_data/ws_user_canceled.json"),
+        include_str!("../test_data/http_order_canceled.json"),
+    );
+
+    const EXPIRED: (&str, &str) = (
+        include_str!("../test_data/ws_user_expired.json"),
+        include_str!("../test_data/http_order_expired.json"),
+    );
+
     const GTD_LIMIT: (&str, &str, &str) = (
         include_str!("../test_data/ws_user_gtd_limit.json"),
         include_str!("../test_data/http_order_gtd_limit.json"),
@@ -5999,6 +6174,18 @@ mod tests {
         (user_message, rest_order, end_time): (&str, &str, &str),
         is_snapshot: bool,
     ) -> (UserOrderUpdate, UnixNanos) {
+        let carrier = setup_external_order(spec, node, user_message, rest_order, is_snapshot);
+        let expire_time = crate::http::parse::parse_rfc3339_timestamp(end_time).unwrap();
+        (carrier, expire_time)
+    }
+
+    fn setup_external_order(
+        spec: &RecoverySpec,
+        node: &LiveNode,
+        user_message: &str,
+        rest_order: &str,
+        is_snapshot: bool,
+    ) -> UserOrderUpdate {
         let InstrumentAny::CurrencyPair(mut pair) = test_instrument() else {
             unreachable!()
         };
@@ -6008,6 +6195,9 @@ mod tests {
         pair.quote_currency = Currency::USDC();
         let instrument = InstrumentAny::CurrencyPair(pair);
         spec.recovery.http_client.cache_instrument(&instrument);
+        spec.recovery
+            .instruments
+            .insert("BTC-USDC".into(), instrument.clone());
         node.kernel()
             .cache
             .borrow_mut()
@@ -6022,9 +6212,7 @@ mod tests {
         };
 
         let update = events.remove(0).orders.remove(0);
-        let carrier = make_carrier_with_instrument(update, instrument, is_snapshot);
-        let expire_time = crate::http::parse::parse_rfc3339_timestamp(end_time).unwrap();
-        (carrier, expire_time)
+        make_carrier_with_instrument(update, instrument, is_snapshot)
     }
 
     fn apply_recovery_reports(node: &LiveNode, reports: &[ExecutionReport]) {
