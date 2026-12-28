@@ -1515,7 +1515,8 @@ async fn mass_report_rejects_changes_after_its_fixed_fill_window(#[case] kind: &
 #[tokio::test]
 async fn bulk_order_filters_keep_open_orders_without_history_bounds() {
     tokio::time::timeout(Duration::from_secs(5), async {
-        let f = report_fixtures();
+        let mut f = report_fixtures();
+        f["orders"]["orders"][0]["subaccount_number"] = 7.into();
         let canceled_at = jiff::Timestamp::now();
         let start = nautilus_core::datetime::try_datetime_to_unix_nanos(canceled_at).unwrap();
         let mut open_orders = f["orders"].clone();
@@ -1528,7 +1529,7 @@ async fn bulk_order_filters_keep_open_orders_without_history_bounds() {
         open_orders["orders"].as_array_mut().unwrap().push(canceled);
 
         let (listener, address) = http::bind_peer(0).await;
-        let (client, instrument, _) = report_client(address, true, true);
+        let (client, instrument, _) = report_client_with_subaccount(address, true, true, 7);
         let ticker = format!("ticker={}", instrument.id.symbol);
 
         let peer = tokio::spawn(async move {
@@ -1540,7 +1541,7 @@ async fn bulk_order_filters_keep_open_orders_without_history_bounds() {
             let query: Vec<_> = query.split('&').collect();
             assert!(query.contains(&"status=resting"), "{target}");
             assert!(query.contains(&"exchange_index=3"), "{target}");
-            assert!(query.contains(&"subaccount=0"), "{target}");
+            assert!(query.contains(&"subaccount=7"), "{target}");
             assert!(query.contains(&ticker.as_str()), "{target}");
             assert!(!target.contains("min_ts="), "{target}");
 
@@ -2474,6 +2475,15 @@ fn report_client(
     known: bool,
     cached_definition: bool,
 ) -> (KalshiExecutionClient, BinaryOption, Rc<RefCell<Cache>>) {
+    report_client_with_subaccount(address, known, cached_definition, 0)
+}
+
+fn report_client_with_subaccount(
+    address: std::net::SocketAddr,
+    known: bool,
+    cached_definition: bool,
+    subaccount: u32,
+) -> (KalshiExecutionClient, BinaryOption, Rc<RefCell<Cache>>) {
     let instrument = report_instrument();
     let cache = Rc::new(RefCell::new(Cache::default()));
     if cached_definition {
@@ -2502,6 +2512,7 @@ fn report_client(
         private_key: Some(keys::ed25519_pkcs8().into()),
         base_url_http: Some(format!("http://{address}/custom/v3").into()),
         http_timeout_secs: 1,
+        subaccount,
         exchange_index: 3,
         ..Default::default()
     };
