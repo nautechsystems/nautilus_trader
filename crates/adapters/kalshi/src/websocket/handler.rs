@@ -840,21 +840,22 @@ impl KalshiWsHandler {
             return false;
         }
 
-        // Ticker subscribe rejections that leave the connection intact spare healthy books
-        let ticker_rejection = !terminal
+        // A ticker or trade rejection must not gap healthy books when the connection stays up.
+        let scoped_subscribe_rejection = !terminal
             && !retry_replay
             && pending.is_some_and(|pending| {
                 matches!(
                     pending.operation,
                     KalshiOperation::Subscribe {
-                        channels: [super::messages::KalshiChannel::Ticker],
+                        channels: [super::messages::KalshiChannel::Ticker
+                            | super::messages::KalshiChannel::Trade,],
                         ..
                     }
                 )
             });
         let message = format!("Kalshi WebSocket protocol error {}", msg.code);
 
-        if ticker_rejection {
+        if scoped_subscribe_rejection {
             log::warn!("{message}");
         } else {
             self.error(&message);
@@ -2265,6 +2266,103 @@ mod tests {
             assert!(handler.pending.is_empty());
             assert_eq!(handler.sequences.get(&7), Some(&4));
             assert!(handler.active.contains_key(&book_topic));
+            ws_client.disconnect().await;
+            peer.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejected_trade_fails_only_that_topic() {
+        time::timeout(Duration::from_secs(5), async {
+            let (listener, config) = peer_config().await;
+            let (commands_tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+
+            let peer = task::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws_client = accept_async(stream).await.unwrap();
+
+                while let Some(Ok(Message::Text(text))) = ws_client.next().await {
+                    commands_tx.send(text.to_string()).unwrap();
+                }
+            });
+            let (shared, mut events) = shared(config.clone());
+            shared.auth.succeed();
+            let (ws_client, receiver) = reconnected_transport(&config, 0).await;
+            ws_client.set_auth_tracker(shared.auth.clone(), false);
+            let mut handler = KalshiWsHandler::new(
+                shared,
+                Arc::clone(&ws_client),
+                receiver,
+                CancellationToken::new(),
+            );
+            let (book, book_topic) = confirmed_book(&mut handler);
+            handler.next_id = 2;
+            let trade = KalshiSubscription {
+                channel: KalshiChannel::Trade,
+                market_tickers: vec!["MARKET-A".into()],
+            };
+            let trade_topic = trade.topic();
+            handler.shared.subscriptions.add_reference(&trade_topic);
+            handler.shared.subscriptions.mark_subscribe(&trade_topic);
+            handler
+                .shared
+                .state
+                .lock()
+                .unwrap()
+                .desired
+                .insert(trade_topic.clone(), trade.clone());
+
+            handler.reconcile().await;
+            let wire = commands.recv().await.unwrap();
+            let command: serde_json::Value = serde_json::from_str(&wire).unwrap();
+            assert_eq!(command["cmd"], "subscribe");
+            assert_eq!(command["params"]["channels"], serde_json::json!(["trade"]));
+            assert!(command["params"].get("send_initial_snapshot").is_none());
+            let rejected_id = command["id"].as_u64().unwrap();
+            assert_eq!(
+                handler.pending.get(&rejected_id).unwrap().topic,
+                trade_topic
+            );
+
+            handler
+                .frame(0, protocol_error(rejected_id, None, 18))
+                .await;
+            assert_eq!(
+                events.try_recv().unwrap(),
+                KalshiWsEvent::Message {
+                    generation: 0,
+                    message: KalshiWsMessage::Error {
+                        id: Some(rejected_id),
+                        sid: None,
+                        msg: KalshiServerError {
+                            code: 18,
+                            msg: "Command timeout".into(),
+                        },
+                    },
+                }
+            );
+            assert!(events.try_recv().is_err());
+            assert!(handler.pending.is_empty());
+            assert_eq!(handler.blocked.len(), 1);
+            assert_eq!(handler.blocked.get(&trade_topic), Some(&Some(trade)));
+            assert_eq!(
+                handler.shared.subscriptions.pending_subscribe_topics(),
+                vec![trade_topic.clone()]
+            );
+            let mut topics = handler.shared.subscriptions.all_topics();
+            let mut expected = vec![book_topic.clone(), trade_topic];
+            topics.sort();
+            expected.sort();
+            assert_eq!(topics, expected);
+
+            let active_book = handler.active.get(&book_topic).unwrap();
+            assert_eq!(active_book.args, book);
+            assert_eq!(active_book.sid, 7);
+            assert_eq!(handler.sequences.get(&7), Some(&4));
+            assert!(handler.shared.auth.is_authenticated());
+            assert!(commands.try_recv().is_err());
             ws_client.disconnect().await;
             peer.await.unwrap();
         })

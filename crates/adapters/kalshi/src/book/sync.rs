@@ -2293,8 +2293,14 @@ mod tests {
     }
 
     #[cfg(not(all(feature = "simulation", madsim)))]
+    #[rstest]
+    #[case::ticker(KalshiChannel::Ticker, "ticker")]
+    #[case::trade(KalshiChannel::Trade, "trade")]
     #[tokio::test]
-    async fn ticker_rejection_keeps_both_books_and_applies_the_next_deltas() {
+    async fn ticker_or_trade_rejection_keeps_both_books_and_applies_the_next_deltas(
+        #[case] channel: KalshiChannel,
+        #[case] wire_channel: &str,
+    ) {
         time::timeout(Duration::from_secs(8), async {
             let mut peer = peer::Peer::new().await;
             let first = instrument();
@@ -2335,19 +2341,20 @@ mod tests {
                 before
                     .values()
                     .all(|phase| matches!(phase, BookPhase::Synced(_))),
-                "both books are confirmed before the ticker rejection: {before:?}"
+                "both books are confirmed before the {wire_channel} rejection: {before:?}"
             );
+            let sid = books.state.lock().unwrap().sid.unwrap();
 
             peer.confirm
                 .store(false, std::sync::atomic::Ordering::SeqCst);
             ws_client
                 .subscribe(KalshiSubscription {
-                    channel: KalshiChannel::Ticker,
+                    channel,
                     market_tickers: vec!["MARKET-A".into()],
                 })
                 .unwrap();
             let rejected = peer.command().await;
-            assert_eq!(rejected["params"]["channels"][0], "ticker");
+            assert_eq!(rejected["params"]["channels"][0], wire_channel);
             let rejected_id = rejected["id"].as_u64().unwrap();
             let frame = serde_json::json!({
                 "type": "error",
@@ -2358,32 +2365,32 @@ mod tests {
 
             loop {
                 let event = input.recv().await.unwrap();
-                let ticker_failure = matches!(
+                let subscription_failure = matches!(
                     &event,
                     KalshiWsEvent::Message {
-                        message: KalshiWsMessage::Error { id: Some(id), .. },
+                        message: KalshiWsMessage::Error { id: Some(id), sid: None, msg },
                         ..
-                    } if *id == rejected_id
+                    } if *id == rejected_id && msg.code == 18
                 );
 
                 if let KalshiWsEvent::Error { message, .. } = &event {
-                    panic!("ticker rejection became connection-wide: {message}");
+                    panic!("{wire_channel} rejection became connection-wide: {message}");
                 }
 
                 books.event(&event, &instruments, &sender, now).unwrap();
 
-                if ticker_failure {
+                if subscription_failure {
                     break;
                 }
             }
 
             assert_eq!(book_phases(&books), before);
+            assert_eq!(books.state.lock().unwrap().sid, Some(sid));
             assert!(
                 peer.commands.try_recv().is_err(),
-                "ticker rejection resent a book subscription"
+                "{wire_channel} rejection resent a book subscription"
             );
 
-            let sid = books.state.lock().unwrap().sid.unwrap();
             let mut sequence = 2;
 
             for (ticker, id) in [("MARKET-A", first_id), ("MARKET-B", second_id)] {
@@ -2451,7 +2458,7 @@ mod tests {
             );
             assert!(
                 peer.commands.try_recv().is_err(),
-                "monitor resent a book subscription after the ticker rejection"
+                "monitor resent a book subscription after the {wire_channel} rejection"
             );
             assert!(!ws_client.is_active());
             peer.confirm
