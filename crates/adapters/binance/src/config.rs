@@ -466,9 +466,11 @@ pub struct BinanceExecutionClientConfig {
     /// and time-in-force combination.
     #[builder(default = false)]
     pub treat_expired_as_canceled: bool,
-    /// If true, drive fills from the lower-latency `TRADE_LITE` user data event
-    /// and dedup the matching fill portion of `ORDER_TRADE_UPDATE`. If false,
-    /// `TRADE_LITE` events are ignored and fills come from `ORDER_TRADE_UPDATE`.
+    /// Whether to use the lower-latency `TRADE_LITE` event for tracked USD-M Futures orders.
+    ///
+    /// When `true`, the USD-M client skips fills for tracked orders in `ORDER_TRADE_UPDATE`.
+    /// When `false` (default), Futures clients ignore `TRADE_LITE` and use `ORDER_TRADE_UPDATE`
+    /// for fills. COIN-M Futures clients reject `true`. Spot clients ignore this setting.
     #[builder(default = false)]
     pub use_trade_lite: bool,
     /// WebSocket transport backend (defaults to `Tungstenite`).
@@ -520,6 +522,8 @@ impl BinanceExecutionClientConfig {
     /// or Binance US settings are invalid. For Futures, `futures_leverages` rejects zero
     /// leverage and `futures_margin_types` rejects [`BinanceMarginType::Unknown`].
     /// Both maps reject blank symbol keys.
+    ///
+    /// COIN-M Futures clients reject `use_trade_lite = true`.
     pub fn validate(&self) -> anyhow::Result<()> {
         validate_recv_window(self.recv_window_ms)?;
         validate_retry_config(&self.retry_config())?;
@@ -557,6 +561,13 @@ impl BinanceExecutionClientConfig {
                     "futures_margin_types[{symbol:?}] must specify cross or isolated margin"
                 );
             }
+        }
+
+        if self.product_type == BinanceProductType::CoinM {
+            anyhow::ensure!(
+                !self.use_trade_lite,
+                "use_trade_lite is not supported for COIN-M Futures clients"
+            );
         }
 
         Ok(())
@@ -772,6 +783,44 @@ oms_type = "Hedging"
             toml::from_str("ws_trading_setup_timeout_ms = 250").unwrap();
 
         assert_eq!(config.ws_trading_setup_timeout_ms, 250);
+    }
+
+    #[rstest]
+    fn test_exec_config_rejects_coinm_trade_lite() {
+        let config: BinanceExecutionClientConfig = toml::from_str(
+            r#"
+product_type = "COIN_M"
+use_trade_lite = true
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.validate().unwrap_err().to_string(),
+            "use_trade_lite is not supported for COIN-M Futures clients"
+        );
+    }
+
+    #[rstest]
+    #[case("COIN_M", "", false)]
+    #[case("COIN_M", "use_trade_lite = false", false)]
+    #[case("USD_M", "", false)]
+    #[case("USD_M", "use_trade_lite = false", false)]
+    #[case("USD_M", "use_trade_lite = true", true)]
+    #[case("SPOT", "use_trade_lite = true", true)]
+    #[case("MARGIN", "use_trade_lite = true", true)]
+    #[case("OPTIONS", "use_trade_lite = true", true)]
+    fn test_exec_config_toml_trade_lite(
+        #[case] product: &str,
+        #[case] setting: &str,
+        #[case] expected: bool,
+    ) {
+        let input = format!("product_type = \"{product}\"\n{setting}");
+        let config: BinanceExecutionClientConfig = toml::from_str(&input).unwrap();
+
+        config.validate().unwrap();
+        assert_eq!(config.product_type.as_str(), product);
+        assert_eq!(config.use_trade_lite, expected);
     }
 
     #[rstest]

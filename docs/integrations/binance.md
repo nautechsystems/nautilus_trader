@@ -1620,9 +1620,15 @@ Query `/api/v3/exchangeInfo` (Spot), `/fapi/v1/exchangeInfo` (USD-M), or `/dapi/
 | `futures_leverages`                | `None`    | Initial leverage by Futures symbol.                                     |
 | `futures_margin_types`             | `None`    | Initial margin type by Futures symbol.                                  |
 | `treat_expired_as_canceled`        | `False`   | Map `EXPIRED` execution events to canceled events.                      |
-| `use_trade_lite`                   | `False`   | Use the lower-latency USD-M trade-lite fill stream.                     |
+| `use_trade_lite`                   | `False`   | Use lower-latency `TRADE_LITE` fills for tracked USD-M orders.          |
 | `bnfcr_currency`                   | `USDT`    | Currency used to resolve `BNFCR` balances and fees.                     |
 | `transport_backend`                | `Sockudo` | WebSocket transport backend.                                            |
+
+**COIN-M Futures** requires `use_trade_lite=False` (the default) and uses `ORDER_TRADE_UPDATE` for fills.
+The adapter rejects `True` before credential lookup or connection.
+
+- **Python** raises `ValueError` when you construct `BinanceExecutionClientConfig`.
+- **Rust** returns an error when you call `validate()` or create the execution client.
 
 #### Futures leverage and margin types
 

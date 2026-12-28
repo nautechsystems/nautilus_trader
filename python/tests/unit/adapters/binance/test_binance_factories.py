@@ -139,6 +139,63 @@ def test_binance_exec_config_preserves_futures_settings(
     assert config.futures_margin_types == {symbol: margin_type}
 
 
+def test_binance_exec_config_rejects_coinm_trade_lite() -> None:
+    """
+    Check that setting use_trade_lite to True for COIN-M raises ValueError.
+    """
+    with pytest.raises(
+        ValueError,
+        match=r"^use_trade_lite is not supported for COIN-M Futures clients$",
+    ):
+        BinanceExecutionClientConfig(
+            account_id=AccountId("BINANCE-001"),
+            product_type=BinanceProductType.COIN_M,
+            use_trade_lite=True,
+        )
+
+
+@pytest.mark.parametrize("product_type", [BinanceProductType.USD_M, BinanceProductType.COIN_M])
+def test_binance_exec_config_defaults_trade_lite_to_false(product_type: BinanceProductType) -> None:
+    """
+    Check that both Futures products default use_trade_lite to False.
+    """
+    config = BinanceExecutionClientConfig(
+        account_id=AccountId("BINANCE-001"),
+        product_type=product_type,
+    )
+
+    assert config.product_type == product_type
+    assert config.use_trade_lite is False
+
+
+@pytest.mark.parametrize(
+    ("product_type", "use_trade_lite"),
+    [
+        (BinanceProductType.COIN_M, False),
+        (BinanceProductType.USD_M, False),
+        (BinanceProductType.USD_M, True),
+        (BinanceProductType.SPOT, True),
+        (BinanceProductType.MARGIN, True),
+        (BinanceProductType.OPTIONS, True),
+    ],
+)
+def test_binance_exec_config_preserves_trade_lite(
+    product_type: BinanceProductType,
+    use_trade_lite: bool,
+) -> None:
+    """
+    Check that the config preserves explicit use_trade_lite values for each product.
+    """
+    config = BinanceExecutionClientConfig(
+        account_id=AccountId("BINANCE-001"),
+        product_type=product_type,
+        use_trade_lite=use_trade_lite,
+    )
+
+    assert config.product_type == product_type
+    assert config.use_trade_lite is use_trade_lite
+
+
 def test_live_node_builder_accepts_binance_data_factory() -> None:
     """
     Test live node builder accepts binance data factory.

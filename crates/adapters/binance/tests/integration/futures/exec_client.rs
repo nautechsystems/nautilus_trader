@@ -2007,6 +2007,38 @@ fn create_test_execution_client_with_config(
     (client, rx, cache)
 }
 
+fn create_test_execution_client_from_config(
+    config: &BinanceExecutionClientConfig,
+    cache: Rc<RefCell<Cache>>,
+    use_factory: bool,
+) -> anyhow::Result<Box<dyn ExecutionClient>> {
+    let trader_id = test_trader_id();
+
+    if use_factory {
+        return BinanceExecutionClientFactory::new().create(
+            trader_id,
+            "BINANCE",
+            config,
+            cache.into(),
+            Rc::new(RefCell::new(VirtualClock::new())),
+        );
+    }
+
+    let core = ExecutionClientCore::new(
+        trader_id,
+        *BINANCE_CLIENT_ID,
+        *BINANCE_VENUE,
+        OmsType::Netting,
+        config.account_id,
+        AccountType::Margin,
+        None,
+        cache,
+    );
+
+    let client = BinanceFuturesExecutionClient::new(core, config.clone())?;
+    Ok(Box::new(client))
+}
+
 fn add_test_account_to_cache(cache: &Rc<RefCell<Cache>>, account_id: AccountId) {
     let account_state = AccountState::new(
         account_id,
@@ -2108,6 +2140,27 @@ fn test_client_creation_rejects_spot_product_type() {
     assert_eq!(
         e.to_string(),
         "BinanceFuturesExecutionClient requires UsdM or CoinM product type, was Spot",
+    );
+}
+
+#[rstest]
+fn test_client_creation_rejects_coinm_trade_lite(#[values(false, true)] use_factory: bool) {
+    let config = BinanceExecutionClientConfig::builder()
+        .product_type(BinanceProductType::CoinM)
+        .environment(BinanceEnvironment::Testnet)
+        .use_trade_lite(true)
+        .build();
+    let cache = Rc::new(RefCell::new(Cache::default()));
+
+    let result = create_test_execution_client_from_config(&config, cache, use_factory);
+
+    let Err(e) = result else {
+        panic!("COIN-M execution client should reject use_trade_lite");
+    };
+
+    assert_eq!(
+        e.to_string(),
+        "use_trade_lite is not supported for COIN-M Futures clients"
     );
 }
 
@@ -2751,35 +2804,8 @@ async fn test_futures_settings_rejected_before_account_requests(
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     set_exec_event_sender(tx);
 
-    let create = |config: &BinanceExecutionClientConfig| {
-        let trader_id = TraderId::from("TESTER-001");
-
-        if use_factory {
-            return BinanceExecutionClientFactory::new().create(
-                trader_id,
-                "BINANCE",
-                config,
-                cache.clone().into(),
-                Rc::new(RefCell::new(VirtualClock::new())),
-            );
-        }
-
-        let core = ExecutionClientCore::new(
-            trader_id,
-            *BINANCE_CLIENT_ID,
-            *BINANCE_VENUE,
-            OmsType::Netting,
-            config.account_id,
-            AccountType::Margin,
-            None,
-            cache.clone(),
-        );
-
-        let client = BinanceFuturesExecutionClient::new(core, config.clone())?;
-        Ok(Box::new(client))
-    };
-
-    let error = match create(&config) {
+    let error = match create_test_execution_client_from_config(&config, cache.clone(), use_factory)
+    {
         Err(e) => e,
         Ok(mut client) => {
             let _ = client.connect().await;
@@ -2797,7 +2823,7 @@ async fn test_futures_settings_rejected_before_account_requests(
     assert!(requests.lock().is_empty());
 
     config.futures_margin_types.as_mut().unwrap().remove(other);
-    let mut client = create(&config).unwrap();
+    let mut client = create_test_execution_client_from_config(&config, cache, use_factory).unwrap();
     client.connect().await.unwrap();
     assert!(client.is_connected());
     client.disconnect().await.unwrap();
@@ -13290,6 +13316,180 @@ async fn test_connect_restores_active_order_ownership(
     }
 
     client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::coinm_default(BinanceProductType::CoinM, None, Some(Money::from("0.00012 BTC")))]
+#[case::coinm_full(
+    BinanceProductType::CoinM,
+    Some(false),
+    Some(Money::from("0.00012 BTC"))
+)]
+#[case::usdm_default(BinanceProductType::UsdM, None, Some(Money::from("0.01 USDT")))]
+#[case::usdm_full(BinanceProductType::UsdM, Some(false), Some(Money::from("0.01 USDT")))]
+#[case::usdm_lite(BinanceProductType::UsdM, Some(true), None)]
+#[tokio::test]
+async fn test_tracked_trade_fill(
+    #[case] product_type: BinanceProductType,
+    #[case] use_trade_lite: Option<bool>,
+    #[case] commission: Option<Money>,
+    #[values(false, true)] use_factory: bool,
+) {
+    let (symbol, instrument_id, quantity, currency) = match product_type {
+        BinanceProductType::CoinM => (
+            "BTCUSD_260925",
+            InstrumentId::from("BTCUSD_260925.BINANCE"),
+            Quantity::from("1"),
+            Currency::USD(),
+        ),
+        BinanceProductType::UsdM => (
+            "BTCUSDT",
+            test_instrument_id(),
+            Quantity::from("0.001"),
+            Currency::USDT(),
+        ),
+        _ => unreachable!(),
+    };
+
+    let (addr, injector) = start_injectable_test_server().await;
+
+    let mut config = BinanceExecutionClientConfig {
+        product_type,
+        environment: BinanceEnvironment::Testnet,
+        base_url_http: Some(format!("http://{addr}")),
+        base_url_ws: Some(format!("ws://{addr}/ws-inject")),
+        use_ws_trading: false,
+        api_key: Some("test_api_key".into()),
+        api_secret: Some("test_api_secret".into()),
+        ..Default::default()
+    };
+
+    if let Some(enabled) = use_trade_lite {
+        config.use_trade_lite = enabled;
+    }
+
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    set_exec_event_sender(tx);
+    let mut client =
+        create_test_execution_client_from_config(&config, cache.clone(), use_factory).unwrap();
+    add_test_account_to_cache(&cache, config.account_id);
+    let cid = ClientOrderId::from("TEST");
+    let venue_order_id = VenueOrderId::from("8886774");
+    let price = Price::from("7100.50");
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(instrument_id)
+        .client_order_id(cid)
+        .side(OrderSide::Buy)
+        .quantity(quantity)
+        .price(price)
+        .build();
+    let accepted = TestOrderEventStubs::accepted(&order, config.account_id, venue_order_id);
+    cache
+        .borrow_mut()
+        .add_order(order, None, Some(*BINANCE_CLIENT_ID), false)
+        .unwrap();
+    cache.borrow_mut().update_order(&accepted).unwrap();
+
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    wait_until_async(
+        || async { injector.receiver_count() == 1 },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let mut full: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../test_data/futures/user_data_json/order_update_trade.json"
+    ))
+    .unwrap();
+    full["o"]["X"] = json!("FILLED");
+    full["o"]["ps"] = json!("BOTH");
+
+    if product_type == BinanceProductType::CoinM {
+        full["o"]["s"] = json!(symbol);
+
+        for field in ["q", "l", "z"] {
+            full["o"][field] = json!("1");
+        }
+
+        full["o"]["N"] = json!("BTC");
+        full["o"]["n"] = json!("0.00012000");
+    } else {
+        let lite = include_str!("../../../test_data/futures/user_data_json/trade_lite.json");
+        injector.send(lite.to_string()).unwrap();
+    }
+
+    if !config.use_trade_lite {
+        injector.send(full.to_string()).unwrap();
+    }
+
+    let non_account = |event: &ExecutionEvent| !matches!(event, ExecutionEvent::Account(_));
+    let event = recv_until(&mut rx, non_account).await;
+
+    let ExecutionEvent::Order(OrderEventAny::Filled(fill)) = event else {
+        panic!("Expected a tracked fill, received {event:?}");
+    };
+
+    let expected = OrderFilled::new(
+        test_trader_id(),
+        test_strategy_id(),
+        instrument_id,
+        cid,
+        venue_order_id,
+        config.account_id,
+        TradeId::from("12345678"),
+        OrderSide::Buy,
+        OrderType::Limit,
+        quantity,
+        price,
+        currency,
+        LiquiditySide::Maker,
+        fill.event_id,
+        UnixNanos::from_millis(1_568_879_465_651),
+        fill.ts_init,
+        false,
+        None,
+        commission,
+        None,
+    );
+
+    assert_eq!(fill, expected);
+
+    if config.use_trade_lite {
+        injector.send(full.to_string()).unwrap();
+    }
+
+    // The next order on the same stream bounds the check for duplicate fills and reports
+    let mut marker: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../test_data/futures/user_data_json/order_update_new.json"
+    ))
+    .unwrap();
+    marker["o"]["s"] = json!(symbol);
+    marker["o"]["c"] = json!("other-order");
+    marker["o"]["i"] = json!(8_886_775);
+    marker["o"]["q"] = json!(quantity.to_string());
+    injector.send(marker.to_string()).unwrap();
+    let next = recv_until(&mut rx, non_account).await;
+    client.disconnect().await.unwrap();
+
+    let ExecutionEvent::Report(ExecutionReport::Order(report)) = next else {
+        panic!("Expected the next order, received {next:?}");
+    };
+
+    let order = cache
+        .borrow_mut()
+        .update_order(&OrderEventAny::Filled(fill))
+        .unwrap();
+    assert_eq!(
+        report.client_order_id,
+        Some(ClientOrderId::from("other-order"))
+    );
+    assert_eq!(report.venue_order_id, VenueOrderId::from("8886775"));
+    assert_eq!(order.status(), OrderStatus::Filled);
+    assert_eq!(order.filled_qty(), quantity);
 }
 
 async fn handle_ws_injectable_connection(mut socket: WebSocket, injector: WsInjector) {
