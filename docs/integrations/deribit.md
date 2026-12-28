@@ -688,10 +688,13 @@ all venue requests for that list. If the first failure matches one of the cases 
 queues `OrderDenied` for each remaining member and returns `Ok(())` once all denials are queued.
 The offending member receives the specific reason and the other members receive `ORDER_LIST_DENIED`.
 
-Plain options accept only `MARKET` and `LIMIT` orders. Option combos accept only `LIMIT` orders. See
-[Spot](#spot) for additional restrictions on routed pairs.
-
 ### Order types
+
+- For **plain options**, only `MARKET` and `LIMIT` pass the adapter's local order type check.
+- For **option combos**, only `LIMIT` passes.
+
+Passing this check does not guarantee order type availability, acceptance, or execution on Deribit.
+See [Spot](#spot) for additional restrictions on routed pairs.
 
 | Nautilus order type    | Deribit order type | Supported | Notes                                   |
 | ---------------------- | ------------------ | --------- | --------------------------------------- |
