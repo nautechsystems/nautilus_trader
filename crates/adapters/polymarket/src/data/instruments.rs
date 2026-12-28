@@ -92,6 +92,10 @@ impl InstrumentUpdateState {
         })
     }
 
+    pub(super) fn contains_live_tick(&self, token_id: &Ustr) -> bool {
+        self.live_ticks.contains_key(token_id)
+    }
+
     pub(super) fn record_live_tick(
         &mut self,
         token_id: Ustr,
@@ -1588,12 +1592,6 @@ mod tests {
         },
         websocket::pool::PolymarketMarketConnectionPool,
     };
-
-    impl InstrumentUpdateState {
-        pub(in crate::data) fn contains_live_tick(&self, token_id: &Ustr) -> bool {
-            self.live_ticks.contains_key(token_id)
-        }
-    }
 
     fn make_client(config: PolymarketDataClientConfig) -> PolymarketDataClient {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();

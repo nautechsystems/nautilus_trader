@@ -1529,6 +1529,17 @@ Gamma supplies the initial tick for a new instrument. Once the adapter caches th
 Gamma refreshes keep its current tick while other market metadata can change. A WebSocket
 `tick_size_change` updates the tick immediately. The adapter ignores older events by venue timestamp.
 
+Gamma can report a tick late or early. Until a token gets a `tick_size_change` or a confirmed CLOB
+check, the latest accepted `book` snapshot that reports a tick corrects the cached one if the
+snapshot's prices fit. This includes quote-only and trade-only subscriptions. The adapter publishes
+the updated instrument, then reseeds an active book in full from the same snapshot.
+
+After either, even a `tick_size_change` that matches the current tick, snapshots no longer change the
+tick, because an older one could undo the change. A token that then misses another change while
+disconnected or unsubscribed keeps its old tick, and its book and quotes can stay unavailable, until
+the CLOB check below succeeds. The check needs two Gamma refreshes that report the new tick, which
+takes one to two hours by default.
+
 A token can change grids before its first subscription or during a disconnect. If Gamma keeps
 reporting the same different tick for 10 minutes, the next live refresh checks the token against
 the CLOB `GET /book` endpoint. When the book reports the same tick as Gamma and is at least as

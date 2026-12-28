@@ -1050,10 +1050,14 @@ mod tests {
     }
 
     #[rstest]
-    #[case::websocket_duplicate(true)]
-    #[case::gamma_agreement(false)]
+    #[case::websocket_duplicate(true, None)]
+    #[case::websocket_snapshot(true, Some("0.005"))]
+    #[case::gamma_agreement(false, None)]
     #[tokio::test]
-    async fn gamma_recovery_discards_invalidated_lookup(#[case] websocket: bool) {
+    async fn gamma_recovery_discards_invalidated_lookup(
+        #[case] websocket: bool,
+        #[case] snapshot_tick: Option<&str>,
+    ) {
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         let hits = Arc::new(AtomicUsize::new(0));
@@ -1111,11 +1115,15 @@ mod tests {
         if websocket {
             let ctx = make_client_ws_ctx(&client);
             handle_market_message(
-                make_tick_change(TEST_CONDITION_ID, TEST_TOKEN_ID_YES, "0.01", "0.01"),
+                snapshot_tick.map_or_else(
+                    || make_tick_change(TEST_CONDITION_ID, TEST_TOKEN_ID_YES, "0.01", "0.01"),
+                    |tick| make_tick_snapshot(TEST_CONDITION_ID, TEST_TOKEN_ID_YES, tick, &[]),
+                ),
                 &ctx,
             );
         }
 
+        let current = snapshot_tick.map_or(coarse, Price::from);
         release.notify_one();
         let events =
             collect_data_events_until_response(&mut rx, request_id, StdDuration::from_secs(3))
@@ -1125,8 +1133,8 @@ mod tests {
             panic!("expected instrument response")
         };
 
-        assert_eq!(response.data.price_increment(), coarse);
-        assert_eq!(request_fixture_tick(&client, &mut rx).await, coarse);
+        assert_eq!(response.data.price_increment(), current);
+        assert_eq!(request_fixture_tick(&client, &mut rx).await, current);
         clock.increment_time(DurationNanos::from_secs(601)).unwrap();
         assert_eq!(
             request_fixture_tick(&client, &mut rx).await,

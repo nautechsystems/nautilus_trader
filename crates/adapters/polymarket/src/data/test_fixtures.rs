@@ -1173,6 +1173,20 @@ pub(super) fn make_snapshot(
     })
 }
 
+pub(super) fn make_tick_snapshot(
+    market: &str,
+    asset_id: &str,
+    tick_size: &str,
+    prices: &[(&str, &str)],
+) -> MarketWsMessage {
+    let MarketWsMessage::Book(mut snapshot) = make_snapshot(market, asset_id, prices) else {
+        unreachable!()
+    };
+
+    snapshot.tick_size = Some(tick_size.to_string());
+    MarketWsMessage::Book(snapshot)
+}
+
 pub(super) fn make_tick_change(
     market: &str,
     asset_id: &str,

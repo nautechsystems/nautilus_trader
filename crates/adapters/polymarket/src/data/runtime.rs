@@ -164,6 +164,7 @@ impl DataSubscriptions {
 
         self.order_books.remove(&instrument_id);
         self.last_quotes.remove(&instrument_id);
+        self.last_snapshot_ticks.remove(&instrument_id);
 
         let mut state = self.instrument_update_state.lock();
 
@@ -600,6 +601,7 @@ mod tests {
             .lock()
             .entry(instrument_id)
             .or_default();
+        subscriptions.observe_tick(instrument_id, UnixNanos::from(1));
         let retained_id = InstrumentId::from("0xACTIVE-0xTOKEN_ACTIVE.POLYMARKET");
         subscriptions.active_delta_subs.insert(retained_id);
         subscriptions
@@ -645,6 +647,11 @@ mod tests {
         assert!(!subscriptions.token_meta.contains_key(&token_id));
         assert!(!subscriptions.order_books.contains_key(&instrument_id));
         assert!(!subscriptions.last_quotes.contains_key(&instrument_id));
+        assert!(
+            !subscriptions
+                .last_snapshot_ticks
+                .contains_key(&instrument_id)
+        );
         assert!(!subscriptions.active_quote_subs.contains(&instrument_id));
         assert!(!subscriptions.active_delta_subs.contains(&instrument_id));
         assert!(!subscriptions.active_trade_subs.contains(&instrument_id));
