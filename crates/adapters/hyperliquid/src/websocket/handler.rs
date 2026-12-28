@@ -210,15 +210,7 @@ impl AllMidsDataTypeCache {
             // Replay uses the canonical default key, so retain the active request's metadata
             self.data_types
                 .entry(selector.to_owned())
-                .or_insert_with(|| {
-                    let metadata = dex.as_ref().map(|dex| {
-                        Params::new(
-                            [("dex".to_owned(), serde_json::Value::String(dex.clone()))].into(),
-                        )
-                    });
-
-                    DataType::new("HyperliquidAllMids", metadata, None)
-                });
+                .or_insert_with(|| all_mids_data_type(dex.as_deref()));
         } else {
             self.data_types.remove(selector);
         }
@@ -227,6 +219,14 @@ impl AllMidsDataTypeCache {
     fn get(&self, dex: &str) -> Option<&DataType> {
         self.data_types.get(dex)
     }
+}
+
+pub(crate) fn all_mids_data_type(dex: Option<&str>) -> DataType {
+    let metadata = dex.map(|dex| {
+        Params::new([("dex".to_owned(), serde_json::Value::String(dex.to_owned()))].into())
+    });
+
+    DataType::new("HyperliquidAllMids", metadata, None)
 }
 
 type BookCompletion = tokio::sync::oneshot::Sender<Result<(), HyperliquidWsError>>;

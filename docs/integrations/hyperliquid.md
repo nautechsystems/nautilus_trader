@@ -1076,8 +1076,8 @@ unavailable through the adapter. See the [Hyperliquid WebSocket subscriptions][h
 | `ts_event` | `int`                       | UNIX timestamp in nanoseconds when the update occurred. Mirrors `ts_init`. |
 | `ts_init`  | `int`                       | UNIX timestamp in nanoseconds when the object was built.                   |
 
-- **Default feed** uses a `DataType` with no metadata and covers the default perp dex, spot, and outcomes.
-- **Builder feed** uses `metadata["dex"]` with a HIP-3 builder dex identifier from `perpDexs`.
+- **Default feed** uses a `DataType` with no or empty metadata and covers the default perp dex, spot, and outcomes.
+- **Builder feed** uses `metadata["dex"]`, as the only metadata key, with a HIP-3 builder dex identifier from `perpDexs`.
 
 You can subscribe to the default feed and multiple builder feeds on the same client.
 Each update goes to the `DataType` for its feed.
@@ -1098,6 +1098,14 @@ self.subscribe_data(
 ```
 
 Pass the same `DataType` to `unsubscribe_data`.
+
+The data client refuses a `HyperliquidAllMids` data type that fits neither the default feed nor a builder feed:
+
+- `metadata["dex"]` is empty, has surrounding whitespace, or is not a string.
+- The metadata has any other key, or the data type has an `identifier`.
+
+A refused subscription logs an error. Subscribing to or unsubscribing from a refused data type sends
+nothing to the venue and leaves active feeds unchanged.
 
 When using the standalone Rust WebSocket client, load the relevant instruments with
 `cache_instruments`. For the default feed, use `subscribe_all_mids()` and `unsubscribe_all_mids()`.
