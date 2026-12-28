@@ -628,6 +628,10 @@ impl KrakenFuturesRawHttpClient {
         })?;
 
         serde_json::from_str(&response_text).map_err(|e| {
+            if let Some(codes) = FuturesErrorResponse::parse_codes(&response_text) {
+                return KrakenHttpError::ApiError(codes);
+            }
+
             log::warn!("Failed to parse response from {endpoint}: {response_text}");
             KrakenHttpError::ParseError(format!("Failed to deserialize response: {e}"))
         })
@@ -2873,8 +2877,8 @@ impl KrakenFuturesHttpClient {
         }
 
         let response = self.inner.cancel_order(order_id, cli_ord_id).await?;
-        if response.result != KrakenApiResult::Success {
-            let status = &response.cancel_status.status;
+        let status = response.cancel_status.status;
+        if response.result != KrakenApiResult::Success || status != KrakenSendStatus::Cancelled {
             anyhow::bail!("Order cancellation failed: {status}");
         }
 
@@ -3312,6 +3316,18 @@ fn is_futures_submit_error_rejection(code: &str) -> bool {
                 | "derivativesTermsNotAccepted"
                 | "investorTypeNotEligible"
         )
+}
+
+/// Whether a Kraken Futures error code refuses a whole batch, so the venue placed none of it.
+///
+/// These codes refuse the request itself: its credentials, its nonce or its JSON. Kraken applies a
+/// batch's instructions one by one, so any other code, even one that refuses a single order, may
+/// follow an order it placed.
+pub(crate) fn is_futures_batch_error_rejection(code: &str) -> bool {
+    matches!(
+        code,
+        "authenticationError" | "nonceBelowThreshold" | "nonceDuplicate" | "Json Parse Error"
+    )
 }
 
 /// Whether an edit status states that the venue did not apply the edit.

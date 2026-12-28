@@ -519,6 +519,11 @@ the account: `invalidArgument`, `requiredArgumentMissing`, `Json Parse Error`, `
 `accountInactive`, `accountVerificationIncomplete`, `derivativesTermsNotAccepted`, or
 `investorTypeNotEligible`.
 
+An error response to a batch that lists no orders rejects every order of that request only when its
+code refuses the request itself: `authenticationError`, `nonceBelowThreshold`, `nonceDuplicate`, or
+`Json Parse Error`. Kraken applies a batch's instructions one by one, so any other code may follow
+an order it placed.
+
 These outcomes stay unconfirmed, so the adapter logs a warning and emits no event:
 
 - `placed` or `filled` in a response that reports an error.
@@ -526,7 +531,7 @@ These outcomes stay unconfirmed, so the adapter logs a warning and emits no even
 - Any other status, such as `partiallyFilled` or one Kraken does not document.
 - Any other error code, including `apiLimitExceeded`, `Server Error`, `Unavailable`, and
   `unknownError`, or none.
-- A batch answered with an error response that lists no orders, whatever its code.
+- A batch answered with an error response that lists no orders and carries any other code or none.
 - A response with an HTTP error status, including the 403 Kraken documents for an account that may
   not trade the contract.
 
@@ -680,7 +685,8 @@ that would rest. No API exposes a held-order state.
 | Order refused at release                        | `notFound`   |
 
 Neither reply establishes the order's terminal state. The adapter emits `OrderCancelRejected` for
-`notFound`; the order can still fill. Placement or amend responses, private updates, fills, and
+`notFound`; the order can still fill. The adapter also emits it for `filled`, which Kraken documents
+for an order it found completely filled. Placement or amend responses, private updates, fills, and
 reconciliation establish the order's state and cumulative fills.
 
 - **Order IDs**: A held placement has no venue order ID until release. The adapter uses its full
