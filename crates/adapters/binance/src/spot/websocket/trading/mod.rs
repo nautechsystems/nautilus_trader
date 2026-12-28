@@ -32,7 +32,7 @@
 //!
 //! - Order placement, cancellation, and modification via WebSocket
 //! - SBE-encoded responses for consistency with HTTP client
-//! - Ed25519 and HMAC authentication (auto-detected)
+//! - Ed25519 or HMAC-SHA256 request signing (session logon requires Ed25519)
 //! - Request/response correlation by ID
 //! - Inline user data stream (`session.logon` + `userDataStream.subscribe`)
 

@@ -72,7 +72,8 @@ pub struct BinanceInstrumentProviderConfig {
     /// this flag applies to explicitly selected symbols and unexpected failures.
     #[builder(default = true)]
     pub log_warnings: bool,
-    /// Whether to query account-specific commission rates for every loaded symbol.
+    /// Whether Binance US bulk loads log a notice that instruments omit commission rates.
+    /// No product queries account rates during instrument loading.
     #[builder(default)]
     pub query_commission_rates: bool,
 }
@@ -213,12 +214,12 @@ pub struct BinanceDataClientConfig {
     /// Product type to subscribe to.
     #[builder(default = BinanceProductType::Spot)]
     pub product_type: BinanceProductType,
-    /// Environment (live, testnet, or demo).
+    /// Binance environment. Defaults to `Live` independently of the node environment.
     #[builder(default = BinanceEnvironment::Live)]
     pub environment: BinanceEnvironment,
-    /// API key (Ed25519).
+    /// API key. Set both credentials or omit both. Spot SBE streams require Ed25519.
     pub api_key: Option<SecretString>,
-    /// API secret (Ed25519 base64-encoded or PEM).
+    /// API secret. Spot SBE streams require an Ed25519 PKCS#8 private key.
     pub api_secret: Option<SecretString>,
     /// Optional base URL override for HTTP API.
     pub base_url_http: Option<String>,
@@ -243,7 +244,7 @@ pub struct BinanceDataClientConfig {
     /// USD-M market stream documentation. Supported for USD-M Futures clients only.
     #[builder(default)]
     pub use_usdm_raw_trades: bool,
-    /// Instrument loading and fee configuration.
+    /// Instrument selection, filters, and logging settings.
     #[builder(default)]
     pub instrument_provider: BinanceInstrumentProviderConfig,
     /// Interval (minutes) between full instrument refreshes.
@@ -276,7 +277,7 @@ pub struct BinanceDataClientConfig {
     /// Whether to route this Spot client to Binance US.
     #[builder(default)]
     pub us: bool,
-    /// WebSocket transport backend (defaults to `Tungstenite`).
+    /// WebSocket transport backend (defaults to `Sockudo`).
     #[builder(default)]
     pub transport_backend: TransportBackend,
 }
@@ -381,30 +382,32 @@ pub struct BinanceExecutionClientConfig {
     /// Product type to trade.
     #[builder(default = BinanceProductType::Spot)]
     pub product_type: BinanceProductType,
-    /// Environment (live, testnet, or demo).
+    /// Binance environment. Defaults to `Live` independently of the node environment.
     #[builder(default = BinanceEnvironment::Live)]
     pub environment: BinanceEnvironment,
     /// API key (uses an environment variable if not provided).
     pub api_key: Option<SecretString>,
-    /// API secret (Ed25519 for Global or HMAC for Binance US).
+    /// API secret. Global Spot requires Ed25519 for session logon.
+    /// The HTTP and USD-M order signers support Ed25519 and HMAC-SHA256.
     pub api_secret: Option<SecretString>,
     /// Optional base URL override for HTTP API.
     pub base_url_http: Option<String>,
-    /// Optional base URL override for WebSocket user data stream.
+    /// Optional WebSocket user stream override for Binance US and Futures.
     ///
     /// Live USD-M Futures stream overrides are normalized onto the `/private/ws` route.
     pub base_url_ws: Option<String>,
-    /// Optional base URL override for WebSocket trading API (Spot and USD-M Futures).
+    /// Optional WebSocket API override for Global Spot and regular USD-M orders.
+    /// Global Spot also uses this endpoint for private events even when `use_ws_trading` is false.
     pub base_url_ws_trading: Option<String>,
     /// Optional proxy URL for HTTP and WebSocket transports.
     pub proxy_url: Option<SecretString>,
-    /// Whether to use the WebSocket trading API for order operations (Spot and USD-M Futures).
+    /// Whether to use WebSocket order entry for Global Spot and regular USD-M orders.
     #[builder(default = true)]
     pub use_ws_trading: bool,
     /// Timeout in milliseconds for each Binance Spot WS trading setup response.
     #[builder(default = 10_000)]
     pub ws_trading_setup_timeout_ms: u64,
-    /// Instrument loading and fee configuration.
+    /// Instrument selection, filters, and logging settings.
     #[builder(default)]
     pub instrument_provider: BinanceInstrumentProviderConfig,
     /// Interval (minutes) between execution instrument cache refreshes.
@@ -431,11 +434,9 @@ pub struct BinanceExecutionClientConfig {
     /// Set to `Hedging` when the account uses dual-side position mode. When
     /// `None`, Binance Futures clients use `Netting`. Ignored for Spot clients.
     pub oms_type: Option<OmsType>,
-    /// Default taker fee rate for commission estimation.
+    /// Taker fee rate for exchange-generated USD-M fills (liquidation, ADL, settlement).
     ///
-    /// Used as a fallback when the venue omits commission fields in
-    /// exchange-generated fills (liquidation, ADL, settlement).
-    /// Standard Binance Futures taker fee is 0.0004 (0.04%).
+    /// Defaults to 0.0004 (0.04%). Applies only when both commission amount and asset are absent.
     #[builder(default = Decimal::new(4, 4))]
     pub default_taker_fee: Decimal,
     /// Receive window in milliseconds for signed HTTP requests.
@@ -473,7 +474,7 @@ pub struct BinanceExecutionClientConfig {
     /// for fills. COIN-M Futures clients reject `true`. Spot clients ignore this setting.
     #[builder(default = false)]
     pub use_trade_lite: bool,
-    /// WebSocket transport backend (defaults to `Tungstenite`).
+    /// WebSocket transport backend (defaults to `Sockudo`).
     #[builder(default)]
     pub transport_backend: TransportBackend,
 }

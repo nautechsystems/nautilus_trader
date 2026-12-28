@@ -18,7 +18,7 @@
 //! ## Connection Details
 //!
 //! - Endpoint: `ws-api.binance.com:443/ws-api/v3`
-//! - Authentication: Ed25519 signature per request
+//! - Request signing: Ed25519 or HMAC-SHA256. Binance requires Ed25519 for `session.logon`.
 //! - SBE responses: Enabled via `responseFormat=sbe` query parameter
 //! - Connection validity: 24 hours
 //! - Ping/pong: Every 20 seconds

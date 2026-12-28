@@ -20,7 +20,7 @@
 //! models for the official **Binance API**. Live data and
 //! execution clients are available for:
 //!
-//! - Spot markets, including Binance US (api.binance.com)
+//! - Global Spot (api.binance.com) and Binance US Spot (api.binance.us)
 //! - USD-M Futures (fapi.binance.com)
 //! - COIN-M Futures (dapi.binance.com)
 //!

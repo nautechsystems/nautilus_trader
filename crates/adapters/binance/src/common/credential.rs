@@ -15,9 +15,9 @@
 
 //! Binance API credential handling and request signing.
 //!
-//! This module provides two types of credentials:
-//! - [`Credential`]: HMAC SHA256 signing for REST API and standard WebSocket
-//! - [`Ed25519Credential`]: Ed25519 signing for WebSocket API and SBE streams
+//! [`SigningCredential`] selects [`Credential`] (HMAC-SHA256) or [`Ed25519Credential`]
+//! for signed REST and WebSocket API requests. Global Spot execution requires Ed25519
+//! for session logon, even when orders use REST.
 
 #![allow(unused_assignments)] // Fields are used in methods; false positive on some toolchains
 
@@ -93,8 +93,8 @@ pub struct Credential {
 
 /// Binance Ed25519 credentials for WebSocket API authentication.
 ///
-/// Ed25519 is required for WebSocket API authentication (`session.logon`).
-/// This is the only key type supported for execution clients.
+/// Global Spot requires Ed25519 for WebSocket API authentication (`session.logon`)
+/// and SBE market data streams.
 #[derive(ZeroizeOnDrop)]
 pub struct Ed25519Credential {
     api_key: Box<str>,
@@ -245,13 +245,8 @@ impl std::error::Error for Ed25519CredentialError {}
 
 /// Unified signing credential that auto-detects Ed25519 vs HMAC key type.
 ///
-/// Binance supports two signing methods:
-/// - HMAC SHA256 (hex-encoded signature) for REST API and standard WebSocket
-/// - Ed25519 (base64-encoded signature) for WebSocket API and SBE streams
-///
-/// The key type is detected from the secret format: if the secret decodes as
-/// a valid Ed25519 PKCS#8 private key, Ed25519 is used.
-/// Otherwise HMAC is used.
+/// A valid Ed25519 PKCS#8 private key selects Ed25519. Any other secret
+/// selects HMAC-SHA256. The selected endpoint must accept the key type.
 #[derive(Clone)]
 pub enum SigningCredential {
     /// HMAC SHA256 signing.
