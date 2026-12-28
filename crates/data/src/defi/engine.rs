@@ -693,194 +693,48 @@ impl DataEngine {
 mod tests {
     use std::{cell::RefCell, sync::Arc};
 
-    use alloy_primitives::{Address, I256, U160, U256};
     use nautilus_common::{cache::Cache, clock::VirtualClock};
     use nautilus_core::UnixNanos;
     use nautilus_model::{
         defi::{
-            Chain, DefiData, PoolFeeCollect, PoolFeeProtocolUpdate, PoolFlash, PoolIdentifier,
-            PoolLiquidityUpdate, PoolLiquidityUpdateType, PoolSwap,
-            chain::chains,
-            data::DexPoolData,
-            dex::{AmmType, Dex, DexType},
+            Blockchain, Chain, DefiData, PoolProfiler,
+            data::{DexPoolData, block::BlockPosition},
+            dex::Dex,
+            pool_analysis::snapshot::{PoolAnalytics, PoolSnapshot, PoolState},
         },
-        identifiers::{InstrumentId, Symbol, Venue},
+        identifiers::InstrumentId,
     };
     use rstest::*;
 
     use super::*;
+    use crate::defi::fixtures::{
+        create_test_block, create_test_fee_collect, create_test_fee_protocol_collect,
+        create_test_fee_protocol_update, create_test_flash, create_test_liquidity_update,
+        create_test_swap, make_initialized_pool_and_swap, test_chain, test_dex, test_instrument_id,
+    };
 
     #[fixture]
-    fn test_instrument_id() -> InstrumentId {
-        InstrumentId::new(Symbol::from("ETH/USDC"), Venue::from("UNISWAPV3"))
+    fn instrument_id() -> InstrumentId {
+        test_instrument_id()
     }
 
     #[fixture]
-    fn test_chain() -> Arc<Chain> {
-        Arc::new(chains::ETHEREUM.clone())
+    fn chain() -> Arc<Chain> {
+        test_chain()
     }
 
     #[fixture]
-    fn test_dex(test_chain: Arc<Chain>) -> Arc<Dex> {
-        Arc::new(Dex::new(
-            (*test_chain).clone(),
-            DexType::UniswapV3,
-            "0x1F98431c8aD98523631AE4a59f267346ea31F984",
-            12369621,
-            AmmType::CLAMM,
-            "PoolCreated(address,address,uint24,int24,address)",
-            "Swap(address,address,int256,int256,uint160,uint128,int24)",
-            "Mint(address,address,int24,int24,uint128,uint256,uint256)",
-            "Burn(address,int24,int24,uint128,uint256,uint256)",
-            "Collect(address,address,int24,int24,uint128,uint128)",
-        ))
-    }
-
-    fn create_test_swap(
-        test_instrument_id: InstrumentId,
-        test_chain: Arc<Chain>,
-        test_dex: Arc<Dex>,
-        block: u64,
-        tx_index: u32,
-        log_index: u32,
-    ) -> PoolSwap {
-        PoolSwap::new(
-            test_chain,
-            test_dex,
-            test_instrument_id,
-            PoolIdentifier::from_address(Address::ZERO),
-            block,
-            format!("0x{block:064x}"),
-            tx_index,
-            log_index,
-            UnixNanos::default(),
-            UnixNanos::default(),
-            Address::ZERO,
-            Address::ZERO,
-            I256::ZERO,
-            I256::ZERO,
-            U160::ZERO,
-            0,
-            0,
-        )
-    }
-
-    fn create_test_liquidity_update(
-        test_instrument_id: InstrumentId,
-        test_chain: Arc<Chain>,
-        test_dex: Arc<Dex>,
-        block: u64,
-        tx_index: u32,
-        log_index: u32,
-    ) -> PoolLiquidityUpdate {
-        PoolLiquidityUpdate::new(
-            test_chain,
-            test_dex,
-            test_instrument_id,
-            PoolIdentifier::from_address(Address::ZERO),
-            PoolLiquidityUpdateType::Mint,
-            block,
-            format!("0x{block:064x}"),
-            tx_index,
-            log_index,
-            None,
-            Address::ZERO,
-            0,
-            U256::ZERO,
-            U256::ZERO,
-            0,
-            0,
-            UnixNanos::default(),
-            UnixNanos::default(),
-        )
-    }
-
-    fn create_test_fee_collect(
-        test_instrument_id: InstrumentId,
-        test_chain: Arc<Chain>,
-        test_dex: Arc<Dex>,
-        block: u64,
-        tx_index: u32,
-        log_index: u32,
-    ) -> PoolFeeCollect {
-        PoolFeeCollect::new(
-            test_chain,
-            test_dex,
-            test_instrument_id,
-            PoolIdentifier::from_address(Address::ZERO),
-            block,
-            format!("0x{block:064x}"),
-            tx_index,
-            log_index,
-            Address::ZERO,
-            0,
-            0,
-            0,
-            0,
-            UnixNanos::default(),
-            UnixNanos::default(),
-        )
-    }
-
-    fn create_test_flash(
-        test_instrument_id: InstrumentId,
-        test_chain: Arc<Chain>,
-        test_dex: Arc<Dex>,
-        block: u64,
-        tx_index: u32,
-        log_index: u32,
-    ) -> PoolFlash {
-        PoolFlash::new(
-            test_chain,
-            test_dex,
-            test_instrument_id,
-            PoolIdentifier::from_address(Address::ZERO),
-            block,
-            format!("0x{block:064x}"),
-            tx_index,
-            log_index,
-            UnixNanos::default(),
-            UnixNanos::default(),
-            Address::ZERO,
-            Address::ZERO,
-            U256::ZERO,
-            U256::ZERO,
-            U256::ZERO,
-            U256::ZERO,
-        )
-    }
-
-    fn create_test_fee_protocol_update(
-        test_instrument_id: InstrumentId,
-        test_chain: Arc<Chain>,
-        test_dex: Arc<Dex>,
-        block: u64,
-        tx_index: u32,
-        log_index: u32,
-    ) -> PoolFeeProtocolUpdate {
-        PoolFeeProtocolUpdate::new(
-            test_chain,
-            test_dex,
-            test_instrument_id,
-            PoolIdentifier::from_address(Address::ZERO),
-            block,
-            format!("0x{block:064x}"),
-            tx_index,
-            log_index,
-            4,
-            4,
-            UnixNanos::default(),
-            UnixNanos::default(),
-        )
+    fn dex(chain: Arc<Chain>) -> Arc<Dex> {
+        test_dex(&chain)
     }
 
     #[rstest]
     #[case::snapshot_pending(true)]
     #[case::no_snapshot_pending(false)]
-    fn test_pool_subscriber_events_buffer_only_for_pending_snapshot(
-        test_instrument_id: InstrumentId,
-        test_chain: Arc<Chain>,
-        test_dex: Arc<Dex>,
+    fn test_pool_events_buffer_only_for_pending_snapshot(
+        instrument_id: InstrumentId,
+        chain: Arc<Chain>,
+        dex: Arc<Dex>,
         #[case] pending: bool,
     ) {
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
@@ -889,41 +743,61 @@ mod tests {
         if pending {
             engine
                 .pool_snapshot_pending
-                .insert(test_instrument_id, UUID4::new());
+                .insert(instrument_id, UUID4::new());
         }
 
         let events = vec![
             DefiData::PoolSwap(create_test_swap(
-                test_instrument_id,
-                Arc::clone(&test_chain),
-                Arc::clone(&test_dex),
+                instrument_id,
+                Arc::clone(&chain),
+                Arc::clone(&dex),
                 104,
                 3,
                 2,
             )),
             DefiData::PoolLiquidityUpdate(create_test_liquidity_update(
-                test_instrument_id,
-                Arc::clone(&test_chain),
-                Arc::clone(&test_dex),
+                instrument_id,
+                Arc::clone(&chain),
+                Arc::clone(&dex),
                 102,
                 1,
                 4,
             )),
             DefiData::PoolFeeCollect(create_test_fee_collect(
-                test_instrument_id,
-                Arc::clone(&test_chain),
-                Arc::clone(&test_dex),
+                instrument_id,
+                Arc::clone(&chain),
+                Arc::clone(&dex),
                 103,
                 2,
                 1,
             )),
             DefiData::PoolFlash(create_test_flash(
-                test_instrument_id,
-                test_chain,
-                test_dex,
+                instrument_id,
+                Arc::clone(&chain),
+                Arc::clone(&dex),
                 101,
                 4,
                 3,
+            )),
+            DefiData::PoolFeeProtocolUpdate(create_test_fee_protocol_update(
+                instrument_id,
+                Arc::clone(&chain),
+                Arc::clone(&dex),
+                105,
+                1,
+                0,
+                4,
+                5,
+            )),
+            DefiData::PoolFeeProtocolCollect(create_test_fee_protocol_collect(
+                instrument_id,
+                chain,
+                dex,
+                106,
+                2,
+                1,
+                10,
+                20,
             )),
         ];
 
@@ -932,66 +806,86 @@ mod tests {
         }
 
         assert_eq!(
-            engine.pool_event_buffers.remove(&test_instrument_id),
+            engine.pool_event_buffers.remove(&instrument_id),
             pending.then_some(events),
         );
     }
 
     #[rstest]
-    fn test_get_event_block_position_swap(
-        test_instrument_id: InstrumentId,
-        test_chain: Arc<Chain>,
-        test_dex: Arc<Dex>,
+    fn test_get_event_block_position_all_variants(
+        instrument_id: InstrumentId,
+        chain: Arc<Chain>,
+        dex: Arc<Dex>,
     ) {
-        let swap = create_test_swap(test_instrument_id, test_chain, test_dex, 100, 5, 3);
-        let pos = get_event_block_position(&DexPoolData::Swap(swap));
-        assert_eq!(pos, (100, 5, 3));
-    }
+        let swap = create_test_swap(
+            instrument_id,
+            Arc::clone(&chain),
+            Arc::clone(&dex),
+            100,
+            5,
+            3,
+        );
+        let update = create_test_liquidity_update(
+            instrument_id,
+            Arc::clone(&chain),
+            Arc::clone(&dex),
+            200,
+            10,
+            7,
+        );
+        let collect = create_test_fee_collect(
+            instrument_id,
+            Arc::clone(&chain),
+            Arc::clone(&dex),
+            300,
+            15,
+            2,
+        );
+        let flash = create_test_flash(
+            instrument_id,
+            Arc::clone(&chain),
+            Arc::clone(&dex),
+            400,
+            20,
+            8,
+        );
+        let fee_protocol_update = create_test_fee_protocol_update(
+            instrument_id,
+            Arc::clone(&chain),
+            Arc::clone(&dex),
+            500,
+            25,
+            4,
+            4,
+            4,
+        );
+        let fee_protocol_collect =
+            create_test_fee_protocol_collect(instrument_id, chain, dex, 600, 30, 9, 100, 200);
 
-    #[rstest]
-    fn test_get_event_block_position_liquidity_update(
-        test_instrument_id: InstrumentId,
-        test_chain: Arc<Chain>,
-        test_dex: Arc<Dex>,
-    ) {
-        let update =
-            create_test_liquidity_update(test_instrument_id, test_chain, test_dex, 200, 10, 7);
-        let pos = get_event_block_position(&DexPoolData::LiquidityUpdate(update));
-        assert_eq!(pos, (200, 10, 7));
-    }
-
-    #[rstest]
-    fn test_get_event_block_position_fee_collect(
-        test_instrument_id: InstrumentId,
-        test_chain: Arc<Chain>,
-        test_dex: Arc<Dex>,
-    ) {
-        let collect = create_test_fee_collect(test_instrument_id, test_chain, test_dex, 300, 15, 2);
-        let pos = get_event_block_position(&DexPoolData::FeeCollect(collect));
-        assert_eq!(pos, (300, 15, 2));
-    }
-
-    #[rstest]
-    fn test_get_event_block_position_flash(
-        test_instrument_id: InstrumentId,
-        test_chain: Arc<Chain>,
-        test_dex: Arc<Dex>,
-    ) {
-        let flash = create_test_flash(test_instrument_id, test_chain, test_dex, 400, 20, 8);
-        let pos = get_event_block_position(&DexPoolData::Flash(flash));
-        assert_eq!(pos, (400, 20, 8));
-    }
-
-    #[rstest]
-    fn test_get_event_block_position_fee_protocol_update(
-        test_instrument_id: InstrumentId,
-        test_chain: Arc<Chain>,
-        test_dex: Arc<Dex>,
-    ) {
-        let update =
-            create_test_fee_protocol_update(test_instrument_id, test_chain, test_dex, 500, 25, 4);
-        let pos = get_event_block_position(&DexPoolData::FeeProtocolUpdate(update));
-        assert_eq!(pos, (500, 25, 4));
+        assert_eq!(
+            get_event_block_position(&DexPoolData::Swap(swap)),
+            (100, 5, 3)
+        );
+        assert_eq!(
+            get_event_block_position(&DexPoolData::LiquidityUpdate(update)),
+            (200, 10, 7)
+        );
+        assert_eq!(
+            get_event_block_position(&DexPoolData::FeeCollect(collect)),
+            (300, 15, 2)
+        );
+        assert_eq!(
+            get_event_block_position(&DexPoolData::Flash(flash)),
+            (400, 20, 8)
+        );
+        assert_eq!(
+            get_event_block_position(&DexPoolData::FeeProtocolUpdate(fee_protocol_update)),
+            (500, 25, 4)
+        );
+        assert_eq!(
+            get_event_block_position(&DexPoolData::FeeProtocolCollect(fee_protocol_collect)),
+            (600, 30, 9)
+        );
     }
 
     #[rstest]
@@ -1002,69 +896,73 @@ mod tests {
 
     #[rstest]
     fn test_convert_and_sort_filters_non_pool_events(
-        test_instrument_id: InstrumentId,
-        test_chain: Arc<Chain>,
-        test_dex: Arc<Dex>,
+        instrument_id: InstrumentId,
+        chain: Arc<Chain>,
+        dex: Arc<Dex>,
     ) {
+        let (pool, _) = make_initialized_pool_and_swap();
+
+        let snapshot = PoolSnapshot::new(
+            instrument_id,
+            PoolState::default(),
+            Vec::new(),
+            Vec::new(),
+            PoolAnalytics::default(),
+            BlockPosition::new(99, "0x0".to_string(), 0, 0),
+            UnixNanos::default(),
+            UnixNanos::default(),
+        );
+
         let events = vec![
-            DefiData::PoolSwap(create_test_swap(
-                test_instrument_id,
-                test_chain,
-                test_dex,
-                100,
-                0,
-                0,
-            )),
-            // Block events would be filtered out
+            DefiData::Block(create_test_block(Blockchain::Ethereum, 98)),
+            DefiData::Pool(pool),
+            DefiData::PoolSnapshot(snapshot),
+            DefiData::PoolSwap(create_test_swap(instrument_id, chain, dex, 100, 0, 0)),
         ];
+
         let sorted = convert_and_sort_buffered_events(events);
+
         assert_eq!(sorted.len(), 1);
+        assert!(matches!(sorted[0], DexPoolData::Swap(_)));
+        assert_eq!(get_event_block_position(&sorted[0]), (100, 0, 0));
     }
 
     #[rstest]
     fn test_convert_and_sort_single_event(
-        test_instrument_id: InstrumentId,
-        test_chain: Arc<Chain>,
-        test_dex: Arc<Dex>,
+        instrument_id: InstrumentId,
+        chain: Arc<Chain>,
+        dex: Arc<Dex>,
     ) {
-        let swap = create_test_swap(test_instrument_id, test_chain, test_dex, 100, 5, 3);
-        let events = vec![DefiData::PoolSwap(swap)];
-        let sorted = convert_and_sort_buffered_events(events);
+        let swap = create_test_swap(instrument_id, chain, dex, 100, 5, 3);
+        let sorted = convert_and_sort_buffered_events(vec![DefiData::PoolSwap(swap)]);
         assert_eq!(sorted.len(), 1);
         assert_eq!(get_event_block_position(&sorted[0]), (100, 5, 3));
     }
 
     #[rstest]
     fn test_convert_and_sort_already_sorted(
-        test_instrument_id: InstrumentId,
-        test_chain: Arc<Chain>,
-        test_dex: Arc<Dex>,
+        instrument_id: InstrumentId,
+        chain: Arc<Chain>,
+        dex: Arc<Dex>,
     ) {
         let events = vec![
             DefiData::PoolSwap(create_test_swap(
-                test_instrument_id,
-                Arc::clone(&test_chain),
-                Arc::clone(&test_dex),
+                instrument_id,
+                Arc::clone(&chain),
+                Arc::clone(&dex),
                 100,
                 0,
                 0,
             )),
             DefiData::PoolSwap(create_test_swap(
-                test_instrument_id,
-                Arc::clone(&test_chain),
-                Arc::clone(&test_dex),
+                instrument_id,
+                Arc::clone(&chain),
+                Arc::clone(&dex),
                 100,
                 0,
                 1,
             )),
-            DefiData::PoolSwap(create_test_swap(
-                test_instrument_id,
-                test_chain,
-                test_dex,
-                100,
-                1,
-                0,
-            )),
+            DefiData::PoolSwap(create_test_swap(instrument_id, chain, dex, 100, 1, 0)),
         ];
         let sorted = convert_and_sort_buffered_events(events);
         assert_eq!(sorted.len(), 3);
@@ -1075,35 +973,28 @@ mod tests {
 
     #[rstest]
     fn test_convert_and_sort_reverse_order(
-        test_instrument_id: InstrumentId,
-        test_chain: Arc<Chain>,
-        test_dex: Arc<Dex>,
+        instrument_id: InstrumentId,
+        chain: Arc<Chain>,
+        dex: Arc<Dex>,
     ) {
         let events = vec![
             DefiData::PoolSwap(create_test_swap(
-                test_instrument_id,
-                Arc::clone(&test_chain),
-                Arc::clone(&test_dex),
+                instrument_id,
+                Arc::clone(&chain),
+                Arc::clone(&dex),
                 100,
                 2,
                 5,
             )),
             DefiData::PoolSwap(create_test_swap(
-                test_instrument_id,
-                Arc::clone(&test_chain),
-                Arc::clone(&test_dex),
+                instrument_id,
+                Arc::clone(&chain),
+                Arc::clone(&dex),
                 100,
                 1,
                 3,
             )),
-            DefiData::PoolSwap(create_test_swap(
-                test_instrument_id,
-                test_chain,
-                test_dex,
-                100,
-                0,
-                1,
-            )),
+            DefiData::PoolSwap(create_test_swap(instrument_id, chain, dex, 100, 0, 1)),
         ];
         let sorted = convert_and_sort_buffered_events(events);
         assert_eq!(sorted.len(), 3);
@@ -1114,35 +1005,28 @@ mod tests {
 
     #[rstest]
     fn test_convert_and_sort_mixed_blocks(
-        test_instrument_id: InstrumentId,
-        test_chain: Arc<Chain>,
-        test_dex: Arc<Dex>,
+        instrument_id: InstrumentId,
+        chain: Arc<Chain>,
+        dex: Arc<Dex>,
     ) {
         let events = vec![
             DefiData::PoolSwap(create_test_swap(
-                test_instrument_id,
-                Arc::clone(&test_chain),
-                Arc::clone(&test_dex),
+                instrument_id,
+                Arc::clone(&chain),
+                Arc::clone(&dex),
                 102,
                 0,
                 0,
             )),
             DefiData::PoolSwap(create_test_swap(
-                test_instrument_id,
-                Arc::clone(&test_chain),
-                Arc::clone(&test_dex),
+                instrument_id,
+                Arc::clone(&chain),
+                Arc::clone(&dex),
                 100,
                 5,
                 2,
             )),
-            DefiData::PoolSwap(create_test_swap(
-                test_instrument_id,
-                test_chain,
-                test_dex,
-                101,
-                3,
-                1,
-            )),
+            DefiData::PoolSwap(create_test_swap(instrument_id, chain, dex, 101, 3, 1)),
         ];
         let sorted = convert_and_sort_buffered_events(events);
         assert_eq!(sorted.len(), 3);
@@ -1153,98 +1037,214 @@ mod tests {
 
     #[rstest]
     fn test_convert_and_sort_mixed_event_types(
-        test_instrument_id: InstrumentId,
-        test_chain: Arc<Chain>,
-        test_dex: Arc<Dex>,
+        instrument_id: InstrumentId,
+        chain: Arc<Chain>,
+        dex: Arc<Dex>,
     ) {
         let events = vec![
             DefiData::PoolSwap(create_test_swap(
-                test_instrument_id,
-                Arc::clone(&test_chain),
-                Arc::clone(&test_dex),
+                instrument_id,
+                Arc::clone(&chain),
+                Arc::clone(&dex),
                 100,
                 2,
                 0,
             )),
             DefiData::PoolLiquidityUpdate(create_test_liquidity_update(
-                test_instrument_id,
-                Arc::clone(&test_chain),
-                Arc::clone(&test_dex),
+                instrument_id,
+                Arc::clone(&chain),
+                Arc::clone(&dex),
                 100,
                 0,
                 0,
             )),
             DefiData::PoolFeeCollect(create_test_fee_collect(
-                test_instrument_id,
-                Arc::clone(&test_chain),
-                Arc::clone(&test_dex),
+                instrument_id,
+                Arc::clone(&chain),
+                Arc::clone(&dex),
                 100,
                 1,
                 0,
             )),
             DefiData::PoolFlash(create_test_flash(
-                test_instrument_id,
-                Arc::clone(&test_chain),
-                Arc::clone(&test_dex),
+                instrument_id,
+                Arc::clone(&chain),
+                Arc::clone(&dex),
                 100,
                 3,
                 0,
             )),
+            DefiData::PoolFeeProtocolCollect(create_test_fee_protocol_collect(
+                instrument_id,
+                Arc::clone(&chain),
+                Arc::clone(&dex),
+                100,
+                5,
+                0,
+                10,
+                20,
+            )),
             DefiData::PoolFeeProtocolUpdate(create_test_fee_protocol_update(
-                test_instrument_id,
-                test_chain,
-                test_dex,
+                instrument_id,
+                chain,
+                dex,
                 100,
                 4,
                 0,
+                4,
+                4,
             )),
         ];
         let sorted = convert_and_sort_buffered_events(events);
-        assert_eq!(sorted.len(), 5);
+        assert_eq!(sorted.len(), 6);
         assert_eq!(get_event_block_position(&sorted[0]), (100, 0, 0));
         assert_eq!(get_event_block_position(&sorted[1]), (100, 1, 0));
         assert_eq!(get_event_block_position(&sorted[2]), (100, 2, 0));
         assert_eq!(get_event_block_position(&sorted[3]), (100, 3, 0));
         assert_eq!(get_event_block_position(&sorted[4]), (100, 4, 0));
+        assert_eq!(get_event_block_position(&sorted[5]), (100, 5, 0));
         assert!(matches!(sorted[4], DexPoolData::FeeProtocolUpdate(_)));
+        assert!(matches!(sorted[5], DexPoolData::FeeProtocolCollect(_)));
     }
 
     #[rstest]
     fn test_convert_and_sort_same_block_and_tx_different_log_index(
-        test_instrument_id: InstrumentId,
-        test_chain: Arc<Chain>,
-        test_dex: Arc<Dex>,
+        instrument_id: InstrumentId,
+        chain: Arc<Chain>,
+        dex: Arc<Dex>,
     ) {
         let events = vec![
             DefiData::PoolSwap(create_test_swap(
-                test_instrument_id,
-                Arc::clone(&test_chain),
-                Arc::clone(&test_dex),
+                instrument_id,
+                Arc::clone(&chain),
+                Arc::clone(&dex),
                 100,
                 5,
                 10,
             )),
             DefiData::PoolSwap(create_test_swap(
-                test_instrument_id,
-                Arc::clone(&test_chain),
-                Arc::clone(&test_dex),
+                instrument_id,
+                Arc::clone(&chain),
+                Arc::clone(&dex),
                 100,
                 5,
                 5,
             )),
-            DefiData::PoolSwap(create_test_swap(
-                test_instrument_id,
-                test_chain,
-                test_dex,
-                100,
-                5,
-                1,
-            )),
+            DefiData::PoolSwap(create_test_swap(instrument_id, chain, dex, 100, 5, 1)),
         ];
         let sorted = convert_and_sort_buffered_events(events);
         assert_eq!(sorted.len(), 3);
         assert_eq!(get_event_block_position(&sorted[0]), (100, 5, 1));
         assert_eq!(get_event_block_position(&sorted[1]), (100, 5, 5));
         assert_eq!(get_event_block_position(&sorted[2]), (100, 5, 10));
+    }
+
+    #[rstest]
+    fn test_convert_and_sort_tx_index_precedes_log_index(
+        instrument_id: InstrumentId,
+        chain: Arc<Chain>,
+        dex: Arc<Dex>,
+    ) {
+        let events = vec![
+            DefiData::PoolSwap(create_test_swap(
+                instrument_id,
+                Arc::clone(&chain),
+                Arc::clone(&dex),
+                100,
+                2,
+                0,
+            )),
+            DefiData::PoolSwap(create_test_swap(instrument_id, chain, dex, 100, 1, 9)),
+        ];
+        let sorted = convert_and_sort_buffered_events(events);
+        assert_eq!(get_event_block_position(&sorted[0]), (100, 1, 9));
+        assert_eq!(get_event_block_position(&sorted[1]), (100, 2, 0));
+    }
+
+    #[rstest]
+    fn test_apply_buffered_events_filters_to_strictly_after_snapshot() {
+        let (pool, base_swap) = make_initialized_pool_and_swap();
+        let instrument_id = pool.instrument_id;
+        let mut profiler = PoolProfiler::new(Arc::new(pool));
+        profiler
+            .initialize(profiler.pool.initial_sqrt_price_x96.unwrap())
+            .unwrap();
+        let snapshot_block = BlockPosition::new(1000, "0xsnap".to_string(), 5, 3);
+
+        let swap_at = |block: u64, tx: u32, log: u32| {
+            let mut swap = base_swap.clone();
+            swap.block = block;
+            swap.transaction_index = tx;
+            swap.log_index = log;
+            DexPoolData::Swap(swap)
+        };
+
+        let events = vec![
+            swap_at(999, 99, 99), // Earlier block: skip
+            swap_at(1000, 4, 99), // Same block, earlier tx: skip
+            swap_at(1000, 5, 2),  // Same block & tx, earlier log: skip
+            swap_at(1000, 5, 3),  // Exact snapshot position: skip
+            swap_at(1000, 5, 4),  // Same block & tx, later log: apply
+            swap_at(1000, 6, 0),  // Same block, later tx with smaller log: apply
+            swap_at(1001, 0, 0),  // Later block: apply
+        ];
+
+        let applied = DataEngine::apply_buffered_events_to_profiler(
+            &mut profiler,
+            events,
+            &snapshot_block,
+            instrument_id,
+        );
+
+        assert_eq!(applied, 3);
+        assert_eq!(profiler.analytics.total_swaps, 3);
+        let last = profiler.last_processed_event.as_ref().unwrap();
+        assert_eq!(
+            (last.number, last.transaction_index, last.log_index),
+            (1001, 0, 0)
+        );
+    }
+
+    #[rstest]
+    fn test_apply_buffered_events_continues_after_event_processing_error() {
+        let (pool, mut valid_swap) = make_initialized_pool_and_swap();
+        let instrument_id = pool.instrument_id;
+        let mut profiler = PoolProfiler::new(Arc::new(pool.clone()));
+        profiler
+            .initialize(pool.initial_sqrt_price_x96.unwrap())
+            .unwrap();
+        let snapshot_block = BlockPosition::new(1000, "0xsnap".to_string(), 0, 0);
+
+        // Uniswap V3 fee protocol nibbles must fit in 4 bits; 20 fails packing
+        let invalid_fee_update = create_test_fee_protocol_update(
+            instrument_id,
+            Arc::clone(&pool.chain),
+            Arc::clone(&pool.dex),
+            1001,
+            0,
+            0,
+            20,
+            20,
+        );
+        valid_swap.block = 1002;
+        valid_swap.transaction_index = 0;
+        valid_swap.log_index = 0;
+
+        let applied = DataEngine::apply_buffered_events_to_profiler(
+            &mut profiler,
+            vec![
+                DexPoolData::FeeProtocolUpdate(invalid_fee_update),
+                DexPoolData::Swap(valid_swap),
+            ],
+            &snapshot_block,
+            instrument_id,
+        );
+
+        assert_eq!(applied, 1);
+        assert_eq!(profiler.analytics.total_swaps, 1);
+        assert_eq!(
+            profiler.last_processed_event.as_ref().map(|p| p.number),
+            Some(1002)
+        );
     }
 }
