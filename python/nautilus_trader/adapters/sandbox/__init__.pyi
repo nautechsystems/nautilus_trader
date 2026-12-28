@@ -70,6 +70,12 @@ class SandboxExecutionClientConfig:
     def oto_full_trigger(self) -> bool: ...
     @property
     def price_protection_points(self) -> int: ...
+    @property
+    def liquidation_enabled(self) -> bool: ...
+    @property
+    def liquidation_trigger_ratio(self) -> float: ...
+    @property
+    def liquidation_cancel_open_orders(self) -> bool: ...
     def __new__(
         cls,
         venue: model.Venue,
@@ -100,6 +106,9 @@ class SandboxExecutionClientConfig:
         oto_full_trigger: bool = False,
         price_protection_points: int | None = None,
         order_priority_reset_policy: execution.OrderPriorityResetPolicy = execution.OrderPriorityResetPolicy.PRICE_CHANGE,
+        liquidation_enabled: bool = False,
+        liquidation_trigger_ratio: float = 1.0,
+        liquidation_cancel_open_orders: bool = True,
     ) -> SandboxExecutionClientConfig: ...
 
 @typing.final
