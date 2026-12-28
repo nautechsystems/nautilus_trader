@@ -4006,6 +4006,65 @@ fn assert_minute_bars(bars: &[Bar], first: Timestamp, count: usize) {
     }
 }
 
+#[tokio::test]
+async fn test_request_bars_one_minute_recent_end_only() {
+    let bar_type = BarType::from("BTC-USD.OKX-1-MINUTE-LAST-EXTERNAL");
+    let end = Timestamp::now();
+
+    let (bars, coverage, requests) =
+        request_bar_pages(bar_type, None, Some(end), Some(1), Vec::new()).await;
+    let after = requests[0].1["after"].parse::<i64>().unwrap();
+    let request_ms = end.as_millisecond()..=Timestamp::now().as_millisecond();
+
+    assert!(request_ms.contains(&(after + 60_000)));
+    assert!(bars.is_empty());
+    assert_eq!(coverage, OKXHistoryCoverage::Unverified);
+}
+
+#[rstest]
+#[case::exact(0, 5)]
+#[case::between(500_000_000, 1)]
+#[case::before_next_close(999_999_999, 5)]
+#[tokio::test]
+async fn test_request_bars_one_second_recent_end_only(#[case] offset_ns: i64, #[case] limit: u32) {
+    let bar_type = BarType::from("BTC-USD.OKX-1-SECOND-LAST-EXTERNAL");
+    let close = Timestamp::from_second(Timestamp::now().as_second() - 15).unwrap();
+    let end = close + SignedDuration::from_nanos(offset_ns);
+    let first = close - SignedDuration::from_secs(i64::from(limit));
+    let mut rows = candles(first, i64::from(limit), 1_000);
+    rows.reverse();
+
+    let (bars, coverage, requests) =
+        request_bar_pages(bar_type, None, Some(end), Some(limit), vec![rows]).await;
+
+    let after = Some(close.as_millisecond() - 1);
+    assert_second_bar_requests(&requests, &[(CANDLES, after, None, limit)]);
+    assert_eq!(coverage, OKXHistoryCoverage::Unverified);
+    assert_second_bars(&bars, first, limit as usize);
+}
+
+#[rstest]
+#[case::spot("BTC-USD.OKX-1-SECOND-LAST-EXTERNAL")]
+#[case::option("BTC-USD-241217-92000-C.OKX-1-SECOND-LAST-EXTERNAL")]
+#[tokio::test]
+async fn test_request_bars_one_second_future_end_only(#[case] bar_type: &str) {
+    let bar_type = BarType::from(bar_type);
+    let now = Timestamp::now();
+    let end = now + SignedDuration::from_hours(1);
+    let open = Timestamp::from_second(now.as_second() - 1).unwrap();
+    let pages = vec![candles(open, 1, 1_000)];
+
+    let (bars, coverage, requests) =
+        request_bar_pages(bar_type, None, Some(end), Some(1), pages).await;
+    let close_ms = requests[0].1["after"].parse::<i64>().unwrap() + 1;
+    let seconds = now.as_second()..=Timestamp::now().as_second();
+
+    assert_eq!(close_ms % 1_000, 0);
+    assert!(seconds.contains(&(close_ms / 1_000)));
+    assert_eq!(coverage, OKXHistoryCoverage::Unverified);
+    assert_second_bars(&bars, open, 1);
+}
+
 #[rstest]
 #[case::end_recent(false, true, 5)]
 #[case::end_crossing(false, true, 2)]
@@ -4062,7 +4121,11 @@ async fn test_request_bars_one_second_across_recent_depth(
     };
 
     assert_eq!(coverage, expected_coverage);
-    assert_eq!(bars.len(), 5);
+    assert_second_bars(&bars, first, 5);
+}
+
+fn assert_second_bars(bars: &[Bar], first: Timestamp, count: usize) {
+    assert_eq!(bars.len(), count);
 
     for (index, bar) in bars.iter().enumerate() {
         let open = first + SignedDuration::from_secs(index as i64);

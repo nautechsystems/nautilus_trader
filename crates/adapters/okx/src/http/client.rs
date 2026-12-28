@@ -4220,33 +4220,23 @@ impl OKXHttpClient {
             _ => None,
         };
 
-        let mut before_ms: Option<i64> = match mode {
-            Mode::Backward => end_ms.map(|v| v.saturating_sub(1)),
-            Mode::Range => start_ms.map(|v| v.saturating_sub(1)),
-            Mode::Latest => None,
+        let one_second = bar_param == "1s";
+        let cutoff_ms = now_ms.saturating_sub(slot_ms.max(60_000));
+        let buffered_cursor = |ms: i64| ms.saturating_sub(1).min(cutoff_ms);
+
+        let mut before_ms = match (mode, end_ms) {
+            // For recent one-second bars, exclude opens at or after the last eligible close
+            (Mode::Backward, Some(ms)) if one_second && ms > cutoff_ms => {
+                Some((ms / slot_ms * slot_ms).saturating_sub(1))
+            }
+            (Mode::Backward, _) => end_ms.map(buffered_cursor),
+            (Mode::Range, _) => start_ms.map(buffered_cursor),
+            (Mode::Latest, _) => None,
         };
 
-        // For Range mode, we'll paginate backwards like Backward mode
         let forward_prepend_mode = matches!(mode, Mode::Range);
-
-        // Adjust before_ms to ensure we get data from the API
-        // OKX API might not have bars for the very recent past
-        // This handles both explicit end=now and the actor layer setting end=now when it's None
-        if matches!(mode, Mode::Backward | Mode::Range)
-            && let Some(b) = before_ms
-        {
-            // OKX endpoints have different data availability windows:
-            // - Regular endpoint: has most recent data but limited depth
-            // - History endpoint: has deep history but lags behind current time
-            // Use a small buffer to avoid the "dead zone"
-            let buffer_ms = slot_ms.max(60_000); // At least 1 minute or 1 bar
-            if b >= now_ms.saturating_sub(buffer_ms) {
-                before_ms = Some(now_ms.saturating_sub(buffer_ms));
-            }
-        }
-
         let bounded_seconds = mode != Mode::Latest
-            && bar_param == "1s"
+            && one_second
             && matches!(
                 inst,
                 InstrumentAny::CurrencyPair(_)

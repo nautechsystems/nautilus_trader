@@ -1763,16 +1763,27 @@ the next page.
 - An **empty page requested directly from history** stops pagination immediately.
 
 **Time bounds** apply to the bar close (`ts_init`) and are inclusive. If you set both bounds, `start`
-must precede `end`. A future `start` returns no bars. The adapter caps a future `end` at the current time.
+must precede `end`. The HTTP client returns no bars for a future `start` and caps a future `end`
+at the request time. `DataActor.request_bars` rejects a future `start` or `end`.
 
-With both bounds, pagination starts at `end`. With only `start`, it starts at the current time.
-With only `end`, the adapter sets the cursor 1 ms before `end`, then moves it back if necessary to
-keep it at least one bar or one minute behind the current time, whichever is longer.
-For monthly bars, the adapter uses 30 days per month for this adjustment.
+With both bounds, pagination starts at `end`. With only `start`, it starts at the request time.
 
-On spot, margin, swaps, and futures, OKX provides **one-second history** for the last three months.
-It excludes options. For supported products, an empty recent page switches one-second requests
-with `start`, `end`, or both to history. The adapter keeps the bars already returned, retries at the same
+The `after` cursor is an exclusive upper bound on candle open times in milliseconds. With **only `end`**,
+the adapter sets the initial cursor based on the bar interval and the age of the capped `end`.
+
+- **By default**, the adapter sets the cursor 1 ms before the capped `end`, then moves it back if needed
+  to keep a buffer of at least one bar or one minute behind the request time, whichever is longer.
+  For monthly bars, the adapter uses 30 days per month for this buffer.
+- **For one-second bars**, the adapter skips the buffer on all products if the capped `end` is less than
+  60 seconds old at millisecond precision. It sets the cursor 1 ms before the last whole second at or
+  before the capped `end` to include the latest eligible close.
+
+The newest bar's close price can still change until OKX confirms the candle.
+
+OKX documents [one-second history](https://www.okx.com/docs-v5/en/#order-book-trading-market-data-get-candlesticks-history)
+for the last three months on spot, margin, swaps, and futures, excluding options.
+On those four products only, an empty recent page triggers the **history fallback** for one-second
+requests with `start`, `end`, or both. The adapter keeps the bars already returned, retries at the same
 cursor, and uses history for the rest of pagination. Other empty pages stop bounded pagination.
 
 For a bounded request that uses only history, 500 full pages hold 50,000 one-second bars.
