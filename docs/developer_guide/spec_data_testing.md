@@ -1,7 +1,7 @@
 # Data Testing Spec
 
 Use this test matrix to validate adapter data functionality with the Rust `DataTester` actor. Python exposes
-it as a built-in actor configured through `nautilus_trader.testkit.DataTesterConfig`. Rust code imports it
+it as `nautilus_trader.testkit.DataTester`, configured through `DataTesterConfig`. Rust code imports it
 from `nautilus_testkit::testers`. Cases use prefixed IDs (for example, TC-D01) and are grouped by
 functionality.
 
@@ -38,6 +38,7 @@ from nautilus_trader.common import Environment
 from nautilus_trader.config import LiveDataEngineConfig
 from nautilus_trader.live import LiveNode
 from nautilus_trader.model import TraderId
+from nautilus_trader.testkit import DataTester
 from nautilus_trader.testkit import DataTesterConfig
 
 node = (
@@ -52,7 +53,7 @@ tester_config = DataTesterConfig(
     instrument_ids=[instrument_id],
     subscribe_quotes=True,
 )
-node.add_builtin_actor("DataTester", tester_config)
+node.add_actor(DataTester(tester_config))
 # Register remaining components, then call node.run() or await node.run_async()
 ```
 

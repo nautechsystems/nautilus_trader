@@ -371,8 +371,9 @@ and
 
 ### Running Rust components
 
-Rust strategies and actors can run through two paths. The examples below use strategies, but the same pattern
-applies to bundled actors through `add_actor` (pure Rust) and `add_builtin_actor` (from Python).
+Rust strategies, actors, and execution algorithms can run through two paths. The examples below use
+strategies, but the same pattern applies to actors through `add_actor` and to execution algorithms through
+`add_exec_algorithm`.
 
 #### Pure Rust
 
@@ -388,16 +389,17 @@ node.run().await?;
 See [Run Live Trading (Rust)](../how_to/run_rust_live_trading.md) for a
 full walkthrough.
 
-#### Built-in examples from Python
+#### Bundled Rust components from Python
 
-Pass a type name and config to `add_builtin_strategy` to register a
-built-in example strategy from Python. This path exists to single-source
-the bundled example strategy code across Rust and Python docs, examples,
-and tests. It is not a first-class extension path for adding native
-strategies. For custom native components, use pure Rust.
+Construct a bundled component from its config, then register it with the same methods as a Python
+component. The component runs in Rust. Each instance registers once, so construct another instance for
+each engine or node.
+
+These classes cover the components that ship with NautilusTrader. Python cannot subclass them. For
+custom native components, use pure Rust.
 
 ```python
-from nautilus_trader.trading import GridMarketMakerConfig
+from nautilus_trader.trading import GridMarketMaker, GridMarketMakerConfig
 
 config = GridMarketMakerConfig(
     instrument_id=InstrumentId.from_str("BTC-USDT-SWAP.OKX"),
@@ -407,29 +409,24 @@ config = GridMarketMakerConfig(
     grid_step_bps=15,
 )
 
-node.add_builtin_strategy("GridMarketMaker", config)
+node.add_strategy(GridMarketMaker(config))
 ```
 
-Built-in strategy configs:
+`BacktestEngine`, `BacktestNode`, and `LiveNode` accept these classes, except that only `LiveNode`
+accepts `DataTester` and `ExecTester`. `BacktestNode` methods take the run config ID first.
 
-| Config                       | Strategy               |
-| ---------------------------- | ---------------------- |
-| `CompositeMarketMakerConfig` | `CompositeMarketMaker` |
-| `DeltaNeutralVolConfig`      | `DeltaNeutralVol`      |
-| `EmaCrossConfig`             | `EmaCross`             |
-| `ExecTesterConfig`           | `ExecTester`           |
-| `GridMarketMakerConfig`      | `GridMarketMaker`      |
-| `HurstVpinDirectionalConfig` | `HurstVpinDirectional` |
-| `OrderBookImbalanceConfig`   | `OrderBookImbalance`   |
-
-`add_builtin_actor` follows the same bundled-only rule for actors used by
-examples and tests.
-
-Built-in actor configs (through `add_builtin_actor`):
-
-| Config             | Actor        |
-| ------------------ | ------------ |
-| `DataTesterConfig` | `DataTester` |
+| Class                  | Config                       | Module                    | Method               |
+| ---------------------- | ---------------------------- | ------------------------- | -------------------- |
+| `CompositeMarketMaker` | `CompositeMarketMakerConfig` | `nautilus_trader.trading` | `add_strategy`       |
+| `DeltaNeutralVol`      | `DeltaNeutralVolConfig`      | `nautilus_trader.trading` | `add_strategy`       |
+| `EmaCross`             | `EmaCrossConfig`             | `nautilus_trader.trading` | `add_strategy`       |
+| `GridMarketMaker`      | `GridMarketMakerConfig`      | `nautilus_trader.trading` | `add_strategy`       |
+| `HurstVpinDirectional` | `HurstVpinDirectionalConfig` | `nautilus_trader.trading` | `add_strategy`       |
+| `OrderBookImbalance`   | `OrderBookImbalanceConfig`   | `nautilus_trader.trading` | `add_strategy`       |
+| `SplitAlgorithm`       | `ExecutionAlgorithmConfig`   | `nautilus_trader.trading` | `add_exec_algorithm` |
+| `TwapAlgorithm`        | `ExecutionAlgorithmConfig`   | `nautilus_trader.trading` | `add_exec_algorithm` |
+| `DataTester`           | `DataTesterConfig`           | `nautilus_trader.testkit` | `add_actor`          |
+| `ExecTester`           | `ExecTesterConfig`           | `nautilus_trader.testkit` | `add_strategy`       |
 
 ## Backtesting
 

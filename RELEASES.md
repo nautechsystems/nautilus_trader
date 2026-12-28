@@ -6,11 +6,16 @@ Released on TBD (UTC).
 
 - Added `DataActor` streaming data subscriptions and unsubscriptions without a native core
 - Added support for `Strategy` order, position, query, portfolio, and market exit calls without a native core
+- Added Python `SplitAlgorithm` and `TwapAlgorithm` for `add_exec_algorithm` on engines and nodes
+- Added Python classes for the bundled example strategies, `DataTester`, and `ExecTester`
 - Added `StrategyConfig.cancel_algo_orders_on_start` to request cancellation of algorithm orders on start
 - Added support for Binance Global Spot order book snapshots up to 7,500 levels per side
 
 ### Breaking Changes
 
+- Removed Python `add_builtin_actor`; pass a constructed `DataTester` to `LiveNode.add_actor`
+- Removed Python `add_builtin_strategy`; pass a constructed strategy to `add_strategy`
+- Removed Python `add_native_exec_algorithm`; pass a constructed `TwapAlgorithm` to `add_exec_algorithm`
 - Replaced `Position::inverse_entry_notional_closed` with `entry_value_closed`, which excludes the multiplier
 - Renamed `Position::inverse_gross_pnl_closed` to `gross_pnl_closed`
 - Changed position `realized_return` to divide total closing PnL by the entry value of the closed quantity

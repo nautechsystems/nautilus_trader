@@ -49,6 +49,7 @@ from nautilus_trader.model import StrategyId
 from nautilus_trader.model import TimeInForce
 from nautilus_trader.model import Venue
 from nautilus_trader.persistence import ParquetDataCatalog
+from nautilus_trader.trading import OrderBookImbalance
 from nautilus_trader.trading import OrderBookImbalanceConfig
 from tests.providers import TestInstrumentProvider
 
@@ -100,14 +101,15 @@ def test_imbalance_requires_positive_spread(
     engine = imbalance_engine
     instrument = TestInstrumentProvider.ethusdt_binance()
     engine.add_instrument(instrument)
-    engine.add_builtin_strategy(
-        "OrderBookImbalance",
-        OrderBookImbalanceConfig(
-            instrument_id=instrument.id,
-            max_trade_size=Quantity.from_str("0.01000"),
-            trigger_min_size=Decimal(1),
-            time_in_force=time_in_force,
-            dry_run=dry_run,
+    engine.add_strategy(
+        OrderBookImbalance(
+            OrderBookImbalanceConfig(
+                instrument_id=instrument.id,
+                max_trade_size=Quantity.from_str("0.01000"),
+                trigger_min_size=Decimal(1),
+                time_in_force=time_in_force,
+                dry_run=dry_run,
+            ),
         ),
     )
     levels = [(OrderSide.BUY, "1999.90", "10.00000")]
@@ -250,14 +252,15 @@ def test_imbalance_instances_follow_current_books_independently(
     for index, instrument in enumerate(instruments):
         engine.add_instrument(instrument)
         tag = str(index)
-        engine.add_builtin_strategy(
-            "OrderBookImbalance",
-            OrderBookImbalanceConfig(
-                instrument_id=instrument.id,
-                max_trade_size=Quantity.from_str("0.01000"),
-                trigger_min_size=Decimal(1),
-                strategy_id=StrategyId(f"IMBALANCE-{tag}"),
-                order_id_tag=tag,
+        engine.add_strategy(
+            OrderBookImbalance(
+                OrderBookImbalanceConfig(
+                    instrument_id=instrument.id,
+                    max_trade_size=Quantity.from_str("0.01000"),
+                    trigger_min_size=Decimal(1),
+                    strategy_id=StrategyId(f"IMBALANCE-{tag}"),
+                    order_id_tag=tag,
+                ),
             ),
         )
 
@@ -359,15 +362,16 @@ def test_imbalance_registers_on_backtest_node(tmp_path: Path) -> None:
     node = BacktestNode([run])
     try:
         node.build()
-        node.add_builtin_strategy(
+        node.add_strategy(
             run.id,
-            "OrderBookImbalance",
-            OrderBookImbalanceConfig(
-                instrument_id=instrument.id,
-                trigger_min_size=Decimal(1),
-                max_trade_size=Quantity.from_str("0.01000"),
-                strategy_id=StrategyId("IMBALANCE-789"),
-                order_id_tag="789",
+            OrderBookImbalance(
+                OrderBookImbalanceConfig(
+                    instrument_id=instrument.id,
+                    trigger_min_size=Decimal(1),
+                    max_trade_size=Quantity.from_str("0.01000"),
+                    strategy_id=StrategyId("IMBALANCE-789"),
+                    order_id_tag="789",
+                ),
             ),
         )
         node.run()
@@ -395,4 +399,4 @@ def test_imbalance_registration_rejects_invalid_order_id_tag(
         ValueError,
         match="`order_id_tag` cannot contain the '-' strategy ID separator, was 'runner-1'",
     ):
-        imbalance_engine.add_builtin_strategy("OrderBookImbalance", config)
+        imbalance_engine.add_strategy(OrderBookImbalance(config))

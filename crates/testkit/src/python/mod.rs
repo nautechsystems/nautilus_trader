@@ -29,7 +29,9 @@ use crate::{DataTesterConfig, ExecTesterConfig};
 /// Returns an error if registering any module components fails.
 #[pymodule]
 pub fn testkit(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<testers::PyDataTester>()?;
     m.add_class::<DataTesterConfig>()?;
+    m.add_class::<testers::PyExecTester>()?;
     m.add_class::<ExecTesterConfig>()?;
     m.add_function(wrap_pyfunction!(
         files::py_ensure_file_exists_or_download_http,

@@ -36,6 +36,7 @@ from nautilus_trader.model import Quantity
 from nautilus_trader.persistence import ParquetDataCatalog
 from nautilus_trader.testkit.providers import TestDataProvider
 from nautilus_trader.testkit.providers import TestInstrumentProvider
+from nautilus_trader.trading import EmaCross
 from nautilus_trader.trading import EmaCrossConfig
 
 
@@ -160,14 +161,15 @@ config = BacktestRunConfig(
 # %%
 node = BacktestNode(configs=[config])
 node.build()
-node.add_builtin_strategy(
+node.add_strategy(
     config.id,
-    "EmaCross",
-    EmaCrossConfig(
-        instrument_id=instrument.id,
-        trade_size=Quantity.from_int(1_000_000),
-        fast_period=10,
-        slow_period=20,
+    EmaCross(
+        EmaCrossConfig(
+            instrument_id=instrument.id,
+            trade_size=Quantity.from_int(1_000_000),
+            fast_period=10,
+            slow_period=20,
+        ),
     ),
 )
 

@@ -99,6 +99,7 @@ from nautilus_trader.model import (
     Venue,
 )
 from nautilus_trader.persistence import ParquetDataCatalog
+from nautilus_trader.trading import OrderBookImbalance
 from nautilus_trader.trading import OrderBookImbalanceConfig
 
 from orderbook_data import (
@@ -241,7 +242,7 @@ config
 # %%
 node = BacktestNode(configs=[config])
 node.build()
-node.add_builtin_strategy(config.id, "OrderBookImbalance", strategy_config)
+node.add_strategy(config.id, OrderBookImbalance(strategy_config))
 
 result = node.run()
 

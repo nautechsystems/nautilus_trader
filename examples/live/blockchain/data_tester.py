@@ -36,6 +36,7 @@ from nautilus_trader.model import ClientId
 from nautilus_trader.model import DexType
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import TraderId
+from nautilus_trader.testkit import DataTester
 from nautilus_trader.testkit import DataTesterConfig
 
 
@@ -70,13 +71,14 @@ def main() -> None:
         )
         .build()
     )
-    node.add_builtin_actor(
-        "DataTester",
-        DataTesterConfig(
-            client_id=ClientId.from_str(BLOCKCHAIN),
-            instrument_ids=[POOL_ID],
-            request_instruments=True,
-            log_data=True,
+    node.add_actor(
+        DataTester(
+            DataTesterConfig(
+                client_id=ClientId.from_str(BLOCKCHAIN),
+                instrument_ids=[POOL_ID],
+                request_instruments=True,
+                log_data=True,
+            ),
         ),
     )
 

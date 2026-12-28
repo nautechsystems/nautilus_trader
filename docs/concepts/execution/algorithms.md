@@ -64,17 +64,19 @@ A registered algorithm that isn't running skips its execution hooks and reports 
 ## TWAP (time-weighted average price)
 
 TWAP spreads a primary order across regular intervals to reduce the market impact of submitting
-the full quantity at once. To register the native algorithm with an initialized `BacktestEngine`:
+the full quantity at once. To register the native algorithm with an initialized
+`BacktestEngine` or `LiveNode`:
 
 ```python
 from nautilus_trader.model import ExecAlgorithmId
 from nautilus_trader.config import ExecutionAlgorithmConfig
+from nautilus_trader.trading import TwapAlgorithm
 
-engine.add_native_exec_algorithm(
-    "TwapAlgorithm",
-    ExecutionAlgorithmConfig(exec_algorithm_id=ExecAlgorithmId("TWAP")),
-)
+config = ExecutionAlgorithmConfig(exec_algorithm_id=ExecAlgorithmId("TWAP"))
+engine.add_exec_algorithm(TwapAlgorithm(config))
 ```
+
+On `BacktestNode`, pass the run config ID first: `node.add_exec_algorithm(run_config_id, algorithm)`.
 
 Orders routed to TWAP require these string-valued `exec_algorithm_params`:
 
@@ -135,7 +137,16 @@ exists. If these limits leave no legal split, SPLIT denies the order before subm
 SPLIT limits each order to 4,096 slices, including the primary, to bound the number of callbacks
 queued during dispatch. If an order requires more slices, SPLIT denies it before submitting any slice.
 
-Register SPLIT on an initialized Rust `BacktestEngine` or `LiveNode`. Set the same algorithm ID
+To register SPLIT from Python under its default `SPLIT` ID:
+
+```python
+from nautilus_trader.config import ExecutionAlgorithmConfig
+from nautilus_trader.trading import SplitAlgorithm
+
+engine.add_exec_algorithm(SplitAlgorithm(ExecutionAlgorithmConfig()))
+```
+
+In Rust, register SPLIT on an initialized `BacktestEngine` or `LiveNode`. Set the same algorithm ID
 when creating the order in your registered strategy. With an effective cap of 1,000, this order
 produces two 1,000-unit spawned orders and a 500-unit primary:
 

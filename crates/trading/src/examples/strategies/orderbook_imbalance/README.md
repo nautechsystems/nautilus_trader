@@ -1,6 +1,6 @@
 # Order Book Imbalance
 
-`OrderBookImbalance` is one Rust strategy exposed to Python through the built-in strategy registry.
+`OrderBookImbalance` is a Rust strategy that Python can also construct and register.
 Each instance trades one instrument. It is a teaching example and has no demonstrated trading edge.
 
 ## Signal and orders
@@ -52,7 +52,7 @@ With the same instrument and simulated venue registered:
 from decimal import Decimal
 
 from nautilus_trader.model import BookType, InstrumentId, Quantity, TimeInForce
-from nautilus_trader.trading import OrderBookImbalanceConfig
+from nautilus_trader.trading import OrderBookImbalance, OrderBookImbalanceConfig
 
 config = OrderBookImbalanceConfig(
     instrument_id=InstrumentId.from_str("BTC-USD-PERP.HYPERLIQUID"),
@@ -62,11 +62,11 @@ config = OrderBookImbalanceConfig(
     book_type=BookType.L2_MBP,
     time_in_force=TimeInForce.IOC,
 )
-engine.add_builtin_strategy("OrderBookImbalance", config)
+engine.add_strategy(OrderBookImbalance(config))
 ```
 
 `LiveNode` uses the same method and configuration. For `BacktestNode`, pass the run ID first:
-`node.add_builtin_strategy(run_id, "OrderBookImbalance", config)`.
+`node.add_strategy(run_id, OrderBookImbalance(config))`.
 
 ## Lifecycle and dry-run mode
 

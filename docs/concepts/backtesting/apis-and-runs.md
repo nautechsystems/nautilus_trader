@@ -184,7 +184,8 @@ under different schedules without changing the instrument definition.
 Set `chunk_size` to a value in `[1, 1_000_000]` to enable streaming. Leave it as `None` to load all
 data at once.
 
-`BacktestNode` also provides methods for adding actors and built-in strategies to a built run.
+To add constructed components to a built run, call `add_actor`, `add_strategy`, or
+`add_exec_algorithm` on `BacktestNode`. Each method takes the run config ID first.
 
 Rust callers can register external catalog backends with `extend_catalog_factories` and select
 the resulting registry through the node builder. Select a factory by setting the data config's

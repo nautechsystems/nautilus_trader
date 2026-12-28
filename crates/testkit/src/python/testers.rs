@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Python bindings for live tester configuration.
+//! Python bindings for the live testers and their configs.
 
 use std::num::NonZeroUsize;
 
@@ -26,11 +26,40 @@ use nautilus_model::{
     identifiers::{ActorId, ClientId, InstrumentId, StrategyId},
     types::Quantity,
 };
-use nautilus_trading::strategy::StrategyConfig;
+use nautilus_trading::{
+    native_component_class, python::strategy::check_strategy_config, strategy::StrategyConfig,
+};
 use pyo3::{prelude::*, types::PyDict};
 use rust_decimal::Decimal;
 
-use crate::{DataTesterConfig, ExecTesterConfig};
+use crate::{DataTester, DataTesterConfig, ExecTester, ExecTesterConfig};
+
+native_component_class!(
+    /// Data tester actor, which runs in Rust.
+    ///
+    /// Only `LiveNode` accepts it.
+    PyDataTester,
+    "DataTester",
+    "nautilus_trader.testkit",
+    DataTesterConfig,
+    DataTester,
+    |config| Ok(DataTester::new(config)),
+);
+
+native_component_class!(
+    /// Execution tester strategy, which runs in Rust.
+    ///
+    /// Only `LiveNode` accepts it.
+    PyExecTester,
+    "ExecTester",
+    "nautilus_trader.testkit",
+    ExecTesterConfig,
+    ExecTester,
+    |config: ExecTesterConfig| {
+        check_strategy_config(&config.base)?;
+        Ok(ExecTester::new(config))
+    },
+);
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]

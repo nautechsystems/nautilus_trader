@@ -342,6 +342,18 @@ impl ImportableStrategyConfig {
     }
 }
 
+/// Checks that a strategy can be constructed from `config` without panicking.
+///
+/// # Errors
+///
+/// Returns an error if a field is invalid, or if the order ID tag and strategy ID do not form a
+/// valid [`StrategyId`].
+pub fn check_strategy_config(config: &StrategyConfig) -> PyResult<()> {
+    config.validate().map_err(config_error_to_pyvalue_err)?;
+    StrategyCore::new_checked(config.clone()).map_err(to_pyvalue_err)?;
+    Ok(())
+}
+
 /// Inner state of `PyStrategy`, shared between Python wrapper and Rust registries.
 pub struct PyStrategyInner {
     core: StrategyCore,

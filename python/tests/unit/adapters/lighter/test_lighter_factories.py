@@ -21,6 +21,7 @@ import json
 import urllib.parse
 import urllib.request
 from decimal import Decimal
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -52,6 +53,9 @@ from nautilus_trader.model import Quantity
 from nautilus_trader.model import TimeInForce
 from nautilus_trader.model import TraderId
 from nautilus_trader.model import Venue
+from nautilus_trader.testkit import ExecTester
+from nautilus_trader.testkit import ExecTesterConfig
+from nautilus_trader.trading import CompositeMarketMaker
 
 
 lighter_binary_options_data_tester = load_example_module("lighter", "binary_options_data_tester")
@@ -92,8 +96,9 @@ def test_lighter_composite_mm_scopes_reconciliation_to_target(
     assert config.filter_position_reports is False
     assert config.generate_missing_orders is True
     node = builder.build.return_value
-    strategy_type, strategy_config = node.add_builtin_strategy.call_args.args
-    assert strategy_type == "CompositeMarketMaker"
+    (strategy,) = node.add_strategy.call_args.args
+    assert isinstance(strategy, CompositeMarketMaker)
+    strategy_config = strategy.config
     assert strategy_config.instrument_id == lighter_composite_mm.INSTRUMENT_ID
     assert strategy_config.signal_instrument_id == lighter_composite_mm.SIGNAL_INSTRUMENT_ID
     assert strategy_config.signal_skew_factor == 55.0
@@ -550,28 +555,23 @@ def test_lighter_exec_tester_runs_live_orders_by_default(  # noqa: C901
     """
     captured: dict[str, object] = {}
 
-    class CapturingExecTesterConfig:
+    def capture_exec_tester_config(**kwargs: Any) -> ExecTesterConfig:
         """
-        Collect capturing exec tester config tests.
+        Capture exec tester config.
         """
-
-        def __init__(self, **kwargs: object) -> None:
-            """
-            Initialize the instance.
-            """
-            captured["exec_tester_kwargs"] = kwargs
+        captured["exec_tester_kwargs"] = kwargs
+        return ExecTesterConfig(**kwargs)
 
     class CapturingNode:
         """
         Collect capturing node tests.
         """
 
-        def add_builtin_strategy(self, type_name: str, config: object) -> None:
+        def add_strategy(self, strategy: object) -> None:
             """
-            Add builtin strategy.
+            Add strategy.
             """
-            captured["strategy_type_name"] = type_name
-            captured["strategy_config"] = config
+            captured["strategy"] = strategy
 
         def run(self) -> None:
             """
@@ -638,12 +638,12 @@ def test_lighter_exec_tester_runs_live_orders_by_default(  # noqa: C901
             captured["builder_args"] = (name, trader_id, environment)
             return CapturingBuilder()
 
-    monkeypatch.setattr(lighter_exec_tester, "ExecTesterConfig", CapturingExecTesterConfig)
+    monkeypatch.setattr(lighter_exec_tester, "ExecTesterConfig", capture_exec_tester_config)
     monkeypatch.setattr(lighter_exec_tester, "LiveNode", CapturingLiveNode)
 
     lighter_exec_tester.main()
 
-    assert captured["strategy_type_name"] == "ExecTester"
+    assert isinstance(captured["strategy"], ExecTester)
     assert captured["reconciliation"] is True
     assert captured["node_ran"] is True
     data_client_args = captured["data_client_args"]

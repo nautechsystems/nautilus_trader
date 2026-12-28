@@ -46,6 +46,8 @@ from nautilus_trader.model import TraderId
 from nautilus_trader.trading import ExecutionAlgorithm
 from nautilus_trader.trading import ExecutionAlgorithmConfig
 from nautilus_trader.trading import ImportableExecutionAlgorithmConfig
+from nautilus_trader.trading import SplitAlgorithm
+from nautilus_trader.trading import TwapAlgorithm
 
 
 DATA_PUBLISHING_REGISTRATION_ERROR = "ExecutionAlgorithm must be registered before publishing data"
@@ -851,41 +853,79 @@ def test_execution_algorithm_deny_order_updates_cache_once() -> None:
     engine.dispose()
 
 
-def test_add_native_exec_algorithm_rejects_unknown_type() -> None:
+def test_twap_algorithm_requires_exec_algorithm_id() -> None:
     """
-    Test add native exec algorithm rejects unknown type.
+    Test the TWAP algorithm requires an explicit ID at construction.
     """
-    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
-    config = ExecutionAlgorithmConfig(exec_algorithm_id=ExecAlgorithmId("TWAP-UNKNOWN-TYPE"))
-
-    with pytest.raises(TypeError, match="Unsupported native exec algorithm type: VwapAlgorithm"):
-        engine.add_native_exec_algorithm("VwapAlgorithm", config)
-
-    engine.dispose()
-
-
-def test_add_native_exec_algorithm_requires_exec_algorithm_id() -> None:
-    """
-    Test add native exec algorithm requires exec algorithm id.
-    """
-    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
-
     with pytest.raises(ValueError, match="TwapAlgorithm config requires `exec_algorithm_id`"):
-        engine.add_native_exec_algorithm("TwapAlgorithm", ExecutionAlgorithmConfig())
-
-    engine.dispose()
+        TwapAlgorithm(ExecutionAlgorithmConfig())
 
 
-def test_add_native_exec_algorithm_rejects_duplicate_registration() -> None:
+@pytest.mark.parametrize("algorithm_type", [SplitAlgorithm, TwapAlgorithm])
+def test_native_algorithm_rejects_wrong_config_type(algorithm_type: type) -> None:
     """
-    Test add native exec algorithm rejects duplicate registration.
+    Test native algorithms reject a config of another type.
+    """
+    with pytest.raises(TypeError, match="is not an instance of 'ExecutionAlgorithmConfig'"):
+        algorithm_type(DataActorConfig())
+
+
+@pytest.mark.parametrize("algorithm_type", [SplitAlgorithm, TwapAlgorithm])
+def test_native_algorithm_retains_config(algorithm_type: type) -> None:
+    """
+    Test native algorithms expose the config they were constructed from.
+    """
+    config = ExecutionAlgorithmConfig(
+        exec_algorithm_id=ExecAlgorithmId("NATIVE-CONFIG"),
+        use_hyphens_in_client_order_ids=False,
+        log_events=False,
+        log_commands=False,
+    )
+
+    retained = algorithm_type(config).config
+
+    assert retained.exec_algorithm_id == ExecAlgorithmId("NATIVE-CONFIG")
+    assert retained.use_hyphens_in_client_order_ids is False
+    assert retained.log_events is False
+    assert retained.log_commands is False
+
+
+@pytest.mark.parametrize("algorithm_type", [SplitAlgorithm, TwapAlgorithm])
+def test_add_exec_algorithm_rejects_duplicate_native_id(algorithm_type: type) -> None:
+    """
+    Test a native algorithm refused for a duplicate ID stays usable on another engine.
     """
     engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
-    config = ExecutionAlgorithmConfig(exec_algorithm_id=ExecAlgorithmId("TWAP-DUPLICATE"))
-    engine.add_native_exec_algorithm("TwapAlgorithm", config)
+    config = ExecutionAlgorithmConfig(exec_algorithm_id=ExecAlgorithmId("NATIVE-DUPLICATE"))
+    registered = algorithm_type(config)
+    refused = algorithm_type(config)
+    engine.add_exec_algorithm(registered)
 
-    with pytest.raises(RuntimeError, match="'TWAP-DUPLICATE' is already registered"):
-        engine.add_native_exec_algorithm("TwapAlgorithm", config)
+    with pytest.raises(RuntimeError, match="'NATIVE-DUPLICATE' is already registered"):
+        engine.add_exec_algorithm(refused)
+
+    with pytest.raises(RuntimeError, match="instance is already registered"):
+        engine.add_exec_algorithm(registered)
+
+    engine.dispose()
+    other = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    other.add_exec_algorithm(refused)
+
+    with pytest.raises(RuntimeError, match="'NATIVE-DUPLICATE' is already registered"):
+        other.add_exec_algorithm(algorithm_type(config))
+
+    other.dispose()
+
+
+def test_split_algorithm_id_defaults_to_split() -> None:
+    """
+    Test the SPLIT algorithm registers under its default ID.
+    """
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    engine.add_exec_algorithm(SplitAlgorithm(ExecutionAlgorithmConfig()))
+
+    with pytest.raises(RuntimeError, match="'SPLIT' is already registered"):
+        engine.add_exec_algorithm(SplitAlgorithm(ExecutionAlgorithmConfig()))
 
     engine.dispose()
 

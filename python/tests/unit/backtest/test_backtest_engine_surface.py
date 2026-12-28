@@ -85,16 +85,21 @@ from nautilus_trader.model import TradeId
 from nautilus_trader.model import TradeTick
 from nautilus_trader.model import Venue
 from nautilus_trader.risk import RiskEngineConfig
+from nautilus_trader.trading import CompositeMarketMaker
 from nautilus_trader.trading import CompositeMarketMakerConfig
 from nautilus_trader.trading import Controller
+from nautilus_trader.trading import EmaCross
 from nautilus_trader.trading import EmaCrossConfig
 from nautilus_trader.trading import ExecutionAlgorithmConfig
+from nautilus_trader.trading import GridMarketMaker
 from nautilus_trader.trading import GridMarketMakerConfig
 from nautilus_trader.trading import ImportableControllerConfig
 from nautilus_trader.trading import ImportableExecutionAlgorithmConfig
 from nautilus_trader.trading import ImportableStrategyConfig
+from nautilus_trader.trading import OrderBookImbalance
 from nautilus_trader.trading import OrderBookImbalanceConfig
 from nautilus_trader.trading import Strategy
+from nautilus_trader.trading import TwapAlgorithm
 from tests.providers import TestInstrumentProvider
 from tests.unit.common.actor import ActorLifecycleController
 from tests.unit.common.actor import ConfiguredIdProbeStrategy
@@ -412,15 +417,16 @@ def test_native_grid_market_maker_requotes_from_python_surface() -> None:
         latency_model=StaticLatencyModel(base_latency_nanos=1_000),
     )
     engine.add_instrument(instrument)
-    engine.add_builtin_strategy(
-        "GridMarketMaker",
-        GridMarketMakerConfig(
-            instrument_id=instrument.id,
-            max_position=Quantity.from_str("10.00000"),
-            trade_size=Quantity.from_str("0.10000"),
-            num_levels=3,
-            grid_step_bps=10,
-            requote_threshold_bps=5,
+    engine.add_strategy(
+        GridMarketMaker(
+            GridMarketMakerConfig(
+                instrument_id=instrument.id,
+                max_position=Quantity.from_str("10.00000"),
+                trade_size=Quantity.from_str("0.10000"),
+                num_levels=3,
+                grid_step_bps=10,
+                requote_threshold_bps=5,
+            ),
         ),
     )
 
@@ -456,17 +462,18 @@ def test_native_composite_market_maker_reacts_to_signal_instrument() -> None:
     )
     engine.add_instrument(traded)
     engine.add_instrument(signal)
-    engine.add_builtin_strategy(
-        "CompositeMarketMaker",
-        CompositeMarketMakerConfig(
-            instrument_id=traded.id,
-            signal_instrument_id=signal.id,
-            max_position=Quantity.from_str("5.00000"),
-            trade_size=Quantity.from_str("0.05000"),
-            half_spread_bps=4,
-            signal_skew_factor=0.15,
-            signal_baseline=Price.from_str("30000.00"),
-            requote_threshold_bps=3,
+    engine.add_strategy(
+        CompositeMarketMaker(
+            CompositeMarketMakerConfig(
+                instrument_id=traded.id,
+                signal_instrument_id=signal.id,
+                max_position=Quantity.from_str("5.00000"),
+                trade_size=Quantity.from_str("0.05000"),
+                half_spread_bps=4,
+                signal_skew_factor=0.15,
+                signal_baseline=Price.from_str("30000.00"),
+                requote_threshold_bps=3,
+            ),
         ),
     )
 
@@ -506,13 +513,14 @@ def test_native_ema_cross_trades_whipsaw_quote_data() -> None:
         ),
     )
     engine.add_instrument(instrument)
-    engine.add_builtin_strategy(
-        "EmaCross",
-        EmaCrossConfig(
-            instrument_id=instrument.id,
-            trade_size=Quantity.from_str("0.10000"),
-            fast_period=3,
-            slow_period=6,
+    engine.add_strategy(
+        EmaCross(
+            EmaCrossConfig(
+                instrument_id=instrument.id,
+                trade_size=Quantity.from_str("0.10000"),
+                fast_period=3,
+                slow_period=6,
+            ),
         ),
     )
 
@@ -527,7 +535,7 @@ def test_native_ema_cross_trades_whipsaw_quote_data() -> None:
     engine.dispose()
 
 
-def test_builtin_orderbook_imbalance_dry_run_consumes_l2_book_deltas(capfd: object) -> None:
+def test_native_orderbook_imbalance_dry_run_consumes_l2_book_deltas(capfd: object) -> None:
     """
     Test the native dry-run strategy consumes L2 book deltas without orders.
     """
@@ -546,13 +554,14 @@ def test_builtin_orderbook_imbalance_dry_run_consumes_l2_book_deltas(capfd: obje
         ),
     )
     engine.add_instrument(instrument)
-    engine.add_builtin_strategy(
-        "OrderBookImbalance",
-        OrderBookImbalanceConfig(
-            instrument_id=instrument.id,
-            max_trade_size=Quantity.from_str("1.00000"),
-            dry_run=True,
-            log_interval=1,
+    engine.add_strategy(
+        OrderBookImbalance(
+            OrderBookImbalanceConfig(
+                instrument_id=instrument.id,
+                max_trade_size=Quantity.from_str("1.00000"),
+                dry_run=True,
+                log_interval=1,
+            ),
         ),
     )
 
@@ -878,9 +887,8 @@ def test_importable_strategy_routes_synthetic_bars_through_native_twap() -> None
         ),
     )
     engine.add_instrument(instrument)
-    engine.add_native_exec_algorithm(
-        "TwapAlgorithm",
-        ExecutionAlgorithmConfig(exec_algorithm_id=algo_id),
+    engine.add_exec_algorithm(
+        TwapAlgorithm(ExecutionAlgorithmConfig(exec_algorithm_id=algo_id)),
     )
     engine.add_strategy_from_config(
         ImportableStrategyConfig(
