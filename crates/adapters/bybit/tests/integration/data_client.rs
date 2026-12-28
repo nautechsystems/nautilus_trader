@@ -1406,32 +1406,92 @@ async fn test_request_instruments_empty_catalog_succeeds() {
     assert_no_instrument_publication(&mut rx);
 }
 
+fn mixed_recent_trades() -> Value {
+    let mut trades = load_test_data("http_get_trades_recent_linear_ordering.json");
+    let list = trades["result"]["list"].as_array_mut().unwrap();
+    list.swap(1, 3);
+    trades
+}
+
+fn assert_recent_trades(trades: &[TradeTick], instrument_id: InstrumentId) {
+    let expected = [
+        (
+            "77017da2-3842-5491-aebc-fcba7f621aed",
+            1_798_413_351_289_000_000,
+            "49076.1",
+            "0.014",
+            AggressorSide::Buy,
+        ),
+        (
+            "962d0cb8-3d36-524b-879b-771bbe6640be",
+            1_798_413_356_415_000_000,
+            "48750.0",
+            "0.023",
+            AggressorSide::Sell,
+        ),
+        (
+            "d530a4d2-898d-5d6b-a489-b3978f181472",
+            1_798_413_361_515_000_000,
+            "49500.0",
+            "0.012",
+            AggressorSide::Buy,
+        ),
+        (
+            "25972f41-07b6-57e4-96e8-7bde9c8c1ac4",
+            1_798_413_361_515_000_000,
+            "49386.8",
+            "0.001",
+            AggressorSide::Buy,
+        ),
+    ]
+    .map(|(id, timestamp, price, size, side)| {
+        let timestamp = UnixNanos::new(timestamp);
+
+        TradeTick::new(
+            instrument_id,
+            Price::from(price),
+            Quantity::from(size),
+            side,
+            TradeId::new(id),
+            timestamp,
+            timestamp,
+        )
+    });
+
+    assert_eq!(trades, expected);
+
+    for (trade, expected) in trades.iter().zip(expected) {
+        assert_eq!(trade.price.precision, expected.price.precision);
+        assert_eq!(trade.size.precision, expected.size.precision);
+    }
+}
+
 fn recent_trades_with_missing_price() -> Value {
-    let mut trades = load_test_data("http_get_trades_recent.json");
+    let mut trades = mixed_recent_trades();
     let list = trades["result"]["list"]
         .as_array_mut()
         .expect("recent-trade list");
     let mut bad = list[0].clone();
     bad.as_object_mut().expect("recent trade").remove("price");
     bad["execId"] = json!("missing-price");
-    list.push(bad);
+    list.insert(2, bad);
     trades
 }
 
 fn recent_trades_with_unparsed_row() -> Value {
-    let mut trades = load_test_data("http_get_trades_recent.json");
+    let mut trades = mixed_recent_trades();
     let list = trades["result"]["list"]
         .as_array_mut()
         .expect("recent-trade list");
     let mut bad = list[0].clone();
     bad["execId"] = json!("bad-trade");
     bad["price"] = json!("not_a_price");
-    list.push(bad);
+    list.insert(2, bad);
     trades
 }
 
 fn recent_trades_with_wrong_symbol() -> Value {
-    let mut trades = load_test_data("http_get_trades_recent.json");
+    let mut trades = mixed_recent_trades();
     let list = trades["result"]["list"].as_array_mut().unwrap();
     let mut wrong = list[0].clone();
     wrong["execId"] = json!("foreign-trade");
@@ -1558,19 +1618,7 @@ async fn test_data_client_trade_parse_failure_retains_valid_rows(
         assert_eq!(response.correlation_id, request_id);
         assert_eq!(response.client_id, *BYBIT_CLIENT_ID);
         assert_eq!(response.instrument_ids, [instrument_id]);
-        let timestamp = UnixNanos::from(1_709_891_679_000_000_000);
-        assert_eq!(
-            response.data.as_ref(),
-            [TradeTick::new(
-                instrument_id,
-                Price::from("27450.50"),
-                Quantity::from("0.005"),
-                AggressorSide::Buy,
-                TradeId::new("a905d5c3-1ed0-4f37-83e4-9c73a2fe2f01"),
-                timestamp,
-                timestamp,
-            )],
-        );
+        assert_recent_trades(&response.data, instrument_id);
     }
 }
 
@@ -2035,6 +2083,7 @@ async fn test_data_client_trade_http_error_completes_once(
 #[tokio::test(flavor = "multi_thread")]
 async fn test_ranged_trade_request_echoes_bounds_without_ignoring_ranged_endpoint() {
     let (addr, state) = start_test_server().await.unwrap();
+    *state.trade_response.lock().await = Some((StatusCode::OK, mixed_recent_trades()));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     set_data_event_sender(tx);
     let mut client = BybitDataClient::new(*BYBIT_CLIENT_ID, create_test_config(addr)).unwrap();
@@ -2088,7 +2137,7 @@ async fn test_ranged_trade_request_echoes_bounds_without_ignoring_ranged_endpoin
         event.instrument_ids,
         vec![InstrumentId::from("BTCUSDT-LINEAR.BYBIT")]
     );
-    assert_eq!(event.data.len(), 1);
+    assert_recent_trades(&event.data, InstrumentId::from("BTCUSDT-LINEAR.BYBIT"));
     assert_eq!(event.start, datetime_to_unix_nanos(Some(start)));
     assert_eq!(event.end, datetime_to_unix_nanos(Some(end)));
     client.disconnect().await.unwrap();

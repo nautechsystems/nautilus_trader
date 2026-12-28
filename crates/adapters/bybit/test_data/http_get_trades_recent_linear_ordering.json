@@ -1,0 +1,55 @@
+{
+  "retCode": 0,
+  "retMsg": "OK",
+  "result": {
+    "category": "linear",
+    "list": [
+      {
+        "execId": "d530a4d2-898d-5d6b-a489-b3978f181472",
+        "symbol": "BTCUSDT",
+        "price": "49500.00",
+        "size": "0.012",
+        "side": "Buy",
+        "time": "1798413361515",
+        "isBlockTrade": false,
+        "isRPITrade": false,
+        "seq": "9703722055"
+      },
+      {
+        "execId": "25972f41-07b6-57e4-96e8-7bde9c8c1ac4",
+        "symbol": "BTCUSDT",
+        "price": "49386.80",
+        "size": "0.001",
+        "side": "Buy",
+        "time": "1798413361515",
+        "isBlockTrade": false,
+        "isRPITrade": false,
+        "seq": "9703722055"
+      },
+      {
+        "execId": "962d0cb8-3d36-524b-879b-771bbe6640be",
+        "symbol": "BTCUSDT",
+        "price": "48750.00",
+        "size": "0.023",
+        "side": "Sell",
+        "time": "1798413356415",
+        "isBlockTrade": false,
+        "isRPITrade": false,
+        "seq": "9703722033"
+      },
+      {
+        "execId": "77017da2-3842-5491-aebc-fcba7f621aed",
+        "symbol": "BTCUSDT",
+        "price": "49076.10",
+        "size": "0.014",
+        "side": "Buy",
+        "time": "1798413351289",
+        "isBlockTrade": false,
+        "isRPITrade": false,
+        "seq": "9703722011"
+      }
+    ]
+  },
+  "retExtInfo": {},
+  "time": 1798413365906
+}

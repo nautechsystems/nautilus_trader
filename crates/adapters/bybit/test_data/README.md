@@ -1,5 +1,11 @@
 # Bybit Test Fixtures
 
+## Recent public trades
+
+The [recent linear trades fixture](http_get_trades_recent_linear_ordering.json) preserves four rows
+from a public Bybit Testnet `GET /v5/market/recent-trade?category=linear&symbol=BTCUSDT&limit=50`
+response captured on 2026-12-27. The first two rows share a trade timestamp.
+
 ## API key compliance permissions
 
 The [query response](http_get_user_query_api.json) and

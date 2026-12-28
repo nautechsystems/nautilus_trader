@@ -926,6 +926,9 @@ impl BybitHttpClient {
 
     /// Requests a sample of recent public trades for a symbol.
     ///
+    /// Returns trades in ascending `ts_init` order. Trades with the same timestamp keep
+    /// their order in the venue response.
+    ///
     /// Bybit selects trades by recency and caps samples at 60 trades for Spot and 1,000
     /// for other products. The kline endpoint accepts time ranges and returns aggregated
     /// candles for Spot, Linear, and Inverse.

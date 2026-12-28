@@ -4801,6 +4801,9 @@ impl BybitHttpClient {
 
     /// Requests a sample of recent public trades for a symbol.
     ///
+    /// Returns trades in ascending `ts_init` order. Trades with the same timestamp keep
+    /// their order in the venue response.
+    ///
     /// Bybit selects trades by recency and caps samples at 60 trades for Spot and 1,000
     /// for other products. The kline endpoint accepts time ranges and returns aggregated
     /// candles for Spot, Linear, and Inverse.
@@ -4910,6 +4913,8 @@ impl BybitHttpClient {
                 }
             }
         }
+
+        trades.sort_by_key(|trade| trade.ts_init);
 
         // A recent option trade response can span a tick size change. Match the catalog's
         // single precision per batch without changing any of the raw fixed-point values.
@@ -6507,6 +6512,7 @@ mod tests {
         http::{HeaderMap, Uri},
         routing::{get, post},
     };
+    use nautilus_model::enums::AggressorSide;
     use nautilus_testkit::http::assert_http_redirect_rejected;
     use rstest::rstest;
 
@@ -6768,10 +6774,10 @@ mod tests {
             "result": {
                 "category": "option",
                 "list": [
-                    {"execId": "earlier", "symbol": symbol.as_str(), "price": earlier_price,
-                     "size": "0.5", "side": "Buy", "time": "1000", "isBlockTrade": false},
                     {"execId": "later", "symbol": symbol.as_str(), "price": "5.1",
                      "size": "0.6", "side": "Sell", "time": "3000", "isBlockTrade": false},
+                    {"execId": "earlier", "symbol": symbol.as_str(), "price": earlier_price,
+                     "size": "0.5", "side": "Buy", "time": "1000", "isBlockTrade": false},
                 ],
             },
         });
@@ -6816,6 +6822,10 @@ mod tests {
         assert_eq!(later.trade_id.as_str(), "later");
         assert_eq!(earlier.ts_event, UnixNanos::new(1_000_000_000));
         assert_eq!(later.ts_event, UnixNanos::new(3_000_000_000));
+        assert_eq!(earlier.ts_init, earlier.ts_event);
+        assert_eq!(later.ts_init, later.ts_event);
+        assert_eq!(earlier.aggressor_side, AggressorSide::Buy);
+        assert_eq!(later.aggressor_side, AggressorSide::Sell);
         assert_eq!(
             earlier.price.as_decimal(),
             Decimal::from_str_exact(earlier_price).unwrap()
