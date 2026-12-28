@@ -8930,6 +8930,78 @@ fn test_continuous_reconciliation_keeps_pending_command_on_stale_accepted_snapsh
 }
 
 #[rstest]
+#[case::unknown_trigger(false, Quantity::from(0))]
+#[case::known_trigger(true, Quantity::from(0))]
+#[case::known_trigger_with_fills(true, Quantity::from(40))]
+fn test_continuous_reconciliation_triggered_snapshot_during_pending_cancel(
+    #[case] triggered: bool,
+    #[case] filled_qty: Quantity,
+    instrument: InstrumentAny,
+) {
+    let client_order_id = ClientOrderId::from("O-001");
+    let venue_order_id = VenueOrderId::from("V-001");
+    let account_id = AccountId::from("SIM-001");
+    let mut order = OrderTestBuilder::new(OrderType::StopLimit)
+        .instrument_id(instrument.id())
+        .client_order_id(client_order_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(100))
+        .price(Price::from("1.00000"))
+        .trigger_price(Price::from("1.00100"))
+        .build();
+    submit_accept(&mut order, account_id, venue_order_id);
+    let pending = build_order_pending_cancel(
+        order.trader_id(),
+        order.strategy_id(),
+        order.instrument_id(),
+        client_order_id,
+        account_id,
+        UUID4::new(),
+        UnixNanos::default(),
+        UnixNanos::default(),
+        false,
+        Some(venue_order_id),
+    );
+    order.apply(OrderEventAny::PendingCancel(pending)).unwrap();
+
+    let mut report = create_test_order_report(
+        client_order_id,
+        venue_order_id,
+        instrument.id(),
+        OrderType::StopLimit,
+        OrderStatus::Triggered,
+        Quantity::from(100),
+        filled_qty,
+    );
+    report.price = order.price();
+    report.trigger_price = order.trigger_price();
+
+    if triggered {
+        let event = create_reconciliation_triggered(&order, &report, UnixNanos::from(1));
+        order.apply(event).unwrap();
+    }
+
+    let events = generate_reconciliation_order_events(
+        &order,
+        &report,
+        Some(&instrument),
+        UnixNanos::from(2),
+    );
+
+    if triggered {
+        assert!(events.is_empty(), "found {events:?}");
+    } else {
+        assert!(matches!(
+            events.as_slice(),
+            [OrderEventAny::Triggered(event)]
+                if event.client_order_id == client_order_id
+                    && event.venue_order_id == Some(venue_order_id)
+                    && event.reconciliation
+        ));
+    }
+}
+
+#[rstest]
 #[case::replacement_id(VenueOrderId::from("V-002"), Quantity::from(0), Price::from("1.00000"))]
 #[case::fill_progress(
     VenueOrderId::from("V-001"),

@@ -445,6 +445,16 @@ pub fn reconcile_order_report_with_commission(
         OrderStatus::Rejected => {
             create_reconciliation_rejected(order, report.cancel_reason.as_deref(), ts_now)
         }
+        OrderStatus::Triggered
+            if order.status() == OrderStatus::PendingCancel
+                && order.is_triggered() == Some(true) =>
+        {
+            log::debug!(
+                "Order {} remains pending cancel with its trigger already recorded",
+                order.client_order_id(),
+            );
+            None
+        }
         OrderStatus::Triggered => {
             if TRIGGERABLE_ORDER_TYPES.contains(&order.order_type()) {
                 Some(create_reconciliation_triggered(order, report, ts_now))

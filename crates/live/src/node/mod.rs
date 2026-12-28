@@ -3740,7 +3740,8 @@ mod tests {
                 OrderEventType,
                 spec::{
                     OrderAcceptedSpec, OrderFilledSpec, OrderPendingCancelSpec,
-                    OrderPendingUpdateSpec, OrderSubmittedSpec, OrderUpdatedSpec,
+                    OrderPendingUpdateSpec, OrderSubmittedSpec, OrderTriggeredSpec,
+                    OrderUpdatedSpec,
                 },
             },
         },
@@ -3756,7 +3757,7 @@ mod tests {
             Order, OrderAny, OrderList, OrderTestBuilder,
             stubs::{OrderFilledTestBuilder, TestOrderEventStubs},
         },
-        reports::{FillReport, OrderStatusReport, PositionStatusReport},
+        reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
         types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
     };
     use nautilus_trading::{
@@ -8665,6 +8666,227 @@ mod tests {
     }
 
     #[rstest]
+    #[case::retained(SubmissionRecoveryPolicy::RetainUnresolved, OrderStatus::Triggered)]
+    #[case::resolved_locally(SubmissionRecoveryPolicy::ResolveLocally, OrderStatus::Canceled)]
+    #[cfg_attr(
+        not(all(feature = "simulation", madsim)),
+        tokio::test(start_paused = true)
+    )]
+    #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+    async fn test_pending_cancel_timeout_after_trigger(
+        #[case] policy: SubmissionRecoveryPolicy,
+        #[case] expected_status: OrderStatus,
+        #[values(false, true)] native_trigger: bool,
+    ) {
+        let (mut node, order, _) = pending_cancel_node(policy, OrderType::StopLimit);
+        let client_order_id = order.client_order_id();
+
+        if native_trigger {
+            node.process_exec_event(ExecutionEvent::Order(triggered_event(&order)));
+        }
+
+        advance_clock(Duration::from_millis(101)).await;
+        let first = node.exec_manager.check_inflight_orders();
+        assert_eq!(first.queries.len(), 1);
+        assert!(first.events.is_empty());
+
+        let report = triggered_report(&order, Quantity::zero(3));
+        node.process_exec_event(ExecutionEvent::Report(ExecutionReport::Order(Box::new(
+            report,
+        ))));
+        let pending = node
+            .kernel
+            .cache
+            .borrow()
+            .order_owned(&client_order_id)
+            .unwrap();
+        assert_eq!(pending.status(), OrderStatus::PendingCancel);
+        assert_eq!(pending.is_triggered(), Some(true));
+
+        advance_clock(Duration::from_millis(101)).await;
+        let exhausted = node.exec_manager.check_inflight_orders();
+        assert!(exhausted.queries.is_empty());
+        assert_eq!(exhausted.events.len(), 1);
+        node.process_reconciliation_events(&exhausted.events);
+
+        let cache = node.kernel.cache.borrow();
+        let resolved = cache.order_ref(&client_order_id).unwrap();
+        assert_eq!(resolved.status(), expected_status);
+        assert_eq!(resolved.is_triggered(), Some(true));
+        assert_eq!(
+            resolved
+                .events()
+                .iter()
+                .filter(|event| matches!(event, OrderEventAny::Triggered(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[rstest]
+    #[cfg_attr(
+        not(all(feature = "simulation", madsim)),
+        tokio::test(start_paused = true)
+    )]
+    #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+    async fn test_triggered_report_ends_market_stop_cancel_timeout(
+        #[values(
+            SubmissionRecoveryPolicy::RetainUnresolved,
+            SubmissionRecoveryPolicy::ResolveLocally
+        )]
+        policy: SubmissionRecoveryPolicy,
+    ) {
+        let (mut node, order, _) = pending_cancel_node(policy, OrderType::StopMarket);
+
+        advance_clock(Duration::from_millis(101)).await;
+        let first = node.exec_manager.check_inflight_orders();
+        assert_eq!(first.queries.len(), 1);
+
+        let report = triggered_report(&order, Quantity::zero(3));
+        node.process_exec_event(ExecutionEvent::Report(ExecutionReport::Order(Box::new(
+            report,
+        ))));
+        advance_clock(Duration::from_millis(101)).await;
+        let later = node.exec_manager.check_inflight_orders();
+
+        assert!(later.queries.is_empty());
+        assert!(later.events.is_empty(), "found {:?}", later.events);
+        let cache = node.kernel.cache.borrow();
+        let cached = cache.order_ref(&order.client_order_id()).unwrap();
+        assert_eq!(cached.status(), OrderStatus::PendingCancel);
+    }
+
+    #[rstest]
+    fn test_triggered_report_during_pending_cancel_applies_companion_fill() {
+        let (mut node, order, instrument) = pending_cancel_node(
+            SubmissionRecoveryPolicy::RetainUnresolved,
+            OrderType::StopLimit,
+        );
+        node.process_exec_event(ExecutionEvent::Order(triggered_event(&order)));
+        let filled_qty = Quantity::from("0.400");
+        let report = triggered_report(&order, filled_qty);
+
+        let fill = FillReport::new(
+            report.account_id,
+            instrument.id(),
+            report.venue_order_id,
+            TradeId::from("T-COMPANION"),
+            order.order_side(),
+            filled_qty,
+            order.price().unwrap(),
+            Money::zero(instrument.quote_currency()),
+            LiquiditySide::Taker,
+            report.client_order_id,
+            None,
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        );
+
+        let mut mass_status = ExecutionMassStatus::new(
+            ClientId::from("TEST-EVIDENCE"),
+            report.account_id,
+            instrument.id().venue,
+            UnixNanos::default(),
+            None,
+        );
+
+        mass_status.add_order_reports(vec![report]);
+        mass_status.add_fill_reports(vec![fill]);
+
+        let result = node
+            .exec_manager
+            .reconcile_execution_mass_status(&mass_status, &node.kernel.exec_engine);
+
+        assert!(
+            matches!(
+                result.events.as_slice(),
+                [OrderEventAny::Filled(event)]
+                    if event.trade_id == TradeId::from("T-COMPANION")
+                        && event.last_qty == filled_qty
+            ),
+            "found {:?}",
+            result.events
+        );
+    }
+
+    fn pending_cancel_node(
+        policy: SubmissionRecoveryPolicy,
+        order_type: OrderType,
+    ) -> (LiveNode, OrderAny, InstrumentAny) {
+        let (mut node, order, instrument) = venue_evidence_node_with_order_type(policy, order_type);
+        let account_id = AccountId::from("TEST-001");
+        let venue_order_id = VenueOrderId::from("V-VENUE-EVIDENCE");
+        node.kernel
+            .exec_engine
+            .borrow_mut()
+            .register_client(Box::new(StubExecutionClient::new(
+                ClientId::from("TEST-EVIDENCE"),
+                account_id,
+                instrument.id().venue,
+                OmsType::Netting,
+                None,
+            )))
+            .unwrap();
+        node.process_exec_event(ExecutionEvent::Order(TestOrderEventStubs::accepted(
+            &order,
+            account_id,
+            venue_order_id,
+        )));
+        node.process_exec_command(DispatchMessage::from(TradingCommandMessage::new(
+            MessagingSwitchboard::exec_engine_execute(),
+            venue_evidence_command(&order, true, false),
+        )));
+        node.process_exec_event(ExecutionEvent::Order(OrderEventAny::PendingCancel(
+            OrderPendingCancelSpec::builder()
+                .trader_id(order.trader_id())
+                .strategy_id(order.strategy_id())
+                .instrument_id(order.instrument_id())
+                .client_order_id(order.client_order_id())
+                .account_id(account_id)
+                .venue_order_id(venue_order_id)
+                .build(),
+        )));
+        (node, order, instrument)
+    }
+
+    fn triggered_event(order: &OrderAny) -> OrderEventAny {
+        OrderEventAny::Triggered(
+            OrderTriggeredSpec::builder()
+                .trader_id(order.trader_id())
+                .strategy_id(order.strategy_id())
+                .instrument_id(order.instrument_id())
+                .client_order_id(order.client_order_id())
+                .account_id(AccountId::from("TEST-001"))
+                .venue_order_id(VenueOrderId::from("V-VENUE-EVIDENCE"))
+                .build(),
+        )
+    }
+
+    fn triggered_report(order: &OrderAny, filled_qty: Quantity) -> OrderStatusReport {
+        let mut report = OrderStatusReport::new(
+            AccountId::from("TEST-001"),
+            order.instrument_id(),
+            Some(order.client_order_id()),
+            VenueOrderId::from("V-VENUE-EVIDENCE"),
+            Some(order.order_side()),
+            order.order_type(),
+            order.time_in_force(),
+            OrderStatus::Triggered,
+            order.quantity(),
+            filled_qty,
+            UnixNanos::default(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        );
+
+        report.price = order.price();
+        report.trigger_price = order.trigger_price();
+        report
+    }
+
+    #[rstest]
     #[case::accepted_modify(false, "accepted")]
     #[case::accepted_cancel(true, "accepted")]
     #[case::accepted_batch_modify(false, "accepted_batch")]
@@ -9712,7 +9934,7 @@ mod tests {
             .quantity(Quantity::from("1.000"))
             .price(Price::from("100.00"));
 
-        if order_type == OrderType::StopLimit {
+        if matches!(order_type, OrderType::StopLimit | OrderType::StopMarket) {
             builder.trigger_price(Price::from("110.00"));
         }
 

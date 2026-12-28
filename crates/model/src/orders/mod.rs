@@ -286,6 +286,7 @@ impl OrderStatus {
             (Self::PendingCancel, OrderEventAny::Canceled(_)) => Self::Canceled,
             (Self::PendingCancel, OrderEventAny::Expired(_)) => Self::Expired,
             (Self::PendingCancel, OrderEventAny::Accepted(_)) => Self::Accepted,  // Allow failed cancel requests
+            (Self::PendingCancel, OrderEventAny::Triggered(_)) => Self::PendingCancel,  // Preserve in-flight cancellation
             (Self::PendingCancel, OrderEventAny::Updated(_)) => Self::PendingCancel,  // Handled by updated to restore previous_status
             (Self::PendingCancel, OrderEventAny::Filled(_)) => Self::Filled,
             (Self::PendingCancel, OrderEventAny::FillVoided(_)) => Self::PendingCancel,
@@ -1071,6 +1072,17 @@ impl OrderCore {
     }
 
     fn transition_for_event(&mut self, event: &OrderEventAny) -> Result<OrderStatus, OrderError> {
+        // `PendingCancel` hides an earlier trigger from the status transition
+        if self.status == OrderStatus::PendingCancel
+            && matches!(event, OrderEventAny::Triggered(_))
+            && self
+                .events
+                .iter()
+                .any(|event| matches!(event, OrderEventAny::Triggered(_)))
+        {
+            return Err(OrderError::InvalidStateTransition);
+        }
+
         let is_reclose_after_fill = self.status == OrderStatus::Canceled
             && matches!(event, OrderEventAny::Canceled(_))
             && self
@@ -1378,6 +1390,20 @@ impl OrderCore {
                 causation_id: event.causation_id,
                 quantity: None,
             }),
+            OrderEventAny::Triggered(_) if self.status == OrderStatus::PendingCancel => {
+                if self.filled_qty.is_zero() {
+                    self.previous_status = Some(OrderStatus::Triggered);
+                }
+
+                if !self
+                    .pending_previous_status
+                    .is_some_and(OrderStatus::is_closed)
+                {
+                    self.pending_previous_status = Some(OrderStatus::Triggered);
+                }
+
+                return;
+            }
             OrderEventAny::Accepted(_) | OrderEventAny::Triggered(_) => {
                 self.move_pending_quantity_upsizes();
                 self.pending_previous_status = None;
@@ -6498,6 +6524,253 @@ mod tests {
         assert_eq!(order.leaves_qty(), Quantity::from(10));
         assert_eq!(order.ts_closed(), None);
         assert!(!order.has_pending_cancel_command());
+    }
+
+    #[rstest]
+    #[case::canceled(OrderEventAny::Canceled(OrderCanceledSpec::builder().build()), OrderStatus::Canceled)]
+    #[case::rejected(OrderEventAny::CancelRejected(OrderCancelRejectedSpec::builder().build()), OrderStatus::Triggered)]
+    fn test_triggered_during_pending_cancel_preserves_command_until_outcome(
+        #[case] outcome: OrderEventAny,
+        #[case] expected: OrderStatus,
+        #[values(
+            OrderType::StopLimit,
+            OrderType::LimitIfTouched,
+            OrderType::TrailingStopLimit
+        )]
+        order_type: OrderType,
+    ) {
+        let mut order = accepted_order(order_type);
+        order
+            .apply(OrderEventAny::PendingCancel(
+                OrderPendingCancelSpec::builder().build(),
+            ))
+            .unwrap();
+        let triggered = OrderTriggeredSpec::builder()
+            .ts_event(UnixNanos::from(7))
+            .build();
+
+        order.apply(OrderEventAny::Triggered(triggered)).unwrap();
+
+        assert_eq!(order.status(), OrderStatus::PendingCancel);
+        assert_eq!(order.previous_status(), Some(OrderStatus::Triggered));
+        assert_eq!(order.is_triggered(), Some(true));
+        assert_eq!(order.last_event(), &OrderEventAny::Triggered(triggered));
+        assert!(order.has_pending_cancel_command());
+
+        order.apply(outcome).unwrap();
+
+        assert_eq!(order.status(), expected);
+        assert_eq!(order.is_triggered(), Some(true));
+        assert!(!order.has_pending_cancel_command());
+    }
+
+    #[rstest]
+    #[case::triggered_before_cancel(true)]
+    #[case::triggered_during_cancel(false)]
+    fn test_repeated_trigger_during_pending_cancel_is_rejected(#[case] before_cancel: bool) {
+        let mut order = accepted_order(OrderType::StopLimit);
+        let triggered = OrderEventAny::Triggered(OrderTriggeredSpec::builder().build());
+        let pending = OrderEventAny::PendingCancel(OrderPendingCancelSpec::builder().build());
+        let events = if before_cancel {
+            [triggered.clone(), pending]
+        } else {
+            [pending, triggered.clone()]
+        };
+
+        for event in events {
+            order.apply(event).unwrap();
+        }
+
+        let event_count = order.event_count();
+
+        let error = order.apply(triggered).unwrap_err();
+
+        assert!(matches!(error, OrderError::InvalidStateTransition));
+        assert_eq!(order.status(), OrderStatus::PendingCancel);
+        assert_eq!(order.previous_status(), Some(OrderStatus::Triggered));
+        assert_eq!(order.event_count(), event_count);
+        assert!(order.has_pending_cancel_command());
+    }
+
+    #[rstest]
+    fn test_triggered_during_pending_cancel_preserves_pending_update() {
+        let mut order = accepted_order(OrderType::StopLimit);
+        order
+            .apply(OrderEventAny::PendingUpdate(
+                OrderPendingUpdateSpec::builder().build(),
+            ))
+            .unwrap();
+        order
+            .apply(OrderEventAny::PendingCancel(
+                OrderPendingCancelSpec::builder().build(),
+            ))
+            .unwrap();
+
+        order
+            .apply(OrderEventAny::Triggered(
+                OrderTriggeredSpec::builder().build(),
+            ))
+            .unwrap();
+        order
+            .apply(OrderEventAny::CancelRejected(
+                OrderCancelRejectedSpec::builder().build(),
+            ))
+            .unwrap();
+
+        assert_eq!(order.status(), OrderStatus::PendingUpdate);
+        assert!(order.has_pending_update_command());
+
+        order
+            .apply(OrderEventAny::ModifyRejected(
+                OrderModifyRejectedSpec::builder().build(),
+            ))
+            .unwrap();
+
+        assert_eq!(order.status(), OrderStatus::Triggered);
+        assert!(!order.has_pending_update_command());
+    }
+
+    #[rstest]
+    fn test_triggered_during_pending_cancel_preserves_partial_fill() {
+        let mut order = accepted_order(OrderType::StopLimit);
+        order
+            .apply(OrderEventAny::PendingCancel(
+                OrderPendingCancelSpec::builder().build(),
+            ))
+            .unwrap();
+        order
+            .apply(OrderEventAny::Filled(
+                OrderFilledSpec::builder()
+                    .order_type(OrderType::StopLimit)
+                    .last_qty(Quantity::from(4))
+                    .last_px(Price::from("97.50"))
+                    .build(),
+            ))
+            .unwrap();
+
+        order
+            .apply(OrderEventAny::Triggered(
+                OrderTriggeredSpec::builder().build(),
+            ))
+            .unwrap();
+
+        assert_eq!(order.status(), OrderStatus::PendingCancel);
+        assert_eq!(order.previous_status(), Some(OrderStatus::PartiallyFilled));
+        assert_eq!(order.is_triggered(), Some(true));
+
+        order
+            .apply(OrderEventAny::CancelRejected(
+                OrderCancelRejectedSpec::builder().build(),
+            ))
+            .unwrap();
+
+        assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+        assert_eq!(order.leaves_qty(), Quantity::from(6));
+    }
+
+    #[rstest]
+    #[case::fill_before_cancel(true)]
+    #[case::fill_during_cancel(false)]
+    fn test_fill_void_after_trigger_during_pending_cancel_restores_triggered(
+        #[case] before_cancel: bool,
+    ) {
+        let mut order = accepted_order(OrderType::StopLimit);
+        let fill = OrderFilledSpec::builder()
+            .order_type(OrderType::StopLimit)
+            .last_qty(Quantity::from(4))
+            .last_px(Price::from("97.50"))
+            .build();
+        let filled = OrderEventAny::Filled(fill.clone());
+        let pending = OrderEventAny::PendingCancel(OrderPendingCancelSpec::builder().build());
+        let events = if before_cancel {
+            [filled, pending]
+        } else {
+            [pending, filled]
+        };
+
+        for event in events {
+            order.apply(event).unwrap();
+        }
+
+        order
+            .apply(OrderEventAny::Triggered(
+                OrderTriggeredSpec::builder().build(),
+            ))
+            .unwrap();
+        order
+            .apply(OrderEventAny::FillVoided(
+                OrderFillVoidedSpec::builder()
+                    .trade_id(fill.trade_id)
+                    .order_type(OrderType::StopLimit)
+                    .last_px(fill.last_px)
+                    .voided_qty(fill.last_qty)
+                    .is_reopened(true)
+                    .build(),
+            ))
+            .unwrap();
+        order
+            .apply(OrderEventAny::CancelRejected(
+                OrderCancelRejectedSpec::builder().build(),
+            ))
+            .unwrap();
+
+        assert_eq!(order.status(), OrderStatus::Triggered);
+        assert_eq!(order.leaves_qty(), Quantity::from(10));
+    }
+
+    #[rstest]
+    fn test_triggered_during_pending_cancel_preserves_zero_leaves_fill() {
+        let mut order = accepted_order(OrderType::StopLimit);
+
+        let events = [
+            OrderEventAny::Filled(
+                OrderFilledSpec::builder()
+                    .order_type(OrderType::StopLimit)
+                    .last_qty(Quantity::from(4))
+                    .last_px(Price::from("97.50"))
+                    .build(),
+            ),
+            OrderEventAny::Updated(
+                OrderUpdatedSpec::builder()
+                    .quantity(Quantity::from(4))
+                    .build(),
+            ),
+            OrderEventAny::PendingCancel(OrderPendingCancelSpec::builder().build()),
+            OrderEventAny::Triggered(OrderTriggeredSpec::builder().build()),
+            OrderEventAny::CancelRejected(OrderCancelRejectedSpec::builder().build()),
+        ];
+
+        for event in events {
+            order.apply(event).unwrap();
+        }
+
+        assert_eq!(order.status(), OrderStatus::Filled);
+        assert_eq!(order.is_triggered(), Some(true));
+    }
+
+    fn accepted_order(order_type: OrderType) -> OrderAny {
+        let mut builder = OrderTestBuilder::new(order_type);
+        builder
+            .instrument_id(InstrumentId::test_default())
+            .quantity(Quantity::from(10))
+            .price(Price::from("98.00"))
+            .trigger_price(Price::from("97.00"))
+            .submit(true);
+
+        if order_type == OrderType::TrailingStopLimit {
+            builder
+                .limit_offset(dec!(1))
+                .trailing_offset(dec!(1))
+                .trailing_offset_type(TrailingOffsetType::Price);
+        }
+
+        let mut order = builder.build();
+        order
+            .apply(OrderEventAny::Accepted(
+                OrderAcceptedSpec::builder().build(),
+            ))
+            .unwrap();
+        order
     }
 
     #[rstest]

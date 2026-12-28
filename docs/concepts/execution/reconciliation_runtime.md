@@ -26,8 +26,9 @@ unless the order has never been accepted and submission retention applies:
   `INFLIGHT_TIMEOUT`, or closes it as `FILLED` via a reconciliation `OrderUpdated` when `filled_qty` already
   covers the confirmed quantity.
 - `PENDING_CANCEL` or `PENDING_UPDATE` under `RetainUnresolved`: rejects the pending command with reason
-  `INFLIGHT_TIMEOUT` and restores the order's status from before the command. The order stays open
-  for later venue evidence.
+  `INFLIGHT_TIMEOUT` and restores the order's status from before the command, or the `TRIGGERED` or
+  `PARTIALLY_FILLED` status it reached while the command was pending. The order stays open for later
+  venue evidence.
 
 For orders that have never been accepted, `SubmissionRecoveryPolicy::RetainUnresolved` requires
 retention, as does Polymarket regardless of the configured policy. Retention stops automatic
@@ -87,7 +88,8 @@ Acknowledgement retires it without transferring recovery to an overlapping comma
 A command dispatched after acknowledgement starts its own in-flight check at dispatch, even if its pending
 event has not arrived. It uses the existing command cleanup rules. For example, a `PARTIALLY_FILLED` order
 status report stops a pending cancel's timeout under both policies. That cleanup rule does not apply to
-standalone fill reports.
+standalone fill reports. It also does not apply to `TRIGGERED` order status reports once a `STOP_LIMIT`,
+`TRAILING_STOP_LIMIT`, or `LIMIT_IF_TOUCHED` order is `PENDING_CANCEL`.
 
 Without submission tracking (`ResolveLocally` and no client-required retention), command dispatch
 starts a fresh recovery budget, and native fill or `Triggered` events do not retire the pending command's timeout.
@@ -194,6 +196,7 @@ an unacknowledged `SUBMITTED` order also stays unresolved when the policy or its
 | `ACCEPTED`         | `CANCELED`   | `CANCELED`   | Venue canceled the order (user action or venue-initiated).              |
 | `ACCEPTED`         | `EXPIRED`    | `EXPIRED`    | Venue reported expiry, for example at the GTD deadline.                 |
 | `ACCEPTED`         | `REJECTED`   | `REJECTED`   | Venue rejected after initial acceptance (rare but possible).            |
+| `TRIGGERED`        | *Not found*  | *Unresolved* | Logs a warning and leaves the order open. The venue outcome is unknown. |
 | `PENDING_UPDATE`   | *Not found*  | *Unresolved* | Modification outcome stays unknown.                                     |
 | `PENDING_CANCEL`   | *Not found*  | *Unresolved* | Cancellation outcome stays unknown.                                     |
 | `PARTIALLY_FILLED` | `CANCELED`   | `CANCELED`   | Order canceled at venue with fills preserved.                           |

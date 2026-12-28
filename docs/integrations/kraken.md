@@ -1146,8 +1146,6 @@ Known limits of the restore:
 - With wallet position reports, a fill no trade read holds moves the position twice: once through
   the startup position correction from the balance, and again when the order's close infers it, as
   on develop.
-- A stop-limit that triggered while the stream was down, with a cancel pending, gets a trigger the
-  engine does not apply to an order pending cancel.
 - If the WebSocket reconnects while the client connects, before it subscribes to executions, the first
   snapshot dispatches every entry as a reconnect's snapshot does, which imports an open order the
   client does not track.

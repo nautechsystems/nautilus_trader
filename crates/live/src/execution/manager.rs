@@ -2273,7 +2273,7 @@ impl ExecutionManager {
     /// (rejection or cancellation) based on the order's status. Orders never accepted are
     /// retained when the recovery policy or their client requires definitive venue evidence.
     /// Under `RetainUnresolved`, a pending cancel or update on an accepted order generates
-    /// command rejections which restore its prior status.
+    /// command rejections which return it to its open status.
     pub fn check_inflight_orders(&mut self) -> InflightCheckResult {
         let mut result = InflightCheckResult::default();
         let now = dst::time::Instant::now();
@@ -4099,26 +4099,9 @@ impl ExecutionManager {
         if confirms_pending_update {
             self.observe_uncorrelated_order_update(client_order_id, report.quantity);
         } else {
-            let defer_until_dispatch =
-                cached_order
-                    .as_ref()
-                    .is_some_and(|order| match report.order_status {
-                        OrderStatus::Accepted => {
-                            order.has_pending_update_command() || order.has_pending_cancel_command()
-                        }
-                        OrderStatus::Triggered | OrderStatus::PartiallyFilled => {
-                            order.has_pending_update_command()
-                        }
-                        status if status.is_closed() => {
-                            (order.has_pending_update_command()
-                                || order.has_pending_cancel_command())
-                                && (report.filled_qty > order.filled_qty()
-                                    || order
-                                        .venue_order_id()
-                                        .is_some_and(|id| id != report.venue_order_id))
-                        }
-                        _ => false,
-                    });
+            let defer_until_dispatch = cached_order
+                .as_ref()
+                .is_some_and(|order| report_leaves_command_pending(order, report));
 
             if !matches!(
                 report.order_status,
@@ -6346,6 +6329,26 @@ struct TargetedOrderCandidate {
     order: OrderAny,
     responsible_clients: IndexSet<ClientId>,
     report: Option<OrderStatusReport>,
+}
+
+fn report_leaves_command_pending(order: &OrderAny, report: &OrderStatusReport) -> bool {
+    let has_pending_update = order.has_pending_update_command();
+    let has_pending_command = has_pending_update || order.has_pending_cancel_command();
+    match report.order_status {
+        OrderStatus::Accepted => has_pending_command,
+        OrderStatus::Triggered if TRIGGERABLE_ORDER_TYPES.contains(&order.order_type()) => {
+            has_pending_command
+        }
+        OrderStatus::Triggered | OrderStatus::PartiallyFilled => has_pending_update,
+        status if status.is_closed() => {
+            has_pending_command
+                && (report.filled_qty > order.filled_qty()
+                    || order
+                        .venue_order_id()
+                        .is_some_and(|id| id != report.venue_order_id))
+        }
+        _ => false,
+    }
 }
 
 fn is_retryable_position_correction(

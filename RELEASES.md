@@ -23,6 +23,7 @@ Released on TBD (UTC).
 - Fixed tiered tick schemes to return prices at the requested precision, or `None` if it cannot represent the tick
 - Fixed wrong position `realized_return` signs for negative entry prices and for entries added between exits
 - Fixed emulated orders failing to release as `LIMIT` orders after their quantity falls below `display_qty`
+- Fixed orders dropping a trigger received while a cancel is pending, thanks for reporting @oxarbitrage
 - Fixed `next_bid_prices` and `next_ask_prices` stopping at the first tick the price precision cannot represent
 - Fixed Arrow encoding dropping `causation_id` for most order events and `OrderSnapshot`
 - Fixed Arrow encoding dropping `OrderCanceled.reason`, `FillReport.avg_px`, and `FillReport.is_settlement`

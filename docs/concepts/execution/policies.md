@@ -298,10 +298,11 @@ reports can still resolve the order.
 
 `RetainUnresolved` also keeps an already accepted order open when a pending cancel or update exhausts
 its in-flight retries. The order receives `OrderCancelRejected` or `OrderModifyRejected` with
-`reconciliation=true` and reason `INFLIGHT_TIMEOUT`, and returns to its status before the command.
+`reconciliation=true` and reason `INFLIGHT_TIMEOUT`, and returns to its status before the command,
+or to the `TRIGGERED` or `PARTIALLY_FILLED` status it reached while the command was pending.
 These rejections do not prove that the venue refused the command; later venue events and reports can
 still close or amend the order. Client-required retention does not change this rule. Already accepted
-orders continue to use the missing-order rules above.
+orders continue to use the missing-order rules above, which leave a `TRIGGERED` order open.
 
 Under `RetainUnresolved`, no order closes on a timeout alone. The remaining local resolutions are the
 missing-order rows. They require repeated omissions from the bulk query in full-history mode and a
