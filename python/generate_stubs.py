@@ -62,7 +62,7 @@ def run_command(
         result = subprocess.run(
             cmd,
             cwd=cwd,
-            text=True,
+            encoding="utf-8",
             check=False,
             env=env,
         )
@@ -71,7 +71,7 @@ def run_command(
             cmd,
             cwd=cwd,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
             check=False,
             env=env,
         )
@@ -504,6 +504,9 @@ def format_stub_files(root: Path) -> None:
     """
     Run ruff lint fixes and formatting on generated stub files.
     """
+    # Ruff matches per-file ignores against its resolved working directory, so the file paths
+    # must not go through a symlink such as the macOS default `TMPDIR`
+    root = root.resolve()
     stub_files = sorted(root.rglob("*.pyi"))
     if not stub_files:
         return
