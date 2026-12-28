@@ -50,7 +50,7 @@ use nautilus_model::{
 };
 use nautilus_network::{
     http::{
-        HttpClient, HttpRedirectPolicy, HttpResponse, Method, create_standard_nautilus_headers,
+        HttpClient, HttpRedirectPolicy, HttpResponse, Method, Url, create_standard_nautilus_headers,
     },
     ratelimiter::{RateLimiter, clock::MonotonicClock, quota::Quota},
     retry::{RetryConfig, RetryError, RetryManager},
@@ -106,8 +106,9 @@ use crate::{
             BinanceSide, BinanceTimeInForce, BinanceWorkingType,
         },
         http::{
-            BinanceHttpBackoff, BinanceHttpEndpointScope as BinanceFuturesEndpointScope,
-            BinanceHttpRateLimitKeys, sha256,
+            BinanceFundingQuota, BinanceHttpBackoff,
+            BinanceHttpEndpointScope as BinanceFuturesEndpointScope, BinanceHttpRateLimitKeys,
+            sha256,
         },
         http_weights::request_weight_futures,
         instruments::{BinanceInstrumentSelector, find_instrument_symbol},
@@ -130,7 +131,6 @@ const COIN_M_ORDER_HISTORY_PAGE_LIMIT: u32 = 100;
 
 const BINANCE_GLOBAL_RATE_KEY: &str = "binance:global";
 const BINANCE_ORDERS_RATE_KEY: &str = "binance:orders";
-const BINANCE_FUNDING_RATE_KEY: &str = "binance:funding";
 const BINANCE_OPEN_INTEREST_RATE_KEY: &str = "binance:open-interest";
 
 type BinanceFuturesLimiter = RateLimiter<Ustr, MonotonicClock>;
@@ -328,12 +328,6 @@ impl BinanceRawFuturesHttpClient {
             None,
             vec![
                 (Ustr::from(BINANCE_GLOBAL_RATE_KEY), quota),
-                (
-                    Ustr::from(BINANCE_FUNDING_RATE_KEY),
-                    Quota::with_period(Duration::from_millis(600))
-                        .expect("non-zero interval")
-                        .allow_burst(NonZeroU32::new(500).expect("non-zero burst")),
-                ),
                 (
                     Ustr::from(BINANCE_OPEN_INTEREST_RATE_KEY),
                     Quota::with_period(Duration::from_millis(300))
@@ -817,19 +811,43 @@ impl BinanceRawFuturesHttpClient {
         );
 
         if self.api_path == BINANCE_FAPI_PATH {
-            let path = path.trim_start_matches('/');
-            match path.strip_prefix("fapi/v1/").unwrap_or(path) {
-                "fundingRate" | "fundingInfo" => {
-                    keys.pacing.push(Ustr::from(BINANCE_FUNDING_RATE_KEY));
-                }
-                "futures/data/openInterestHist" => {
-                    keys.pacing.push(Ustr::from(BINANCE_OPEN_INTEREST_RATE_KEY));
-                }
-                _ => {}
+            let endpoint = path.trim_start_matches('/');
+            let endpoint = endpoint.strip_prefix("fapi/v1/").unwrap_or(endpoint);
+            if endpoint == "futures/data/openInterestHist" {
+                keys.pacing.push(Ustr::from(BINANCE_OPEN_INTEREST_RATE_KEY));
             }
         }
 
+        if *method == Method::GET {
+            keys.funding = self.funding_quota(path, query);
+        }
+
         keys
+    }
+
+    fn funding_quota(&self, path: &str, query: &str) -> Option<BinanceFundingQuota> {
+        let url = Url::parse(&self.build_url(path, query)).ok()?;
+        let (prefix, route) = url.path().rsplit_once('/')?;
+        if !prefix.trim_end_matches('/').ends_with(BINANCE_FAPI_PATH) {
+            return None;
+        }
+
+        match route {
+            "fundingRate" => {
+                let limit = url
+                    .query_pairs()
+                    .find(|(name, _)| name == "limit")
+                    .and_then(|(_, value)| value.parse::<u32>().ok());
+
+                Some(if limit.is_some_and(|limit| limit > 200) {
+                    BinanceFundingQuota::LargeHistory
+                } else {
+                    BinanceFundingQuota::Shared
+                })
+            }
+            "fundingInfo" => Some(BinanceFundingQuota::Shared),
+            _ => None,
+        }
     }
 
     fn parse_error_response<T>(&self, response: &HttpResponse) -> BinanceFuturesHttpResult<T> {
@@ -5102,15 +5120,152 @@ mod tests {
     }
 
     #[rstest]
-    #[case("fundingRate", BINANCE_FUNDING_RATE_KEY)]
-    #[case("fundingInfo", BINANCE_FUNDING_RATE_KEY)]
-    #[case("/fapi/v1/fundingRate", BINANCE_FUNDING_RATE_KEY)]
-    #[case("/futures/data/openInterestHist", BINANCE_OPEN_INTEREST_RATE_KEY)]
-    #[tokio::test]
-    async fn test_weighted_zero_ip_reads_enforce_private_quota(
+    #[case::omitted(
+        BinanceProductType::UsdM,
+        "fundingRate",
+        "symbol=BTCUSDT",
+        Some(BinanceFundingQuota::Shared),
+        0
+    )]
+    #[case::small(
+        BinanceProductType::UsdM,
+        "fundingRate",
+        "limit=199",
+        Some(BinanceFundingQuota::Shared),
+        0
+    )]
+    #[case::boundary(
+        BinanceProductType::UsdM,
+        "/fapi/v1/fundingRate",
+        "limit=200",
+        Some(BinanceFundingQuota::Shared),
+        0
+    )]
+    #[case::large(
+        BinanceProductType::UsdM,
+        "fundingRate",
+        "limit=201",
+        Some(BinanceFundingQuota::LargeHistory),
+        0
+    )]
+    #[case::info(
+        BinanceProductType::UsdM,
+        "/fapi/v1/fundingInfo",
+        "",
+        Some(BinanceFundingQuota::Shared),
+        0
+    )]
+    #[case::inline_limit(
+        BinanceProductType::UsdM,
+        "/fapi/v1/fundingRate?limit=201",
+        "",
+        Some(BinanceFundingQuota::LargeHistory),
+        1
+    )]
+    #[case::inline_and_form_query(
+        BinanceProductType::UsdM,
+        "fundingRate?symbol=BTCUSDT",
+        "startTime=1797724800000&limit=201",
+        Some(BinanceFundingQuota::LargeHistory),
+        1
+    )]
+    #[case::inline_encoded_limit_with_fragment(
+        BinanceProductType::UsdM,
+        "/fapi/v1/fundingRate?limit=%32%30%31#local",
+        "limit=200",
+        Some(BinanceFundingQuota::LargeHistory),
+        1
+    )]
+    #[case::inline_info(
+        BinanceProductType::UsdM,
+        "/fapi/v1/fundingInfo?limit=201",
+        "",
+        Some(BinanceFundingQuota::Shared),
+        1
+    )]
+    #[case::normalized_info(
+        BinanceProductType::UsdM,
+        "/fapi/v1/./fundingInfo",
+        "",
+        Some(BinanceFundingQuota::Shared),
+        1
+    )]
+    #[case::normalized_other(BinanceProductType::UsdM, "/fapi/v1/./time", "", None, 1)]
+    #[case::empty_segment_history(
+        BinanceProductType::UsdM,
+        "//fundingRate",
+        "limit=201",
+        Some(BinanceFundingQuota::LargeHistory),
+        0
+    )]
+    #[case::empty_segment_info(
+        BinanceProductType::UsdM,
+        "//fundingInfo",
+        "",
+        Some(BinanceFundingQuota::Shared),
+        0
+    )]
+    #[case::inline_other(
+        BinanceProductType::UsdM,
+        "/futures/data/openInterestHist?symbol=BTCUSDT&period=5m",
+        "",
+        None,
+        1
+    )]
+    #[case::coin_m(BinanceProductType::CoinM, "fundingRate", "limit=201", None, 1)]
+    #[case::coin_m_explicit(
+        BinanceProductType::CoinM,
+        "/dapi/v1/fundingRate",
+        "limit=201",
+        None,
+        1
+    )]
+    #[case::usd_m_via_coin_m(
+        BinanceProductType::CoinM,
+        "/fapi/v1/fundingRate",
+        "limit=201",
+        Some(BinanceFundingQuota::LargeHistory),
+        1
+    )]
+    #[case::info_via_coin_m(
+        BinanceProductType::CoinM,
+        "/fapi/v1/fundingInfo",
+        "",
+        Some(BinanceFundingQuota::Shared),
+        1
+    )]
+    #[case::other(BinanceProductType::UsdM, "time", "", None, 1)]
+    fn test_funding_quota_selection(
+        #[case] product: BinanceProductType,
         #[case] path: &str,
-        #[case] key: &str,
+        #[case] query: &str,
+        #[case] funding: Option<BinanceFundingQuota>,
+        #[case] weight: usize,
     ) {
+        let client = BinanceRawFuturesHttpClient::new(
+            product,
+            BinanceEnvironment::Live,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let keys = client.rate_limit_keys(&Method::GET, path, query, false);
+
+        assert_eq!(keys.funding, funding);
+        assert_eq!(
+            keys.pacing,
+            vec![Ustr::from(BINANCE_GLOBAL_RATE_KEY); weight]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_open_interest_history_enforces_private_quota() {
+        let path = "/futures/data/openInterestHist";
+        let key = BINANCE_OPEN_INTEREST_RATE_KEY;
         let mut client = BinanceRawFuturesHttpClient::new(
             BinanceProductType::UsdM,
             BinanceEnvironment::Live,
@@ -5152,6 +5307,134 @@ mod tests {
             client.rate_limit_keys(&Method::GET, path, "", false).pacing,
             vec![Ustr::from(key)]
         );
+    }
+
+    #[rstest]
+    #[case::shared(200, "fundingInfo", 500, "fundingInfo", false)]
+    #[case::large(201, "fundingRate", 100, "/fapi/v1/fundingRate", true)]
+    #[case::large_normalized(201, "fundingRate", 100, "/fapi/v1/./fundingRate", true)]
+    #[case::large_empty_segment(201, "fundingRate", 100, "//fundingRate", false)]
+    #[tokio::test]
+    async fn test_funding_quota_charges_each_http_attempt(
+        #[case] limit: u32,
+        #[case] quota_path: &str,
+        #[case] quota: usize,
+        #[case] blocked_path: &str,
+        #[case] inline_query: bool,
+    ) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = requests.clone();
+        let fixture = include_str!("../../../test_data/futures/http_json/funding_rate_usdm.json");
+
+        let app = Router::new().fallback(any(move |method: Method, uri: axum::http::Uri| {
+            let captured = captured.clone();
+            async move {
+                let mut requests = captured.lock();
+                requests.push((method, uri.to_string()));
+
+                if requests.len() == 1 {
+                    (StatusCode::SERVICE_UNAVAILABLE, "retry").into_response()
+                } else {
+                    (StatusCode::OK, fixture).into_response()
+                }
+            }
+        }));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let scope = blocked_path.replace('/', "_");
+        let url = format!("http://{}/{scope}", listener.local_addr().unwrap());
+
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let make_client = |product| {
+            BinanceRawFuturesHttpClient::new(
+                product,
+                BinanceEnvironment::Live,
+                None,
+                None,
+                Some(url.clone()),
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+
+        let seeded = make_client(BinanceProductType::UsdM);
+        let query = format!("limit={limit}");
+        for _ in 0..quota - 2 {
+            let keys = seeded.rate_limit_keys(&Method::GET, quota_path, &query, false);
+            assert!(
+                seeded
+                    .backoff
+                    .admit(&seeded.client, keys, false, false)
+                    .await
+                    .unwrap()
+            );
+        }
+
+        drop(seeded);
+
+        let mut client = make_client(BinanceProductType::UsdM);
+
+        client.retry_manager = Arc::new(RetryManager::new(RetryConfig {
+            max_retries: 1,
+            initial_delay_ms: 1,
+            max_delay_ms: 1,
+            jitter_ms: 0,
+            ..crate::common::http::retry_config()
+        }));
+
+        let params = BinanceFundingRateParams {
+            symbol: Some("BTCUSDT".into()),
+            start_time: Some(1_797_724_800_000),
+            end_time: Some(1_797_840_000_000),
+            limit: Some(limit),
+        };
+
+        let expected_query =
+            format!("symbol=BTCUSDT&startTime=1797724800000&endTime=1797840000000&limit={limit}");
+        let expected_uri = format!("/{scope}/fapi/v1/fundingRate?{expected_query}");
+
+        let blocked_path = if inline_query {
+            format!("{blocked_path}?{expected_query}")
+        } else {
+            blocked_path.to_owned()
+        };
+
+        let blocked_params = (!inline_query && limit > 200).then_some(&params);
+
+        let rows = client.funding_rate(&params).await.unwrap();
+        let blocked = make_client(BinanceProductType::UsdM)
+            .for_command(false)
+            .get::<_, Value>(&blocked_path, blocked_params, false, false)
+            .await;
+        let blocked_explicit = make_client(BinanceProductType::CoinM)
+            .for_command(false)
+            .get::<_, Value>("/fapi/v1/fundingRate", Some(&params), false, false)
+            .await;
+        server.abort();
+
+        let expected: Vec<BinanceFundingRate> = serde_json::from_str(fixture).unwrap();
+        assert_eq!(
+            serde_json::to_value(rows).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+        assert_eq!(
+            requests.lock().as_slice(),
+            &[
+                (Method::GET, expected_uri.clone()),
+                (Method::GET, expected_uri)
+            ],
+        );
+        assert!(matches!(
+            blocked,
+            Err(BinanceFuturesHttpError::RateLimitBlocked)
+        ));
+        assert!(matches!(
+            blocked_explicit,
+            Err(BinanceFuturesHttpError::RateLimitBlocked)
+        ));
     }
 
     #[tokio::test]
