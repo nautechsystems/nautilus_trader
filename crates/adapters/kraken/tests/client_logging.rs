@@ -127,6 +127,51 @@ async fn test_spot_connection_logging(#[case] backend: TransportBackend) {
     );
 }
 
+/// Kraken's rate limit refusal names no request, so the log is the only trace of a lost subscribe.
+#[tokio::test]
+async fn test_unnamed_refusal_logs_a_warning() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let _capture = capture_logs().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let refusal = r#"{"error":"Rate limit exceeded","method":"","success":false}"#;
+        socket.send(Message::text(refusal)).await.unwrap();
+
+        while socket.next().await.is_some() {}
+    });
+
+    let mut client = KrakenSpotWebSocketClient::new(
+        KrakenDataClientConfig {
+            ws_public_url: Some(url),
+            ..Default::default()
+        },
+        CancellationToken::new(),
+        None,
+    )
+    .unwrap();
+
+    client.connect().await.unwrap();
+
+    let warned = tokio::time::timeout(Duration::from_secs(5), async {
+        while !messages().iter().any(|(level, message)| {
+            *level == log::Level::Warn && message.contains("Rate limit exceeded")
+        }) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+
+    client.disconnect().await.unwrap();
+    server.abort();
+    assert!(warned.is_ok(), "logs: {:?}", messages());
+}
+
 #[tokio::test]
 async fn test_futures_http_auth_logging() {
     use nautilus_kraken::{

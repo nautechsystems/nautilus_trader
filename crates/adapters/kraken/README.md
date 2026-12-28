@@ -24,7 +24,7 @@ The system spans research, simulation, and live execution, providing research-to
 ## Features
 
 - HTTP REST API clients for market data (Spot v2, Futures v3).
-- WebSocket clients for real-time data feeds (Spot v2, Futures).
+- WebSocket clients for real-time data feeds (Spot v2, Unified, Futures v1).
 - Support for both Spot and Futures markets.
 - Instrument, ticker, trade, orderbook, and OHLC data.
 - Prepared for execution support (orders, positions, balances) - WIP.
@@ -40,14 +40,17 @@ This design reflects fundamental differences between the two APIs:
 | Base URL       | `api.kraken.com`      | `futures.kraken.com`         |
 | Auth Headers   | `API-Key`, `API-Sign` | `APIKey`, `Authent`, `Nonce` |
 | Request Format | URL-encoded form      | JSON body                    |
-| WebSocket      | v2 protocol           | Futures-specific protocol    |
+| Public data    | WebSocket v2 protocol | Unified WebSocket (v2)       |
+| Private data   | WebSocket v2 protocol | Futures WebSocket (v1)       |
 
 Kraken Futures was originally a separate platform (Crypto Facilities) acquired by Kraken,
-which explains why the APIs remain distinct rather than unified.
+which explains why the APIs differ. Live Futures market data comes from Kraken's Unified WebSocket,
+which shares the Spot v2 protocol. The Futures demo environment stays on the v1 protocol for all data.
 
 ### Client Types
 
 - **`KrakenSpotHttpClient`** / **`KrakenSpotWebSocketClient`**: For spot trading pairs (e.g., `BTC/USD`, `ETH/EUR`).
+  The WebSocket client also streams Futures contracts from the Unified WebSocket.
 - **`KrakenFuturesHttpClient`** / **`KrakenFuturesWebSocketClient`**: For perpetual and fixed-maturity futures (e.g., `PF_XBTUSD`, `PI_ETHUSD`).
 
 ### Bitcoin symbol format

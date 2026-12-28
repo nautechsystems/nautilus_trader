@@ -840,6 +840,7 @@ impl KrakenSpotDataClient {
             KrakenSpotWsMessage::OrderResponse(_) => {}
             KrakenSpotWsMessage::L3Snapshot(_) => {}
             KrakenSpotWsMessage::L3Update(_) => {}
+            KrakenSpotWsMessage::DerivativesTicker(_) => {}
             KrakenSpotWsMessage::SubscriptionAck {
                 req_id,
                 symbol,

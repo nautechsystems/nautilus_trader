@@ -1102,6 +1102,7 @@ impl KrakenSpotExecutionClient {
                 log::info!("Spot execution WebSocket reconnected");
             }
             KrakenSpotWsMessage::Ticker(_)
+            | KrakenSpotWsMessage::DerivativesTicker(_)
             | KrakenSpotWsMessage::Trade(_)
             | KrakenSpotWsMessage::Book { .. }
             | KrakenSpotWsMessage::Ohlc(_)

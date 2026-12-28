@@ -324,7 +324,7 @@ Kalshi, Kraken, Lighter, Polymarket, Hyperliquid, Bybit, Betfair, AX Exchange, a
 When a venue publishes a book checksum or hash, validate the completed state it covers and treat a
 mismatch as a gap. This catches corruption that sequence checks miss, without an external oracle.
 
-- **Kraken**: Validates the CRC32 checksum on each Spot L2 `book` and L3 message when
+- **Kraken**: Validates the CRC32 checksum on each Spot and live Futures L2 `book` and Spot L3 message when
   `validate_l2_checksum` and `validate_l3_checksum` are enabled, both the default.
 - **Polymarket**: Rejects non-empty snapshot hash mismatches when all inputs are available. Snapshots
   with missing inputs and incremental updates remain unverified. On the legacy feed, missing depth

@@ -100,6 +100,14 @@ impl BookSyncTracker {
             .filter_map(|(id, (_, book))| book.take_expired(now).then_some(*id))
             .collect()
     }
+
+    /// Restarts the snapshot deadline of a book whose request is not sent yet.
+    pub(crate) fn postpone(&mut self, id: InstrumentId, generation: u64, now: Instant) {
+        let timeout = self.timeout;
+        if !timeout.is_zero() {
+            self.track(id, generation, now).arm_deadline(now + timeout);
+        }
+    }
 }
 
 pub(crate) fn spawn_recovery<F, Fut>(

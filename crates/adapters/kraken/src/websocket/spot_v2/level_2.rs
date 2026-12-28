@@ -35,7 +35,7 @@ use nautilus_model::{
     orderbook::{OrderBook, analysis::book_check_integrity},
 };
 use parking_lot::Mutex;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use ustr::Ustr;
 
 use super::{
@@ -284,6 +284,14 @@ pub(crate) type BookRequests = Arc<Mutex<AHashMap<u64, BookRequest>>>;
 pub(crate) struct BookRequest {
     pub(crate) symbol: Ustr,
     pub(crate) cancel: CancellationToken,
+    write: Option<CancellationToken>,
+}
+
+/// The queued write of a [`BookRequest`], which counts as queued until this is dropped.
+#[derive(Debug)]
+pub(crate) struct BookRequestWrite {
+    pub(crate) cancel: CancellationToken,
+    _end: DropGuard,
 }
 
 impl BookRequest {
@@ -291,7 +299,29 @@ impl BookRequest {
         Self {
             symbol,
             cancel: CancellationToken::new(),
+            write: None,
         }
+    }
+
+    /// Returns the handle that goes with this request through the write queue.
+    pub(crate) fn start_write(&mut self) -> BookRequestWrite {
+        let end = CancellationToken::new();
+        self.write = Some(end.clone());
+
+        BookRequestWrite {
+            cancel: self.cancel.clone(),
+            _end: end.drop_guard(),
+        }
+    }
+
+    /// Returns `true` while the write waits in the queue or for the venue's request limit.
+    pub(crate) fn is_queued(&self) -> bool {
+        self.queued_write().is_some()
+    }
+
+    /// Returns the token that the end of the write cancels, or `None` if no write is queued.
+    pub(crate) fn queued_write(&self) -> Option<&CancellationToken> {
+        self.write.as_ref().filter(|end| !end.is_cancelled())
     }
 }
 
@@ -328,6 +358,7 @@ pub(crate) struct L2BookState {
     pub(crate) books: AHashMap<InstrumentId, OrderBook>,
     pub(crate) sync: BookSyncTracker,
     validate_checksum: bool,
+    arrival_order: bool,
     live_request: AHashMap<InstrumentId, u64>,
     checksum_buffer: String,
     checksum_scratch: String,
@@ -339,6 +370,7 @@ impl L2BookState {
             books: AHashMap::new(),
             sync: BookSyncTracker::new(Duration::from_secs(DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS)),
             validate_checksum,
+            arrival_order: false,
             live_request: AHashMap::new(),
             checksum_buffer: String::with_capacity(512),
             checksum_scratch: String::with_capacity(32),
@@ -347,6 +379,13 @@ impl L2BookState {
 
     pub(crate) fn with_snapshot_timeout(mut self, timeout: Duration) -> Self {
         self.sync = BookSyncTracker::new(timeout);
+        self
+    }
+
+    /// Applies every update in the order it arrives instead of skipping one stamped before the
+    /// book: the Unified WebSocket can stamp the first updates before their snapshot.
+    pub(crate) fn with_arrival_order(mut self) -> Self {
+        self.arrival_order = true;
         self
     }
 
@@ -434,7 +473,9 @@ impl L2BookState {
         let position = i64::try_from(book.timestamp.as_nanosecond())?;
         let sync = self.sync.track(instrument_id, subscription.generation, now);
         match sync.position() {
-            Some(previous) if position < *previous => return Ok(L2BookOutcome::default()),
+            Some(previous) if position < *previous && (is_snapshot || !self.arrival_order) => {
+                return Ok(L2BookOutcome::default());
+            }
             None if !is_snapshot => {
                 let resync = self.request_recovery(instrument_id, subscription, now);
                 return Ok(L2BookOutcome {
@@ -473,7 +514,7 @@ impl L2BookState {
             Err(e) => {
                 let resync = depths
                     .with_current_request(book.symbol.as_str(), subscription.latest_request, |_| {
-                        log::warn!("Invalid Kraken Spot L2 book for {instrument_id}: {e}");
+                        log::warn!("Invalid Kraken L2 book for {instrument_id}: {e}");
                         self.invalidate(instrument_id, subscription, now, &e.to_string())
                     })
                     .flatten();
@@ -791,7 +832,7 @@ mod tests {
     use nautilus_core::params::Params;
     use nautilus_model::{
         identifiers::Symbol,
-        instruments::currency_pair::CurrencyPair,
+        instruments::{CryptoPerpetual, currency_pair::CurrencyPair},
         types::{Currency, Price, Quantity},
     };
     use rstest::rstest;
@@ -1119,6 +1160,102 @@ mod tests {
 
         assert!(outcome.resync.is_none());
         assert_eq!(outcome.deltas.expect("deltas").0.deltas.len(), 21);
+    }
+
+    fn perpetual() -> InstrumentAny {
+        InstrumentAny::CryptoPerpetual(
+            CryptoPerpetual::builder()
+                .instrument_id(InstrumentId::new(Symbol::new("PF_XBTUSD"), *KRAKEN_VENUE))
+                .raw_symbol(Symbol::new("PF_XBTUSD"))
+                .base_currency(Currency::BTC())
+                .quote_currency(Currency::USD())
+                .settlement_currency(Currency::USD())
+                .is_inverse(false)
+                .price_precision(0)
+                .size_precision(4)
+                .price_increment(Price::from("1"))
+                .size_increment(Quantity::from("0.0001"))
+                .ts_event(TS)
+                .ts_init(TS)
+                .build()
+                .unwrap(),
+        )
+    }
+
+    /// The Unified WebSocket can stamp the first updates of a stream before its snapshot, although
+    /// they carry levels the snapshot lacks. The first one here changes a bid below the ten
+    /// checksummed levels, so no checksum reveals its loss.
+    #[rstest]
+    fn test_updates_apply_in_arrival_order() {
+        let snapshot = book_data(include_str!(
+            "../../../test_data/ws_unified_book_snapshot.json"
+        ));
+        let updates: Vec<KrakenWsRawMessage> = serde_json::from_str(include_str!(
+            "../../../test_data/ws_unified_book_updates.json"
+        ))
+        .unwrap();
+        let updates: Vec<KrakenWsBookData> = updates
+            .iter()
+            .map(|message| serde_json::from_str(message.data[0].get()).unwrap())
+            .collect();
+        assert!(updates[0].timestamp < snapshot.timestamp);
+
+        let instrument = perpetual();
+        let mut state = L2BookState::new(true).with_arrival_order();
+        let depths = L2Depths::default();
+        depths.insert("PF_XBTUSD", 100, 1);
+        let subscription = depths.subscription("PF_XBTUSD").unwrap();
+        state.start_stream(instrument.id(), subscription, Instant::now());
+        let outcome = state
+            .process_book(&snapshot, &instrument, 0, true, &depths, TS)
+            .unwrap();
+        assert!(outcome.deltas.is_some(), "the snapshot validates");
+
+        for update in &updates {
+            let outcome = state
+                .process_book(update, &instrument, 0, false, &depths, TS)
+                .unwrap();
+            assert!(outcome.deltas.is_some(), "dropped {update:?}");
+            assert!(outcome.resync.is_none());
+        }
+
+        let changed = updates[0].bids.as_ref().unwrap()[0].price;
+        let size = state.books[&instrument.id()]
+            .bids(None)
+            .find(|level| level.price.value.as_decimal() == changed)
+            .map(|level| level.size_decimal());
+        assert_eq!(size, Some(dec!(1.1823)));
+    }
+
+    #[rstest]
+    #[case::snapshot(false, true)]
+    #[case::snapshot_in_arrival_order(true, true)]
+    #[case::update(false, false)]
+    fn test_message_older_than_the_book_is_ignored(
+        #[case] arrival_order: bool,
+        #[case] is_snapshot: bool,
+    ) {
+        let mut state = L2BookState::new(true);
+        state.arrival_order = arrival_order;
+        let instrument = instrument(1, None);
+        let depths = confirmed(&mut state, &instrument, 10);
+        feed(&mut state, &instrument, &depths, 0, TS);
+        let mut older = book_data(GUIDE_SNAPSHOT);
+        older.timestamp -= Duration::from_nanos(1);
+        if is_snapshot {
+            older.bids = Some(Vec::new());
+        } else {
+            older.bids.as_mut().unwrap()[0].qty = dec!(0);
+        }
+
+        older.checksum = None;
+
+        let outcome = state
+            .process_book(&older, &instrument, 21, is_snapshot, &depths, TS)
+            .unwrap();
+
+        assert!(outcome.deltas.is_none() && outcome.resync.is_none());
+        assert_eq!(state.books[&instrument.id()].bids(None).count(), 10);
     }
 
     /// Prices are hashed at the wire scale, which `pair_decimals` gives when it differs from the

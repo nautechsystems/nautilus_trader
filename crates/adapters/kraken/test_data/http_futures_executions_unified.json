@@ -1,0 +1,125 @@
+{
+  "elements": [
+    {
+      "uid": "7fc56e85-dcd4-4eae-83b7-38225c54f5e8",
+      "timestamp": 1798460954978,
+      "event": {
+        "Execution": {
+          "execution": {
+            "uid": "4869708f-57ec-41ee-8afe-8227a457af86",
+            "makerOrder": {
+              "uid": "a391ae1d-496d-4243-834e-070c3bb2acbb",
+              "tradeable": "PF_XBTUSD",
+              "direction": "Buy",
+              "quantity": "0.0001",
+              "timestamp": 1798460867403,
+              "limitPrice": "48120",
+              "orderType": "Post",
+              "reduceOnly": false,
+              "lastUpdateTimestamp": 1798460867403
+            },
+            "takerOrder": {
+              "uid": "a391aea2-ea6d-4715-999b-3c0cf6091bf9",
+              "tradeable": "PF_XBTUSD",
+              "direction": "Sell",
+              "quantity": "0.0652",
+              "timestamp": 1798460954978,
+              "limitPrice": "48118",
+              "orderType": "Limit",
+              "reduceOnly": false,
+              "lastUpdateTimestamp": 1798460954978
+            },
+            "timestamp": 1798460954978,
+            "quantity": "0.0001",
+            "price": "48120",
+            "markPrice": "48123.42867903050",
+            "limitFilled": true,
+            "usdValue": "4.81"
+          },
+          "takerReducedQuantity": ""
+        }
+      }
+    },
+    {
+      "uid": "cb54b5bf-fb90-43c9-8965-b1da4b691b0a",
+      "timestamp": 1798460954978,
+      "event": {
+        "Execution": {
+          "execution": {
+            "uid": "c4290bc8-5099-4267-9b01-656c03d900e1",
+            "makerOrder": {
+              "uid": "a391ae8f-5310-46e7-9d8f-e121b96a071b",
+              "tradeable": "PF_XBTUSD",
+              "direction": "Buy",
+              "quantity": "0.0001",
+              "timestamp": 1798460942139,
+              "limitPrice": "48120",
+              "orderType": "Limit",
+              "reduceOnly": false,
+              "lastUpdateTimestamp": 1798460942139
+            },
+            "takerOrder": {
+              "uid": "a391aea2-ea6d-4715-999b-3c0cf6091bf9",
+              "tradeable": "PF_XBTUSD",
+              "direction": "Sell",
+              "quantity": "0.0651",
+              "timestamp": 1798460954978,
+              "limitPrice": "48118",
+              "orderType": "Limit",
+              "reduceOnly": false,
+              "lastUpdateTimestamp": 1798460954978
+            },
+            "timestamp": 1798460954978,
+            "quantity": "0.0001",
+            "price": "48120",
+            "markPrice": "48123.42867903050",
+            "limitFilled": true,
+            "usdValue": "4.81"
+          },
+          "takerReducedQuantity": ""
+        }
+      }
+    },
+    {
+      "uid": "4d44b51c-fb40-4e06-8d97-42e27f7f537a",
+      "timestamp": 1798460954978,
+      "event": {
+        "Execution": {
+          "execution": {
+            "uid": "12ab074d-afdc-4af3-8499-aa2fefbd5525",
+            "makerOrder": {
+              "uid": "a391adc8-f6d2-4caa-a29f-a83b94dfce9e",
+              "tradeable": "PF_XBTUSD",
+              "direction": "Buy",
+              "quantity": "0.0002",
+              "timestamp": 1798460812141,
+              "limitPrice": "48119",
+              "orderType": "Post",
+              "reduceOnly": false,
+              "lastUpdateTimestamp": 1798460812141
+            },
+            "takerOrder": {
+              "uid": "a391aea2-ea6d-4715-999b-3c0cf6091bf9",
+              "tradeable": "PF_XBTUSD",
+              "direction": "Sell",
+              "quantity": "0.0650",
+              "timestamp": 1798460954978,
+              "limitPrice": "48118",
+              "orderType": "Limit",
+              "reduceOnly": false,
+              "lastUpdateTimestamp": 1798460954978
+            },
+            "timestamp": 1798460954978,
+            "quantity": "0.0002",
+            "price": "48119",
+            "markPrice": "48123.42867903050",
+            "limitFilled": true,
+            "usdValue": "9.62"
+          },
+          "takerReducedQuantity": ""
+        }
+      }
+    }
+  ],
+  "len": 3
+}

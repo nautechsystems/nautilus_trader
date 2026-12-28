@@ -50,6 +50,7 @@ pub const KRAKEN_SPOT_WS_L3_URL: &str = "wss://ws-l3.kraken.com/v2";
 
 // Futures API URLs
 pub const KRAKEN_FUTURES_HTTP_URL: &str = "https://futures.kraken.com";
+pub const KRAKEN_FUTURES_WS_PUBLIC_URL: &str = "wss://uws.kraken.com/v2/public";
 pub const KRAKEN_FUTURES_WS_URL: &str = "wss://futures.kraken.com/ws/v1";
 
 // Demo URLs
@@ -80,6 +81,16 @@ pub static KRAKEN_SPOT_WS_SUBSCRIPTION_QUOTA: LazyLock<Quota> = LazyLock::new(||
     Quota::per_second(NonZeroU32::new(20).expect("non-zero"))
         .expect("valid constant")
         .allow_burst(NonZeroU32::new(10).expect("non-zero"))
+});
+
+/// Kraken Unified WebSocket request rate limit (conservative).
+///
+/// Kraken documents no number for this feed and refuses the requests past a limit measured near 25
+/// in a second. The refusal names no request, so a refused subscribe cannot be found and sent again.
+pub(crate) static KRAKEN_UNIFIED_WS_SUBSCRIPTION_QUOTA: LazyLock<Quota> = LazyLock::new(|| {
+    Quota::per_second(NonZeroU32::new(15).expect("non-zero"))
+        .expect("valid constant")
+        .allow_burst(NonZeroU32::new(5).expect("non-zero"))
 });
 
 /// Kraken Spot WebSocket order rate limit (conservative).

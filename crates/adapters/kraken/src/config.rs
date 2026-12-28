@@ -49,6 +49,7 @@ pub struct KrakenDataClientConfig {
     #[builder(default = KrakenEnvironment::Live)]
     pub environment: KrakenEnvironment,
     pub base_url: Option<String>,
+    /// Override for the public WebSocket URL. Live Futures needs a Unified WebSocket endpoint.
     pub ws_public_url: Option<String>,
     pub ws_private_url: Option<String>,
     /// Override for the L3 WebSocket URL. Defaults to `wss://ws-l3.kraken.com/v2`.
@@ -58,7 +59,7 @@ pub struct KrakenDataClientConfig {
     /// Validate Kraken's CRC32 checksum on each L3 update.
     #[builder(default = true)]
     pub validate_l3_checksum: bool,
-    /// Validate Kraken's CRC32 checksum on each Spot L2 `book` snapshot and update.
+    /// Validate Kraken's CRC32 checksum on each Spot and live Futures L2 `book` snapshot and update.
     #[builder(default = true)]
     pub validate_l2_checksum: bool,
     #[builder(default = 30)]

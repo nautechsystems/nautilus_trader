@@ -24,7 +24,7 @@ use std::{
     time::Duration,
 };
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use async_trait::async_trait;
 use dashmap::DashMap;
@@ -52,7 +52,6 @@ use nautilus_core::{
     time::{AtomicTime, get_atomic_clock_realtime},
 };
 use nautilus_live::{
-    SocketControl,
     book::{BookSequenceOutcome, DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS},
     task::{TaskGroup, TaskSpawner},
 };
@@ -67,6 +66,7 @@ use parking_lot::Mutex;
 use rust_decimal_macros::dec;
 use tokio_util::sync::CancellationToken;
 
+use self::unified::FuturesFeed;
 use super::apply_instrument_definitions;
 use crate::{
     book::sync::{BookSyncTracker, spawn_recovery},
@@ -92,6 +92,8 @@ use crate::{
     },
 };
 
+mod unified;
+
 /// Kraken Futures data client.
 ///
 /// Provides real-time market data from Kraken Futures markets.
@@ -102,7 +104,7 @@ pub struct KrakenFuturesDataClient {
     client_id: ClientId,
     config: KrakenDataClientConfig,
     http: KrakenFuturesHttpClient,
-    ws: KrakenFuturesWebSocketClient,
+    ws: FuturesFeed,
     session_established: AtomicBool,
     cancellation_token: CancellationToken,
     session_tasks: TaskGroup,
@@ -112,6 +114,10 @@ pub struct KrakenFuturesDataClient {
     quote_instruments: Arc<AtomicSet<InstrumentId>>,
     last_quotes: Arc<DashMap<InstrumentId, QuoteTick>>,
     book_instruments: Arc<AtomicSet<InstrumentId>>,
+    index_instruments: Arc<AtomicSet<InstrumentId>>,
+    /// Books held for deltas that joined after the snapshot (Unified feed only).
+    unseeded_books: Arc<Mutex<AHashSet<InstrumentId>>>,
+    book_align: Arc<tokio::sync::Mutex<()>>,
     book_sync: Arc<Mutex<BookSyncTracker>>,
     next_book_generation: u64,
     data_sender: EventSender<DataEvent>,
@@ -141,26 +147,13 @@ impl KrakenFuturesDataClient {
             None,
             None,
             None,
-            proxy_url.clone(),
+            proxy_url,
             config
                 .max_requests_per_second
                 .unwrap_or(KRAKEN_FUTURES_DEFAULT_RATE_LIMIT_PER_SECOND),
         )?;
 
-        let ws = KrakenFuturesWebSocketClient::with_credentials(
-            config.ws_public_url(),
-            config.heartbeat_interval_secs,
-            None,
-            None,
-            config.transport_backend,
-            proxy_url,
-        )
-        .with_socket_control(SocketControl::new(
-            client_id,
-            Some(*KRAKEN_VENUE),
-            "kraken-futures-data-streams",
-        ));
-
+        let ws = FuturesFeed::new(client_id, &config, cancellation_token.clone())?;
         let snapshot_timeout = Duration::from_secs(config.book_snapshot_timeout_secs);
 
         Ok(Self {
@@ -178,6 +171,9 @@ impl KrakenFuturesDataClient {
             quote_instruments: Arc::new(AtomicSet::new()),
             last_quotes: Arc::new(DashMap::new()),
             book_instruments: Arc::new(AtomicSet::new()),
+            index_instruments: Arc::new(AtomicSet::new()),
+            unseeded_books: Arc::new(Mutex::new(AHashSet::new())),
+            book_align: Arc::new(tokio::sync::Mutex::new(())),
             book_sync: Arc::new(Mutex::new(BookSyncTracker::new(snapshot_timeout))),
             next_book_generation: 0,
             data_sender: get_data_event_sender(),
@@ -291,22 +287,12 @@ impl KrakenFuturesDataClient {
                 .start_generation()
                 .context("failed to start Kraken Futures data command task generation")?;
             self.cancellation_token = self.session_tasks.cancellation_token();
-            self.ws = KrakenFuturesWebSocketClient::with_credentials(
-                self.config.ws_public_url(),
-                self.config.heartbeat_interval_secs,
-                None,
-                None,
-                self.config.transport_backend,
-                self.config
-                    .proxy_url
-                    .as_ref()
-                    .map(|value| value.expose_secret().to_owned()),
-            )
-            .with_socket_control(SocketControl::new(
+
+            self.ws = FuturesFeed::new(
                 self.client_id,
-                Some(*KRAKEN_VENUE),
-                "kraken-futures-data-streams",
-            ));
+                &self.config,
+                self.cancellation_token.clone(),
+            )?;
         }
 
         Ok(())
@@ -324,8 +310,11 @@ impl KrakenFuturesDataClient {
     }
 
     fn spawn_message_handler(&mut self) -> anyhow::Result<()> {
-        let mut rx = self
-            .ws
+        let FuturesFeed::V1(ws) = &mut self.ws else {
+            anyhow::bail!("The configured environment has no v1 WebSocket");
+        };
+
+        let mut rx = ws
             .take_book_rx()
             .context("Failed to take futures WebSocket output receiver")?;
         let data_sender = self.data_sender.clone();
@@ -336,7 +325,7 @@ impl KrakenFuturesDataClient {
         let cancellation_token = self.cancellation_token.clone();
         let clock = self.clock;
         let book_sync = self.book_sync.clone();
-        let ws_client = self.ws.clone();
+        let ws_client = ws.as_ref().clone();
         let snapshot_timeout = Duration::from_secs(self.config.book_snapshot_timeout_secs);
         let spawner = self.session_tasks.spawner()?;
 
@@ -421,6 +410,17 @@ impl KrakenFuturesDataClient {
     }
 
     fn start_book(&mut self, id: InstrumentId, replay: bool) -> Result<(), KrakenWsError> {
+        let ws = match &self.ws {
+            FuturesFeed::V1(ws) => ws,
+            FuturesFeed::Unified(ws) => {
+                if replay || self.is_connected() {
+                    self.align_book(ws, id);
+                }
+
+                return Ok(());
+            }
+        };
+
         let mut books = self.book_sync.lock();
         let generation = match books.generation(id) {
             Some(generation) if replay => generation,
@@ -432,8 +432,7 @@ impl KrakenFuturesDataClient {
         };
 
         if replay || self.is_connected() {
-            self.ws
-                .send_book(BookCommand::Subscribe(id.symbol.inner(), generation))?;
+            ws.send_book(BookCommand::Subscribe(id.symbol.inner(), generation))?;
         }
 
         books.track(id, generation, Instant::now());
@@ -453,15 +452,24 @@ impl KrakenFuturesDataClient {
         Ok(())
     }
 
+    fn clear_subscriptions(&self) {
+        self.quote_instruments.store(AHashSet::new());
+        self.book_instruments.store(AHashSet::new());
+        self.index_instruments.store(AHashSet::new());
+        self.unseeded_books.lock().clear();
+    }
+
     fn stop_book(&self, id: InstrumentId) {
+        let ws = match &self.ws {
+            FuturesFeed::V1(ws) => ws,
+            FuturesFeed::Unified(ws) => return self.align_book(ws, id),
+        };
+
         let mut books = self.book_sync.lock();
         if books.generation(id).is_some() {
             books.remove(id);
 
-            if let Err(e) = self
-                .ws
-                .send_book(BookCommand::Unsubscribe(id.symbol.inner()))
-            {
+            if let Err(e) = ws.send_book(BookCommand::Unsubscribe(id.symbol.inner())) {
                 log::debug!("Futures book unsubscribe for {id} has no active feed: {e}");
             }
         }
@@ -821,8 +829,7 @@ impl DataClient for KrakenFuturesDataClient {
         self.instruments.store(ahash::AHashMap::new());
 
         self.last_quotes.clear();
-        self.quote_instruments.store(ahash::AHashSet::new());
-        self.book_instruments.store(ahash::AHashSet::new());
+        self.clear_subscriptions();
 
         Ok(())
     }
@@ -856,7 +863,7 @@ impl DataClient for KrakenFuturesDataClient {
 
         let session_result = async {
             self.ws
-                .connect_books()
+                .connect()
                 .await
                 .context("Failed to connect futures WebSocket")?;
             self.ws
@@ -875,8 +882,15 @@ impl DataClient for KrakenFuturesDataClient {
                 );
             }
 
-            self.replay_held_books()?;
-            self.spawn_message_handler()?;
+            if matches!(self.ws, FuturesFeed::Unified(_)) {
+                self.spawn_unified_handler()?;
+                self.replay_held_books()?;
+                self.spawn_index_price_poll()?;
+            } else {
+                self.replay_held_books()?;
+                self.spawn_message_handler()?;
+            }
+
             self.spawn_instrument_refresh()?;
 
             Ok::<(), anyhow::Error>(())
@@ -905,8 +919,7 @@ impl DataClient for KrakenFuturesDataClient {
         self.teardown_partial_connect().await?;
 
         self.last_quotes.clear();
-        self.quote_instruments.store(ahash::AHashSet::new());
-        self.book_instruments.store(ahash::AHashSet::new());
+        self.clear_subscriptions();
         self.session_established.store(false, Ordering::Relaxed);
 
         log::info!("Disconnected: client_id={}", self.client_id);
@@ -934,6 +947,15 @@ impl DataClient for KrakenFuturesDataClient {
                 return Ok(());
             }
 
+            let FuturesFeed::V1(ws) = &self.ws else {
+                if !self.book_instruments.contains(&instrument_id) {
+                    self.unseeded_books.lock().insert(instrument_id);
+                    self.book_instruments.insert(instrument_id);
+                }
+
+                return Ok(self.start_book(instrument_id, false)?);
+            };
+
             let mut sync = self.book_sync.lock();
             let was_quotes_only = !self.book_instruments.contains(&instrument_id)
                 && sync
@@ -943,7 +965,7 @@ impl DataClient for KrakenFuturesDataClient {
             if was_quotes_only {
                 let spawner = self.session_tasks.spawner()?;
                 let timeout = Duration::from_secs(self.config.book_snapshot_timeout_secs);
-                Self::recover_book(&mut sync, instrument_id, &self.ws, &spawner, timeout);
+                Self::recover_book(&mut sync, instrument_id, ws, &spawner, timeout);
             }
 
             let held = self.book_instruments.contains(&instrument_id);
@@ -1014,6 +1036,7 @@ impl DataClient for KrakenFuturesDataClient {
 
     fn subscribe_index_prices(&mut self, cmd: SubscribeIndexPrices) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
+            self.index_instruments.insert(instrument_id);
             let ws = self.ws.clone();
             self.spawn_ws(
                 async move {
@@ -1070,6 +1093,8 @@ impl DataClient for KrakenFuturesDataClient {
     fn unsubscribe_book_deltas(&mut self, cmd: &UnsubscribeBookDeltas) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
             self.book_instruments.remove(&instrument_id);
+            self.unseeded_books.lock().remove(&instrument_id);
+
             if !self.quote_instruments.contains(&instrument_id) {
                 self.stop_book(instrument_id);
             }
@@ -1125,6 +1150,7 @@ impl DataClient for KrakenFuturesDataClient {
 
     fn unsubscribe_index_prices(&mut self, cmd: &UnsubscribeIndexPrices) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
+            self.index_instruments.remove(&instrument_id);
             let ws = self.ws.clone();
             self.spawn_ws(
                 async move {
@@ -1315,9 +1341,21 @@ impl DataClient for KrakenFuturesDataClient {
         let clock = self.clock;
         let start_nanos = datetime_to_unix_nanos(start);
         let end_nanos = datetime_to_unix_nanos(end);
+        let unified = matches!(self.ws, FuturesFeed::Unified(_));
+        let requested_at = clock.get_time_ns();
         self.spawn_command(async move {
             match http.request_trades(instrument_id, start, end, limit).await {
-                Ok(trades) => {
+                Ok(mut trades) => {
+                    if unified {
+                        unified::match_trades_to_feed(
+                            &http,
+                            instrument_id,
+                            &mut trades,
+                            requested_at,
+                        )
+                        .await;
+                    }
+
                     let response = DataResponse::Trades(TradesResponse::new(
                         request_id,
                         client_id,
@@ -1485,7 +1523,7 @@ pub(crate) mod tests {
     use crate::{
         common::{
             consts::KRAKEN_CLIENT_ID,
-            enums::{KrakenOrderSide, KrakenProductType},
+            enums::{KrakenEnvironment, KrakenOrderSide, KrakenProductType},
             parse::parse_futures_instrument,
         },
         config::KrakenDataClientConfig,
@@ -1631,6 +1669,7 @@ pub(crate) mod tests {
 
         let config = KrakenDataClientConfig {
             product_type: KrakenProductType::Futures,
+            environment: KrakenEnvironment::Demo,
             ws_public_url: Some(format!("ws://{}", listener.local_addr().unwrap())),
             book_snapshot_timeout_secs: 0,
             ..Default::default()
@@ -1695,7 +1734,7 @@ pub(crate) mod tests {
             }
         });
 
-        client.ws.connect_books().await.unwrap();
+        client.ws.connect().await.unwrap();
         client.replay_held_books().unwrap();
         client.spawn_message_handler().unwrap();
         let event = tokio::time::timeout(Duration::from_secs(5) + confirmation_delay, rx.recv())
@@ -2165,6 +2204,7 @@ pub(crate) mod tests {
             *KRAKEN_CLIENT_ID,
             KrakenDataClientConfig {
                 product_type: KrakenProductType::Futures,
+                environment: KrakenEnvironment::Demo,
                 ..Default::default()
             },
         )
@@ -2289,6 +2329,7 @@ pub(crate) mod tests {
             *KRAKEN_CLIENT_ID,
             KrakenDataClientConfig {
                 product_type: KrakenProductType::Futures,
+                environment: KrakenEnvironment::Demo,
                 ..Default::default()
             },
         )

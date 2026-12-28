@@ -18,7 +18,8 @@
 //! This module provides separate data clients for Kraken Spot and Futures markets:
 //!
 //! - [`KrakenSpotDataClient`] - For Spot markets using WebSocket v2
-//! - [`KrakenFuturesDataClient`] - For Futures markets
+//! - [`KrakenFuturesDataClient`] - For Futures markets using the Unified WebSocket, or WebSocket v1
+//!   in the demo environment
 //!
 //! # Supported Data Types
 //!
@@ -33,7 +34,7 @@
 //! - Trade ticks
 //! - Quote ticks (best bid/ask)
 //! - Mark prices
-//! - Index prices
+//! - Index prices (polled over HTTP outside the demo environment)
 
 use std::time::Duration;
 
