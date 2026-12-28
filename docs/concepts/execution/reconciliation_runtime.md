@@ -16,6 +16,22 @@ The `reconciliation_startup_delay_secs` parameter adds a further delay *after* s
 reconciliation completes, giving the system time to stabilize. [Runtime scenarios](#runtime-scenarios)
 show the outcomes of these checks.
 
+## Reports for an instrument not yet cached
+
+An adapter can publish an instrument and report a fill of it at once, and the live node can take the
+report first. The execution engine holds such a report and reconciles it when the instrument is
+published:
+
+- It holds fill reports, and order status reports with or without fills. A status report of a cached
+  order with no fills applies at once.
+- Reports for one instrument apply in the order they arrived. Order events are not held.
+- A report waits at most 5 seconds. At that point it applies if the instrument is cached without
+  having been published, as after an instrument request, and is dropped with a warning otherwise.
+- The engine holds at most 1,000 reports and drops the oldest beyond that.
+- Stopping or resetting the engine drops held reports.
+
+Backtests do not hold reports.
+
 ## In-flight checks
 
 After exhausting the configured retries, the in-flight checker resolves timed-out orders as follows,

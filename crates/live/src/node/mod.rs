@@ -10291,6 +10291,61 @@ mod tests {
         }
     }
 
+    // The runner can take an execution report ahead of the instrument the adapter published first
+    #[rstest]
+    #[case::report_first(true)]
+    #[case::instrument_first(false)]
+    #[tokio::test(start_paused = true)]
+    async fn test_fill_report_waits_for_instrument_publication(#[case] report_first: bool) {
+        use nautilus_model::{data::Data, instruments::stubs::audusd_sim};
+
+        let mut node = LiveNodeBuilder::new(TraderId::from("TEST-001"), Environment::Live)
+            .unwrap()
+            .build()
+            .unwrap();
+        let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+        let instrument_id = instrument.id();
+        let client_order_id = ClientOrderId::from("O-HELD");
+        let trade_id = TradeId::from("T-001");
+        let report = FillReport::new(
+            AccountId::from("SIM-001"),
+            instrument_id,
+            VenueOrderId::from("V-HELD"),
+            trade_id,
+            OrderSide::Buy,
+            Quantity::from(50_000),
+            Price::from("1.00000"),
+            Money::from("0 USD"),
+            LiquiditySide::Taker,
+            Some(client_order_id),
+            None,
+            UnixNanos::from(1),
+            UnixNanos::from(2),
+            None,
+        );
+        let event = ExecutionEvent::Report(ExecutionReport::Fill(Box::new(report)));
+        let publication = DataEvent::Data(Data::Instrument(Box::new(instrument)));
+
+        if report_first {
+            node.process_exec_event(event);
+            assert!(!node.kernel.cache.borrow().order_exists(&client_order_id));
+            AsyncRunner::handle_data_event(publication);
+        } else {
+            AsyncRunner::handle_data_event(publication);
+            node.process_exec_event(event);
+        }
+
+        let cache = node.kernel.cache.borrow();
+        let order = cache
+            .order_ref(&client_order_id)
+            .expect("fill must reconcile when the instrument arrives");
+        assert_eq!(order.instrument_id(), instrument_id);
+        assert_eq!(order.status(), OrderStatus::Filled);
+        assert_eq!(order.quantity(), Quantity::from(50_000));
+        assert_eq!(order.filled_qty(), Quantity::from(50_000));
+        assert_eq!(order.trade_ids(), vec![&trade_id]);
+    }
+
     #[rstest]
     #[case::fill("fill", false)]
     #[case::terminal_order("order", true)]

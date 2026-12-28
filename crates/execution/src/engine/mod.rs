@@ -21,6 +21,7 @@
 //! endpoints via its registered execution clients.
 
 pub mod config;
+pub mod held_reports;
 pub mod position;
 pub mod settlement;
 pub mod stubs;
@@ -141,6 +142,7 @@ pub struct ExecutionEngine {
     report_count: u64,
     filtered_unclaimed_external_order_count: u64,
     snapshot_anchorer: Option<SnapshotAnchorer>,
+    report_hold: Option<held_reports::ReportHold>,
 }
 
 impl Debug for ExecutionEngine {
@@ -188,6 +190,7 @@ impl ExecutionEngine {
             report_count: 0,
             filtered_unclaimed_external_order_count: 0,
             snapshot_anchorer: None,
+            report_hold: None,
         }
     }
 
@@ -1640,7 +1643,8 @@ impl ExecutionEngine {
         log::info!("Started");
     }
 
-    /// Stops the execution engine and all registered execution clients.
+    /// Stops the execution engine and all registered execution clients, and drops held
+    /// execution reports.
     ///
     /// Adapters are expected to be idempotent on repeated `stop()` calls
     /// (e.g. via an internal `is_stopped` guard); the backtest teardown
@@ -1650,6 +1654,7 @@ impl ExecutionEngine {
 
         self.stop_snapshot_timer();
         self.stop_purge_timers();
+        self.clear_held_reports(true);
 
         log::info!("Stopped");
     }
@@ -1665,8 +1670,8 @@ impl ExecutionEngine {
 
     /// Resets the execution engine and all registered execution clients to initial state.
     ///
-    /// Cancels engine-owned timers (snapshot, purge) but leaves timers owned by
-    /// other components on the shared clock untouched.
+    /// Cancels engine-owned timers (snapshot, purge, held reports) and drops held execution
+    /// reports, but leaves timers owned by other components on the shared clock untouched.
     pub fn reset(&mut self) {
         for client in self.get_clients_mut() {
             if client.reset().is_err() {
@@ -1679,6 +1684,7 @@ impl ExecutionEngine {
 
         self.stop_snapshot_timer();
         self.stop_purge_timers();
+        self.clear_held_reports(false);
 
         self.command_count.set(0);
         self.event_count = 0;
@@ -1689,8 +1695,8 @@ impl ExecutionEngine {
 
     /// Disposes of the execution engine, releasing resources from all clients and timers.
     ///
-    /// Cancels engine-owned timers (snapshot, purge) but leaves timers owned by
-    /// other components on the shared clock untouched.
+    /// Cancels engine-owned timers (snapshot, purge, held reports) and drops held execution
+    /// reports, but leaves timers owned by other components on the shared clock untouched.
     pub fn dispose(&mut self) {
         for client in self.get_clients_mut() {
             if client.dispose().is_err() {
@@ -1700,6 +1706,7 @@ impl ExecutionEngine {
 
         self.stop_snapshot_timer();
         self.stop_purge_timers();
+        self.clear_held_reports(true);
 
         log::info!("Disposed");
     }

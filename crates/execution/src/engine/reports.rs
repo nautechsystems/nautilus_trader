@@ -154,6 +154,12 @@ impl<'a> ReportReconciler<'a> {
             self.engine.report_count += 1;
         }
 
+        if !self.engine.hold_report(report) {
+            self.reconcile_ready(report);
+        }
+    }
+
+    pub(super) fn reconcile_ready(&mut self, report: &ExecutionReport) {
         match report {
             ExecutionReport::Order(order_report) => {
                 self.handle_order_status_report(order_report, false);

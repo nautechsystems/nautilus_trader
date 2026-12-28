@@ -56,7 +56,9 @@ use nautilus_core::{
 };
 use nautilus_execution::{
     engine::{
-        ExecutionEngine, PositionStateSnapshot, config::ExecutionEngineConfig,
+        ExecutionEngine, PositionStateSnapshot,
+        config::ExecutionEngineConfig,
+        held_reports::{REPORT_HOLD_CAPACITY, REPORT_HOLD_TIMEOUT},
         stubs::StubExecutionClient,
     },
     reconciliation::RECONCILIATION_ORDER_TAG,
@@ -20323,6 +20325,301 @@ fn test_reconcile_fill_report_skips_when_instrument_missing(mut execution_engine
     // Without an instrument the engine cannot bootstrap an external order.
     let cache = execution_engine.cache().borrow();
     assert!(!cache.order_exists(&client_order_id));
+}
+
+fn report_hold_engine(hold: bool) -> (Rc<RefCell<ExecutionEngine>>, Rc<RefCell<VirtualClock>>) {
+    *msgbus::get_message_bus().borrow_mut() = MessageBus::default();
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let engine = Rc::new(RefCell::new(ExecutionEngine::new(
+        clock.clone(),
+        cache,
+        None,
+    )));
+
+    if hold {
+        ExecutionEngine::hold_reports_without_instrument(&engine);
+    }
+    (engine, clock)
+}
+
+// Caches and publishes the instrument as the data engine does
+fn publish_cached_instrument(engine: &Rc<RefCell<ExecutionEngine>>, instrument: &InstrumentAny) {
+    let cache = engine.borrow().cache().clone();
+    cache
+        .borrow_mut()
+        .add_instrument(instrument.clone())
+        .unwrap();
+    msgbus::publish_instrument(
+        switchboard::get_instrument_topic(instrument.id()),
+        instrument,
+    );
+}
+
+fn fire_timers(clock: &Rc<RefCell<VirtualClock>>, to: UnixNanos) {
+    let events = clock.borrow_mut().advance_time(to, true);
+    let handlers = clock.borrow().match_handlers(events);
+    for handler in handlers {
+        handler.callback.call(handler.event);
+    }
+}
+
+fn held_fill_report(client_order_id: &str, trade_id: &str, qty: u64) -> ExecutionReport {
+    ExecutionReport::Fill(Box::new(create_fill_report(
+        audusd_sim().id(),
+        Some(ClientOrderId::from(client_order_id)),
+        VenueOrderId::from(format!("V-{client_order_id}").as_str()),
+        TradeId::from(trade_id),
+        Quantity::from(qty),
+        Price::from("1.00000"),
+    )))
+}
+
+fn order_trade_ids(
+    engine: &Rc<RefCell<ExecutionEngine>>,
+    client_order_id: &str,
+) -> Option<Vec<TradeId>> {
+    let engine = engine.borrow();
+    let cache = engine.cache().borrow();
+    cache
+        .order(&ClientOrderId::from(client_order_id))
+        .map(|order| order.trade_ids().into_iter().copied().collect())
+}
+
+// A live fill report that arrives before its instrument is reconciled once the instrument is
+// published, and only once; without the hold, as in a backtest, it is dropped as before
+#[rstest]
+#[case::held(true, Some(vec![TradeId::from("T-001")]))]
+#[case::not_held(false, None)]
+fn test_fill_report_before_instrument_reconciles_when_instrument_arrives(
+    #[case] hold: bool,
+    #[case] expected: Option<Vec<TradeId>>,
+) {
+    let (engine, clock) = report_hold_engine(hold);
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+
+    engine
+        .borrow_mut()
+        .reconcile_execution_report(&held_fill_report("O-HELD", "T-001", 50_000));
+    let before = order_trade_ids(&engine, "O-HELD");
+    publish_cached_instrument(&engine, &instrument);
+    publish_cached_instrument(&engine, &instrument);
+    fire_timers(&clock, UnixNanos::from(2 * REPORT_HOLD_TIMEOUT.as_u64()));
+
+    assert_eq!(before, None);
+    assert_eq!(order_trade_ids(&engine, "O-HELD"), expected);
+}
+
+// A report whose instrument is not published within the bound is dropped at the bound
+#[rstest]
+#[case::before_bound(REPORT_HOLD_TIMEOUT.as_u64() - 1, Some(vec![TradeId::from("T-001")]))]
+#[case::at_bound(REPORT_HOLD_TIMEOUT.as_u64(), None)]
+fn test_held_report_drops_at_bound(
+    #[case] elapsed_ns: u64,
+    #[case] expected: Option<Vec<TradeId>>,
+) {
+    let (engine, clock) = report_hold_engine(true);
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+
+    engine
+        .borrow_mut()
+        .reconcile_execution_report(&held_fill_report("O-HELD", "T-001", 50_000));
+    fire_timers(&clock, UnixNanos::from(elapsed_ns));
+    publish_cached_instrument(&engine, &instrument);
+
+    assert_eq!(order_trade_ids(&engine, "O-HELD"), expected);
+}
+
+// Reports held for one instrument are reconciled in the order they arrived
+#[rstest]
+fn test_held_reports_reconcile_in_arrival_order() {
+    let (engine, _clock) = report_hold_engine(true);
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+
+    for (trade_id, qty) in [("T-001", 30_000), ("T-002", 20_000)] {
+        engine
+            .borrow_mut()
+            .reconcile_execution_report(&held_fill_report("O-HELD", trade_id, qty));
+    }
+    publish_cached_instrument(&engine, &instrument);
+
+    assert_eq!(
+        order_trade_ids(&engine, "O-HELD"),
+        Some(vec![TradeId::from("T-001"), TradeId::from("T-002")])
+    );
+}
+
+// An order status report of an order the cache does not hold waits for its instrument too
+#[rstest]
+fn test_order_status_report_before_instrument_creates_order_when_instrument_arrives() {
+    let (engine, _clock) = report_hold_engine(true);
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+    let report = create_order_status_report(
+        Some(ClientOrderId::from("O-HELD")),
+        VenueOrderId::from("V-HELD"),
+        instrument.id(),
+        OrderStatus::Accepted,
+        Quantity::from(100_000),
+        Quantity::from(0),
+    );
+
+    engine
+        .borrow_mut()
+        .reconcile_execution_report(&ExecutionReport::Order(Box::new(report)));
+    let before = engine
+        .borrow()
+        .cache()
+        .borrow()
+        .order_exists(&ClientOrderId::from("O-HELD"));
+    publish_cached_instrument(&engine, &instrument);
+
+    let engine = engine.borrow();
+    let cache = engine.cache().borrow();
+    let order = cache.order(&ClientOrderId::from("O-HELD")).unwrap();
+    assert!(!before);
+    assert_eq!(
+        (order.status(), order.quantity()),
+        (OrderStatus::Accepted, Quantity::from(100_000))
+    );
+}
+
+// Beyond the cap the oldest held report is dropped
+#[rstest]
+fn test_held_reports_drop_oldest_beyond_cap() {
+    let (engine, _clock) = report_hold_engine(true);
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+
+    for index in 0..=REPORT_HOLD_CAPACITY {
+        engine
+            .borrow_mut()
+            .reconcile_execution_report(&held_fill_report(
+                &format!("O-HELD-{index}"),
+                &format!("T-{index}"),
+                1_000,
+            ));
+    }
+    publish_cached_instrument(&engine, &instrument);
+
+    let last = REPORT_HOLD_CAPACITY;
+    assert_eq!(order_trade_ids(&engine, "O-HELD-0"), None);
+    assert_eq!(
+        order_trade_ids(&engine, "O-HELD-1"),
+        Some(vec![TradeId::from("T-1")])
+    );
+    assert_eq!(
+        order_trade_ids(&engine, &format!("O-HELD-{last}")),
+        Some(vec![TradeId::from(format!("T-{last}").as_str())])
+    );
+}
+
+// An instrument cached without being published, as from a request response, does not release
+// held reports; the bound applies them instead of dropping them
+#[rstest]
+fn test_held_report_applies_at_bound_when_instrument_cached_unpublished() {
+    let (engine, clock) = report_hold_engine(true);
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+
+    engine
+        .borrow_mut()
+        .reconcile_execution_report(&held_fill_report("O-HELD", "T-001", 50_000));
+    let cache = engine.borrow().cache().clone();
+    cache.borrow_mut().add_instrument(instrument).unwrap();
+    let before = order_trade_ids(&engine, "O-HELD");
+    fire_timers(&clock, UnixNanos::from(REPORT_HOLD_TIMEOUT.as_u64()));
+
+    assert_eq!(before, None);
+    assert_eq!(
+        order_trade_ids(&engine, "O-HELD"),
+        Some(vec![TradeId::from("T-001")])
+    );
+}
+
+// Stopping or resetting the engine drops held reports, unsubscribes from their instruments,
+// and cancels the bound's alert; a report held afterwards arms a new one
+#[rstest]
+#[case::stop(false)]
+#[case::reset(true)]
+fn test_held_reports_cleared_on_stop_and_reset(#[case] reset: bool) {
+    let (engine, clock) = report_hold_engine(true);
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+
+    engine
+        .borrow_mut()
+        .reconcile_execution_report(&held_fill_report("O-HELD", "T-001", 50_000));
+    let armed = clock.borrow().timer_names().len();
+
+    if reset {
+        engine.borrow_mut().reset();
+    } else {
+        engine.borrow_mut().stop();
+    }
+    let after_clear = clock.borrow().timer_names().len();
+    publish_cached_instrument(&engine, &instrument);
+    let released = order_trade_ids(&engine, "O-HELD");
+    engine
+        .borrow_mut()
+        .reconcile_execution_report(&ExecutionReport::Fill(Box::new(create_fill_report(
+            InstrumentId::from("EUR/USD.SIM"),
+            Some(ClientOrderId::from("O-LATER")),
+            VenueOrderId::from("V-LATER"),
+            TradeId::from("T-002"),
+            Quantity::from(50_000),
+            Price::from("1.00000"),
+        ))));
+    let rearmed = clock.borrow().timer_names().len();
+
+    assert_eq!((armed, after_clear, rearmed), (1, 0, 1));
+    assert_eq!(released, None);
+}
+
+// An order status report of a cached order needs no instrument, so reports held for its
+// instrument do not hold it back
+#[rstest]
+fn test_order_status_report_of_cached_order_applies_while_instrument_reports_held() {
+    let (engine, _clock) = report_hold_engine(true);
+    let instrument_id = audusd_sim().id();
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument_id)
+        .client_order_id(ClientOrderId::from("O-CACHED"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(100_000))
+        .price(Price::from("1.00000"))
+        .build();
+    let cache = engine.borrow().cache().clone();
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, Some(ClientId::from("STUB")), true)
+        .unwrap();
+    engine.borrow_mut().process(&TestOrderEventStubs::submitted(
+        &order,
+        AccountId::test_default(),
+    ));
+    engine.borrow_mut().process(&TestOrderEventStubs::accepted(
+        &order,
+        AccountId::test_default(),
+        VenueOrderId::from("V-CACHED"),
+    ));
+
+    engine
+        .borrow_mut()
+        .reconcile_execution_report(&held_fill_report("O-HELD", "T-001", 50_000));
+    let report = create_order_status_report(
+        Some(ClientOrderId::from("O-CACHED")),
+        VenueOrderId::from("V-CACHED"),
+        instrument_id,
+        OrderStatus::Canceled,
+        Quantity::from(100_000),
+        Quantity::from(0),
+    );
+    engine
+        .borrow_mut()
+        .reconcile_execution_report(&ExecutionReport::Order(Box::new(report)));
+
+    let status = cache
+        .borrow()
+        .order(&ClientOrderId::from("O-CACHED"))
+        .map(|order| order.status());
+    assert_eq!(status, Some(OrderStatus::Canceled));
 }
 
 #[rstest]

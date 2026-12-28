@@ -782,6 +782,9 @@ impl LiveNodeBuilder {
             has_default_client,
         )?;
 
+        // Adapters can report a fill before the instrument they publish with it reaches the cache
+        ExecutionEngine::hold_reports_without_instrument(&kernel.exec_engine);
+
         for venue in instrument_venues {
             if !self_settling_venues.contains(&venue) {
                 ExecutionEngine::subscribe_venue_instrument_closes(&kernel.exec_engine, venue);
