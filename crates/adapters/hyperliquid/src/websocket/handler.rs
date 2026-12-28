@@ -247,6 +247,7 @@ impl AllMidsDataTypeCache {
 }
 
 type BookCompletion = tokio::sync::oneshot::Sender<Result<(), HyperliquidWsError>>;
+type PublicTradeReplayCache = FifoCache<(u64, Ustr, u64), 10_000>;
 
 pub(super) struct FeedHandler {
     clock: &'static AtomicTime,
@@ -282,7 +283,7 @@ pub(super) struct FeedHandler {
     depth_subs: AHashSet<Ustr>,
     compact_books: AHashMap<Ustr, CompactBookStream>,
     processed_trade_ids: FifoCache<u64, 10_000>,
-    processed_public_trade_ids: FifoCache<(Ustr, u64), 10_000>,
+    processed_public_trade_ids: PublicTradeReplayCache,
     asset_context_caches: AssetContextCaches,
 }
 
@@ -1207,7 +1208,7 @@ impl FeedHandler {
         trade_subs: &AHashMap<Ustr, TradeStreamUses>,
         depth_subs: &AHashSet<Ustr>,
         processed_trade_ids: &mut FifoCache<u64, 10_000>,
-        processed_public_trade_ids: &mut FifoCache<(Ustr, u64), 10_000>,
+        processed_public_trade_ids: &mut PublicTradeReplayCache,
         asset_context_caches: &mut AssetContextCaches,
         all_dex_asset_ctxs_instrument_ids: &AHashMap<Ustr, Vec<Option<InstrumentId>>>,
         all_mids_data_types: &[DataType],
@@ -1514,7 +1515,7 @@ impl FeedHandler {
         data: &[super::messages::WsTradeData],
         instruments: &AHashMap<Ustr, InstrumentAny>,
         trade_subs: &AHashMap<Ustr, TradeStreamUses>,
-        processed_public_trade_ids: &mut FifoCache<(Ustr, u64), 10_000>,
+        processed_public_trade_ids: &mut PublicTradeReplayCache,
         ts_init: UnixNanos,
     ) -> Vec<NautilusWsMessage> {
         let mut trade_ticks = Vec::new();
@@ -1534,10 +1535,12 @@ impl FeedHandler {
                 }
 
                 if uses.public_trades {
-                    let trade_key = (trade.coin, trade.tid);
+                    // Hyperliquid trade IDs can recur across blocks
+                    let trade_key = (trade.time, trade.coin, trade.tid);
                     if processed_public_trade_ids.contains(&trade_key) {
                         log::debug!(
-                            "Skipping replayed public trade: coin={}, tid={}",
+                            "Skipping replayed public trade: time={}, coin={}, tid={}",
+                            trade.time,
                             trade.coin,
                             trade.tid
                         );
@@ -2404,9 +2407,9 @@ pub(crate) mod tests {
     use nautilus_core::{AtomicTime, nanos::UnixNanos};
     use nautilus_live::book::snapshot::SnapshotGate;
     use nautilus_model::{
-        data::{Bar, BarType, Data},
-        enums::OrderStatus,
-        identifiers::{AccountId, ClientOrderId, InstrumentId, Symbol},
+        data::{Bar, BarType, Data, TradeTick},
+        enums::{AggressorSide, OrderStatus},
+        identifiers::{AccountId, ClientOrderId, InstrumentId, Symbol, TradeId},
         instruments::{CryptoPerpetual, Instrument, InstrumentAny},
         types::{Currency, Price, Quantity},
     };
@@ -2435,10 +2438,11 @@ pub(crate) mod tests {
                 CandleData, ExecutionReport, HyperliquidWsMessage, HyperliquidWsRequest,
                 NautilusWsMessage, PerpsAssetCtx, PostRequest, SharedAssetCtx, SpotAssetCtx,
                 SubscriptionRequest, WsActiveAssetCtxData, WsAllDexsAssetCtxsData, WsBookData,
-                WsFillData, WsLevelData,
+                WsFillData, WsLevelData, WsTradeData,
             },
             post::PostRouter,
             rate_limits::WebSocketRateLimits,
+            trades::TradeStreamUses,
         },
         AllMidsDataTypeCache, AssetContextCaches, CandleExpiry, CandleStreams, FeedHandler,
         FrameContext, HandlerCommand, PostSendError, send_post_before_deadline,
@@ -2452,7 +2456,9 @@ pub(crate) mod tests {
             },
             enums::{HyperliquidFillDirection, HyperliquidSide},
         },
-        data_types::{HyperliquidAllDexsAssetCtxs, HyperliquidOpenInterest},
+        data_types::{
+            HyperliquidAllDexsAssetCtxs, HyperliquidOpenInterest, HyperliquidPublicTrade,
+        },
         http::parse::{create_instrument_from_def, parse_outcome_instruments},
         websocket::book::BookStreamOptions,
     };
@@ -2657,6 +2663,110 @@ pub(crate) mod tests {
     }
 
     #[rstest]
+    #[case::exact_replay("BTC", 0, 0, 1)]
+    #[case::different_time("BTC", 1, 0, 2)]
+    #[case::different_tid("BTC", 0, 1, 2)]
+    #[case::different_coin("ETH", 0, 0, 2)]
+    fn test_public_trade_replay_identity(
+        #[case] second_coin: &str,
+        #[case] time_offset_ms: u64,
+        #[case] tid_offset: u64,
+        #[case] public_trade_count: usize,
+    ) {
+        let mut trades: Vec<WsTradeData> =
+            serde_json::from_str(include_str!("../../test_data/http_recent_trades_btc.json"))
+                .unwrap();
+        let first = trades.swap_remove(0);
+        let mut second = first.clone();
+        second.coin = Ustr::from(second_coin);
+        second.time += time_offset_ms;
+        second.tid += tid_offset;
+
+        let instruments = AHashMap::from([
+            (Ustr::from("BTC"), btc_perp()),
+            (Ustr::from("ETH"), usdc_perp(Currency::from("ETH"))),
+        ]);
+        let first_id = instruments[&first.coin].id();
+        let second_id = instruments[&second.coin].id();
+
+        let uses = TradeStreamUses {
+            ticks: true,
+            public_trades: true,
+        };
+
+        let subscriptions = AHashMap::from_iter(instruments.keys().map(|coin| (*coin, uses)));
+        let ts_init = UnixNanos::from(1_769_916_003_000_000_000);
+        let messages = FeedHandler::handle_trades(
+            &[first, second],
+            &instruments,
+            &subscriptions,
+            &mut FifoCache::new(),
+            ts_init,
+        );
+
+        let [NautilusWsMessage::Trades(ticks), public_trades @ ..] = messages.as_slice() else {
+            panic!("Expected trade ticks followed by custom public trades");
+        };
+
+        let first_tick = TradeTick::new(
+            first_id,
+            Price::from("104320.00"),
+            Quantity::from("0.015"),
+            AggressorSide::Sell,
+            TradeId::new("300003"),
+            UnixNanos::from(1_769_916_002_000_000_000),
+            ts_init,
+        );
+
+        let second_tick = TradeTick {
+            instrument_id: second_id,
+            trade_id: TradeId::new((300_003 + tid_offset).to_string()),
+            ts_event: UnixNanos::from(1_769_916_002_000_000_000 + time_offset_ms * 1_000_000),
+            ..first_tick
+        };
+
+        let expected_ticks = [first_tick, second_tick];
+        assert_eq!(ticks, &expected_ticks);
+        assert_eq!(public_trades.len(), public_trade_count);
+
+        for (message, tick) in public_trades.iter().zip(expected_ticks) {
+            let NautilusWsMessage::CustomData(Data::Custom(custom)) = message else {
+                panic!("Expected custom public trade");
+            };
+
+            let trade = custom
+                .data
+                .as_any()
+                .downcast_ref::<HyperliquidPublicTrade>()
+                .expect("expected HyperliquidPublicTrade");
+            assert_eq!(
+                *trade,
+                HyperliquidPublicTrade::new(
+                    tick.instrument_id,
+                    tick.price,
+                    tick.size,
+                    tick.aggressor_side,
+                    tick.trade_id.to_string(),
+                    "0xbuyer3".to_owned(),
+                    "0xseller3".to_owned(),
+                    "0x0000000000000000000000000000000000000000000000000000000000000003".to_owned(),
+                    tick.ts_event,
+                    tick.ts_init,
+                ),
+            );
+            assert_eq!(custom.data_type.type_name(), "HyperliquidPublicTrade");
+            assert_eq!(
+                custom
+                    .data_type
+                    .metadata()
+                    .unwrap()
+                    .get_str("instrument_id"),
+                Some(tick.instrument_id.to_string().as_str()),
+            );
+        }
+    }
+
+    #[rstest]
     fn all_mids_cache_projects_subscriptions_without_scanning_every_websocket_message() {
         let mut cache = AllMidsDataTypeCache::default();
 
@@ -2697,14 +2807,17 @@ pub(crate) mod tests {
     }
 
     fn btc_perp() -> InstrumentAny {
+        usdc_perp(Currency::from("BTC"))
+    }
+
+    fn usdc_perp(base_currency: Currency) -> InstrumentAny {
+        let symbol = Symbol::new(format!("{base_currency}-PERP"));
+
         InstrumentAny::CryptoPerpetual(
             CryptoPerpetual::builder()
-                .instrument_id(InstrumentId::new(
-                    Symbol::new("BTC-PERP"),
-                    *HYPERLIQUID_VENUE,
-                ))
-                .raw_symbol(Symbol::new("BTC-PERP"))
-                .base_currency(Currency::from("BTC"))
+                .instrument_id(InstrumentId::new(symbol, *HYPERLIQUID_VENUE))
+                .raw_symbol(symbol)
+                .base_currency(base_currency)
                 .quote_currency(Currency::from("USDC"))
                 .settlement_currency(Currency::from("USDC"))
                 .is_inverse(false)
