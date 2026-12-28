@@ -522,10 +522,9 @@ impl LighterExecutionClient {
                                 // authoritative and drives the diff. A
                                 // synthetic flat from the lifecycle would
                                 // produce a false close+reopen on a healthy
-                                // flap. Trade-off: between reconnect and the
-                                // next snapshot (~<1s typically),
-                                // `generate_position_status_reports` may
-                                // return stale data.
+                                // flap. Until that snapshot restores coverage,
+                                // position reports fail and mass status omits
+                                // the retained perpetual rows.
 
                                 let refresh_guard = nonce_submission_gate.write().await;
                                 let disconnected_epoch = connection_epoch.saturating_sub(1);

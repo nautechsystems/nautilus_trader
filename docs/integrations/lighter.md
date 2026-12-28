@@ -1553,7 +1553,8 @@ native trades account for that quantity.
 Startup mass status can include queued WebSocket trades when matching order reports and the venue
 position confirm their effect. Other queued trades stay on the live stream, and mass status marks
 the reports incomplete. It retains unrelated REST orders and fills. It can also reuse an earlier
-snapshot when the venue evidence establishes the position before the queued trades.
+snapshot when the venue evidence establishes the position before the queued trades. For a perpetual, this
+reuse also needs current [coverage](#position-snapshots-and-updates).
 
 The adapter waits briefly when a new REST-only fill lacks matching order or position evidence.
 It also waits for missing trades when a REST `Filled` report describes an external order accepted
@@ -1621,8 +1622,32 @@ Perpetuals use one net position per market. Spot balances use account asset stat
   cache without affecting cached binary option positions.
 - Retains cached positions for unmapped or unparsable rows to prevent false flat reports.
 
-Reconnect invalidates snapshot market coverage. Bounded reconciliation reports an absent touched market
-as flat only with current coverage. Unmapped or malformed rows leave mass status incomplete instead of proving flat.
+Reconnect invalidates snapshot market coverage, and only a new `subscribed/account_all_positions`
+snapshot restores it. A market with an unmapped or malformed row also lacks coverage until a later
+snapshot covers it or an update brings a valid row. Bounded reconciliation reports an absent touched
+market as flat only with current coverage. While a market lacks coverage:
+
+- **Position queries** fail when their scope includes the market.
+- **Mass status** omits a cached perpetual position, logs a warning, and remains incomplete. Markets with
+  coverage are still reported.
+- **Historical fills** in a startup lookback follow the
+  [order-only projection](../concepts/execution/reconciliation.md#order-only-fill-projection) rules.
+
+Missing coverage alone does not delay startup. If a snapshot arrives during the startup queries and shows
+a changed position, startup fails unless [trade evidence](#startup-position-checks) explains the change
+or the node's cached position already matches. Restart the node to connect with a new snapshot.
+
+:::warning
+When startup omits a perpetual position, the node can start with a missing or incorrect position. A later
+fill that reduces the venue position can then open a position on the opposite side in the node. The node
+keeps it until a position check corrects it, because a later venue snapshot only logs the difference.
+
+To correct the position, set `position_check_interval_secs` on `LiveExecutionEngineConfig`.
+[Position checks](../concepts/execution/reconciliation_runtime.md#position-checks) are disabled by default
+and need complete account coverage. A correction without matching fills also needs
+`generate_missing_orders`, which is enabled by default. A recent fill that cannot be applied delays it
+until `position_check_threshold_ms` has passed.
+:::
 
 Incremental `update/account_all_positions` frames replace nonzero positions, flatten explicit zeros,
 and retain omitted markets. Empty updates retain all positions.
@@ -2042,8 +2067,9 @@ subscription does not require an initial transaction update.
 Only `subscribed/account_all_positions` satisfies position readiness; live updates do not.
 REST account payloads are never a fallback.
 
-Transparent reconnects and auth rotations do not re-enter `connect()`. Positions persist until the next
-`subscribed/account_all_positions` applies snapshot replacement rules. Live updates merge without evicting
+Transparent reconnects and auth rotations do not re-enter `connect()`. Cached positions persist until
+the next `subscribed/account_all_positions` applies snapshot replacement rules, but a reconnect
+invalidates their [coverage](#position-snapshots-and-updates). Live updates merge without evicting
 omitted markets.
 
 ## API credentials

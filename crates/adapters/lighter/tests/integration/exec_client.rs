@@ -11425,6 +11425,32 @@ async fn test_account_all_positions_invalid_known_market_does_not_flatten_cached
         "unexpected error: {error:#}",
     );
 
+    let mass_status = client
+        .generate_mass_status(None)
+        .await
+        .expect("mass status")
+        .expect("mass status available");
+
+    assert!(!mass_status.reports_complete());
+    assert!(mass_status.position_reports().is_empty());
+
+    let mut flat_snapshot = load_json("ws_account_all_positions_update.json");
+    flat_snapshot["type"] = json!("subscribed/account_all_positions");
+    flat_snapshot["positions"] = json!({});
+    state.push_frame(&flat_snapshot);
+
+    next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        matches!(
+            event,
+            ExecutionEvent::Report(ExecutionReport::Position(report))
+                if report.instrument_id == eth_perp_id()
+                    && report.position_side == PositionSide::Flat
+                    && report.quantity.is_zero()
+        )
+    })
+    .await
+    .expect("flat position report after covered snapshot");
+
     client.disconnect().await.expect("disconnect");
 }
 
@@ -11432,7 +11458,7 @@ async fn test_account_all_positions_invalid_known_market_does_not_flatten_cached
 #[tokio::test(flavor = "multi_thread")]
 async fn test_bounded_mass_status_rejects_stale_position_coverage_after_reconnect() {
     let (addr, state) = start_server().await;
-    let (mut client, _rx, cache) = build_client(addr);
+    let (mut client, mut rx, cache) = build_client(addr);
     client.connect().await.expect("connect");
     await_subscribe_count(&state, 4).await;
 
@@ -11512,15 +11538,40 @@ async fn test_bounded_mass_status_rejects_stale_position_coverage_after_reconnec
     let order_report = order_reports
         .get(&venue_order_id)
         .expect("active order report");
-    let position_report = &position_reports[&eth_perp_id()][0];
 
     assert!(mass_status.lookback_start().is_some());
     assert!(!mass_status.reports_complete());
     assert_eq!(order_reports.len(), 1);
     assert_eq!(order_report.order_status, OrderStatus::Accepted);
+    assert!(position_reports.is_empty());
+
+    let mut replacement = load_json("ws_account_all_positions_update.json");
+    replacement["type"] = json!("subscribed/account_all_positions");
+    replacement["positions"]["0"]["position"] = json!("0.7000");
+    state.push_frame(&replacement);
+
+    next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        matches!(
+            event,
+            ExecutionEvent::Report(ExecutionReport::Position(report))
+                if report.instrument_id == eth_perp_id()
+                    && report.quantity == Quantity::from("0.7000")
+        )
+    })
+    .await
+    .expect("replacement position report");
+
+    let mass_status = client
+        .generate_mass_status(Some(60))
+        .await
+        .expect("mass status")
+        .expect("mass status available");
+    let position_reports = mass_status.position_reports();
+    let position_report = &position_reports[&eth_perp_id()][0];
+
     assert_eq!(position_reports.len(), 1);
     assert_eq!(position_report.position_side, PositionSide::Long);
-    assert_eq!(position_report.quantity, Quantity::from("1.5000"));
+    assert_eq!(position_report.quantity, Quantity::from("0.7000"));
 
     client.disconnect().await.expect("disconnect");
 }
