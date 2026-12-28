@@ -644,19 +644,25 @@ reports and commands until the native state is reconciled and the node restarts.
 
 #### Snapshot coverage
 
+- **Active orders.** Every mass-status request reads both resting orders and pending trigger orders. The request
+  fails if either read fails, or if an included active order cannot be parsed or mapped, even when only order
+  history returns that order.
 - **Bounded startup and on-demand snapshots.** The adapter retains valid reports and marks coverage incomplete
-  if history fails, rows or metadata are missing, or an uncached companion remains unavailable after fallback.
-  Failed history skips companion lookups.
+  if order history, fill, or position retrieval fails, historical rows or metadata are missing, or an uncached
+  companion remains unavailable after fallback. Failed order history skips companion lookups. Fill history that
+  the adapter cannot decode still fails the request.
 - **Reconnect snapshots and unbounded mass-status requests.** The request fails if a source fails, records are
   lost, or a fill has no matching order report. It stops at the first fill companion unavailable after fallback
   and retains the venue error as the cause. It accepts retained historical rows with inferred precision.
 - **Uncached replacement chains at startup.** Recovery requires complete order, fill, and position sources, with
   native fills matching each previous leg and the cumulative filled quantity. Otherwise the request fails.
 - **Identity and companion errors.** Contradictory identities or invalid replacement ancestry fail requests,
-  including bounded snapshots. With history available, unavailable cached companions or lookup errors other than
-  `11006` also fail requests.
+  including bounded snapshots. Conflicting order history rows only make a bounded snapshot incomplete, unless
+  order history also returns an active order. With history available, unavailable cached companions or lookup
+  errors other than `11006` also fail requests.
 - **Pagination changes.** If the venue changes a private history's record or page count during pagination,
-  the adapter discards the scan and restarts it at most twice. Further count changes fail the request.
+  the adapter discards the scan and restarts it at most twice. Further count changes fail that scan. Only a
+  bounded startup or on-demand snapshot can continue after its order history scan fails.
 
 ### Margin model selection
 

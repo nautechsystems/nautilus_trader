@@ -4161,7 +4161,7 @@ impl DeriveReconciliationContext {
             self.generate_position_status_snapshot(&position_cmd),
         );
         let mut history = collect_mass_reports(history, "order history", allow_partial)?;
-        let mut open = collect_mass_reports(open, "open orders", allow_partial)?;
+        let mut open = collect_mass_reports(open, "active orders", false)?;
         self.detach_conflicting_submit_labels(history.reports.iter_mut().chain(&mut open.reports));
 
         let fills = self
@@ -4234,6 +4234,31 @@ impl DeriveReconciliationContext {
             .chain(companions.reports.iter())
             .cloned()
             .collect();
+        let mut has_active_history = false;
+
+        for order in history
+            .reports
+            .iter()
+            .filter(|order| is_active_order(order))
+        {
+            let (price_precision, size_precision) = self.order_precision(order)?;
+            parse_derive_order_to_report_with_precision(
+                order,
+                self.account_id,
+                price_precision,
+                size_precision,
+                ts_now,
+            )
+            .with_context(|| {
+                format!(
+                    "failed to parse active Derive order {:?} on {}",
+                    order.order_id, order.instrument_name,
+                )
+            })?;
+
+            has_active_history = true;
+        }
+
         let (history, open, companions) = tokio::join!(
             self.generate_order_status_reports_from_records(
                 &history_order_cmd,
@@ -4260,8 +4285,13 @@ impl DeriveReconciliationContext {
                 startup,
             ),
         );
-        let history = collect_mass_reports(history, "order history", allow_partial)?;
-        let open = collect_mass_reports(open, "open orders", allow_partial)?;
+        let history = collect_mass_reports(
+            history,
+            "order history",
+            allow_partial && !has_active_history,
+        )?;
+
+        let open = collect_mass_reports(open, "active orders", false)?;
         let companions = companions
             .map_err(|e| reconnect_source_error(e, startup, "Derive fill companion reports"))?;
         reports_complete &= history.complete && open.complete && companions.complete;
@@ -4272,12 +4302,7 @@ impl DeriveReconciliationContext {
                 || records_complete
                 || !ancestors.iter().any(|order| {
                     order.replaced_order_id.is_some()
-                        && derive_status_to_nautilus(
-                            order.order_status,
-                            order.filled_amount,
-                            order.amount,
-                        )
-                        .is_ok_and(|status| status.is_open())
+                        && is_active_order(order)
                         && ClientOrderId::new_checked(order.label)
                             .is_ok_and(|id| self.order_binding(id).is_none())
                 }),
@@ -4662,10 +4687,7 @@ impl DeriveReconciliationContext {
     }
 
     fn order_precision(&self, order: &DeriveOrder) -> anyhow::Result<(Option<u8>, Option<u8>)> {
-        let active =
-            derive_status_to_nautilus(order.order_status, order.filled_amount, order.amount)
-                .is_ok_and(|status| !status.is_closed());
-        self.report_precision(order.instrument_name.as_str(), active)
+        self.report_precision(order.instrument_name.as_str(), is_active_order(order))
     }
 
     fn report_precision(
@@ -5088,6 +5110,11 @@ fn matches_instrument_scope(instrument_name: &str, load_ids: Option<&[Instrument
     load_ids
         .filter(|ids| !ids.is_empty())
         .is_none_or(|ids| ids.iter().any(|id| id.symbol.as_str() == instrument_name))
+}
+
+fn is_active_order(order: &DeriveOrder) -> bool {
+    derive_status_to_nautilus(order.order_status, order.filled_amount, order.amount)
+        .is_ok_and(|status| !status.is_closed())
 }
 
 #[derive(Debug, Default)]
