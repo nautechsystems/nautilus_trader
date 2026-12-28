@@ -714,13 +714,15 @@ async fn recv_after_notification(
     socket: &mut WebSocket,
     state: &TestServerState,
 ) -> Option<Result<Message, axum::Error>> {
-    let notification = state.notification.lock().await.take();
-    if let Some(notification) = notification
-        && let Err(e) = socket
-            .send(Message::Text(notification.to_string().into()))
-            .await
-    {
-        return Some(Err(e));
+    let frames = match state.notification.lock().await.take() {
+        Some(Value::Array(frames)) => frames,
+        notification => notification.into_iter().collect(),
+    };
+
+    for frame in frames {
+        if let Err(e) = socket.send(Message::Text(frame.to_string().into())).await {
+            return Some(Err(e));
+        }
     }
 
     socket.recv().await
@@ -1936,6 +1938,63 @@ async fn test_exec_reset_reload_failure_retries() {
         state.get_instruments_count.load(Ordering::SeqCst) > after_failure,
         "retry after a failed reload did not request instruments"
     );
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_external_fill_before_status_reports_opening_status_first() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, client.account_id());
+    client.connect().await.unwrap();
+    let mut order = reconciliation_order("BTC-ORDER-VALID", "BTC-PERPETUAL", "filled", 1_000);
+    order["label"] = json!("O-VALID");
+    order["filled_amount"] = json!(10);
+    order["average_price"] = json!(50000.0);
+    let order_frame = json!({
+        "jsonrpc": "2.0",
+        "method": "subscription",
+        "params": {"channel": "user.orders.any.any.raw", "data": order},
+    });
+
+    *state.notification.lock().await = Some(json!([
+        trade_notification(&[valid_btc_trade()]),
+        order_frame
+    ]));
+
+    let mut reports = Vec::new();
+    while reports.len() < 3 {
+        let event = recv_until(&mut rx, |event| matches!(event, ExecutionEvent::Report(_))).await;
+
+        let ExecutionEvent::Report(report) = event else {
+            unreachable!();
+        };
+
+        reports.push(report);
+    }
+
+    let [
+        ExecutionReport::Order(opening),
+        ExecutionReport::Fill(fill),
+        ExecutionReport::Order(actual),
+    ] = reports.as_slice()
+    else {
+        panic!("unexpected report order: {reports:?}");
+    };
+
+    for report in [opening, actual] {
+        assert_eq!(report.venue_order_id, VenueOrderId::from("BTC-ORDER-VALID"));
+        assert_eq!(report.client_order_id, Some(ClientOrderId::from("O-VALID")));
+        assert_eq!(report.quantity, Quantity::from("10"));
+    }
+
+    assert_eq!(opening.order_status, OrderStatus::Accepted);
+    assert_eq!(opening.filled_qty, Quantity::from("0"));
+    assert_eq!(opening.avg_px, None);
+    assert_valid_fill(fill);
+    assert_eq!(actual.order_status, OrderStatus::Filled);
+    assert_eq!(actual.filled_qty, Quantity::from("10"));
     client.disconnect().await.unwrap();
 }
 
@@ -4739,12 +4798,16 @@ async fn set_open_orders(state: &TestServerState, orders: &[Value]) {
     );
 }
 
-async fn send_trade_notification(state: &TestServerState, trades: &[Value]) {
-    *state.notification.lock().await = Some(json!({
+fn trade_notification(trades: &[Value]) -> Value {
+    json!({
         "jsonrpc": "2.0",
         "method": "subscription",
         "params": {"channel": "user.trades.any.any.raw", "data": trades},
-    }));
+    })
+}
+
+async fn send_trade_notification(state: &TestServerState, trades: &[Value]) {
+    *state.notification.lock().await = Some(trade_notification(trades));
 }
 
 fn spot_trade() -> Value {

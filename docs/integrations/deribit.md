@@ -410,6 +410,15 @@ for the first change after a quiet period. See the [Deribit JSON-RPC changelog](
 The adapter receives fills as separate trade records on `user.trades.any.any.raw`, a channel
 outside the announced 10 ms rule.
 
+A fill can arrive before the first status of an order that this client did not submit. The adapter
+holds the fill until that status arrives, so that Nautilus creates the order before it applies the
+fill. Without a status, it releases the fill after about 500 ms, or earlier on a reconnect, a stop,
+or a cancellation of the order by this client. It does not hold a fill that Deribit marks as a
+liquidation of your side.
+
+If the status of such an order includes a fill that has not arrived yet, Nautilus infers the fill
+and can count it again when it arrives.
+
 Deribit documents a 100 ms send interval for routine raw ticker updates. Changes to the best bid,
 best ask, or instrument state can prompt an immediate send.
 See the [Deribit ticker channel](https://docs.deribit.com/subscriptions/market-data/tickerinstrument_nameinterval).
