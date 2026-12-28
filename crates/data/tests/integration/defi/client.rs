@@ -211,6 +211,9 @@ fn test_execute_defi_subscribe_and_unsubscribe_all_shapes(#[case] shape: DefiSha
         Some(first_params.clone()),
     );
     fixture.adapter.execute_defi_subscribe(first_sub.clone());
+
+    // Replaying the first command must not add an owner
+    fixture.adapter.execute_defi_subscribe(first_sub.clone());
     fixture.adapter.execute_defi_subscribe(shape.subscribe(
         chain,
         instrument_id,
@@ -236,6 +239,9 @@ fn test_execute_defi_subscribe_and_unsubscribe_all_shapes(#[case] shape: DefiSha
         shape.unsubscribe(chain, instrument_id, fixture.client_id, UnixNanos::from(3));
     fixture.adapter.execute_defi_unsubscribe(&final_unsub);
     assert!(!is_tracked(shape, &fixture.adapter, chain, instrument_id));
+
+    // Releasing again after the final owner reaches no client
+    fixture.adapter.execute_defi_unsubscribe(&final_unsub);
     let recorded = fixture.controls.commands.borrow();
 
     let [
@@ -329,6 +335,7 @@ fn test_execute_defi_subscribe_failure_does_not_track_all_shapes(#[case] shape: 
 #[case::pool_flash_events(DefiShape::PoolFlashEvents)]
 fn test_execute_defi_unsubscribe_failure_preserves_tracking_until_retry_all_shapes(
     #[case] shape: DefiShape,
+    #[values(false, true)] reacquire: bool,
 ) {
     let mut fixture = AdapterFixture::new();
     let chain = Blockchain::Ethereum;
@@ -354,6 +361,17 @@ fn test_execute_defi_unsubscribe_failure_preserves_tracking_until_retry_all_shap
     assert!(fixture.controls.commands.borrow().is_empty());
 
     fixture.controls.fail_unsubscribe.set(false);
+
+    if reacquire {
+        fixture.adapter.execute_defi_subscribe(shape.subscribe(
+            chain,
+            instrument_id,
+            fixture.client_id,
+            None,
+        ));
+        assert!(fixture.controls.commands.borrow().is_empty());
+    }
+
     let retry_unsub =
         shape.unsubscribe(chain, instrument_id, fixture.client_id, UnixNanos::from(3));
     fixture.adapter.execute_defi_unsubscribe(&retry_unsub);
