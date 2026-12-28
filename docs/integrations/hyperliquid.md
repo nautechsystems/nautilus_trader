@@ -2147,8 +2147,16 @@ reads the account's `historicalOrders` followed by `userFills` over REST.
 
 A reconnect reuses any pending recovery window. Otherwise, it opens a window 30 seconds before the venue
 time of the last delivered report, or before stream start if none has arrived. Recovery processes fills and
-each venue order's latest status oldest first through the stream-update path. New stream updates wait for
-recovery, so recovered events apply first.
+each venue order's latest status oldest first through the stream-update path.
+
+The stream keeps running during the first read. Updates for orders open at the reconnect wait for it,
+except fills on an order's current venue order, which apply as they arrive since an order only closes once
+its fills reach its full quantity. Those fills still wait when the order is a trigger order or bracket leg,
+has a modify pending, or already has an update waiting, since history can trigger, resize, or rebind it. A fill
+the client cannot identify, for lack of a CLOID, also waits if any tracked order was open, since a recovered or
+waiting cancel can identify it.
+If another reconnect happens first, held updates wait for the newest reconnect's read, which covers both gaps,
+and apply right after it is replayed. If that read fails, they wait for any earlier read still running.
 
 History can lag live state by several seconds and omit events just before reconnect. Five seconds after the
 first read, a follow-up history read covers the same window through the same path, applying missed events
@@ -2171,7 +2179,7 @@ reconciliation as external fill reports.
   the close before the replacement appears therefore cannot end an order the modify replaced.
 - If the venue does not confirm the subscriptions within 10 seconds, the client logs a warning
   and reads the history anyway.
-- If a history request fails, the client logs an error and resumes the stream. The recovery window
+- If a history request fails, the client logs an error. The recovery window
   stays pending until the follow-up history read for the latest reconnect succeeds. Later reconnects
   retry from the same window start, even when the stream delivers newer reports. Until recovery
   succeeds, in-flight checks and, when configured, open-order checks (`open_check_interval_secs`)

@@ -3725,27 +3725,28 @@ impl HyperliquidExecutionClient {
                 recovered_epoch: recovery_window.is_none().then_some(0),
                 ..CancelFallback::default()
             };
-            let mut recovered_reports = None;
-            let (follow_up_tx, mut follow_up_rx) =
-                tokio::sync::mpsc::unbounded_channel::<FollowUpHistory>();
+            let (history_tx, mut history_rx) =
+                tokio::sync::mpsc::unbounded_channel::<RecoveryHistory>();
+            let mut initial_recovery = InitialRecovery::default();
 
             if let Some(window) = recovery_window {
-                spawn_follow_up_history_read(
+                spawn_history_reads(
+                    None,
                     &http_client,
                     &dispatch_state,
                     &subscription_address,
                     window,
-                    follow_up_tx.clone(),
+                    history_tx.clone(),
                     &session_spawner,
                 );
             }
 
             loop {
                 let event = next_execution_event(
-                    &mut recovered_reports,
                     &mut recovery_window,
+                    &mut initial_recovery,
                     &mut cancel_fallback,
-                    &mut follow_up_rx,
+                    &mut history_rx,
                     &mut ws_client,
                     &http_client,
                     &dispatch_state,
@@ -3780,7 +3781,9 @@ impl HyperliquidExecutionClient {
                                 clock.get_time_ns(),
                             )
                             .inspect(|()| perp_state = state)
-                            .unwrap_or_else(|e| log::error!("Failed to update account state: {e:#}"));
+                            .unwrap_or_else(|e| {
+                                log::error!("Failed to update account state: {e:#}");
+                            });
                         }
                         NautilusWsMessage::SpotState(state) => {
                             emit_account_state(
@@ -3791,52 +3794,42 @@ impl HyperliquidExecutionClient {
                                 clock.get_time_ns(),
                             )
                             .inspect(|()| spot_state = state)
-                            .unwrap_or_else(|e| log::error!("Failed to update account state: {e:#}"));
+                            .unwrap_or_else(|e| {
+                                log::error!("Failed to update account state: {e:#}");
+                            });
                         }
                         NautilusWsMessage::Reconnected => {
                             log::info!("WebSocket reconnected");
 
                             let Some(epoch) = reconnect_epoch else {
-                                log::warn!("Ignoring reconnect notification without a transport epoch");
+                                log::warn!(
+                                    "Ignoring reconnect notification without a transport epoch"
+                                );
                                 continue;
                             };
 
-                            let ts_start = recovery_window
-                                .map_or(ts_last_report, |window| window.ts_start);
+                            let ts_start =
+                                recovery_window.map_or(ts_last_report, |window| window.ts_start);
                             let window = RecoveryWindow { ts_start, epoch };
 
                             recovery_window = Some(window);
                             cancel_fallback = CancelFallback::default();
 
-                            recovered_reports = fetch_reconnect_reports(
-                                &ws_client,
-                                &http_client,
-                                &dispatch_state,
-                                &subscription_address,
-                                window.ts_start,
-                            )
-                            .await
-                            .inspect(|reports| {
-                                log::info!(
-                                    "Recovered {} execution reports missed while disconnected",
-                                    reports.len(),
-                                );
-                            })
-                            .inspect_err(|e| {
-                                log::error!(
-                                    "Failed to recover execution reports missed while disconnected: {e:#}"
-                                );
-                            })
-                            .ok();
-
-                            spawn_follow_up_history_read(
+                            if spawn_history_reads(
+                                Some(ws_client.clone()),
                                 &http_client,
                                 &dispatch_state,
                                 &subscription_address,
                                 window,
-                                follow_up_tx.clone(),
+                                history_tx.clone(),
                                 &session_spawner,
-                            );
+                            ) {
+                                initial_recovery.start(
+                                    window,
+                                    &dispatch_state,
+                                    &staged_brackets.lock(),
+                                );
+                            }
                         }
                         NautilusWsMessage::Error(e) => {
                             log::warn!("WebSocket error: {e}");
@@ -4205,23 +4198,133 @@ impl CancelFallback {
     }
 }
 
+// The initial history read can bind legs that changed during the gap, so stream reports for
+// orders open at the reconnect wait for it in arrival order, except a fill on the bound leg with
+// no modify pending, which history cannot rebind.
+#[derive(Default)]
+struct InitialRecovery {
+    window: Option<RecoveryWindow>,
+    pending_reads: usize,
+    orders: AHashSet<ClientOrderId>,
+    held_orders: AHashSet<ClientOrderId>,
+    held: Vec<ExecutionReport>,
+    released: Option<Vec<ExecutionReport>>,
+    older_follow_up: Option<History>,
+}
+
+impl InitialRecovery {
+    // A newer reconnect keeps the earlier gap's orders, because its read covers that gap too
+    fn start(
+        &mut self,
+        window: RecoveryWindow,
+        dispatch_state: &WsDispatchState,
+        staged_brackets: &StagedBracketState,
+    ) {
+        self.window = Some(window);
+        self.pending_reads += 1;
+
+        for entry in &dispatch_state.order_contexts {
+            let id = *entry.key();
+            self.orders.insert(id);
+
+            // History can trigger these or activate and resize a bracket leg, so all their
+            // reports wait for it.
+            if !matches!(
+                entry.identity.order_type,
+                OrderType::Limit | OrderType::Market
+            ) || staged_brackets.is_leg(&id)
+            {
+                self.held_orders.insert(id);
+            }
+        }
+    }
+
+    fn hold(&mut self, reports: &mut Vec<ExecutionReport>, dispatch_state: &WsDispatchState) {
+        if self.window.is_none() || self.orders.is_empty() {
+            return;
+        }
+
+        let (held, live): (Vec<_>, Vec<_>) =
+            std::mem::take(reports).into_iter().partition(|report| {
+                let client_order_id = match report {
+                    ExecutionReport::Order(report) => report.client_order_id,
+                    ExecutionReport::Fill(fill) => {
+                        match fill.client_order_id.or_else(|| {
+                            dispatch_state.pending_cancel_client_order_id(fill.venue_order_id)
+                        }) {
+                            // Only a cancel still in history or held here can match a fill
+                            // without a cloid to its order
+                            None => return true,
+                            resolved => resolved,
+                        }
+                    }
+                };
+
+                let Some(id) = client_order_id.filter(|id| self.orders.contains(id)) else {
+                    return false;
+                };
+
+                if let ExecutionReport::Fill(fill) = report
+                    && !self.held_orders.contains(&id)
+                    && dispatch_state.cached_venue_order_id(&id) == Some(fill.venue_order_id)
+                    && !dispatch_state.has_pending_modify(&id)
+                {
+                    return false;
+                }
+
+                self.held_orders.insert(id);
+                true
+            });
+
+        self.held.extend(held);
+        *reports = live;
+    }
+
+    fn superseded(&self, window: RecoveryWindow) -> bool {
+        self.window.is_some_and(|newest| newest != window)
+    }
+
+    // The newest reconnect's read covers every gap. If it fails, an older read still running can
+    // bind the legs of its own gap, so the reports wait for that one too. Returns an older
+    // follow-up to replay when no read replaced it.
+    fn settle(
+        &mut self,
+        window: RecoveryWindow,
+        phase: HistoryPhase,
+        replayed: bool,
+    ) -> Option<History> {
+        if phase == HistoryPhase::Initial {
+            self.pending_reads -= 1;
+        }
+
+        let covered = replayed && self.window == Some(window);
+        if self.window.is_none() || (!covered && self.pending_reads > 0) {
+            return None;
+        }
+
+        self.window = None;
+        self.orders.clear();
+        self.held_orders.clear();
+
+        if !self.held.is_empty() {
+            self.released = Some(std::mem::take(&mut self.held));
+        }
+
+        self.older_follow_up.take().filter(|_| !replayed)
+    }
+}
+
 async fn next_execution_event(
-    recovered_reports: &mut Option<Vec<ExecutionReport>>,
     recovery_window: &mut Option<RecoveryWindow>,
+    initial_recovery: &mut InitialRecovery,
     fallback: &mut CancelFallback,
-    follow_up_rx: &mut tokio::sync::mpsc::UnboundedReceiver<FollowUpHistory>,
+    history_rx: &mut tokio::sync::mpsc::UnboundedReceiver<RecoveryHistory>,
     ws_client: &mut HyperliquidWebSocketClient,
     http_client: &HyperliquidHttpClient,
     dispatch_state: &WsDispatchState,
 ) -> Option<(NautilusWsMessage, Option<u64>)> {
-    // Recovered reports take the live path ahead of the messages queued behind the
-    // reconnect, so dispatch sees events in venue order.
-    if let Some(reports) = recovered_reports.take() {
-        return Some((NautilusWsMessage::ExecutionReports(reports), None));
-    }
-
-    // Released and overdue terminal reports take the same path, so bracket siblings react to them.
-    // Follow-up history is built here, against the dispatch state it replays into
+    // Released and overdue terminal reports take the same path, so bracket siblings react to them,
+    // and history is built here, against the dispatch state it replays into.
     let can_release_overdue = fallback
         .recovered_epoch
         .is_some_and(|epoch| ws_client.active_connection_epoch() == Some(epoch));
@@ -4230,16 +4333,33 @@ async fn next_execution_event(
         fallback.queued_at_deadline = None;
     }
 
-    let mut from_stream = false;
+    // The venue can close the stream before the read that held reports wait for completes
+    let recovering = initial_recovery.window.is_some();
+
+    // Held reports follow the history batch that released them, ahead of newer stream events
+    let mut from_history = false;
     let mut event = tokio::select! {
         biased;
+        Some(reports) = std::future::ready(initial_recovery.released.take()) => {
+            Some((NautilusWsMessage::ExecutionReports(reports), None))
+        }
         released = dispatch_state.recv_released_cancels() => {
             let reports = released.into_iter().map(ExecutionReport::Order).collect();
             Some((NautilusWsMessage::ExecutionReports(reports), None))
         }
-        Some((history, window)) = follow_up_rx.recv() => {
+        Some((history, window, phase)) = history_rx.recv() => {
+            // The newer read covers this window too, and replaying an older snapshot ahead of it
+            // could close an order on a leg the newer one shows replaced
+            if phase == HistoryPhase::FollowUp && initial_recovery.superseded(window) {
+                if let Ok(history) = history {
+                    initial_recovery.older_follow_up = Some(history);
+                }
+                return Some((NautilusWsMessage::ExecutionReports(Vec::new()), None));
+            }
+
+            from_history = true;
             let history_complete = matches!(&history, Ok((Ok(_), _)));
-            let reports = history.and_then(|(orders, mut fills)| {
+            let build_reports = |(orders, mut fills): History| {
                 let orders = orders.unwrap_or_else(|e| {
                     log::warn!("Recovering parked fills without order history: {e:#}");
                     fills.retain(|fill| {
@@ -4257,19 +4377,36 @@ async fn next_execution_event(
                     http_client,
                     dispatch_state,
                 )
-            })
-            .inspect(|reports| {
-                log::info!(
+            };
+            let mut reports = history.and_then(&build_reports).inspect(|reports| match phase {
+                HistoryPhase::Initial => log::info!(
+                    "Recovered {} execution reports missed while disconnected",
+                    reports.len(),
+                ),
+                HistoryPhase::FollowUp => log::info!(
                     "Recovered {} execution reports in the follow-up history read",
                     reports.len(),
-                );
+                ),
             })
-            .inspect_err(|e| log::error!("Failed the follow-up history read: {e:#}"));
+            .inspect_err(|e| match phase {
+                HistoryPhase::Initial => log::error!(
+                    "Failed to recover execution reports missed while disconnected: {e:#}"
+                ),
+                HistoryPhase::FollowUp => {
+                    log::error!("Failed the follow-up history read: {e:#}");
+                }
+            });
+
+            let replayed = history_complete && reports.is_ok();
+
+            if let Some(older) = initial_recovery.settle(window, phase, replayed) {
+                reports = build_reports(older);
+            }
 
             // An older read cannot settle a gap reopened by a newer reconnect
-            if *recovery_window == Some(window) {
+            if phase == HistoryPhase::FollowUp && *recovery_window == Some(window) {
                 fallback.recovered_epoch = Some(window.epoch);
-                if history_complete && reports.is_ok() {
+                if replayed {
                     *recovery_window = None;
                 }
             }
@@ -4292,15 +4429,20 @@ async fn next_execution_event(
                 }
                 Some((NautilusWsMessage::ExecutionReports(reports), None))
             } else {
-                from_stream = true;
                 ws_client.next_event_with_reconnect_epoch().await
             }
         }
-        event = ws_client.next_event_with_reconnect_epoch() => {
-            from_stream = true;
-            event
-        }
+        event = async {
+            match ws_client.next_event_with_reconnect_epoch().await {
+                None if recovering => std::future::pending().await,
+                event => event,
+            }
+        } => event,
     };
+
+    if !from_history && let Some((NautilusWsMessage::ExecutionReports(reports), _)) = &mut event {
+        initial_recovery.hold(reports, dispatch_state);
+    }
 
     // A recovered fill can also arrive on the resumed stream, and bracket sibling handling
     // counts a fill before dispatch drops its duplicate.
@@ -4308,7 +4450,7 @@ async fn next_execution_event(
         reports.retain(|report| match report {
             ExecutionReport::Fill(fill) => !dispatch_state.trade_emitted(&fill.trade_id),
             ExecutionReport::Order(order) => {
-                if from_stream
+                if !from_history
                     && order.order_status == OrderStatus::Accepted
                     && order.trigger_price.is_none()
                 {
@@ -4330,33 +4472,6 @@ fn ts_venue(report: &ExecutionReport) -> UnixNanos {
     }
 }
 
-async fn fetch_reconnect_reports(
-    ws_client: &HyperliquidWebSocketClient,
-    http_client: &HyperliquidHttpClient,
-    dispatch_state: &WsDispatchState,
-    account_address: &str,
-    ts_last_report: UnixNanos,
-) -> anyhow::Result<Vec<ExecutionReport>> {
-    // History read before the venue resumes both streams could miss an event in between
-    if let Err(e) = ws_client
-        .wait_for_subscriptions_confirmed(RECONNECT_SUBSCRIPTION_TIMEOUT)
-        .await
-    {
-        log::warn!("{e}; recovering missed execution reports regardless");
-    }
-
-    let (orders, fills) = read_history(http_client, account_address, None).await?;
-
-    reconnect_reports_from_history(
-        fills,
-        orders?,
-        ts_last_report.saturating_sub(RECONNECT_RECOVERY_MARGIN),
-        ws_client,
-        http_client,
-        dispatch_state,
-    )
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RecoveryWindow {
     ts_start: UnixNanos,
@@ -4368,30 +4483,68 @@ type History = (
     HyperliquidFills,
 );
 
-// Raw history a follow-up read fetched, or its failure, with the recovery window it can settle
-type FollowUpHistory = (anyhow::Result<History>, RecoveryWindow);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HistoryPhase {
+    Initial,
+    FollowUp,
+}
 
-// The stream loop builds and replays the reports, so a slow read never holds back stream updates
-fn spawn_follow_up_history_read(
+// Raw history a read fetched, or its failure, with the recovery window it can settle
+type RecoveryHistory = (anyhow::Result<History>, RecoveryWindow, HistoryPhase);
+
+// The stream loop builds and replays the reports while history is fetched in the background. Only a
+// reconnect reads history first, since pending cancels at startup need the follow-up.
+fn spawn_history_reads(
+    ws_client: Option<HyperliquidWebSocketClient>,
     http_client: &HyperliquidHttpClient,
     dispatch_state: &Arc<WsDispatchState>,
     account_address: &str,
     window: RecoveryWindow,
-    sender: tokio::sync::mpsc::UnboundedSender<FollowUpHistory>,
+    sender: tokio::sync::mpsc::UnboundedSender<RecoveryHistory>,
     task_spawner: &TaskSpawner,
-) {
+) -> bool {
     let http_client = http_client.clone();
     let dispatch_state = Arc::clone(dispatch_state);
     let account_address = account_address.to_string();
 
-    if let Err(e) = task_spawner.spawn(async move {
-        tokio::time::sleep(RECONNECT_FOLLOW_UP_DELAY).await;
+    let spawned = task_spawner.spawn(async move {
+        if let Some(ws_client) = ws_client {
+            // History read before the venue resumes both streams could miss an event in between
+            if let Err(e) = ws_client
+                .wait_for_subscriptions_confirmed(RECONNECT_SUBSCRIPTION_TIMEOUT)
+                .await
+            {
+                log::warn!("{e}; recovering missed execution reports regardless");
+            }
+
+            let history = read_history(&http_client, &account_address, None).await;
+
+            if sender
+                .send((history, window, HistoryPhase::Initial))
+                .is_err()
+            {
+                return;
+            }
+        }
+
+        // The stream loop drops the receiver when it ends, so shutdown need not wait out the delay
+        if tokio::time::timeout(RECONNECT_FOLLOW_UP_DELAY, sender.closed())
+            .await
+            .is_ok()
+        {
+            return;
+        }
+
         // A failure reports too, so pending cancels stop waiting for this read
         let history = read_history(&http_client, &account_address, Some(&dispatch_state)).await;
-        let _ = sender.send((history, window));
-    }) {
-        log::warn!("Skipping Hyperliquid follow-up history read after shutdown began: {e}");
+        let _ = sender.send((history, window, HistoryPhase::FollowUp));
+    });
+
+    if let Err(e) = &spawned {
+        log::warn!("Skipping Hyperliquid recovery history reads after shutdown began: {e}");
     }
+
+    spawned.is_ok()
 }
 
 // Orders first: a fill precedes its order's terminal status, so the later fill read holds
@@ -4731,6 +4884,11 @@ impl StagedBracketState {
         let sibling_id = self.active_siblings.remove(client_order_id)?;
         self.active_siblings.remove(&sibling_id);
         self.active_children.remove(&sibling_id)
+    }
+
+    fn is_leg(&self, client_order_id: &ClientOrderId) -> bool {
+        self.children_by_parent.contains_key(client_order_id)
+            || self.active_children.contains_key(client_order_id)
     }
 
     fn active_sibling(&self, client_order_id: &ClientOrderId) -> Option<StagedBracketChild> {
@@ -6372,14 +6530,14 @@ mod tests {
 
     use super::{
         CancelEntry, ExecutionClient, ExecutionClientCore, ExecutionReport, FifoCache,
-        HyperliquidExecutionClient, HyperliquidExecutionClientConfig, HyperliquidHttpClient,
-        HyperliquidWebSocketClient, INSTRUMENT_REFRESH_INTERVAL, PostRejectionRoute,
-        StagedBracketChild, StagedBracketState, WsDispatchState, attach_known_client_order_id,
-        build_ouo_resize_request, can_fast_cancel_order, classify_post_failure,
-        determine_order_list_grouping, handle_execution_report, reconnect_reports_from_history,
-        register_order_context_into, resolve_order_legs, run_scheduled_cancel_refresh,
-        split_fast_cancel_requests, ts_venue, validate_order_for_hyperliquid,
-        validate_query_order_fills,
+        HistoryPhase, HyperliquidExecutionClient, HyperliquidExecutionClientConfig,
+        HyperliquidHttpClient, HyperliquidWebSocketClient, INSTRUMENT_REFRESH_INTERVAL,
+        PostRejectionRoute, StagedBracketChild, StagedBracketState, WsDispatchState,
+        attach_known_client_order_id, build_ouo_resize_request, can_fast_cancel_order,
+        classify_post_failure, determine_order_list_grouping, handle_execution_report,
+        reconnect_reports_from_history, register_order_context_into, resolve_order_legs,
+        run_scheduled_cancel_refresh, split_fast_cancel_requests, ts_venue,
+        validate_order_for_hyperliquid, validate_query_order_fills,
     };
     use crate::{
         common::{
@@ -11072,14 +11230,13 @@ mod tests {
         let active_epoch = ws_client.active_connection_epoch();
         let http_client =
             HyperliquidHttpClient::new(HyperliquidEnvironment::Testnet, 1, None).unwrap();
-        let (follow_up_tx, mut follow_up_rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut recovered_reports = None;
+        let (history_tx, mut history_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut recovery_window = None;
         let overdue_before_notification = super::next_execution_event(
-            &mut recovered_reports,
             &mut recovery_window,
+            &mut super::InitialRecovery::default(),
             &mut cancel_fallback,
-            &mut follow_up_rx,
+            &mut history_rx,
             &mut ws_client,
             &http_client,
             &state,
@@ -11103,9 +11260,250 @@ mod tests {
             state.take_overdue_cancels(tokio::time::Instant::now()),
             vec![canceled]
         );
-        drop(follow_up_tx);
+        drop(history_tx);
         ws_client.disconnect().await.unwrap();
         server.abort();
+    }
+
+    fn report_keys(reports: &[ExecutionReport]) -> Vec<String> {
+        reports
+            .iter()
+            .map(|report| match report {
+                ExecutionReport::Order(report) => format!("order {}", report.venue_order_id),
+                ExecutionReport::Fill(report) => format!("fill {}", report.trade_id),
+            })
+            .collect()
+    }
+
+    #[rstest]
+    #[case::not_open_at_reconnect(false, Some("100"), true, "101", &["fill T-1", "order 101"])]
+    #[case::unbound(true, None, false, "100", &[])]
+    #[case::bound_leg(true, Some("100"), false, "100", &["fill T-1"])]
+    #[case::other_leg(true, Some("100"), false, "101", &[])]
+    #[case::pending_modify(true, Some("100"), true, "100", &[])]
+    fn test_initial_recovery_holds_reports_history_can_rebind(
+        #[case] open_at_reconnect: bool,
+        #[case] bound_leg: Option<&str>,
+        #[case] pending_modify: bool,
+        #[case] report_leg: &str,
+        #[case] live: &[&str],
+    ) {
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-INITIAL");
+        let window = super::RecoveryWindow {
+            ts_start: UnixNanos::default(),
+            epoch: 1,
+        };
+        let mut recovery = super::InitialRecovery::default();
+
+        if open_at_reconnect {
+            state.register_context(test_context(cid));
+        }
+        recovery.start(window, &state, &StagedBracketState::default());
+        // An order placed after the reconnect has no gap for history to fill
+        state.register_context(test_context(cid));
+
+        if let Some(leg) = bound_leg {
+            state.record_venue_order_id(cid, VenueOrderId::new(leg));
+        }
+
+        if pending_modify {
+            state.mark_pending_modify(cid, VenueOrderId::new("100"), Quantity::from("0.0002"));
+        }
+        let mut reports = vec![
+            ExecutionReport::Fill(make_fill_report(Some(cid.as_str()), report_leg, "T-1")),
+            ExecutionReport::Order(make_status_report(
+                Some(cid.as_str()),
+                report_leg,
+                OrderStatus::Canceled,
+            )),
+        ];
+        let mut held = report_keys(&reports);
+        held.retain(|key| !live.contains(&key.as_str()));
+
+        recovery.hold(&mut reports, &state);
+        recovery.settle(window, HistoryPhase::Initial, true);
+
+        assert_eq!(report_keys(&reports), live);
+        assert_eq!(
+            recovery
+                .released
+                .take()
+                .map(|reports| report_keys(&reports)),
+            (!held.is_empty()).then_some(held)
+        );
+    }
+
+    #[rstest]
+    fn test_initial_recovery_keeps_order_reports_in_sequence_until_newest_read() {
+        let state = WsDispatchState::new();
+        let held_cid = ClientOrderId::new("O-HELD");
+        let live_cid = ClientOrderId::new("O-LIVE");
+        state.register_context(test_context(held_cid));
+        state.register_context(test_context(live_cid));
+        state.record_venue_order_id(held_cid, VenueOrderId::new("100"));
+        state.record_venue_order_id(live_cid, VenueOrderId::new("200"));
+        let first = super::RecoveryWindow {
+            ts_start: UnixNanos::default(),
+            epoch: 1,
+        };
+        let second = super::RecoveryWindow { epoch: 2, ..first };
+        let mut recovery = super::InitialRecovery::default();
+        recovery.start(first, &state, &StagedBracketState::default());
+
+        // A bound-leg fill behind a held report of the same order keeps its place
+        let mut reports = vec![
+            ExecutionReport::Order(make_status_report(
+                Some(held_cid.as_str()),
+                "101",
+                OrderStatus::Accepted,
+            )),
+            ExecutionReport::Fill(make_fill_report(Some(held_cid.as_str()), "100", "T-1")),
+            ExecutionReport::Fill(make_fill_report(Some(live_cid.as_str()), "200", "T-2")),
+            ExecutionReport::Order(make_status_report(None, "300", OrderStatus::Canceled)),
+        ];
+        recovery.hold(&mut reports, &state);
+        assert_eq!(report_keys(&reports), ["fill T-2", "order 300"]);
+
+        // The first read does not cover the second gap, so it releases nothing
+        recovery.start(second, &state, &StagedBracketState::default());
+        recovery.settle(first, HistoryPhase::Initial, true);
+        assert!(recovery.released.is_none());
+
+        let mut reports = vec![ExecutionReport::Fill(make_fill_report(
+            Some(held_cid.as_str()),
+            "100",
+            "T-3",
+        ))];
+        recovery.hold(&mut reports, &state);
+        assert!(reports.is_empty());
+
+        recovery.settle(second, HistoryPhase::Initial, true);
+        assert_eq!(
+            report_keys(&recovery.released.take().unwrap()),
+            ["order 101", "fill T-1", "fill T-3"]
+        );
+
+        let mut reports = vec![ExecutionReport::Order(make_status_report(
+            Some(held_cid.as_str()),
+            "102",
+            OrderStatus::Accepted,
+        ))];
+        recovery.hold(&mut reports, &state);
+        assert_eq!(report_keys(&reports), ["order 102"]);
+    }
+
+    #[rstest]
+    #[case::trigger_order(OrderType::StopLimit, false)]
+    #[case::bracket_leg(OrderType::Limit, true)]
+    fn test_initial_recovery_holds_bound_leg_fills_of_orders_history_can_trigger_or_resize(
+        #[case] order_type: OrderType,
+        #[case] bracket_leg: bool,
+    ) {
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-TP");
+        let mut context = test_context(cid);
+        context.identity.order_type = order_type;
+        state.register_context(context);
+        state.record_venue_order_id(cid, VenueOrderId::new("100"));
+        let mut brackets = StagedBracketState::default();
+        if bracket_leg {
+            brackets.restore_active(&[staged_child("O-TP", "O-SL")]);
+        }
+        let window = super::RecoveryWindow {
+            ts_start: UnixNanos::default(),
+            epoch: 1,
+        };
+        let mut recovery = super::InitialRecovery::default();
+        recovery.start(window, &state, &brackets);
+
+        let mut reports = vec![ExecutionReport::Fill(make_fill_report(
+            Some(cid.as_str()),
+            "100",
+            "T-1",
+        ))];
+        recovery.hold(&mut reports, &state);
+        recovery.settle(window, HistoryPhase::Initial, true);
+
+        assert!(reports.is_empty());
+        assert_eq!(
+            report_keys(&recovery.released.take().unwrap()),
+            ["fill T-1"]
+        );
+    }
+
+    #[rstest]
+    #[case::held_cancel(Some("100"), true, &["order 100", "fill T-1"])]
+    #[case::cancel_in_history(Some("100"), false, &["fill T-1"])]
+    #[case::unbound(None, false, &["fill T-1"])]
+    fn test_initial_recovery_holds_fill_without_cloid_behind_its_cancel(
+        #[case] bound_leg: Option<&str>,
+        #[case] cancel_streamed: bool,
+        #[case] expected: &[&str],
+    ) {
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-PARTIAL");
+        state.register_context(test_context(cid));
+
+        if let Some(leg) = bound_leg {
+            state.record_venue_order_id(cid, VenueOrderId::new(leg));
+        }
+        let window = super::RecoveryWindow {
+            ts_start: UnixNanos::default(),
+            epoch: 1,
+        };
+        let mut recovery = super::InitialRecovery::default();
+        recovery.start(window, &state, &StagedBracketState::default());
+
+        // Dispatch matches the fill through the parked cancel, so it cannot overtake the cancel
+        let mut canceled = make_status_report(Some(cid.as_str()), "100", OrderStatus::Canceled);
+        canceled.filled_qty = Quantity::from("0.00004");
+        let mut reports = vec![ExecutionReport::Fill(make_fill_report(None, "100", "T-1"))];
+        if cancel_streamed {
+            reports.insert(0, ExecutionReport::Order(canceled));
+        }
+        recovery.hold(&mut reports, &state);
+        recovery.settle(window, HistoryPhase::Initial, true);
+
+        assert!(reports.is_empty());
+        assert_eq!(report_keys(&recovery.released.take().unwrap()), expected);
+    }
+
+    #[rstest]
+    #[case::older_read_replayed(1, HistoryPhase::Initial, true)]
+    #[case::older_read_failed(1, HistoryPhase::Initial, false)]
+    #[case::newest_follow_up_replayed(2, HistoryPhase::FollowUp, true)]
+    fn test_initial_recovery_waits_for_older_read_when_newest_fails(
+        #[case] epoch: u64,
+        #[case] phase: HistoryPhase,
+        #[case] replayed: bool,
+    ) {
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-OVERLAP");
+        state.register_context(test_context(cid));
+        let [first, second] = [1, 2].map(|epoch| super::RecoveryWindow {
+            ts_start: UnixNanos::default(),
+            epoch,
+        });
+        let mut recovery = super::InitialRecovery::default();
+        recovery.start(first, &state, &StagedBracketState::default());
+        recovery.start(second, &state, &StagedBracketState::default());
+        let mut reports = vec![ExecutionReport::Order(make_status_report(
+            Some(cid.as_str()),
+            "100",
+            OrderStatus::Canceled,
+        ))];
+        recovery.hold(&mut reports, &state);
+
+        // The older read can still bind the replacement that makes this cancel stale
+        recovery.settle(second, HistoryPhase::Initial, false);
+        assert!(recovery.released.is_none());
+
+        recovery.settle(super::RecoveryWindow { epoch, ..first }, phase, replayed);
+        assert_eq!(
+            report_keys(&recovery.released.take().unwrap()),
+            ["order 100"]
+        );
     }
 
     #[rstest]
