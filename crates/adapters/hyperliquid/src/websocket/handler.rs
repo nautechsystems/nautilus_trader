@@ -16,7 +16,7 @@
 //! WebSocket message handler for Hyperliquid.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry},
+    collections::{BTreeMap, VecDeque, btree_map::Entry},
     future::Future,
     sync::{
         Arc,
@@ -54,9 +54,10 @@ use super::{
     error::HyperliquidWsError,
     l2::CompactBook,
     messages::{
-        CandleData, ExecutionReport, HyperliquidWsMessage, HyperliquidWsRequest, NautilusWsMessage,
-        PostRequest, SubscriptionRequest, WsActiveAssetCtxData, WsAllDexsAssetCtxsData,
-        WsCompactBookData, WsMessageHeader, WsUserEventData,
+        AllMidsData, CandleData, ExecutionReport, HyperliquidWsMessage, HyperliquidWsRequest,
+        NautilusWsMessage, PostRequest, SubscriptionRequest, WsActiveAssetCtxData,
+        WsAllDexsAssetCtxsData, WsCompactBookData, WsMessageHeader, WsUserEventData,
+        decode_ws_message_with_dex,
     },
     parse::{
         parse_order_update, parse_ws_asset_context, parse_ws_candle, parse_ws_fill_report,
@@ -192,21 +193,9 @@ impl AssetContextCaches {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct AllMidsDataTypeCache {
-    dexes: BTreeSet<Option<String>>,
-    projected: Vec<DataType>,
-}
-
-impl Default for AllMidsDataTypeCache {
-    fn default() -> Self {
-        let mut cache = Self {
-            dexes: BTreeSet::new(),
-            projected: Vec::new(),
-        };
-        cache.rebuild();
-        cache
-    }
+    data_types: AHashMap<String, DataType>,
 }
 
 impl AllMidsDataTypeCache {
@@ -214,35 +203,29 @@ impl AllMidsDataTypeCache {
         let SubscriptionRequest::AllMids { dex } = subscription else {
             return;
         };
-        let changed = if subscribed {
-            self.dexes.insert(dex.clone())
+
+        let selector = dex.as_deref().unwrap_or_default();
+
+        if subscribed {
+            // Replay uses the canonical default key, so retain the active request's metadata
+            self.data_types
+                .entry(selector.to_owned())
+                .or_insert_with(|| {
+                    let metadata = dex.as_ref().map(|dex| {
+                        Params::new(
+                            [("dex".to_owned(), serde_json::Value::String(dex.clone()))].into(),
+                        )
+                    });
+
+                    DataType::new("HyperliquidAllMids", metadata, None)
+                });
         } else {
-            self.dexes.remove(dex)
-        };
-
-        if changed {
-            self.rebuild();
+            self.data_types.remove(selector);
         }
     }
 
-    fn as_slice(&self) -> &[DataType] {
-        &self.projected
-    }
-
-    fn rebuild(&mut self) {
-        self.projected.clear();
-        if self.dexes.is_empty() {
-            self.projected
-                .push(DataType::new("HyperliquidAllMids", None, None));
-            return;
-        }
-
-        self.projected.extend(self.dexes.iter().map(|dex| {
-            let metadata = dex.as_ref().map(|dex| {
-                Params::new([("dex".to_owned(), serde_json::Value::String(dex.clone()))].into())
-            });
-            DataType::new("HyperliquidAllMids", metadata, None)
-        }));
+    fn get(&self, dex: &str) -> Option<&DataType> {
+        self.data_types.get(dex)
     }
 }
 
@@ -631,8 +614,8 @@ impl FeedHandler {
                                 payload_bytes: text.len(),
                             };
 
-                            match super::messages::decode_ws_message(&text) {
-                                Ok(msg) => {
+                            match decode_ws_message_with_dex(&text) {
+                                Ok((msg, all_mids_dex)) => {
                                     if let HyperliquidWsMessage::Post { data } = msg {
                                         self.post_router.complete(data).await;
                                         continue;
@@ -697,7 +680,8 @@ impl FeedHandler {
                                         &mut self.processed_public_trade_ids,
                                         &mut self.asset_context_caches,
                                         &self.all_dex_asset_ctxs_instrument_ids,
-                                        self.all_mids_data_types.as_slice(),
+                                        all_mids_dex.as_deref(),
+                                        &self.all_mids_data_types,
                                     );
 
                                     if !nautilus_msgs.is_empty() {
@@ -1039,6 +1023,7 @@ impl FeedHandler {
                 log::error!("Cannot subscribe to {key}: {e}");
                 self.subscriptions.mark_unsubscribe(&key);
                 self.subscriptions.confirm_unsubscribe(&key);
+                self.all_mids_data_types.apply(&subscription, false);
                 continue;
             }
 
@@ -1211,7 +1196,8 @@ impl FeedHandler {
         processed_public_trade_ids: &mut PublicTradeReplayCache,
         asset_context_caches: &mut AssetContextCaches,
         all_dex_asset_ctxs_instrument_ids: &AHashMap<Ustr, Vec<Option<InstrumentId>>>,
-        all_mids_data_types: &[DataType],
+        all_mids_dex: Option<&str>,
+        all_mids_data_types: &AllMidsDataTypeCache,
     ) -> Vec<NautilusWsMessage> {
         let mut result = Vec::new();
 
@@ -1305,39 +1291,10 @@ impl FeedHandler {
                 ));
             }
             HyperliquidWsMessage::AllMids { data } => {
-                let mut mids = std::collections::HashMap::with_capacity(
-                    data.mids.len().min(instruments.len()),
-                );
-
-                for (coin, mid_str) in &data.mids {
-                    if let Some(instrument) = instruments.get(coin) {
-                        match mid_str.parse::<Price>() {
-                            Ok(price) => {
-                                mids.insert(instrument.id(), price);
-                            }
-                            Err(e) => {
-                                log::warn!("Failed to parse mid price for {coin}: {e}");
-                            }
-                        }
-                    } else {
-                        log::debug!("No instrument found for coin: {coin}");
-                    }
-                }
-
-                if !mids.is_empty() {
-                    // Take instead of clone on the last subscriber
-                    let last_idx = all_mids_data_types.len().saturating_sub(1);
-                    for (i, data_type) in all_mids_data_types.iter().enumerate() {
-                        let mids_for_this = if i == last_idx {
-                            std::mem::take(&mut mids)
-                        } else {
-                            mids.clone()
-                        };
-                        let all_mids = HyperliquidAllMids::new(mids_for_this, ts_init, ts_init);
-                        result.push(NautilusWsMessage::CustomData(Data::Custom(
-                            CustomData::new(Arc::new(all_mids), data_type.clone()),
-                        )));
-                    }
+                if let Some(data_type) = all_mids_dex.and_then(|dex| all_mids_data_types.get(dex))
+                    && let Some(msg) = Self::handle_all_mids(data, data_type, instruments, ts_init)
+                {
+                    result.push(msg);
                 }
             }
             HyperliquidWsMessage::AllDexsAssetCtxs { data } => {
@@ -1731,6 +1688,39 @@ impl FeedHandler {
         }
 
         result
+    }
+
+    fn handle_all_mids(
+        data: AllMidsData,
+        data_type: &DataType,
+        instruments: &AHashMap<Ustr, InstrumentAny>,
+        ts_init: UnixNanos,
+    ) -> Option<NautilusWsMessage> {
+        let mut mids =
+            std::collections::HashMap::with_capacity(data.mids.len().min(instruments.len()));
+
+        for (coin, mid_str) in data.mids {
+            let Some(instrument) = instruments.get(&coin) else {
+                log::debug!("No instrument found for coin: {coin}");
+                continue;
+            };
+
+            match mid_str.parse::<Price>() {
+                Ok(price) => {
+                    mids.insert(instrument.id(), price);
+                }
+                Err(e) => log::warn!("Failed to parse mid price for {coin}: {e}"),
+            }
+        }
+
+        if mids.is_empty() {
+            return None;
+        }
+
+        let all_mids = HyperliquidAllMids::new(mids, ts_init, ts_init);
+        Some(NautilusWsMessage::CustomData(Data::Custom(
+            CustomData::new(Arc::new(all_mids), data_type.clone()),
+        )))
     }
 
     fn handle_all_dexs_asset_ctxs(
@@ -2290,7 +2280,7 @@ fn subscription_response_key(
 pub(super) fn subscription_to_key(sub: &SubscriptionRequest) -> String {
     match sub {
         SubscriptionRequest::AllMids { dex } => {
-            if let Some(dex_name) = dex {
+            if let Some(dex_name) = dex.as_deref().filter(|dex| !dex.is_empty()) {
                 format!("{}:{dex_name}", HyperliquidWsChannel::AllMids.as_str())
             } else {
                 HyperliquidWsChannel::AllMids.as_str().to_string()
@@ -2767,43 +2757,30 @@ pub(crate) mod tests {
     }
 
     #[rstest]
-    fn all_mids_cache_projects_subscriptions_without_scanning_every_websocket_message() {
+    fn all_mids_cache_routes_only_active_selectors() {
         let mut cache = AllMidsDataTypeCache::default();
+        let default = SubscriptionRequest::AllMids { dex: None };
 
-        assert_eq!(cache.as_slice().len(), 1);
-        assert!(cache.as_slice()[0].metadata().is_none());
+        let builder = SubscriptionRequest::AllMids {
+            dex: Some("xyz".to_owned()),
+        };
 
-        cache.apply(
-            &SubscriptionRequest::AllMids {
-                dex: Some("xyz".to_owned()),
-            },
-            true,
-        );
-        assert_eq!(cache.as_slice().len(), 1);
+        assert!(cache.get("").is_none());
+        cache.apply(&builder, true);
+        assert!(cache.get("").is_none());
+        assert!(cache.get("flx").is_none());
         assert_eq!(
-            cache.as_slice()[0]
-                .metadata()
-                .and_then(|metadata| metadata.get_str("dex")),
+            cache.get("xyz").unwrap().metadata().unwrap().get_str("dex"),
             Some("xyz"),
         );
 
-        cache.apply(&SubscriptionRequest::AllMids { dex: None }, true);
-        assert_eq!(cache.as_slice().len(), 2);
+        cache.apply(&default, true);
+        cache.apply(&builder, false);
+        assert!(cache.get("xyz").is_none());
+        assert!(cache.get("").unwrap().metadata().is_none());
 
-        cache.apply(
-            &SubscriptionRequest::AllMids {
-                dex: Some("xyz".to_owned()),
-            },
-            false,
-        );
-        assert_eq!(cache.as_slice().len(), 1);
-        assert_eq!(cache.as_slice()[0].type_name(), "HyperliquidAllMids");
-        assert!(cache.as_slice()[0].metadata().is_none());
-
-        cache.apply(&SubscriptionRequest::AllMids { dex: None }, false);
-        assert_eq!(cache.as_slice().len(), 1);
-        assert_eq!(cache.as_slice()[0].type_name(), "HyperliquidAllMids");
-        assert!(cache.as_slice()[0].metadata().is_none());
+        cache.apply(&default, false);
+        assert!(cache.get("").is_none());
     }
 
     fn btc_perp() -> InstrumentAny {
@@ -4665,9 +4642,17 @@ pub(crate) mod tests {
             let text = case["text"].as_str().unwrap();
             let e = super::super::messages::decode_ws_message(text).unwrap_err();
             let channel = case["channel"].as_str().unwrap();
+
+            // Direct allMids decoding reports the missing data field at the end of the envelope
+            let (line, column) = if channel == "allMids" {
+                (1, text.len())
+            } else {
+                (e.line(), e.column())
+            };
+
             expected.push(format!(
-                "Error parsing WebSocket message: channel={channel}, client_id=937, payload_bytes={}, category={:?}, line={}, column={}",
-                text.len(), e.classify(), e.line(), e.column(),
+                "Error parsing WebSocket message: channel={channel}, client_id=937, payload_bytes={}, category={:?}, line={line}, column={column}",
+                text.len(), e.classify(),
             ));
             raw_tx
                 .send((0, Message::Text(text.to_owned().into())))

@@ -999,7 +999,7 @@ With either feed, book deltas and depth snapshots for the same instrument share 
 The adapter exposes these custom data types:
 
 - `HyperliquidAllMids` from the WebSocket `allMids` feed. Each update carries
-  all currently reported mid prices in one payload.
+  the mid prices for loaded instruments on the selected feed.
 - `HyperliquidAllDexsAssetCtxs` from the WebSocket `allDexsAssetCtxs` feed.
   Each update carries normalized per-instrument asset-context entries across
   the default perp dex and HIP-3 builder dexes.
@@ -1026,9 +1026,11 @@ unavailable through the adapter. See the [Hyperliquid WebSocket subscriptions][h
 | `ts_event` | `int`                       | UNIX timestamp in nanoseconds when the update occurred. Mirrors `ts_init`. |
 | `ts_init`  | `int`                       | UNIX timestamp in nanoseconds when the object was built.                   |
 
-Subscribe from an actor or strategy with `DataType(HyperliquidAllMids.__name__)`, which covers
-the default perp dex. To follow a HIP-3 builder dex instead, pass its venue identifier in
-`metadata["dex"]`:
+- **Default feed** uses a `DataType` with no metadata and covers the default perp dex, spot, and outcomes.
+- **Builder feed** uses `metadata["dex"]` with a HIP-3 builder dex identifier from `perpDexs`.
+
+You can subscribe to the default feed and multiple builder feeds on the same client.
+Each update goes to the `DataType` for its feed.
 
 ```python
 from nautilus_trader.adapters.hyperliquid import HYPERLIQUID_CLIENT_ID
@@ -1036,13 +1038,21 @@ from nautilus_trader.adapters.hyperliquid import HyperliquidAllMids
 from nautilus_trader.model import DataType
 
 self.subscribe_data(
+    data_type=DataType(HyperliquidAllMids.__name__),
+    client_id=HYPERLIQUID_CLIENT_ID,
+)
+self.subscribe_data(
     data_type=DataType(HyperliquidAllMids.__name__, metadata={"dex": "xyz"}),
     client_id=HYPERLIQUID_CLIENT_ID,
 )
 ```
 
-The `dex` value is a venue-defined builder dex identifier from `perpDexs`, such as `xyz`, `flx`,
-or `vntl`. Omit the key (or pass an empty string) for the default perp dex.
+Pass the same `DataType` to `unsubscribe_data`.
+
+When using the standalone Rust WebSocket client, load the relevant instruments with
+`cache_instruments`. For the default feed, use `subscribe_all_mids()` and `unsubscribe_all_mids()`.
+For a builder dex, use `subscribe_all_mids_with_dex(Some("xyz"))` and
+`unsubscribe_all_mids_with_dex(Some("xyz"))`.
 
 #### Open interest
 

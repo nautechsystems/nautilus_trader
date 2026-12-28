@@ -28,6 +28,14 @@ volumes as captured decimal strings.
 - `ws_l2_book_sample.json` - Order book update message sample
 - `ws_book_data.json` - Existing book data test sample
 
+#### All mids captures
+
+Both fixtures retain the original envelope fields and price strings for selected instruments.
+The public WebSocket frames were captured on 2026-12-28.
+
+- `ws_allmids.json` captures the mainnet default feed. It omits `data.dex` and includes perps, a spot pair, and an outcome.
+- `ws_allmids_xyz.json` captures the testnet builder feed. It sets `data.dex` to `"xyz"` and includes builder perps.
+
 ### Position average precision
 
 `http_meta_position_precision.json` and `http_positions_precision.json` contain matching subsets
