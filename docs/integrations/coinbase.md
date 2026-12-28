@@ -769,6 +769,19 @@ Fills retain Coinbase's `trade_id`, per-trade price, commission, liquidity side,
 Quote-sized fills are converted to base quantity using the fill price. Terminal reports use the original
 REST order quantity even when the user channel zeroes `leaves_quantity`.
 
+Coinbase REST orders do not say when a cancellation or expiry occurred. Their REST time is the last fill
+time, or the order creation time when REST gives no fill time. `OrderCanceled`, `OrderExpired`, and the
+final report of a canceled or expired external order take their event time as follows:
+
+- **User-channel update.** The client uses the first valid `timestamp` from a non-snapshot message that
+  reports the status, or the REST time when that is later. This includes a close that polling or
+  `query_order` finds while the message waits for processing.
+- **No such message yet.** The client uses the REST time. Snapshots and messages without a valid
+  `timestamp` do not supply a time.
+- **Execution engine requests.** Startup reconciliation and open-order checks always use the REST time.
+
+When recovery corrects the quantity of a canceled or expired order, `OrderUpdated` carries the same time.
+
 Live fill delivery waits for REST visibility. Incomplete or failed reads hold the whole recovery batch
 pending for retry while connected. Polling continues even after an empty scan, so delayed fills from closed orders
 and pending queries do not require another WebSocket update. Polls have no attempt limit and run at
