@@ -12,6 +12,7 @@ Released on TBD (UTC).
 - Replaced `Position::inverse_entry_notional_closed` with `entry_value_closed`, which excludes the multiplier
 - Renamed `Position::inverse_gross_pnl_closed` to `gross_pnl_closed`
 - Changed position `realized_return` to divide total closing PnL by the entry value of the closed quantity
+- Changed Arrow columns for order and fill records; migrate catalogs before consolidating or filtering on new columns
 
 ### Security
 
@@ -21,6 +22,10 @@ Released on TBD (UTC).
 - Fixed wrong position `realized_return` signs for negative entry prices and for entries added between exits
 - Fixed emulated orders failing to release as `LIMIT` orders after their quantity falls below `display_qty`
 - Fixed `next_bid_prices` and `next_ask_prices` stopping at the first tick the price precision cannot represent
+- Fixed Arrow encoding dropping `causation_id` for most order events and `OrderSnapshot`
+- Fixed Arrow encoding dropping `OrderCanceled.reason`, `FillReport.avg_px`, and `FillReport.is_settlement`
+- Fixed SBE rejecting order book deltas over 10,000 entries and depths over 10,000 levels per side
+- Fixed Parquet catalog migration rejecting records written before an optional column was added
 - Fixed Binance Spot sending `icebergQty` when `display_qty` is not below the order quantity
 - Fixed Binance book snapshot and bulk instrument requests hanging on failure or cancellation
 - Fixed Binance trade, bar, and open interest requests hanging on failure or cancellation

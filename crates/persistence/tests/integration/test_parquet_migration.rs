@@ -26,16 +26,20 @@ use arrow::{
     datatypes::{DataType, Field, Schema, TimeUnit},
     record_batch::RecordBatch,
 };
+use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_model::{
     data::{
         Bar, Data, NautilusDataType, NautilusRecordType, OrderBookDepth, QuoteTick, TradeTick,
         stubs::quote_ethusdt_binance,
     },
+    enums::{LiquiditySide, OrderSide, PositionSide},
     events::AccountState,
-    identifiers::InstrumentId,
+    identifiers::{AccountId, InstrumentId, TradeId, VenueOrderId},
     instruments::{
         CurrencyPair, InstrumentAny, NautilusInstrumentType, stubs::crypto_perpetual_ethusdt,
     },
+    reports::{FillReport, PositionStatusReport},
+    types::{Money, Price, Quantity},
 };
 use nautilus_persistence::{
     backend::parquet::{
@@ -43,7 +47,7 @@ use nautilus_persistence::{
         migration::{ParquetMigrationConfig, migrate_parquet_catalog},
     },
     catalog::{
-        traits::CatalogReader,
+        traits::{CatalogReader, CatalogWriter},
         types::{CatalogDataType, CatalogQuery},
     },
     test_data::RustTestCustomData,
@@ -58,7 +62,8 @@ use nautilus_serialization::{
 use object_store::local::LocalFileSystem;
 use parquet::arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder};
 use rstest::rstest;
-use serde_json::Value;
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 #[rstest]
@@ -726,6 +731,174 @@ fn migrated_catalog_consolidates_with_fresh_writes() {
         let files = fs::read_dir(target.join(directory)).unwrap().count();
         assert_eq!(files, 1, "{directory}");
     }
+}
+
+#[rstest]
+fn runtime_queries_read_records_with_and_without_optional_columns() {
+    let source = TempDir::new().unwrap();
+    let reports = write_fill_reports(source.path(), &["avg_px", "is_settlement"]);
+    let mut catalog = ParquetDataCatalog::builder()
+        .uri(source.path())
+        .build()
+        .unwrap();
+
+    assert_eq!(query_fill_reports(&mut catalog, None), reports);
+}
+
+#[rstest]
+fn migration_adds_optional_columns_missing_from_older_records() {
+    let source = TempDir::new().unwrap();
+    let temporary = TempDir::new().unwrap();
+    let target = temporary.path().join("destination");
+    let reports = write_fill_reports(source.path(), &["avg_px", "is_settlement"]);
+
+    let report = migrate_parquet_catalog(config(source.path(), &target, false)).unwrap();
+    let mut catalog = ParquetDataCatalog::builder().uri(&target).build().unwrap();
+    catalog
+        .consolidate_catalog(None, None, Some(false), None)
+        .unwrap();
+
+    assert_eq!(report.migrated_files, 2);
+    assert_eq!(query_fill_reports(&mut catalog, None), reports);
+    assert_eq!(
+        query_fill_reports(&mut catalog, Some("is_settlement = false")),
+        reports[..1]
+    );
+}
+
+#[rstest]
+fn migration_rejects_records_missing_a_column_the_decoder_requires() {
+    let source = TempDir::new().unwrap();
+    let temporary = TempDir::new().unwrap();
+    let target = temporary.path().join("destination");
+    write_fill_reports(
+        source.path(),
+        &["venue_position_id", "avg_px", "is_settlement"],
+    );
+
+    let error = migrate_parquet_catalog(config(source.path(), &target, false)).unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .contains("does not match the registered Arrow schema"),
+        "{error}"
+    );
+    assert!(!target.exists());
+}
+
+#[rstest]
+fn migration_rejects_records_missing_a_column_before_a_present_one() {
+    let source = TempDir::new().unwrap();
+    let temporary = TempDir::new().unwrap();
+    let target = temporary.path().join("destination");
+
+    let report = PositionStatusReport::new(
+        AccountId::from("SIM-001"),
+        InstrumentId::from("AUD/USD.SIM"),
+        PositionSide::Long,
+        Quantity::from("100"),
+        UnixNanos::from(1),
+        UnixNanos::from(2),
+        None,
+        None,
+        None,
+    );
+
+    let mut catalog = ParquetDataCatalog::builder()
+        .uri(source.path())
+        .build()
+        .unwrap();
+    write_record(
+        &mut catalog,
+        NautilusRecordType::PositionStatusReport,
+        &report,
+        &["avg_px_open_reconciliation", "liquidation_price"],
+    );
+
+    let error = migrate_parquet_catalog(config(source.path(), &target, false)).unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .contains("does not match the registered Arrow schema"),
+        "{error}"
+    );
+    assert!(!target.exists());
+}
+
+// Writes one report without the `omitted` columns and a later one with every column
+fn write_fill_reports(root: &Path, omitted: &[&str]) -> Vec<FillReport> {
+    let older = FillReport::new(
+        AccountId::from("SIM-001"),
+        InstrumentId::from("AUD/USD.SIM"),
+        VenueOrderId::from("V-1"),
+        TradeId::from("T-1"),
+        OrderSide::Buy,
+        Quantity::from("100"),
+        Price::from("0.80000"),
+        Money::from("1.25 USD"),
+        LiquiditySide::Taker,
+        None,
+        None,
+        UnixNanos::from(1),
+        UnixNanos::from(2),
+        None,
+    );
+
+    let later = FillReport {
+        trade_id: TradeId::from("T-2"),
+        avg_px: Some(Decimal::new(80_125, 5)),
+        is_settlement: true,
+        report_id: UUID4::new(),
+        ts_event: UnixNanos::from(3),
+        ts_init: UnixNanos::from(4),
+        ..older
+    };
+
+    let mut catalog = ParquetDataCatalog::builder().uri(root).build().unwrap();
+    let record_type = NautilusRecordType::FillReport;
+    write_record(&mut catalog, record_type, &older, omitted);
+    write_record(&mut catalog, record_type, &later, &[]);
+
+    vec![older, later]
+}
+
+fn write_record<T: EncodeToRecordBatch>(
+    catalog: &mut ParquetDataCatalog,
+    record_type: NautilusRecordType,
+    record: &T,
+    omitted: &[&str],
+) {
+    let batch = T::encode_batch(&record.metadata(), std::slice::from_ref(record)).unwrap();
+    let columns: Vec<_> = (0..batch.num_columns())
+        .filter(|&index| !omitted.contains(&batch.schema().field(index).name().as_str()))
+        .collect();
+    let batch = batch.project(&columns).unwrap();
+    let params = Params::new([("identifier".to_string(), json!("AUD/USD.SIM"))].into());
+    CatalogWriter::write_records(catalog, record_type, &[batch], Some(params)).unwrap();
+}
+
+fn query_fill_reports(
+    catalog: &mut ParquetDataCatalog,
+    where_clause: Option<&str>,
+) -> Vec<FillReport> {
+    catalog
+        .query_record_batches(
+            &NautilusRecordType::FillReport.into(),
+            None,
+            None,
+            None,
+            where_clause,
+            true,
+        )
+        .unwrap()
+        .into_iter()
+        .flat_map(|batch| {
+            let schema = batch.schema();
+            FillReport::decode_typed_batch(&schema.metadata().into(), batch).unwrap()
+        })
+        .collect()
 }
 
 #[rstest]

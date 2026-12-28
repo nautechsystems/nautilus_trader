@@ -137,6 +137,7 @@ including `quote_tick`, `order_book_depth10`, per-class instrument directories, 
 | Fixed-width market data, 8- or 16-byte fields  | Normalize to decimals, UTC timestamps, enum dictionaries, plain UTF-8  |
 | Flat 10-level and fixed-list depths            | Rebuild as variable-depth lists; null levels dropped; missing IDs zero |
 | Records with legacy `type` metadata            | Align to the registered record schema, including `info`                |
+| Records written before an optional column      | Add the column with nulls or defaults                                  |
 | Instruments with legacy `class` metadata       | Decode and re-encode into the per-class string schema                  |
 | Known legacy status, funding, and close shapes | Convert through the three registered transcoders                       |
 | Final-format custom data with `type_name`      | Pass through; rename `custom_<type>` to `custom/<type>`                |
@@ -165,7 +166,9 @@ destination format preserves order IDs for subsequent writes.
 ### What does not convert
 
 - **Feather trees.** `backtest` and `live` Feather trees are outside this command's scope. Convert staged runs
-  through the [streaming workflow](stream_parquet_catalog.md) instead.
+  through the [streaming workflow](stream_parquet_catalog.md) instead. Conversion keeps the staged columns, so convert
+  runs staged by an older version into the source catalog before migrating it. Files converted into the destination
+  afterwards lack later optional columns and do not consolidate with the migrated files.
 - **Unmigrated paths.** `portfolio_snapshot` directories, non-Parquet leaves, and unrecognized catalog directories
   are reported as unmigrated and never converted.
 - **Preflight failures.** Schema conflicts, missing `type_name` metadata outside legacy `custom_<type>`

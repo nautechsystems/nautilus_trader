@@ -24,10 +24,10 @@ use super::{
     common::{
         BOOK_ORDER_BLOCK_LENGTH, DEPTH10_COUNTS_BLOCK_LENGTH, DEPTH10_LEVEL_BLOCK_LENGTH,
         DEPTH10_LEVEL_COUNT, GROUP_HEADER_16_LENGTH, MessageHeader,
-        ORDER_BOOK_DELTA_GROUP_BLOCK_LENGTH, decode_book_action, decode_header,
-        decode_instrument_id, decode_order_side, decode_price, decode_quantity, decode_unix_nanos,
-        encode_group_header_16, encode_instrument_id, encode_price, encode_quantity,
-        encode_unix_nanos, encoded_instrument_id_size, validate_header,
+        ORDER_BOOK_DELTA_GROUP_BLOCK_LENGTH, decode_book_action, decode_group_header_16,
+        decode_header, decode_instrument_id, decode_order_side, decode_price, decode_quantity,
+        decode_unix_nanos, encode_group_header_16, encode_instrument_id, encode_price,
+        encode_quantity, encode_unix_nanos, encoded_instrument_id_size, validate_header,
     },
     template_id,
 };
@@ -147,16 +147,7 @@ fn decode_order_book_deltas_body(
     let ts_event = decode_unix_nanos(cursor)?;
     let ts_init = decode_unix_nanos(cursor)?;
     let instrument_id = decode_instrument_id(cursor)?;
-    let (block_length, count) = cursor.read_group_header_16()?;
-
-    if block_length != ORDER_BOOK_DELTA_GROUP_BLOCK_LENGTH {
-        return Err(SbeDecodeError::InvalidBlockLength {
-            expected: ORDER_BOOK_DELTA_GROUP_BLOCK_LENGTH,
-            actual: block_length,
-        });
-    }
-
-    let count = usize::from(count);
+    let count = decode_group_header_16(cursor, ORDER_BOOK_DELTA_GROUP_BLOCK_LENGTH)?;
     scratch.clear();
     scratch.reserve(count);
 
@@ -398,16 +389,7 @@ pub(super) fn decode_depth_full(
 fn decode_depth_levels(
     cursor: &mut SbeCursor<'_>,
 ) -> Result<(Vec<BookOrder>, Vec<u32>), SbeDecodeError> {
-    let (block_length, count) = cursor.read_group_header_16()?;
-    if block_length != DEPTH_FULL_LEVEL_BLOCK_LENGTH {
-        return Err(SbeDecodeError::InvalidBlockLength {
-            expected: DEPTH_FULL_LEVEL_BLOCK_LENGTH,
-            actual: block_length,
-        });
-    }
-
-    let count = usize::from(count);
-    cursor.require(count * usize::from(DEPTH_FULL_LEVEL_BLOCK_LENGTH))?;
+    let count = decode_group_header_16(cursor, DEPTH_FULL_LEVEL_BLOCK_LENGTH)?;
     let mut orders = Vec::with_capacity(count);
     let mut counts = Vec::with_capacity(count);
     for _ in 0..count {

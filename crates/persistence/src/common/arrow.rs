@@ -330,6 +330,21 @@ fn record_schema<T: ArrowSchemaProvider>() -> Schema {
     T::get_schema(None)
 }
 
+pub(crate) fn ensure_catalog_record_schema_decodes(
+    record_type: NautilusRecordType,
+    schema: &Schema,
+) -> anyhow::Result<()> {
+    dispatch_record_type!(record_type, ensure_record_schema_decodes(schema))
+}
+
+fn ensure_record_schema_decodes<T: DecodeTypedFromRecordBatch>(
+    schema: &Schema,
+) -> anyhow::Result<()> {
+    let batch = RecordBatch::new_empty(Arc::new(schema.clone()));
+    T::decode_typed_batch(&schema.metadata().into(), batch)?;
+    Ok(())
+}
+
 pub(crate) fn round_trip_catalog_record_batches(
     record_type: NautilusRecordType,
     batches: Vec<RecordBatch>,

@@ -444,6 +444,12 @@ All of these query methods use UNIX nanosecond time bounds and accept a DataFusi
   concrete model type.
 - `query_custom_data` resolves custom decoders through the runtime registry.
 
+:::warning[Record columns added by a later version]
+[Migrate the catalog](../../how_to/migrate_parquet_catalog.md) before filtering on a record column that a later version
+added. In a directory that mixes older and later files, the older rows read as null, so a filter such as
+`is_settlement = false` skips them without an error. In a directory with only older files, the query fails.
+:::
+
 :::warning[Time-zone database mismatch]
 With the current `Cargo.lock`, DataFusion SQL temporal functions resolve named time zones with the
 transitive `chrono-tz` 0.10.4 database (IANA 2025b). Rust core time-zone operations use Jiff 0.2.46
@@ -521,6 +527,10 @@ validation, earlier directories stay consolidated and later ones are not process
 `ensure_contiguous_files=False` to merge gaps or overlaps intentionally. The combined filename marks the
 full span as covered, including gaps. Instrument snapshots can contain gaps, so a strict catalog-wide
 call can stop at an instrument directory.
+
+Record files written before an optional column was added do not merge with later files in the same directory.
+Consolidation stops there with a `field schemas differ` error.
+[Migrate the catalog](../../how_to/migrate_parquet_catalog.md) first.
 
 When these methods merge Parquet files directly, each directory merge accepts up to 256 MiB of
 stored source data and 512 MiB of decoded Arrow array data. Sorting and deduplication reserve

@@ -62,9 +62,10 @@ const ORDER_INITIALIZED_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::utf8_json("exec_algorithm_params", true),
     JsonFieldSpec::utf8("exec_spawn_id", true),
     JsonFieldSpec::utf8_json("tags", true),
-    // Appended (not inserted) so older batches without this column fail with a clean
+    // Appended (not inserted) so older batches without `activation_price` fail with a clean
     // `MissingColumn` error rather than silently reading a shifted column.
     JsonFieldSpec::utf8("activation_price", true),
+    JsonFieldSpec::utf8("causation_id", true),
 ];
 
 const ORDER_DENIED_FIELDS: &[JsonFieldSpec] = &[
@@ -76,6 +77,7 @@ const ORDER_DENIED_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::utf8("event_id", false),
     JsonFieldSpec::timestamp("ts_event", false),
     JsonFieldSpec::timestamp("ts_init", false),
+    JsonFieldSpec::utf8("causation_id", true),
 ];
 
 const ORDER_COMMAND_DENIED_FIELDS: &[JsonFieldSpec] = &[
@@ -100,6 +102,7 @@ const ORDER_EMULATED_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::utf8("event_id", false),
     JsonFieldSpec::timestamp("ts_event", false),
     JsonFieldSpec::timestamp("ts_init", false),
+    JsonFieldSpec::utf8("causation_id", true),
 ];
 
 const ORDER_SUBMITTED_FIELDS: &[JsonFieldSpec] = &[
@@ -111,6 +114,7 @@ const ORDER_SUBMITTED_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::utf8("event_id", false),
     JsonFieldSpec::timestamp("ts_event", false),
     JsonFieldSpec::timestamp("ts_init", false),
+    JsonFieldSpec::utf8("causation_id", true),
 ];
 
 const ORDER_ACCEPTED_FIELDS: &[JsonFieldSpec] = &[
@@ -124,6 +128,7 @@ const ORDER_ACCEPTED_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::timestamp("ts_event", false),
     JsonFieldSpec::timestamp("ts_init", false),
     JsonFieldSpec::boolean("reconciliation", false),
+    JsonFieldSpec::utf8("causation_id", true),
 ];
 
 const ORDER_REJECTED_FIELDS: &[JsonFieldSpec] = &[
@@ -138,6 +143,7 @@ const ORDER_REJECTED_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::timestamp("ts_init", false),
     JsonFieldSpec::boolean("reconciliation", false),
     JsonFieldSpec::boolean("due_post_only", false),
+    JsonFieldSpec::utf8("causation_id", true),
 ];
 
 const ORDER_PENDING_CANCEL_FIELDS: &[JsonFieldSpec] = &[
@@ -165,6 +171,8 @@ const ORDER_CANCELED_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::boolean("reconciliation", false),
     JsonFieldSpec::utf8("venue_order_id", true),
     JsonFieldSpec::utf8("account_id", true),
+    JsonFieldSpec::utf8("causation_id", true),
+    JsonFieldSpec::utf8("reason", true),
 ];
 
 const ORDER_CANCEL_REJECTED_FIELDS: &[JsonFieldSpec] = &[
@@ -193,6 +201,7 @@ const ORDER_EXPIRED_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::boolean("reconciliation", false),
     JsonFieldSpec::utf8("venue_order_id", true),
     JsonFieldSpec::utf8("account_id", true),
+    JsonFieldSpec::utf8("causation_id", true),
 ];
 
 const ORDER_TRIGGERED_FIELDS: &[JsonFieldSpec] = &[
@@ -206,6 +215,7 @@ const ORDER_TRIGGERED_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::boolean("reconciliation", false),
     JsonFieldSpec::utf8("venue_order_id", true),
     JsonFieldSpec::utf8("account_id", true),
+    JsonFieldSpec::utf8("causation_id", true),
 ];
 
 const ORDER_PENDING_UPDATE_FIELDS: &[JsonFieldSpec] = &[
@@ -232,6 +242,7 @@ const ORDER_RELEASED_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::utf8("event_id", false),
     JsonFieldSpec::timestamp("ts_event", false),
     JsonFieldSpec::timestamp("ts_init", false),
+    JsonFieldSpec::utf8("causation_id", true),
 ];
 
 const ORDER_MODIFY_REJECTED_FIELDS: &[JsonFieldSpec] = &[
@@ -289,6 +300,7 @@ const ORDER_FILLED_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::utf8("position_id", true),
     JsonFieldSpec::utf8("commission", true),
     JsonFieldSpec::utf8_json("info", true),
+    JsonFieldSpec::utf8("causation_id", true),
 ];
 
 const ORDER_FILL_VOIDED_FIELDS: &[JsonFieldSpec] = &[
@@ -353,8 +365,10 @@ macro_rules! impl_order_event_arrow {
                 record_batch: RecordBatch,
             ) -> Result<Vec<Self>, EncodingError> {
                 let is_missing_optional = |field: &JsonFieldSpec| {
-                    matches!(field.name, "causation_id" | "quantity")
-                        && field.nullable
+                    matches!(
+                        (field.name, $type_name),
+                        ("causation_id" | "quantity", _) | ("reason", "OrderCanceled")
+                    ) && field.nullable
                         && record_batch.column_by_name(field.name).is_none()
                 };
                 if $fields.iter().any(is_missing_optional) {
@@ -450,6 +464,7 @@ mod tests {
         let event = OrderInitialized {
             limit_offset: Some(Decimal::from_str("0.123456789123456789").unwrap()),
             trailing_offset: Some(Decimal::from_str("0.987654321987654321").unwrap()),
+            causation_id: Some(UUID4::new()),
             ..order_initialized_buy_limit
         };
         let metadata = event.metadata();
@@ -463,7 +478,11 @@ mod tests {
 
     #[rstest]
     fn test_order_filled_round_trip(order_filled: OrderFilled) {
-        let event = order_filled;
+        let event = OrderFilled {
+            causation_id: Some(UUID4::new()),
+            ..order_filled
+        };
+
         let metadata = event.metadata();
         let batch = OrderFilled::encode_batch(&metadata, std::slice::from_ref(&event)).unwrap();
         let decoded =
@@ -502,6 +521,21 @@ mod tests {
         event.causation_id = Some(UUID4::new());
 
         roundtrip(event);
+    }
+
+    #[rstest]
+    fn test_order_fill_voided_rejects_missing_reason_column() {
+        let event = OrderFillVoidedSpec::builder().build();
+        let batch = OrderFillVoided::encode_batch(&event.metadata(), &[event]).unwrap();
+        let columns: Vec<_> = (0..batch.num_columns())
+            .filter(|&index| batch.schema().field(index).name() != "reason")
+            .collect();
+        let batch = batch.project(&columns).unwrap();
+
+        let error = OrderFillVoided::decode_typed_batch(&batch.schema().metadata().into(), batch)
+            .unwrap_err();
+
+        assert!(matches!(error, EncodingError::MissingColumn("reason", 16)));
     }
 
     fn roundtrip<T>(event: T)
@@ -543,6 +577,29 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::initialized(order_initialized_buy_limit::default())]
+    #[case::denied(order_denied_max_submitted_rate::default())]
+    #[case::emulated(order_emulated::default())]
+    #[case::submitted(order_submitted::default())]
+    #[case::accepted(order_accepted::default())]
+    #[case::rejected(order_rejected_insufficient_margin::default())]
+    #[case::expired(order_expired::default())]
+    #[case::triggered(order_triggered::default())]
+    #[case::released(order_released::default())]
+    #[case::filled(order_filled::default())]
+    fn test_legacy_event_without_causation_column<T>(#[case] event: T)
+    where
+        T: ArrowSchemaProvider
+            + EncodeToRecordBatch
+            + DecodeTypedFromRecordBatch
+            + Clone
+            + PartialEq
+            + std::fmt::Debug,
+    {
+        roundtrip_without_causation(event);
+    }
+
     fn roundtrip_without_causation<T>(event: T)
     where
         T: ArrowSchemaProvider
@@ -567,7 +624,8 @@ mod tests {
     }
 
     #[rstest]
-    fn test_order_denied_round_trip(order_denied_max_submitted_rate: OrderDenied) {
+    fn test_order_denied_round_trip(mut order_denied_max_submitted_rate: OrderDenied) {
+        order_denied_max_submitted_rate.causation_id = Some(UUID4::new());
         roundtrip(order_denied_max_submitted_rate);
     }
 
@@ -605,24 +663,47 @@ mod tests {
     }
 
     #[rstest]
-    fn test_order_submitted_round_trip(order_submitted: OrderSubmitted) {
+    fn test_order_submitted_round_trip(mut order_submitted: OrderSubmitted) {
+        order_submitted.causation_id = Some(UUID4::new());
         roundtrip(order_submitted);
     }
 
     #[rstest]
-    fn test_order_accepted_round_trip(order_accepted: OrderAccepted) {
+    fn test_order_accepted_round_trip(mut order_accepted: OrderAccepted) {
+        order_accepted.causation_id = Some(UUID4::new());
         roundtrip(order_accepted);
     }
 
     #[rstest]
-    fn test_order_rejected_round_trip(order_rejected_insufficient_margin: OrderRejected) {
+    fn test_order_rejected_round_trip(mut order_rejected_insufficient_margin: OrderRejected) {
+        order_rejected_insufficient_margin.causation_id = Some(UUID4::new());
         roundtrip(order_rejected_insufficient_margin);
     }
 
     #[rstest]
     fn test_order_canceled_round_trip() {
-        use nautilus_model::events::OrderCanceled;
-        roundtrip(OrderCanceled::default());
+        roundtrip(OrderCanceled {
+            causation_id: Some(UUID4::new()),
+            reason: Some(Ustr::from("VENUE_CANCEL")),
+            ..OrderCanceled::default()
+        });
+    }
+
+    #[rstest]
+    fn test_order_canceled_legacy_decode_without_optional_columns() {
+        let event = OrderCanceled::default();
+        let metadata = event.metadata();
+        let batch = encode_batch(
+            "OrderCanceled",
+            &metadata,
+            [&event],
+            &ORDER_CANCELED_FIELDS[..ORDER_CANCELED_FIELDS.len() - 2],
+        )
+        .unwrap();
+        let decoded =
+            OrderCanceled::decode_typed_batch(&batch.schema().metadata().into(), batch).unwrap();
+
+        assert_eq!(decoded, vec![event]);
     }
 
     #[rstest]
@@ -632,12 +713,14 @@ mod tests {
     }
 
     #[rstest]
-    fn test_order_triggered_round_trip(order_triggered: OrderTriggered) {
+    fn test_order_triggered_round_trip(mut order_triggered: OrderTriggered) {
+        order_triggered.causation_id = Some(UUID4::new());
         roundtrip(order_triggered);
     }
 
     #[rstest]
-    fn test_order_expired_round_trip(order_expired: OrderExpired) {
+    fn test_order_expired_round_trip(mut order_expired: OrderExpired) {
+        order_expired.causation_id = Some(UUID4::new());
         roundtrip(order_expired);
     }
 
@@ -715,12 +798,14 @@ mod tests {
     }
 
     #[rstest]
-    fn test_order_emulated_round_trip(order_emulated: OrderEmulated) {
+    fn test_order_emulated_round_trip(mut order_emulated: OrderEmulated) {
+        order_emulated.causation_id = Some(UUID4::new());
         roundtrip(order_emulated);
     }
 
     #[rstest]
-    fn test_order_released_round_trip(order_released: OrderReleased) {
+    fn test_order_released_round_trip(mut order_released: OrderReleased) {
+        order_released.causation_id = Some(UUID4::new());
         roundtrip(order_released);
     }
 }

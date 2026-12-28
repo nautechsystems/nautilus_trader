@@ -17,7 +17,7 @@
 
 use std::{error::Error, fmt::Display};
 
-/// Maximum allowed group size to prevent DoS from malformed data.
+/// Maximum group size that `SbeCursor` accepts, to prevent DoS from malformed data.
 pub const MAX_GROUP_SIZE: u32 = 10_000;
 
 /// SBE encode error.
@@ -41,7 +41,7 @@ pub enum SbeEncodeError {
         /// Maximum encodable byte length.
         max: usize,
     },
-    /// Group count exceeds safety limit.
+    /// Group count exceeds the maximum the header can encode.
     GroupSizeTooLarge {
         /// The group name.
         group: &'static str,
