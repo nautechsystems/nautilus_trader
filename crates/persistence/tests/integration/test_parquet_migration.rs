@@ -29,16 +29,16 @@ use arrow::{
 use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_model::{
     data::{
-        Bar, Data, NautilusDataType, NautilusRecordType, OrderBookDepth, QuoteTick, TradeTick,
-        stubs::quote_ethusdt_binance,
+        Bar, Data, InstrumentClose, NautilusDataType, NautilusRecordType, OrderBookDepth,
+        QuoteTick, TradeTick, stubs::quote_ethusdt_binance,
     },
-    enums::{LiquiditySide, OrderSide, PositionSide},
+    enums::{InstrumentCloseType, LiquiditySide, OrderSide, PositionSide},
     events::AccountState,
-    identifiers::{AccountId, InstrumentId, TradeId, VenueOrderId},
+    identifiers::{AccountId, ClientId, InstrumentId, TradeId, Venue, VenueOrderId},
     instruments::{
         CurrencyPair, InstrumentAny, NautilusInstrumentType, stubs::crypto_perpetual_ethusdt,
     },
-    reports::{FillReport, PositionStatusReport},
+    reports::{ExecutionMassStatus, FillReport, PositionStatusReport, mass_status::OptionDelivery},
     types::{Money, Price, Quantity},
 };
 use nautilus_persistence::{
@@ -742,7 +742,56 @@ fn runtime_queries_read_records_with_and_without_optional_columns() {
         .build()
         .unwrap();
 
-    assert_eq!(query_fill_reports(&mut catalog, None), reports);
+    assert_eq!(
+        query_records::<FillReport>(&mut catalog, NautilusRecordType::FillReport, None),
+        reports
+    );
+}
+
+#[rstest]
+fn runtime_queries_read_mass_statuses_with_and_without_evidence_columns() {
+    let source = TempDir::new().unwrap();
+    let expected = write_mass_statuses(source.path());
+    let mut catalog = ParquetDataCatalog::builder()
+        .uri(source.path())
+        .build()
+        .unwrap();
+
+    assert_eq!(
+        query_records::<ExecutionMassStatus>(
+            &mut catalog,
+            NautilusRecordType::ExecutionMassStatus,
+            None
+        ),
+        expected
+    );
+}
+
+#[rstest]
+fn migration_marks_mass_statuses_without_evidence_columns_incomplete() {
+    let source = TempDir::new().unwrap();
+    let temporary = TempDir::new().unwrap();
+    let target = temporary.path().join("destination");
+    let expected = write_mass_statuses(source.path());
+
+    let report = migrate_parquet_catalog(config(source.path(), &target, false)).unwrap();
+    let mut catalog = ParquetDataCatalog::builder().uri(&target).build().unwrap();
+    catalog
+        .consolidate_catalog(None, None, Some(false), None)
+        .unwrap();
+
+    let mut query = |where_clause| {
+        query_records::<ExecutionMassStatus>(
+            &mut catalog,
+            NautilusRecordType::ExecutionMassStatus,
+            where_clause,
+        )
+    };
+
+    assert_eq!(report.migrated_files, 2);
+    assert_eq!(query(None), expected);
+    assert_eq!(query(Some("reports_complete = false")), expected);
+    assert_eq!(query(Some("lookback_start IS NULL")), expected[..1]);
 }
 
 #[rstest]
@@ -758,12 +807,13 @@ fn migration_adds_optional_columns_missing_from_older_records() {
         .consolidate_catalog(None, None, Some(false), None)
         .unwrap();
 
+    let mut query = |where_clause| {
+        query_records::<FillReport>(&mut catalog, NautilusRecordType::FillReport, where_clause)
+    };
+
     assert_eq!(report.migrated_files, 2);
-    assert_eq!(query_fill_reports(&mut catalog, None), reports);
-    assert_eq!(
-        query_fill_reports(&mut catalog, Some("is_settlement = false")),
-        reports[..1]
-    );
+    assert_eq!(query(None), reports);
+    assert_eq!(query(Some("is_settlement = false")), reports[..1]);
 }
 
 #[rstest]
@@ -829,22 +879,7 @@ fn migration_rejects_records_missing_a_column_before_a_present_one() {
 
 // Writes one report without the `omitted` columns and a later one with every column
 fn write_fill_reports(root: &Path, omitted: &[&str]) -> Vec<FillReport> {
-    let older = FillReport::new(
-        AccountId::from("SIM-001"),
-        InstrumentId::from("AUD/USD.SIM"),
-        VenueOrderId::from("V-1"),
-        TradeId::from("T-1"),
-        OrderSide::Buy,
-        Quantity::from("100"),
-        Price::from("0.80000"),
-        Money::from("1.25 USD"),
-        LiquiditySide::Taker,
-        None,
-        None,
-        UnixNanos::from(1),
-        UnixNanos::from(2),
-        None,
-    );
+    let older = fill_report();
 
     let later = FillReport {
         trade_id: TradeId::from("T-2"),
@@ -864,6 +899,80 @@ fn write_fill_reports(root: &Path, omitted: &[&str]) -> Vec<FillReport> {
     vec![older, later]
 }
 
+// Writes one report without the evidence columns and a later one with them, and returns the values
+// that a reader must produce
+fn write_mass_statuses(root: &Path) -> Vec<ExecutionMassStatus> {
+    let mut older = ExecutionMassStatus::new(
+        ClientId::from("CLIENT-001"),
+        AccountId::from("SIM-001"),
+        Venue::from("SIM"),
+        UnixNanos::from(5),
+        None,
+    );
+
+    older.add_fill_reports(vec![fill_report()]);
+
+    let mut later = older.clone();
+    later.report_id = UUID4::new();
+    later.ts_init = UnixNanos::from(6);
+    later.add_fill_reports(vec![FillReport {
+        trade_id: TradeId::from("T-SETTLEMENT"),
+        last_qty: Quantity::from("75"),
+        last_px: Price::from("0.25000"),
+        commission: Money::from("0.50 USD"),
+        is_settlement: true,
+        ..fill_report()
+    }]);
+    later.set_option_deliveries(vec![OptionDelivery {
+        close: InstrumentClose::new(
+            InstrumentId::from("AUDUSD-C.SIM"),
+            Price::from("0.0215"),
+            InstrumentCloseType::ContractExpired,
+            UnixNanos::from(3),
+            UnixNanos::from(4),
+        ),
+        signed_qty: Decimal::new(-15, 1),
+    }]);
+    later.set_report_window(Some(UnixNanos::from(1)), false);
+
+    let mut catalog = ParquetDataCatalog::builder().uri(root).build().unwrap();
+    let record_type = NautilusRecordType::ExecutionMassStatus;
+    write_record(
+        &mut catalog,
+        record_type,
+        &older,
+        &[
+            "lookback_start",
+            "reports_complete",
+            "option_deliveries",
+            "position_settlements",
+        ],
+    );
+    write_record(&mut catalog, record_type, &later, &[]);
+
+    older.set_report_window(None, false);
+    vec![older, later]
+}
+
+fn fill_report() -> FillReport {
+    FillReport::new(
+        AccountId::from("SIM-001"),
+        InstrumentId::from("AUD/USD.SIM"),
+        VenueOrderId::from("V-1"),
+        TradeId::from("T-1"),
+        OrderSide::Buy,
+        Quantity::from("100"),
+        Price::from("0.80000"),
+        Money::from("1.25 USD"),
+        LiquiditySide::Taker,
+        None,
+        None,
+        UnixNanos::from(1),
+        UnixNanos::from(2),
+        None,
+    )
+}
+
 fn write_record<T: EncodeToRecordBatch>(
     catalog: &mut ParquetDataCatalog,
     record_type: NautilusRecordType,
@@ -879,24 +988,18 @@ fn write_record<T: EncodeToRecordBatch>(
     CatalogWriter::write_records(catalog, record_type, &[batch], Some(params)).unwrap();
 }
 
-fn query_fill_reports(
+fn query_records<T: DecodeTypedFromRecordBatch>(
     catalog: &mut ParquetDataCatalog,
+    record_type: NautilusRecordType,
     where_clause: Option<&str>,
-) -> Vec<FillReport> {
+) -> Vec<T> {
     catalog
-        .query_record_batches(
-            &NautilusRecordType::FillReport.into(),
-            None,
-            None,
-            None,
-            where_clause,
-            true,
-        )
+        .query_record_batches(&record_type.into(), None, None, None, where_clause, true)
         .unwrap()
         .into_iter()
         .flat_map(|batch| {
             let schema = batch.schema();
-            FillReport::decode_typed_batch(&schema.metadata().into(), batch).unwrap()
+            T::decode_typed_batch(&schema.metadata().into(), batch).unwrap()
         })
         .collect()
 }

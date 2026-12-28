@@ -450,6 +450,14 @@ added. In a directory that mixes older and later files, the older rows read as n
 `is_settlement = false` skips them without an error. In a directory with only older files, the query fails.
 :::
 
+Parquet and Feather `ExecutionMassStatus` files that predate the following columns stay readable without a filter on
+them. Each report decodes with these values:
+
+- `lookback_start=None` and `reports_complete=false`.
+- Empty `option_deliveries` and `position_settlements`.
+
+Parquet catalog migration keeps these values because it cannot recover the originals.
+
 :::warning[Time-zone database mismatch]
 With the current `Cargo.lock`, DataFusion SQL temporal functions resolve named time zones with the
 transitive `chrono-tz` 0.10.4 database (IANA 2025b). Rust core time-zone operations use Jiff 0.2.46
