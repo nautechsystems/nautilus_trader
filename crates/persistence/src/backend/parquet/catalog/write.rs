@@ -20,6 +20,9 @@
     reason = "catalog write functions validate catalog-controlled batches and forward storage errors"
 )]
 
+use std::sync::Arc;
+
+use arrow::datatypes::{DataType as ArrowDataType, Schema};
 use nautilus_serialization::arrow::catalog_identifier_from_metadata;
 
 use super::{
@@ -34,7 +37,8 @@ use super::{
 };
 use crate::{
     backend::parquet::{
-        intervals::check_new_intervals_disjoint, io::write_batches_to_object_store_create,
+        intervals::check_new_intervals_disjoint,
+        io::{encode_parquet_batches, write_batches_to_object_store_create},
         paths::catalog_filename,
     },
     common::metadata::record_batch_ts_init_range,
@@ -131,6 +135,8 @@ impl ParquetDataCatalog {
 
     /// Writes Arrow batches into catalog under a record type optional identifier.
     ///
+    /// Stores top-level `Utf8View` columns as `Utf8` to match typed record writes.
+    ///
     /// # Errors
     ///
     /// Returns an error if batches do not contain `ts_init` or cannot be persisted.
@@ -165,15 +171,17 @@ impl ParquetDataCatalog {
         }
 
         self.execute_async(|| async {
-            write_batches_to_object_store(
+            let buffer = encode_parquet_batches(
                 batches,
-                self.object_store.clone(),
+                Some(Arc::new(stored_record_schema(batches[0].schema_ref()))),
                 &object_path,
                 Some(self.compression),
                 Some(self.max_row_group_size),
                 None,
-            )
-            .await
+                None,
+            )?;
+            self.object_store.put(&object_path, buffer.into()).await?;
+            Ok(())
         })
     }
 
@@ -823,6 +831,22 @@ impl CustomDataWrite {
         let filename = catalog_filename(self.start_ts, self.end_ts, None);
         PathBuf::from(&self.directory).join(filename)
     }
+}
+
+// Parquet stores `Utf8View` and `Utf8` values the same way, so only the schema has to change
+fn stored_record_schema(schema: &Schema) -> Schema {
+    let fields: Vec<_> = schema
+        .fields()
+        .iter()
+        .map(|field| match field.data_type() {
+            ArrowDataType::Utf8View => {
+                Arc::new(field.as_ref().clone().with_data_type(ArrowDataType::Utf8))
+            }
+            _ => field.clone(),
+        })
+        .collect();
+
+    Schema::new_with_metadata(fields, schema.metadata().clone())
 }
 
 #[cfg(test)]

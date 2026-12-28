@@ -37,6 +37,7 @@ Released on TBD (UTC).
 - Fixed SBE rejecting order book deltas over 10,000 entries and depths over 10,000 levels per side
 - Fixed Parquet catalog migration rejecting records written before an optional column was added
 - Fixed Parquet consolidation rejecting directories that mix records with and without later optional columns
+- Fixed Parquet consolidation and migration rejecting Arrow records written back from a catalog query
 - Fixed Python `LiveNode` runs omitting the underlying cause of reconciliation and component startup failures
 - Fixed Binance Spot sending `icebergQty` when `display_qty` is not below the order quantity
 - Fixed Binance book snapshot and bulk instrument requests hanging on failure or cancellation

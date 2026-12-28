@@ -817,6 +817,29 @@ fn migration_adds_optional_columns_missing_from_older_records() {
 }
 
 #[rstest]
+fn migration_accepts_records_written_back_from_a_query() {
+    let source = TempDir::new().unwrap();
+    let temporary = TempDir::new().unwrap();
+    let target = temporary.path().join("destination");
+    let expected = fill_report();
+    let mut catalog = ParquetDataCatalog::builder()
+        .uri(source.path())
+        .build()
+        .unwrap();
+    let record_type = NautilusRecordType::FillReport;
+    write_queried_record(&mut catalog, record_type, &expected);
+
+    let report = migrate_parquet_catalog(config(source.path(), &target, false)).unwrap();
+    let mut catalog = ParquetDataCatalog::builder().uri(&target).build().unwrap();
+
+    assert_eq!(report.migrated_files, 1);
+    assert_eq!(
+        query_records::<FillReport>(&mut catalog, record_type, None),
+        vec![expected]
+    );
+}
+
+#[rstest]
 fn migration_rejects_records_missing_a_column_the_decoder_requires() {
     let source = TempDir::new().unwrap();
     let temporary = TempDir::new().unwrap();
@@ -923,6 +946,31 @@ fn consolidation_adds_optional_columns_missing_from_older_records(
     assert_eq!(files.len(), 1);
     assert_eq!(query(None), expected);
     assert_eq!(query(Some("is_settlement = false")), vec![older]);
+}
+
+#[rstest]
+fn consolidation_merges_records_written_back_from_a_query() {
+    let source = TempDir::new().unwrap();
+    let expected = [fill_report(), settlement_fill_report()];
+    let mut catalog = ParquetDataCatalog::builder()
+        .uri(source.path())
+        .build()
+        .unwrap();
+    let record_type = NautilusRecordType::FillReport;
+    write_queried_record(&mut catalog, record_type, &expected[0]);
+    write_record(&mut catalog, record_type, &expected[1], &[]);
+
+    catalog
+        .consolidate_catalog(None, None, Some(false), None)
+        .unwrap();
+
+    let files = catalog.list_parquet_files("data/fill_report").unwrap();
+
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        query_records::<FillReport>(&mut catalog, record_type, None),
+        expected
+    );
 }
 
 #[rstest]
@@ -1298,6 +1346,25 @@ fn settlement_fill_report() -> FillReport {
         ts_init: UnixNanos::from(4),
         ..fill_report()
     }
+}
+
+// Writes `record` to a separate catalog, then writes the batch that a query returns to `catalog`
+fn write_queried_record<T: EncodeToRecordBatch>(
+    catalog: &mut ParquetDataCatalog,
+    record_type: NautilusRecordType,
+    record: &T,
+) {
+    let directory = TempDir::new().unwrap();
+    let mut source = ParquetDataCatalog::builder()
+        .uri(directory.path())
+        .build()
+        .unwrap();
+    write_record(&mut source, record_type, record, &[]);
+
+    let batches = source
+        .query_record_batches(&record_type.into(), None, None, None, None, true)
+        .unwrap();
+    write_batch(catalog, record_type, &batches[0], &[]);
 }
 
 fn write_record<T: EncodeToRecordBatch>(

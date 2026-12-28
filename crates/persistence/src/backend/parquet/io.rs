@@ -25,7 +25,7 @@ use anyhow::Context;
 use arrow::{
     array::{Array, UInt32Array, UInt64Array},
     compute::{SortColumn, SortOptions, concat_batches, lexsort_to_indices, take_record_batch},
-    datatypes::{Metadata, Schema},
+    datatypes::{Metadata, Schema, SchemaRef},
     record_batch::RecordBatch,
 };
 #[cfg(feature = "cloud")]
@@ -246,6 +246,7 @@ async fn write_batches_to_object_store_with_mode(
 ) -> anyhow::Result<()> {
     let buffer = encode_parquet_batches(
         batches,
+        None,
         path,
         compression,
         max_row_group_size,
@@ -266,8 +267,10 @@ async fn write_batches_to_object_store_with_mode(
     Ok(())
 }
 
-fn encode_parquet_batches(
+// Writes the batches under `schema` when set, or else under the schema of the first batch
+pub(crate) fn encode_parquet_batches(
     batches: &[RecordBatch],
+    schema: Option<SchemaRef>,
     path: &ObjectPath,
     compression: Option<Compression>,
     max_row_group_size: Option<usize>,
@@ -281,7 +284,7 @@ fn encode_parquet_batches(
     // Create a temporary buffer to write the parquet data
     let mut buffer = Vec::new();
 
-    let schema = first.schema();
+    let schema = schema.unwrap_or_else(|| first.schema());
     let sorting_columns = parquet_sorting_columns(schema.as_ref())?;
     let mut props_builder = WriterProperties::builder()
         .set_compression(compression.unwrap_or(Compression::ZSTD(ZstdLevel::default())))
@@ -447,6 +450,7 @@ pub async fn combine_parquet_files_from_object_store(
 
     let buffer = encode_parquet_batches(
         &merged.batches,
+        None,
         new_file_path,
         compression,
         max_row_group_size,
@@ -483,6 +487,7 @@ pub(crate) async fn consolidate_parquet_files_from_object_store(
     let created_by = pending.created_by();
     let buffer = encode_parquet_batches(
         &merged.batches,
+        None,
         new_file_path,
         compression,
         max_row_group_size,
@@ -1355,6 +1360,7 @@ mod tests {
         let path = ObjectPath::from("data.parquet");
         let bytes = encode_parquet_batches(
             std::slice::from_ref(&batch),
+            None,
             &path,
             None,
             Some(1),
