@@ -207,6 +207,7 @@ artifact identity. A profile share selects a target; it never establishes an ela
 | 2026-12-21 | L1 book level replacement               |        Fresh-copy 95% CI | 12.21% less preloaded replay time      | Retained               |
 | 2026-12-23 | In-place replay heap update             |    95% CIs, <5% slowdown | No clear preloaded typed replay gain   | Rejected               |
 | 2026-12-23 | Matching engine cleanup                 |    95% CIs, <5% slowdown | 5.97% less preloaded passive time      | Retained               |
+| 2026-12-28 | Simulated L1 queue updates              |    95% CIs, <5% slowdown | 2.92% less typed passive run time      | Retained               |
 
 ### 2026-08-29: L1 replacement
 
@@ -1393,6 +1394,56 @@ The table shows percentage changes for preloaded canonical workloads. A/A compar
 | Baseline                | `55fc14cfd957d5a9ed09149de1deab43b7463fda2adc942b3dc6b94300f62902` | `bbdda51aea7648f3f868965ced750d3c3cbce8ff` |
 | Heap update             | `6b6ff02aad8559a17ca75dd586e8dc1709727bd9c4bf7e807557799539cb5c73` | `1d68bab4a29f650cbf5a2701e9c1827ff11d1dcc` |
 | Matching engine cleanup | `550c2fd78e19193c09256b9a41e86bc570141be25a403a837697cdeaf3d723fe` | `b67db8ae1a0e7901c8c2427ef57dccb963dab46a` |
+
+### 2026-12-28: Simulated L1 queue updates
+
+`BacktestEngine::run` takes 2.92% less time in `canonical/run_preloaded/passive_limit_orders_typed`
+(15.275 ms to 14.829 ms). The 95% t interval across six link layouts is [-4.27%, -1.54%].
+Two identical baseline copies differ by +0.47% [-0.51%, +1.45%].
+
+When the best bid falls or the best ask rises, the matching engine updates tracked queue positions in place.
+These price moves and trades through pending levels resolve queue snapshots in insertion order without
+copying the pending collection. In `gprofng` profiles of typed passive orders, the share of
+`BacktestEngine::run` CPU time in `adjust_l1_queue_on_price_move` falls from 18.58% to 16.72%.
+
+In the [December 16 trial](#2026-12-16-rejected-replay-optimizations), high-precision replay without orders
+took longer for reasons the profiles could not establish. This trial shares one cache borrow per nonempty
+scan of tracked or pending orders and checks replay across link layouts.
+The 95% t intervals across layouts exclude a 5% slowdown in preloaded high-precision replay with both
+legacy inputs (-0.02% [-2.55%, +2.57%]) and typed inputs (+1.32% [-0.88%, +3.56%]).
+Standard-precision typed replay changes by -2.16% [-5.62%, +1.43%]. All three intervals include zero.
+
+Each layout uses 12 [fresh-copy blocks](../../../docs/developer_guide/benchmarking.md#compare-fresh-executable-copies).
+The table shows percentage changes for typed passive orders and 95% bootstrap intervals from 50,000
+whole-block resamples per layout. A/A compares the baseline copies. The placebo replaces the candidate
+with a third baseline copy.
+
+| Link layout       |  Time change (95% CI) |   A/A change (95% CI) |       A/A range |
+| ----------------- | --------------------: | --------------------: | --------------: |
+| Default           | -1.61% [-2.79, -0.57] | -0.20% [-1.02, +0.80] |  [-2.13, +4.22] |
+| 19                | -2.53% [-3.87, -1.12] | +1.41% [-0.04, +2.93] |  [-3.46, +6.85] |
+| 73                | -2.49% [-4.40, -0.64] | -0.31% [-2.45, +1.61] |  [-8.63, +3.74] |
+| 157               | -2.91% [-4.10, -1.78] | +1.83% [-0.25, +3.76] |  [-5.82, +7.10] |
+| 241               | -5.40% [-7.39, -3.30] | -0.32% [-2.37, +2.38] | [-4.79, +11.67] |
+| 401               | -2.51% [-4.41, -0.26] | +0.41% [-1.30, +2.25] |  [-3.53, +5.77] |
+| Default (placebo) | -0.02% [-1.80, +1.76] | -0.50% [-1.77, +0.73] |  [-3.82, +2.20] |
+
+- **Build.** Rust 1.100.1 builds baseline `1f4e20a45939f56f0a3f42a7aa43b4cb6a00606a` and the same
+  revision with the queue changes in separate clean `bench-lto` targets. LLD shuffles `.text*` for each seed.
+- **Host.** A shared Threadripper 9980X runs Linux 7.0.0-56-generic with `powersave` and ASLR enabled.
+  Standard-precision passive orders use CPU 36. Replay uses CPU 60 for standard precision and 52 for high precision.
+- **Timing.** Criterion uses 12 samples with a 150 ms warm-up and 350 ms measurement target for passive orders.
+  Replay uses 750 ms and 900 ms, respectively. Times use geometric means of run medians, pooling both baselines.
+- **Host load.** The 33 of 72 passive blocks without observed compiler or Cargo activity lack balanced run orders.
+  Weighting layouts equally gives a time change of -2.51% [-4.60%, -0.37%] for this subset.
+- **Verification.** Canonical result and reference exports match the baseline byte for byte in each precision mode.
+
+| Default layout           | SHA-256                                                            | ELF build ID                               |
+| ------------------------ | ------------------------------------------------------------------ | ------------------------------------------ |
+| Standard baseline        | `30d2303d41fe8bf6ca1d972af0f77f649a54b8434e9ab947126b0ff50a215dd3` | `cb21c31b2a06c31b452cd376a51f83e42ae3ac71` |
+| Standard candidate       | `4703295d343eba10fdb3a54f4732e9b11170655c239b2f64d9c78d5377f328a6` | `abcaf568df1e81f27ba162d249425d20be7e850a` |
+| High-precision baseline  | `8e22275a2c8c62aadbb12dfdd1277daf3db0a8fb7146928dbce3dc6e3926cd97` | `34418d1bcf2a3004981fb57f26f7498676934c72` |
+| High-precision candidate | `35bb3d37bdeed49cc62d60874aef6c818686dda37cefbc80bf3c7e41d944dac8` | `60202ecf0007dd549a2eff5fb49f637adbc71cb3` |
 
 ## v1.231.0 and v2 comparison
 

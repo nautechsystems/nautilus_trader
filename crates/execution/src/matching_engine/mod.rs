@@ -155,7 +155,6 @@ pub struct OrderMatchingEngine {
     queue_ids_by_price: IndexMap<PriceRaw, IndexSet<ClientOrderId>>,
     queue_excess: IndexMap<ClientOrderId, QuantityRaw>,
     queue_id_scratch: Vec<ClientOrderId>,
-    queue_pending_scratch: Vec<(ClientOrderId, PriceRaw)>,
     queue_stale_scratch: Vec<ClientOrderId>,
     queue_trade_entries: Vec<(ClientOrderId, QuantityRaw, QuantityRaw)>,
     prev_bid_price_raw: PriceRaw,
@@ -259,7 +258,6 @@ impl OrderMatchingEngine {
             queue_ids_by_price: IndexMap::new(),
             queue_excess: IndexMap::new(),
             queue_id_scratch: Vec::new(),
-            queue_pending_scratch: Vec::new(),
             queue_stale_scratch: Vec::new(),
             queue_trade_entries: Vec::new(),
             prev_bid_price_raw: 0,
@@ -367,7 +365,6 @@ impl OrderMatchingEngine {
         self.queue_ids_by_price.clear();
         self.queue_excess.clear();
         self.queue_id_scratch.clear();
-        self.queue_pending_scratch.clear();
         self.queue_stale_scratch.clear();
         self.queue_trade_entries.clear();
         self.prev_bid_price_raw = 0;
@@ -782,7 +779,8 @@ impl OrderMatchingEngine {
         let price_precision = self.instrument.price_precision();
 
         for (client_order_id, price_raw, ahead_raw) in tracked {
-            let Some(order_side) = self.queue_order_side(client_order_id) else {
+            let Some(order_side) = Self::queue_order_side(&self.cache.borrow(), client_order_id)
+            else {
                 stale.push(client_order_id);
                 continue;
             };
@@ -951,7 +949,7 @@ impl OrderMatchingEngine {
                 continue;
             }
 
-            let Some(side) = self.queue_order_side(client_order_id) else {
+            let Some(side) = Self::queue_order_side(&self.cache.borrow(), client_order_id) else {
                 stale.push(client_order_id);
                 continue;
             };
@@ -1015,85 +1013,42 @@ impl OrderMatchingEngine {
         new_size_raw: QuantityRaw,
         order_side: OrderSide,
     ) {
-        let mut keys = Self::take_cleared(&mut self.queue_id_scratch);
-        keys.extend(self.queue_ahead_total.keys().copied());
-        let mut stale = Self::take_cleared(&mut self.queue_stale_scratch);
-
-        for client_order_id in keys.iter().copied() {
-            let Some(&(order_price_raw, ahead_raw)) = self.queue_ahead_total.get(&client_order_id)
-            else {
-                continue;
-            };
-
-            let Some(side) = self.queue_order_side(client_order_id) else {
-                stale.push(client_order_id);
-                continue;
-            };
-
+        // BUY orders crossed when bid drops below order price
+        // SELL orders crossed when ask rises above order price
+        let snapshot = |side, order_price_raw| {
             if side != order_side {
-                continue;
+                None
+            } else if Self::queue_price_crossed(side, order_price_raw, new_price_raw) {
+                Some(0)
+            } else {
+                (order_price_raw == new_price_raw).then_some(new_size_raw)
+            }
+        };
+
+        if !self.queue_ahead_total.is_empty() {
+            let mut stale = Self::take_cleared(&mut self.queue_stale_scratch);
+            let cache = self.cache.borrow();
+            for (id, (price_raw, ahead_raw)) in &mut self.queue_ahead_total {
+                let Some(side) = Self::queue_order_side(&cache, *id) else {
+                    stale.push(*id);
+                    continue;
+                };
+
+                if let Some(size_raw) = snapshot(side, *price_raw) {
+                    *ahead_raw = min(*ahead_raw, size_raw);
+                }
             }
 
-            // BUY orders crossed when bid drops below order price
-            // SELL orders crossed when ask rises above order price
-            let crossed = match order_side {
-                OrderSide::Buy => order_price_raw > new_price_raw,
-                _ => order_price_raw < new_price_raw,
-            };
+            drop(cache);
 
-            if crossed {
-                self.queue_ahead_total
-                    .insert(client_order_id, (order_price_raw, 0));
-            } else if order_price_raw == new_price_raw && ahead_raw > new_size_raw {
-                self.queue_ahead_total
-                    .insert(client_order_id, (order_price_raw, new_size_raw));
-            }
-        }
-
-        for id in stale.drain(..) {
-            self.remove_queue_position(id);
-        }
-
-        let mut pending = Self::take_cleared(&mut self.queue_pending_scratch);
-        pending.extend(
-            self.queue_pending
-                .iter()
-                .map(|(&client_order_id, &price_raw)| (client_order_id, price_raw)),
-        );
-
-        for (client_order_id, order_price_raw) in pending.iter().copied() {
-            let Some(side) = self.queue_order_side(client_order_id) else {
-                stale.push(client_order_id);
-                continue;
-            };
-
-            if side != order_side {
-                continue;
+            for id in stale.drain(..) {
+                self.remove_queue_position(id);
             }
 
-            let crossed = match order_side {
-                OrderSide::Buy => order_price_raw > new_price_raw,
-                _ => order_price_raw < new_price_raw,
-            };
-
-            if crossed {
-                self.queue_pending.shift_remove(&client_order_id);
-                self.queue_ahead_total
-                    .insert(client_order_id, (order_price_raw, 0));
-            } else if order_price_raw == new_price_raw {
-                self.queue_pending.shift_remove(&client_order_id);
-                self.queue_ahead_total
-                    .insert(client_order_id, (order_price_raw, new_size_raw));
-            }
+            self.queue_stale_scratch = stale;
         }
 
-        for id in stale.drain(..) {
-            self.remove_queue_position(id);
-        }
-
-        self.queue_id_scratch = keys;
-        self.queue_pending_scratch = pending;
-        self.queue_stale_scratch = stale;
+        self.resolve_pending_l1_orders(snapshot);
     }
 
     fn resolve_pending_l1_snapshots(
@@ -1117,7 +1072,7 @@ impl OrderMatchingEngine {
                 continue;
             };
 
-            let Some(side) = self.queue_order_side(client_order_id) else {
+            let Some(side) = Self::queue_order_side(&self.cache.borrow(), client_order_id) else {
                 stale.push(client_order_id);
                 continue;
             };
@@ -1145,44 +1100,59 @@ impl OrderMatchingEngine {
     }
 
     fn resolve_pending_on_trade(&mut self, trade_price_raw: PriceRaw) {
-        let mut pending = Self::take_cleared(&mut self.queue_pending_scratch);
-        pending.extend(
-            self.queue_pending
-                .iter()
-                .map(|(&client_order_id, &price_raw)| (client_order_id, price_raw)),
-        );
-        let mut stale = Self::take_cleared(&mut self.queue_stale_scratch);
+        // Trade through a pending level proves the queue was crossed
+        self.resolve_pending_l1_orders(|side, price_raw| {
+            Self::queue_price_crossed(side, price_raw, trade_price_raw).then_some(0)
+        });
+    }
 
-        for (client_order_id, order_price_raw) in pending.iter().copied() {
-            let Some(side) = self.queue_order_side(client_order_id) else {
-                stale.push(client_order_id);
-                continue;
-            };
-
-            // Trade through a pending level proves the queue was crossed
-            let crossed = match side {
-                OrderSide::Buy => trade_price_raw < order_price_raw,
-                OrderSide::Sell => trade_price_raw > order_price_raw,
-            };
-
-            if crossed {
-                self.queue_pending.shift_remove(&client_order_id);
-                self.queue_ahead_total
-                    .insert(client_order_id, (order_price_raw, 0));
-            }
+    fn resolve_pending_l1_orders(
+        &mut self,
+        snapshot: impl Fn(OrderSide, PriceRaw) -> Option<QuantityRaw>,
+    ) {
+        if self.queue_pending.is_empty() {
+            return;
         }
+
+        let mut stale = Self::take_cleared(&mut self.queue_stale_scratch);
+        let cache = self.cache.borrow();
+        self.queue_pending.retain(|id, price_raw| {
+            let Some(side) = Self::queue_order_side(&cache, *id) else {
+                // Leave the price available for remove_queue_position to clear the price index
+                stale.push(*id);
+                return true;
+            };
+
+            let Some(ahead_raw) = snapshot(side, *price_raw) else {
+                return true;
+            };
+
+            self.queue_ahead_total.insert(*id, (*price_raw, ahead_raw));
+            false
+        });
+
+        drop(cache);
 
         for id in stale.drain(..) {
             self.remove_queue_position(id);
         }
 
-        self.queue_pending_scratch = pending;
         self.queue_stale_scratch = stale;
     }
 
-    fn queue_order_side(&self, client_order_id: ClientOrderId) -> Option<OrderSide> {
-        self.cache
-            .borrow()
+    fn queue_price_crossed(
+        side: OrderSide,
+        order_price_raw: PriceRaw,
+        price_raw: PriceRaw,
+    ) -> bool {
+        match side {
+            OrderSide::Buy => price_raw < order_price_raw,
+            OrderSide::Sell => price_raw > order_price_raw,
+        }
+    }
+
+    fn queue_order_side(cache: &Cache, client_order_id: ClientOrderId) -> Option<OrderSide> {
+        cache
             .order_ref(&client_order_id)
             .filter(|order| !order.is_closed())
             .map(|order| order.order_side())

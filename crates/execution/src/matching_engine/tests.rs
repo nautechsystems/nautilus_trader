@@ -5399,6 +5399,80 @@ fn test_l3_queue_position_replay_databento_mbo_stays_synced() {
 }
 
 #[rstest]
+fn test_l1_queue_price_move_preserves_pending_and_resolved_order() {
+    let (mut engine, _) = queue_amend_engine(BookType::L1_MBP, OrderPriorityResetPolicy::default());
+    let instrument_id = engine.instrument.id();
+    let prices = ["100.00", "98.00", "97.00", "99.00", "96.00"].map(Price::from);
+    let ids = prices.map(|price| ClientOrderId::from(format!("QUEUE-{price}")));
+    let ask = Price::from("101.00");
+    let ask_id = ClientOrderId::from("QUEUE-ASK");
+    let bids = ids
+        .into_iter()
+        .zip(prices)
+        .map(|(id, price)| (id, price, OrderSide::Buy));
+
+    for (id, price, side) in bids.chain([(ask_id, ask, OrderSide::Sell)]) {
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument_id)
+            .client_order_id(id)
+            .side(side)
+            .price(price)
+            .quantity(Quantity::from("1.000"))
+            .submit(true)
+            .build();
+        process_cached_order(&mut engine, &mut order, AccountId::from("SIM-001"));
+    }
+
+    let bid_size = Quantity::from("7.000");
+    let ask_size = Quantity::from("9.000");
+    engine.process_quote_tick(&QuoteTick::new(
+        instrument_id,
+        prices[1],
+        ask,
+        bid_size,
+        ask_size,
+        2.into(),
+        2.into(),
+    ));
+
+    assert_eq!(
+        engine.queue_pending.into_iter().collect::<Vec<_>>(),
+        [2, 4].map(|i| (ids[i], prices[i].raw()))
+    );
+    assert_eq!(
+        engine.queue_ahead_total.into_iter().collect::<Vec<_>>(),
+        [
+            (ids[0], (prices[0].raw(), 0)),
+            (ask_id, (ask.raw(), ask_size.raw())),
+            (ids[1], (prices[1].raw(), bid_size.raw())),
+            (ids[3], (prices[3].raw(), 0)),
+        ]
+    );
+}
+
+#[rstest]
+fn test_l1_queue_trade_without_orders_skips_cache_borrow() {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let (mut engine, cache) = get_queue_engine(instrument, BookType::L1_MBP);
+
+    let trade = TradeTick::new(
+        engine.instrument.id(),
+        Price::from("100.00"),
+        Quantity::from("1.000"),
+        AggressorSide::Sell,
+        TradeId::from("EMPTY"),
+        1.into(),
+        1.into(),
+    );
+
+    let _cache = cache.borrow_mut();
+
+    engine.process_trade_tick(&trade);
+
+    assert_eq!(engine.core.last, Some(trade.price));
+}
+
+#[rstest]
 #[case::buy(OrderSide::Buy, AggressorSide::Sell)]
 #[case::sell(OrderSide::Sell, AggressorSide::Buy)]
 fn test_l1_partial_queue_trades_preserve_remaining_ahead(
