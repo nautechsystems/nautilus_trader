@@ -113,17 +113,19 @@ fn process_mass_status_for_reconciliation_inner(
         return Ok(reports);
     }
 
+    // Startup queues reported orders first and then orphan fills, retaining ties by queue order
+    let replay_key = |fill: &FillSnapshot| {
+        (
+            fill.ts_event,
+            reports
+                .orders
+                .get_index_of(&fill.venue_order_id)
+                .unwrap_or(usize::MAX),
+        )
+    };
+
     if divides_notional_by_price {
-        // Startup queues reported orders first and then orphan fills, retaining ties by queue order
-        snapshots.sort_by_key(|fill| {
-            (
-                fill.ts_event,
-                reports
-                    .orders
-                    .get_index_of(&fill.venue_order_id)
-                    .unwrap_or(usize::MAX),
-            )
-        });
+        snapshots.sort_by_key(replay_key);
     } else {
         snapshots.sort_by_key(|fill| fill.ts_event);
     }
@@ -135,6 +137,19 @@ fn process_mass_status_for_reconciliation_inner(
         divides_notional_by_price,
         Some(inverse_reconciliation_price_ceiling(instrument)),
     );
+
+    // Startup cannot validate a non-positive average, so only positive prices can keep real fills
+    if matches!(result, FillAdjustmentResult::ReplaceCurrentLifecycle { .. })
+        && snapshots.iter().all(|fill| fill.px > Decimal::ZERO)
+    {
+        snapshots.sort_by_key(replay_key);
+        let (qty, value) = simulate_position(&snapshots, divides_notional_by_price);
+
+        // Keep the real fills when startup replays them to the venue position
+        if check_position_match(qty, value, &venue_position, tol) {
+            result = FillAdjustmentResult::NoAdjustment;
+        }
+    }
 
     if generate_synthetic_reports
         && divides_notional_by_price
