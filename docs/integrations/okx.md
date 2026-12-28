@@ -1737,15 +1737,15 @@ window unverified.
 ### Bar history
 
 OKX defaults to 100 candles and allows up to 300 per request on both endpoints. The adapter pages
-backward. For each page, it first chooses an endpoint by the age of the cursor relative to the time
-the request began. A page can span the two-hour boundary.
+backward. For each page, the adapter measures the cursor's age relative to the time the request began.
+A page can span the two-hour boundary.
 
-- For a cursor less than two hours old, the adapter requests up to 300 bars from
+- For a cursor less than two hours old, the adapter normally requests up to 300 bars from
   [`GET /api/v5/market/candles`](https://www.okx.com/docs-v5/en/#order-book-trading-market-data-get-candlesticks),
-  which covers the latest 1,440 candles.
-- For a cursor at least two hours old, the adapter requests up to 100 bars from
+  which covers the latest 1,440 candles (24 minutes for one-second bars).
+- For a cursor at least two hours old, or after a bounded one-second request switches to history,
+  the adapter requests up to 100 bars from
   [`GET /api/v5/market/history-candles`](https://www.okx.com/docs-v5/en/#order-book-trading-market-data-get-candlesticks-history).
-  OKX limits one-second history to the last three months.
 
 During pagination, the adapter caps each page at the remaining `limit`. Its 500-page budget counts
 non-empty replies, including repeats. Empty replies can raise the HTTP request count above 500.
@@ -1770,13 +1770,18 @@ With only `end`, the adapter sets the cursor 1 ms before `end`, then moves it ba
 keep it at least one bar or one minute behind the current time, whichever is longer.
 For monthly bars, the adapter uses 30 days per month for this adjustment.
 
-With either bound, an empty page stops pagination. For example, the latest 1,440 one-second candles
-span only 24 minutes. A request with `end` one hour ago can return no bars even when the history
-endpoint has them.
+On spot, margin, swaps, and futures, OKX provides **one-second history** for the last three months.
+It excludes options. For supported products, an empty recent page switches one-second requests
+with `start`, `end`, or both to history. The adapter keeps the bars already returned, retries at the same
+cursor, and uses history for the rest of pagination. Other empty pages stop bounded pagination.
 
-If you set both bounds and pagination finds no matching bars, the adapter makes one final request
-for 300 candles with `before` set to `end`. It uses history only if `end` is at least 101 days old.
-Otherwise it uses the recent endpoint. The adapter still filters the result by close time and applies `limit`.
+For a bounded request that uses only history, 500 full pages hold 50,000 one-second bars.
+Allow for short or repeated pages when splitting the window.
+
+If you set **both bounds** and pagination finds **no matching bars**, the adapter makes one final
+request for 300 candles with `before` set to `end`. It uses history only if `end` is at least 101 days old.
+Otherwise it uses the recent endpoint. With `before` alone, OKX returns the latest candles.
+The adapter still filters by close time and applies `limit`.
 
 **Coverage** requires the oldest returned bar to close in `[start, start + bar duration)`.
 The adapter never certifies coverage for monthly bars or for results that include an unconfirmed

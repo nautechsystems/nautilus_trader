@@ -3909,10 +3909,17 @@ async fn test_request_bars_latest_stops_without_progress(#[case] empty: bool) {
     assert_eq!(bars[0].ts_event.as_i64() / 1_000_000, open.as_millisecond());
 }
 
-async fn request_latest_bars(
-    limit: u32,
+async fn request_bar_pages(
+    bar_type: BarType,
+    start: Option<Timestamp>,
+    end: Option<Timestamp>,
+    limit: Option<u32>,
     pages: Vec<Vec<Value>>,
-) -> (Vec<Bar>, Vec<(String, Option<i64>, u32)>) {
+) -> (
+    Vec<Bar>,
+    OKXHistoryCoverage,
+    Vec<(String, HashMap<String, String>)>,
+) {
     let requests = Arc::new(tokio::sync::Mutex::new(Vec::new()));
     let captured = requests.clone();
     let pages = Arc::new(pages);
@@ -3950,21 +3957,33 @@ async fn request_latest_bars(
     )
     .unwrap();
     client.cache_instruments(&load_instruments_any());
-    let bar_type = BarType::from("BTC-USD.OKX-1-MINUTE-LAST-EXTERNAL");
+    client.cache_instruments(&load_swap_instruments_any());
+    client.cache_instruments(&load_instruments_from("http_get_instruments_futures.json"));
+    client.cache_instruments(&load_instruments_from("http_get_instruments_option.json"));
 
-    let request = client.request_bars_with_coverage(bar_type, None, None, Some(limit));
+    let request = client.request_bars_with_coverage(bar_type, start, end, limit);
     let (bars, coverage) = tokio::time::timeout(Duration::from_secs(5), request)
         .await
-        .expect("latest bar pagination did not stop")
+        .expect("bar pagination did not stop")
         .unwrap();
     server.abort();
+
+    let requests = requests.lock().await.drain(..).collect();
+    (bars, coverage, requests)
+}
+
+async fn request_latest_bars(
+    limit: u32,
+    pages: Vec<Vec<Value>>,
+) -> (Vec<Bar>, Vec<(String, Option<i64>, u32)>) {
+    let bar_type = BarType::from("BTC-USD.OKX-1-MINUTE-LAST-EXTERNAL");
+    let (bars, coverage, requests) =
+        request_bar_pages(bar_type, None, None, Some(limit), pages).await;
 
     assert_eq!(coverage, OKXHistoryCoverage::Unverified);
 
     let requests = requests
-        .lock()
-        .await
-        .drain(..)
+        .into_iter()
         .map(|(path, params)| {
             assert_eq!(params["instId"], "BTC-USD");
             assert_eq!(params["bar"], "1m");
@@ -3985,6 +4004,185 @@ fn assert_minute_bars(bars: &[Bar], first: Timestamp, count: usize) {
         assert_eq!(bar.ts_event.as_i64(), open_ms * 1_000_000);
         assert_eq!(bar.ts_init.as_i64(), (open_ms + 60_000) * 1_000_000);
     }
+}
+
+#[rstest]
+#[case::end_recent(false, true, 5)]
+#[case::end_crossing(false, true, 2)]
+#[case::end_older(false, true, 0)]
+#[case::start_recent(true, false, 5)]
+#[case::start_crossing(true, false, 2)]
+#[case::start_empty_recent(true, false, 0)]
+#[case::range_recent(true, true, 5)]
+#[case::range_crossing(true, true, 2)]
+#[case::range_older(true, true, 0)]
+#[tokio::test]
+async fn test_request_bars_one_second_across_recent_depth(
+    #[case] has_start: bool,
+    #[case] has_end: bool,
+    #[case] recent: usize,
+) {
+    let bar_type = BarType::from("BTC-USD.OKX-1-SECOND-LAST-EXTERNAL");
+    let first =
+        Timestamp::from_second(Timestamp::now().as_second() - 1_445 + recent as i64).unwrap();
+    let start = has_start.then_some(first + SignedDuration::from_secs(1));
+    let end = has_end.then_some(first + SignedDuration::from_secs(5));
+    let limit = (!has_start).then_some(5);
+    let mut rows = candles(first, 5, 1_000);
+    rows.reverse();
+    let history = rows.split_off(recent);
+    let mut pages = vec![rows];
+
+    let range = has_start && has_end;
+    let before = range.then_some(first.as_millisecond() - 1);
+    let mut after = end.map(|t| t.as_millisecond() - i64::from(!range));
+    let mut expected = vec![(CANDLES, after, before, limit.unwrap_or(300))];
+
+    if !history.is_empty() {
+        let remaining = limit.map(|n| n - recent as u32);
+
+        if recent > 0 {
+            pages.push(Vec::new());
+            after = Some(first.as_millisecond() + (5 - recent as i64) * 1_000 - i64::from(!range));
+            expected.push((CANDLES, after, before, remaining.unwrap_or(300)));
+        }
+
+        pages.push(history);
+        expected.push((HISTORY_CANDLES, after, before, remaining.unwrap_or(100)));
+    }
+
+    let (bars, coverage, requests) = request_bar_pages(bar_type, start, end, limit, pages).await;
+
+    assert_second_bar_requests(&requests, &expected);
+
+    let expected_coverage = if has_start {
+        OKXHistoryCoverage::Complete
+    } else {
+        OKXHistoryCoverage::Unverified
+    };
+
+    assert_eq!(coverage, expected_coverage);
+    assert_eq!(bars.len(), 5);
+
+    for (index, bar) in bars.iter().enumerate() {
+        let open = first + SignedDuration::from_secs(index as i64);
+        assert_eq!(bar.ts_event, UnixNanos::from(open));
+        assert_eq!(
+            bar.ts_init,
+            UnixNanos::from(open + SignedDuration::from_secs(1))
+        );
+    }
+}
+
+#[rstest]
+#[case::one_second("BTC-USD.OKX-1-SECOND-LAST-EXTERNAL", &[CANDLES, HISTORY_CANDLES])]
+#[case::swap("BTC-USDT-SWAP.OKX-1-SECOND-LAST-EXTERNAL", &[CANDLES, HISTORY_CANDLES])]
+#[case::futures("BTC-USD-241220.OKX-1-SECOND-LAST-EXTERNAL", &[CANDLES, HISTORY_CANDLES])]
+#[case::minute("BTC-USD.OKX-1-MINUTE-LAST-EXTERNAL", &[CANDLES])]
+#[case::option("BTC-USD-241217-92000-C.OKX-1-SECOND-LAST-EXTERNAL", &[CANDLES])]
+#[tokio::test]
+async fn test_request_bars_end_only_empty_pages(#[case] bar_type: &str, #[case] expected: &[&str]) {
+    let end = Timestamp::now() - SignedDuration::from_hours(1);
+    let (bars, coverage, requests) = request_bar_pages(
+        BarType::from(bar_type),
+        None,
+        Some(end),
+        Some(3),
+        Vec::new(),
+    )
+    .await;
+
+    let paths: Vec<_> = requests.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(paths, expected);
+    assert!(bars.is_empty());
+    assert_eq!(coverage, OKXHistoryCoverage::Unverified);
+}
+
+#[tokio::test]
+async fn test_request_bars_one_second_continues_history_to_limit() {
+    let first = Timestamp::from_second(Timestamp::now().as_second() - 3_600).unwrap();
+    let end = first + SignedDuration::from_secs(101);
+    let mut history = candles(first, 101, 1_000);
+    history.reverse();
+    let oldest = history.split_off(100);
+    let bar_type = BarType::from("BTC-USD.OKX-1-SECOND-LAST-EXTERNAL");
+
+    let (bars, coverage, requests) = request_bar_pages(
+        bar_type,
+        None,
+        Some(end),
+        Some(101),
+        vec![Vec::new(), history, oldest],
+    )
+    .await;
+
+    let after = Some(end.as_millisecond() - 1);
+    assert_second_bar_requests(
+        &requests,
+        &[
+            (CANDLES, after, None, 101),
+            (HISTORY_CANDLES, after, None, 100),
+            (HISTORY_CANDLES, Some(first.as_millisecond() + 999), None, 1),
+        ],
+    );
+    assert_eq!(coverage, OKXHistoryCoverage::Unverified);
+    assert_eq!(bars.len(), 101);
+    assert_eq!(bars[0].ts_event, UnixNanos::from(first));
+    assert_eq!(bars[100].ts_init, UnixNanos::from(end));
+}
+
+#[tokio::test]
+async fn test_request_bars_one_second_latest_returns_to_recent_after_fallback() {
+    let first = Timestamp::from_second(Timestamp::now().as_second() - 300).unwrap();
+    let second = first + SignedDuration::from_secs(1);
+    let third = first + SignedDuration::from_secs(2);
+    let bar_type = BarType::from("BTC-USD.OKX-1-SECOND-LAST-EXTERNAL");
+    let pages = vec![
+        candles(third, 1, 1_000),
+        Vec::new(),
+        candles(second, 1, 1_000),
+        candles(first, 1, 1_000),
+    ];
+
+    let (bars, coverage, requests) = request_bar_pages(bar_type, None, None, Some(3), pages).await;
+
+    assert_second_bar_requests(
+        &requests,
+        &[
+            (CANDLES, None, None, 3),
+            (CANDLES, Some(third.as_millisecond()), None, 2),
+            (HISTORY_CANDLES, Some(third.as_millisecond()), None, 2),
+            (CANDLES, Some(second.as_millisecond()), None, 1),
+        ],
+    );
+    assert_eq!(coverage, OKXHistoryCoverage::Unverified);
+    assert_eq!(bars.len(), 3);
+    assert_eq!(bars[0].ts_event, UnixNanos::from(first));
+    assert_eq!(bars[2].ts_event, UnixNanos::from(third));
+}
+
+fn assert_second_bar_requests(
+    requests: &[(String, HashMap<String, String>)],
+    expected: &[(&str, Option<i64>, Option<i64>, u32)],
+) {
+    let actual: Vec<_> = requests
+        .iter()
+        .map(|(path, params)| {
+            assert_eq!(params["instId"], "BTC-USD");
+            assert_eq!(params["bar"], "1s");
+            let after = params.get("after").map(|v| v.parse::<i64>().unwrap());
+            let before = params.get("before").map(|v| v.parse::<i64>().unwrap());
+
+            (
+                path.as_str(),
+                after,
+                before,
+                params["limit"].parse::<u32>().unwrap(),
+            )
+        })
+        .collect();
+
+    assert_eq!(actual, expected);
 }
 
 #[rstest]
@@ -11423,11 +11621,15 @@ async fn test_request_trades_coverage_is_unverified_when_history_ends_before_the
 }
 
 fn minute_candles(first: Timestamp, count: i64) -> Vec<Value> {
+    candles(first, count, 60_000)
+}
+
+fn candles(first: Timestamp, count: i64, interval_ms: i64) -> Vec<Value> {
     let template = load_test_data("http_get_candlesticks.json")["data"][0].clone();
     (0..count)
         .map(|index| {
             let mut candle = template.clone();
-            candle[0] = json!((first.as_millisecond() + index * 60_000).to_string());
+            candle[0] = json!((first.as_millisecond() + index * interval_ms).to_string());
             candle[3] = json!("33500.1");
             candle[8] = json!("1");
             candle

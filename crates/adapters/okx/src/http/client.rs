@@ -4245,37 +4245,32 @@ impl OKXHttpClient {
             }
         }
 
+        let bounded_seconds = mode != Mode::Latest
+            && bar_param == "1s"
+            && matches!(
+                inst,
+                InstrumentAny::CurrencyPair(_)
+                    | InstrumentAny::CryptoPerpetual(_)
+                    | InstrumentAny::CryptoFuture(_)
+            );
+        let mut history_only = false;
         let mut progressless_loops = 0_u8;
         let mut truncated = false;
         // Open times of candles OKX has not confirmed yet; they rule out a covered window
         let mut unconfirmed: Vec<UnixNanos> = Vec::new();
 
         loop {
-            if let Some(lim) = limit
-                && lim > 0
-                && out.len() >= lim as usize
-            {
-                break;
-            }
-
             if pages >= max_pages {
                 log::warn!("Hit page limit of {max_pages}");
                 truncated = true;
                 break;
             }
 
-            let pivot_ms = if let Some(a) = after_ms {
-                a
-            } else if let Some(b) = before_ms {
-                b
-            } else {
-                now_ms
-            };
-
             // History can lag behind recent candles, and the recent endpoint has limited depth
+            let pivot_ms = after_ms.or(before_ms).unwrap_or(now_ms);
             let age_ms = now_ms.saturating_sub(pivot_ms);
             let age_hours = age_ms / (60 * 60 * 1000);
-            let using_history = age_hours > 1;
+            let using_history = history_only || age_hours > 1;
             let page_ceiling = if using_history { HISTORY_PAGE_CAP } else { 300 };
             let remaining = limit
                 .filter(|&l| l > 0) // Treat limit=0 as no limit
@@ -4322,6 +4317,12 @@ impl OKXHttpClient {
                     .await
                     .map_err(anyhow::Error::new)?
             };
+
+            // The latest 1,440 one-second candles span only 24 minutes
+            if raw.is_empty() && bounded_seconds && !using_history {
+                history_only = true;
+                continue;
+            }
 
             if raw.is_empty() {
                 if !matches!(mode, Mode::Latest) || using_history {
@@ -9161,20 +9162,35 @@ mod tests {
     }
 
     #[rstest]
-    #[case::range(true, None, 200)]
-    #[case::latest(false, None, 400)]
-    #[case::latest_zero_limit(false, Some(0), 400)]
+    #[case::range("MINUTE", true, None, 200)]
+    #[case::range_crossing_recent_depth("SECOND", true, None, 150)]
+    #[case::latest("MINUTE", false, None, 400)]
+    #[case::latest_zero_limit("MINUTE", false, Some(0), 400)]
     #[tokio::test]
     async fn test_request_bars_paged_is_truncated_at_the_page_cap(
+        #[case] unit: &str,
         #[case] bounded: bool,
         #[case] limit: Option<u32>,
         #[case] expected: usize,
     ) {
-        let first: Timestamp = "2026-09-01T00:00:00Z".parse().unwrap();
-        let candles: Vec<serde_json::Value> = (0..1_440_i64)
+        use axum::{extract::Query, http::Uri};
+
+        const RECENT_SECONDS: usize = 50;
+
+        let bar_type = BarType::from(format!("BTC-USD.OKX-1-{unit}-LAST-EXTERNAL").as_str());
+        let interval = bar_type.spec().timedelta();
+
+        let first: Timestamp = if unit == "SECOND" {
+            Timestamp::from_second(Timestamp::now().as_second() - 2 * 1_440 + RECENT_SECONDS as i64)
+                .unwrap()
+        } else {
+            "2026-09-01T00:00:00Z".parse().unwrap()
+        };
+
+        let candles: Vec<serde_json::Value> = (0..1_440)
             .rev()
             .map(|index| {
-                let ts = first.as_millisecond() + index * 60_000;
+                let ts = (first + interval * index).as_millisecond();
                 serde_json::json!([
                     ts.to_string(),
                     "33528.6",
@@ -9190,7 +9206,7 @@ mod tests {
             .collect();
 
         let route = axum::routing::get(
-            move |axum::extract::Query(params): axum::extract::Query<HashMap<String, String>>| {
+            move |uri: Uri, Query(params): Query<HashMap<String, String>>| {
                 let candles = candles.clone();
 
                 async move {
@@ -9200,8 +9216,15 @@ mod tests {
                         .get("limit")
                         .map_or(100, |v| v.parse::<usize>().unwrap());
 
+                    let depth = if params["bar"] == "1s" && uri.path() == "/api/v5/market/candles" {
+                        RECENT_SECONDS
+                    } else {
+                        candles.len()
+                    };
+
                     let data: Vec<serde_json::Value> = candles
                         .into_iter()
+                        .take(depth)
                         .filter(|c| {
                             let ts = c[0].as_str().unwrap().parse::<i64>().unwrap();
                             after.is_none_or(|a| ts < a) && before.is_none_or(|b| ts > b)
@@ -9238,9 +9261,9 @@ mod tests {
 
         let (bars, coverage) = client
             .request_bars_paged(
-                BarType::from("BTC-USD.OKX-1-MINUTE-LAST-EXTERNAL"),
+                bar_type,
                 bounded.then_some(first - jiff::SignedDuration::from_hours(216)),
-                bounded.then_some(first + jiff::SignedDuration::from_hours(24)),
+                bounded.then_some(first + interval * 1_440),
                 limit,
                 2,
             )
@@ -9251,13 +9274,9 @@ mod tests {
         assert_eq!(bars.len(), expected);
 
         for (index, bar) in bars.iter().enumerate() {
-            let minute = (1_440 - expected + index) as i64;
-            let open = first + jiff::SignedDuration::from_mins(minute);
+            let open = first + interval * (1_440 - expected + index) as i32;
             assert_eq!(bar.ts_event, UnixNanos::from(open));
-            assert_eq!(
-                bar.ts_init,
-                UnixNanos::from(open + jiff::SignedDuration::from_mins(1))
-            );
+            assert_eq!(bar.ts_init, UnixNanos::from(open + interval));
         }
     }
 }
