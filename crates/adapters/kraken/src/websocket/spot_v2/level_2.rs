@@ -44,7 +44,8 @@ use super::{
     parse::parse_book_deltas,
 };
 use crate::{
-    book::sync::BookSyncTracker, common::consts::KRAKEN_PAIR_DECIMALS_KEY,
+    book::sync::BookSyncTracker,
+    common::consts::{KRAKEN_PAIR_DECIMALS_KEY, KRAKEN_QTY_DECIMALS_KEY},
     websocket::error::KrakenWsError,
 };
 
@@ -372,6 +373,14 @@ impl L2BookState {
         }
     }
 
+    pub(crate) fn is_live_request(&self, instrument_id: InstrumentId, req_id: u64) -> bool {
+        self.live_request.get(&instrument_id) == Some(&req_id)
+    }
+
+    pub(crate) fn defer_snapshot_deadline(&mut self, instrument_id: InstrumentId, now: Instant) {
+        self.sync.defer_deadline(instrument_id, now);
+    }
+
     pub(crate) fn reject_subscription(
         &mut self,
         instrument_id: InstrumentId,
@@ -677,7 +686,7 @@ fn checksum_mismatch(
     let local = compute_checksum(
         shadow,
         price_wire_scale(instrument),
-        instrument.size_precision(),
+        qty_wire_scale(instrument),
         buffer,
         scratch,
     );
@@ -692,15 +701,29 @@ fn checksum_mismatch(
 
 /// The scale the venue sends prices at.
 ///
-/// `AssetPairs` declares it as `pair_decimals`, carried on the instrument only when it is finer
-/// than the tick-size precision the instrument's prices use.
-fn price_wire_scale(instrument: &InstrumentAny) -> u8 {
+/// `AssetPairs` declares it as `pair_decimals`, and for tokenized assets the WebSocket v2
+/// `instrument` channel updates it from `ws_display_price_precision`.
+pub(crate) fn price_wire_scale(instrument: &InstrumentAny) -> u8 {
     instrument
         .info()
         .and_then(|info| info.get(KRAKEN_PAIR_DECIMALS_KEY))
         .and_then(serde_json::Value::as_u64)
         .and_then(|scale| u8::try_from(scale).ok())
         .unwrap_or_else(|| instrument.price_precision())
+}
+
+/// The scale the venue sends quantities at.
+///
+/// For tokenized assets, the WebSocket v2 `instrument` channel may report a `qty_precision`
+/// different from the instrument's `size_precision` (which preserves REST `lot_decimals` for
+/// historical fills).
+pub(crate) fn qty_wire_scale(instrument: &InstrumentAny) -> u8 {
+    instrument
+        .info()
+        .and_then(|info| info.get(KRAKEN_QTY_DECIMALS_KEY))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|scale| u8::try_from(scale).ok())
+        .unwrap_or_else(|| instrument.size_precision())
 }
 
 /// Computes Kraken's `book` checksum over the top ten levels of each side of `book`.

@@ -1548,3 +1548,104 @@ async fn test_websocket_subscribe_instruments_with_tokenized_assets() {
     drop(subs);
     client.disconnect().await.unwrap();
 }
+
+#[rstest]
+#[tokio::test]
+async fn test_websocket_replays_instrument_before_book_on_reconnect() {
+    let state = Arc::new(TestServerState::default());
+    let url = start_test_server(state.clone()).await;
+
+    let (system_tx, mut system_rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_system_event_sender(system_tx);
+    let registry = SocketReconnectRegistry::default();
+    let control = SocketControl::with_registry(
+        ClientId::from("KRAKEN"),
+        Some(Venue::from("KRAKEN")),
+        "kraken-spot-instrument-replay",
+        &registry,
+    );
+
+    let config = KrakenDataClientConfig {
+        ws_public_url: Some(url),
+        ..Default::default()
+    };
+
+    let mut client = KrakenSpotWebSocketClient::new(config, CancellationToken::new(), None)
+        .unwrap()
+        .with_socket_control(control);
+
+    client.connect().await.unwrap();
+    client.wait_until_active(5.0).await.unwrap();
+
+    // Drain initial Connected event
+    let _ = tokio::time::timeout(Duration::from_secs(2), system_rx.recv()).await;
+
+    // Subscribe to book first, then instrument, so replay must explicitly prioritize instrument
+    client
+        .subscribe_book(InstrumentId::from("BTC/USD.KRAKEN"), Some(10))
+        .await
+        .unwrap();
+    client.subscribe_instruments(true).await.unwrap();
+
+    wait_until_async(
+        || {
+            let state = state.clone();
+            async move { state.subscriptions.lock().await.len() >= 2 }
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let initial_instrument_req_id = state
+        .subscriptions
+        .lock()
+        .await
+        .iter()
+        .find(|s| s["params"]["channel"] == "instrument")
+        .and_then(|s| s["req_id"].as_u64())
+        .expect("initial instrument req_id");
+
+    state.subscriptions.lock().await.clear();
+
+    let handle = registry
+        .handle(
+            ClientId::from("KRAKEN"),
+            Ustr::from("kraken-spot-instrument-replay"),
+        )
+        .unwrap();
+    assert_eq!(
+        handle.request_reconnect(),
+        SocketReconnectRequestOutcome::Accepted
+    );
+
+    wait_until_async(
+        || {
+            let state = state.clone();
+            async move { state.subscriptions.lock().await.len() >= 2 }
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let replayed = state.subscriptions.lock().await;
+    assert_eq!(
+        replayed[0]["params"]["channel"].as_str(),
+        Some("instrument"),
+        "expected instrument to replay before book, received: {replayed:?}"
+    );
+    assert_eq!(
+        replayed[1]["params"]["channel"].as_str(),
+        Some("book"),
+        "expected book to replay after instrument, received: {replayed:?}"
+    );
+    let replayed_req_id = replayed[0]["req_id"]
+        .as_u64()
+        .expect("replayed instrument req_id");
+    assert_ne!(
+        replayed_req_id, initial_instrument_req_id,
+        "replayed instrument subscribe must allocate a fresh req_id"
+    );
+
+    drop(replayed);
+    client.disconnect().await.unwrap();
+}

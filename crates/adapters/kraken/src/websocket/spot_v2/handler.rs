@@ -31,6 +31,7 @@ use nautilus_network::{
     RECONNECTED,
     websocket::{SubscriptionState, WebSocketClient},
 };
+use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 use tokio_tungstenite::tungstenite::Message;
@@ -92,6 +93,7 @@ pub(super) struct SpotFeedHandler {
     pending_messages: VecDeque<KrakenSpotWsMessage>,
     book_rx: Option<tokio::sync::mpsc::UnboundedReceiver<SpotBookWrite>>,
     book_requests: BookRequests,
+    instrument_request: Arc<Mutex<Option<u64>>>,
     book_write: Option<BoxFuture<'static, ()>>,
     /// Restores the executions subscription beside the feed; a new connection retires it.
     executions_recovery: Option<BoxFuture<'static, ()>>,
@@ -115,6 +117,7 @@ impl SpotFeedHandler {
             pending_messages: VecDeque::new(),
             book_rx: None,
             book_requests: BookRequests::default(),
+            instrument_request: Arc::new(Mutex::new(None)),
             book_write: None,
             executions_recovery: None,
             observed_epoch: 0,
@@ -128,6 +131,10 @@ impl SpotFeedHandler {
     ) {
         self.book_rx = Some(book_rx);
         self.book_requests = book_requests;
+    }
+
+    pub(super) fn track_instrument_request(&mut self, instrument_request: Arc<Mutex<Option<u64>>>) {
+        self.instrument_request = instrument_request;
     }
 
     /// Runs `recovery` beside the feed until it ends or the connection is replaced.
@@ -290,7 +297,7 @@ impl SpotFeedHandler {
                     }
 
                     if let Some(msg) = self.parse_message(&text)
-                        && (epoch == self.observed_epoch || !self.is_book_message(&msg))
+                        && (epoch == self.observed_epoch || !self.is_epoch_bound_message(&msg))
                     {
                         return Some(msg);
                     }
@@ -299,15 +306,19 @@ impl SpotFeedHandler {
         }
     }
 
-    fn is_book_message(&self, msg: &KrakenSpotWsMessage) -> bool {
+    fn is_epoch_bound_message(&self, msg: &KrakenSpotWsMessage) -> bool {
         match msg {
             KrakenSpotWsMessage::Book { .. }
+            | KrakenSpotWsMessage::Instrument { .. }
             | KrakenSpotWsMessage::L3Snapshot(_)
             | KrakenSpotWsMessage::L3Update(_) => true,
             KrakenSpotWsMessage::SubscriptionAck {
                 req_id: Some(req_id),
                 ..
-            } => self.book_requests.lock().contains_key(req_id),
+            } => {
+                self.book_requests.lock().contains_key(req_id)
+                    || *self.instrument_request.lock() == Some(*req_id)
+            }
             _ => false,
         }
     }
@@ -1560,5 +1571,69 @@ mod tests {
         }"#;
 
         assert!(handler.parse_message(json).is_none());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_stale_epoch_instrument_messages_dropped_after_reconnect() {
+        let signal = Arc::new(AtomicBool::new(false));
+        let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        let subscriptions = SubscriptionState::new(':');
+        subscriptions.mark_subscribe("instrument");
+        subscriptions.confirm_subscribe("instrument");
+
+        let instrument_request = Arc::new(Mutex::new(Some(42)));
+        let mut handler = SpotFeedHandler::new(signal, cmd_rx, raw_rx, subscriptions);
+        handler.track_instrument_request(Arc::clone(&instrument_request));
+
+        // Reconnect advances observed_epoch to 1
+        raw_tx.send((1, Message::Text(RECONNECTED.into()))).unwrap();
+        assert!(matches!(
+            handler.next().await,
+            Some(KrakenSpotWsMessage::Reconnected)
+        ));
+
+        // Stale epoch-0 instrument snapshot and ack are dropped
+        let stale_snapshot = r#"{
+            "channel": "instrument",
+            "type": "snapshot",
+            "data": {
+                "pairs": [{
+                    "symbol": "SPYx/USD",
+                    "ws_display_price_precision": 5,
+                    "qty_precision": 6
+                }]
+            }
+        }"#;
+        let stale_ack = r#"{"method":"subscribe","req_id":42,"success":true}"#;
+        let fresh_snapshot = r#"{
+            "channel": "instrument",
+            "type": "snapshot",
+            "data": {
+                "pairs": [{
+                    "symbol": "SPYx/USD",
+                    "ws_display_price_precision": 3,
+                    "qty_precision": 6
+                }]
+            }
+        }"#;
+
+        raw_tx
+            .send((0, Message::Text(stale_snapshot.into())))
+            .unwrap();
+        raw_tx.send((0, Message::Text(stale_ack.into()))).unwrap();
+        raw_tx
+            .send((1, Message::Text(fresh_snapshot.into())))
+            .unwrap();
+
+        let Some(KrakenSpotWsMessage::Instrument { pairs, is_snapshot }) = handler.next().await
+        else {
+            panic!("expected fresh epoch-1 instrument snapshot");
+        };
+
+        assert!(is_snapshot);
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].ws_display_price_precision, Some(3));
     }
 }

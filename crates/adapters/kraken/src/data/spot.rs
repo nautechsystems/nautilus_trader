@@ -16,6 +16,7 @@
 //! Kraken Spot data client implementation.
 
 use std::{
+    collections::VecDeque,
     future::Future,
     sync::{
         Arc,
@@ -60,7 +61,7 @@ use nautilus_model::{
     enums::{AggregationSource, BookType},
     identifiers::{ClientId, InstrumentId, Venue},
     instruments::{Instrument, InstrumentAny, tokenized_asset::TokenizedAsset},
-    types::{Price, Quantity, fixed::FIXED_PRECISION},
+    types::{Quantity, fixed::FIXED_PRECISION},
 };
 use parking_lot::Mutex;
 use rust_decimal::Decimal;
@@ -73,7 +74,7 @@ use super::{
 use crate::{
     book::sync::{BookSyncTracker, spawn_recovery},
     common::{
-        consts::{KRAKEN_PAIR_DECIMALS_KEY, KRAKEN_VENUE},
+        consts::{KRAKEN_PAIR_DECIMALS_KEY, KRAKEN_QTY_DECIMALS_KEY, KRAKEN_VENUE},
         lookup_instrument_in_snapshot,
         parse::{ensure_supported_bar_price_type, normalize_spot_symbol},
     },
@@ -88,11 +89,18 @@ use crate::{
                 BookOrderIdHasher, KrakenL3WsMessage,
                 runtime::{L3Sink, L3State, process_l3_message},
             },
-            messages::{KrakenSpotWsMessage, KrakenWsInstrumentPair},
+            messages::{
+                KrakenSpotWsMessage, KrakenWsBookData, KrakenWsInstrumentPair, KrakenWsOhlcData,
+                KrakenWsTickerData, KrakenWsTradeData,
+            },
             parse::{parse_quote_tick, parse_trade_tick, parse_ws_bar},
         },
     },
 };
+
+const MAX_PENDING_TOKENIZED_MESSAGES: usize = 256;
+const INSTRUMENT_RETRY_DELAY_INITIAL: Duration = Duration::from_millis(200);
+const INSTRUMENT_RETRY_DELAY_MAX: Duration = Duration::from_secs(5);
 
 /// Wire-precision overrides reported on the Kraken Spot v2 `instrument` channel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -100,28 +108,199 @@ struct WsPairPrecision {
     ws_display_price_precision: Option<u8>,
     qty_precision: Option<u8>,
     qty_increment: Option<Decimal>,
+    /// Connection epoch when the latest valid metadata for this pair arrived.
+    epoch: Option<u64>,
 }
 
 impl WsPairPrecision {
-    fn merge(&mut self, pair: &KrakenWsInstrumentPair) {
+    fn is_usable(&self, current_epoch: u64) -> bool {
+        self.epoch == Some(current_epoch)
+            && self.ws_display_price_precision.is_some()
+            && self.qty_precision.is_some()
+    }
+
+    fn try_merge(&self, pair: &KrakenWsInstrumentPair, current_epoch: u64) -> anyhow::Result<Self> {
+        let mut next = *self;
+
         if let Some(price_precision) = pair.ws_display_price_precision {
-            self.ws_display_price_precision = Some(price_precision);
+            if price_precision > FIXED_PRECISION {
+                anyhow::bail!(
+                    "Kraken WS display price precision {price_precision} exceeds maximum {FIXED_PRECISION}"
+                );
+            }
+            next.ws_display_price_precision = Some(price_precision);
         }
 
         if let Some(qty_precision) = pair.qty_precision {
-            if self.qty_precision != Some(qty_precision) {
-                self.qty_increment = None;
+            if qty_precision > FIXED_PRECISION {
+                anyhow::bail!(
+                    "Kraken WS quantity precision {qty_precision} exceeds maximum {FIXED_PRECISION}"
+                );
             }
-            self.qty_precision = Some(qty_precision);
+            next.qty_precision = Some(qty_precision);
         }
 
         if let Some(qty_increment) = pair.qty_increment {
-            self.qty_increment = Some(qty_increment);
+            if qty_increment <= Decimal::ZERO {
+                anyhow::bail!("Kraken WS qty_increment {qty_increment} must be positive");
+            }
+
+            let normalized_scale = qty_increment.normalize().scale();
+            if normalized_scale > u32::from(FIXED_PRECISION) {
+                anyhow::bail!(
+                    "Kraken WS qty_increment {qty_increment} scale {normalized_scale} exceeds maximum {FIXED_PRECISION}"
+                );
+            }
+
+            if let Some(qty_precision) = next.qty_precision
+                && normalized_scale > u32::from(qty_precision)
+            {
+                anyhow::bail!(
+                    "Kraken WS qty_increment {qty_increment} exceeds qty_precision {qty_precision}"
+                );
+            }
+
+            let check_precision = next.qty_precision.unwrap_or(normalized_scale as u8);
+            let qty = Quantity::from_decimal_dp(qty_increment, check_precision)
+                .context("Invalid Kraken WS qty_increment")?;
+
+            if !qty.is_positive() {
+                anyhow::bail!(
+                    "Kraken WS qty_increment {qty_increment} rounds to zero at precision {check_precision}"
+                );
+            }
+
+            next.qty_increment = Some(qty_increment);
+        } else if let (Some(qty_precision), Some(existing_inc)) =
+            (pair.qty_precision, next.qty_increment)
+            && existing_inc.normalize().scale() > u32::from(qty_precision)
+        {
+            // Clear a previously stored increment only when a newly narrowed qty_precision
+            // makes it unrepresentable; valid increments remain preserved across partial updates.
+            next.qty_increment = None;
         }
+
+        if pair.ws_display_price_precision.is_some()
+            || pair.qty_precision.is_some()
+            || pair.qty_increment.is_some()
+            || (next.ws_display_price_precision.is_some() && next.qty_precision.is_some())
+        {
+            next.epoch = Some(current_epoch);
+        }
+
+        Ok(next)
     }
 }
 
 type WsPairPrecisions = Arc<Mutex<AHashMap<Ustr, WsPairPrecision>>>;
+type InstrumentRequest = Arc<Mutex<Option<u64>>>;
+
+#[derive(Debug)]
+enum PendingTokenizedMessage {
+    Ticker {
+        data: KrakenWsTickerData,
+        ts_init: UnixNanos,
+    },
+    Trade {
+        data: KrakenWsTradeData,
+        ts_init: UnixNanos,
+    },
+    Book {
+        data: KrakenWsBookData,
+        is_snapshot: bool,
+        latest_request: u64,
+        ts_init: UnixNanos,
+    },
+    Ohlc {
+        data: KrakenWsOhlcData,
+        ts_init: UnixNanos,
+    },
+}
+
+#[derive(Debug, Default)]
+struct TokenizedFeedState {
+    epoch: u64,
+    pending: AHashMap<Ustr, VecDeque<PendingTokenizedMessage>>,
+    retry_cancel: Option<CancellationToken>,
+}
+
+impl TokenizedFeedState {
+    fn has_usable_precision(&self, precisions: &WsPairPrecisions, symbol: &Ustr) -> bool {
+        precisions
+            .lock()
+            .get(symbol)
+            .is_some_and(|precision| precision.is_usable(self.epoch))
+    }
+
+    fn buffer_message(&mut self, symbol: Ustr, msg: PendingTokenizedMessage) {
+        let queue = self.pending.entry(symbol).or_default();
+
+        match &msg {
+            PendingTokenizedMessage::Book {
+                is_snapshot: true, ..
+            } => {
+                // A newer book snapshot supersedes any older buffered book frames
+                queue.retain(|item| !matches!(item, PendingTokenizedMessage::Book { .. }));
+            }
+            PendingTokenizedMessage::Book {
+                is_snapshot: false,
+                latest_request,
+                ..
+            } => {
+                let has_matching_snapshot = queue.iter().any(|item| {
+                    matches!(
+                        item,
+                        PendingTokenizedMessage::Book {
+                            is_snapshot: true,
+                            latest_request: req,
+                            ..
+                        } if *req == *latest_request
+                    )
+                });
+
+                if !has_matching_snapshot {
+                    return;
+                }
+            }
+            _ => {}
+        }
+
+        if queue.len() >= MAX_PENDING_TOKENIZED_MESSAGES {
+            if let Some(pos) = queue
+                .iter()
+                .position(|item| !matches!(item, PendingTokenizedMessage::Book { .. }))
+            {
+                queue.remove(pos);
+            } else {
+                queue.pop_front();
+            }
+        }
+
+        queue.push_back(msg);
+    }
+
+    fn take_pending(&mut self, symbol: &Ustr) -> Option<VecDeque<PendingTokenizedMessage>> {
+        self.pending.remove(symbol)
+    }
+
+    fn on_reconnect(&mut self) {
+        self.epoch += 1;
+        self.pending.clear();
+        self.cancel_retry();
+    }
+
+    fn cancel_retry(&mut self) {
+        if let Some(cancel) = self.retry_cancel.take() {
+            cancel.cancel();
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct SpotMessageOutcome {
+    resyncs: Vec<L2ResyncRequest>,
+    retry_instrument_subscription: bool,
+}
 
 /// Kraken Spot data client.
 ///
@@ -363,8 +542,11 @@ impl KrakenSpotDataClient {
     }
 
     async fn teardown_partial_connect(&mut self) -> anyhow::Result<()> {
-        self.session_tasks.begin_shutdown();
-        self.command_tasks.begin_shutdown();
+        {
+            let _publish_guard = self.instrument_publish_lock.lock();
+            self.session_tasks.begin_shutdown();
+            self.command_tasks.begin_shutdown();
+        }
         let ws_result = self.ws.close().await;
 
         let ws_l3_result = if let Some(ws_l3) = self.ws_l3.as_mut() {
@@ -621,6 +803,10 @@ impl KrakenSpotDataClient {
 
     fn spawn_message_handler(&mut self) -> anyhow::Result<()> {
         let stream = self.ws.stream().map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        for precision in self.ws_precisions.lock().values_mut() {
+            precision.epoch = None;
+        }
         let data_sender = self.data_sender.clone();
         let instruments = self.instruments.clone();
         let http = self.http.clone();
@@ -630,6 +816,7 @@ impl KrakenSpotDataClient {
         let ohlc_buffer: OhlcBuffer = Arc::new(Mutex::new(AHashMap::new()));
         let l2_depths = self.ws.l2_depths_handle();
         let book_requests = self.ws.book_requests_handle();
+        let instrument_request = self.ws.instrument_request_handle();
         let validate_l2_checksum = self.ws.validate_l2_checksum();
         let ws_client = self.ws.clone();
         let snapshot_timeout = Duration::from_secs(self.config.book_snapshot_timeout_secs);
@@ -644,6 +831,7 @@ impl KrakenSpotDataClient {
             tokio::pin!(stream);
             let mut l2_books =
                 L2BookState::new(validate_l2_checksum).with_snapshot_timeout(snapshot_timeout);
+            let mut tokenized_feed = TokenizedFeedState::default();
             let mut watchdog = tokio::time::interval(Duration::from_millis(100));
             watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -653,37 +841,62 @@ impl KrakenSpotDataClient {
                     instruments: &instruments,
                     http: Some(&http),
                     instrument_publish_lock: &instrument_publish_lock,
+                    cancellation_token: &cancellation_token,
                     ws_precisions: &ws_precisions,
                     book_sequence: &book_sequence,
                     l2_depths: &l2_depths,
                     book_requests: &book_requests,
+                    instrument_request: &instrument_request,
                     ohlc_buffer: &ohlc_buffer,
                     clock,
                 };
 
                 tokio::select! {
+                    biased;
                     () = cancellation_token.cancelled() => {
                         log::debug!("Spot message handler cancelled");
+                        tokenized_feed.cancel_retry();
                         Self::flush_ohlc_buffer(&ohlc_buffer, &data_sender);
                         break;
                     }
                     msg = stream.next() => {
                         match msg {
                             Some(ws_msg) => {
-                                let resyncs =
-                                    Self::handle_ws_message(ws_msg, &context, &mut l2_books);
+                                let outcome = Self::handle_ws_message(
+                                    ws_msg,
+                                    &context,
+                                    &mut l2_books,
+                                    &mut tokenized_feed,
+                                );
 
-                                Self::spawn_l2_resyncs(&session_spawner, &ws_client, &mut l2_books, snapshot_timeout, resyncs);
+                                if outcome.retry_instrument_subscription {
+                                    Self::spawn_instrument_subscription_retry(
+                                        &session_spawner,
+                                        &ws_client,
+                                        &cancellation_token,
+                                        &mut tokenized_feed,
+                                    );
+                                }
+
+                                Self::spawn_l2_resyncs(
+                                    &session_spawner,
+                                    &ws_client,
+                                    &mut l2_books,
+                                    snapshot_timeout,
+                                    outcome.resyncs,
+                                );
                             }
                             None => {
                                 log::debug!("Spot WebSocket stream ended");
+                                tokenized_feed.cancel_retry();
                                 Self::flush_ohlc_buffer(&ohlc_buffer, &data_sender);
                                 break;
                             }
                         }
                     }
                     _ = watchdog.tick() => {
-                        let resyncs = Self::check_l2_snapshots(&context, &mut l2_books);
+                        let resyncs =
+                            Self::check_l2_snapshots(&context, &mut l2_books, &tokenized_feed);
                         Self::spawn_l2_resyncs(&session_spawner, &ws_client, &mut l2_books, snapshot_timeout, resyncs);
                     }
                 }
@@ -693,6 +906,52 @@ impl KrakenSpotDataClient {
         self.session_tasks
             .spawn(future)
             .context("failed to register Kraken Spot message handler")
+    }
+
+    fn spawn_instrument_subscription_retry(
+        spawner: &TaskSpawner,
+        ws_client: &KrakenSpotWebSocketClient,
+        session_cancel: &CancellationToken,
+        tokenized_feed: &mut TokenizedFeedState,
+    ) {
+        tokenized_feed.cancel_retry();
+        let retry_cancel = CancellationToken::new();
+        tokenized_feed.retry_cancel = Some(retry_cancel.clone());
+
+        let ws_client = ws_client.clone();
+        let session_cancel = session_cancel.clone();
+
+        let result = spawner.spawn(async move {
+            let mut delay = INSTRUMENT_RETRY_DELAY_INITIAL;
+
+            loop {
+                tokio::select! {
+                    biased;
+                    () = session_cancel.cancelled() => return,
+                    () = retry_cancel.cancelled() => return,
+                    () = tokio::time::sleep(delay) => {}
+                }
+
+                if session_cancel.is_cancelled() || retry_cancel.is_cancelled() {
+                    return;
+                }
+
+                match ws_client.resubscribe_instruments(true).await {
+                    Ok(()) => {
+                        log::info!("Retried Kraken Spot instrument subscription");
+                        return;
+                    }
+                    Err(e) => {
+                        log::warn!("Failed to retry Kraken Spot instrument subscription: {e}");
+                        delay = (delay * 2).min(INSTRUMENT_RETRY_DELAY_MAX);
+                    }
+                }
+            }
+        });
+
+        if let Err(e) = result {
+            log::debug!("Skipping Kraken Spot instrument retry after shutdown began: {e}");
+        }
     }
 
     fn spawn_l2_resyncs(
@@ -730,8 +989,22 @@ impl KrakenSpotDataClient {
     fn check_l2_snapshots(
         context: &SpotMessageContext,
         l2_books: &mut L2BookState,
+        tokenized_feed: &TokenizedFeedState,
     ) -> Vec<L2ResyncRequest> {
-        l2_books.overdue_snapshots(Instant::now(), &Self::held_l2_subscriptions(context))
+        let now = Instant::now();
+        let held = Self::held_l2_subscriptions(context);
+        let instruments = context.instruments.load();
+
+        for &id in held.keys() {
+            if let Some(InstrumentAny::TokenizedAsset(asset)) = instruments.get(&id) {
+                let symbol = Ustr::from(&normalize_spot_symbol(asset.id.symbol.as_str()));
+                if !tokenized_feed.has_usable_precision(context.ws_precisions, &symbol) {
+                    l2_books.defer_snapshot_deadline(id, now);
+                }
+            }
+        }
+
+        l2_books.overdue_snapshots(now, &held)
     }
 
     fn held_l2_subscriptions(
@@ -763,15 +1036,20 @@ impl KrakenSpotDataClient {
         msg: KrakenSpotWsMessage,
         context: &SpotMessageContext,
         l2_books: &mut L2BookState,
-    ) -> Vec<L2ResyncRequest> {
-        let mut resyncs = Vec::new();
+        tokenized_feed: &mut TokenizedFeedState,
+    ) -> SpotMessageOutcome {
+        let mut outcome = SpotMessageOutcome::default();
+        if context.cancellation_token.is_cancelled() {
+            return outcome;
+        }
+
         let ts_init = context.clock.get_time_ns();
 
         match msg {
             KrakenSpotWsMessage::Ticker(tickers) => {
                 let instruments = context.instruments.load();
 
-                for ticker in &tickers {
+                for ticker in tickers {
                     let Some(instrument) =
                         lookup_instrument_in_snapshot(&instruments, ticker.symbol.as_str())
                     else {
@@ -779,21 +1057,29 @@ impl KrakenSpotDataClient {
                         continue;
                     };
 
-                    match parse_quote_tick(ticker, instrument, ts_init) {
-                        Ok(quote) => {
-                            if let Err(e) = context.sender.send(DataEvent::Data(Data::Quote(quote)))
-                            {
-                                log::error!("Failed to send quote: {e}");
-                            }
-                        }
-                        Err(e) => log::error!("Failed to parse quote tick: {e}"),
+                    if Self::should_wait_for_tokenized_precision(
+                        instrument,
+                        context.ws_precisions,
+                        tokenized_feed,
+                    ) {
+                        let symbol = Ustr::from(&normalize_spot_symbol(ticker.symbol.as_str()));
+                        tokenized_feed.buffer_message(
+                            symbol,
+                            PendingTokenizedMessage::Ticker {
+                                data: ticker,
+                                ts_init,
+                            },
+                        );
+                        continue;
                     }
+
+                    Self::emit_ticker(&ticker, instrument, context, ts_init);
                 }
             }
             KrakenSpotWsMessage::Trade(trades) => {
                 let instruments = context.instruments.load();
 
-                for trade in &trades {
+                for trade in trades {
                     let Some(instrument) =
                         lookup_instrument_in_snapshot(&instruments, trade.symbol.as_str())
                     else {
@@ -801,21 +1087,29 @@ impl KrakenSpotDataClient {
                         continue;
                     };
 
-                    match parse_trade_tick(trade, instrument, ts_init) {
-                        Ok(tick) => {
-                            if let Err(e) = context.sender.send(DataEvent::Data(Data::Trade(tick)))
-                            {
-                                log::error!("Failed to send trade: {e}");
-                            }
-                        }
-                        Err(e) => log::error!("Failed to parse trade tick: {e}"),
+                    if Self::should_wait_for_tokenized_precision(
+                        instrument,
+                        context.ws_precisions,
+                        tokenized_feed,
+                    ) {
+                        let symbol = Ustr::from(&normalize_spot_symbol(trade.symbol.as_str()));
+                        tokenized_feed.buffer_message(
+                            symbol,
+                            PendingTokenizedMessage::Trade {
+                                data: trade,
+                                ts_init,
+                            },
+                        );
+                        continue;
                     }
+
+                    Self::emit_trade(&trade, instrument, context, ts_init);
                 }
             }
             KrakenSpotWsMessage::Book { data, is_snapshot } => {
                 let instruments = context.instruments.load();
 
-                for book in &data {
+                for book in data {
                     let Some(instrument) =
                         lookup_instrument_in_snapshot(&instruments, book.symbol.as_str())
                     else {
@@ -823,41 +1117,43 @@ impl KrakenSpotDataClient {
                         continue;
                     };
 
-                    let sequence = context.book_sequence.load(Ordering::Relaxed);
-
-                    match l2_books.process_book(
-                        book,
+                    if Self::should_wait_for_tokenized_precision(
                         instrument,
-                        sequence,
-                        is_snapshot,
-                        context.l2_depths,
-                        ts_init,
+                        context.ws_precisions,
+                        tokenized_feed,
                     ) {
-                        Ok(outcome) => {
-                            if let Some(batch) = outcome.deltas {
-                                Self::publish_l2_book(context, book.symbol.as_str(), batch);
-                            }
-
-                            // Keep the latest recovery request for each instrument in the message
-                            if let Some(request) = outcome.resync {
-                                match resyncs.iter_mut().find(|r: &&mut L2ResyncRequest| {
-                                    r.instrument_id == request.instrument_id
-                                }) {
-                                    Some(existing) => *existing = request,
-                                    None => resyncs.push(request),
-                                }
-                            }
+                        if let Some(sub) = context.l2_depths.subscription(book.symbol.as_str())
+                            && l2_books.is_live_request(instrument.id(), sub.latest_request)
+                        {
+                            let symbol = Ustr::from(&normalize_spot_symbol(book.symbol.as_str()));
+                            tokenized_feed.buffer_message(
+                                symbol,
+                                PendingTokenizedMessage::Book {
+                                    data: book,
+                                    is_snapshot,
+                                    latest_request: sub.latest_request,
+                                    ts_init,
+                                },
+                            );
                         }
-                        Err(e) => log::error!("Failed to parse book deltas: {e}"),
+                        continue;
                     }
+
+                    Self::process_l2_book_message(
+                        &book,
+                        instrument,
+                        is_snapshot,
+                        context,
+                        l2_books,
+                        ts_init,
+                        &mut outcome.resyncs,
+                    );
                 }
             }
             KrakenSpotWsMessage::Ohlc(ohlc_data) => {
-                let mut buffer = context.ohlc_buffer.lock();
-
                 let instruments = context.instruments.load();
 
-                for ohlc in &ohlc_data {
+                for ohlc in ohlc_data {
                     let Some(instrument) =
                         lookup_instrument_in_snapshot(&instruments, ohlc.symbol.as_str())
                     else {
@@ -865,30 +1161,36 @@ impl KrakenSpotDataClient {
                         continue;
                     };
 
-                    match parse_ws_bar(ohlc, instrument, ts_init) {
-                        Ok(new_bar) => {
-                            let key: (Ustr, u32) = (ohlc.symbol, ohlc.interval);
-                            let new_interval_begin = UnixNanos::from(
-                                u64::try_from(ohlc.interval_begin.as_nanosecond()).unwrap_or(0),
-                            );
-
-                            if let Some((buffered_bar, buffered_begin)) = buffer.get(&key)
-                                && new_interval_begin != *buffered_begin
-                                && let Err(e) = context
-                                    .sender
-                                    .send(DataEvent::Data(Data::Bar(*buffered_bar)))
-                            {
-                                log::error!("Failed to send bar: {e}");
-                            }
-
-                            buffer.insert(key, (new_bar, new_interval_begin));
-                        }
-                        Err(e) => log::error!("Failed to parse bar: {e}"),
+                    if Self::should_wait_for_tokenized_precision(
+                        instrument,
+                        context.ws_precisions,
+                        tokenized_feed,
+                    ) {
+                        let symbol = Ustr::from(&normalize_spot_symbol(ohlc.symbol.as_str()));
+                        tokenized_feed.buffer_message(
+                            symbol,
+                            PendingTokenizedMessage::Ohlc {
+                                data: ohlc,
+                                ts_init,
+                            },
+                        );
+                        continue;
                     }
+
+                    Self::emit_ohlc(&ohlc, instrument, context, ts_init);
                 }
             }
             KrakenSpotWsMessage::Instrument { pairs, .. } => {
-                Self::handle_instrument_pairs(&pairs, context);
+                tokenized_feed.cancel_retry();
+                let ready_symbols =
+                    Self::handle_instrument_pairs(&pairs, context, tokenized_feed.epoch, ts_init);
+                Self::replay_pending_tokenized(
+                    &ready_symbols,
+                    context,
+                    l2_books,
+                    tokenized_feed,
+                    &mut outcome.resyncs,
+                );
             }
             KrakenSpotWsMessage::Execution { .. } => {}
             KrakenSpotWsMessage::OrderResponse(_) => {}
@@ -900,6 +1202,27 @@ impl KrakenSpotDataClient {
                 success,
                 error,
             } => {
+                if let Some(ack_req_id) = req_id {
+                    let mut instrument_req = context.instrument_request.lock();
+                    if *instrument_req == Some(ack_req_id) {
+                        *instrument_req = None;
+                        drop(instrument_req);
+
+                        if success {
+                            tokenized_feed.cancel_retry();
+                            log::debug!("Kraken Spot instrument subscription confirmed");
+                        } else {
+                            let reason = error.as_deref().unwrap_or("no reason given");
+                            log::warn!(
+                                "Kraken rejected the Spot instrument subscription: {reason}"
+                            );
+                            outcome.retry_instrument_subscription = true;
+                        }
+
+                        return outcome;
+                    }
+                }
+
                 // Only a `book` subscribe is on record, and only its first answer: any other
                 // answer, a second one to the same id and a failed unsubscribe the venue reports
                 // under the subscribe method all match nothing and are left to their log line.
@@ -913,7 +1236,7 @@ impl KrakenSpotDataClient {
                         Self::handle_book_confirmation(context, l2_books, req_id, request);
                     }
                     Some((req_id, request)) => {
-                        resyncs.extend(Self::handle_book_rejection(
+                        outcome.resyncs.extend(Self::handle_book_rejection(
                             context,
                             l2_books,
                             req_id,
@@ -927,76 +1250,293 @@ impl KrakenSpotDataClient {
             }
             KrakenSpotWsMessage::Reconnected => {
                 l2_books.reset_after_reconnect(Instant::now());
+                tokenized_feed.on_reconnect();
                 log::info!("Spot WebSocket reconnected");
             }
         }
 
-        resyncs
+        outcome
     }
 
-    fn handle_instrument_pairs(pairs: &[KrakenWsInstrumentPair], context: &SpotMessageContext<'_>) {
-        let _publish_guard = context.instrument_publish_lock.lock();
-        let mut precisions = context.ws_precisions.lock();
-        let mut touched_symbols = IndexSet::with_capacity(pairs.len());
+    fn should_wait_for_tokenized_precision(
+        instrument: &InstrumentAny,
+        ws_precisions: &WsPairPrecisions,
+        tokenized_feed: &TokenizedFeedState,
+    ) -> bool {
+        let InstrumentAny::TokenizedAsset(asset) = instrument else {
+            return false;
+        };
 
-        for pair in pairs {
-            let symbol = Ustr::from(&normalize_spot_symbol(pair.symbol.as_str()));
-            precisions.entry(symbol).or_default().merge(pair);
-            touched_symbols.insert(symbol);
+        let symbol = Ustr::from(&normalize_spot_symbol(asset.id.symbol.as_str()));
+        !tokenized_feed.has_usable_precision(ws_precisions, &symbol)
+    }
+
+    fn emit_ticker(
+        ticker: &KrakenWsTickerData,
+        instrument: &InstrumentAny,
+        context: &SpotMessageContext<'_>,
+        ts_init: UnixNanos,
+    ) {
+        match parse_quote_tick(ticker, instrument, ts_init) {
+            Ok(quote) => {
+                if let Err(e) = context.sender.send(DataEvent::Data(Data::Quote(quote))) {
+                    log::error!("Failed to send quote: {e}");
+                }
+            }
+            Err(e) => log::error!("Failed to parse quote tick: {e}"),
+        }
+    }
+
+    fn emit_trade(
+        trade: &KrakenWsTradeData,
+        instrument: &InstrumentAny,
+        context: &SpotMessageContext<'_>,
+        ts_init: UnixNanos,
+    ) {
+        match parse_trade_tick(trade, instrument, ts_init) {
+            Ok(tick) => {
+                if let Err(e) = context.sender.send(DataEvent::Data(Data::Trade(tick))) {
+                    log::error!("Failed to send trade: {e}");
+                }
+            }
+            Err(e) => log::error!("Failed to parse trade tick: {e}"),
+        }
+    }
+
+    fn emit_ohlc(
+        ohlc: &KrakenWsOhlcData,
+        instrument: &InstrumentAny,
+        context: &SpotMessageContext<'_>,
+        ts_init: UnixNanos,
+    ) {
+        let mut buffer = context.ohlc_buffer.lock();
+
+        match parse_ws_bar(ohlc, instrument, ts_init) {
+            Ok(new_bar) => {
+                let key: (Ustr, u32) = (ohlc.symbol, ohlc.interval);
+                let new_interval_begin = UnixNanos::from(
+                    u64::try_from(ohlc.interval_begin.as_nanosecond()).unwrap_or(0),
+                );
+
+                if let Some((buffered_bar, buffered_begin)) = buffer.get(&key)
+                    && new_interval_begin != *buffered_begin
+                    && let Err(e) = context
+                        .sender
+                        .send(DataEvent::Data(Data::Bar(*buffered_bar)))
+                {
+                    log::error!("Failed to send bar: {e}");
+                }
+
+                buffer.insert(key, (new_bar, new_interval_begin));
+            }
+            Err(e) => log::error!("Failed to parse bar: {e}"),
+        }
+    }
+
+    fn process_l2_book_message(
+        book: &KrakenWsBookData,
+        instrument: &InstrumentAny,
+        is_snapshot: bool,
+        context: &SpotMessageContext<'_>,
+        l2_books: &mut L2BookState,
+        ts_init: UnixNanos,
+        resyncs: &mut Vec<L2ResyncRequest>,
+    ) {
+        let sequence = context.book_sequence.load(Ordering::Relaxed);
+
+        match l2_books.process_book(
+            book,
+            instrument,
+            sequence,
+            is_snapshot,
+            context.l2_depths,
+            ts_init,
+        ) {
+            Ok(book_outcome) => {
+                if let Some(batch) = book_outcome.deltas {
+                    Self::publish_l2_book(context, book.symbol.as_str(), batch);
+                }
+
+                // Keep the latest recovery request for each instrument in the message
+                if let Some(request) = book_outcome.resync {
+                    match resyncs
+                        .iter_mut()
+                        .find(|r: &&mut L2ResyncRequest| r.instrument_id == request.instrument_id)
+                    {
+                        Some(existing) => *existing = request,
+                        None => resyncs.push(request),
+                    }
+                }
+            }
+            Err(e) => log::error!("Failed to parse book deltas: {e}"),
+        }
+    }
+
+    fn replay_pending_tokenized(
+        ready_symbols: &[Ustr],
+        context: &SpotMessageContext<'_>,
+        l2_books: &mut L2BookState,
+        tokenized_feed: &mut TokenizedFeedState,
+        resyncs: &mut Vec<L2ResyncRequest>,
+    ) {
+        if ready_symbols.is_empty() || context.cancellation_token.is_cancelled() {
+            return;
+        }
+
+        let instruments = context.instruments.load();
+
+        for symbol in ready_symbols {
+            let Some(pending) = tokenized_feed.take_pending(symbol) else {
+                continue;
+            };
+
+            let Some(instrument) = lookup_instrument_in_snapshot(&instruments, symbol.as_str())
+            else {
+                continue;
+            };
+
+            for item in pending {
+                match item {
+                    PendingTokenizedMessage::Ticker { data, ts_init } => {
+                        Self::emit_ticker(&data, instrument, context, ts_init);
+                    }
+                    PendingTokenizedMessage::Trade { data, ts_init } => {
+                        Self::emit_trade(&data, instrument, context, ts_init);
+                    }
+                    PendingTokenizedMessage::Book {
+                        data,
+                        is_snapshot,
+                        latest_request,
+                        ts_init,
+                    } => {
+                        if context
+                            .l2_depths
+                            .subscription(data.symbol.as_str())
+                            .is_some_and(|sub| sub.latest_request == latest_request)
+                        {
+                            Self::process_l2_book_message(
+                                &data,
+                                instrument,
+                                is_snapshot,
+                                context,
+                                l2_books,
+                                ts_init,
+                                resyncs,
+                            );
+                        }
+                    }
+                    PendingTokenizedMessage::Ohlc { data, ts_init } => {
+                        Self::emit_ohlc(&data, instrument, context, ts_init);
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_instrument_pairs(
+        pairs: &[KrakenWsInstrumentPair],
+        context: &SpotMessageContext<'_>,
+        current_epoch: u64,
+        ts_init: UnixNanos,
+    ) -> Vec<Ustr> {
+        let _publish_guard = context.instrument_publish_lock.lock();
+        if context.cancellation_token.is_cancelled() {
+            return Vec::new();
         }
 
         let current = context.instruments.load();
-        let mut updated_instruments = Vec::new();
+        let mut precisions = context.ws_precisions.lock();
+        let mut ready_symbols = IndexSet::new();
+        let mut updated_by_id: IndexMap<InstrumentId, InstrumentAny> = IndexMap::new();
 
-        for symbol in touched_symbols {
-            let Some(&precision) = precisions.get(&symbol) else {
-                continue;
+        for pair in pairs {
+            let symbol = Ustr::from(&normalize_spot_symbol(pair.symbol.as_str()));
+            let existing_precision = precisions.get(&symbol).copied().unwrap_or_default();
+
+            let candidate_precision = match existing_precision.try_merge(pair, current_epoch) {
+                Ok(merged) => merged,
+                Err(e) => {
+                    log::warn!("Rejecting invalid WS precision update for {symbol}: {e}");
+                    continue;
+                }
             };
 
-            let Some(instrument) = lookup_instrument_in_snapshot(&current, symbol.as_str()) else {
-                continue;
-            };
+            match lookup_instrument_in_snapshot(&current, symbol.as_str()) {
+                Some(InstrumentAny::TokenizedAsset(cached_asset)) => {
+                    let base_asset = match updated_by_id.get(&cached_asset.id) {
+                        Some(InstrumentAny::TokenizedAsset(asset)) => asset,
+                        _ => cached_asset,
+                    };
 
-            let InstrumentAny::TokenizedAsset(asset) = instrument else {
-                continue;
-            };
+                    let mut candidate_asset = base_asset.clone();
+                    match apply_tokenized_precision(&mut candidate_asset, candidate_precision) {
+                        Ok(_) => {
+                            precisions.insert(symbol, candidate_precision);
+                            if candidate_precision.is_usable(current_epoch) {
+                                ready_symbols.insert(symbol);
+                            }
 
-            let mut updated_asset = asset.clone();
-            match apply_tokenized_precision(&mut updated_asset, precision) {
-                Ok(true) => {
-                    let updated = InstrumentAny::TokenizedAsset(updated_asset);
-                    if instrument_definition_changed(instrument, &updated) {
-                        updated_instruments.push(updated);
+                            let candidate_any = InstrumentAny::TokenizedAsset(candidate_asset);
+                            if instrument_definition_changed(
+                                &InstrumentAny::TokenizedAsset(cached_asset.clone()),
+                                &candidate_any,
+                            ) {
+                                if let InstrumentAny::TokenizedAsset(mut updated_asset) =
+                                    candidate_any
+                                {
+                                    let receipt_ts = ts_init.max(cached_asset.ts_init);
+                                    updated_asset.ts_event = receipt_ts;
+                                    updated_asset.ts_init = receipt_ts;
+                                    updated_by_id.insert(
+                                        updated_asset.id,
+                                        InstrumentAny::TokenizedAsset(updated_asset),
+                                    );
+                                }
+                            } else {
+                                updated_by_id.shift_remove(&cached_asset.id);
+                            }
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                "Rejecting WS precision update for {}: {e}",
+                                cached_asset.id
+                            );
+                        }
                     }
                 }
-                Ok(false) => {}
-                Err(e) => {
-                    log::warn!("Failed to apply WS precision for {}: {e}", asset.id);
+                None => {
+                    // REST snapshot not published yet; retain validated metadata for connect()
+                    precisions.insert(symbol, candidate_precision);
+                    if candidate_precision.is_usable(current_epoch) {
+                        ready_symbols.insert(symbol);
+                    }
                 }
+                Some(_) => {}
             }
         }
 
         drop(precisions);
 
-        if updated_instruments.is_empty() {
-            return;
-        }
+        let updated_instruments: Vec<InstrumentAny> = updated_by_id.into_values().collect();
+        if !updated_instruments.is_empty() {
+            context.instruments.rcu(|map| {
+                for instrument in &updated_instruments {
+                    map.insert(instrument.id(), instrument.clone());
+                }
+            });
 
-        context.instruments.rcu(|map| {
-            for instrument in &updated_instruments {
-                map.insert(instrument.id(), instrument.clone());
+            if let Some(http) = context.http {
+                http.cache_instruments(&updated_instruments);
             }
-        });
 
-        if let Some(http) = context.http {
-            http.cache_instruments(&updated_instruments);
-        }
-
-        for instrument in updated_instruments {
-            if let Err(e) = context.sender.send(DataEvent::Data(instrument.into())) {
-                log::error!("Failed to send instrument: {e}");
+            for instrument in updated_instruments {
+                if let Err(e) = context.sender.send(DataEvent::Data(instrument.into())) {
+                    log::error!("Failed to send instrument: {e}");
+                }
             }
         }
+
+        ready_symbols.into_iter().collect()
     }
 
     fn publish_l2_book(
@@ -2016,41 +2556,39 @@ fn apply_tokenized_precision(
     asset: &mut TokenizedAsset,
     precision: WsPairPrecision,
 ) -> anyhow::Result<bool> {
-    let mut changed = false;
+    let mut updated_info: IndexMap<String, serde_json::Value> = asset
+        .info
+        .iter()
+        .flat_map(Params::borrowed_entries)
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
 
+    // Keep `asset.price_precision` and `asset.price_increment` at the REST tick size so local
+    // order validation enforces the tick, and store Kraken's current WS display scale under
+    // `KRAKEN_PAIR_DECIMALS_KEY` (including when it decreases).
     if let Some(ws_price_precision) = precision.ws_display_price_precision {
-        let new_price_precision = asset.price_precision.max(ws_price_precision);
-        if new_price_precision > FIXED_PRECISION {
+        if ws_price_precision > FIXED_PRECISION {
             anyhow::bail!(
-                "Kraken WS price precision {new_price_precision} for {} exceeds maximum {FIXED_PRECISION}",
+                "Kraken WS display price precision {ws_price_precision} for {} exceeds maximum {FIXED_PRECISION}",
                 asset.id
             );
         }
 
-        if new_price_precision != asset.price_precision {
-            let new_price_increment =
-                Price::from_decimal_dp(asset.price_increment.as_decimal(), new_price_precision)?;
-            asset.price_precision = new_price_precision;
-            asset.price_increment = new_price_increment;
-            changed = true;
-        }
-
-        // Remove stale pair_decimals override once price_precision covers the wire scale
-        if let Some(info) = &asset.info
-            && info
-                .get(KRAKEN_PAIR_DECIMALS_KEY)
-                .and_then(serde_json::Value::as_u64)
-                .is_some_and(|scale| scale <= u64::from(new_price_precision))
-        {
-            let mut updated_info: IndexMap<String, serde_json::Value> = info
-                .borrowed_entries()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
+        if ws_price_precision == asset.price_precision {
             updated_info.shift_remove(KRAKEN_PAIR_DECIMALS_KEY);
-            asset.info = (!updated_info.is_empty()).then(|| Params::new(updated_info));
-            changed = true;
+        } else {
+            updated_info.insert(
+                KRAKEN_PAIR_DECIMALS_KEY.to_string(),
+                serde_json::Value::from(u64::from(ws_price_precision)),
+            );
         }
     }
+
+    // Keep `asset.size_precision` at least as fine as REST `lot_decimals` so existing
+    // `TradesHistory` fills retain their exact quantities, while storing Kraken's WS quantity
+    // wire scale under `KRAKEN_QTY_DECIMALS_KEY` for L2 checksums.
+    let mut new_size_precision = asset.size_precision;
+    let mut new_size_increment = asset.size_increment;
 
     if let Some(qty_precision) = precision.qty_precision {
         if qty_precision > FIXED_PRECISION {
@@ -2060,22 +2598,75 @@ fn apply_tokenized_precision(
             );
         }
 
+        new_size_precision = asset.size_precision.max(qty_precision);
         let default_increment =
             Decimal::try_new(1, u32::from(qty_precision)).context("Invalid WS qty_precision")?;
-        let candidate_increment = precision
-            .qty_increment
-            .filter(|d| *d > Decimal::ZERO)
-            .unwrap_or(default_increment);
-        let mut new_size_increment = Quantity::from_decimal_dp(candidate_increment, qty_precision)?;
-        if !new_size_increment.is_positive() {
-            new_size_increment = Quantity::from_decimal_dp(default_increment, qty_precision)?;
+        let candidate_increment = precision.qty_increment.unwrap_or(default_increment);
+        if candidate_increment <= Decimal::ZERO {
+            anyhow::bail!(
+                "Kraken WS qty_increment {candidate_increment} for {} must be positive",
+                asset.id
+            );
         }
 
-        if asset.size_precision != qty_precision || asset.size_increment != new_size_increment {
-            asset.size_precision = qty_precision;
-            asset.size_increment = new_size_increment;
-            changed = true;
+        let normalized_scale = candidate_increment.normalize().scale();
+        if normalized_scale > u32::from(new_size_precision) {
+            anyhow::bail!(
+                "Kraken WS qty_increment {candidate_increment} for {} exceeds size_precision {new_size_precision}",
+                asset.id
+            );
         }
+
+        new_size_increment = Quantity::from_decimal_dp(candidate_increment, new_size_precision)?;
+        if !new_size_increment.is_positive() {
+            anyhow::bail!(
+                "Kraken WS qty_increment {candidate_increment} for {} rounds to zero at precision {new_size_precision}",
+                asset.id
+            );
+        }
+
+        if qty_precision == new_size_precision {
+            updated_info.shift_remove(KRAKEN_QTY_DECIMALS_KEY);
+        } else {
+            updated_info.insert(
+                KRAKEN_QTY_DECIMALS_KEY.to_string(),
+                serde_json::Value::from(u64::from(qty_precision)),
+            );
+        }
+    } else if let Some(qty_increment) = precision.qty_increment {
+        if qty_increment <= Decimal::ZERO {
+            anyhow::bail!(
+                "Kraken WS qty_increment {qty_increment} for {} must be positive",
+                asset.id
+            );
+        }
+
+        let normalized_scale = qty_increment.normalize().scale();
+        if normalized_scale > u32::from(new_size_precision) {
+            anyhow::bail!(
+                "Kraken WS qty_increment {qty_increment} for {} exceeds size_precision {new_size_precision}",
+                asset.id
+            );
+        }
+
+        new_size_increment = Quantity::from_decimal_dp(qty_increment, new_size_precision)?;
+        if !new_size_increment.is_positive() {
+            anyhow::bail!(
+                "Kraken WS qty_increment {qty_increment} for {} rounds to zero at precision {new_size_precision}",
+                asset.id
+            );
+        }
+    }
+
+    let new_info = (!updated_info.is_empty()).then(|| Params::new(updated_info));
+    let changed = asset.size_precision != new_size_precision
+        || asset.size_increment != new_size_increment
+        || asset.info != new_info;
+
+    if changed {
+        asset.size_precision = new_size_precision;
+        asset.size_increment = new_size_increment;
+        asset.info = new_info;
     }
 
     Ok(changed)
@@ -2086,10 +2677,12 @@ struct SpotMessageContext<'a> {
     instruments: &'a Arc<AtomicMap<InstrumentId, InstrumentAny>>,
     http: Option<&'a KrakenSpotHttpClient>,
     instrument_publish_lock: &'a Arc<Mutex<()>>,
+    cancellation_token: &'a CancellationToken,
     ws_precisions: &'a WsPairPrecisions,
     book_sequence: &'a Arc<AtomicU64>,
     l2_depths: &'a L2Depths,
     book_requests: &'a BookRequests,
+    instrument_request: &'a InstrumentRequest,
     ohlc_buffer: &'a OhlcBuffer,
     clock: &'static AtomicTime,
 }
@@ -2688,14 +3281,18 @@ mod tests {
         sender: EventSender<DataEvent>,
         receiver: tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
         instruments: Arc<AtomicMap<InstrumentId, InstrumentAny>>,
+        http: Option<KrakenSpotHttpClient>,
         instrument_publish_lock: Arc<Mutex<()>>,
+        cancellation_token: CancellationToken,
         ws_precisions: WsPairPrecisions,
         book_sequence: Arc<AtomicU64>,
         l2_depths: L2Depths,
         book_requests: BookRequests,
+        instrument_request: InstrumentRequest,
         ohlc_buffer: OhlcBuffer,
         clock: &'static AtomicTime,
         l2_books: L2BookState,
+        tokenized_feed: TokenizedFeedState,
     }
 
     impl L2Harness {
@@ -2710,32 +3307,70 @@ mod tests {
                 sender: sender.into(),
                 receiver,
                 instruments,
+                http: None,
                 instrument_publish_lock: Arc::new(Mutex::new(())),
+                cancellation_token: CancellationToken::new(),
                 ws_precisions: Arc::new(Mutex::new(AHashMap::new())),
                 book_sequence: Arc::new(AtomicU64::new(0)),
                 l2_depths: L2Depths::default(),
                 book_requests: Arc::new(Mutex::new(AHashMap::new())),
+                instrument_request: Arc::new(Mutex::new(None)),
                 ohlc_buffer: Arc::new(Mutex::new(AHashMap::new())),
                 clock: Box::leak(Box::new(AtomicTime::new(false, start))),
                 l2_books: L2BookState::new(validate_checksum),
+                tokenized_feed: TokenizedFeedState::default(),
             }
         }
 
-        fn handle(&mut self, msg: KrakenSpotWsMessage) -> Vec<L2ResyncRequest> {
+        fn handle_outcome(&mut self, msg: KrakenSpotWsMessage) -> SpotMessageOutcome {
             let context = SpotMessageContext {
                 sender: &self.sender,
                 instruments: &self.instruments,
-                http: None,
+                http: self.http.as_ref(),
                 instrument_publish_lock: &self.instrument_publish_lock,
+                cancellation_token: &self.cancellation_token,
                 ws_precisions: &self.ws_precisions,
                 book_sequence: &self.book_sequence,
                 l2_depths: &self.l2_depths,
                 book_requests: &self.book_requests,
+                instrument_request: &self.instrument_request,
                 ohlc_buffer: &self.ohlc_buffer,
                 clock: self.clock,
             };
 
-            KrakenSpotDataClient::handle_ws_message(msg, &context, &mut self.l2_books)
+            KrakenSpotDataClient::handle_ws_message(
+                msg,
+                &context,
+                &mut self.l2_books,
+                &mut self.tokenized_feed,
+            )
+        }
+
+        fn handle(&mut self, msg: KrakenSpotWsMessage) -> Vec<L2ResyncRequest> {
+            self.handle_outcome(msg).resyncs
+        }
+
+        fn check_snapshots(&mut self) -> Vec<L2ResyncRequest> {
+            let context = SpotMessageContext {
+                sender: &self.sender,
+                instruments: &self.instruments,
+                http: self.http.as_ref(),
+                instrument_publish_lock: &self.instrument_publish_lock,
+                cancellation_token: &self.cancellation_token,
+                ws_precisions: &self.ws_precisions,
+                book_sequence: &self.book_sequence,
+                l2_depths: &self.l2_depths,
+                book_requests: &self.book_requests,
+                instrument_request: &self.instrument_request,
+                ohlc_buffer: &self.ohlc_buffer,
+                clock: self.clock,
+            };
+
+            KrakenSpotDataClient::check_l2_snapshots(
+                &context,
+                &mut self.l2_books,
+                &self.tokenized_feed,
+            )
         }
 
         fn record(&self, request: u64) {
@@ -2826,10 +3461,12 @@ mod tests {
             instruments: &harness.instruments,
             http: None,
             instrument_publish_lock: &harness.instrument_publish_lock,
+            cancellation_token: &harness.cancellation_token,
             ws_precisions: &harness.ws_precisions,
             book_sequence: &harness.book_sequence,
             l2_depths: &harness.l2_depths,
             book_requests: &harness.book_requests,
+            instrument_request: &harness.instrument_request,
             ohlc_buffer: &harness.ohlc_buffer,
             clock: harness.clock,
         };
@@ -3064,7 +3701,7 @@ mod tests {
         KrakenWsBookLevel { price, qty }
     }
 
-    fn make_tokenized_spyx(pair_decimals_info: Option<u64>) -> InstrumentAny {
+    fn make_tokenized_spyx_at(pair_decimals_info: Option<u64>, ts: UnixNanos) -> InstrumentAny {
         let info = pair_decimals_info.map(|scale| {
             let mut map = IndexMap::new();
             map.insert(
@@ -3086,19 +3723,60 @@ mod tests {
                 .price_increment(Price::from("0.01"))
                 .size_increment(Quantity::from("0.00000001"))
                 .maybe_info(info)
-                .ts_event(UnixNanos::default())
-                .ts_init(UnixNanos::default())
+                .ts_event(ts)
+                .ts_init(ts)
                 .build()
                 .unwrap(),
         )
     }
 
+    fn make_tokenized_spyx(pair_decimals_info: Option<u64>) -> InstrumentAny {
+        make_tokenized_spyx_at(pair_decimals_info, UnixNanos::default())
+    }
+
+    fn wire_checksum_for_level(
+        ask_price: Decimal,
+        ask_qty: Decimal,
+        bid_price: Decimal,
+        bid_qty: Decimal,
+        price_scale: u8,
+        qty_scale: u8,
+    ) -> u32 {
+        use crate::websocket::spot_v2::checksum::{crc32_ieee, push_scaled};
+
+        let mut buf = String::new();
+        let mut scratch = String::new();
+        push_scaled(&mut buf, &mut scratch, ask_price, price_scale);
+        push_scaled(&mut buf, &mut scratch, ask_qty, qty_scale);
+        push_scaled(&mut buf, &mut scratch, bid_price, price_scale);
+        push_scaled(&mut buf, &mut scratch, bid_qty, qty_scale);
+        crc32_ieee(buf.as_bytes())
+    }
+
+    fn subscribe_spyx_book(harness: &mut L2Harness, req_id: u64) {
+        let spyx_symbol = Ustr::from("SPYx/USD");
+        harness.l2_depths.insert(spyx_symbol.as_str(), 10, req_id);
+        harness
+            .book_requests
+            .lock()
+            .insert(req_id, BookRequest::new(spyx_symbol));
+        assert!(
+            harness
+                .handle(KrakenSpotWsMessage::SubscriptionAck {
+                    req_id: Some(req_id),
+                    symbol: None,
+                    success: true,
+                    error: None,
+                })
+                .is_empty()
+        );
+    }
+
     #[rstest]
-    fn test_tokenized_asset_ws_precision_fixes_l2_checksum_quotes_and_refresh() {
-        use crate::websocket::spot_v2::{
-            checksum::{crc32_ieee, push_scaled},
-            messages::KrakenWsTickerData,
-        };
+    fn test_tokenized_asset_preserves_order_tick_and_eight_decimal_fills() {
+        use nautilus_model::identifiers::AccountId;
+
+        use crate::{common::parse::parse_fill_report, http::models::SpotTrade};
 
         let mut harness = L2Harness::new(true);
         let spyx = make_tokenized_spyx(Some(3));
@@ -3112,55 +3790,7 @@ mod tests {
             .cloned()
             .unwrap();
 
-        let bid_price = dec!(729.04058);
-        let bid_qty = dec!(12.345678);
-        let ask_price = dec!(729.05123);
-        let ask_qty = dec!(4.500000);
-
-        // Compute Kraken wire CRC32 at 5 price decimals and 6 quantity decimals
-        let mut buf = String::new();
-        let mut scratch = String::new();
-        push_scaled(&mut buf, &mut scratch, ask_price, 5);
-        push_scaled(&mut buf, &mut scratch, ask_qty, 6);
-        push_scaled(&mut buf, &mut scratch, bid_price, 5);
-        push_scaled(&mut buf, &mut scratch, bid_qty, 6);
-        let wire_checksum = crc32_ieee(buf.as_bytes());
-
         let spyx_symbol = Ustr::from("SPYx/USD");
-        harness.l2_depths.insert(spyx_symbol.as_str(), 10, 1);
-        harness
-            .book_requests
-            .lock()
-            .insert(1, BookRequest::new(spyx_symbol));
-        assert!(
-            harness
-                .handle(KrakenSpotWsMessage::SubscriptionAck {
-                    req_id: Some(1),
-                    symbol: None,
-                    success: true,
-                    error: None,
-                })
-                .is_empty()
-        );
-
-        let book_snapshot = KrakenWsBookData {
-            symbol: spyx_symbol,
-            bids: Some(vec![book_level(bid_price, bid_qty)]),
-            asks: Some(vec![book_level(ask_price, ask_qty)]),
-            checksum: Some(wire_checksum),
-            timestamp: "2024-01-01T00:00:01Z".parse().unwrap(),
-        };
-
-        // Before WS instrument precision arrives, REST 2/8 precision fails checksum validation
-        // so the snapshot is rejected and no book deltas are published.
-        let _ = harness.handle(KrakenSpotWsMessage::Book {
-            data: vec![book_snapshot.clone()],
-            is_snapshot: true,
-        });
-        assert!(!harness.l2_books.books.contains_key(&spyx_id));
-        assert!(harness.receiver.try_recv().is_err());
-
-        // Receive WS instrument snapshot carrying wire precisions for SPYx/USD and BTC/USD
         assert!(
             harness
                 .handle(KrakenSpotWsMessage::Instrument {
@@ -3185,7 +3815,6 @@ mod tests {
                 .is_empty()
         );
 
-        // Updated TokenizedAsset event is emitted; CurrencyPair BTC/USD is unchanged
         let DataEvent::Data(Data::Instrument(updated_spyx)) = harness
             .receiver
             .try_recv()
@@ -3195,80 +3824,66 @@ mod tests {
         };
         assert!(harness.receiver.try_recv().is_err());
 
+        // Instrument keeps REST 0.01 tick (precision 2) for local order validation
+        // and REST 8-decimal size precision for historical TradesHistory fills
         assert_eq!(updated_spyx.id(), spyx_id);
-        assert_eq!(updated_spyx.price_precision(), 5);
-        assert_eq!(updated_spyx.price_increment().as_decimal(), dec!(0.01));
-        assert_eq!(updated_spyx.price_increment().precision, 5);
-        assert_eq!(updated_spyx.size_precision(), 6);
-        assert_eq!(updated_spyx.size_increment(), Quantity::from("0.000001"));
-        assert!(
+        assert_eq!(updated_spyx.price_precision(), 2);
+        assert_eq!(updated_spyx.price_increment(), Price::from("0.01"));
+        assert_eq!(updated_spyx.size_precision(), 8);
+        assert_eq!(updated_spyx.size_increment(), Quantity::from("0.00000100"));
+        assert_eq!(
             updated_spyx
                 .info()
-                .is_none_or(|info| !info.contains_key(KRAKEN_PAIR_DECIMALS_KEY))
+                .and_then(|info| info.get(KRAKEN_PAIR_DECIMALS_KEY))
+                .and_then(Value::as_u64),
+            Some(5)
+        );
+        assert_eq!(
+            updated_spyx
+                .info()
+                .and_then(|info| info.get(KRAKEN_QTY_DECIMALS_KEY))
+                .and_then(Value::as_u64),
+            Some(6)
         );
 
-        let btc_after = harness
-            .instruments
-            .load()
-            .get(&make_instrument().id())
-            .cloned()
-            .unwrap();
-        assert_eq!(btc_after.price_precision(), btc_before.price_precision());
-        assert_eq!(btc_after.size_precision(), btc_before.size_precision());
+        // Local order validation still enforces the 0.01 tick (rejects 5dp price, accepts 2dp)
+        assert!(Price::from("729.04058").precision > updated_spyx.price_precision());
+        assert!(Price::from("729.04").precision <= updated_spyx.price_precision());
 
-        // A partial WS instrument update without precision fields keeps learned precisions
-        assert!(
-            harness
-                .handle(KrakenSpotWsMessage::Instrument {
-                    pairs: vec![KrakenWsInstrumentPair {
-                        symbol: spyx_symbol,
-                        price_precision: None,
-                        ws_display_price_precision: None,
-                        qty_precision: None,
-                        qty_increment: None,
-                    }],
-                    is_snapshot: false,
-                })
-                .is_empty()
-        );
-        assert!(harness.receiver.try_recv().is_err());
+        // Existing 8-decimal TradesHistory fill retains exact quantity when WS reports 6 decimals
+        let trade: SpotTrade = serde_json::from_value(json!({
+            "ordertxid": "OABCDE-12345-FGHIJ",
+            "postxid": "TKH2SE-M7IF5-CFI7LT",
+            "pair": "SPYxUSD",
+            "time": 1_700_000_000.0,
+            "type": "buy",
+            "ordertype": "limit",
+            "price": "729.04",
+            "cost": "90.00",
+            "fee": "0.09",
+            "vol": "0.12345678",
+            "margin": "0.0",
+            "misc": "",
+            "trade_id": 1,
+            "maker": true
+        }))
+        .unwrap();
+        let fill = parse_fill_report(
+            "T-SPYX-1",
+            &trade,
+            &updated_spyx,
+            AccountId::from("KRAKEN-001"),
+            UnixNanos::new(1_700_000_000_000_000_000),
+        )
+        .unwrap();
+        assert_eq!(fill.last_qty, Quantity::from("0.12345678"));
+        assert_eq!(fill.last_px, Price::from("729.04"));
 
-        // Resubscribe and replay the exact same L2 snapshot: checksum now validates
-        harness.l2_depths.insert(spyx_symbol.as_str(), 10, 2);
-        harness
-            .book_requests
-            .lock()
-            .insert(2, BookRequest::new(spyx_symbol));
-        harness.handle(KrakenSpotWsMessage::SubscriptionAck {
-            req_id: Some(2),
-            symbol: None,
-            success: true,
-            error: None,
-        });
-
-        let resyncs = harness.handle(KrakenSpotWsMessage::Book {
-            data: vec![book_snapshot],
-            is_snapshot: true,
-        });
-        assert!(resyncs.is_empty());
-
-        let DataEvent::Data(Data::BookDeltas(deltas)) = harness
-            .receiver
-            .try_recv()
-            .expect("expected validated L2 book deltas")
-        else {
-            panic!("expected BookDeltas");
-        };
-        assert_eq!(deltas.instrument_id, spyx_id);
-        let bid_delta = deltas
-            .deltas
-            .iter()
-            .find(|d| d.order.side == Some(OrderSide::Buy))
-            .expect("expected bid delta");
-        assert_eq!(bid_delta.order.price, Price::from("729.04058"));
-        assert_eq!(bid_delta.order.size, Quantity::from("12.345678"));
-
-        // Ticker quotes also preserve full 5-decimal precision
+        // Five-decimal quote survives WS parsing even while instrument price_precision stays 2
+        let bid_price = dec!(729.04058);
+        let bid_qty = dec!(12.345678);
+        let ask_price = dec!(729.05123);
+        let ask_qty = dec!(4.500000);
         harness.handle(KrakenSpotWsMessage::Ticker(vec![KrakenWsTickerData {
             symbol: spyx_symbol,
             bid: bid_price,
@@ -3292,23 +3907,548 @@ mod tests {
         };
         assert_eq!(quote.bid_price, Price::from("729.04058"));
         assert_eq!(quote.ask_price, Price::from("729.05123"));
-        assert_eq!(quote.bid_size, Quantity::from("12.345678"));
+        assert_eq!(quote.bid_size.as_decimal(), bid_qty);
 
-        // Re-applying learned WS precisions on a fresh REST refresh keeps 5/6 precision
-        let mut refreshed = vec![make_tokenized_spyx(Some(3)), make_instrument()];
-        let precisions = harness.ws_precisions.lock();
-        apply_ws_precisions(&mut refreshed, &precisions);
-        drop(precisions);
+        // Regular CurrencyPair BTC/USD is unchanged
+        let btc_after = harness
+            .instruments
+            .load()
+            .get(&make_instrument().id())
+            .cloned()
+            .unwrap();
+        assert_eq!(btc_after.price_precision(), btc_before.price_precision());
+        assert_eq!(btc_after.size_precision(), btc_before.size_precision());
+        assert_eq!(btc_after.info(), btc_before.info());
+    }
 
-        assert_eq!(refreshed[0].price_precision(), 5);
-        assert_eq!(refreshed[0].price_increment().as_decimal(), dec!(0.01));
-        assert_eq!(refreshed[0].size_precision(), 6);
-        assert_eq!(refreshed[0].size_increment(), Quantity::from("0.000001"));
+    #[rstest]
+    fn test_tokenized_feed_waits_for_delayed_or_rejected_instrument_and_reconnect_decreasing_scale()
+    {
+        let mut harness = L2Harness::new(true);
+        let spyx = make_tokenized_spyx(Some(3));
+        let spyx_id = spyx.id();
+        harness.instruments.insert(spyx_id, spyx);
+
+        let spyx_symbol = Ustr::from("SPYx/USD");
+        let bid_price = dec!(729.04058);
+        let bid_qty = dec!(12.345678);
+        let ask_price = dec!(729.05123);
+        let ask_qty = dec!(4.500000);
+        let checksum_5_6 = wire_checksum_for_level(ask_price, ask_qty, bid_price, bid_qty, 5, 6);
+
+        // Simulate rejected initial `instrument` subscription
+        *harness.instrument_request.lock() = Some(90);
+        let reject_outcome = harness.handle_outcome(KrakenSpotWsMessage::SubscriptionAck {
+            req_id: Some(90),
+            symbol: None,
+            success: false,
+            error: Some("Rate limit exceeded".to_string()),
+        });
+        assert!(reject_outcome.retry_instrument_subscription);
+        assert_eq!(*harness.instrument_request.lock(), None);
+
+        // Book snapshot and 5-decimal quote arrive while instrument metadata is still missing
+        subscribe_spyx_book(&mut harness, 1);
+        let snapshot_5_6 = KrakenWsBookData {
+            symbol: spyx_symbol,
+            bids: Some(vec![book_level(bid_price, bid_qty)]),
+            asks: Some(vec![book_level(ask_price, ask_qty)]),
+            checksum: Some(checksum_5_6),
+            timestamp: "2024-01-01T00:00:01Z".parse().unwrap(),
+        };
         assert!(
-            refreshed[0]
-                .info()
-                .is_none_or(|info| !info.contains_key(KRAKEN_PAIR_DECIMALS_KEY))
+            harness
+                .handle(KrakenSpotWsMessage::Book {
+                    data: vec![snapshot_5_6],
+                    is_snapshot: true,
+                })
+                .is_empty()
         );
-        assert_eq!(refreshed[1].price_precision(), btc_before.price_precision());
+        harness.handle(KrakenSpotWsMessage::Ticker(vec![KrakenWsTickerData {
+            symbol: spyx_symbol,
+            bid: bid_price,
+            bid_qty,
+            ask: ask_price,
+            ask_qty,
+            last: bid_price,
+            volume: dec!(100.0),
+            vwap: bid_price,
+            low: dec!(720.0),
+            high: dec!(730.0),
+            change: dec!(1.0),
+            change_pct: dec!(0.1),
+            timestamp: "2024-01-01T00:00:01Z".parse().unwrap(),
+        }]));
+
+        // Tokenized feed waits: nothing published, no checksum failure, watchdog defers deadline
+        assert!(!harness.l2_books.books.contains_key(&spyx_id));
+        assert!(harness.receiver.try_recv().is_err());
+        assert!(harness.check_snapshots().is_empty());
+
+        // Retry succeeds and delayed instrument snapshot arrives
+        *harness.instrument_request.lock() = Some(91);
+        let confirm_outcome = harness.handle_outcome(KrakenSpotWsMessage::SubscriptionAck {
+            req_id: Some(91),
+            symbol: None,
+            success: true,
+            error: None,
+        });
+        assert!(!confirm_outcome.retry_instrument_subscription);
+
+        assert!(
+            harness
+                .handle(KrakenSpotWsMessage::Instrument {
+                    pairs: vec![KrakenWsInstrumentPair {
+                        symbol: spyx_symbol,
+                        price_precision: Some(2),
+                        ws_display_price_precision: Some(5),
+                        qty_precision: Some(6),
+                        qty_increment: Some(dec!(0.000001)),
+                    }],
+                    is_snapshot: true,
+                })
+                .is_empty()
+        );
+
+        // Updated instrument emitted, then buffered book snapshot validates, then buffered 5dp quote
+        assert!(matches!(
+            harness.receiver.try_recv().expect("instrument event"),
+            DataEvent::Data(Data::Instrument(_))
+        ));
+        let DataEvent::Data(Data::BookDeltas(deltas)) =
+            harness.receiver.try_recv().expect("buffered book deltas")
+        else {
+            panic!("expected BookDeltas");
+        };
+        let bid_delta = deltas
+            .deltas
+            .iter()
+            .find(|d| d.order.side == Some(OrderSide::Buy))
+            .expect("expected bid delta");
+        assert_eq!(bid_delta.order.price, Price::from("729.04058"));
+        assert_eq!(bid_delta.order.size.as_decimal(), bid_qty);
+
+        let DataEvent::Data(Data::Quote(quote)) =
+            harness.receiver.try_recv().expect("buffered quote")
+        else {
+            panic!("expected QuoteTick");
+        };
+        assert_eq!(quote.bid_price, Price::from("729.04058"));
+        assert!(harness.receiver.try_recv().is_err());
+
+        // Reconnect: book snapshot arrives FIRST with a DECREASED display scale (3 instead of 5)
+        harness.handle(KrakenSpotWsMessage::Reconnected);
+        subscribe_spyx_book(&mut harness, 2);
+
+        let bid_3dp = dec!(729.041);
+        let ask_3dp = dec!(729.052);
+        let checksum_3_6 = wire_checksum_for_level(ask_3dp, ask_qty, bid_3dp, bid_qty, 3, 6);
+        let snapshot_3_6 = KrakenWsBookData {
+            symbol: spyx_symbol,
+            bids: Some(vec![book_level(bid_3dp, bid_qty)]),
+            asks: Some(vec![book_level(ask_3dp, ask_qty)]),
+            checksum: Some(checksum_3_6),
+            timestamp: "2024-01-01T00:01:00Z".parse().unwrap(),
+        };
+
+        // Arrives before epoch-1 instrument snapshot -> buffered, not rejected against stale 5dp
+        assert!(
+            harness
+                .handle(KrakenSpotWsMessage::Book {
+                    data: vec![snapshot_3_6],
+                    is_snapshot: true,
+                })
+                .is_empty()
+        );
+        assert!(!harness.l2_books.books.contains_key(&spyx_id));
+        assert!(harness.receiver.try_recv().is_err());
+
+        // Epoch-1 instrument snapshot arrives with decreased display scale 3
+        assert!(
+            harness
+                .handle(KrakenSpotWsMessage::Instrument {
+                    pairs: vec![KrakenWsInstrumentPair {
+                        symbol: spyx_symbol,
+                        price_precision: Some(2),
+                        ws_display_price_precision: Some(3),
+                        qty_precision: Some(6),
+                        qty_increment: Some(dec!(0.000001)),
+                    }],
+                    is_snapshot: true,
+                })
+                .is_empty()
+        );
+
+        let DataEvent::Data(Data::Instrument(updated_3dp)) =
+            harness.receiver.try_recv().expect("updated 3dp instrument")
+        else {
+            panic!("expected Data::Instrument");
+        };
+        assert_eq!(
+            updated_3dp
+                .info()
+                .and_then(|info| info.get(KRAKEN_PAIR_DECIMALS_KEY))
+                .and_then(Value::as_u64),
+            Some(3)
+        );
+        let DataEvent::Data(Data::BookDeltas(deltas_3dp)) = harness
+            .receiver
+            .try_recv()
+            .expect("replayed 3dp book deltas")
+        else {
+            panic!("expected BookDeltas");
+        };
+        assert_eq!(deltas_3dp.instrument_id, spyx_id);
+
+        // Display scale decreases further below REST tick precision (3 -> 1) mid-session
+        assert!(
+            harness
+                .handle(KrakenSpotWsMessage::Instrument {
+                    pairs: vec![KrakenWsInstrumentPair {
+                        symbol: spyx_symbol,
+                        price_precision: Some(2),
+                        ws_display_price_precision: Some(1),
+                        qty_precision: Some(6),
+                        qty_increment: Some(dec!(0.000001)),
+                    }],
+                    is_snapshot: false,
+                })
+                .is_empty()
+        );
+        let DataEvent::Data(Data::Instrument(updated_1dp)) =
+            harness.receiver.try_recv().expect("updated 1dp instrument")
+        else {
+            panic!("expected Data::Instrument");
+        };
+        assert_eq!(
+            updated_1dp
+                .info()
+                .and_then(|info| info.get(KRAKEN_PAIR_DECIMALS_KEY))
+                .and_then(Value::as_u64),
+            Some(1)
+        );
+
+        let bid_1dp = dec!(729.0);
+        let ask_1dp = dec!(729.1);
+        let checksum_1_6 = wire_checksum_for_level(ask_1dp, ask_qty, bid_1dp, bid_qty, 1, 6);
+        let snapshot_1_6 = KrakenWsBookData {
+            symbol: spyx_symbol,
+            bids: Some(vec![book_level(bid_1dp, bid_qty)]),
+            asks: Some(vec![book_level(ask_1dp, ask_qty)]),
+            checksum: Some(checksum_1_6),
+            timestamp: "2024-01-01T00:02:00Z".parse().unwrap(),
+        };
+        assert!(
+            harness
+                .handle(KrakenSpotWsMessage::Book {
+                    data: vec![snapshot_1_6],
+                    is_snapshot: true,
+                })
+                .is_empty()
+        );
+        assert!(matches!(
+            harness.receiver.try_recv().expect("1dp book deltas"),
+            DataEvent::Data(Data::BookDeltas(_))
+        ));
+    }
+
+    #[rstest]
+    fn test_tokenized_instrument_update_uses_receipt_timestamp_and_guards_shutdown() {
+        let mut harness = L2Harness::new(true);
+        let http = KrakenSpotHttpClient::default();
+        let initial_ts = UnixNanos::new(1_700_000_000_000_000_100);
+        let consumer_rest_ts = UnixNanos::new(1_700_000_000_000_000_200);
+        let receipt_ts = UnixNanos::new(1_700_000_000_000_000_300);
+
+        let spyx = make_tokenized_spyx_at(Some(3), initial_ts);
+        let spyx_id = spyx.id();
+        http.cache_instrument(spyx.clone());
+        harness.instruments.insert(spyx_id, spyx);
+        harness.http = Some(http.clone());
+
+        harness.clock.set_time(receipt_ts);
+        let spyx_symbol = Ustr::from("SPYx/USD");
+        assert!(
+            harness
+                .handle(KrakenSpotWsMessage::Instrument {
+                    pairs: vec![KrakenWsInstrumentPair {
+                        symbol: spyx_symbol,
+                        price_precision: Some(2),
+                        ws_display_price_precision: Some(5),
+                        qty_precision: Some(6),
+                        qty_increment: Some(dec!(0.000001)),
+                    }],
+                    is_snapshot: true,
+                })
+                .is_empty()
+        );
+
+        let DataEvent::Data(Data::Instrument(updated)) =
+            harness.receiver.try_recv().expect("expected Instrument")
+        else {
+            panic!("expected Data::Instrument");
+        };
+        // Receipt timestamp advances past a newer REST snapshot held by downstream consumers
+        assert_eq!(updated.ts_event(), receipt_ts);
+        assert_eq!(updated.ts_init(), receipt_ts);
+        assert!(updated.ts_init() > consumer_rest_ts);
+
+        // Queued update from a stopped session leaves local cache, HTTP cache, and ws_precisions untouched
+        let instruments_before = harness.instruments.load().get(&spyx_id).cloned().unwrap();
+        let http_before = http.get_cached_instrument(&spyx_symbol).unwrap();
+        let precisions_before = harness.ws_precisions.lock().clone();
+
+        harness.cancellation_token.cancel();
+        harness
+            .clock
+            .set_time(UnixNanos::new(1_700_000_000_000_000_400));
+        assert!(
+            harness
+                .handle(KrakenSpotWsMessage::Instrument {
+                    pairs: vec![KrakenWsInstrumentPair {
+                        symbol: spyx_symbol,
+                        price_precision: Some(2),
+                        ws_display_price_precision: Some(4),
+                        qty_precision: Some(5),
+                        qty_increment: Some(dec!(0.00001)),
+                    }],
+                    is_snapshot: false,
+                })
+                .is_empty()
+        );
+
+        assert!(harness.receiver.try_recv().is_err());
+        assert_eq!(
+            harness.instruments.load().get(&spyx_id).cloned().unwrap(),
+            instruments_before
+        );
+        assert_eq!(
+            http.get_cached_instrument(&spyx_symbol).unwrap(),
+            http_before
+        );
+        assert_eq!(*harness.ws_precisions.lock(), precisions_before);
+    }
+
+    #[rstest]
+    fn test_tokenized_partial_and_rejected_updates_preserve_valid_state_through_rest_refresh() {
+        let mut harness = L2Harness::new(true);
+        let spyx = make_tokenized_spyx(Some(3));
+        let spyx_id = spyx.id();
+        harness.instruments.insert(spyx_id, spyx);
+
+        let spyx_symbol = Ustr::from("SPYx/USD");
+
+        // Initial valid snapshot with non-unit qty_increment 0.00005
+        assert!(
+            harness
+                .handle(KrakenSpotWsMessage::Instrument {
+                    pairs: vec![KrakenWsInstrumentPair {
+                        symbol: spyx_symbol,
+                        price_precision: Some(2),
+                        ws_display_price_precision: Some(5),
+                        qty_precision: Some(6),
+                        qty_increment: Some(dec!(0.00005)),
+                    }],
+                    is_snapshot: true,
+                })
+                .is_empty()
+        );
+        let _ = harness.receiver.try_recv().expect("initial instrument");
+
+        // Partial update 1: changes display scale to 4, omits qty fields -> preserves 0.00005
+        assert!(
+            harness
+                .handle(KrakenSpotWsMessage::Instrument {
+                    pairs: vec![KrakenWsInstrumentPair {
+                        symbol: spyx_symbol,
+                        price_precision: None,
+                        ws_display_price_precision: Some(4),
+                        qty_precision: None,
+                        qty_increment: None,
+                    }],
+                    is_snapshot: false,
+                })
+                .is_empty()
+        );
+        let DataEvent::Data(Data::Instrument(after_partial_1)) =
+            harness.receiver.try_recv().expect("partial 1 instrument")
+        else {
+            panic!("expected Data::Instrument");
+        };
+        assert_eq!(
+            after_partial_1.size_increment(),
+            Quantity::from("0.00005000")
+        );
+        assert_eq!(
+            after_partial_1
+                .info()
+                .and_then(|info| info.get(KRAKEN_PAIR_DECIMALS_KEY))
+                .and_then(Value::as_u64),
+            Some(4)
+        );
+        assert_eq!(
+            after_partial_1
+                .info()
+                .and_then(|info| info.get(KRAKEN_QTY_DECIMALS_KEY))
+                .and_then(Value::as_u64),
+            Some(6)
+        );
+
+        // Partial update 2: narrows qty_precision to 5 without qty_increment -> 0.00005 still valid!
+        assert!(
+            harness
+                .handle(KrakenSpotWsMessage::Instrument {
+                    pairs: vec![KrakenWsInstrumentPair {
+                        symbol: spyx_symbol,
+                        price_precision: None,
+                        ws_display_price_precision: None,
+                        qty_precision: Some(5),
+                        qty_increment: None,
+                    }],
+                    is_snapshot: false,
+                })
+                .is_empty()
+        );
+        let DataEvent::Data(Data::Instrument(after_partial_2)) =
+            harness.receiver.try_recv().expect("partial 2 instrument")
+        else {
+            panic!("expected Data::Instrument");
+        };
+        assert_eq!(
+            after_partial_2.size_increment(),
+            Quantity::from("0.00005000")
+        );
+        assert_eq!(
+            after_partial_2
+                .info()
+                .and_then(|info| info.get(KRAKEN_QTY_DECIMALS_KEY))
+                .and_then(Value::as_u64),
+            Some(5)
+        );
+
+        // REST refresh preserves both the partial update scale (4/5) and valid increment (0.00005)
+        let mut refreshed_after_partial = vec![make_tokenized_spyx(Some(3))];
+        {
+            let precisions = harness.ws_precisions.lock();
+            apply_ws_precisions(&mut refreshed_after_partial, &precisions);
+        }
+        assert_eq!(refreshed_after_partial[0].price_precision(), 2);
+        assert_eq!(
+            refreshed_after_partial[0].price_increment(),
+            Price::from("0.01")
+        );
+        assert_eq!(refreshed_after_partial[0].size_precision(), 8);
+        assert_eq!(
+            refreshed_after_partial[0].size_increment(),
+            Quantity::from("0.00005000")
+        );
+        assert_eq!(
+            refreshed_after_partial[0]
+                .info()
+                .and_then(|info| info.get(KRAKEN_PAIR_DECIMALS_KEY))
+                .and_then(Value::as_u64),
+            Some(4)
+        );
+        assert_eq!(
+            refreshed_after_partial[0]
+                .info()
+                .and_then(|info| info.get(KRAKEN_QTY_DECIMALS_KEY))
+                .and_then(Value::as_u64),
+            Some(5)
+        );
+
+        // Rejected updates (zero increment, negative increment, finer-than-qty_precision increment,
+        // or out-of-range precision) leave last valid definition untouched
+        let rejected_updates = [
+            KrakenWsInstrumentPair {
+                symbol: spyx_symbol,
+                price_precision: None,
+                ws_display_price_precision: Some(3),
+                qty_precision: None,
+                qty_increment: Some(Decimal::ZERO),
+            },
+            KrakenWsInstrumentPair {
+                symbol: spyx_symbol,
+                price_precision: None,
+                ws_display_price_precision: Some(3),
+                qty_precision: None,
+                qty_increment: Some(dec!(-0.00001)),
+            },
+            KrakenWsInstrumentPair {
+                symbol: spyx_symbol,
+                price_precision: None,
+                ws_display_price_precision: Some(3),
+                qty_precision: None,
+                qty_increment: Some(dec!(0.000001)), // scale 6 > qty_precision 5
+            },
+            KrakenWsInstrumentPair {
+                symbol: spyx_symbol,
+                price_precision: None,
+                ws_display_price_precision: Some(FIXED_PRECISION + 1),
+                qty_precision: Some(4),
+                qty_increment: Some(dec!(0.0001)),
+            },
+            KrakenWsInstrumentPair {
+                symbol: spyx_symbol,
+                price_precision: None,
+                ws_display_price_precision: Some(3),
+                qty_precision: Some(FIXED_PRECISION + 1),
+                qty_increment: None,
+            },
+        ];
+
+        for invalid_pair in rejected_updates {
+            assert!(
+                harness
+                    .handle(KrakenSpotWsMessage::Instrument {
+                        pairs: vec![invalid_pair],
+                        is_snapshot: false,
+                    })
+                    .is_empty()
+            );
+            assert!(harness.receiver.try_recv().is_err());
+
+            let cached = harness.instruments.load().get(&spyx_id).cloned().unwrap();
+            assert_eq!(cached.size_increment(), Quantity::from("0.00005000"));
+            assert_eq!(
+                cached
+                    .info()
+                    .and_then(|info| info.get(KRAKEN_PAIR_DECIMALS_KEY))
+                    .and_then(Value::as_u64),
+                Some(4)
+            );
+            assert_eq!(
+                cached
+                    .info()
+                    .and_then(|info| info.get(KRAKEN_QTY_DECIMALS_KEY))
+                    .and_then(Value::as_u64),
+                Some(5)
+            );
+        }
+
+        // Subsequent REST refresh after rejected updates still keeps the last valid definition
+        let mut refreshed_after_reject = vec![make_tokenized_spyx(Some(3))];
+        {
+            let precisions = harness.ws_precisions.lock();
+            apply_ws_precisions(&mut refreshed_after_reject, &precisions);
+        }
+        assert_eq!(
+            refreshed_after_reject[0].size_increment(),
+            Quantity::from("0.00005000")
+        );
+        assert_eq!(
+            refreshed_after_reject[0]
+                .info()
+                .and_then(|info| info.get(KRAKEN_PAIR_DECIMALS_KEY))
+                .and_then(Value::as_u64),
+            Some(4)
+        );
+        assert_eq!(
+            refreshed_after_reject[0]
+                .info()
+                .and_then(|info| info.get(KRAKEN_QTY_DECIMALS_KEY))
+                .and_then(Value::as_u64),
+            Some(5)
+        );
     }
 }

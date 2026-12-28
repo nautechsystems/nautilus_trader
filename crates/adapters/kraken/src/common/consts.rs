@@ -119,7 +119,16 @@ pub(crate) const KRAKEN_LEVERAGE_TIERS_KEY: &str = "kraken_leverage_tiers";
 
 /// Instrument `info` key for the scale at which Kraken sends a Spot pair's prices on the wire.
 ///
-/// `AssetPairs` declares it as `pair_decimals`. The instrument's price precision comes from
-/// `tick_size`, and for a handful of pairs that is one digit below the wire scale, so the key is
-/// present only when the two differ. The `book` checksum is computed over wire-scale strings.
+/// `AssetPairs` declares it as `pair_decimals`, and for tokenized assets the WebSocket v2
+/// `instrument` channel updates it from `ws_display_price_precision`. The instrument's
+/// `price_precision` stays at the `tick_size` precision so local order validation enforces the
+/// tick, while Spot WS parsing and L2 `book` checksums use this wire scale when present.
 pub(crate) const KRAKEN_PAIR_DECIMALS_KEY: &str = "kraken_pair_decimals";
+
+/// Instrument `info` key for the scale at which Kraken sends a Spot pair's quantities on the wire.
+///
+/// For tokenized assets, the WebSocket v2 `instrument` channel may report a `qty_precision`
+/// coarser than REST `AssetPairs` `lot_decimals`. The instrument's `size_precision` stays at least
+/// as fine as `lot_decimals` so historical `TradesHistory` fills retain their exact quantities,
+/// while L2 `book` checksums hash quantities at this wire scale when present.
+pub(crate) const KRAKEN_QTY_DECIMALS_KEY: &str = "kraken_qty_decimals";

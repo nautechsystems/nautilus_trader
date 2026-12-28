@@ -94,6 +94,15 @@ impl BookSyncTracker {
         }
     }
 
+    pub(crate) fn defer_deadline(&mut self, id: InstrumentId, now: Instant) {
+        if !self.timeout.is_zero()
+            && let Some((_, book)) = self.books.get_mut(&id)
+            && book.position().is_none()
+        {
+            book.arm_deadline(now + self.timeout);
+        }
+    }
+
     pub(crate) fn expired(&mut self, now: Instant) -> Vec<InstrumentId> {
         self.books
             .iter_mut()
