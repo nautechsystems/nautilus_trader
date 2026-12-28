@@ -564,7 +564,6 @@ even if the page is empty. See [Bounded mass status](#bounded-mass-status) for p
 
 - MARKET FOK is not accepted on spot. Coinbase documents `market_market_fok` as perpetuals-only and rejects it
   with `UNSUPPORTED_ORDER_CONFIGURATION`.
-- Quote-denominated MARKET orders are supported. LIMIT orders are sized in base units.
 
 ### Derivatives trading
 
@@ -618,6 +617,18 @@ Because any submit attempt may have reached Coinbase, a transport error,
 timeout, rate-limit response, decode failure, or HTTP 5xx does not prove
 rejection. The adapter leaves the order in flight and retains its submit
 metadata until the user channel or reconciliation resolves it.
+
+#### Quantity units
+
+The adapter sends quantities as `base_size` by default. Only `MARKET` buys accept a quote amount
+(`quote_size`). Set `quote_quantity=True` on the Nautilus order factory to specify how much to spend.
+
+Use base units for `MARKET` sells and for `LIMIT` and `STOP_LIMIT` orders on either side.
+If you specify a quote amount for any of these orders, neither client sends an HTTP request.
+
+- The execution client checks quantity units after validating the time in force. It emits
+  `OrderDenied` with reason `UNSUPPORTED_QUOTE_QUANTITY` and skips `OrderSubmitted`.
+- Direct Rust calls to `CoinbaseHttpClient::submit_order` with `is_quote_quantity = true` return an error.
 
 ### Order modification
 

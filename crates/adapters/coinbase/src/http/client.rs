@@ -1783,15 +1783,15 @@ pub fn map_order_side(side: OrderSide) -> CoinbaseOrderSide {
 /// Builds the Coinbase [`OrderConfiguration`] payload from Nautilus order
 /// parameters.
 ///
-/// Caller supplies the order type, side, quantity, optional price/trigger,
-/// time-in-force, optional expire time (required for GTD), `post_only`
-/// flag, and whether the quantity is denominated in the quote currency
-/// (only meaningful for MARKET orders).
+/// Maps `quantity` to `base_size` when `is_quote_quantity` is false. Only
+/// `MARKET` buys accept `is_quote_quantity = true`, which maps to `quote_size`.
+/// `LIMIT` and `STOP_LIMIT` require `price`. `STOP_LIMIT` also requires
+/// `trigger_price`. `GTD` orders require `expire_time`.
 ///
 /// # Errors
 ///
-/// Returns an error if the requested combination is not supported by Coinbase (e.g. `STOP_MARKET`,
-/// IOC LIMIT, missing required field).
+/// Returns an error if the order type, time in force, or quantity unit is unsupported,
+/// a required field is missing, or `reduce_only = true`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_order_configuration(
     order_type: OrderType,
@@ -1820,6 +1820,11 @@ pub fn build_order_configuration(
             }
             other => anyhow::anyhow!("Unsupported order type for Coinbase: {other}"),
         })?;
+
+    anyhow::ensure!(
+        !is_quote_quantity || supports_quote_quantity(order_type, side),
+        "The Coinbase adapter supports quote quantity only for MARKET BUY orders"
+    );
 
     let qty = quantity.as_decimal();
 
@@ -1928,6 +1933,10 @@ pub(crate) const fn order_configuration_kind(
         (OrderType::StopLimit, TimeInForce::Gtd) => Some(OrderConfigurationKind::StopLimitGtd),
         _ => None,
     }
+}
+
+pub(crate) const fn supports_quote_quantity(order_type: OrderType, side: OrderSide) -> bool {
+    matches!((order_type, side), (OrderType::Market, OrderSide::Buy))
 }
 
 #[cfg(test)]

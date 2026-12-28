@@ -80,7 +80,7 @@ use nautilus_model::{
         TradeId, TraderId, VenueOrderId,
     },
     instruments::{Instrument, InstrumentAny, stubs::currency_pair_btcusdt},
-    orders::{Order, OrderList, builder::OrderTestBuilder, stubs::TestOrderEventStubs},
+    orders::{Order, OrderAny, OrderList, builder::OrderTestBuilder, stubs::TestOrderEventStubs},
     position::Position,
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
@@ -2029,6 +2029,77 @@ async fn test_exec_submit_order_denies_unsupported_time_in_force(
 }
 
 #[rstest]
+#[case::market_gtc(OrderType::Market, OrderSide::Sell, TimeInForce::Gtc)]
+#[case::market_ioc(OrderType::Market, OrderSide::Sell, TimeInForce::Ioc)]
+#[case::market_fok(OrderType::Market, OrderSide::Sell, TimeInForce::Fok)]
+#[case::limit_buy_gtc(OrderType::Limit, OrderSide::Buy, TimeInForce::Gtc)]
+#[case::limit_buy_gtd(OrderType::Limit, OrderSide::Buy, TimeInForce::Gtd)]
+#[case::limit_buy_fok(OrderType::Limit, OrderSide::Buy, TimeInForce::Fok)]
+#[case::limit_sell_gtc(OrderType::Limit, OrderSide::Sell, TimeInForce::Gtc)]
+#[case::limit_sell_gtd(OrderType::Limit, OrderSide::Sell, TimeInForce::Gtd)]
+#[case::limit_sell_fok(OrderType::Limit, OrderSide::Sell, TimeInForce::Fok)]
+#[case::stop_limit_buy_gtc(OrderType::StopLimit, OrderSide::Buy, TimeInForce::Gtc)]
+#[case::stop_limit_buy_gtd(OrderType::StopLimit, OrderSide::Buy, TimeInForce::Gtd)]
+#[case::stop_limit_sell_gtc(OrderType::StopLimit, OrderSide::Sell, TimeInForce::Gtc)]
+#[case::stop_limit_sell_gtd(OrderType::StopLimit, OrderSide::Sell, TimeInForce::Gtd)]
+#[tokio::test]
+async fn test_submit_order_denies_unsupported_quote_qty(
+    #[case] order_type: OrderType,
+    #[case] side: OrderSide,
+    #[case] time_in_force: TimeInForce,
+) {
+    let state = TestState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let http_client = create_http_client(addr);
+    let (mut client, mut rx, cache) =
+        make_exec_client_with_events_and_cache(addr, AccountType::Cash);
+    client.start().unwrap();
+    let instrument = bootstrap_btc_usd_instrument(&http_client).await;
+    client.on_instrument(instrument);
+    let order = submit_order(&client, &cache, order_type, side, time_in_force, true);
+    let event = rx.try_recv().expect("missing OrderDenied");
+
+    let ExecutionEvent::Order(OrderEventAny::Denied(denied)) = event else {
+        panic!("Expected OrderDenied, was {event:?}");
+    };
+
+    let result = http_client
+        .submit_order(
+            order.client_order_id(),
+            order.instrument_id(),
+            side,
+            order_type,
+            order.quantity(),
+            time_in_force,
+            order.price(),
+            order.trigger_price(),
+            order.expire_time(),
+            order.is_post_only(),
+            order.is_quote_quantity(),
+            None,
+            None,
+            false,
+            None,
+        )
+        .await;
+
+    assert_eq!(denied.trader_id, order.trader_id());
+    assert_eq!(denied.strategy_id, order.strategy_id());
+    assert_eq!(denied.instrument_id, order.instrument_id());
+    assert_eq!(denied.client_order_id, order.client_order_id());
+    assert_eq!(denied.reason, "UNSUPPORTED_QUOTE_QUANTITY");
+    assert_eq!(
+        rx.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "The Coinbase adapter supports quote quantity only for MARKET BUY orders"
+    );
+    assert!(state.requests_for("/orders").is_empty());
+}
+
+#[rstest]
 #[case::market_gtc(
     OrderType::Market,
     TimeInForce::Gtc,
@@ -2093,7 +2164,55 @@ async fn test_exec_submit_order_denies_unsupported_time_in_force(
 async fn test_exec_submit_order_transmits_supported_configuration(
     #[case] order_type: OrderType,
     #[case] time_in_force: TimeInForce,
-    #[case] expected_configuration: Value,
+    #[case] mut expected_configuration: Value,
+    #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
+) {
+    if order_type == OrderType::StopLimit && side == OrderSide::Sell {
+        let key = match time_in_force {
+            TimeInForce::Gtc => "stop_limit_stop_limit_gtc",
+            TimeInForce::Gtd => "stop_limit_stop_limit_gtd",
+            _ => unreachable!(),
+        };
+
+        expected_configuration[key]["stop_direction"] = json!("STOP_DIRECTION_STOP_DOWN");
+    }
+
+    assert_exec_submit_order_configuration(
+        order_type,
+        side,
+        time_in_force,
+        false,
+        expected_configuration,
+    )
+    .await;
+}
+
+#[rstest]
+#[case::gtc(TimeInForce::Gtc, "market_market_ioc")]
+#[case::ioc(TimeInForce::Ioc, "market_market_ioc")]
+#[case::fok(TimeInForce::Fok, "market_market_fok")]
+#[tokio::test]
+async fn test_exec_submit_order_market_buy_with_quote_qty(
+    #[case] time_in_force: TimeInForce,
+    #[case] key: &str,
+) {
+    let expected = json!({key: {"quote_size": "123.45"}});
+    assert_exec_submit_order_configuration(
+        OrderType::Market,
+        OrderSide::Buy,
+        time_in_force,
+        true,
+        expected,
+    )
+    .await;
+}
+
+async fn assert_exec_submit_order_configuration(
+    order_type: OrderType,
+    side: OrderSide,
+    time_in_force: TimeInForce,
+    is_quote_quantity: bool,
+    expected_configuration: Value,
 ) {
     let state = TestState::default();
     state.enqueue(
@@ -2106,14 +2225,58 @@ async fn test_exec_submit_order_transmits_supported_configuration(
     client.start().unwrap();
     let instrument = bootstrap_btc_usd_instrument(&create_http_client(addr)).await;
     client.on_instrument(instrument);
+    let order = submit_order(
+        &client,
+        &cache,
+        order_type,
+        side,
+        time_in_force,
+        is_quote_quantity,
+    );
+
+    let event = rx.try_recv().expect("missing OrderSubmitted");
+
+    let ExecutionEvent::Order(OrderEventAny::Submitted(submitted)) = event else {
+        panic!("Expected OrderSubmitted, was {event:?}");
+    };
+
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("OrderAccepted deadline")
+        .expect("missing OrderAccepted");
+
+    let ExecutionEvent::Order(OrderEventAny::Accepted(accepted)) = event else {
+        panic!("Expected OrderAccepted, was {event:?}");
+    };
+
+    let requests = state.requests_for("/orders");
+    assert_eq!(submitted.client_order_id, order.client_order_id());
+    assert_eq!(accepted.client_order_id, order.client_order_id());
+    assert_eq!(accepted.venue_order_id, VenueOrderId::new("venue-accepted"));
+    assert_eq!(requests.len(), 1);
+    let body = requests[0].body.as_ref().expect("POST body captured");
+    assert_eq!(body["side"], side.to_string());
+    assert_eq!(body["order_configuration"], expected_configuration);
+}
+
+fn submit_order(
+    client: &CoinbaseExecutionClient,
+    cache: &RefCell<Cache>,
+    order_type: OrderType,
+    side: OrderSide,
+    time_in_force: TimeInForce,
+    is_quote_quantity: bool,
+) -> OrderAny {
+    let quantity = if is_quote_quantity { "123.45" } else { "0.02" };
     let mut builder = OrderTestBuilder::new(order_type);
     builder
         .trader_id(TraderId::from("TRADER-001"))
         .strategy_id(StrategyId::from("S-SUPPORTED-TIF"))
         .instrument_id(btc_usd_instrument_id())
         .client_order_id(ClientOrderId::from("O-SUPPORTED-TIF"))
-        .side(OrderSide::Buy)
-        .quantity(Quantity::from("0.02"))
+        .side(side)
+        .quantity(Quantity::from(quantity))
+        .quote_quantity(is_quote_quantity)
         .price(Price::from("49000.00"))
         .trigger_price(Price::from("49100.00"))
         .time_in_force(time_in_force)
@@ -2143,28 +2306,7 @@ async fn test_exec_submit_order_transmits_supported_configuration(
         ))
         .unwrap();
 
-    let event = rx.try_recv().expect("missing OrderSubmitted");
-
-    let ExecutionEvent::Order(OrderEventAny::Submitted(submitted)) = event else {
-        panic!("Expected OrderSubmitted, was {event:?}");
-    };
-
-    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-        .await
-        .expect("OrderAccepted deadline")
-        .expect("missing OrderAccepted");
-
-    let ExecutionEvent::Order(OrderEventAny::Accepted(accepted)) = event else {
-        panic!("Expected OrderAccepted, was {event:?}");
-    };
-
-    let requests = state.requests_for("/orders");
-    assert_eq!(submitted.client_order_id, order.client_order_id());
-    assert_eq!(accepted.client_order_id, order.client_order_id());
-    assert_eq!(accepted.venue_order_id, VenueOrderId::new("venue-accepted"));
-    assert_eq!(requests.len(), 1);
-    let body = requests[0].body.as_ref().expect("POST body captured");
-    assert_eq!(body["order_configuration"], expected_configuration);
+    order
 }
 
 #[rstest]

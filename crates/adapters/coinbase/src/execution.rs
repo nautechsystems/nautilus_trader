@@ -72,7 +72,7 @@ use crate::{
     },
     config::CoinbaseExecutionClientConfig,
     http::{
-        client::{CoinbaseHttpClient, order_configuration_kind},
+        client::{CoinbaseHttpClient, order_configuration_kind, supports_quote_quantity},
         error::Error as CoinbaseHttpError,
         parse::{is_supported_futures_asset, parse_ws_cfm_account_state},
     },
@@ -1557,6 +1557,10 @@ fn validate_order(
     let time_in_force = order.time_in_force();
     order_configuration_kind(order_type, time_in_force)
         .ok_or(OrderDeniedReason::UnsupportedTimeInForce(time_in_force))?;
+
+    if order.is_quote_quantity() && !supports_quote_quantity(order_type, order.order_side()) {
+        return Err(OrderDeniedReason::unsupported_quote_quantity());
+    }
 
     Ok(())
 }
