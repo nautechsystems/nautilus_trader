@@ -1752,6 +1752,16 @@ Configs select one supported product with the `product_type` field and
 - `USD_M` (USDT, USDC, or BNFCR collateral)
 - `COIN_M` (cryptocurrency collateral)
 
+Rust client constructors validate the configuration, then check the product before resolving
+credentials or setting up transport.
+
+- For Spot data and execution, set `config.product_type` to `BinanceProductType::Spot`.
+- For Futures data and execution, set `config.product_type` to `BinanceProductType::UsdM` or
+  `BinanceProductType::CoinM`. Only USD-M supports [`use_usdm_raw_trades`](#bars-and-historical-market-data).
+
+When calling `BinanceFuturesDataClient::new` directly, pass `config.product_type` as the
+`product_type` argument. The data client factory does this automatically.
+
 :::note
 Margin trading is not implemented. Other enum variants are rejected by the live clients and the
 standalone instrument loader. See [Product support](#product-support).

@@ -97,7 +97,10 @@ use crate::{
             WsDispatchState, ensure_accepted_emitted,
         },
         encoder::{decode_client_order_id, encode_broker_id},
-        enums::{BinanceEnvironment, BinanceOrderStatus, BinanceSide, BinanceTimeInForce},
+        enums::{
+            BinanceEnvironment, BinanceOrderStatus, BinanceProductType, BinanceSide,
+            BinanceTimeInForce,
+        },
         error::{
             BINANCE_ORDER_RATE_LIMIT_CODE, BINANCE_RATE_LIMIT_STATUS, is_retryable_http_status,
         },
@@ -144,8 +147,8 @@ const ORDER_EVENTS_PATTERN: &str = "events.order.*";
 
 /// Live execution client for Binance Spot trading.
 ///
-/// Implements the [`ExecutionClient`] trait for order management on Binance Spot
-/// and Spot Margin markets. Uses WebSocket or HTTP for order commands. The WebSocket
+/// Implements the [`ExecutionClient`] trait for order management on Binance Spot.
+/// Uses WebSocket or HTTP for order commands. The WebSocket
 /// User Data Stream is required for successful execution lifecycle events.
 #[derive(Debug)]
 pub struct BinanceSpotExecutionClient {
@@ -177,12 +180,22 @@ impl BinanceSpotExecutionClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if the HTTP client fails to initialize or credentials are missing.
+    /// Returns an error if:
+    /// - The configuration is invalid.
+    /// - The configured product differs from [`BinanceProductType::Spot`].
+    /// - Credentials are missing.
+    /// - The HTTP client fails to initialize.
     pub fn new(
         core: ExecutionClientCore,
         config: BinanceExecutionClientConfig,
     ) -> anyhow::Result<Self> {
         config.validate()?;
+        let product_type = config.product_type;
+        anyhow::ensure!(
+            product_type == BinanceProductType::Spot,
+            "BinanceSpotExecutionClient requires Spot product type, was {product_type:?}"
+        );
+
         let (api_key, api_secret) = resolve_credentials(
             config
                 .api_key
