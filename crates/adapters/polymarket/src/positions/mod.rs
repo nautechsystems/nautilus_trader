@@ -515,7 +515,17 @@ impl PolymarketPositionClient {
         let previous_state = if let Some(previous) = submission.as_ref()
             && let Some(transaction_id) = previous.transaction_id.as_deref()
         {
-            let transaction = self.relayer.get_transaction(transaction_id).await?;
+            let transaction = self
+                .relayer
+                .get_transaction(transaction_id)
+                .await
+                .map_err(|e| match e {
+                    Error::Decode(message) => Error::decode(format!(
+                        "No new batch was sent; lookup of previous transaction {transaction_id} failed: {message}"
+                    )),
+                    e => e,
+                })?;
+
             if !transaction.state.is_terminal() {
                 return Err(Error::exchange(format!(
                     "Deposit Wallet transaction {transaction_id} is still pending"
