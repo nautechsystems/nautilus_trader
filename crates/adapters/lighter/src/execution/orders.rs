@@ -1083,8 +1083,7 @@ impl LighterExecutionClient {
             .map(|identity| identity.client_order_index)
             .with_context(|| {
                 format!(
-                    "cannot cancel Lighter order {client_order_id}: venue order_id not yet known \
-                     (await OrderAccepted before issuing cancel)",
+                    "cannot cancel Lighter order {client_order_id}: no venue order ID or usable client order index",
                 )
             })
     }
@@ -2855,9 +2854,12 @@ mod tests {
 
         if !sent {
             let error = client.prepare_cancel_order_plan(&command).err().unwrap();
-            assert!(
-                error.to_string().contains("venue order_id not yet known"),
-                "{error}",
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "cannot cancel Lighter order {}: no venue order ID or usable client order index",
+                    command.client_order_id,
+                ),
             );
             assert!(client.prepare_oco_cancel_plans(&command).is_none());
             return;
@@ -2909,9 +2911,11 @@ mod tests {
         let error = client.prepare_cancel_order_plan(&command).err().unwrap();
 
         assert_eq!(active.venue_index, index);
-        assert!(
-            error.to_string().contains("venue order_id not yet known"),
-            "{error}",
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "cannot cancel Lighter order {client_order_id}: no venue order ID or usable client order index",
+            ),
         );
     }
 
@@ -3370,7 +3374,11 @@ mod tests {
     }
 
     #[rstest]
-    #[case::missing_venue_id(true, None, "venue order_id not yet known")]
+    #[case::missing_order_indexes(
+        true,
+        None,
+        "cannot cancel Lighter order O-CANCEL-NO-VOI: no venue order ID or usable client order index"
+    )]
     #[case::uncached_order(false, Some("123"), "order not found in cache")]
     #[tokio::test]
     async fn cancel_order_prepare_failure_emits_cancel_denied(

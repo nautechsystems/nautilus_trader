@@ -1917,7 +1917,9 @@ mod tests {
             client::{LighterHttpClient, LighterRawHttpClient},
             models::{LighterBinaryOptionMarketStats, LighterOrder, LighterOrders, LighterTrade},
         },
-        websocket::dispatch::{PendingSendTx, PendingSendTxKind, VenueOrderBinding},
+        websocket::dispatch::{
+            CLOID_INDEX_PROBE_LIMIT, PendingSendTx, PendingSendTxKind, VenueOrderBinding,
+        },
     };
 
     fn binary_option_test_order(
@@ -6160,6 +6162,93 @@ mod tests {
             .prepare_create_order_plan(&after_cancel, None)
             .unwrap();
         let _prepared_after = context.sign_create_order(&after_plan).unwrap();
+    }
+
+    #[rstest]
+    #[case::index_probe_exhausted(true)]
+    #[case::nonce_refresh(false)]
+    fn binary_option_failed_create_preparation_releases_reservations(
+        #[case] exhaust_client_indexes: bool,
+    ) {
+        let (client, instrument, _, _) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            1_797_489_900_000,
+            1_797_490_800_000,
+            1_797_490_000_000,
+            "1000.000000",
+            Some(0),
+        );
+        seed_usdc_account_state(&client.dispatch, "65.000000");
+        let context = client
+            .fanout_dispatch_context(client.credential.as_ref().unwrap())
+            .unwrap();
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-CREATE-PREPARATION"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("100.0000"))
+            .price(Price::from("0.65"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        let cloid = order.client_order_id();
+        let index = client.dispatch.derive_client_order_index(&cloid);
+
+        let occupied = if exhaust_client_indexes {
+            (0..=CLOID_INDEX_PROBE_LIMIT)
+                .map(|attempt| {
+                    let cloid = ClientOrderId::new(format!("BO-COLLISION-{attempt}"));
+                    (client.dispatch.register_cloid(index, cloid).unwrap(), cloid)
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+
+        let nonce_refresh =
+            (!exhaust_client_indexes).then(|| client.nonce_submission_gate.try_write().unwrap());
+
+        let plan = client.prepare_create_order_plan(&order, None).unwrap();
+        let error = context.sign_create_order(&plan).err().unwrap();
+        drop(nonce_refresh);
+
+        let expected = if exhaust_client_indexes {
+            format!(
+                "Lighter client_order_index probe exhausted after {} attempts for cloid {cloid}",
+                CLOID_INDEX_PROBE_LIMIT + 1,
+            )
+        } else {
+            "Lighter nonce refresh is in progress".to_string()
+        };
+
+        assert_eq!(error.to_string(), expected);
+        assert!(!client.dispatch.order_identities.contains_key(&cloid));
+        assert_eq!(client.dispatch.cloid_map.len(), occupied.len());
+
+        for (index, cloid) in occupied {
+            assert_eq!(
+                client
+                    .dispatch
+                    .cloid_map
+                    .get(&index)
+                    .map(|entry| *entry.value()),
+                Some(cloid),
+            );
+        }
+
+        let replacement = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-CREATE-AFTER-PREPARATION-FAILURE"))
+            .side(OrderSide::Buy)
+            .quantity(order.quantity())
+            .price(order.price().unwrap())
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        let plan = client
+            .prepare_create_order_plan(&replacement, None)
+            .unwrap();
+        let prepared = context.sign_create_order(&plan).unwrap();
+        assert_eq!(prepared.nonce, TEST_NEXT_NONCE);
     }
 
     #[tokio::test]

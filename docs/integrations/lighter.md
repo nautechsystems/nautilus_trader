@@ -1230,14 +1230,17 @@ becomes ambiguous. A local refusal preserves the earlier probe.
 #### Cancel before acceptance
 
 You can request cancellation before `OrderAccepted`, including during a taker delay. Until the venue order ID
-is known, the adapter targets the order's client order index, and the cancel normally executes after the create
-on the same API key. The outcome depends on the order:
+is known, the adapter targets the order's client order index. The cancel uses the same API key as the create
+and normally takes a higher nonce, so the create executes first. The outcome depends on the order:
 
 - **Resting order**: Emits `OrderAccepted`, then `OrderCanceled`. `OrderAccepted` moves the order from
-  `PENDING_CANCEL` to `ACCEPTED` even though the cancel is still pending. If an order status query reports the
-  cancellation before the WebSocket reports the order, emits only `OrderCanceled`.
-- **Refused cancel**: Emits `OrderCancelRejected`, which can arrive before `OrderAccepted`. The refusal does not
-  close the order. A cancel requested while an order list is being sent can execute first and be refused.
+  `PENDING_CANCEL` to `ACCEPTED` even though the cancel is still pending. If the WebSocket update that
+  confirms acceptance also shows a reduced quantity or a triggered conditional limit, the adapter next emits
+  `OrderUpdated`, `OrderTriggered`, or both in that order.
+- **Resting order, status query first**: If an order status query reports the cancellation before the
+  WebSocket reports the order, `OrderCanceled` can arrive without an earlier `OrderAccepted`.
+- **Refused cancel**: Emits `OrderCancelRejected`, which can arrive before `OrderAccepted`.
+  The refusal does not close the order.
 - **Child of a native group**: Emits only `OrderCanceled`, without a venue order ID, when the venue creates and
   cancels the child before reporting it open.
 - **Create ends first**: Emits the order's own outcome, such as `OrderRejected` or an IOC `OrderCanceled`. If
