@@ -14,12 +14,13 @@
 // -------------------------------------------------------------------------------------------------
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     future::Future,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, PoisonError, Weak,
         atomic::{AtomicBool, Ordering},
     },
+    task::{Context as TaskContext, Wake, Waker},
     time::Duration,
 };
 
@@ -28,7 +29,7 @@ use nautilus_common::{
     live::{dst::time, sender::EventSender},
     messages::DataEvent,
 };
-use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
+use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::ExecutionEventEmitter;
 use nautilus_model::{
     identifiers::{InstrumentId, VenueOrderId},
@@ -45,9 +46,12 @@ use super::{
     collect_recovery_snapshot,
     context::{
         IncompleteFillCoverage, OrderPlan, PrivateState, RecoveryContextError, RecoveryNotices,
-        Settlement,
+        RecoveryRegistration, Settlement,
     },
-    load_definition, reports, timestamp,
+    load_definition, reports,
+    snapshot::RecoverySource,
+    submit::POST_ONLY_CROSS_REASON,
+    timestamp,
 };
 use crate::{
     common::enums::MarketStatus,
@@ -92,20 +96,157 @@ pub(super) struct PrivateStream {
     pub(super) ws_client: KalshiWebSocketClient,
 }
 
+type PrivateReceiver = tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>;
+pub(super) type PrivateReceivers = VecDeque<PrivateReceiver>;
+
+struct PrivateReceiverGuard {
+    receivers: PrivateReceivers,
+    return_to: Option<tokio::sync::oneshot::Sender<PrivateReceivers>>,
+    ready: Arc<AtomicBool>,
+}
+
+impl PrivateReceiverGuard {
+    async fn drain(&mut self, stream: &PrivateStream, remaining: usize) {
+        while self.receivers.len() > remaining {
+            let receiver = self.receivers.front_mut().expect("retiring receiver");
+            receiver.close();
+            while let Some(event) = receiver.recv().await {
+                if let KalshiWsEvent::Message { message, .. } = event
+                    && let Err(e) = stream.notice(&message, None)
+                {
+                    log::warn!("Kalshi retiring private notification requires recovery: {e}");
+                }
+            }
+            self.receivers.pop_front();
+        }
+
+        if self.receivers.is_empty() {
+            self.receivers = VecDeque::new();
+        }
+    }
+}
+
+impl Drop for PrivateReceiverGuard {
+    fn drop(&mut self) {
+        self.ready.store(false, Ordering::Release);
+
+        if let Some(return_to) = self.return_to.take() {
+            let _ = return_to.send(std::mem::take(&mut self.receivers));
+        }
+    }
+}
+
+struct RetireRecovery {
+    state: Weak<Mutex<PrivateState>>,
+    token: CancellationToken,
+}
+
+impl Wake for RetireRecovery {
+    fn wake(self: Arc<Self>) {
+        if let Some(state) = self.state.upgrade() {
+            let state = state.lock().unwrap_or_else(PoisonError::into_inner);
+            PrivateState::retire_recovery(state, &self.token);
+        }
+    }
+}
+
 impl PrivateStream {
-    pub(super) async fn run(
+    pub(super) fn run(
         self,
-        mut receiver: tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+        receiver: PrivateReceiver,
+        requests: tokio::sync::mpsc::UnboundedReceiver<PrivateStreamCommand>,
+        cancellation: CancellationToken,
+        startup: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let ownership = self.own_receiver(receiver);
+        let registration = if ownership.is_ok() {
+            self.arm_recovery(&cancellation)
+        } else {
+            Ok(())
+        };
+        async move {
+            match ownership.and_then(|owner| registration.map(|()| owner)) {
+                Ok(owner) => self.run_owned(owner, requests, cancellation, startup).await,
+                Err(e) => {
+                    let _ = startup.send(Err(e));
+                }
+            }
+        }
+    }
+
+    fn own_receiver(&self, receiver: PrivateReceiver) -> anyhow::Result<PrivateReceiverGuard> {
+        let (return_to, returned) = tokio::sync::oneshot::channel();
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("private state lock is poisoned"))?;
+        let mut receivers = match state.receiver_return.as_mut() {
+            Some(prior) => prior
+                .try_recv()
+                .context("prior private stream did not return receiver ownership")?,
+            None => VecDeque::new(),
+        };
+        state.receiver_return = Some(returned);
+        drop(state);
+        receivers.push_back(receiver);
+        Ok(PrivateReceiverGuard {
+            receivers,
+            return_to: Some(return_to),
+            ready: Arc::clone(&self.ready),
+        })
+    }
+
+    fn arm_recovery(&self, token: &CancellationToken) -> anyhow::Result<()> {
+        let waker = Waker::from(Arc::new(RetireRecovery {
+            state: Arc::downgrade(&self.state),
+            token: token.clone(),
+        }));
+        let mut waiter = Box::pin(token.clone().cancelled_owned());
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("private state lock is poisoned"))?;
+        anyhow::ensure!(
+            state.recovery_registration.is_none(),
+            "private recovery generation is still registered"
+        );
+
+        // The pinned Tokio cancellation implementation releases its locks before synchronously
+        // waking this waiter. Retirement can then wait for an admitted operation to install its effects.
+        anyhow::ensure!(
+            waiter
+                .as_mut()
+                .poll(&mut TaskContext::from_waker(&waker))
+                .is_pending()
+                && !token.is_cancelled(),
+            "private recovery generation was canceled before startup"
+        );
+        state.recovery_registration = Some(RecoveryRegistration {
+            token: token.clone(),
+            ready: Arc::clone(&self.ready),
+            owner_invalidated: false,
+            _waiter: waiter,
+            retirement_session: UUID4::new().to_string(),
+        });
+        Ok(())
+    }
+
+    async fn run_owned(
+        &self,
+        mut owner: PrivateReceiverGuard,
         mut requests: tokio::sync::mpsc::UnboundedReceiver<PrivateStreamCommand>,
         cancellation: CancellationToken,
         startup: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
     ) {
         let mut startup = Some(startup);
+        self.invalidate();
+        owner.drain(self, 1).await;
 
         let mut interval = time::interval(Duration::from_secs(1));
         interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
 
         loop {
+            let receiver = owner.receivers.back_mut().expect("active private receiver");
             let recover = tokio::select! {
                 biased;
                 () = cancellation.cancelled() => break,
@@ -142,15 +283,11 @@ impl PrivateStream {
             let result = tokio::select! {
                 biased;
                 () = cancellation.cancelled() => break,
-                result = self.recover(&mut receiver) => result,
+                result = self.recover(receiver, &cancellation, &mut startup) => result,
             };
 
             match result {
-                Ok(RecoveryOutcome::Complete) => {
-                    if let Some(startup) = startup.take() {
-                        let _ = startup.send(Ok(()));
-                    }
-                }
+                Ok(RecoveryOutcome::Complete) => {}
                 Ok(RecoveryOutcome::Incomplete(e)) => {
                     log::debug!(
                         "Kalshi private recovery applied venue evidence, readiness pending: {e:#}"
@@ -170,6 +307,7 @@ impl PrivateStream {
         }
 
         self.invalidate();
+        owner.drain(self, 0).await;
 
         if let Err(e) = self.ws_client.stop().await {
             log::warn!("Kalshi private shutdown failed: {e}");
@@ -178,49 +316,55 @@ impl PrivateStream {
 
     async fn recover(
         &self,
-        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+        receiver: &mut PrivateReceiver,
+        token: &CancellationToken,
+        startup: &mut Option<tokio::sync::oneshot::Sender<anyhow::Result<()>>>,
     ) -> anyhow::Result<RecoveryOutcome> {
+        let prepared = self.prepare_recovery(receiver).await?;
+        self.complete_recovery(prepared, receiver, token, startup)
+    }
+
+    async fn prepare_recovery(
+        &self,
+        receiver: &mut PrivateReceiver,
+    ) -> anyhow::Result<PreparedRecovery> {
         let epoch = self
             .ws_client
             .connection_epoch()
             .context("private transport is not active")?;
+        let reject_through = self
+            .state
+            .lock()
+            .expect("private state lock is not poisoned")
+            .begin_recovery_reads();
         let mut notices = RecoveryNotices::default();
         self.scope_position_notices(receiver, &mut notices).await?;
 
         let query = self.config.account_query();
 
-        let CollectedRecovery {
-            balance,
-            ts_event,
-            cash_changed,
-            snapshot,
-            started_at,
-            notices_cutoff,
-        } = self.collect(receiver, &query, &mut notices).await?;
-
+        let collected = self.collect(receiver, &query, &mut notices).await?;
         let prepared = self
-            .prepare(receiver, &mut notices, &snapshot, started_at)
+            .prepare(
+                receiver,
+                &mut notices,
+                &collected.snapshot,
+                collected.started_at,
+            )
             .await;
-
-        let (
-            settlements,
-            PreparedOrders {
-                mut plans,
-                mut holds,
-                incomplete_fills,
-            },
-        ) = match prepared {
+        let (settlements, orders) = match prepared {
             Ok(prepared) => prepared,
             Err(e) => {
                 self.confirm_orders_after_failed_preparation(
-                    &snapshot,
+                    &collected.snapshot,
                     epoch,
                     receiver,
                     &mut notices,
                 );
-                return retry_if_active(Err(e), cash_changed || notices.received());
+                return retry_if_active(Err(e), collected.cash_changed || notices.received());
             }
         };
+        let snapshot = &collected.snapshot;
+        let holds = &orders.holds;
 
         let mut external_leaves = HashMap::new();
 
@@ -237,6 +381,46 @@ impl PrivateStream {
             }
         }
 
+        Ok(PreparedRecovery {
+            epoch,
+            reject_through,
+            collected,
+            notices,
+            settlements,
+            orders,
+            external_leaves,
+        })
+    }
+
+    fn complete_recovery(
+        &self,
+        prepared: PreparedRecovery,
+        receiver: &PrivateReceiver,
+        token: &CancellationToken,
+        startup: &mut Option<tokio::sync::oneshot::Sender<anyhow::Result<()>>>,
+    ) -> anyhow::Result<RecoveryOutcome> {
+        let PreparedRecovery {
+            epoch,
+            reject_through,
+            collected:
+                CollectedRecovery {
+                    balance,
+                    ts_event,
+                    cash_changed,
+                    snapshot,
+                    started_at,
+                    notices_cutoff,
+                },
+            notices,
+            settlements,
+            orders:
+                PreparedOrders {
+                    mut plans,
+                    mut holds,
+                    incomplete_fills,
+                },
+            external_leaves,
+        } = prepared;
         anyhow::ensure!(
             self.ws_client.connection_epoch() == Some(epoch),
             "private connection changed during recovery"
@@ -245,6 +429,13 @@ impl PrivateStream {
             .state
             .lock()
             .expect("private state lock is not poisoned");
+
+        if !state.generation_allows_recovery(token) {
+            return Ok(RecoveryOutcome::Incomplete(anyhow::anyhow!(
+                "private recovery generation retired"
+            )));
+        }
+
         // REST reads can predate admitted reports; settling or advancing past them is unsafe
         anyhow::ensure!(
             !state.reports_admitted,
@@ -255,19 +446,44 @@ impl PrivateStream {
             state.source_order(source)?;
         }
 
+        let prepared_count = plans.len();
         plans.retain(|plan| state.plan_is_current(plan));
 
+        let amendments = state.check_amendments(&plans);
+        let mapped = plans.iter().all(|plan| plan.mapped);
+        let mut crosses =
+            if plans.len() == prepared_count && mapped && !incomplete_fills && amendments.is_ok() {
+                let sources = notices.sources.lock().expect("recovery source lock");
+                state.cross_candidates(
+                    reject_through,
+                    self.emitter.account_id(),
+                    &sources,
+                    &snapshot,
+                    &plans,
+                )
+            } else {
+                Vec::new()
+            };
+
         // REST can lack notices received after its reads began; those wait for the next pass
-        let (coverage, pending) =
-            match state.check_recovery_notices(&snapshot, &plans, &notices, u64::MAX) {
-                Ok(()) => (Ok(u64::MAX), None),
-                Err(e) => (
+        let (coverage, pending) = match state.check_recovery_notices_with_crosses(
+            &snapshot,
+            &plans,
+            &notices,
+            u64::MAX,
+            &crosses,
+        ) {
+            Ok(()) => (Ok(u64::MAX), None),
+            Err(e) => {
+                crosses.clear();
+                (
                     state
                         .check_recovery_notices(&snapshot, &plans, &notices, notices_cutoff)
                         .map(|()| notices_cutoff),
                     Some(e.context("REST lacks notices received after its reads began")),
-                ),
-            };
+                )
+            }
+        };
         let coverage = coverage.and_then(|covered| {
             anyhow::ensure!(!incomplete_fills, IncompleteFillCoverage);
             Ok(covered)
@@ -279,8 +495,6 @@ impl PrivateStream {
             state.openings(&plans, &snapshot.positions, &settlements),
             cash_changed || notices.received() || incomplete_fills,
         )?;
-        let amendments = state.check_amendments(&plans);
-        let mapped = plans.iter().all(|plan| plan.mapped);
         state.check_settlements(&plans, &settlements)?;
         let projected = state.preview(&plans, &openings, &settlements)?;
         let positions = self.prepare_positions(&snapshot, &projected)?;
@@ -288,9 +502,13 @@ impl PrivateStream {
         let exposure_changed =
             projected != state.positions || external_leaves != state.external_leaves;
 
-        if exposure_changed || plans.iter().any(OrderPlan::has_events) || coverage.is_err() {
+        if exposure_changed
+            || plans.iter().any(OrderPlan::has_events)
+            || coverage.is_err()
+            || !crosses.is_empty()
+        {
             self.ready.store(false, Ordering::Release);
-            state.invalidate();
+            state.invalidate_coverage();
         }
 
         state.ledger.refresh(balance, holds)?;
@@ -298,7 +516,7 @@ impl PrivateStream {
         state.positions = openings;
         state.apply_plans(plans, &self.emitter)?;
         if mapped && let Ok(covered) = coverage {
-            state.clear_notices(covered);
+            state.clear_notices(covered, &crosses);
         }
 
         for Settlement {
@@ -330,6 +548,59 @@ impl PrivateStream {
         }
 
         state.external_leaves = external_leaves;
+        if !crosses.is_empty() {
+            let barrier = Arc::clone(&state.barrier);
+            let mut barrier = barrier.lock().expect("settlement barrier lock");
+            let account = self.emitter.account_id();
+
+            if !crosses.iter().all(|&candidate| {
+                state.cross_is_current(candidate, reject_through, account, &barrier)
+            }) {
+                return Ok(RecoveryOutcome::Incomplete(anyhow::anyhow!(
+                    "post-only cross recovery evidence changed"
+                )));
+            }
+
+            for candidate in crosses {
+                if !state.cross_is_current(candidate, reject_through, account, &barrier) {
+                    return Ok(RecoveryOutcome::Incomplete(anyhow::anyhow!(
+                        "post-only cross recovery evidence changed"
+                    )));
+                }
+                let staged = state.stage_rejection(
+                    candidate.client,
+                    POST_ONLY_CROSS_REASON,
+                    true,
+                    &self.emitter,
+                )?;
+
+                if !self.cross_routing_boundary(receiver, epoch) {
+                    anyhow::ensure!(
+                        self.ws_client.connection_epoch() == Some(epoch) && !receiver.is_closed(),
+                        "private connection changed before post-only cross routing"
+                    );
+                    return Ok(RecoveryOutcome::Incomplete(anyhow::anyhow!(
+                        "private execution input changed before post-only cross routing"
+                    )));
+                }
+
+                if !state.generation_allows_recovery(token) {
+                    return Ok(RecoveryOutcome::Incomplete(anyhow::anyhow!(
+                        "private recovery generation retired"
+                    )));
+                }
+                let order = state.route_rejection(candidate.client, staged, &self.emitter)?;
+                barrier.receipt(order);
+                state.clear_cross_notice(candidate.venue);
+            }
+        }
+
+        if !state.generation_allows_recovery(token) {
+            return Ok(RecoveryOutcome::Incomplete(anyhow::anyhow!(
+                "private recovery generation retired"
+            )));
+        }
+
         if let Err(e) = coverage {
             state.publish_balance(&self.emitter, ts_event)?;
             return Ok(RecoveryOutcome::Incomplete(e));
@@ -345,7 +616,11 @@ impl PrivateStream {
         }
 
         state.epoch = Some(epoch);
-        state.publish_balance(&self.emitter, ts_event)?;
+        if let Err(e) = state.publish_balance(&self.emitter, ts_event) {
+            self.ready.store(false, Ordering::Release);
+            state.invalidate_coverage();
+            return Err(e);
+        }
 
         if let Err(e) = &amendments {
             log::debug!("Kalshi command admission remains blocked: {e}");
@@ -353,7 +628,19 @@ impl PrivateStream {
 
         state.batches_blocking_admission.clear();
         self.ready.store(amendments.is_ok(), Ordering::Release);
+
+        if let Some(startup) = startup.take() {
+            let _ = startup.send(Ok(()));
+        }
         Ok(RecoveryOutcome::Complete)
+    }
+
+    fn cross_routing_boundary(&self, receiver: &PrivateReceiver, epoch: (u64, u64)) -> bool {
+        self.ws_client.connection_epoch() == Some(epoch)
+            && !receiver.is_closed()
+            && receiver.is_empty()
+            && self.ws_client.connection_epoch() == Some(epoch)
+            && !receiver.is_closed()
     }
 
     fn prepare_positions(
@@ -517,7 +804,8 @@ impl PrivateStream {
         message: &KalshiWsMessage,
         recovery: Option<&mut RecoveryNotices>,
     ) -> anyhow::Result<bool> {
-        if !relevant(message, &self.config.account_query()) {
+        let scope = self.config.account_query();
+        if !relevant(message, &scope) {
             return Ok(false);
         }
 
@@ -528,9 +816,16 @@ impl PrivateStream {
 
         // Serialize notice invalidation with startup account observation
         self.ready.store(false, Ordering::Release);
-        state.notice(message, recovery.is_some())?;
+        let result = state.notice(message, recovery.is_some(), Some(&scope));
         if let Some(notices) = recovery {
+            {
+                let sources = notices.sources.lock().expect("recovery source lock");
+                state.observe_notice_identity(message, &sources);
+            }
+            result?;
             notices.record(message)?;
+        } else {
+            result?;
         }
 
         Ok(true)
@@ -565,7 +860,7 @@ impl PrivateStream {
             .lock()
             .expect("private state lock is not poisoned");
         self.ready.store(false, Ordering::Release);
-        state.invalidate();
+        state.invalidate_coverage();
     }
 
     async fn collect(
@@ -575,6 +870,15 @@ impl PrivateStream {
         notices: &mut RecoveryNotices,
     ) -> anyhow::Result<CollectedRecovery> {
         let http = self.http.clone();
+        let sources = Arc::clone(&notices.sources);
+        let observe = |source: RecoverySource<'_>| {
+            let mut state = self
+                .state
+                .lock()
+                .expect("private state lock is not poisoned");
+            let mut sources = sources.lock().expect("recovery source lock");
+            state.observe_recovery_source(&mut sources, source);
+        };
         let collection = async {
             let before = http.get_account_balance(query).await?;
             let started_at = get_atomic_clock_realtime().get_time_ns();
@@ -607,14 +911,21 @@ impl PrivateStream {
                 )
             };
 
-            let mut snapshot =
-                collect_recovery_snapshot(&http, query, start, &tracked, &owned, |fill| {
+            let mut snapshot = collect_recovery_snapshot(
+                &http,
+                query,
+                start,
+                &tracked,
+                &owned,
+                Some(&observe),
+                |fill| {
                     self.state
                         .lock()
                         .expect("private state lock is not poisoned")
                         .observe_recovery_fill(fill)
-                })
-                .await?;
+                },
+            )
+            .await?;
 
             for id in external {
                 if snapshot
@@ -626,7 +937,9 @@ impl PrivateStream {
                 }
 
                 let order = http.get_order(id.as_str()).await?.order;
-                super::validate_order_scope(&order, query, false)?;
+                if super::validate_order_scope(&order, query, false)? {
+                    observe(RecoverySource::Order(&order));
+                }
                 anyhow::ensure!(
                     order.order_id == id.as_str(),
                     "external order lookup identity mismatch"
@@ -1153,6 +1466,16 @@ enum RecoveryOutcome {
     Incomplete(anyhow::Error),
 }
 
+struct PreparedRecovery {
+    epoch: (u64, u64),
+    reject_through: u64,
+    collected: CollectedRecovery,
+    notices: RecoveryNotices,
+    settlements: Vec<Settlement>,
+    orders: PreparedOrders,
+    external_leaves: HashMap<(InstrumentId, nautilus_model::enums::OrderSide), Decimal>,
+}
+
 struct CollectedRecovery {
     balance: Decimal,
     ts_event: UnixNanos,
@@ -1268,6 +1591,2047 @@ mod tests {
 
     use super::*;
     use crate::config::KalshiDataClientConfig;
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    mod cross_recovery {
+        use std::{cell::RefCell, rc::Rc, sync::atomic::AtomicUsize, task::Poll};
+
+        use futures_util::{SinkExt, StreamExt};
+        use nautilus_common::{
+            clients::ExecutionClient,
+            messages::{ExecutionEvent, ExecutionReport, execution::QueryOrder},
+        };
+        use nautilus_live::{
+            ExecutionClientCore,
+            runner::AsyncRunner,
+            task::{TaskGroup, TaskGroupGuard},
+            testing::ExecutionHarness,
+        };
+        use nautilus_model::{
+            enums::{LiquiditySide, OmsType, OrderSide, OrderStatus},
+            events::OrderEventAny,
+            identifiers::{TradeId, TraderId},
+            reports::FillReport,
+            types::{Money, Price, Quantity},
+        };
+        use serde_json::{Value, json};
+        use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
+        use tokio_tungstenite::tungstenite::Message;
+
+        use super::*;
+        use crate::{
+            common::consts::{KALSHI_CLIENT_ID, KALSHI_VENUE},
+            execution::{
+                KalshiExecutionClient,
+                context::{
+                    RecoverySources,
+                    tests::{cross_submission, cross_wire, empty_cross_snapshot},
+                },
+                submit::Submission,
+            },
+            websocket::messages::{KalshiChannel, KalshiSubscription},
+        };
+
+        type Output = mpsc::UnboundedReceiver<ExecutionEvent>;
+
+        struct ReadGate {
+            path: String,
+            entered: Arc<Notify>,
+            release: Arc<Semaphore>,
+        }
+
+        #[derive(Default)]
+        struct Replies {
+            order: Option<Value>,
+            fill: Option<Value>,
+            future_fill: bool,
+            positions: Option<Value>,
+            settled: Option<Value>,
+            fail_positions: bool,
+            fail_closing: bool,
+            cash: Option<&'static str>,
+            gate: Option<ReadGate>,
+            requests: Vec<(String, u16)>,
+        }
+
+        struct CrossFixture {
+            private: PrivateStream,
+            cache: Rc<RefCell<Cache>>,
+            _harness: ExecutionHarness,
+            output: Output,
+            transport_events: PrivateReceiver,
+            ws_frames: mpsc::UnboundedSender<Value>,
+            replies: Arc<Mutex<Replies>>,
+            transport: KalshiDataClientConfig,
+            posts: Arc<AtomicUsize>,
+            submitted: Vec<OrderAny>,
+            wire: Vec<KalshiWsMessage>,
+            tasks: Vec<tokio::task::JoinHandle<()>>,
+        }
+
+        impl Drop for CrossFixture {
+            fn drop(&mut self) {
+                for task in &self.tasks {
+                    task.abort();
+                }
+            }
+        }
+
+        impl CrossFixture {
+            async fn new(count: usize) -> Self {
+                Box::pin(Self::with_subaccount(count, 0, None)).await
+            }
+
+            async fn with_subaccount(
+                count: usize,
+                subaccount: u32,
+                accounted_fill: Option<VenueOrderId>,
+            ) -> Self {
+                let (mut first, output, _refresh) = cross_submission("cross-a", false, false, true);
+                first.request.subaccount = subaccount;
+                let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let ws = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let transport = KalshiDataClientConfig {
+                    api_key_id: Some("cross-recovery-test".into()),
+                    private_key: Some(keys::rsa_pkcs8().into()),
+                    base_url_http: Some(format!("http://{}", http.local_addr().unwrap()).into()),
+                    base_url_ws: Some(format!("ws://{}", ws.local_addr().unwrap()).into()),
+                    ..Default::default()
+                };
+                let (ws_client, transport_events) =
+                    KalshiWebSocketClient::new(transport.clone()).unwrap();
+                let (ws_frames, mut frames) = mpsc::unbounded_channel::<Value>();
+
+                let ws_task = tokio::spawn(async move {
+                    loop {
+                        let (socket, _) = ws.accept().await.unwrap();
+                        let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+
+                        loop {
+                            tokio::select! {
+                                frame = socket.next() => match frame {
+                                    Some(Ok(Message::Text(text))) => {
+                                        let request: Value = serde_json::from_str(&text).unwrap();
+                                        assert_eq!(request["cmd"], "subscribe");
+                                        let channel = request["params"]["channels"][0].as_str().unwrap();
+                                        let sid = match channel {
+                                            "fill" => 1,
+                                            "user_orders" => 2,
+                                            _ => panic!("unexpected private subscription {channel}"),
+                                        };
+                                        let subscribed = json!({
+                                            "type": "subscribed", "id": request["id"],
+                                            "msg": {"channel": channel, "sid": sid},
+                                        });
+                                        socket.send(Message::text(subscribed.to_string())).await.unwrap();
+                                    }
+                                    Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                                    Some(Ok(_)) => (),
+                                },
+                                frame = frames.recv() => {
+                                    let Some(frame) = frame else { return };
+                                    socket.send(Message::text(frame.to_string())).await.unwrap();
+                                },
+                            }
+                        }
+                    }
+                }); // tokio-import-ok
+                ws_client
+                    .subscribe(KalshiSubscription {
+                        channel: KalshiChannel::Fill,
+                        market_tickers: Vec::new(),
+                    })
+                    .unwrap();
+                ws_client.connect_private().await.unwrap();
+                let mut private = stream(&transport);
+                private.http = KalshiHttpClient::new_authenticated(&transport).unwrap();
+                private.ws_client = ws_client;
+                private.config.exchange_index = 3;
+                private.config.subaccount = subaccount;
+                private.config.account_id = first.emitter.account_id();
+                private.config.api_key_id.clone_from(&transport.api_key_id);
+                private
+                    .config
+                    .private_key
+                    .clone_from(&transport.private_key);
+                private
+                    .config
+                    .base_url_http
+                    .clone_from(&transport.base_url_http);
+                private
+                    .config
+                    .base_url_ws
+                    .clone_from(&transport.base_url_ws);
+                private.state = Arc::clone(&first.state);
+                private.ready = Arc::clone(&first.ready);
+                private.emitter = first.emitter.clone();
+
+                let replies = Arc::new(Mutex::new(Replies::default()));
+                let posts = Arc::new(AtomicUsize::new(0));
+                let server_replies = Arc::clone(&replies);
+                let server_posts = Arc::clone(&posts);
+                let balance_reads = AtomicUsize::new(0);
+                let fixtures: Value =
+                    serde_json::from_str(include_str!("../../test_data/rest_responses.json"))
+                        .unwrap();
+                let http_task = tokio::spawn(serve_recovery_responses(http, move |target| {
+                    let path = target.split('?').next().unwrap();
+                    let mut replies = server_replies.lock().unwrap();
+                    let gate = replies
+                        .gate
+                        .as_ref()
+                        .filter(|gate| path == gate.path)
+                        .map(|gate| (Arc::clone(&gate.entered), Arc::clone(&gate.release)));
+                    let (status, body) = match path {
+                        "/account/limits" => (200, fixtures["limits"].clone()),
+                        "/account/endpoint_costs" => (200, fixtures["costs"].clone()),
+                        "/portfolio/events/orders" => {
+                            server_posts.fetch_add(1, Ordering::SeqCst);
+                            (503, fixtures["error"].clone())
+                        }
+                        "/portfolio/balance" => {
+                            let n = balance_reads.fetch_add(1, Ordering::SeqCst);
+                            let mut cash = fixtures["balance"].clone();
+                            cash["balance_dollars"] = replies.cash.unwrap_or("10.0001").into();
+                            (
+                                if replies.fail_closing && n % 2 == 1 {
+                                    403
+                                } else {
+                                    200
+                                },
+                                cash,
+                            )
+                        }
+                        "/historical/cutoff" => (200, fixtures["cutoff"].clone()),
+                        "/portfolio/orders" => (
+                            200,
+                            json!({"orders": replies.order.iter().filter(|row| {
+                            !target.contains("status=resting") || row["status"] == "resting"
+                        }).collect::<Vec<_>>(), "cursor": ""}),
+                        ),
+                        "/historical/orders" => (200, fixtures["empty_orders"].clone()),
+                        "/portfolio/fills" => {
+                            let fill = replies.fill.clone().map(|mut fill| {
+                                if replies.future_fill {
+                                    let seconds = target
+                                        .split('&')
+                                        .find_map(|part| part.strip_prefix("max_ts="))
+                                        .unwrap()
+                                        .parse()
+                                        .unwrap();
+                                    fill["created_time"] = jiff::Timestamp::from_second(seconds)
+                                        .unwrap()
+                                        .to_string()
+                                        .into();
+                                }
+                                fill
+                            });
+                            (
+                                200,
+                                json!({"fills": fill.into_iter().collect::<Vec<_>>(), "cursor": ""}),
+                            )
+                        }
+                        "/historical/fills" => (200, fixtures["empty_fills"].clone()),
+                        "/portfolio/positions" if !target.contains("settlement_status=settled") => {
+                            (
+                                if replies.fail_positions { 403 } else { 200 },
+                                replies
+                                    .positions
+                                    .clone()
+                                    .unwrap_or_else(|| fixtures["empty_positions"].clone()),
+                            )
+                        }
+                        "/portfolio/positions" => (
+                            200,
+                            replies
+                                .settled
+                                .clone()
+                                .unwrap_or_else(|| fixtures["empty_positions"].clone()),
+                        ),
+                        "/historical/positions" => (200, fixtures["empty_positions"].clone()),
+                        _ if path.starts_with("/portfolio/orders/") => (404, json!({})),
+                        _ if path.starts_with("/markets/") => {
+                            let definitions: Value = serde_json::from_str(include_str!(
+                                "../../test_data/instruments.json"
+                            ))
+                            .unwrap();
+                            let mut market = definitions["definitions"]["live"]["market"].clone();
+                            market["exchange_index"] = 3.into();
+                            if replies.settled.is_some() {
+                                market["status"] = "finalized".into();
+                                market["settlement_value_dollars"] = "1.00".into();
+                                market["settlement_ts"] = jiff::Timestamp::now().to_string().into();
+                            }
+                            (200, json!({"market": market}))
+                        }
+                        _ if path.starts_with("/events/") => {
+                            let definitions: Value = serde_json::from_str(include_str!(
+                                "../../test_data/instruments.json"
+                            ))
+                            .unwrap();
+                            let mut event = definitions["definitions"]["live"]["event"].clone();
+                            event["exchange_index"] = 3.into();
+                            (200, json!({"event": event, "markets": []}))
+                        }
+                        _ if path.starts_with("/series/") => {
+                            let definitions: Value = serde_json::from_str(include_str!(
+                                "../../test_data/instruments.json"
+                            ))
+                            .unwrap();
+                            (200, definitions["series"].clone())
+                        }
+                        _ => panic!("unexpected cross fixture request {target}"),
+                    };
+                    replies.requests.push((target, status));
+                    async move {
+                        if let Some((entered, release)) = gate {
+                            entered.notify_one();
+                            release.acquire_owned().await.unwrap().forget();
+                        }
+                        (status, body)
+                    }
+                })); // tokio-import-ok
+
+                let harness = ExecutionHarness::new(
+                    first.order.trader_id(),
+                    *KALSHI_CLIENT_ID,
+                    private.emitter.account_id(),
+                    first.definition.clone().into(),
+                );
+                let mut fixture = Self {
+                    private,
+                    cache: Rc::clone(harness.cache()),
+                    _harness: harness,
+                    output,
+                    transport_events,
+                    ws_frames,
+                    replies,
+                    transport,
+                    posts,
+                    submitted: Vec::new(),
+                    wire: Vec::new(),
+                    tasks: vec![http_task, ws_task],
+                };
+
+                if let Some(venue) = accounted_fill {
+                    restore_accounted_fill(&fixture, venue);
+                }
+                Box::pin(fixture.admit(first)).await;
+
+                if count == 2 {
+                    let (second, _output, _refresh) =
+                        cross_submission("cross-b", false, false, true);
+                    Box::pin(fixture.admit(second)).await;
+                }
+                fixture
+            }
+
+            async fn admit(&mut self, mut submission: Submission) {
+                let private = &self.private;
+                let (refresh, mut refreshes) = mpsc::unbounded_channel();
+                submission.refresh = refresh;
+                submission.state = Arc::clone(&private.state);
+                submission.ready = Arc::clone(&private.ready);
+                submission.emitter = private.emitter.clone();
+                submission.http = private.http.clone();
+                submission.ws_client = private.ws_client.clone();
+                submission.epoch = private.ws_client.connection_epoch().unwrap();
+                let id = submission.order.client_order_id();
+                let venue = format!("venue-{id}");
+                self.wire
+                    .push(serde_json::from_value(cross_wire(&submission.order, &venue)).unwrap());
+                {
+                    let mut cache = self.cache.borrow_mut();
+                    cache
+                        .add_instrument(submission.definition.clone().into())
+                        .unwrap();
+                    cache
+                        .add_order(
+                            submission.order.clone(),
+                            None,
+                            Some(*KALSHI_CLIENT_ID),
+                            false,
+                        )
+                        .unwrap();
+                }
+                private
+                    .definitions
+                    .write()
+                    .unwrap()
+                    .insert(submission.definition.id, submission.definition.clone());
+                submission.run().await;
+                assert!(matches!(
+                    refreshes.try_recv().unwrap(),
+                    PrivateStreamCommand::Refresh
+                ));
+                let account = self.output.try_recv().unwrap();
+                assert!(matches!(account, ExecutionEvent::Account(_)));
+                AsyncRunner::handle_exec_event(account);
+                let ExecutionEvent::Order(event @ OrderEventAny::Submitted(_)) =
+                    self.output.try_recv().unwrap()
+                else {
+                    panic!("native submit event missing");
+                };
+                AsyncRunner::handle_exec_event(ExecutionEvent::Order(event));
+                let order = self.cache.borrow().order_owned(&id).unwrap();
+                assert_eq!(order.status(), OrderStatus::Submitted);
+                self.submitted.push(order);
+            }
+
+            fn stream_clone(&self) -> PrivateStream {
+                PrivateStream {
+                    config: self.private.config.clone(),
+                    http: self.private.http.clone(),
+                    emitter: self.private.emitter.clone(),
+                    data_sender: None,
+                    state: Arc::clone(&self.private.state),
+                    definitions: Arc::clone(&self.private.definitions),
+                    instruments: self.private.instruments.clone(),
+                    ready: Arc::clone(&self.private.ready),
+                    ws_client: self.private.ws_client.clone(),
+                }
+            }
+
+            fn client(&self) -> KalshiExecutionClient {
+                let mut config = self.private.config.clone();
+                config.account_id = self.private.emitter.account_id();
+                let core = ExecutionClientCore::new(
+                    TraderId::from("TRADER-001"),
+                    *KALSHI_CLIENT_ID,
+                    *KALSHI_VENUE,
+                    OmsType::Netting,
+                    config.account_id,
+                    AccountType::Cash,
+                    Some(Currency::USD()),
+                    Rc::clone(&self.cache),
+                );
+                let mut client = KalshiExecutionClient::new(core, config).unwrap();
+                client.private = Arc::clone(&self.private.state);
+                client.ready = Arc::clone(&self.private.ready);
+                client.ws_client = Some(self.private.ws_client.clone());
+                client
+            }
+
+            fn id(&self) -> ClientOrderId {
+                self.submitted[0].client_order_id()
+            }
+
+            fn venue(&self) -> VenueOrderId {
+                VenueOrderId::new(format!("venue-{}", self.id()))
+            }
+
+            fn notice(&self) {
+                for wire in &self.wire {
+                    assert!(self.private.notice(wire, None).unwrap());
+                }
+            }
+
+            fn row(&self, status: &str) -> Value {
+                let fixtures: Value =
+                    serde_json::from_str(include_str!("../../test_data/rest_responses.json"))
+                        .unwrap();
+                let mut row = fixtures["order"]["order"].clone();
+                let order = &self.submitted[0];
+                let now = jiff::Timestamp::now();
+                row["order_id"] = self.venue().as_str().into();
+                row["client_order_id"] = order.client_order_id().as_str().into();
+                row["ticker"] = order.instrument_id().symbol.as_str().into();
+                row["status"] = status.into();
+                row["book_side"] = "bid".into();
+                row["outcome_side"] = "yes".into();
+                row["yes_price_dollars"] = "0.60".into();
+                row["no_price_dollars"] = "0.40".into();
+                row["initial_count_fp"] = "1.25".into();
+                row["remaining_count_fp"] = if status == "resting" { "1.25" } else { "0" }.into();
+                row["fill_count_fp"] = "0.00".into();
+                row["created_time"] = now.to_string().into();
+                row["last_update_time"] = now.to_string().into();
+                row["exchange_index"] = 3.into();
+                row["subaccount_number"] = 0.into();
+                for key in [
+                    "maker_fill_cost_dollars",
+                    "taker_fill_cost_dollars",
+                    "maker_fees_dollars",
+                    "taker_fees_dollars",
+                ] {
+                    row[key] = "0.0000".into();
+                }
+                row
+            }
+
+            fn fill(&self, venue: VenueOrderId) -> Value {
+                let fixtures: Value =
+                    serde_json::from_str(include_str!("../../test_data/rest_responses.json"))
+                        .unwrap();
+                let mut fill = fixtures["fills"]["fills"][0].clone();
+                let ticker = self.submitted[0].instrument_id().symbol;
+                fill["order_id"] = venue.as_str().into();
+                fill["ticker"] = ticker.as_str().into();
+                fill["market_ticker"] = ticker.as_str().into();
+                fill["exchange_index"] = 3.into();
+                fill["subaccount_number"] = 0.into();
+                fill["created_time"] = jiff::Timestamp::now().to_string().into();
+                fill["fill_id"] = format!("trade-{venue}").into();
+                fill["trade_id"] = fill["fill_id"].clone();
+                fill["outcome_side"] = "yes".into();
+                fill["count_fp"] = "0.25".into();
+                fill["yes_price_dollars"] = "0.60".into();
+                fill["no_price_dollars"] = "0.40".into();
+                fill["fee_cost"] = "0.0000".into();
+                fill["is_taker"] = false.into();
+                fill
+            }
+
+            fn gate(&self, path: &str) -> (Arc<Notify>, Arc<Semaphore>) {
+                let entered = Arc::new(Notify::new());
+                let release = Arc::new(Semaphore::new(0));
+                self.replies.lock().unwrap().gate = Some(ReadGate {
+                    path: path.to_owned(),
+                    entered: Arc::clone(&entered),
+                    release: Arc::clone(&release),
+                });
+                (entered, release)
+            }
+
+            fn drain(&mut self, rejected: usize, recovered: usize) -> usize {
+                let mut orders = 0;
+                let mut markers = 0;
+                let mut accounts = 0;
+
+                while let Ok(event) = self.output.try_recv() {
+                    match event {
+                        ExecutionEvent::Order(event @ OrderEventAny::Rejected(_)) => {
+                            let OrderEventAny::Rejected(rejected) = &event else {
+                                unreachable!()
+                            };
+                            assert!(rejected.due_post_only);
+                            assert!(!rejected.reconciliation);
+                            assert_eq!(rejected.reason, POST_ONLY_CROSS_REASON);
+                            let id = event.client_order_id();
+                            AsyncRunner::handle_exec_event(ExecutionEvent::Order(event));
+                            let applied = self.cache.borrow().order_owned(&id).unwrap();
+                            assert_eq!(applied.status(), OrderStatus::Rejected);
+                            assert!(applied.venue_order_id().is_none());
+                            assert!(applied.filled_qty().is_zero());
+                            assert!(applied.trade_ids().is_empty());
+                            orders += 1;
+                        }
+                        ExecutionEvent::Account(account) => {
+                            accounts += 1;
+
+                            if account
+                                .info
+                                .as_ref()
+                                .is_some_and(|info| info.get("kalshi_session").is_some())
+                            {
+                                markers += 1;
+                            }
+                            let balance =
+                                self.private.state.lock().unwrap().ledger.balance().unwrap();
+                            assert_eq!(account.balances, [balance]);
+                            AsyncRunner::handle_exec_event(ExecutionEvent::Account(account));
+                            let cache = self.cache.borrow();
+                            let cached = cache.account(&self.private.emitter.account_id()).unwrap();
+                            assert_eq!(cached.balance(Some(Currency::USD())), Some(&balance));
+                        }
+                        ExecutionEvent::Report(ExecutionReport::Position(report)) => {
+                            let net = self
+                                .cache
+                                .borrow()
+                                .positions_open(
+                                    None,
+                                    Some(&report.instrument_id),
+                                    None,
+                                    Some(&report.account_id),
+                                    None,
+                                )
+                                .iter()
+                                .map(|position| position.signed_decimal_qty())
+                                .sum::<Decimal>();
+                            assert_eq!(report.signed_decimal_qty, net);
+                        }
+                        event => panic!("unexpected recovery event {event:?}"),
+                    }
+                }
+                let balance = self.private.state.lock().unwrap().ledger.balance().unwrap();
+                assert_eq!(
+                    orders, rejected,
+                    "native cross rejection count with {balance:?}"
+                );
+                assert_eq!(
+                    markers, recovered,
+                    "recovered account publication count with {balance:?}"
+                );
+                assert_eq!(self.posts.load(Ordering::SeqCst), self.submitted.len());
+                accounts
+            }
+
+            fn assert_retained_crosses(&self, expected: &[usize]) {
+                let state = self.private.state.lock().unwrap();
+                let candidates = state.cross_candidates(
+                    u64::MAX,
+                    self.private.emitter.account_id(),
+                    &RecoverySources::default(),
+                    &empty_cross_snapshot(),
+                    &[],
+                );
+                let clients: Vec<_> = candidates
+                    .iter()
+                    .map(|candidate| candidate.client)
+                    .collect();
+                let expected: Vec<_> = expected
+                    .iter()
+                    .map(|&index| self.submitted[index].client_order_id())
+                    .collect();
+                assert_eq!(clients, expected);
+            }
+
+            fn held(&self, expected: &[bool]) {
+                let state = self.private.state.lock().unwrap();
+                let balance = state.ledger.balance().unwrap();
+                let hold = Decimal::new(75, 2);
+                let locked = hold * Decimal::from(expected.iter().filter(|&&held| held).count());
+                assert_eq!(balance.total.as_decimal(), Decimal::new(100_001, 4));
+                assert_eq!(balance.locked.as_decimal(), locked);
+                assert_eq!(
+                    balance.free.as_decimal(),
+                    balance.total.as_decimal() - locked
+                );
+                let cache = self.cache.borrow();
+
+                for (order, &held) in self.submitted.iter().zip(expected) {
+                    let id = order.client_order_id();
+                    assert_eq!(state.ledger.client_reservation(id), held.then_some(hold));
+                    let status = if held {
+                        OrderStatus::Submitted
+                    } else {
+                        OrderStatus::Rejected
+                    };
+                    assert_eq!(state.orders[&id].order.status(), status);
+                    assert_eq!(cache.order(&id).unwrap().status(), status);
+                }
+            }
+
+            async fn decoded_fill(&mut self, venue: VenueOrderId) -> KalshiWsEvent {
+                let fill = self.fill(venue);
+                self.ws_frames
+                    .send(json!({
+                        "type": "fill", "sid": 1, "msg": {
+                            "trade_id": fill["fill_id"], "fill_id": fill["fill_id"],
+                            "order_id": venue.as_str(), "market_ticker": fill["ticker"],
+                            "ticker": fill["ticker"], "exchange_index": 3,
+                            "subaccount": 0, "book_side": "bid", "outcome_side": "yes",
+                            "count_fp": "0.25", "yes_price_dollars": "0.60",
+                            "no_price_dollars": "0.40", "fee_cost": "0.0000", "is_taker": false,
+                            "ts_ms": jiff::Timestamp::now().as_millisecond(),
+                        }
+                    }))
+                    .unwrap();
+
+                loop {
+                    let event = self.transport_events.recv().await.unwrap();
+
+                    if let KalshiWsEvent::Message {
+                        message: KalshiWsMessage::Fill(data),
+                        ..
+                    } = &event
+                    {
+                        assert_eq!(data.msg["order_id"], venue.as_str());
+                        return event;
+                    }
+                }
+            }
+
+            async fn reconnect_transport(&mut self) {
+                self.private.ws_client.stop().await.unwrap();
+                let (ws, transport_events) =
+                    KalshiWebSocketClient::new(self.transport.clone()).unwrap();
+                ws.subscribe(KalshiSubscription {
+                    channel: KalshiChannel::Fill,
+                    market_tickers: Vec::new(),
+                })
+                .unwrap();
+                ws.connect_private().await.unwrap();
+                self.private.ws_client = ws;
+                self.transport_events = transport_events;
+            }
+        }
+
+        fn private_message(message: KalshiWsMessage) -> KalshiWsEvent {
+            KalshiWsEvent::Message {
+                generation: 0,
+                message,
+            }
+        }
+
+        fn fill_notice(fixture: &CrossFixture, venue: VenueOrderId) -> KalshiWsEvent {
+            let fill = fixture.fill(venue);
+            private_message(
+                serde_json::from_value(json!({"type": "fill", "sid": 1, "msg": {
+                    "trade_id": fill["fill_id"], "order_id": venue.as_str(),
+                    "market_ticker": fill["ticker"], "exchange_index": 3
+                }}))
+                .unwrap(),
+            )
+        }
+
+        fn admit_unrelated_report(private: &PrivateStream, instrument: InstrumentId) {
+            let report = FillReport::new(
+                private.emitter.account_id(),
+                instrument,
+                "independent-venue".into(),
+                TradeId::from("independent-fill"),
+                OrderSide::Buy,
+                Quantity::from("0.25"),
+                Price::from("0.60"),
+                Money::from_decimal_exact(Decimal::new(1, 4), Currency::USD()).unwrap(),
+                LiquiditySide::Maker,
+                None,
+                None,
+                UnixNanos::from(1000),
+                get_atomic_clock_realtime().get_time_ns(),
+                None,
+            );
+            let mut state = private.state.lock().unwrap();
+            state
+                .admit_checked_reports(&Cache::default(), &[], &[report], None)
+                .unwrap();
+            assert!(state.reports_admitted);
+        }
+
+        #[rstest]
+        #[case::primary_implicit(0, None, None, Some(json!(3)), true)]
+        #[case::numbered_match(7, Some(7), None, Some(json!(3)), true)]
+        #[case::numbered_missing(7, None, None, Some(json!(3)), false)]
+        #[case::wrong_account(7, Some(8), None, Some(json!(3)), false)]
+        #[case::conflicting_aliases(7, Some(7), Some(8), Some(json!(3)), false)]
+        #[case::wrong_shard(0, None, None, Some(json!(2)), false)]
+        #[case::absent_shard(0, None, None, None, false)]
+        #[case::malformed_shard(0, None, None, Some(json!("3")), false)]
+        #[tokio::test]
+        async fn post_only_cross_account_scope(
+            #[case] configured: u32,
+            #[case] account: Option<u32>,
+            #[case] alias: Option<u32>,
+            #[case] shard: Option<Value>,
+            #[case] expected: bool,
+        ) {
+            let mut fixture = Box::pin(CrossFixture::with_subaccount(1, configured, None)).await;
+            let order = &fixture.submitted[0];
+            let mut wire = cross_wire(order, fixture.venue().as_str());
+            let body = wire["msg"].as_object_mut().unwrap();
+
+            for (key, value) in [
+                ("subaccount", account.map(Value::from)),
+                ("subaccount_number", alias.map(Value::from)),
+                ("exchange_index", shard),
+            ] {
+                if let Some(value) = value {
+                    body.insert(key.to_owned(), value);
+                } else {
+                    body.remove(key);
+                }
+            }
+            let message = serde_json::from_value(wire).unwrap();
+            let read = fixture.private.notice(&message, None).unwrap();
+            assert_eq!(
+                read,
+                (account == Some(configured) || account.is_none() && configured == 0)
+                    && body_scope(&message)
+            );
+            let (_sender, mut receiver) = mpsc::unbounded_channel();
+            let _ = recover_fixture(&fixture.private, &mut receiver)
+                .await
+                .unwrap();
+            fixture.drain(usize::from(expected), usize::from(expected || !read));
+            fixture.held(&[!expected]);
+        }
+
+        fn body_scope(message: &KalshiWsMessage) -> bool {
+            let KalshiWsMessage::UserOrder(data) = message else {
+                unreachable!()
+            };
+            data.msg["exchange_index"]
+                .as_u64()
+                .is_none_or(|shard| shard == 3)
+        }
+
+        #[rstest]
+        #[case::clean("clean")]
+        #[case::scoping("scoping")]
+        #[case::definition("definition")]
+        #[case::closing_error("closing_error")]
+        #[case::positions_disagree("positions_disagree")]
+        #[case::earlier_uncovered("earlier_uncovered")]
+        #[case::later_uncovered("later_uncovered")]
+        #[case::changed_connection("changed_connection")]
+        #[case::unmapped("unmapped")]
+        #[case::settlement_unresolved("settlement_unresolved")]
+        #[case::order_send_failure("order_send_failure")]
+        #[case::admission_during_read("admission_during_read")]
+        #[case::orphan_fill("orphan_fill")]
+        #[case::incomplete_fills("incomplete_fills")]
+        #[case::filtered_order("filtered_order")]
+        #[case::filtered_fill("filtered_fill")]
+        #[case::resting_then_failed_then_empty("resting_then_failed_then_empty")]
+        #[case::queued_after_preparation("queued_after_preparation")]
+        #[case::admission_during_opening("admission_during_opening")]
+        #[case::unrelated_orphan_fill("unrelated_orphan_fill")]
+        #[case::queued_matching_fill_across_shutdown("queued_matching_fill_across_shutdown")]
+        #[case::queued_unrelated_fill_across_shutdown("queued_unrelated_fill_across_shutdown")]
+        #[case::shutdown_after_preparation("shutdown_after_preparation")]
+        #[case::warm_recovery_after_shutdown("warm_recovery_after_shutdown")]
+        #[tokio::test]
+        async fn post_only_cross_recovery_guards(#[case] case: &str) {
+            tokio::time::timeout(Duration::from_secs(80), Box::pin(guards(case)))
+                .await
+                .unwrap();
+        }
+
+        async fn guards(case: &str) {
+            match case {
+                "shutdown_after_preparation" => {
+                    for stop in [
+                        "stop",
+                        "interval",
+                        "rollback",
+                        "group_drop",
+                        "owner_drop",
+                        "zero",
+                    ] {
+                        Box::pin(stop_after_preparation(stop)).await;
+                    }
+
+                    for count in [0, 1, 2] {
+                        Box::pin(cancel_during_route(count)).await;
+                    }
+                    Box::pin(construction_without_poll()).await;
+                    return;
+                }
+                "warm_recovery_after_shutdown" => {
+                    Box::pin(warm_recovery()).await;
+                    Box::pin(live_query_recovery()).await;
+                    return;
+                }
+                "queued_matching_fill_across_shutdown"
+                | "queued_unrelated_fill_across_shutdown" => {
+                    let matching = case == "queued_matching_fill_across_shutdown";
+                    for shutdown in [ReceiverShutdown::Graceful, ReceiverShutdown::Forced] {
+                        Box::pin(queued_fill(matching, shutdown)).await;
+                    }
+
+                    if matching {
+                        Box::pin(queued_fill(true, ReceiverShutdown::ClosedAdmission)).await;
+                    }
+                    return;
+                }
+                _ => (),
+            }
+            let count = if matches!(
+                case,
+                "clean" | "order_send_failure" | "unmapped" | "incomplete_fills"
+            ) {
+                2
+            } else {
+                1
+            };
+            let mut fixture = Box::pin(CrossFixture::new(count)).await;
+            let (sender, mut receiver) = mpsc::unbounded_channel();
+            let token = CancellationToken::new();
+            fixture.private.arm_recovery(&token).unwrap();
+            let later_notice = matches!(
+                case,
+                "scoping"
+                    | "definition"
+                    | "resting_then_failed_then_empty"
+                    | "orphan_fill"
+                    | "unrelated_orphan_fill"
+                    | "admission_during_read"
+            );
+
+            if matches!(case, "unmapped" | "incomplete_fills") {
+                fixture.private.notice(&fixture.wire[0], None).unwrap();
+            } else if !later_notice {
+                fixture.notice();
+            }
+            let orphan = matches!(case, "orphan_fill" | "unrelated_orphan_fill");
+            if orphan {
+                assert!(matches!(
+                    fixture
+                        .private
+                        .recover(&mut receiver, &token, &mut None)
+                        .await
+                        .unwrap(),
+                    RecoveryOutcome::Complete
+                ));
+                assert_eq!(fixture.drain(0, 1), 1);
+                fixture.held(&[true]);
+                assert!(fixture.private.ready.load(Ordering::Acquire));
+                fixture.replies.lock().unwrap().requests.clear();
+            }
+            let instrument = fixture.submitted[0].instrument_id();
+            let foreign_fill = || fill_notice(&fixture, "other-venue".into());
+
+            match case {
+                "scoping" => {
+                    let fixtures: Value =
+                        serde_json::from_str(include_str!("../../test_data/rest_responses.json"))
+                            .unwrap();
+                    let mut row = fixtures["positions"]["market_positions"][0].clone();
+                    row["ticker"] = instrument.symbol.as_str().into();
+                    row["exchange_index"] = 3.into();
+                    row["position_fp"] = "0".into();
+                    row["fees_paid_dollars"] = "0".into();
+                    row["realized_pnl_dollars"] = "0".into();
+                    fixture.replies.lock().unwrap().positions = Some(json!({
+                        "market_positions": [row], "event_positions": [], "cursor": "",
+                    }));
+                    fixture
+                        .private
+                        .definitions
+                        .write()
+                        .unwrap()
+                        .remove(&instrument);
+                    let position: KalshiWsMessage = serde_json::from_value(json!({
+                        "type": "market_position", "sid": 1, "msg": {
+                            "market_ticker": instrument.symbol.as_str(), "position_fp": "0",
+                            "exchange_index": 3, "volume_fp": "0",
+                            "realized_pnl_dollars": "0", "fees_paid_dollars": "0",
+                        }
+                    }))
+                    .unwrap();
+                    fixture.private.notice(&position, None).unwrap();
+                }
+                "definition" | "positions_disagree" => {
+                    let fixtures: Value =
+                        serde_json::from_str(include_str!("../../test_data/rest_responses.json"))
+                            .unwrap();
+                    let mut row = fixtures["positions"]["market_positions"][0].clone();
+                    row["ticker"] = instrument.symbol.as_str().into();
+                    row["exchange_index"] = 3.into();
+                    row["subaccount_number"] = 0.into();
+                    row["position_fp"] = if case == "definition" { "0" } else { "0.50" }.into();
+                    fixture.replies.lock().unwrap().positions = Some(json!({
+                        "market_positions": [row], "event_positions": [], "cursor": "",
+                    }));
+
+                    if case == "definition" {
+                        fixture
+                            .private
+                            .definitions
+                            .write()
+                            .unwrap()
+                            .remove(&instrument);
+                    } else {
+                        fixture
+                            .private
+                            .state
+                            .lock()
+                            .unwrap()
+                            .seed_positions([(instrument, Decimal::ZERO, UnixNanos::default())])
+                            .unwrap();
+                    }
+                }
+                "earlier_uncovered" => {
+                    let KalshiWsEvent::Message { message, .. } = foreign_fill() else {
+                        unreachable!()
+                    };
+                    fixture.private.notice(&message, None).unwrap();
+                }
+                "closing_error" => fixture.replies.lock().unwrap().fail_closing = true,
+                "orphan_fill" | "unrelated_orphan_fill" | "filtered_fill" => {
+                    let venue = if case == "unrelated_orphan_fill" {
+                        "other-venue".into()
+                    } else {
+                        fixture.venue()
+                    };
+                    let mut replies = fixture.replies.lock().unwrap();
+                    replies.fill = Some(fixture.fill(venue));
+                    replies.future_fill = case == "filtered_fill";
+                }
+                "filtered_order" => {
+                    let mut row = fixture.row("canceled");
+                    let old = jiff::Timestamp::from_second(jiff::Timestamp::now().as_second() - 1)
+                        .unwrap()
+                        .to_string();
+                    row["created_time"] = old.clone().into();
+                    row["last_update_time"] = old.into();
+                    fixture.private.state.lock().unwrap().start =
+                        get_atomic_clock_realtime().get_time_ns();
+                    fixture.replies.lock().unwrap().order = Some(row);
+                }
+                "resting_then_failed_then_empty" => {
+                    let mut replies = fixture.replies.lock().unwrap();
+                    replies.order = Some(fixture.row("resting"));
+                    replies.fail_positions = true;
+                }
+                "unmapped" => {
+                    let mut row = fixture.row("resting");
+                    row["status"] = "unknown".into();
+                    row["order_id"] = "unmapped-venue".into();
+                    row["client_order_id"] = fixture.submitted[1].client_order_id().as_str().into();
+                    fixture.replies.lock().unwrap().order = Some(row);
+                }
+                "incomplete_fills" => {
+                    let mut row = fixture.row("canceled");
+                    row["order_id"] = "disputed-venue".into();
+                    row["client_order_id"] = fixture.submitted[1].client_order_id().as_str().into();
+                    row["fill_count_fp"] = "0.25".into();
+                    let KalshiWsEvent::Message { message, .. } = foreign_fill() else {
+                        unreachable!()
+                    };
+                    fixture.private.notice(&message, None).unwrap();
+                    let mut fill = fixture.fill("other-venue".into());
+                    fill["order_id"] = "disputed-venue".into();
+                    let mut replies = fixture.replies.lock().unwrap();
+                    replies.fill = Some(fill);
+                    replies.order = Some(row);
+                }
+                "settlement_unresolved" => {
+                    restore_accounted_fill(&fixture, "prior-settled-venue".into());
+                    let fixture_json: Value =
+                        serde_json::from_str(include_str!("../../test_data/rest_responses.json"))
+                            .unwrap();
+                    let mut position = fixture_json["positions"]["market_positions"][0].clone();
+                    position["ticker"] = instrument.symbol.as_str().into();
+                    position["exchange_index"] = 3.into();
+                    position["position_fp"] = "0.25".into();
+                    let mut replies = fixture.replies.lock().unwrap();
+                    replies.positions = None;
+                    replies.settled = Some(json!({
+                        "market_positions": [position], "event_positions": [], "cursor": "",
+                    }));
+                }
+                _ => (),
+            }
+
+            let gate = match case {
+                "scoping" | "definition" => Some(format!("/markets/{}", instrument.symbol)),
+                "admission_during_read" | "later_uncovered" | "resting_then_failed_then_empty" => {
+                    Some("/portfolio/positions".into())
+                }
+                "admission_during_opening" => Some("/portfolio/balance".into()),
+                _ => None,
+            };
+            let prepared = if let Some(path) = gate {
+                let (entered, release) = fixture.gate(&path);
+                let mut ready = Box::pin(entered.notified());
+                let mut prepare = Box::pin(fixture.private.prepare_recovery(&mut receiver));
+                tokio::select! {
+                    biased;
+                    () = &mut ready => (),
+                    result = &mut prepare => panic!("recovery did not reach {path}: {:?}", result.err()),
+                }
+                fixture.replies.lock().unwrap().gate = None;
+                let private_state = &fixture.private.state;
+                let session = private_state.lock().unwrap().session.clone();
+
+                if matches!(case, "admission_during_read" | "admission_during_opening") {
+                    admit_unrelated_report(&fixture.private, instrument);
+                } else {
+                    let event = if case == "later_uncovered" {
+                        foreign_fill()
+                    } else {
+                        private_message(fixture.wire[0].clone())
+                    };
+                    sender.send(event).unwrap();
+                    assert!(futures_util::poll!(&mut prepare).is_pending());
+                }
+                assert_ne!(private_state.lock().unwrap().session, session);
+                release.add_permits(1);
+                prepare.await
+            } else {
+                fixture.private.prepare_recovery(&mut receiver).await
+            };
+
+            if matches!(
+                case,
+                "orphan_fill" | "unrelated_orphan_fill" | "resting_then_failed_then_empty"
+            ) {
+                let error = prepared
+                    .err()
+                    .expect("recovery must fail during collection");
+
+                if orphan {
+                    assert!(
+                        matches!(
+                            error.downcast_ref::<crate::http::error::KalshiHttpError>(),
+                            Some(crate::http::error::KalshiHttpError::Parse(message))
+                                if message == "fill has no authoritative order evidence"
+                        ),
+                        "{error:#}"
+                    );
+                    let replies = fixture.replies.lock().unwrap();
+                    let venue = replies.fill.as_ref().unwrap()["order_id"].as_str().unwrap();
+                    let lookup = format!("/portfolio/orders/{venue}");
+                    let lookup = replies
+                        .requests
+                        .iter()
+                        .position(|(target, status)| {
+                            target.split('?').next() == Some(lookup.as_str()) && *status == 404
+                        })
+                        .expect("orphan fill must trigger direct lookup");
+
+                    for path in ["/portfolio/orders?", "/historical/orders?"] {
+                        assert!(
+                            replies.requests[lookup + 1..]
+                                .iter()
+                                .any(|(target, status)| {
+                                    target.starts_with(path)
+                                        && target.contains(&format!("ticker={}", instrument.symbol))
+                                        && *status == 200
+                                }),
+                            "missing ticker fallback after direct lookup: {path}"
+                        );
+                    }
+                } else {
+                    assert!(error.to_string().contains("403"), "{error:#}");
+                }
+                fixture.drain(0, 0);
+                fixture.held(&[true]);
+                {
+                    let mut replies = fixture.replies.lock().unwrap();
+                    replies.order = None;
+                    replies.fill = None;
+                    replies.fail_positions = false;
+                }
+                let order = fixture.cache.borrow().order_owned(&fixture.id()).unwrap();
+                fixture.private.state.lock().unwrap().restore(order);
+                fixture.notice();
+                let outcome = fixture
+                    .private
+                    .recover(&mut receiver, &token, &mut None)
+                    .await
+                    .unwrap();
+                let qualifies = case == "unrelated_orphan_fill";
+                fixture.drain(usize::from(qualifies), usize::from(qualifies));
+                fixture.held(&[!qualifies]);
+                assert_eq!(fixture.private.ready.load(Ordering::Acquire), qualifies);
+                if qualifies {
+                    assert!(matches!(outcome, RecoveryOutcome::Complete));
+                    fixture.notice();
+                    assert!(matches!(
+                        fixture
+                            .private
+                            .recover(&mut receiver, &token, &mut None)
+                            .await
+                            .unwrap(),
+                        RecoveryOutcome::Complete
+                    ));
+                    assert_eq!(fixture.drain(0, 1), 1);
+                    fixture.held(&[false]);
+                    assert!(fixture.private.ready.load(Ordering::Acquire));
+                    assert_eq!(
+                        fixture
+                            .cache
+                            .borrow()
+                            .orders(None, None, None, None, None)
+                            .len(),
+                        1
+                    );
+                } else {
+                    assert!(matches!(outcome, RecoveryOutcome::Incomplete(error)
+                        if format!("{error:#}").contains("REST recovery lacks a notified order")));
+                }
+                return;
+            }
+
+            if case == "closing_error" {
+                assert!(prepared.err().unwrap().to_string().contains("403"));
+                fixture.drain(0, 0);
+                fixture.held(&[true]);
+                return;
+            }
+
+            let prepared = prepared.unwrap();
+            if case == "filtered_order" {
+                assert!(prepared.collected.snapshot.orders.is_empty());
+            }
+
+            if case == "filtered_fill" {
+                assert!(prepared.collected.snapshot.fills.is_empty());
+            }
+
+            if case == "settlement_unresolved" {
+                assert_eq!(prepared.settlements.len(), 1);
+            }
+
+            if case == "incomplete_fills" {
+                assert!(prepared.orders.incomplete_fills);
+            }
+
+            if case == "unmapped" {
+                assert_eq!(prepared.orders.plans.len(), 1);
+                assert!(!prepared.orders.plans[0].mapped);
+            }
+
+            if case == "changed_connection" {
+                assert!(
+                    fixture
+                        .private
+                        .cross_routing_boundary(&receiver, prepared.epoch)
+                );
+                fixture.private.ws_client.stop().await.unwrap();
+                assert!(
+                    !fixture
+                        .private
+                        .cross_routing_boundary(&receiver, prepared.epoch)
+                );
+            }
+
+            if case == "queued_after_preparation" {
+                assert!(
+                    fixture
+                        .private
+                        .cross_routing_boundary(&receiver, prepared.epoch)
+                );
+                sender.send(fill_notice(&fixture, fixture.venue())).unwrap();
+            }
+
+            if case == "order_send_failure" {
+                send_failure(&mut fixture, prepared, &mut receiver, &token).await;
+                return;
+            }
+            let result = fixture
+                .private
+                .complete_recovery(prepared, &receiver, &token, &mut None);
+
+            if case == "unmapped" {
+                assert!(matches!(result.unwrap(), RecoveryOutcome::Incomplete(_)));
+                let ExecutionEvent::Order(event @ OrderEventAny::Accepted(_)) =
+                    fixture.output.try_recv().unwrap()
+                else {
+                    panic!("ordinary unmapped plan did not confirm venue identity");
+                };
+                let order = fixture.cache.borrow_mut().update_order(&event).unwrap();
+                assert_eq!(
+                    order.client_order_id(),
+                    fixture.submitted[1].client_order_id()
+                );
+                fixture.drain(0, 0);
+                let state = fixture.private.state.lock().unwrap();
+                assert_eq!(
+                    state.orders[&fixture.id()].order.status(),
+                    OrderStatus::Submitted
+                );
+                assert_eq!(
+                    state.ledger.client_reservation(fixture.id()),
+                    Some(Decimal::new(75, 2))
+                );
+                assert_eq!(
+                    state.ledger.balance().unwrap().locked.as_decimal(),
+                    Decimal::new(150, 2)
+                );
+                return;
+            }
+
+            if case == "queued_after_preparation" {
+                fixture.drain(0, 0);
+                assert!(matches!(result.unwrap(), RecoveryOutcome::Incomplete(_)));
+                fixture
+                    .private
+                    .check_preparation(&mut receiver, &mut RecoveryNotices::default(), Ok(()))
+                    .unwrap();
+                assert!(receiver.is_empty());
+                drop(sender);
+                assert!(!fixture.private.cross_routing_boundary(
+                    &receiver,
+                    fixture.private.ws_client.connection_epoch().unwrap()
+                ));
+                fixture.drain(0, 0);
+                fixture.held(&[true]);
+                return;
+            }
+
+            match case {
+                "clean" => {
+                    assert!(matches!(result.unwrap(), RecoveryOutcome::Complete));
+                    {
+                        let state = fixture.private.state.lock().unwrap();
+                        let barrier = state.barrier.lock().unwrap();
+
+                        for order in &fixture.submitted {
+                            let id = order.client_order_id();
+                            assert!(
+                                barrier
+                                    .cross_conflicts(id, VenueOrderId::new(format!("venue-{id}")))
+                            );
+                        }
+                    }
+                    assert_eq!(fixture.drain(2, 1), 1);
+                    fixture.held(&[false, false]);
+                }
+                "admission_during_read" | "admission_during_opening" => {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .to_string()
+                            .contains("reports were admitted")
+                    );
+                    fixture.drain(0, 0);
+                    fixture.held(&[true]);
+                }
+                "changed_connection" | "settlement_unresolved" | "positions_disagree" => {
+                    assert!(result.is_err());
+                    fixture.drain(0, 0);
+                    fixture.held(&[true]);
+                }
+                _ => {
+                    fixture.drain(0, 0);
+                    assert!(matches!(result.unwrap(), RecoveryOutcome::Incomplete(_)));
+                    fixture.held(if case == "incomplete_fills" {
+                        &[true, true]
+                    } else {
+                        &[true]
+                    });
+
+                    if matches!(case, "scoping" | "definition") {
+                        let result = fixture
+                            .private
+                            .recover(&mut receiver, &token, &mut None)
+                            .await
+                            .unwrap();
+                        assert!(matches!(result, RecoveryOutcome::Complete), "{result:?}");
+                        fixture.drain(1, 1);
+                        fixture.held(&[false]);
+                    }
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn post_only_cross_shutdown_live_token_interval() {
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                Box::pin(stop_after_preparation("interval")),
+            )
+            .await
+            .unwrap();
+        }
+
+        async fn stop_after_preparation(stop: &str) {
+            let mut fixture = Box::pin(CrossFixture::new(1)).await;
+            let mut client = fixture.client();
+            let token = client.session_tasks.cancellation_token();
+            let (_sender, receiver) = mpsc::unbounded_channel();
+            let mut owner = fixture.private.own_receiver(receiver).unwrap();
+            fixture.private.arm_recovery(&token).unwrap();
+            let receiver = owner.receivers.back_mut().unwrap();
+            assert!(matches!(
+                fixture
+                    .private
+                    .recover(receiver, &token, &mut None)
+                    .await
+                    .unwrap(),
+                RecoveryOutcome::Complete
+            ));
+            fixture.drain(0, 1);
+            if stop == "zero" {
+                fixture.replies.lock().unwrap().cash = Some("10.1001");
+            } else {
+                fixture.notice();
+            }
+            let receiver = owner.receivers.back_mut().unwrap();
+            let prepared = fixture.private.prepare_recovery(receiver).await.unwrap();
+            let start = fixture.private.state.lock().unwrap().start;
+            assert!(
+                fixture
+                    .private
+                    .cross_routing_boundary(receiver, prepared.epoch)
+            );
+            let (startup, mut started) = oneshot::channel();
+            let mut startup = Some(startup);
+
+            match stop {
+                "interval" => {
+                    let mut state = client.private.lock().unwrap();
+                    state.startup_cash = None;
+                    state.invalidate();
+                    assert!(!token.is_cancelled());
+                }
+                "rollback" => {
+                    let ready = Arc::clone(&client.ready);
+                    drop(TaskGroupGuard::new(
+                        &[&client.session_tasks, &client.command_tasks],
+                        move || ready.store(false, Ordering::Release),
+                    ));
+                    assert!(token.is_cancelled());
+                }
+                "group_drop" => {
+                    drop(std::mem::take(&mut client.session_tasks));
+                    assert!(token.is_cancelled());
+                }
+                "owner_drop" => {
+                    drop(client);
+                    assert!(token.is_cancelled());
+                }
+                _ => {
+                    client.stop().unwrap();
+                    assert!(token.is_cancelled());
+                }
+            }
+            assert!(
+                fixture
+                    .private
+                    .cross_routing_boundary(receiver, prepared.epoch)
+            );
+            let result =
+                fixture
+                    .private
+                    .complete_recovery(prepared, receiver, &token, &mut startup);
+            assert_eq!(fixture.drain(0, 0), 0);
+            fixture.held(&[true]);
+            assert!(matches!(result.unwrap(), RecoveryOutcome::Incomplete(_)));
+            assert_eq!(fixture.private.state.lock().unwrap().start, start);
+            assert_eq!(fixture.private.state.lock().unwrap().epoch, None);
+            assert!(!fixture.private.ready.load(Ordering::Acquire));
+            assert!(matches!(
+                started.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+
+            if stop == "interval" {
+                token.cancel();
+            }
+        }
+
+        struct HeldSend {
+            entered: std::sync::mpsc::SyncSender<()>,
+            release: AtomicBool,
+            timed_out: AtomicBool,
+            original_count: AtomicUsize,
+            private: Weak<Mutex<PrivateState>>,
+            token: CancellationToken,
+        }
+
+        impl Wake for HeldSend {
+            fn wake(self: Arc<Self>) {
+                self.entered.send(()).unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+
+                loop {
+                    if self.release.load(Ordering::Acquire)
+                        || self.token.is_cancelled()
+                            && self.private.strong_count()
+                                > self.original_count.load(Ordering::Acquire)
+                    {
+                        break;
+                    }
+
+                    if std::time::Instant::now() >= deadline {
+                        self.timed_out.store(true, Ordering::Release);
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+            }
+        }
+
+        fn hold_next_send(
+            fixture: &mut CrossFixture,
+            token: &CancellationToken,
+        ) -> (Arc<HeldSend>, std::sync::mpsc::Receiver<()>) {
+            let (entered, waiting) = std::sync::mpsc::sync_channel(1);
+            let hold = Arc::new(HeldSend {
+                entered,
+                release: AtomicBool::new(false),
+                timed_out: AtomicBool::new(false),
+                original_count: AtomicUsize::new(usize::MAX),
+                private: Arc::downgrade(&fixture.private.state),
+                token: token.clone(),
+            });
+            let waker = Waker::from(Arc::clone(&hold));
+            assert!(matches!(
+                fixture
+                    .output
+                    .poll_recv(&mut TaskContext::from_waker(&waker)),
+                Poll::Pending
+            ));
+            (hold, waiting)
+        }
+
+        async fn cancel_during_route(count: usize) {
+            let mut fixture = Box::pin(CrossFixture::new(count.max(1))).await;
+            let client = fixture.client();
+            let token = client.session_tasks.cancellation_token();
+            let (_sender, mut receiver) = mpsc::unbounded_channel();
+            fixture.private.arm_recovery(&token).unwrap();
+            if count > 0 {
+                fixture.notice();
+            }
+            let prepared = fixture
+                .private
+                .prepare_recovery(&mut receiver)
+                .await
+                .unwrap();
+            let start = fixture.private.state.lock().unwrap().start;
+            let (hold, entered) = hold_next_send(&mut fixture, &token);
+            let (startup, mut started) = oneshot::channel();
+            let mut startup = Some(startup);
+            let (result, shutdown_hold, shutdown_receipt) = std::thread::scope(|scope| {
+                let private = &fixture.private;
+                let token = &token;
+                let startup = &mut startup;
+                let receiver = &receiver;
+                let worker = scope
+                    .spawn(move || private.complete_recovery(prepared, receiver, token, startup));
+                entered.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert!(matches!(
+                    fixture.private.state.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ));
+                hold.original_count
+                    .store(hold.private.strong_count(), Ordering::Release);
+
+                client.session_tasks.begin_shutdown();
+
+                let observation = fixture.private.state.try_lock().ok().map(|state| {
+                    let hold = state.ledger.client_reservation(fixture.id());
+                    let receipt = state
+                        .barrier
+                        .lock()
+                        .unwrap()
+                        .cross_conflicts(fixture.id(), fixture.venue());
+                    (hold, receipt)
+                });
+                hold.release.store(true, Ordering::Release);
+                let result = worker.join().unwrap();
+                assert!(!hold.timed_out.load(Ordering::Acquire));
+                let (reservation, receipt) = observation
+                    .expect("shutdown returned before recovery relinquished private state");
+                (result, reservation, receipt)
+            });
+
+            if count == 0 {
+                assert!(matches!(result.unwrap(), RecoveryOutcome::Complete));
+                fixture.drain(0, 1);
+                fixture.held(&[true]);
+                assert_eq!(shutdown_hold, Some(Decimal::new(75, 2)));
+                assert!(!shutdown_receipt);
+                assert!(startup.is_none());
+                started.try_recv().unwrap().unwrap();
+            } else {
+                assert_eq!(fixture.drain(1, 0), 0);
+                assert!(matches!(
+                    started.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                ));
+                assert_eq!(shutdown_hold, None);
+                assert!(shutdown_receipt);
+                assert!(matches!(result.unwrap(), RecoveryOutcome::Incomplete(_)));
+                fixture.held(if count == 2 { &[false, true] } else { &[false] });
+                assert_eq!(fixture.private.state.lock().unwrap().start, start);
+                assert!(startup.is_some());
+            }
+            assert!(!fixture.private.ready.load(Ordering::Acquire));
+            assert_eq!(fixture.private.state.lock().unwrap().epoch, None);
+        }
+
+        async fn send_failure(
+            fixture: &mut CrossFixture,
+            prepared: PreparedRecovery,
+            receiver: &mut PrivateReceiver,
+            token: &CancellationToken,
+        ) {
+            let (hold, entered) = hold_next_send(fixture, token);
+            let result = std::thread::scope(|scope| {
+                let private = &fixture.private;
+                let receiver = &*receiver;
+                let worker = scope
+                    .spawn(move || private.complete_recovery(prepared, receiver, token, &mut None));
+                entered.recv_timeout(Duration::from_secs(5)).unwrap();
+                fixture.output.close();
+                hold.release.store(true, Ordering::Release);
+                worker.join().unwrap()
+            });
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Failed to send order event")
+            );
+            fixture.drain(1, 0);
+            fixture.held(&[false, true]);
+            assert!(!fixture.private.ready.load(Ordering::Acquire));
+            let (output, recovered_events) = mpsc::unbounded_channel();
+            fixture.private.emitter.set_sender(output);
+            fixture.output = recovered_events;
+            fixture.assert_retained_crosses(&[1]);
+            assert!(matches!(
+                fixture
+                    .private
+                    .recover(receiver, token, &mut None)
+                    .await
+                    .unwrap(),
+                RecoveryOutcome::Complete
+            ));
+            assert_eq!(fixture.drain(1, 1), 1);
+            fixture.held(&[false, false]);
+            assert!(fixture.private.ready.load(Ordering::Acquire));
+        }
+
+        async fn warm_recovery() {
+            let mut fixture = Box::pin(CrossFixture::new(1)).await;
+            let mut client = fixture.client();
+            let token = client.session_tasks.cancellation_token();
+            let (sender, receiver) = mpsc::unbounded_channel();
+            let mut owner = fixture.private.own_receiver(receiver).unwrap();
+            fixture.private.arm_recovery(&token).unwrap();
+            fixture.notice();
+            let receiver = owner.receivers.back_mut().unwrap();
+            let prepared = fixture.private.prepare_recovery(receiver).await.unwrap();
+            let prior_notice_sequence = prepared.reject_through;
+            client.stop().unwrap();
+            assert!(matches!(
+                fixture
+                    .private
+                    .complete_recovery(prepared, receiver, &token, &mut None)
+                    .unwrap(),
+                RecoveryOutcome::Incomplete(_)
+            ));
+            fixture.drain(0, 0);
+            fixture.held(&[true]);
+            fixture.assert_retained_crosses(&[0]);
+            fixture
+                .private
+                .ws_client
+                .subscribe(KalshiSubscription {
+                    channel: KalshiChannel::UserOrders,
+                    market_tickers: Vec::new(),
+                })
+                .unwrap();
+            fixture.private.ws_client.connect_private().await.unwrap();
+            let KalshiWsMessage::UserOrder(notice) = &fixture.wire[0] else {
+                unreachable!();
+            };
+            fixture
+                .ws_frames
+                .send(json!({"type": "user_order", "sid": 2, "msg": notice.msg}))
+                .unwrap();
+            loop {
+                let event = fixture.transport_events.recv().await.unwrap();
+
+                if let KalshiWsEvent::Message {
+                    message: KalshiWsMessage::UserOrder(decoded),
+                    ..
+                } = &event
+                {
+                    assert_eq!(decoded.msg, notice.msg);
+                    sender.send(event).unwrap();
+                    break;
+                }
+            }
+            drop(owner);
+            client.finish_shutdown().await.unwrap();
+            client.session_tasks.start_generation().unwrap();
+            client.command_tasks.start_generation().unwrap();
+            client.restore_cache().unwrap();
+            let replacement = client.session_tasks.cancellation_token();
+            assert!(token.is_cancelled());
+            assert!(!replacement.is_cancelled());
+            assert_ne!(token, replacement);
+            fixture.reconnect_transport().await;
+            let (_sender, receiver) = mpsc::unbounded_channel();
+            let mut owner = fixture.private.own_receiver(receiver).unwrap();
+            fixture.private.arm_recovery(&replacement).unwrap();
+            let before = fixture.private.state.lock().unwrap().session.clone();
+            fixture.assert_retained_crosses(&[0]);
+            assert_eq!(owner.receivers.len(), 2);
+            owner.drain(&fixture.private, 1).await;
+            assert_ne!(fixture.private.state.lock().unwrap().session, before);
+            assert_eq!(owner.receivers.len(), 1);
+            fixture.held(&[true]);
+            let receiver = owner.receivers.back_mut().unwrap();
+            let prepared = fixture.private.prepare_recovery(receiver).await.unwrap();
+            assert!(prepared.reject_through > prior_notice_sequence);
+
+            // The failed route leaves the refreshed reservation and original notice observable.
+            fixture.output.close();
+            let failure = fixture
+                .private
+                .complete_recovery(prepared, receiver, &replacement, &mut None)
+                .unwrap_err();
+            assert!(failure.to_string().contains("Failed to send order event"));
+            fixture.held(&[true]);
+            fixture.assert_retained_crosses(&[0]);
+            assert!(!fixture.private.ready.load(Ordering::Acquire));
+            let (output, events) = mpsc::unbounded_channel();
+            fixture.private.emitter.set_sender(output);
+            fixture.output = events;
+
+            let (startup, mut started) = oneshot::channel();
+            let prepared = fixture.private.prepare_recovery(receiver).await.unwrap();
+            let recovery = fixture
+                .private
+                .complete_recovery(prepared, receiver, &replacement, &mut Some(startup))
+                .unwrap();
+            assert!(matches!(recovery, RecoveryOutcome::Complete));
+            started.try_recv().unwrap().unwrap();
+            assert_eq!(fixture.drain(1, 1), 1);
+            fixture.held(&[false]);
+            assert!(fixture.private.ready.load(Ordering::Acquire));
+            fixture.notice();
+            assert!(matches!(
+                fixture
+                    .private
+                    .recover(receiver, &replacement, &mut None)
+                    .await
+                    .unwrap(),
+                RecoveryOutcome::Complete
+            ));
+            assert_eq!(fixture.drain(0, 1), 1);
+            fixture.held(&[false]);
+            assert!(fixture.private.ready.load(Ordering::Acquire));
+        }
+
+        async fn live_query_recovery() {
+            let mut fixture = Box::pin(CrossFixture::new(1)).await;
+            let mut client = fixture.client();
+            let token = client.session_tasks.cancellation_token();
+            fixture.private.arm_recovery(&token).unwrap();
+            let (refresh, mut requests) = mpsc::unbounded_channel();
+            client.refresh = Some(refresh);
+            client.restore_cache().unwrap();
+            let order = &fixture.submitted[0];
+            client
+                .query_order(QueryOrder::new(
+                    order.trader_id(),
+                    Some(*KALSHI_CLIENT_ID),
+                    order.strategy_id(),
+                    order.instrument_id(),
+                    order.client_order_id(),
+                    None,
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    None,
+                    None,
+                ))
+                .unwrap();
+            assert!(matches!(
+                requests.try_recv(),
+                Ok(PrivateStreamCommand::Refresh)
+            ));
+            fixture.notice();
+            let (_sender, mut receiver) = mpsc::unbounded_channel();
+            assert!(matches!(
+                fixture
+                    .private
+                    .recover(&mut receiver, &token, &mut None)
+                    .await
+                    .unwrap(),
+                RecoveryOutcome::Complete
+            ));
+            fixture.drain(1, 1);
+            fixture.held(&[false]);
+        }
+
+        async fn construction_without_poll() {
+            let fixture = Box::pin(CrossFixture::new(1)).await;
+
+            for canceled in [true, false] {
+                let (sender, receiver) = mpsc::unbounded_channel();
+                let group = TaskGroup::new();
+                let token = group.cancellation_token();
+                let private = fixture.stream_clone();
+                let (_, requests) = mpsc::unbounded_channel();
+                let (startup, _started) = oneshot::channel();
+
+                if canceled {
+                    group.begin_shutdown();
+                }
+                let future = private.run(receiver, requests, token, startup);
+                sender
+                    .send(private_message(fixture.wire[0].clone()))
+                    .unwrap();
+                group.begin_shutdown();
+                assert!(group.spawn(future).is_err());
+                let (_sender, receiver) = mpsc::unbounded_channel();
+                let mut owner = fixture.private.own_receiver(receiver).unwrap();
+                assert_eq!(owner.receivers.len(), 2);
+                let before = fixture.private.state.lock().unwrap().session.clone();
+                owner.drain(&fixture.private, 1).await;
+                assert_ne!(fixture.private.state.lock().unwrap().session, before);
+                owner.drain(&fixture.private, 0).await;
+            }
+        }
+
+        fn restore_accounted_fill(fixture: &CrossFixture, venue: VenueOrderId) {
+            use nautilus_model::{
+                events::{OrderAccepted, OrderFilled, OrderSubmitted},
+                position::Position,
+            };
+            let (submission, _output, _refresh) =
+                cross_submission("independent-order", false, false, true);
+            let instrument = submission.definition.clone();
+            let mut order = nautilus_model::orders::builder::OrderTestBuilder::new(
+                nautilus_model::enums::OrderType::Limit,
+            )
+            .instrument_id(instrument.id)
+            .client_order_id("independent-order".into())
+            .quantity(Quantity::from("0.25"))
+            .price(Price::from("0.60"))
+            .side(OrderSide::Buy)
+            .build();
+            let account = fixture.private.emitter.account_id();
+            let now = get_atomic_clock_realtime().get_time_ns();
+            let client = order.client_order_id();
+            let trader = order.trader_id();
+            let strategy = order.strategy_id();
+            let position_id = PositionId::new(format!("{}-{}", instrument.id, strategy));
+            order
+                .apply(OrderEventAny::Submitted(OrderSubmitted::new(
+                    trader,
+                    strategy,
+                    instrument.id,
+                    client,
+                    account,
+                    UUID4::new(),
+                    now,
+                    now,
+                )))
+                .unwrap();
+            order
+                .apply(OrderEventAny::Accepted(OrderAccepted::new(
+                    trader,
+                    strategy,
+                    instrument.id,
+                    client,
+                    venue,
+                    account,
+                    UUID4::new(),
+                    now,
+                    now,
+                    false,
+                )))
+                .unwrap();
+            let trade = format!("trade-{venue}");
+            let event = OrderFilled::new(
+                trader,
+                strategy,
+                instrument.id,
+                client,
+                venue,
+                account,
+                TradeId::new(trade),
+                OrderSide::Buy,
+                order.order_type(),
+                Quantity::from("0.25"),
+                Price::from("0.60"),
+                Currency::USD(),
+                LiquiditySide::Maker,
+                UUID4::new(),
+                now,
+                now,
+                false,
+                Some(position_id),
+                Some(Money::from_decimal_exact(Decimal::ZERO, Currency::USD()).unwrap()),
+                None,
+            );
+            order.apply(OrderEventAny::Filled(event.clone())).unwrap();
+            let position = Position::new(&InstrumentAny::BinaryOption(instrument.clone()), event);
+            fixture
+                .cache
+                .borrow_mut()
+                .add_order(order.clone(), None, Some(*KALSHI_CLIENT_ID), false)
+                .unwrap();
+            fixture
+                .cache
+                .borrow_mut()
+                .add_position_without_order(&position, OmsType::Netting)
+                .unwrap();
+            let mut state = fixture.private.state.lock().unwrap();
+            state.restore(order);
+            state
+                .seed_positions([(instrument.id, position.signed_decimal_qty(), now)])
+                .unwrap();
+            let holds = pending_holds(&state, &empty_cross_snapshot()).unwrap();
+            state
+                .ledger
+                .refresh(Decimal::new(100_001, 4), holds.into_iter().collect())
+                .unwrap();
+            let fixtures: Value =
+                serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+            let mut row = fixtures["positions"]["market_positions"][0].clone();
+            row["ticker"] = instrument.id.symbol.as_str().into();
+            row["exchange_index"] = 3.into();
+            row["subaccount_number"] = 0.into();
+            row["position_fp"] = "0.25".into();
+            fixture.replies.lock().unwrap().positions = Some(json!({
+                "market_positions": [row], "event_positions": [], "cursor": "",
+            }));
+        }
+
+        #[derive(Clone, Copy)]
+        enum ReceiverShutdown {
+            Graceful,
+            Forced,
+            ClosedAdmission,
+        }
+
+        async fn queued_fill(matching: bool, shutdown: ReceiverShutdown) {
+            let independent = VenueOrderId::from("accounted-independent");
+            let mut fixture = Box::pin(CrossFixture::with_subaccount(
+                1,
+                0,
+                (!matching).then_some(independent),
+            ))
+            .await;
+            let venue = if matching {
+                fixture.venue()
+            } else {
+                independent
+            };
+            let (sender, receiver) = mpsc::unbounded_channel();
+            let group = TaskGroup::new();
+            let token = group.cancellation_token();
+            let (requests, pending) = mpsc::unbounded_channel();
+            let (startup, started) = oneshot::channel();
+            let mut retiring = Box::pin(fixture.stream_clone().run(
+                receiver,
+                pending,
+                token.clone(),
+                startup,
+            ));
+            let read = if matches!(shutdown, ReceiverShutdown::ClosedAdmission) {
+                None
+            } else {
+                let (entered, release) = fixture.gate("/historical/cutoff");
+                release.add_permits(1);
+                tokio::select! {
+                    biased;
+                    result = &mut retiring => panic!("private stream stopped before bootstrap: {result:?}"),
+                    () = entered.notified() => (),
+                }
+                tokio::select! {
+                    biased;
+                    result = &mut retiring => panic!("private stream stopped before readiness: {result:?}"),
+                    result = started => result.unwrap().unwrap(),
+                }
+                fixture.drain(0, 1);
+                assert!(fixture.private.ready.load(Ordering::Acquire));
+                requests.send(PrivateStreamCommand::Refresh).unwrap();
+                tokio::select! {
+                    biased;
+                    result = &mut retiring => panic!("private stream ended before the gated read: {result:?}"),
+                    () = entered.notified() => (),
+                }
+                Some(release)
+            };
+
+            let session = fixture.private.state.lock().unwrap().session.clone();
+            let queued = fixture.decoded_fill(venue).await;
+            sender.send(queued).unwrap();
+            assert_eq!(fixture.private.state.lock().unwrap().session, session);
+
+            match shutdown {
+                ReceiverShutdown::Graceful => {
+                    group.begin_shutdown();
+                    retiring.await;
+                }
+                ReceiverShutdown::Forced => {
+                    let (owned, inner_owned) = oneshot::channel();
+                    let (_hold, held) = oneshot::channel::<()>();
+                    group
+                        .spawn(async move {
+                            owned.send(()).unwrap();
+                            let _ = held.await;
+                            drop(retiring);
+                        })
+                        .unwrap();
+                    inner_owned.await.unwrap();
+                    group.begin_shutdown();
+                    group
+                        .finish_shutdown(Duration::from_millis(100), Duration::from_secs(1))
+                        .await
+                        .unwrap();
+                }
+                ReceiverShutdown::ClosedAdmission => {
+                    group.begin_shutdown();
+                    assert!(group.spawn(retiring).is_err());
+                }
+            }
+            assert!(token.is_cancelled());
+
+            if let Some(release) = read {
+                fixture.replies.lock().unwrap().gate = None;
+                release.add_permits(1);
+            }
+            fixture.held(&[true]);
+            let cached = fixture.cache.borrow().order_owned(&fixture.id()).unwrap();
+            fixture.private.state.lock().unwrap().restore(cached);
+            fixture.reconnect_transport().await;
+            let (_sender, receiver) = mpsc::unbounded_channel();
+            let mut active = fixture.private.own_receiver(receiver).unwrap();
+            active.drain(&fixture.private, 1).await;
+            fixture.notice();
+            let result = recover_fixture(&fixture.private, active.receivers.back_mut().unwrap())
+                .await
+                .unwrap();
+            fixture.drain(usize::from(!matching), usize::from(!matching));
+            assert_eq!(
+                (
+                    matches!(result, RecoveryOutcome::Complete),
+                    fixture
+                        .private
+                        .state
+                        .lock()
+                        .unwrap()
+                        .ledger
+                        .client_reservation(fixture.id())
+                ),
+                (!matching, matching.then_some(Decimal::new(75, 2))),
+                "receiver retirement must preserve only linked contrary evidence"
+            );
+            fixture.held(&[matching]);
+            assert_eq!(fixture.private.ready.load(Ordering::Acquire), !matching);
+            if !matching {
+                let assert_preserved = |fixture: &CrossFixture| {
+                    let cache = fixture.cache.borrow();
+                    let id = ClientOrderId::from("independent-order");
+                    let order = cache.order(&id).unwrap();
+                    let trade = TradeId::new(fixture.fill(venue)["fill_id"].as_str().unwrap());
+                    assert_eq!(order.status(), OrderStatus::Filled);
+                    assert_eq!(order.venue_order_id(), Some(venue));
+                    assert_eq!(cache.client_order_id(&venue), Some(&id));
+                    assert_eq!(order.trade_ids(), [&trade]);
+                    let positions =
+                        cache.positions_open(None, Some(&order.instrument_id()), None, None, None);
+                    assert_eq!(positions.len(), 1);
+                    assert_eq!(positions[0].signed_decimal_qty(), Decimal::new(25, 2));
+                    assert_eq!(positions[0].trade_ids(), &[trade]);
+                };
+                assert_preserved(&fixture);
+                let replay = fixture.decoded_fill(venue).await;
+                let (sender, mut receiver) = mpsc::unbounded_channel();
+                sender.send(replay).unwrap();
+                fixture.notice();
+                assert!(matches!(
+                    recover_fixture(&fixture.private, &mut receiver)
+                        .await
+                        .unwrap(),
+                    RecoveryOutcome::Complete
+                ));
+                assert_eq!(fixture.drain(0, 1), 1);
+                assert_preserved(&fixture);
+                drop(active);
+                fixture.reconnect_transport().await;
+                let (sender, receiver) = mpsc::unbounded_channel();
+                let mut replacement = fixture.private.own_receiver(receiver).unwrap();
+                replacement.drain(&fixture.private, 1).await;
+                sender.send(fixture.decoded_fill(venue).await).unwrap();
+                assert!(matches!(
+                    recover_fixture(&fixture.private, replacement.receivers.back_mut().unwrap())
+                        .await
+                        .unwrap(),
+                    RecoveryOutcome::Complete
+                ));
+                assert_eq!(fixture.drain(0, 1), 1);
+                fixture.held(&[false]);
+                assert!(fixture.private.ready.load(Ordering::Acquire));
+                assert_preserved(&fixture);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn refresh_requests_coalesce_only_the_queued_burst() {
@@ -1433,11 +3797,33 @@ mod tests {
                 .state
                 .lock()
                 .unwrap()
-                .check_notices(&snapshot, &[], &notices, u64::MAX)
+                .check_notices(&snapshot, &[], &notices, u64::MAX, &[])
                 .unwrap_err()
                 .to_string(),
             "REST recovery lacks a notified order",
         );
+    }
+
+    async fn recover_fixture(
+        private: &PrivateStream,
+        receiver: &mut PrivateReceiver,
+    ) -> anyhow::Result<RecoveryOutcome> {
+        let token = private
+            .state
+            .lock()
+            .unwrap()
+            .recovery_registration
+            .as_ref()
+            .map(|registration| registration.token.clone());
+        let token = match token {
+            Some(token) => token,
+            None => {
+                let token = CancellationToken::new();
+                private.arm_recovery(&token).unwrap();
+                token
+            }
+        };
+        private.recover(receiver, &token, &mut None).await
     }
 
     fn stream(transport: &KalshiDataClientConfig) -> PrivateStream {
@@ -1941,6 +4327,7 @@ mod tests {
                 start,
                 &tracked,
                 &owned,
+                None,
                 |_| None,
             )
             .await
@@ -2113,14 +4500,27 @@ mod tests {
                 .nth(1)
                 .unwrap()
                 .to_owned();
+
+            if let Some(length) = request.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                if name.eq_ignore_ascii_case("Content-Length") {
+                    value.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            }) {
+                socket.read_exact(&mut vec![0; length]).await.unwrap();
+            }
             let (status, body) = reply(target).await;
             let body = body.to_string();
             let response = format!(
                 "HTTP/1.1 {status} Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
-            socket.write_all(response.as_bytes()).await.unwrap();
-            socket.flush().await.unwrap();
+
+            if socket.write_all(response.as_bytes()).await.is_ok() {
+                let _ = socket.flush().await;
+            }
         }
     }
 
@@ -3556,7 +5956,7 @@ mod tests {
             assert_eq!(fill["count_fp"], "0.74");
         };
 
-        let outcome = private.recover(&mut receiver).await;
+        let outcome = recover_fixture(&private, &mut receiver).await;
         check_read(1);
         assert!(
             matches!(outcome, Ok(RecoveryOutcome::Complete)),
@@ -3591,7 +5991,7 @@ mod tests {
                 .unwrap(),
             })
             .unwrap();
-        let outcome = private.recover(&mut receiver).await;
+        let outcome = recover_fixture(&private, &mut receiver).await;
         check_read(2);
         assert!(
             matches!(outcome, Ok(RecoveryOutcome::Complete)),
@@ -4038,7 +6438,7 @@ mod tests {
             fills
         };
 
-        let first = private.recover(&mut receiver).await;
+        let first = recover_fixture(&private, &mut receiver).await;
         assert!(matches!(first, Ok(RecoveryOutcome::Complete)), "{first:?}");
         assert!(private.ready.load(Ordering::Acquire));
         let fills = route(&mut cache, Decimal::new(9955, 2), Decimal::new(75, 2));
@@ -4087,7 +6487,7 @@ mod tests {
         }
 
         pass.store(1, Ordering::SeqCst);
-        let second = private.recover(&mut receiver).await;
+        let second = recover_fixture(&private, &mut receiver).await;
         assert!(
             matches!(second, Ok(RecoveryOutcome::Complete)),
             "{second:?}"
@@ -4149,7 +6549,7 @@ mod tests {
         }
         pending.send(notice()).unwrap();
         pass.store(2, Ordering::SeqCst);
-        let third = private.recover(&mut receiver).await;
+        let third = recover_fixture(&private, &mut receiver).await;
         assert!(matches!(third, Ok(RecoveryOutcome::Complete)), "{third:?}");
         assert!(private.ready.load(Ordering::Acquire));
         assert!(route(&mut cache, cash, locked).is_empty());
@@ -4176,7 +6576,7 @@ mod tests {
         private.state.lock().unwrap().restore(cached.clone());
         pending.send(notice()).unwrap();
         pass.store(3, Ordering::SeqCst);
-        let reconnected = private.recover(&mut receiver).await;
+        let reconnected = recover_fixture(&private, &mut receiver).await;
         assert!(
             matches!(reconnected, Ok(RecoveryOutcome::Complete)),
             "{reconnected:?}"
@@ -4233,7 +6633,7 @@ mod tests {
         }
         pending.send(notice()).unwrap();
         pass.store(4, Ordering::SeqCst);
-        let restarted = fresh.recover(&mut receiver).await;
+        let restarted = recover_fixture(&fresh, &mut receiver).await;
         assert!(
             matches!(restarted, Ok(RecoveryOutcome::Complete)),
             "{restarted:?}"
@@ -4602,7 +7002,7 @@ mod tests {
         };
 
         if !late_notice_uncached_counterpart {
-            let first = private.recover(&mut receiver).await;
+            let first = recover_fixture(&private, &mut receiver).await;
             let fills = drain_fills();
 
             if case == OrdinaryPartialCount {
@@ -4610,7 +7010,7 @@ mod tests {
                 assert!(fills.is_empty());
 
                 pass.store(1, Ordering::SeqCst);
-                let caught_up = private.recover(&mut receiver).await;
+                let caught_up = recover_fixture(&private, &mut receiver).await;
                 assert!(
                     matches!(caught_up, Ok(RecoveryOutcome::Complete)),
                     "{caught_up:?}"
@@ -4628,7 +7028,7 @@ mod tests {
                 }
 
                 assert!(matches!(
-                    private.recover(&mut receiver).await,
+                    recover_fixture(&private, &mut receiver).await,
                     Ok(RecoveryOutcome::Complete)
                 ));
                 assert!(drain_fills().is_empty());
@@ -4651,7 +7051,7 @@ mod tests {
             }
 
             if case == StaleCountWithValidFill {
-                let still_disputed = private.recover(&mut receiver).await.unwrap_err();
+                let still_disputed = recover_fixture(&private, &mut receiver).await.unwrap_err();
                 assert!(
                     still_disputed
                         .to_string()
@@ -4664,7 +7064,7 @@ mod tests {
 
         requests.lock().unwrap().clear();
         pass.store(1, Ordering::SeqCst);
-        let retry = private.recover(&mut receiver).await;
+        let retry = recover_fixture(&private, &mut receiver).await;
         let fills = drain_fills();
         assert_eq!(
             requests.lock().unwrap().iter().any(|target| {
@@ -4716,7 +7116,7 @@ mod tests {
         pass.store(2, Ordering::SeqCst);
 
         if case == ScopedCorrection {
-            let still_stale = private.recover(&mut receiver).await;
+            let still_stale = recover_fixture(&private, &mut receiver).await;
             assert!(
                 matches!(still_stale, Ok(RecoveryOutcome::Incomplete(_))),
                 "{still_stale:?}"
@@ -4725,7 +7125,7 @@ mod tests {
             assert!(!private.ready.load(Ordering::Acquire));
             pass.store(3, Ordering::SeqCst);
         }
-        let caught_up = private.recover(&mut receiver).await;
+        let caught_up = recover_fixture(&private, &mut receiver).await;
         assert!(
             matches!(caught_up, Ok(RecoveryOutcome::Complete)),
             "{caught_up:?}"
@@ -4740,7 +7140,7 @@ mod tests {
             }));
             pass.store(4, Ordering::SeqCst);
             assert!(matches!(
-                private.recover(&mut receiver).await,
+                recover_fixture(&private, &mut receiver).await,
                 Ok(RecoveryOutcome::Complete)
             ));
             assert!(drain_fills().is_empty());
@@ -4822,7 +7222,7 @@ mod tests {
                     position["msg"]["market_ticker"] =
                         fixtures["definitions"][key]["market"]["ticker"].clone();
                     state
-                        .notice(&serde_json::from_value(position.clone()).unwrap(), false)
+                        .notice(&serde_json::from_value(position.clone()).unwrap(), false, None)
                         .unwrap();
                 }
 
@@ -5085,7 +7485,7 @@ mod tests {
             let session = {
                 let mut state = private.state.lock().unwrap();
                 if scoping || held_path == "/portfolio/settlements" {
-                    state.notice(&serde_json::from_value(notice.clone()).unwrap(), false)
+                    state.notice(&serde_json::from_value(notice.clone()).unwrap(), false, None)
                         .unwrap();
                 }
 
@@ -5109,7 +7509,7 @@ mod tests {
             let mut recovery = Box::pin(async {
                 if scoping {
                     #[cfg(not(all(feature = "simulation", madsim)))]
-                    match private.recover(&mut receiver).await? {
+                    match recover_fixture(&private, &mut receiver).await? {
                         RecoveryOutcome::Complete => Ok(()),
                         RecoveryOutcome::Incomplete(e) => Err(e),
                     }
@@ -5382,7 +7782,7 @@ mod tests {
             let (output, mut events) = tokio::sync::mpsc::unbounded_channel();
             private.emitter.set_sender(output);
             let (_pending, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-            let mut recovery = Box::pin(private.recover(&mut receiver));
+            let mut recovery = Box::pin(recover_fixture(&private, &mut receiver));
             tokio::select! {
                 result = &mut recovery => panic!("recovery finished before blocked collection: {result:?}"),
                 () = blocked.notified() => {},
@@ -5518,7 +7918,7 @@ mod tests {
             {
                 let mut state = private.state.lock().unwrap();
                 state.positions.insert(id, Decimal::ZERO);
-                state.notice(&notice, false).unwrap();
+                state.notice(&notice, false, None).unwrap();
                 // Reports admitted before the pass begins its REST reads fall inside its window
                 state.reports_admitted = true;
             }
@@ -5526,7 +7926,7 @@ mod tests {
             let (output, _events) = tokio::sync::mpsc::unbounded_channel();
             private.emitter.set_sender(output);
             let (_pending, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-            let outcome = private.recover(&mut receiver).await;
+            let outcome = recover_fixture(&private, &mut receiver).await;
             let settles = covered && !admitted;
 
             {
@@ -5821,6 +8221,7 @@ mod tests {
                 recovery_start,
                 &[],
                 &[],
+                None,
                 |_| None,
             )
             .await

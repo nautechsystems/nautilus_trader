@@ -13,13 +13,16 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    fmt,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::Context;
-use nautilus_core::{Params, UUID4, UnixNanos};
+use nautilus_core::{Params, UUID4, UnixNanos, correctness::check_valid_string_ascii};
 use nautilus_live::{ExecutionEventEmitter, execution::failure::CommandFailure};
 use nautilus_model::{
     enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
@@ -29,6 +32,11 @@ use nautilus_model::{
     orders::{Order, OrderAny},
 };
 use rust_decimal::Decimal;
+use serde::{
+    Deserializer,
+    de::{MapAccess, SeqAccess, Visitor},
+};
+use serde_json::value::RawValue;
 use tokio_util::sync::CancellationToken;
 
 use super::{account, context::PrivateState, stream::PrivateStreamCommand};
@@ -78,7 +86,9 @@ impl Submission {
         let state = Arc::clone(&self.state);
         let admission = prepared.and_then(|hold| {
             let mut state = state.lock().expect("private state lock is not poisoned");
-            self.admit(&mut state, hold)
+            self.admit(&mut state, hold)?;
+            state.record_single_create(&self.order, &self.request);
+            Ok(())
         });
 
         if let Err(e) = admission {
@@ -99,9 +109,16 @@ impl Submission {
             Some(self.epoch),
             session,
         );
-        let result = self.http.submit_order(&self.request).await;
+        let (result, evidence) = match self
+            .http
+            .submit_order(&self.request, create_response_evidence)
+            .await
+        {
+            Ok((ack, evidence)) => (Ok(ack), evidence),
+            Err(e) => (Err(e), Vec::new()),
+        };
 
-        self.resolve(result);
+        self.resolve_outcome(result, Some(evidence));
     }
 
     pub(super) fn admit(&mut self, state: &mut PrivateState, hold: Decimal) -> anyhow::Result<()> {
@@ -140,26 +157,38 @@ impl Submission {
     }
 
     pub(super) fn resolve(&self, result: Result<CreateOrderResponse, KalshiHttpError>) -> bool {
+        self.resolve_outcome(result, None)
+    }
+
+    pub(super) fn resolve_outcome(
+        &self,
+        result: Result<CreateOrderResponse, KalshiHttpError>,
+        single_evidence: Option<Vec<CreateResponseEvidence>>,
+    ) -> bool {
         if result.as_ref().is_err_and(is_rate_limited) {
             self.reject(RATE_LIMITED_REASON, false);
             return true;
         }
 
-        self.apply_outcome(result)
+        self.apply_outcome(result, single_evidence)
     }
 
-    fn apply_outcome(&self, result: Result<CreateOrderResponse, KalshiHttpError>) -> bool {
+    fn apply_outcome(
+        &self,
+        result: Result<CreateOrderResponse, KalshiHttpError>,
+        single_evidence: Option<Vec<CreateResponseEvidence>>,
+    ) -> bool {
         let reason = result.as_ref().err().map(rejection_reason);
 
-        let (outcome, due_post_only) = match result {
+        let (outcome, due_post_only) = match &result {
             Ok(ack) => (
-                self.acknowledge(&ack)
+                self.acknowledge(ack)
                     .map_err(|e| CommandFailure::ambiguous(e.to_string())),
                 false,
             ),
             Err(e) => {
-                let due_post_only = post_only_rejection(&e);
-                (Err(classify_failure(&e)), due_post_only)
+                let due_post_only = post_only_rejection(e);
+                (Err(classify_failure(e)), due_post_only)
             }
         };
 
@@ -171,7 +200,39 @@ impl Submission {
                     self.reject(reason.as_deref().unwrap_or("Order rejected"), due_post_only);
                 }
                 CommandFailure::Ambiguous(reason) => {
-                    self.invalidate();
+                    if let Some(evidence) = single_evidence {
+                        let evidence = match result {
+                            Ok(ack) if evidence.is_empty() => vec![CreateResponseEvidence {
+                                client: match ack.client_order_id {
+                                    Field::Value(client) => Some(client),
+                                    Field::Missing | Field::Null => None,
+                                },
+                                venue: valid_create_venue_id(&ack.order_id).then_some(ack.order_id),
+                            }],
+                            Ok(_) => evidence,
+                            Err(e) => malformed_acknowledgment(&e),
+                        };
+                        let mut state = self
+                            .state
+                            .lock()
+                            .expect("private state lock is not poisoned");
+                        self.ready.store(false, Ordering::Release);
+
+                        if evidence.is_empty() {
+                            state.record_ambiguous_create(&self.order);
+                        } else {
+                            for ack in evidence {
+                                state.record_conflicting_create(
+                                    &self.order,
+                                    ack.client.as_deref(),
+                                    ack.venue.as_deref(),
+                                );
+                            }
+                        }
+                        state.invalidate_coverage();
+                    } else {
+                        self.invalidate();
+                    }
                     log::warn!("Kalshi submission requires recovery: {reason}");
                 }
             }
@@ -191,7 +252,7 @@ impl Submission {
         self.state
             .lock()
             .expect("private state lock is not poisoned")
-            .invalidate();
+            .invalidate_coverage();
     }
 
     pub(super) fn reject(&self, reason: &str, due_post_only: bool) {
@@ -234,7 +295,7 @@ impl Submission {
             ack.client_order_id == Field::Value(self.order.client_order_id().to_string()),
             "Kalshi acknowledgement client identity mismatch"
         );
-        let venue_id = VenueOrderId::new_checked(&ack.order_id)?;
+        check_valid_string_ascii(&ack.order_id, "value")?;
         anyhow::ensure!(
             ack.fill_count.0 >= Decimal::ZERO
                 && ack.remaining_count.0 >= Decimal::ZERO
@@ -251,6 +312,7 @@ impl Submission {
             .checked_mul(1_000_000)
             .context("Kalshi acknowledgement timestamp overflow")?;
         let ts_event = UnixNanos::from(nanos);
+        let venue_id = VenueOrderId::new(&ack.order_id);
 
         self.state
             .lock()
@@ -506,6 +568,152 @@ pub(super) fn classify_failure(error: &KalshiHttpError) -> CommandFailure {
     }
 }
 
+pub(super) struct CreateResponseEvidence {
+    client: Option<String>,
+    venue: Option<String>,
+}
+
+fn malformed_acknowledgment(error: &KalshiHttpError) -> Vec<CreateResponseEvidence> {
+    let evidence = match error {
+        KalshiHttpError::Decode {
+            status: 200..=299,
+            evidence,
+            ..
+        }
+        | KalshiHttpError::Response {
+            status: 200..=299,
+            evidence,
+            ..
+        } => evidence,
+        KalshiHttpError::AfterSend(source) => return malformed_acknowledgment(source),
+        _ => return Vec::new(),
+    };
+
+    create_response_evidence(evidence.body.expose_secret().as_bytes())
+}
+
+fn create_response_evidence(body: &[u8]) -> Vec<CreateResponseEvidence> {
+    let Ok(root) = serde_json::from_slice::<&RawValue>(body) else {
+        return Vec::new();
+    };
+
+    let mut evidence = Vec::new();
+    let mut affirmative_amount = false;
+    let mut pending = vec![root];
+
+    while let Some(value) = pending.pop() {
+        let raw = value.get();
+        let mut body = serde_json::Deserializer::from_str(raw);
+        let visitor = CreateResponseEvidenceVisitor {
+            evidence: &mut evidence,
+            affirmative_amount: &mut affirmative_amount,
+            pending: &mut pending,
+        };
+        let result = match raw.as_bytes().first() {
+            Some(b'{') => body.deserialize_map(visitor),
+            Some(b'[') => body.deserialize_seq(visitor),
+            _ => continue,
+        };
+
+        if result.is_err() {
+            return Vec::new();
+        }
+    }
+
+    if affirmative_amount {
+        evidence.push(CreateResponseEvidence {
+            client: None,
+            venue: None,
+        });
+    }
+    evidence
+}
+
+struct CreateResponseEvidenceVisitor<'a, 'de> {
+    evidence: &'a mut Vec<CreateResponseEvidence>,
+    affirmative_amount: &'a mut bool,
+    pending: &'a mut Vec<&'de RawValue>,
+}
+
+impl<'de> Visitor<'de> for CreateResponseEvidenceVisitor<'_, 'de> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a create-order response object or array")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Self::Value, A::Error> {
+        // Visit each member independently so later values cannot erase earlier evidence
+        while let Some((field, value)) = fields.next_entry::<String, &RawValue>()? {
+            if value.get().starts_with(['{', '[']) {
+                self.pending.push(value);
+                continue;
+            }
+
+            match field.as_str() {
+                "client_order_id" => {
+                    if let Ok(client) = serde_json::from_str::<String>(value.get()) {
+                        self.evidence.push(CreateResponseEvidence {
+                            client: Some(client),
+                            venue: None,
+                        });
+                    }
+                }
+                "order_id" => {
+                    if let Ok(venue) = serde_json::from_str::<String>(value.get())
+                        && valid_create_venue_id(&venue)
+                    {
+                        self.evidence.push(CreateResponseEvidence {
+                            client: None,
+                            venue: Some(venue),
+                        });
+                    }
+                }
+                "fill_count" | "remaining_count" | "average_fill_price" | "average_fee_paid" => {
+                    *self.affirmative_amount |= is_positive_create_amount(value.get());
+                }
+                _ => (),
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut elements: A) -> Result<Self::Value, A::Error> {
+        while let Some(value) = elements.next_element::<&RawValue>()? {
+            if value.get().starts_with(['{', '[']) {
+                self.pending.push(value);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn valid_create_venue_id(venue: &str) -> bool {
+    check_valid_string_ascii(venue, "venue_order_id").is_ok()
+}
+
+fn is_positive_create_amount(value: &str) -> bool {
+    if value.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        // A nonnegative JSON number is positive if its significand has a nonzero digit,
+        // even when the value cannot be represented by Decimal.
+        return value
+            .bytes()
+            .take_while(|digit| !matches!(digit, b'e' | b'E'))
+            .any(|digit| matches!(digit, b'1'..=b'9'));
+    }
+
+    let Ok(amount) = serde_json::from_str::<String>(value) else {
+        return false;
+    };
+    let is_digits =
+        |part: &str| !part.is_empty() && part.bytes().all(|digit| digit.is_ascii_digit());
+    let valid = match amount.split_once('.') {
+        Some((whole, fraction)) => is_digits(whole) && is_digits(fraction),
+        None => is_digits(&amount),
+    };
+    valid && amount.bytes().any(|digit| matches!(digit, b'1'..=b'9'))
+}
+
 fn venue_code(error: &KalshiHttpError) -> Option<(u16, &str)> {
     let KalshiHttpError::Venue { status, evidence } = error else {
         return None;
@@ -521,6 +729,7 @@ fn venue_code(error: &KalshiHttpError) -> Option<(u16, &str)> {
 // Recovery uses this reason to distinguish proven unsent submissions from venue rejections
 pub(super) const NOT_SENT_REASON: &str = "Order was not sent";
 pub(super) const RATE_LIMITED_REASON: &str = "rate limited (HTTP 429)";
+pub(super) const POST_ONLY_CROSS_REASON: &str = "Post-only order would cross";
 
 fn post_only_rejection(error: &KalshiHttpError) -> bool {
     let KalshiHttpError::Venue {
@@ -546,7 +755,7 @@ pub(super) fn post_only_error(error: &VenueError) -> bool {
 
 pub(super) fn rejection_reason(error: &KalshiHttpError) -> String {
     if post_only_rejection(error) {
-        return "Post-only order would cross".into();
+        return POST_ONLY_CROSS_REASON.into();
     }
 
     let Some((_, code)) = venue_code(error) else {
@@ -565,7 +774,7 @@ pub(super) fn rejection_code(code: &str) -> Option<&'static str> {
         "invalid_parameters" => "Invalid parameters",
         "invalid_order_size" => "Invalid order size",
         "invalid_order_price" => "Invalid order price",
-        "post_only_cross" => "Post-only order would cross",
+        "post_only_cross" => POST_ONLY_CROSS_REASON,
         "authentication_error" => "Authentication failed",
         _ => return None,
     })

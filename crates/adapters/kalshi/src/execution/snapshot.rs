@@ -193,12 +193,21 @@ fn retain_orders(
     Ok(retained_orders)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum RecoverySource<'a> {
+    Order(&'a Order),
+    Fill(&'a Fill),
+}
+
+type RecoveryObserver<'a> = Option<&'a (dyn Fn(RecoverySource<'_>) + Sync)>;
+
 pub(super) async fn collect_recovery_snapshot(
     http: &KalshiHttpClient,
     account: &AccountQuery,
     start: UnixNanos,
     tracked: &[InstrumentId],
     owned: &[OrderAny],
+    observe: RecoveryObserver<'_>,
     observe_recovery_fill: impl Fn(&Fill) -> Option<VenueOrderId>,
 ) -> Result<KalshiExecutionSnapshot, KalshiHttpError> {
     use nautilus_model::orders::Order as _;
@@ -212,15 +221,16 @@ pub(super) async fn collect_recovery_snapshot(
         ));
     }
 
-    let mut orders = collect_orders_window(http, account, None, Some(start), max_pages).await?;
+    let mut orders =
+        collect_orders_window(http, account, None, Some(start), max_pages, observe).await?;
 
-    let resting = collect_resting_orders(http, account, None, max_pages).await?;
+    let resting = collect_resting_orders_observed(http, account, None, max_pages, observe).await?;
 
     for order in resting.into_values() {
         merge(&mut orders, order.order_id.clone(), order)?;
     }
 
-    let mut fills = collect_fills(
+    let mut fills = collect_fills_observed(
         http,
         &FillsQuery {
             exchange_index: account.exchange_index,
@@ -231,6 +241,7 @@ pub(super) async fn collect_recovery_snapshot(
         get_atomic_clock_realtime().get_time_ns(),
         &cutoff,
         max_pages,
+        observe,
     )
     .await?;
 
@@ -243,6 +254,7 @@ pub(super) async fn collect_recovery_snapshot(
                 context.instrument_id().symbol.as_str(),
                 max_pages,
                 &mut orders,
+                observe,
             )
             .await?;
         }
@@ -257,17 +269,22 @@ pub(super) async fn collect_recovery_snapshot(
             &fill.ticker,
             max_pages,
             &mut orders,
+            observe,
         )
         .await?;
     }
 
+    let bound_orders = owned.iter().filter_map(|context| {
+        let venue = context.venue_order_id()?;
+        Some((context, orders.get(venue.as_str())?))
+    });
     recover_order_fills(
         http,
         account,
-        &orders,
-        owned,
+        bound_orders,
         &cutoff,
         &mut fills,
+        observe,
         observe_recovery_fill,
     )
     .await?;
@@ -304,6 +321,7 @@ async fn recover_order(
     ticker: &str,
     max_pages: u32,
     orders: &mut HashMap<String, Order>,
+    observe: RecoveryObserver<'_>,
 ) -> Result<(), KalshiHttpError> {
     if orders.contains_key(id) {
         return Ok(());
@@ -312,6 +330,9 @@ async fn recover_order(
     match http.get_order(id).await {
         Ok(response) => {
             validate_order_scope(&response.order, account, false)?;
+            if let Some(observe) = observe {
+                observe(RecoverySource::Order(&response.order));
+            }
             merge(orders, response.order.order_id.clone(), response.order)?;
         }
         Err(
@@ -319,9 +340,10 @@ async fn recover_order(
             | KalshiHttpError::Http { status: 404, .. }
             | KalshiHttpError::Venue { status: 404, .. },
         ) => {
-            for order in collect_orders(http, account, Some(ticker), max_pages)
-                .await?
-                .into_values()
+            for order in
+                collect_orders_window(http, account, Some(ticker), None, max_pages, observe)
+                    .await?
+                    .into_values()
             {
                 merge(orders, order.order_id.clone(), order)?;
             }
@@ -332,13 +354,13 @@ async fn recover_order(
     Ok(())
 }
 
-async fn recover_order_fills(
+async fn recover_order_fills<'a>(
     http: &KalshiHttpClient,
     account: &AccountQuery,
-    orders: &HashMap<String, Order>,
-    owned: &[OrderAny],
+    bound_orders: impl Iterator<Item = (&'a OrderAny, &'a Order)>,
     cutoff: &HistoricalCutoff,
     fills: &mut Vec<Fill>,
+    observe: RecoveryObserver<'_>,
     observe_recovery_fill: impl Fn(&Fill) -> Option<VenueOrderId>,
 ) -> Result<(), KalshiHttpError> {
     use nautilus_model::orders::Order as _;
@@ -347,15 +369,7 @@ async fn recover_order_fills(
         .map(|fill| (fill.fill_id.clone(), fill))
         .collect();
 
-    for context in owned {
-        let Some(id) = context.venue_order_id() else {
-            continue;
-        };
-
-        let Some(order) = orders.get(id.as_str()) else {
-            continue;
-        };
-
+    for (context, order) in bound_orders {
         if order.fill_count_fp.0 <= context.filled_qty().as_decimal() {
             continue;
         }
@@ -368,13 +382,14 @@ async fn recover_order_fills(
             ..Default::default()
         };
 
-        for fill in collect_fills(
+        for fill in collect_fills_observed(
             http,
             &query,
             Some(context.ts_init()),
             get_atomic_clock_realtime().get_time_ns(),
             cutoff,
             RECOVERY_MAX_PAGES,
+            observe,
         )
         .await?
         {
@@ -422,7 +437,7 @@ pub(super) async fn collect_orders(
     ticker: Option<&str>,
     max_pages: u32,
 ) -> Result<HashMap<String, Order>, KalshiHttpError> {
-    collect_orders_window(http, account, ticker, None, max_pages).await
+    collect_orders_window(http, account, ticker, None, max_pages, None).await
 }
 
 pub(super) async fn collect_resting_orders(
@@ -430,6 +445,16 @@ pub(super) async fn collect_resting_orders(
     account: &AccountQuery,
     ticker: Option<&str>,
     max_pages: u32,
+) -> Result<HashMap<String, Order>, KalshiHttpError> {
+    collect_resting_orders_observed(http, account, ticker, max_pages, None).await
+}
+
+async fn collect_resting_orders_observed(
+    http: &KalshiHttpClient,
+    account: &AccountQuery,
+    ticker: Option<&str>,
+    max_pages: u32,
+    observe: RecoveryObserver<'_>,
 ) -> Result<HashMap<String, Order>, KalshiHttpError> {
     collect_orders_live(
         http,
@@ -441,6 +466,7 @@ pub(super) async fn collect_resting_orders(
             ..Default::default()
         },
         max_pages,
+        observe,
     )
     .await
 }
@@ -451,6 +477,7 @@ async fn collect_orders_window(
     ticker: Option<&str>,
     start: Option<UnixNanos>,
     max_pages: u32,
+    observe: RecoveryObserver<'_>,
 ) -> Result<HashMap<String, Order>, KalshiHttpError> {
     let min_ts =
         start.map(|start| (start.as_u64() / NANOSECONDS_IN_SECOND).saturating_sub(1) as i64);
@@ -465,6 +492,7 @@ async fn collect_orders_window(
             ..Default::default()
         },
         max_pages,
+        observe,
     )
     .await?;
 
@@ -485,6 +513,13 @@ async fn collect_orders_window(
                 })
                 .await?;
 
+            if let Some(observe) = observe {
+                for order in &page.orders {
+                    if matches!(validate_order_scope(order, account, true), Ok(true)) {
+                        observe(RecoverySource::Order(order));
+                    }
+                }
+            }
             let empty = page.orders.is_empty();
             Ok((page.orders, page.cursor, empty))
         },
@@ -504,8 +539,13 @@ async fn collect_orders_live(
     http: &KalshiHttpClient,
     query: &OrdersQuery,
     max_pages: u32,
+    observe: RecoveryObserver<'_>,
 ) -> Result<HashMap<String, Order>, KalshiHttpError> {
     let mut orders = HashMap::new();
+    let account = AccountQuery {
+        subaccount: query.subaccount,
+        exchange_index: query.exchange_index,
+    };
     collect_pages(
         max_pages,
         &mut orders,
@@ -519,6 +559,13 @@ async fn collect_orders_live(
                 })
                 .await?;
 
+            if let Some(observe) = observe {
+                for order in &page.orders {
+                    if matches!(validate_order_scope(order, &account, false), Ok(true)) {
+                        observe(RecoverySource::Order(order));
+                    }
+                }
+            }
             let empty = page.orders.is_empty();
             Ok((page.orders, page.cursor, empty))
         },
@@ -526,14 +573,7 @@ async fn collect_orders_live(
     .await?;
 
     for order in orders.values() {
-        validate_order_scope(
-            order,
-            &AccountQuery {
-                subaccount: query.subaccount,
-                exchange_index: query.exchange_index,
-            },
-            false,
-        )?;
+        validate_order_scope(order, &account, false)?;
     }
 
     Ok(orders)
@@ -546,6 +586,27 @@ pub(super) async fn collect_fills(
     ts_init: UnixNanos,
     cutoff: &HistoricalCutoff,
     max_pages: u32,
+) -> Result<Vec<Fill>, KalshiHttpError> {
+    collect_fills_observed(
+        http,
+        query,
+        lookback_start,
+        ts_init,
+        cutoff,
+        max_pages,
+        None,
+    )
+    .await
+}
+
+async fn collect_fills_observed(
+    http: &KalshiHttpClient,
+    query: &FillsQuery,
+    lookback_start: Option<UnixNanos>,
+    ts_init: UnixNanos,
+    cutoff: &HistoricalCutoff,
+    max_pages: u32,
+    observe: RecoveryObserver<'_>,
 ) -> Result<Vec<Fill>, KalshiHttpError> {
     let account = AccountQuery {
         subaccount: query.subaccount,
@@ -581,6 +642,13 @@ pub(super) async fn collect_fills(
                 })
                 .await?;
 
+            if let Some(observe) = observe {
+                for fill in &page.fills {
+                    if matches!(validate_fill_scope(fill, &account, false), Ok(true)) {
+                        observe(RecoverySource::Fill(fill));
+                    }
+                }
+            }
             let empty = page.fills.is_empty();
             Ok((page.fills, page.cursor, empty))
         },
@@ -608,6 +676,13 @@ pub(super) async fn collect_fills(
                 })
                 .await?;
 
+            if let Some(observe) = observe {
+                for fill in &page.fills {
+                    if matches!(validate_fill_scope(fill, &account, true), Ok(true)) {
+                        observe(RecoverySource::Fill(fill));
+                    }
+                }
+            }
             let empty = page.fills.is_empty();
             Ok((page.fills, page.cursor, empty))
         },

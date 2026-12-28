@@ -143,6 +143,12 @@ impl SettlementBarrier {
         );
     }
 
+    pub(super) fn cross_conflicts(&self, client: ClientOrderId, venue: VenueOrderId) -> bool {
+        self.is_blocked()
+            || self.receipts.contains_key(&client)
+            || self.reports.values().any(|(_, id)| *id == venue)
+    }
+
     pub(super) fn recovery_start(&self, start: UnixNanos, prior: UnixNanos) -> UnixNanos {
         let start = if self.reports.is_empty() {
             start

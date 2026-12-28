@@ -905,7 +905,10 @@ managing an uncertain modification or cancellation again.
   reconnects, or after readiness returns for a reduce-only session change.
 - **Uncertain outcomes**: Timeouts, cancellation after transmission, malformed success responses,
   and other uncertain outcomes retain order identity, command context, and funds for recovery. They
-  do not create a rejection. Reconcile venue evidence before retrying.
+  do not create a rejection. Reconcile venue evidence before retrying. An uncertain submission can
+  be resolved by later definitive venue evidence. For single post-only limit orders, see the
+  private recovery rules for post-only crosses. A missing REST order or a 404 response alone never
+  establishes rejection.
 - **Unresolved commands**: An unresolved outcome has no automatic expiry or operator override.
   Expiry alone never releases an ambiguous hold. The outcome can block writes after an explicit
   reconnect and keep `is_connected()` false, preventing a `LiveNode` restart.
@@ -1071,10 +1074,22 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
   even when some notices still await coverage. Readiness returns only after a pass covers every
   notice. Conflicting order terms remain pending across retries until REST covers them.
 - **Post-only crosses**: When Create Order confirms a post-only cross, the adapter emits one
-  `OrderRejected` with `due_post_only=true` and releases the order's hold. The rejection covers a
-  matching `PostOnlyCrossCancel` notice even if it arrived first and REST omits the order. The
-  notice alone cannot reject the create. All other order, fill, and position evidence still
-  requires normal coverage.
+  `OrderRejected` with `due_post_only=true` and releases the order's reservation. A matching
+  `PostOnlyCrossCancel` notice is covered even if it arrived first and REST omits the order.
+
+  When the outcome of a single post-only limit submission is unknown, the adapter records the
+  notice and waits for a completed recovery pass. The notice must identify both the client order
+  and venue order, match the account scope and submitted terms, and show a canceled order with
+  nothing filled or remaining. The pass must begin its reads after the notice, remain on one
+  connection, complete all other recovery checks, and find no contradictory order, fill, identity
+  or unapplied report evidence. Recovery then emits one post-only rejection and releases the
+  reservation. Affirmative order or fill evidence observed during an earlier recovery pass can
+  prevent rejection even if that pass failed before the venue order could be linked to the
+  submission.
+
+  A pending Create Order request waits for its result. A definite result determines the outcome.
+  The notice alone cannot reject an order. If both the Create Order reply and the private notice
+  are lost, the order can remain `Submitted` with its reservation held indefinitely.
 - **Continuous order flow**: When a pass covers every notice received before it started its REST
   reads, it clears those notices and advances its history window. Later notices that still lack
   coverage wait for the next pass. The window stays bounded while a strategy submits and cancels
