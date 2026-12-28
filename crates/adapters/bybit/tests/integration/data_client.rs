@@ -2227,8 +2227,8 @@ async fn test_data_client_resubscribes_after_stop(#[case] rejected_after_stop: b
 
     let subscribe = |client: &mut BybitDataClient| {
         client.subscribe_book_deltas(book.clone()).unwrap();
-        client.subscribe_mark_prices(mark.clone()).unwrap();
         client.subscribe(liquidations.clone()).unwrap();
+        client.subscribe_mark_prices(mark.clone())
     };
 
     let topics = [
@@ -2244,7 +2244,7 @@ async fn test_data_client_resubscribes_after_stop(#[case] rejected_after_stop: b
     let fresh_socket = if rejected_after_stop {
         2
     } else {
-        subscribe(&mut client);
+        subscribe(&mut client).unwrap();
         wait_until_async(
             || async {
                 let mut observed = state.subscription_events.lock().await.clone();
@@ -2276,7 +2276,10 @@ async fn test_data_client_resubscribes_after_stop(#[case] rejected_after_stop: b
     assert!(client.is_disconnected());
 
     if rejected_after_stop {
-        subscribe(&mut client);
+        assert_eq!(
+            subscribe(&mut client).unwrap_err().to_string(),
+            "Bybit data command task admission is closed"
+        );
     }
 
     wait_for_socket_registrations(&state, &[]).await;

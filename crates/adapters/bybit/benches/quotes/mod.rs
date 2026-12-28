@@ -234,6 +234,7 @@ impl MarketDataStream {
             self.ws_client.bar_types_cache(),
             true,
             &self.client.last_quotes,
+            &self.client.funding_delivered,
             &mut self.funding_cache,
             Duration::ZERO,
             &self.tasks,
