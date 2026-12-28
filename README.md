@@ -241,8 +241,8 @@ which differ in their internal bit-width and maximum decimal precision.
 > By default, the official Python wheels ship in high-precision (128-bit) mode on all supported platforms.
 >
 > For pure Rust crates, high-precision works on all platforms (including Windows) since Rust handles
-> `i128`/`u128` via software emulation. The default is standard-precision unless you explicitly enable
-> the `high-precision` feature flag.
+> `i128`/`u128` via software emulation. The `nautilus-model` crate defaults to standard precision.
+> Most adapter crates enable `high-precision` by default.
 
 See the [Installation Guide](https://nautilustrader.io/docs/latest/getting_started/installation) for further details.
 
@@ -310,16 +310,18 @@ versioning. As on PyPI, the latest stable release is still on the 1.x line, whos
 from these v2 docs. This index also hosts development wheels, so `--pre` allows those versions too.
 To install a specific 2.x release candidate, pin its version (`nautilus_trader==2.0.0rcN`).
 
-To install the latest stable release:
+To install the latest stable 1.x release:
 
 ```bash
-pip install -U nautilus_trader --index-url=https://packages.nautechsystems.io/simple
+pip install -U --only-binary nautilus_trader "nautilus_trader<2" --extra-index-url=https://packages.nautechsystems.io/simple
 ```
 
-> [!TIP]
+> [!NOTE]
 >
-> Use `--extra-index-url` instead of `--index-url` to search both PyPI and the Nautech Systems package index.
-> Pip selects the best matching version across both indexes without giving either index priority.
+> The 1.x wheels need dependencies that only PyPI hosts. Use `--extra-index-url`, not `--index-url`, to
+> search both PyPI and the Nautech Systems package index. Pip selects the best matching version across
+> both indexes without giving either index priority. `--only-binary` prevents a source build when a newer
+> release has no wheel for your platform.
 
 #### Development wheels
 
@@ -346,13 +348,15 @@ while adhering to [PEP-440](https://peps.python.org/pep-0440/) versioning standa
 
 #### Installation commands
 
-By default, pip will install the latest stable release. Adding the `--pre` flag ensures that pre-release versions, including development wheels, are considered.
-
-To install the latest available pre-release (including development wheels):
+To install a development wheel, replace `<version>` with its complete version from the
+[available versions](#available-versions):
 
 ```bash
-pip install -U nautilus_trader --pre --index-url=https://packages.nautechsystems.io/simple
+pip install -U "nautilus_trader==<version>" --index-url=https://packages.nautechsystems.io/simple
 ```
+
+The `--pre` flag alone installs the highest compatible version. That version can be a release candidate,
+because `2.0.0rcN` sorts above `2.0.0aYYYYMMDD` and `2.0.0.devYYYYMMDD+run`.
 
 #### Available versions
 
@@ -366,7 +370,8 @@ curl -s https://packages.nautechsystems.io/simple/nautilus-trader/index.html | s
 
 > [!IMPORTANT]
 >
-> On Linux, confirm your glibc version with `ldd --version` and ensure it reports **2.35** or newer before installing binary wheels.
+> On Linux, check your glibc version with `ldd --version` before installing binary wheels. The 2.x wheels
+> need glibc **2.34** or newer, and stable wheels from 1.209.0 need **2.35** or newer.
 
 #### Branch updates
 
@@ -401,7 +406,7 @@ For step-by-step verification commands, see [Verifying releases](SECURITY.md#ver
 
 ### From source
 
-It's possible to install from source using pip if you first install the build dependencies as specified in the `pyproject.toml`.
+It's possible to install from source using pip if you first install the build dependencies as specified in `python/pyproject.toml`.
 
 1. Install [rustup](https://rustup.rs/) (the Rust toolchain installer):
    - Linux and macOS:
@@ -540,7 +545,7 @@ A `Makefile` is provided to automate most installation and build tasks for devel
 - `make pre-commit`: Runs the pre-commit checks over all files.
 - `make ruff`: Runs Ruff over all files using `python/pyproject.toml` (with autofix).
 - `make pytest`: Runs all tests with `pytest`.
-- `make cargo-ci-benches`: Builds the Rust benchmarks used by CI.
+- `make cargo-ci-benches`: Runs the Rust benchmarks used by CI.
 - `make cargo-codspeed-build`: Builds the Rust benchmark subset used for CodSpeed comparisons.
 
 > [!TIP]
@@ -566,10 +571,10 @@ Docker containers are built with the following variant tags:
 
 - `nautilus_trader:latest` has the latest release version installed.
 - `nautilus_trader:nightly` has the head of the `nightly` branch installed.
-- `jupyterlab:latest` has the latest release version installed along with `jupyterlab` and an
-  example backtest notebook with accompanying data.
-- `jupyterlab:nightly` has the head of the `nightly` branch installed along with `jupyterlab` and an
-  example backtest notebook with accompanying data.
+- `jupyterlab:latest` has the latest release version installed along with `jupyterlab`, the tutorials,
+  and example EUR/USD catalog data.
+- `jupyterlab:nightly` has the head of the `nightly` branch installed along with `jupyterlab`, the
+  tutorials, and example EUR/USD catalog data.
 
 You can pull the container images as follows:
 
@@ -577,11 +582,11 @@ You can pull the container images as follows:
 docker pull ghcr.io/nautechsystems/<image_variant_tag> --platform linux/amd64
 ```
 
-You can launch the backtest example container by running:
+You can launch the JupyterLab container by running:
 
 ```bash
 docker pull ghcr.io/nautechsystems/jupyterlab:nightly --platform linux/amd64
-docker run -p 8888:8888 ghcr.io/nautechsystems/jupyterlab:nightly
+docker run -p 127.0.0.1:8888:8888 ghcr.io/nautechsystems/jupyterlab:nightly
 ```
 
 Then open your browser at the following address:
@@ -592,8 +597,8 @@ http://127.0.0.1:8888/lab
 
 > [!WARNING]
 >
-> Examples use `log_level="ERROR"` because Nautilus logging exceeds Jupyter's stdout rate limit,
-> causing notebooks to hang at lower log levels.
+> Several tutorials use `LoggerConfig(stdout_level=LogLevel.ERROR)` because Nautilus logging exceeds Jupyter's
+> stdout rate limit, causing notebooks to hang at lower log levels.
 
 ## Development
 

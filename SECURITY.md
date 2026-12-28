@@ -59,6 +59,9 @@ We only support the latest version of NautilusTrader. If you are using an older
 version, it is possible that vulnerabilities may have been fixed in a later
 release.
 
+As an exception, the legacy v1 line on `develop_v1` receives critical security backports for
+approximately three months after the v2 cutover. See the [migration guide](MIGRATION_V2.md).
+
 ## Bug Bounty Program
 
 At this time, we do not have a formal bug bounty program. We
@@ -261,6 +264,9 @@ gh attestation verify nautilus_trader-*.tar.gz \
   --cert-identity-regex "$IDENTITY" \
   --cert-oidc-issuer "$ISSUER"
 ```
+
+To verify a `develop` development wheel, add `develop` to the branch group in `IDENTITY`:
+`(master|nightly|develop)`.
 
 If a release finishes publication using retained build artifacts, its release notes include an additional
 verification command with `--predicate-type` for the publication recovery attestation. Use that command

@@ -53,18 +53,23 @@ registration path (importable controller configs) is Python-only.
 
 | Adapter             | Rust | Python |
 | ------------------- | ---- | ------ |
+| Aperiodic           | ✓    | ✓      |
 | Architect AX        | ✓    | ✓      |
 | Betfair             | ✓    | ✓      |
 | Binance             | ✓    | ✓      |
 | Blockchain          | ✓    | ✓      |
 | Bybit               | ✓    | ✓      |
+| CoinAPI             | ✓    | ✓      |
 | Coinbase            | ✓    | ✓      |
 | Databento           | ✓    | ✓      |
 | Deribit             | ✓    | ✓      |
 | Derive              | ✓    | ✓      |
 | dYdX                | ✓    | ✓      |
+| FinFeed             | ✓    | ✓      |
+| GridNews            | ✓    | ✓      |
 | Hyperliquid         | ✓    | ✓      |
 | Interactive Brokers | ✓    | ✓      |
+| Kalshi              | ✓    | ✓      |
 | Kraken              | ✓    | ✓      |
 | Lighter             | ✓    | ✓      |
 | OKX                 | ✓    | ✓      |

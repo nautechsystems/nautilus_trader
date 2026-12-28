@@ -171,7 +171,8 @@ to read current version numbers exists, do not copy them into docs, runner image
 | `tools.toml`                              | NautilusTrader-specific tools without a native manifest. |
 
 The shared catalog includes uv, `prek`, `pip-audit`, `osv-scanner`, and common Cargo
-tools. The local catalog retains the docs.rs nightly, Miri toolchain, and `pypi-attestations` pins.
+tools. The local catalog retains the docs.rs nightly, Miri toolchain, `pypi-attestations`,
+`socket-cli`, and `tokei` pins.
 
 The Makefile reads these via `scripts/cargo-tool-version.sh`, `scripts/tool-version.sh`, and
 `scripts/uv-version.sh`, so bumping a version in the source file is the only required version

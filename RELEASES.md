@@ -269,7 +269,7 @@ Released on 26th December 2026 (UTC).
 - Fixed queued simulated orders missing same-tick fills after an earlier order is canceled mid-match
 - Fixed simulated order amendments keeping queue positions from the old price (#5929), thanks @ngarid
 - Fixed basis-point trailing stops on the wrong side of the market at negative prices (#6015), thanks @ngarid
-- Fixed premature order closure and false overfills when fills arrive before amendment acknowledgements
+- Fixed orders closing early when fills arrive before amendment acknowledgements, thanks for reporting @oxarbitrage
 - Fixed `DeltaNeutralVol` strike selection, option entry pricing, and inverse hedge sizing
 - Fixed Aperiodic history requests retrying when the rate limit outlasts the request deadline
 - Fixed Binance Futures algo order rejections dropping the venue reason
