@@ -30,6 +30,7 @@ use std::{
     time::Duration,
 };
 
+use ahash::AHashMap;
 use axum::{
     Router,
     extract::{
@@ -45,7 +46,10 @@ use nautilus_common::testing::wait_until_async;
 use nautilus_core::UnixNanos;
 use nautilus_lighter::{
     common::{
-        consts::{LIGHTER_ERROR_CODE_ALREADY_SUBSCRIBED, LIGHTER_ERROR_CODE_WS_SUBSCRIBE_FAILED},
+        consts::{
+            LIGHTER_ERROR_CODE_ALREADY_SUBSCRIBED, LIGHTER_ERROR_CODE_WS_SUBSCRIBE_FAILED,
+            SUBSCRIBE_RETRY_MAX,
+        },
         enums::{LighterCandleResolution, LighterEnvironment, LighterProductType, LighterTxType},
         symbol::MarketRegistry,
     },
@@ -147,6 +151,7 @@ struct TestServerState {
     reject_upgrade: Arc<AtomicBool>,
     subscribes: Arc<tokio::sync::Mutex<Vec<Value>>>,
     unsubscribes: Arc<tokio::sync::Mutex<Vec<Value>>>,
+    unsubscribe_answers: Arc<tokio::sync::Mutex<AHashMap<String, Vec<Value>>>>,
     send_txs: Arc<tokio::sync::Mutex<Vec<Value>>>,
     push_after_subscribe: Arc<tokio::sync::Mutex<Vec<String>>>,
     drop_after_next_subscribe: Arc<AtomicBool>,
@@ -293,14 +298,17 @@ async fn handle_socket(socket: WebSocket, state: Arc<TestServerState>) {
                             .and_then(Value::as_str)
                             .map_or_default(|s| s.replace('/', ":"));
 
-                        let ack = json!({"type":"unsubscribed", "channel": channel});
-
-                        if sink
-                            .send(Message::Text(ack.to_string().into()))
+                        let answers = state
+                            .unsubscribe_answers
+                            .lock()
                             .await
-                            .is_err()
-                        {
-                            break;
+                            .remove(&channel)
+                            .unwrap_or_else(|| {
+                                vec![json!({"type":"unsubscribed", "channel": channel})]
+                            });
+
+                        for answer in answers {
+                            let _ = sink.send(Message::Text(answer.to_string().into())).await;
                         }
                     }
                     "jsonapi/sendtx" => {
@@ -1164,8 +1172,20 @@ async fn book_subscribe_failure_preserves_distinct_waiting_subscriber() {
     harness.client.disconnect().await.unwrap();
 }
 
+#[rstest]
+#[case::limit(
+    json!({"error": {"code": 23001, "message": "Too Many Subscriptions!"}}),
+    "code 23001: too many subscriptions"
+)]
+#[case::invalid_channel(
+    json!({"error": {"code": 30005, "message": "Invalid Channel:  (marketId)"}}),
+    "code 30005: invalid channel"
+)]
 #[tokio::test]
-async fn subscription_limit_fails_rejected_subscriber_and_frees_its_slot() {
+async fn unnamed_rejection_fails_rejected_subscriber_and_frees_its_slot(
+    #[case] rejection: Value,
+    #[case] reason: &str,
+) {
     let state = Arc::new(TestServerState::default());
     state.nonbook_acks_silent.store(2, Ordering::SeqCst);
     let addr = start_ws_server(state.clone()).await;
@@ -1177,9 +1197,7 @@ async fn subscription_limit_fails_rejected_subscriber_and_frees_its_slot() {
 
     let accepted = tokio::spawn(async move { accepted_client.subscribe_trades(accepted_id).await });
     await_subscribe_count(&state, 1).await;
-    state
-        .enqueue_push(json!({"error": {"code": 23001, "message": "Too Many Subscriptions!"}}))
-        .await;
+    state.enqueue_push(rejection).await;
     state
         .enqueue_push(json!({"type": "subscribed", "channel": "trade:0"}))
         .await;
@@ -1204,15 +1222,294 @@ async fn subscription_limit_fails_rejected_subscriber_and_frees_its_slot() {
 
     assert_eq!(
         error.to_string(),
-        "client error: subscription trade:1 failed after 1 attempts: venue rejected the \
-         WebSocket subscribe with code 23001: too many subscriptions"
+        format!(
+            "client error: subscription trade:1 failed after 1 attempts: venue rejected the \
+             WebSocket subscribe with {reason}"
+        )
     );
     assert_eq!(state.subscribes().await.len(), 4);
     harness.client.disconnect().await.unwrap();
 }
 
+#[tokio::test]
+async fn invalid_channel_after_unsubscribe_sends_slow_subscribe_again() {
+    let state = Arc::new(TestServerState::default());
+    state.nonbook_acks_silent.store(2, Ordering::SeqCst);
+    state.unsubscribe_answers.lock().await.insert(
+        "trade:1".to_string(),
+        vec![
+            json!({"error": {"code": 30005, "message": "Invalid Channel:  (marketId)"}}),
+            json!({"error": {"code": 30002, "message": "Not Subscribed to : trade:1"}}),
+        ],
+    );
+    let addr = start_ws_server(state.clone()).await;
+    let mut harness = ClientHarness::build(addr).await;
+    let slow_id = harness.instrument(PERP_MARKET_INDEX);
+    let invalid_id = harness.instrument(SECOND_MARKET_INDEX);
+    let slow_client = harness.client.clone();
+    let invalid_client = harness.client.clone();
+
+    let slow = tokio::spawn(async move { slow_client.subscribe_trades(slow_id).await });
+    await_subscribe_count(&state, 1).await;
+
+    let invalid = tokio::spawn(async move { invalid_client.subscribe_trades(invalid_id).await });
+    await_subscribe_count(&state, 2).await;
+    harness.client.unsubscribe_trades(invalid_id).await.unwrap();
+
+    let error = tokio::time::timeout(Duration::from_secs(10), invalid)
+        .await
+        .expect("unsubscribed subscription must answer")
+        .unwrap()
+        .unwrap_err();
+
+    tokio::time::timeout(Duration::from_secs(10), slow)
+        .await
+        .expect("slow subscription must acknowledge")
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(
+        error.to_string(),
+        "client error: subscription cancelled before venue acknowledgement: trade:1"
+    );
+    let channels: Vec<_> = state
+        .subscribes()
+        .await
+        .into_iter()
+        .map(|frame| frame["channel"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(channels, ["trade/0", "trade/1", "trade/0"]);
+    harness.client.disconnect().await.unwrap();
+}
+
+// Each entry lists the answers sent for one unsubscribe: 30005 or 30002 with a refused market
+#[rstest]
+#[case::paired(|i, _| vec![(30005, i), (30002, i)])]
+#[case::grouped(|i, count| {
+    let rejections = if i == 0 { count } else { 0 };
+    (0..rejections).map(|j| (30005, j)).chain([(30002, i)]).collect()
+})]
+#[case::overlapping(|i, count| {
+    let mut answers = vec![(30005, i)];
+    answers.extend((i > 0).then(|| (30002, i - 1)));
+    answers.extend((i + 1 == count).then_some((30002, i)));
+    answers
+})]
+#[tokio::test]
+async fn canceled_invalid_channels_do_not_fail_slow_valid_subscribes(
+    #[case] answers: fn(i64, i64) -> Vec<(u64, i64)>,
+) {
+    const REFUSED: i64 = 12;
+
+    let state = Arc::new(TestServerState::default());
+    state
+        .nonbook_acks_silent
+        .store(1 + usize::try_from(REFUSED).unwrap(), Ordering::SeqCst);
+    state.book_ack_mode.store(1, Ordering::SeqCst);
+
+    for i in 0..REFUSED {
+        let frames = answers(i, REFUSED)
+            .into_iter()
+            .map(|(code, market)| {
+                let message = if code == 30005 {
+                    "Invalid Channel:  (marketId)".to_string()
+                } else {
+                    format!("Not Subscribed to : market_stats:{}", 100 + market)
+                };
+
+                json!({"error": {"code": code, "message": message}})
+            })
+            .collect();
+
+        state
+            .unsubscribe_answers
+            .lock()
+            .await
+            .insert(format!("market_stats:{}", 100 + i), frames);
+    }
+
+    let addr = start_ws_server(state.clone()).await;
+    let mut harness = ClientHarness::build(addr).await;
+    let id = harness.instrument(PERP_MARKET_INDEX);
+    let quotes_client = harness.client.clone();
+    let book_client = harness.client.clone();
+
+    let quotes = tokio::spawn(async move { quotes_client.subscribe_quotes(id).await });
+
+    let book = tokio::spawn(async move { book_client.subscribe_book(id).await });
+    let mut refused = Vec::new();
+
+    for i in 0..REFUSED {
+        let client = harness.client.clone();
+
+        refused.push(tokio::spawn(async move {
+            let selection = LighterMarketSelection::Market(100 + i);
+            client.subscribe_market_stats(selection).await
+        }));
+    }
+
+    await_subscribe_count(&state, usize::try_from(REFUSED).unwrap() + 2).await;
+
+    // The mock pushes one frame per subscribe, so the replacement book finds a snapshot
+    for _ in 0..3 {
+        state
+            .enqueue_push(load_json("ws_order_book_subscribed.json"))
+            .await;
+    }
+
+    state.book_ack_mode.store(0, Ordering::SeqCst);
+
+    for i in 0..REFUSED {
+        let selection = LighterMarketSelection::Market(100 + i);
+        harness
+            .client
+            .unsubscribe_market_stats(selection)
+            .await
+            .unwrap();
+    }
+
+    for subscription in refused {
+        let error = subscription.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("cancelled"), "{error}");
+    }
+
+    for subscription in [quotes, book] {
+        tokio::time::timeout(Duration::from_secs(30), subscription)
+            .await
+            .expect("valid subscription must acknowledge")
+            .unwrap()
+            .unwrap();
+    }
+
+    let event = next_event_within(&mut harness.client, Duration::from_secs(10))
+        .await
+        .expect("book snapshot");
+    let subscribes = state.subscribes().await;
+    let sent = |channel: &str| {
+        subscribes
+            .iter()
+            .filter(|frame| frame["channel"] == channel)
+            .count()
+    };
+
+    assert!(matches!(event, NautilusWsMessage::Deltas(_)), "{event:?}");
+
+    // The first send plus the retries, which must stay below the retry limit
+    let expected = 2..=usize::from(SUBSCRIBE_RETRY_MAX);
+    assert!(expected.contains(&sent("ticker/0")), "{}", sent("ticker/0"));
+    assert!(
+        expected.contains(&sent("order_book/0")),
+        "{}",
+        sent("order_book/0")
+    );
+    harness.client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::rate_limit(30009)]
+#[case::inflight_limit(30010)]
+#[tokio::test]
+async fn resubscribe_completes_after_rejected_unsubscribe(#[case] code: u64) {
+    let state = Arc::new(TestServerState::default());
+    state.nonbook_acks_silent.store(2, Ordering::SeqCst);
+    state.unsubscribe_answers.lock().await.insert(
+        "trade:1".to_string(),
+        vec![json!({"error": {"code": code}})],
+    );
+    let addr = start_ws_server(state.clone()).await;
+    let mut harness = ClientHarness::build(addr).await;
+    let other_id = harness.instrument(PERP_MARKET_INDEX);
+    let id = harness.instrument(SECOND_MARKET_INDEX);
+    let canceled_client = harness.client.clone();
+    let client = harness.client.clone();
+
+    let canceled = tokio::spawn(async move { canceled_client.subscribe_trades(id).await });
+    await_subscribe_count(&state, 1).await;
+    harness.client.unsubscribe_trades(id).await.unwrap();
+    canceled.await.unwrap().unwrap_err();
+    wait_until_async(
+        || async { state.unsubscribes().await.len() == 1 },
+        Duration::from_secs(10),
+    )
+    .await;
+
+    // The late answer to the first pair arrives while the new subscribe is in flight
+    state
+        .enqueue_push(json!({"error": {"code": 30002, "message": "Not Subscribed to : trade:1"}}))
+        .await;
+
+    let resubscribed = tokio::spawn(async move { client.subscribe_trades(id).await });
+    await_subscribe_count(&state, 2).await;
+
+    // The mock pushes one frame per subscribe, so this one releases the delayed acknowledgement
+    state
+        .enqueue_push(json!({"type": "subscribed", "channel": "trade:1"}))
+        .await;
+    harness.client.subscribe_trades(other_id).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(10), resubscribed)
+        .await
+        .expect("new subscription must acknowledge")
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.subscribes().await.len(), 3);
+    harness.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn invalid_channels_beyond_inflight_limit_all_fail() {
+    const REQUESTS: usize = 40;
+
+    let state = Arc::new(TestServerState::default());
+    state.nonbook_acks_silent.store(REQUESTS, Ordering::SeqCst);
+
+    for _ in 0..REQUESTS {
+        state
+            .enqueue_push(
+                json!({"error": {"code": 30005, "message": "Invalid Channel:  (marketId)"}}),
+            )
+            .await;
+    }
+
+    let addr = start_ws_server(state.clone()).await;
+    let mut harness = ClientHarness::build(addr).await;
+    let mut subscriptions = Vec::new();
+
+    for market_index in 100..100 + i64::try_from(REQUESTS).unwrap() {
+        let client = harness.client.clone();
+
+        subscriptions.push(tokio::spawn(async move {
+            let selection = LighterMarketSelection::Market(market_index);
+            (market_index, client.subscribe_market_stats(selection).await)
+        }));
+    }
+
+    for subscription in subscriptions {
+        let (market_index, result) = tokio::time::timeout(Duration::from_secs(30), subscription)
+            .await
+            .expect("rejected subscription must answer")
+            .unwrap();
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!(
+                "client error: subscription market_stats:{market_index} failed after 1 attempts: \
+                 venue rejected the WebSocket subscribe with code 30005: invalid channel"
+            )
+        );
+    }
+
+    let id = harness.instrument(PERP_MARKET_INDEX);
+    harness.client.subscribe_trades(id).await.unwrap();
+
+    assert_eq!(state.subscribes().await.len(), REQUESTS + 1);
+    assert_eq!(harness.client.subscription_count(), 1);
+    harness.client.disconnect().await.unwrap();
+}
+
 #[rstest]
 #[case::limit_rejects_deltas(json!({"error": {"code": 23001}}), "23001", false)]
+#[case::invalid_channel_rejects_deltas(json!({"error": {"code": 30005}}), "30005", false)]
 #[case::venue_rejects_depth(
     json!({"type": "error", "code": 30012, "channel": "order_book:0"}),
     "30012",

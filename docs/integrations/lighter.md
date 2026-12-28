@@ -787,9 +787,9 @@ Deltas and depth share a recovery episode for each market:
 Recovery never ends in a failed state. Rejected replacements and subscriptions replayed after reconnect keep
 retrying at the growing interval. A late snapshot still restores the book.
 
-A venue rejection attributed to the book (`30012` or `23001`) fails a waiting initial subscribe call, even
-during recovery. The adapter keeps subscribing only if another consumer remains. Later subscriptions start
-afresh, and other markets recover independently.
+A venue rejection attributed to the book (`30012`, `23001`, or `30005`) fails a waiting initial
+subscribe call, even during recovery. The adapter keeps subscribing only if another consumer remains. Later
+subscriptions start afresh, and other markets recover independently.
 
 See [Order book recovery ownership](../developer_guide/adapters.md#order-book-recovery-ownership)
 for the shared recovery machinery and adapter responsibilities.
@@ -2026,12 +2026,20 @@ the next reconnect.
 - **Subscription-limit rejection (`23001`)**: Fails the rejected subscribe calls, and the data client logs each
   error. Accepted subscriptions keep running. Unsubscribe from other channels before subscribing again, or
   split the markets across clients within the limits for your IP.
-- **Rejection attribution**: Lighter does not name the channel in a `23001` rejection. If one arrives after its
-  subscribe was retried, canceled, or timed out, the adapter can fail a different pending subscribe.
-  Subscribe to that channel again.
-- **Disabled snapshot deadline**: With `book_snapshot_timeout_secs = 0`, a book subscribe that Lighter never
-  answers can leave a subscribe rejected with `23001` waiting until you unsubscribe the book or the connection
-  resets.
+- **Invalid-channel rejection (`30005`)**: Fails subscribe calls for channels that Lighter does not serve, such
+  as those of a delisted market, and the data client logs each error. Accepted subscriptions keep running.
+  Lighter still accepts subscriptions for some inactive markets, so the outcome depends on its answer and not
+  on the market status.
+- **Rejection attribution**: Lighter does not name the channel in a `23001` or `30005` rejection. The adapter
+  waits for the answers to the other subscribes in flight before it fails the rejected one. If both codes
+  arrive during that wait, the error can name both. If a rejection arrives after its subscribe was retried,
+  canceled, or timed out, the adapter can fail a different pending subscribe with that code, even when its
+  channel is valid. Subscribe to that channel again. The adapter retries pending subscribes itself when Lighter
+  reports a rate limit, or when a canceled subscribe leaves it unclear which one was rejected.
+- **Unanswered subscribes**: A subscribe that Lighter never answers can leave a subscribe rejected with `23001`
+  or `30005` waiting until the connection resets. For books, that wait applies only with
+  `book_snapshot_timeout_secs = 0`. If Lighter accepted the unanswered subscribe, unsubscribing from its
+  channel also ends the wait.
 
 ### Historical request limits
 
