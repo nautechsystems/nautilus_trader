@@ -37,6 +37,7 @@ use futures_util::{
 use nautilus_common::{
     cache::Cache,
     clients::{ExecutionClient, ExecutionReportTask},
+    config::check_non_empty_field,
     live::runner::get_exec_event_sender,
     messages::execution::{
         BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder, GenerateFillReports,
@@ -159,14 +160,17 @@ impl BybitExecutionClient {
         config.validate()?;
 
         let (key_var, secret_var) = credential_env_vars(config.environment);
-        let api_key = get_or_env_var(
+        let api_key = SecretString::from(get_or_env_var(
             config.api_key.clone().map(SecretString::into_inner),
             key_var,
-        )?;
-        let api_secret = get_or_env_var(
+        )?);
+        check_non_empty_field(key_var, api_key.expose_secret())?;
+        let api_secret = SecretString::from(get_or_env_var(
             config.api_secret.clone().map(SecretString::into_inner),
             secret_var,
-        )?;
+        )?);
+        check_non_empty_field(secret_var, api_secret.expose_secret())?;
+        let (api_key, api_secret) = (api_key.into_inner(), api_secret.into_inner());
         let proxy_url = config
             .proxy_url
             .as_ref()

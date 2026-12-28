@@ -656,16 +656,12 @@ impl BybitRawHttpClient {
         recv_window_ms: u64,
         proxy_url: Option<String>,
     ) -> Result<Self, BybitHttpError> {
-        let retry_config = RetryConfig {
+        let retry_config = http_retry_config(
+            timeout_secs,
             max_retries,
-            initial_delay_ms: retry_delay_ms,
-            max_delay_ms: retry_delay_max_ms,
-            backoff_factor: 2.0,
-            jitter_ms: 1000,
-            operation_timeout_ms: Some(60_000),
-            immediate_first: false,
-            max_elapsed_ms: Some(180_000),
-        };
+            retry_delay_ms,
+            retry_delay_max_ms,
+        );
 
         let base_url =
             base_url.unwrap_or_else(|| bybit_http_base_url(BybitEnvironment::Mainnet).to_string());
@@ -709,16 +705,12 @@ impl BybitRawHttpClient {
         recv_window_ms: u64,
         proxy_url: Option<String>,
     ) -> Result<Self, BybitHttpError> {
-        let retry_config = RetryConfig {
+        let retry_config = http_retry_config(
+            timeout_secs,
             max_retries,
-            initial_delay_ms: retry_delay_ms,
-            max_delay_ms: retry_delay_max_ms,
-            backoff_factor: 2.0,
-            jitter_ms: 1000,
-            operation_timeout_ms: Some(60_000),
-            immediate_first: false,
-            max_elapsed_ms: Some(180_000),
-        };
+            retry_delay_ms,
+            retry_delay_max_ms,
+        );
 
         let base_url =
             base_url.unwrap_or_else(|| bybit_http_base_url(BybitEnvironment::Mainnet).to_string());
@@ -1144,24 +1136,27 @@ impl BybitRawHttpClient {
         };
 
         let token = self.cancellation_token();
-        self.retry_manager(&endpoint)
+        let retry_config = self.endpoint_retry_config(&endpoint);
+        RetryManager::new(retry_config)
             .invocation(endpoint.as_str(), operation, should_retry, create_error)
             .cancellation_token(&token)
             .execute()
             .await
     }
 
-    fn retry_manager(&self, endpoint: &str) -> RetryManager<BybitHttpError> {
+    fn endpoint_retry_config(&self, endpoint: &str) -> RetryConfig {
         let mut retry_config = self.retry_config.clone();
 
         if endpoint == BYBIT_WITHDRAWAL_RECORDS_ENDPOINT {
             // A full quota wait can consume the standard attempt timeout
-            retry_config.operation_timeout_ms = retry_config
+            let timeout_ms = retry_config
                 .operation_timeout_ms
-                .map(|timeout| timeout + BYBIT_WITHDRAWAL_RECORDS_WINDOW_MS);
+                .map(|timeout| timeout.saturating_add(BYBIT_WITHDRAWAL_RECORDS_WINDOW_MS));
+            retry_config.operation_timeout_ms = timeout_ms;
+            retry_config.max_elapsed_ms = retry_config.max_elapsed_ms.max(timeout_ms);
         }
 
-        RetryManager::new(retry_config)
+        retry_config
     }
 
     fn http_status_error(&self, endpoint: &str, status: u16, body: &[u8]) -> BybitHttpError {
@@ -6297,6 +6292,27 @@ pub(crate) fn finish_bars(mut bars: Vec<Bar>, limit: Option<u32>) -> Vec<Bar> {
     bars
 }
 
+fn http_retry_config(
+    timeout_secs: u64,
+    max_retries: u32,
+    retry_delay_ms: u64,
+    retry_delay_max_ms: u64,
+) -> RetryConfig {
+    // The HTTP client applies a shorter timeout from the send, which leaves room here for a quota wait
+    let operation_timeout_ms = timeout_secs.saturating_mul(1_000).max(60_000);
+
+    RetryConfig {
+        max_retries,
+        initial_delay_ms: retry_delay_ms,
+        max_delay_ms: retry_delay_max_ms,
+        backoff_factor: 2.0,
+        jitter_ms: 1000,
+        operation_timeout_ms: Some(operation_timeout_ms),
+        immediate_first: false,
+        max_elapsed_ms: Some(operation_timeout_ms.max(180_000)),
+    }
+}
+
 fn collect_kline_page(
     page: MarketRows<BybitKline>,
     mode: CollectionMode<'_>,
@@ -6518,6 +6534,62 @@ mod tests {
 
     use super::*;
     use crate::common::testing::{eth_option_definition, eth_option_instrument, load_test_json};
+
+    #[rstest]
+    #[case::short(10, 60_000, 180_000, 120_000, 180_000)]
+    #[case::default(60, 60_000, 180_000, 120_000, 180_000)]
+    #[case::long(150, 150_000, 180_000, 210_000, 210_000)]
+    #[case::beyond_retry_limit(200, 200_000, 200_000, 260_000, 260_000)]
+    fn test_retry_budgets_cover_configured_timeout(
+        #[values(false, true)] signed: bool,
+        #[case] timeout_secs: u64,
+        #[case] attempt_ms: u64,
+        #[case] elapsed_ms: u64,
+        #[case] withdrawal_attempt_ms: u64,
+        #[case] withdrawal_elapsed_ms: u64,
+    ) {
+        let client = if signed {
+            BybitRawHttpClient::with_credentials(
+                "key".to_string(),
+                "secret".to_string(),
+                None,
+                timeout_secs,
+                4,
+                20,
+                300,
+                5_000,
+                None,
+            )
+        } else {
+            BybitRawHttpClient::new(None, timeout_secs, 4, 20, 300, 5_000, None)
+        }
+        .unwrap();
+
+        let config = client.endpoint_retry_config("/v5/market/time");
+        let withdrawal = client.endpoint_retry_config(BYBIT_WITHDRAWAL_RECORDS_ENDPOINT);
+
+        assert_eq!(config.max_retries, 4);
+        assert_eq!(config.initial_delay_ms, 20);
+        assert_eq!(config.max_delay_ms, 300);
+        assert_eq!(config.operation_timeout_ms, Some(attempt_ms));
+        assert_eq!(config.max_elapsed_ms, Some(elapsed_ms));
+        assert_eq!(withdrawal.operation_timeout_ms, Some(withdrawal_attempt_ms));
+        assert_eq!(withdrawal.max_elapsed_ms, Some(withdrawal_elapsed_ms));
+    }
+
+    #[rstest]
+    fn test_retry_budgets_saturate() {
+        let mut client = BybitRawHttpClient::new(None, 60, 0, 1, 1, 5_000, None).unwrap();
+        client.retry_config = http_retry_config(u64::MAX / 1_000 + 1, 0, 1, 1);
+
+        let config = client.endpoint_retry_config("/v5/market/time");
+        let withdrawal = client.endpoint_retry_config(BYBIT_WITHDRAWAL_RECORDS_ENDPOINT);
+
+        assert_eq!(config.operation_timeout_ms, Some(u64::MAX));
+        assert_eq!(config.max_elapsed_ms, Some(u64::MAX));
+        assert_eq!(withdrawal.operation_timeout_ms, Some(u64::MAX));
+        assert_eq!(withdrawal.max_elapsed_ms, Some(u64::MAX));
+    }
 
     #[rstest]
     fn test_funding_intervals_stop_at_an_incomplete_page() {
