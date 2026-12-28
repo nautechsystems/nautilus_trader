@@ -4105,6 +4105,8 @@ impl OKXHttpClient {
         max_pages: usize,
     ) -> anyhow::Result<(Vec<Bar>, OKXHistoryCoverage)> {
         const HISTORY_SPLIT_DAYS: i64 = 100;
+        const HISTORY_PAGE_CAP: usize = 100;
+        const MAX_PROGRESSLESS_LOOPS: u8 = 3;
 
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum Mode {
@@ -4247,7 +4249,6 @@ impl OKXHttpClient {
             }
         }
 
-        let mut have_latest_first_page = false;
         let mut progressless_loops = 0_u8;
         let mut truncated = false;
         // Open times of candles OKX has not confirmed yet; they rule out a covered window
@@ -4283,7 +4284,7 @@ impl OKXHttpClient {
             let age_ms = now_ms.saturating_sub(pivot_ms);
             let age_hours = age_ms / (60 * 60 * 1000);
             let using_history = age_hours > 1; // Use history if data is > 1 hour old
-            let page_ceiling = if using_history { 100 } else { 300 };
+            let page_ceiling = if using_history { HISTORY_PAGE_CAP } else { 300 };
             let remaining = limit
                 .filter(|&l| l > 0) // Treat limit=0 as no limit
                 .map_or(page_ceiling, |l| (l as usize).saturating_sub(out.len()));
@@ -4298,21 +4299,13 @@ impl OKXHttpClient {
             let mut req_used_before = false;
 
             match mode {
-                Mode::Latest => {
-                    if have_latest_first_page && let Some(b) = before_ms {
-                        p.before_ms(b);
-                        req_used_before = true;
-                    }
-                }
                 Mode::Backward => {
                     // Use 'after' to get older bars (OKX API: after=cursor means < cursor)
                     if let Some(b) = before_ms {
                         p.after_ms(b);
                     }
                 }
-                Mode::Range => {
-                    // For Range mode, use both after and before to specify the full range
-                    // This is much more efficient than pagination
+                Mode::Latest | Mode::Range => {
                     if let Some(a) = after_ms {
                         p.after_ms(a);
                     }
@@ -4324,7 +4317,7 @@ impl OKXHttpClient {
                 }
             }
 
-            let params = p.build().map_err(anyhow::Error::new)?;
+            let mut params = p.build().map_err(anyhow::Error::new)?;
 
             let mut raw = if using_history {
                 self.inner
@@ -4339,54 +4332,27 @@ impl OKXHttpClient {
             };
 
             if raw.is_empty() {
-                // LATEST: retry same cursor via history, then step back a page-interval before giving up
-                if matches!(mode, Mode::Latest)
-                    && have_latest_first_page
-                    && !using_history
-                    && let Some(b) = before_ms
-                {
-                    let mut p2 = GetCandlesticksParamsBuilder::default();
-                    p2.inst_id(symbol.as_str())
-                        .bar(&bar_param)
-                        .limit(page_cap as u32);
-                    p2.before_ms(b);
-                    let params2 = p2.build().map_err(anyhow::Error::new)?;
-                    let raw2 = self
-                        .inner
-                        .get_history_candles(params2)
-                        .await
-                        .map_err(anyhow::Error::new)?;
-
-                    if raw2.is_empty() {
-                        // Step back one page interval and retry loop
-                        let jump = (page_cap as i64).saturating_mul(slot_ms.max(1));
-                        before_ms = Some(b.saturating_sub(jump));
-                        progressless_loops = progressless_loops.saturating_add(1);
-                        if progressless_loops >= 3 {
-                            break;
-                        }
-
-                        continue;
-                    } else {
-                        raw = raw2;
-                    }
-                }
-
-                // First LATEST page empty: jump back >100d to force history, then continue loop
-                if raw.is_empty()
-                    && matches!(mode, Mode::Latest)
-                    && !have_latest_first_page
-                    && !using_history
-                {
-                    let jump_days_ms = (HISTORY_SPLIT_DAYS + 1) * 86_400_000;
-                    before_ms = Some(now_ms.saturating_sub(jump_days_ms));
-                    have_latest_first_page = true;
-                    continue;
-                }
-
-                // Still empty for any other case? Just break.
-                if raw.is_empty() {
+                if !matches!(mode, Mode::Latest) || using_history {
                     break;
+                }
+
+                if after_ms.is_none() {
+                    params.limit = Some(page_cap.min(HISTORY_PAGE_CAP) as u32);
+                }
+
+                raw = self
+                    .inner
+                    .get_history_candles(params)
+                    .await
+                    .map_err(anyhow::Error::new)?;
+
+                if raw.is_empty() {
+                    progressless_loops = progressless_loops.saturating_add(1);
+                    if after_ms.is_none() || progressless_loops >= MAX_PROGRESSLESS_LOOPS {
+                        break;
+                    }
+
+                    continue;
                 }
             }
 
@@ -4490,16 +4456,11 @@ impl OKXHttpClient {
                 match mode {
                     Mode::Range => after_ms = page_oldest_ms,
                     Mode::Backward => before_ms = page_oldest_ms,
-                    Mode::Latest => {
-                        if let Some(b) = before_ms {
-                            let jump = (page_cap as i64).saturating_mul(slot_ms.max(1));
-                            before_ms = Some(b.saturating_sub(jump));
-                        }
-                    }
+                    Mode::Latest => {}
                 }
 
                 progressless_loops = progressless_loops.saturating_add(1);
-                if progressless_loops >= 3 {
+                if progressless_loops >= MAX_PROGRESSLESS_LOOPS {
                     break;
                 }
             } else {
@@ -4507,10 +4468,10 @@ impl OKXHttpClient {
 
                 // Advance cursors only when we made progress
                 match mode {
-                    Mode::Latest | Mode::Backward => {
+                    Mode::Latest => after_ms = page_oldest_ms,
+                    Mode::Backward => {
                         if let Some(oldest) = page_oldest_ms {
                             before_ms = Some(oldest.saturating_sub(1));
-                            have_latest_first_page = true;
                         } else {
                             break;
                         }
@@ -9211,9 +9172,15 @@ mod tests {
     }
 
     #[rstest]
+    #[case::range(true, None, 200)]
+    #[case::latest(false, None, 400)]
+    #[case::latest_zero_limit(false, Some(0), 400)]
     #[tokio::test]
-    async fn test_request_bars_paged_is_truncated_at_the_page_cap() {
-        // A day of minute candles, a window ten days long: two history pages of 100 cannot reach the start
+    async fn test_request_bars_paged_is_truncated_at_the_page_cap(
+        #[case] bounded: bool,
+        #[case] limit: Option<u32>,
+        #[case] expected: usize,
+    ) {
         let first: Timestamp = "2026-09-01T00:00:00Z".parse().unwrap();
         let candles: Vec<serde_json::Value> = (0..1_440_i64)
             .rev()
@@ -9283,15 +9250,25 @@ mod tests {
         let (bars, coverage) = client
             .request_bars_paged(
                 BarType::from("BTC-USD.OKX-1-MINUTE-LAST-EXTERNAL"),
-                Some(first - jiff::SignedDuration::from_hours(216)),
-                Some(first + jiff::SignedDuration::from_hours(24)),
-                None,
+                bounded.then_some(first - jiff::SignedDuration::from_hours(216)),
+                bounded.then_some(first + jiff::SignedDuration::from_hours(24)),
+                limit,
                 2,
             )
             .await
             .unwrap();
 
         assert_eq!(coverage, OKXHistoryCoverage::Truncated);
-        assert_eq!(bars.len(), 200);
+        assert_eq!(bars.len(), expected);
+
+        for (index, bar) in bars.iter().enumerate() {
+            let minute = (1_440 - expected + index) as i64;
+            let open = first + jiff::SignedDuration::from_mins(minute);
+            assert_eq!(bar.ts_event, UnixNanos::from(open));
+            assert_eq!(
+                bar.ts_init,
+                UnixNanos::from(open + jiff::SignedDuration::from_mins(1))
+            );
+        }
     }
 }

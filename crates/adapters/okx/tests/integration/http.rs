@@ -3793,6 +3793,199 @@ async fn test_request_trades_range_mode_pagination() {
     }
 }
 
+const CANDLES: &str = "/api/v5/market/candles";
+const HISTORY_CANDLES: &str = "/api/v5/market/history-candles";
+
+#[tokio::test]
+async fn test_request_bars_latest_mode_pagination() {
+    let first: Timestamp = "2024-02-01T00:00:00Z".parse().unwrap();
+    let mut candles = minute_candles(first, 301);
+    candles.reverse();
+    let history = candles.split_off(300);
+
+    let (bars, requests) = request_latest_bars(301, vec![candles, history]).await;
+
+    let cursor = first.as_millisecond() + 60_000;
+    assert_eq!(
+        requests,
+        [
+            (CANDLES.to_string(), None, 300),
+            (HISTORY_CANDLES.to_string(), Some(cursor), 1)
+        ]
+    );
+    assert_minute_bars(&bars, first, 301);
+}
+
+#[rstest]
+#[case::history(false)]
+#[case::regular_retry(true)]
+#[tokio::test]
+async fn test_request_bars_latest_retries_empty_page_with_same_cursor(#[case] empty_history: bool) {
+    let first = Timestamp::now() - SignedDuration::from_mins(5);
+    let second = first + SignedDuration::from_mins(1);
+    let third = first + SignedDuration::from_mins(2);
+    let cursor = Some(third.as_millisecond());
+    let mut pages = vec![minute_candles(third, 1), Vec::new()];
+    let mut expected = vec![
+        (CANDLES.to_string(), None, 3),
+        (CANDLES.to_string(), cursor, 2),
+        (HISTORY_CANDLES.to_string(), cursor, 2),
+    ];
+
+    if empty_history {
+        pages.push(Vec::new());
+        expected.push((CANDLES.to_string(), cursor, 2));
+    }
+
+    pages.extend([minute_candles(second, 1), minute_candles(first, 1)]);
+    expected.push((CANDLES.to_string(), Some(second.as_millisecond()), 1));
+
+    let (bars, requests) = request_latest_bars(3, pages).await;
+
+    assert_eq!(requests, expected);
+    assert_minute_bars(&bars, first, 3);
+}
+
+#[tokio::test]
+async fn test_request_bars_latest_empty_first_page_uses_history() {
+    let first = Timestamp::now() - SignedDuration::from_hours(3);
+    let mut history = minute_candles(first, 101);
+    history.reverse();
+    let oldest = history.split_off(100);
+
+    let (bars, requests) = request_latest_bars(101, vec![Vec::new(), history, oldest]).await;
+
+    let cursor = first.as_millisecond() + 60_000;
+    assert_eq!(
+        requests,
+        [
+            (CANDLES.to_string(), None, 101),
+            (HISTORY_CANDLES.to_string(), None, 100),
+            (HISTORY_CANDLES.to_string(), Some(cursor), 1),
+        ]
+    );
+    assert_minute_bars(&bars, first, 101);
+}
+
+#[tokio::test]
+async fn test_request_bars_latest_stops_after_empty_first_page_and_history() {
+    let (bars, requests) = request_latest_bars(7, vec![Vec::new(), Vec::new()]).await;
+
+    assert_eq!(
+        requests,
+        [
+            (CANDLES.to_string(), None, 7),
+            (HISTORY_CANDLES.to_string(), None, 7),
+        ]
+    );
+    assert!(bars.is_empty());
+}
+
+#[rstest]
+#[case::empty(true)]
+#[case::repeated(false)]
+#[tokio::test]
+async fn test_request_bars_latest_stops_without_progress(#[case] empty: bool) {
+    let open = Timestamp::now() - SignedDuration::from_mins(5);
+    let candle = minute_candles(open, 1);
+
+    let pages = if empty { vec![candle] } else { vec![candle; 4] };
+
+    let (bars, requests) = request_latest_bars(3, pages).await;
+
+    let mut expected = vec![(CANDLES.to_string(), None, 3)];
+
+    let cursor = Some(open.as_millisecond());
+    for _ in 0..3 {
+        expected.push((CANDLES.to_string(), cursor, 2));
+        if empty {
+            expected.push((HISTORY_CANDLES.to_string(), cursor, 2));
+        }
+    }
+
+    assert_eq!(requests, expected);
+    assert_eq!(bars.len(), 1);
+    assert_eq!(bars[0].ts_event.as_i64() / 1_000_000, open.as_millisecond());
+}
+
+async fn request_latest_bars(
+    limit: u32,
+    pages: Vec<Vec<Value>>,
+) -> (Vec<Bar>, Vec<(String, Option<i64>, u32)>) {
+    let requests = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let captured = requests.clone();
+    let pages = Arc::new(pages);
+
+    let route = get(
+        move |uri: Uri, Query(params): Query<HashMap<String, String>>| {
+            let requests = captured.clone();
+            let pages = pages.clone();
+
+            async move {
+                let mut requests = requests.lock().await;
+                let page = pages.get(requests.len()).cloned().unwrap_or_default();
+                let path = uri.path().to_string();
+                requests.push((path, params));
+                Json(okx_response(&page))
+            }
+        },
+    );
+
+    let router = Router::new()
+        .route(CANDLES, route.clone())
+        .route(HISTORY_CANDLES, route);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = OKXHttpClient::new(
+        Some(format!("http://{addr}")),
+        2,
+        0,
+        1,
+        1,
+        OKXEnvironment::Live,
+        None,
+    )
+    .unwrap();
+    client.cache_instruments(&load_instruments_any());
+    let bar_type = BarType::from("BTC-USD.OKX-1-MINUTE-LAST-EXTERNAL");
+
+    let request = client.request_bars_with_coverage(bar_type, None, None, Some(limit));
+    let (bars, coverage) = tokio::time::timeout(Duration::from_secs(5), request)
+        .await
+        .expect("latest bar pagination did not stop")
+        .unwrap();
+    server.abort();
+
+    assert_eq!(coverage, OKXHistoryCoverage::Unverified);
+
+    let requests = requests
+        .lock()
+        .await
+        .drain(..)
+        .map(|(path, params)| {
+            assert_eq!(params["instId"], "BTC-USD");
+            assert_eq!(params["bar"], "1m");
+            assert!(!params.contains_key("before"));
+            let after = params.get("after").map(|ts| ts.parse().unwrap());
+            (path, after, params["limit"].parse().unwrap())
+        })
+        .collect();
+
+    (bars, requests)
+}
+
+fn assert_minute_bars(bars: &[Bar], first: Timestamp, count: usize) {
+    assert_eq!(bars.len(), count);
+
+    for (index, bar) in bars.iter().enumerate() {
+        let open_ms = first.as_millisecond() + index as i64 * 60_000;
+        assert_eq!(bar.ts_event.as_i64(), open_ms * 1_000_000);
+        assert_eq!(bar.ts_init.as_i64(), (open_ms + 60_000) * 1_000_000);
+    }
+}
+
 #[rstest]
 #[case::unlimited(None, 1_440, 0, 86_400)]
 #[case::zero_limit(Some(0), 1_440, 0, 86_400)]
