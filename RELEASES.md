@@ -19,7 +19,7 @@ Released on TBD (UTC).
 - Replaced `Position::inverse_entry_notional_closed` with `entry_value_closed`, which excludes the multiplier
 - Renamed `Position::inverse_gross_pnl_closed` to `gross_pnl_closed`
 - Changed position `realized_return` to divide total closing PnL by the entry value of the closed quantity
-- Changed order, fill, and mass-status Arrow columns; migrate catalogs before consolidating or filtering on new columns
+- Changed order, fill, and mass-status Arrow columns; migrate catalogs before filtering on new columns
 - Changed Python `StrategyConfig` argument order after `market_exit_reduce_only`; pass later arguments by keyword
 
 ### Security
@@ -36,6 +36,7 @@ Released on TBD (UTC).
 - Fixed Arrow encoding dropping `ExecutionMassStatus` settlements, option deliveries, lookback start, and completeness
 - Fixed SBE rejecting order book deltas over 10,000 entries and depths over 10,000 levels per side
 - Fixed Parquet catalog migration rejecting records written before an optional column was added
+- Fixed Parquet consolidation rejecting directories that mix records with and without later optional columns
 - Fixed Binance Spot sending `icebergQty` when `display_qty` is not below the order quantity
 - Fixed Binance book snapshot and bulk instrument requests hanging on failure or cancellation
 - Fixed Binance trade, bar, and open interest requests hanging on failure or cancellation
