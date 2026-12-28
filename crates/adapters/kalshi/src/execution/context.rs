@@ -36,7 +36,7 @@ use nautilus_model::{
         AccountState, OrderAccepted, OrderCanceled, OrderDenied, OrderEventAny, OrderFilled,
         OrderRejected, OrderSubmitted, OrderUpdated,
     },
-    identifiers::{ClientOrderId, InstrumentId, StrategyId, TradeId, VenueOrderId},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TradeId, VenueOrderId},
     instruments::BinaryOption,
     orders::{LimitOrder, Order, OrderAny},
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
@@ -45,7 +45,6 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::sync::oneshot;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use super::{
@@ -102,7 +101,7 @@ pub struct PrivateState {
     notices_sequence: u64,
     notices_start: Option<UnixNanos>,
     pub(super) reports_admitted: bool,
-    pub(super) receiver_return: Option<oneshot::Receiver<PrivateReceivers>>,
+    pub(super) receiver_return: Option<tokio::sync::oneshot::Receiver<PrivateReceivers>>,
     pub(super) recovery_registration: Option<RecoveryRegistration>,
 }
 
@@ -1400,7 +1399,7 @@ impl PrivateState {
     pub(super) fn cross_candidates(
         &self,
         reject_through: u64,
-        account: nautilus_model::identifiers::AccountId,
+        account: AccountId,
         sources: &RecoverySources,
         snapshot: &KalshiExecutionSnapshot,
         plans: &[OrderPlan],
@@ -1446,7 +1445,7 @@ impl PrivateState {
         &self,
         CrossCandidate { client, venue }: CrossCandidate,
         reject_through: u64,
-        account: nautilus_model::identifiers::AccountId,
+        account: AccountId,
         barrier: &SettlementBarrier,
     ) -> bool {
         let Some(context) = self.orders.get(&client) else {

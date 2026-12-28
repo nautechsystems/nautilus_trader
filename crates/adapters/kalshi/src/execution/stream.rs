@@ -32,6 +32,7 @@ use nautilus_common::{
 use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::ExecutionEventEmitter;
 use nautilus_model::{
+    enums::OrderSide,
     identifiers::{InstrumentId, VenueOrderId},
     instruments::{BinaryOption, InstrumentAny},
     orders::Order,
@@ -1473,7 +1474,7 @@ struct PreparedRecovery {
     notices: RecoveryNotices,
     settlements: Vec<Settlement>,
     orders: PreparedOrders,
-    external_leaves: HashMap<(InstrumentId, nautilus_model::enums::OrderSide), Decimal>,
+    external_leaves: HashMap<(InstrumentId, OrderSide), Decimal>,
 }
 
 struct CollectedRecovery {
@@ -1608,14 +1609,14 @@ mod tests {
             testing::ExecutionHarness,
         };
         use nautilus_model::{
-            enums::{LiquiditySide, OmsType, OrderSide, OrderStatus},
+            enums::{LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType},
             events::OrderEventAny,
             identifiers::{TradeId, TraderId},
+            orders::builder::OrderTestBuilder,
             reports::FillReport,
             types::{Money, Price, Quantity},
         };
         use serde_json::{Value, json};
-        use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
         use tokio_tungstenite::tungstenite::Message;
 
         use super::*;
@@ -1632,12 +1633,12 @@ mod tests {
             websocket::messages::{KalshiChannel, KalshiSubscription},
         };
 
-        type Output = mpsc::UnboundedReceiver<ExecutionEvent>;
+        type Output = tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>;
 
         struct ReadGate {
             path: String,
-            entered: Arc<Notify>,
-            release: Arc<Semaphore>,
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Semaphore>,
         }
 
         #[derive(Default)]
@@ -1660,7 +1661,7 @@ mod tests {
             _harness: ExecutionHarness,
             output: Output,
             transport_events: PrivateReceiver,
-            ws_frames: mpsc::UnboundedSender<Value>,
+            ws_frames: tokio::sync::mpsc::UnboundedSender<Value>,
             replies: Arc<Mutex<Replies>>,
             transport: KalshiDataClientConfig,
             posts: Arc<AtomicUsize>,
@@ -1700,7 +1701,7 @@ mod tests {
                 };
                 let (ws_client, transport_events) =
                     KalshiWebSocketClient::new(transport.clone()).unwrap();
-                let (ws_frames, mut frames) = mpsc::unbounded_channel::<Value>();
+                let (ws_frames, mut frames) = tokio::sync::mpsc::unbounded_channel::<Value>();
 
                 let ws_task = tokio::spawn(async move {
                     loop {
@@ -1928,7 +1929,7 @@ mod tests {
 
             async fn admit(&mut self, mut submission: Submission) {
                 let private = &self.private;
-                let (refresh, mut refreshes) = mpsc::unbounded_channel();
+                let (refresh, mut refreshes) = tokio::sync::mpsc::unbounded_channel();
                 submission.refresh = refresh;
                 submission.state = Arc::clone(&private.state);
                 submission.ready = Arc::clone(&private.ready);
@@ -2082,9 +2083,9 @@ mod tests {
                 fill
             }
 
-            fn gate(&self, path: &str) -> (Arc<Notify>, Arc<Semaphore>) {
-                let entered = Arc::new(Notify::new());
-                let release = Arc::new(Semaphore::new(0));
+            fn gate(&self, path: &str) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Semaphore>) {
+                let entered = Arc::new(tokio::sync::Notify::new());
+                let release = Arc::new(tokio::sync::Semaphore::new(0));
                 self.replies.lock().unwrap().gate = Some(ReadGate {
                     path: path.to_owned(),
                     entered: Arc::clone(&entered),
@@ -2339,7 +2340,7 @@ mod tests {
                 (account == Some(configured) || account.is_none() && configured == 0)
                     && body_scope(&message)
             );
-            let (_sender, mut receiver) = mpsc::unbounded_channel();
+            let (_sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
             let _ = recover_fixture(&fixture.private, &mut receiver)
                 .await
                 .unwrap();
@@ -2436,7 +2437,7 @@ mod tests {
                 1
             };
             let mut fixture = Box::pin(CrossFixture::new(count)).await;
-            let (sender, mut receiver) = mpsc::unbounded_channel();
+            let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
             let token = CancellationToken::new();
             fixture.private.arm_recovery(&token).unwrap();
             let later_notice = matches!(
@@ -2913,7 +2914,7 @@ mod tests {
             let mut fixture = Box::pin(CrossFixture::new(1)).await;
             let mut client = fixture.client();
             let token = client.session_tasks.cancellation_token();
-            let (_sender, receiver) = mpsc::unbounded_channel();
+            let (_sender, receiver) = tokio::sync::mpsc::unbounded_channel();
             let mut owner = fixture.private.own_receiver(receiver).unwrap();
             fixture.private.arm_recovery(&token).unwrap();
             let receiver = owner.receivers.back_mut().unwrap();
@@ -2939,7 +2940,7 @@ mod tests {
                     .private
                     .cross_routing_boundary(receiver, prepared.epoch)
             );
-            let (startup, mut started) = oneshot::channel();
+            let (startup, mut started) = tokio::sync::oneshot::channel();
             let mut startup = Some(startup);
 
             match stop {
@@ -2987,7 +2988,7 @@ mod tests {
             assert!(!fixture.private.ready.load(Ordering::Acquire));
             assert!(matches!(
                 started.try_recv(),
-                Err(oneshot::error::TryRecvError::Empty)
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
             ));
 
             if stop == "interval" {
@@ -3054,7 +3055,7 @@ mod tests {
             let mut fixture = Box::pin(CrossFixture::new(count.max(1))).await;
             let client = fixture.client();
             let token = client.session_tasks.cancellation_token();
-            let (_sender, mut receiver) = mpsc::unbounded_channel();
+            let (_sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
             fixture.private.arm_recovery(&token).unwrap();
             if count > 0 {
                 fixture.notice();
@@ -3066,7 +3067,7 @@ mod tests {
                 .unwrap();
             let start = fixture.private.state.lock().unwrap().start;
             let (hold, entered) = hold_next_send(&mut fixture, &token);
-            let (startup, mut started) = oneshot::channel();
+            let (startup, mut started) = tokio::sync::oneshot::channel();
             let mut startup = Some(startup);
             let (result, shutdown_hold, shutdown_receipt) = std::thread::scope(|scope| {
                 let private = &fixture.private;
@@ -3114,7 +3115,7 @@ mod tests {
                 assert_eq!(fixture.drain(1, 0), 0);
                 assert!(matches!(
                     started.try_recv(),
-                    Err(oneshot::error::TryRecvError::Empty)
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
                 ));
                 assert_eq!(shutdown_hold, None);
                 assert!(shutdown_receipt);
@@ -3153,7 +3154,7 @@ mod tests {
             fixture.drain(1, 0);
             fixture.held(&[false, true]);
             assert!(!fixture.private.ready.load(Ordering::Acquire));
-            let (output, recovered_events) = mpsc::unbounded_channel();
+            let (output, recovered_events) = tokio::sync::mpsc::unbounded_channel();
             fixture.private.emitter.set_sender(output);
             fixture.output = recovered_events;
             fixture.assert_retained_crosses(&[1]);
@@ -3174,7 +3175,7 @@ mod tests {
             let mut fixture = Box::pin(CrossFixture::new(1)).await;
             let mut client = fixture.client();
             let token = client.session_tasks.cancellation_token();
-            let (sender, receiver) = mpsc::unbounded_channel();
+            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
             let mut owner = fixture.private.own_receiver(receiver).unwrap();
             fixture.private.arm_recovery(&token).unwrap();
             fixture.notice();
@@ -3231,7 +3232,7 @@ mod tests {
             assert!(!replacement.is_cancelled());
             assert_ne!(token, replacement);
             fixture.reconnect_transport().await;
-            let (_sender, receiver) = mpsc::unbounded_channel();
+            let (_sender, receiver) = tokio::sync::mpsc::unbounded_channel();
             let mut owner = fixture.private.own_receiver(receiver).unwrap();
             fixture.private.arm_recovery(&replacement).unwrap();
             let before = fixture.private.state.lock().unwrap().session.clone();
@@ -3255,11 +3256,11 @@ mod tests {
             fixture.held(&[true]);
             fixture.assert_retained_crosses(&[0]);
             assert!(!fixture.private.ready.load(Ordering::Acquire));
-            let (output, events) = mpsc::unbounded_channel();
+            let (output, events) = tokio::sync::mpsc::unbounded_channel();
             fixture.private.emitter.set_sender(output);
             fixture.output = events;
 
-            let (startup, mut started) = oneshot::channel();
+            let (startup, mut started) = tokio::sync::oneshot::channel();
             let prepared = fixture.private.prepare_recovery(receiver).await.unwrap();
             let recovery = fixture
                 .private
@@ -3289,7 +3290,7 @@ mod tests {
             let mut client = fixture.client();
             let token = client.session_tasks.cancellation_token();
             fixture.private.arm_recovery(&token).unwrap();
-            let (refresh, mut requests) = mpsc::unbounded_channel();
+            let (refresh, mut requests) = tokio::sync::mpsc::unbounded_channel();
             client.refresh = Some(refresh);
             client.restore_cache().unwrap();
             let order = &fixture.submitted[0];
@@ -3312,7 +3313,7 @@ mod tests {
                 Ok(PrivateStreamCommand::Refresh)
             ));
             fixture.notice();
-            let (_sender, mut receiver) = mpsc::unbounded_channel();
+            let (_sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
             assert!(matches!(
                 fixture
                     .private
@@ -3329,12 +3330,12 @@ mod tests {
             let fixture = Box::pin(CrossFixture::new(1)).await;
 
             for canceled in [true, false] {
-                let (sender, receiver) = mpsc::unbounded_channel();
+                let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
                 let group = TaskGroup::new();
                 let token = group.cancellation_token();
                 let private = fixture.stream_clone();
-                let (_, requests) = mpsc::unbounded_channel();
-                let (startup, _started) = oneshot::channel();
+                let (_, requests) = tokio::sync::mpsc::unbounded_channel();
+                let (startup, _started) = tokio::sync::oneshot::channel();
 
                 if canceled {
                     group.begin_shutdown();
@@ -3345,7 +3346,7 @@ mod tests {
                     .unwrap();
                 group.begin_shutdown();
                 assert!(group.spawn(future).is_err());
-                let (_sender, receiver) = mpsc::unbounded_channel();
+                let (_sender, receiver) = tokio::sync::mpsc::unbounded_channel();
                 let mut owner = fixture.private.own_receiver(receiver).unwrap();
                 assert_eq!(owner.receivers.len(), 2);
                 let before = fixture.private.state.lock().unwrap().session.clone();
@@ -3363,15 +3364,13 @@ mod tests {
             let (submission, _output, _refresh) =
                 cross_submission("independent-order", false, false, true);
             let instrument = submission.definition.clone();
-            let mut order = nautilus_model::orders::builder::OrderTestBuilder::new(
-                nautilus_model::enums::OrderType::Limit,
-            )
-            .instrument_id(instrument.id)
-            .client_order_id("independent-order".into())
-            .quantity(Quantity::from("0.25"))
-            .price(Price::from("0.60"))
-            .side(OrderSide::Buy)
-            .build();
+            let mut order = OrderTestBuilder::new(OrderType::Limit)
+                .instrument_id(instrument.id)
+                .client_order_id("independent-order".into())
+                .quantity(Quantity::from("0.25"))
+                .price(Price::from("0.60"))
+                .side(OrderSide::Buy)
+                .build();
             let account = fixture.private.emitter.account_id();
             let now = get_atomic_clock_realtime().get_time_ns();
             let client = order.client_order_id();
@@ -3481,11 +3480,11 @@ mod tests {
             } else {
                 independent
             };
-            let (sender, receiver) = mpsc::unbounded_channel();
+            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
             let group = TaskGroup::new();
             let token = group.cancellation_token();
-            let (requests, pending) = mpsc::unbounded_channel();
-            let (startup, started) = oneshot::channel();
+            let (requests, pending) = tokio::sync::mpsc::unbounded_channel();
+            let (startup, started) = tokio::sync::oneshot::channel();
             let mut retiring = Box::pin(fixture.stream_clone().run(
                 receiver,
                 pending,
@@ -3529,8 +3528,8 @@ mod tests {
                     retiring.await;
                 }
                 ReceiverShutdown::Forced => {
-                    let (owned, inner_owned) = oneshot::channel();
-                    let (_hold, held) = oneshot::channel::<()>();
+                    let (owned, inner_owned) = tokio::sync::oneshot::channel();
+                    let (_hold, held) = tokio::sync::oneshot::channel::<()>();
                     group
                         .spawn(async move {
                             owned.send(()).unwrap();
@@ -3560,7 +3559,7 @@ mod tests {
             let cached = fixture.cache.borrow().order_owned(&fixture.id()).unwrap();
             fixture.private.state.lock().unwrap().restore(cached);
             fixture.reconnect_transport().await;
-            let (_sender, receiver) = mpsc::unbounded_channel();
+            let (_sender, receiver) = tokio::sync::mpsc::unbounded_channel();
             let mut active = fixture.private.own_receiver(receiver).unwrap();
             active.drain(&fixture.private, 1).await;
             fixture.notice();
@@ -3602,7 +3601,7 @@ mod tests {
                 };
                 assert_preserved(&fixture);
                 let replay = fixture.decoded_fill(venue).await;
-                let (sender, mut receiver) = mpsc::unbounded_channel();
+                let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
                 sender.send(replay).unwrap();
                 fixture.notice();
                 assert!(matches!(
@@ -3615,7 +3614,7 @@ mod tests {
                 assert_preserved(&fixture);
                 drop(active);
                 fixture.reconnect_transport().await;
-                let (sender, receiver) = mpsc::unbounded_channel();
+                let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
                 let mut replacement = fixture.private.own_receiver(receiver).unwrap();
                 replacement.drain(&fixture.private, 1).await;
                 sender.send(fixture.decoded_fill(venue).await).unwrap();
