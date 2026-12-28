@@ -686,6 +686,32 @@ from lowercase OHLC. Nautilus bar history uses lowercase OHLC and leaves the opt
 
 See [Funding rates](#funding-rates) for live and historical funding semantics.
 
+### Data request results
+
+While the data event receiver is open, the data client completes each accepted request for instruments, book
+snapshots, trades, bars, or funding rates exactly once, with its original request ID:
+
+- **Success**: The client emits a response. An empty bars or funding rates response means that no rows matched. For
+  perpetual and spot trades, it means that no recent trade matched, because the request covers recent trades only.
+- **Failure**: The client emits `DataRequestFailed` with the reason. This includes a venue error, and a
+  `request_instrument` call for an unlisted instrument or for a binary option while `binary_options` is unset.
+- **Shutdown**: Stopping, disconnecting, resetting, or disposing of the client cancels pending requests. Each
+  one completes with `DataRequestFailed` and without data. If the result of a request is already complete at that
+  moment, the client can still deliver the response instead.
+
+The client refuses a request it cannot start, such as a bar request for an instrument it has not loaded, or any
+new request between shutdown and reconnection. The data engine completes a refused request as failed.
+
+A failure other than a cancellation can carry data:
+
+- **Bars and funding rates**: The failure includes any rows from completed pages, oldest first and within the
+  request `limit`. No page is missing between these rows, only the end of the range. To continue a request that
+  set `start`, move `start` to just after the `ts_init` of the last row, and subtract the received rows from any
+  `limit`. A repeat of the whole range delivers the same rows again.
+- **Trades, instruments, and book snapshots**: The failure includes no data. Binary option trade pages arrive
+  newest first, so a partial result would lack the older trades. When binary option discovery fails,
+  `request_instruments` publishes no definitions.
+
 ### Unsupported data requests
 
 `request_quotes` is not implemented: the adapter's REST endpoints provide no timestamped quote snapshot
@@ -1987,10 +2013,11 @@ Bar, funding, and binary option trade history cap at 500 REST pages: up to 250,0
 funding intervals, or 50,000 binary option trades. Completion on the final page succeeds, as does an
 explicit-`start` bar or funding request satisfying its explicit `limit`.
 
-Uncovered bar or funding ranges return `LighterHttpError::HistoryIncomplete` without partial history or
-retry, and the data client logs the error without emitting a response. Exhausted or stalled binary
-option trade pagination returns `LighterHttpError::Parse`; the data client logs the error and emits
-`DataEvent::RequestFailed`. Narrow the range to continue.
+Uncovered bar or funding ranges return `LighterHttpError::HistoryIncomplete` without retry. Exhausted or
+stalled binary option trade pagination returns `LighterHttpError::Parse`. The data client completes either
+request as failed; see [Data request results](#data-request-results) for the rows that a failure includes.
+Narrow the range to continue. For binary option trades, use a later `start`: an earlier `end` does not reduce
+the number of pages.
 
 ## Volume quota and no-fill quoting
 
