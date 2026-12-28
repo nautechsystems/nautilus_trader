@@ -145,8 +145,7 @@ impl Debug for DeriveWsCredentials {
 type WsRateLimiter = DeriveRateLimiter;
 
 const MAX_SESSION_RECOVERY_ATTEMPTS: u32 = 3;
-const SUBSCRIPTION_ACCEPTED_STATUSES: &[&str] = &["ok"];
-const SUBSCRIPTION_REPLAY_ACCEPTED_STATUSES: &[&str] = &["ok", "already subscribed"];
+pub(super) const SUBSCRIPTION_ACCEPTED_STATUSES: &[&str] = &["ok", "already subscribed"];
 pub(super) const UNAUTHENTICATED_CONNECTION_EPOCH: u64 = u64::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1407,12 +1406,7 @@ impl DeriveWebSocketSubscriptionHandle {
         let value = outcome?;
         if method == methods::PUBLIC_SUBSCRIBE {
             let result: WsSubscribeResult = decode_default_result(&value)?;
-            subscription_outcome(
-                &params.channels,
-                &result,
-                SUBSCRIPTION_REPLAY_ACCEPTED_STATUSES,
-                &self.subscriptions,
-            )
+            subscription_outcome(&params.channels, &result, &self.subscriptions)
         } else {
             let result: WsUnsubscribeResult = decode_default_result(&value)?;
 
@@ -1542,12 +1536,7 @@ impl DeriveWebSocketSubscriptionHandle {
         )
         .await?;
 
-        subscription_outcome(
-            &params.channels,
-            &result,
-            SUBSCRIPTION_ACCEPTED_STATUSES,
-            &self.subscriptions,
-        )
+        subscription_outcome(&params.channels, &result, &self.subscriptions)
     }
 
     /// Unsubscribes from multiple channel topics in a single
@@ -2523,18 +2512,12 @@ async fn subscribe_via_handler(
     )
     .await?;
 
-    subscription_outcome(
-        &params.channels,
-        &result,
-        SUBSCRIPTION_REPLAY_ACCEPTED_STATUSES,
-        subscriptions,
-    )
+    subscription_outcome(&params.channels, &result, subscriptions)
 }
 
 fn subscription_outcome(
     requested: &[DeriveWsChannel],
     result: &WsSubscribeResult,
-    accepted_statuses: &[&str],
     subscriptions: &SubscriptionState,
 ) -> Result<()> {
     let mut failures = Vec::new();
@@ -2543,12 +2526,12 @@ fn subscription_outcome(
         let topic = channel.to_string();
         match result.status.get(channel) {
             Some(status)
-                if accepted_statuses.contains(&status.as_str())
+                if SUBSCRIPTION_ACCEPTED_STATUSES.contains(&status.as_str())
                     && result.channels.contains(channel) =>
             {
                 subscriptions.confirm_subscribe(&topic);
             }
-            Some(status) if accepted_statuses.contains(&status.as_str()) => {
+            Some(status) if SUBSCRIPTION_ACCEPTED_STATUSES.contains(&status.as_str()) => {
                 subscriptions.mark_failure(&topic);
                 failures.push(format!("{topic}: not subscribed"));
             }

@@ -46,7 +46,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    client::UNAUTHENTICATED_CONNECTION_EPOCH,
+    client::{SUBSCRIPTION_ACCEPTED_STATUSES, UNAUTHENTICATED_CONNECTION_EPOCH},
     error::{DeriveWsError, RequestFailure, RequestResult, Result},
     messages::{
         DeriveWsChannel, ParsedFrame, WsSubscribeParams, WsSubscribeResult, WsSubscriptionPayload,
@@ -908,7 +908,7 @@ fn complete_book_subscription(
         (result
             .status
             .get(&topic)
-            .is_some_and(|status| matches!(status.as_str(), "ok" | "already subscribed"))
+            .is_some_and(|status| SUBSCRIPTION_ACCEPTED_STATUSES.contains(&status.as_str()))
             && result.channels.contains(&topic))
         .then_some(write)
     });
