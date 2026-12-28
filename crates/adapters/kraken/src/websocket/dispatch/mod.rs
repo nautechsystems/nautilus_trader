@@ -540,6 +540,82 @@ impl WsDispatchState {
         }
     }
 
+    /// Emits a `query_order` report for a closed Spot order and retires its dispatch state
+    /// atomically so stream frames cannot race with the emission or replay its trades.
+    ///
+    /// Returns `Ok(false)` without emitting if the stream already closed this local order.
+    pub(crate) fn emit_and_retire_queried_closed_order(
+        &self,
+        order_id: &str,
+        client_order_id: Option<ClientOrderId>,
+        is_filled: bool,
+        trade_ids: &[TradeId],
+        emit: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<bool> {
+        let mut deferred = self.deferred_spot_executions.lock();
+        let closed_owner = self.lookup_closed_order(order_id);
+
+        if let Some(cid) = client_order_id
+            && closed_owner == Some(SpotOrderOwner::Local(cid))
+        {
+            return Ok(false);
+        }
+
+        if trade_ids.is_empty() {
+            emit()?;
+        } else {
+            let mut emitted_trades = self.emitted_trades.lock();
+            emit()?;
+
+            for &trade_id in trade_ids {
+                if !emitted_trades.contains(&trade_id) {
+                    Self::remember_trade(&mut emitted_trades, trade_id);
+                }
+            }
+        }
+
+        let open_owner = self.lookup_open_order(order_id);
+
+        if matches!(
+            open_owner,
+            Some(SpotOrderOwner::Local(existing)) if client_order_id != Some(existing)
+        ) {
+            return Ok(true);
+        }
+
+        if let Some(cid) = client_order_id {
+            let owns_open = open_owner == Some(SpotOrderOwner::Local(cid));
+
+            if owns_open || self.is_pending_submission(&cid) {
+                self.closed_orders
+                    .lock()
+                    .insert(order_id.to_string(), SpotOrderOwner::Local(cid));
+                self.order_client_id_cache.remove(order_id);
+
+                if is_filled {
+                    self.insert_filled(cid);
+                }
+
+                self.cleanup_terminal(&cid);
+            } else if open_owner.is_none() && closed_owner.is_none() {
+                self.closed_orders
+                    .lock()
+                    .insert(order_id.to_string(), SpotOrderOwner::Local(cid));
+            }
+        } else if open_owner.is_none() && closed_owner.is_none() {
+            self.closed_orders
+                .lock()
+                .insert(order_id.to_string(), SpotOrderOwner::External);
+        }
+
+        self.forget_order_symbol(order_id);
+        self.forget_spot_order_shape(order_id);
+        self.forget_venue_order_type(order_id);
+        deferred.remove(&order_id.to_string());
+
+        Ok(true)
+    }
+
     pub(crate) fn replace_spot_order(
         &self,
         client_order_id: ClientOrderId,

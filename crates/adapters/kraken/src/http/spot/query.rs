@@ -353,6 +353,12 @@ pub(super) struct SpotOrderParams<'a> {
     pub(super) cl_ord_id: Option<&'a str>,
 }
 
+/// Parameters for Kraken Spot `QueryTrades`.
+#[derive(Debug, Serialize)]
+pub(super) struct SpotQueryTradesParams<'a> {
+    pub(super) txid: &'a str,
+}
+
 /// Parameters for `POST /0/private/OpenPositions`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SpotOpenPositionsParams {

@@ -890,7 +890,10 @@ a venue order ID, so if a submitted order's stream frames are lost too and no op
 reads it before the in-flight retries run out, `SubmissionRecoveryPolicy::ResolveLocally` closes it locally, even while
 the venue holds it; the default `SubmissionRecoveryPolicy::RetainUnresolved` instead leaves it unresolved for later
 venue evidence. On Spot, `query_order` and single-order status lookups without a venue order ID read
-`OpenOrders` and `ClosedOrders` filtered by the `cl_ord_id` sent to Kraken.
+`OpenOrders` and `ClosedOrders` filtered by the `cl_ord_id` sent to Kraken. When `query_order` finds a closed
+order with unrecorded fills, it fetches the trades via `QueryTrades` (falling back to `TradesHistory` when
+the order row omits trade IDs) and sends them with the status report, deferring if the fills are incomplete so
+the engine does not infer a fill that a delayed stream trade would later duplicate.
 
 A trade or fill ID that is empty, blank, not ASCII, or longer than 36 characters is handled like an unrepresentable
 venue order ID: a report row carrying one counts as unparsable, and a stream fill or public trade carrying one is
@@ -898,7 +901,7 @@ dropped. A client order ID echo that is not a valid ID, which another tool on th
 the order is identified by its venue order ID alone. A frame naming an empty or blank symbol finds no instrument, as
 one naming an unknown symbol does.
 
-When given a venue order ID, `query_order` reads open orders only, so it emits no report for an order the venue has
+When a venue order ID is known, `query_order` reads open orders only, so it emits no report for an order the venue has
 closed. Under `RetainUnresolved`, a cancel or modify timeout restores the prior order status. When periodic open-order
 checks are enabled, bulk history in full-history mode or a targeted status query in open-only mode can recover the lost
 terminal update, subject to the configured lookback.
@@ -948,12 +951,15 @@ page, with a cap of 500 pages per read. Reaching the cap logs a warning:
 
 The Spot execution client identifies an order by its cached venue order ID (`txid`) first. Kraken can
 reuse a `cl_ord_id` after an order closes. Whether the ID is full or shortened, it must match one
-submitted order on the account that has no venue order ID. The instrument and side must match, and
-Kraken's placement time must be no earlier than five seconds before the order's creation.
+non-closed submitted order on the account that has no venue order ID. The instrument and side must
+match, and Kraken's placement time must be no earlier than five seconds before the order's creation.
 
-If the row matches no cached order, or more than one match is possible in either direction, the
-report keeps its `txid` and leaves `client_order_id` empty. An ambiguous lookup by client order ID
-fails so reconciliation can retry without treating the order as missing.
+If the row matches no cached order, more than one match is possible in either direction, or the read
+could have missed another match (an open-only read, a lookback or start bound that can exclude the match
+window, an end bound, a skipped row, or the closed-order page cap), the report keeps its `txid` and leaves
+`client_order_id` empty. Rows already tied by `txid` keep their `client_order_id`. An ambiguous or
+incomplete lookup by client order ID fails so reconciliation can retry without treating the order as
+missing.
 
 - Open orders: Fetches all currently active orders.
 - Closed orders: Fetches historical orders with pagination support.
