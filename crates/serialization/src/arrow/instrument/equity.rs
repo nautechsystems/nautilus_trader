@@ -18,7 +18,7 @@
 use std::{borrow::Borrow, collections::HashMap, str::FromStr, sync::Arc};
 
 use arrow::{
-    array::{StringArray, StringBuilder, UInt8Array, UInt64Array},
+    array::{Array, StringArray, StringBuilder, UInt8Array, UInt64Array},
     datatypes::{DataType, Field, Schema},
     error::ArrowError,
     record_batch::RecordBatch,
@@ -61,6 +61,8 @@ impl ArrowSchemaProvider for Equity {
             Field::new("margin_maint", DataType::Utf8, false),
             Field::new("tick_scheme", DataType::Utf8, true),
             json_string_field("info", true),
+            Field::new("size_precision", DataType::UInt8, true),
+            Field::new("size_increment", DataType::Utf8, true),
             Field::new("ts_event", timestamp_data_type(), false),
             Field::new("ts_init", timestamp_data_type(), false),
         ];
@@ -92,6 +94,8 @@ impl EncodeToRecordBatch for Equity {
         let mut margin_maint_builder = StringBuilder::new();
         let mut tick_scheme_builder = StringBuilder::new();
         let mut info_builder = StringBuilder::new();
+        let mut size_precision_builder = UInt8Array::builder(data.len());
+        let mut size_increment_builder = StringBuilder::new();
         let mut ts_event_builder = UInt64Array::builder(data.len());
         let mut ts_init_builder = UInt64Array::builder(data.len());
 
@@ -122,6 +126,8 @@ impl EncodeToRecordBatch for Equity {
             tick_scheme_builder.append_option(equity.tick_scheme);
 
             info_builder.append_option(encode_info(equity.info.as_ref())?);
+            size_precision_builder.append_value(equity.size_precision);
+            size_increment_builder.append_value(equity.size_increment.to_string());
 
             ts_event_builder.append_value(equity.ts_event.as_u64());
             ts_init_builder.append_value(equity.ts_init.as_u64());
@@ -145,6 +151,8 @@ impl EncodeToRecordBatch for Equity {
                 Arc::new(margin_maint_builder.finish()),
                 Arc::new(tick_scheme_builder.finish()),
                 Arc::new(info_builder.finish()),
+                Arc::new(size_precision_builder.finish()),
+                Arc::new(size_increment_builder.finish()),
                 Arc::new(ts_event_builder.finish()),
                 Arc::new(ts_init_builder.finish()),
             ],
@@ -213,6 +221,17 @@ pub fn decode_equity_batch(
         extract_column::<StringArray>(cols, "margin_maint", 12, DataType::Utf8)?;
     let tick_scheme_values = extract_optional_string_column_by_name(record_batch, "tick_scheme")?;
     let info_values = extract_column_by_name::<StringArray>(record_batch, "info", DataType::Utf8)?;
+    // Data written before these columns holds whole-share equities
+    let size_precision_values = record_batch
+        .schema()
+        .index_of("size_precision")
+        .ok()
+        .map(|_| {
+            extract_column_by_name::<UInt8Array>(record_batch, "size_precision", DataType::UInt8)
+        })
+        .transpose()?;
+    let size_increment_values =
+        extract_optional_string_column_by_name(record_batch, "size_increment")?;
     let ts_event_values =
         extract_column_by_name::<UInt64Array>(record_batch, "ts_event", DataType::UInt64)?;
     let ts_init_values =
@@ -254,6 +273,10 @@ pub fn decode_equity_batch(
         let ts_init = nautilus_core::UnixNanos::from(ts_init_values.value(i));
 
         let tick_scheme = optional_ustr_value(tick_scheme_values, i);
+        let size_precision = size_precision_values
+            .filter(|values| !values.is_null(i))
+            .map(|values| values.value(i));
+        let size_increment = optional_parsed_value(size_increment_values, "size_increment", i)?;
 
         let equity = Equity::builder()
             .instrument_id(id)
@@ -261,7 +284,9 @@ pub fn decode_equity_batch(
             .maybe_isin(isin)
             .currency(currency)
             .price_precision(price_prec)
+            .maybe_size_precision(size_precision)
             .price_increment(price_increment)
+            .maybe_size_increment(size_increment)
             .maybe_lot_size(lot_size)
             .maybe_max_quantity(max_quantity)
             .maybe_min_quantity(min_quantity)

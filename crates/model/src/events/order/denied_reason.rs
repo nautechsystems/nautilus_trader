@@ -104,6 +104,17 @@ pub enum OrderDeniedReason {
         max_precision: u8,
     },
 
+    /// The quantity is not a multiple of the instrument size increment.
+    #[error(
+        "QUANTITY_NOT_MULTIPLE_OF_INCREMENT: quantity={quantity}, size_increment={size_increment}"
+    )]
+    QuantityNotMultipleOfIncrement {
+        /// The submitted quantity.
+        quantity: Quantity,
+        /// The instrument's size increment.
+        size_increment: Quantity,
+    },
+
     /// The order quantity could not be converted for risk checks.
     #[error("QUANTITY_CONVERSION_FAILED: {detail}")]
     QuantityConversionFailed {
@@ -489,6 +500,7 @@ impl OrderDeniedCode {
             Self::PricePrecisionExceedsMaximum => "The price precision exceeds the instrument maximum.",
             Self::PriceNotPositive => "The price is not positive.",
             Self::QuantityPrecisionExceedsMaximum => "The quantity precision exceeds the instrument maximum.",
+            Self::QuantityNotMultipleOfIncrement => "The quantity is not a multiple of the instrument size increment.",
             Self::QuantityConversionFailed => "The order quantity could not be converted for risk checks.",
             Self::QuantityExceedsMaximum => "The effective order quantity exceeds the instrument maximum.",
             Self::QuantityBelowMinimum => "The effective order quantity is below the instrument minimum.",
@@ -937,6 +949,10 @@ mod tests {
                 quantity: Quantity::from("1.00"),
                 quantity_precision: 2,
                 max_precision: 1,
+            },
+            OrderDeniedReason::QuantityNotMultipleOfIncrement {
+                quantity: Quantity::from("0.5"),
+                size_increment: Quantity::from("1.0"),
             },
             OrderDeniedReason::QuantityConversionFailed {
                 detail: "boom".to_string(),

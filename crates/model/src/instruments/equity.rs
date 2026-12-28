@@ -57,8 +57,14 @@ pub struct Equity {
     pub currency: Currency,
     /// The price decimal precision.
     pub price_precision: u8,
+    /// The trading size decimal precision.
+    #[serde(default)]
+    pub size_precision: u8,
     /// The minimum price increment (tick size).
     pub price_increment: Price,
+    /// The minimum order size increment, one share by default.
+    #[serde(default = "default_size_increment")]
+    pub size_increment: Quantity,
     /// The initial (order) margin requirement in percentage of order value.
     pub margin_init: Decimal,
     /// The maintenance (position) margin in percentage of position value.
@@ -83,6 +89,10 @@ pub struct Equity {
     pub ts_init: UnixNanos,
 }
 
+fn default_size_increment() -> Quantity {
+    Quantity::from(1)
+}
+
 #[bon::bon]
 impl Equity {
     #[expect(clippy::too_many_arguments)]
@@ -92,7 +102,9 @@ impl Equity {
         isin: Option<Ustr>,
         currency: Currency,
         price_precision: u8,
+        size_precision: Option<u8>,
         price_increment: Price,
+        size_increment: Option<Quantity>,
         lot_size: Option<Quantity>,
         max_quantity: Option<Quantity>,
         min_quantity: Option<Quantity>,
@@ -113,6 +125,19 @@ impl Equity {
             stringify!(price_increment.precision),
         )?;
         check_positive_price(price_increment, stringify!(price_increment))?;
+        let size_precision = size_precision.unwrap_or_default();
+        let size_increment = match size_increment {
+            Some(size_increment) => size_increment,
+            // One share written at the size precision
+            None => Quantity::new_checked(1.0, size_precision)?,
+        };
+        check_equal_u8(
+            size_precision,
+            size_increment.precision,
+            stringify!(size_precision),
+            stringify!(size_increment.precision),
+        )?;
+        check_positive_quantity(size_increment, stringify!(size_increment))?;
         check_tick_scheme(tick_scheme)?;
 
         if let Some(lot_size) = lot_size {
@@ -125,7 +150,9 @@ impl Equity {
             isin,
             currency,
             price_precision,
+            size_precision,
             price_increment,
+            size_increment,
             lot_size,
             max_quantity,
             min_quantity,
@@ -155,7 +182,9 @@ impl Equity {
         isin: Option<Ustr>,
         currency: Currency,
         price_precision: u8,
+        size_precision: Option<u8>,
         price_increment: Price,
+        size_increment: Option<Quantity>,
         lot_size: Option<Quantity>,
         max_quantity: Option<Quantity>,
         min_quantity: Option<Quantity>,
@@ -174,7 +203,9 @@ impl Equity {
             isin,
             currency,
             price_precision,
+            size_precision,
             price_increment,
+            size_increment,
             lot_size,
             max_quantity,
             min_quantity,
@@ -274,7 +305,7 @@ impl Instrument for Equity {
     }
 
     fn size_precision(&self) -> u8 {
-        0
+        self.size_precision
     }
 
     fn price_increment(&self) -> Price {
@@ -282,7 +313,7 @@ impl Instrument for Equity {
     }
 
     fn size_increment(&self) -> Quantity {
-        Quantity::from(1)
+        self.size_increment
     }
 
     fn multiplier(&self) -> Quantity {
@@ -393,7 +424,9 @@ mod tests {
             None,
             Currency::USD(),
             3, // mismatch
+            None,
             Price::from("0.01"),
+            None,
             None,
             None,
             None,
@@ -417,7 +450,9 @@ mod tests {
             None,
             Currency::USD(),
             0,
+            None,
             Price::from("0"),
+            None,
             None,
             None,
             None,
@@ -441,7 +476,9 @@ mod tests {
             Some(ustr::Ustr::from("US\u{00E9}378331005")),
             Currency::USD(),
             2,
+            None,
             Price::from("0.01"),
+            None,
             None,
             None,
             None,
@@ -466,7 +503,9 @@ mod tests {
             None,
             Currency::USD(),
             2,
+            None,
             Price::from("0.01"),
+            None,
             Some(Quantity::from("0")),
             None,
             None,
@@ -491,6 +530,60 @@ mod tests {
     }
 
     #[rstest]
+    #[case::whole_shares(None, "1")]
+    #[case::fractional(Some(4), "1.0000")]
+    fn test_size_precision_keeps_a_whole_share_increment(
+        #[case] size_precision: Option<u8>,
+        #[case] size_increment: &str,
+    ) {
+        let equity = Equity::builder()
+            .instrument_id(InstrumentId::from("AAPL.XNAS"))
+            .raw_symbol(Symbol::from("AAPL"))
+            .currency(Currency::USD())
+            .price_precision(2)
+            .price_increment(Price::from("0.01"))
+            .maybe_size_precision(size_precision)
+            .ts_event(1.into())
+            .ts_init(2.into())
+            .build()
+            .unwrap();
+
+        assert_eq!(equity.size_precision(), size_precision.unwrap_or(0));
+        assert_eq!(equity.size_increment().to_string(), size_increment);
+    }
+
+    #[rstest]
+    fn test_size_increment_precision_must_match_size_precision() {
+        let result = Equity::builder()
+            .instrument_id(InstrumentId::from("AAPL.XNAS"))
+            .raw_symbol(Symbol::from("AAPL"))
+            .currency(Currency::USD())
+            .price_precision(2)
+            .price_increment(Price::from("0.01"))
+            .size_precision(4)
+            .size_increment(Quantity::from("1"))
+            .ts_event(1.into())
+            .ts_init(2.into())
+            .build();
+
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("size_precision"), "{error}");
+    }
+
+    #[rstest]
+    fn test_deserialize_without_size_fields_reads_whole_shares(equity_aapl: Equity) {
+        let mut value = serde_json::to_value(&equity_aapl).unwrap();
+        let object = value.as_object_mut().unwrap();
+        object.remove("size_precision").unwrap();
+        object.remove("size_increment").unwrap();
+
+        let deserialized: Equity = serde_json::from_value(value).unwrap();
+
+        assert_eq!(deserialized.size_precision(), 0);
+        assert_eq!(deserialized.size_increment(), Quantity::from("1"));
+    }
+
+    #[rstest]
     fn test_builder_matches_new_checked() {
         let positional = Equity::new_checked(
             InstrumentId::from("AAPL.XNAS"),
@@ -498,7 +591,9 @@ mod tests {
             Some(Ustr::from("US0378331005")),
             Currency::USD(),
             2,
+            None,
             Price::from("0.01"),
+            None,
             Some(Quantity::from("100")),
             Some(Quantity::from("10000.0")),
             Some(Quantity::from("0.001")),

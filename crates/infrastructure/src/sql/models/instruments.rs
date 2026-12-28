@@ -619,6 +619,8 @@ impl<'r> FromRow<'r, PgRow> for EquityRow {
         let currency = read_scalar(row, "quote_currency")?;
         let price_precision = read_u8(row, "price_precision")?;
         let price_increment = read_scalar(row, "price_increment")?;
+        let size_precision = read_u8(row, "size_precision")?;
+        let size_increment = read_scalar(row, "size_increment")?;
         let lot_size = read_optional_scalar(row, "lot_size")?;
         let max_quantity = read_optional_scalar(row, "max_quantity")?;
         let min_quantity = read_optional_scalar(row, "min_quantity")?;
@@ -637,7 +639,9 @@ impl<'r> FromRow<'r, PgRow> for EquityRow {
             .maybe_isin(isin)
             .currency(currency)
             .price_precision(price_precision)
+            .size_precision(size_precision)
             .price_increment(price_increment)
+            .size_increment(size_increment)
             .maybe_lot_size(lot_size)
             .maybe_max_quantity(max_quantity)
             .maybe_min_quantity(min_quantity)

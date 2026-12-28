@@ -1013,6 +1013,45 @@ mod tests {
     }
 
     #[rstest]
+    #[case::written(None, 4, "1.0000")]
+    #[case::without_size_columns(Some(["size_precision", "size_increment"]), 0, "1")]
+    fn test_decode_equity_size_fields(
+        #[case] removed: Option<[&str; 2]>,
+        #[case] size_precision: u8,
+        #[case] size_increment: &str,
+    ) {
+        use nautilus_model::instruments::equity::Equity;
+
+        let equity = Equity::builder()
+            .instrument_id(InstrumentId::from("AAPL.NASDAQ"))
+            .raw_symbol(Symbol::from("AAPL"))
+            .currency(Currency::from("USD"))
+            .price_precision(2)
+            .size_precision(4)
+            .price_increment(Price::from("0.01"))
+            .ts_event(1.into())
+            .ts_init(2.into())
+            .build()
+            .unwrap();
+        let instrument = InstrumentAny::Equity(equity);
+        let metadata = instrument.metadata();
+        let mut record_batch =
+            InstrumentAny::encode_batch(&metadata, std::slice::from_ref(&instrument)).unwrap();
+
+        for column in removed.into_iter().flatten() {
+            record_batch = batch_without_column(&record_batch, column);
+        }
+
+        let decoded = decode_instrument_any_batch(&metadata, &record_batch).unwrap();
+
+        let InstrumentAny::Equity(decoded) = &decoded[0] else {
+            panic!("Decoded instrument type mismatch");
+        };
+        assert_eq!(decoded.size_precision, size_precision);
+        assert_eq!(decoded.size_increment.to_string(), size_increment);
+    }
+
+    #[rstest]
     fn test_encode_decode_round_trip_equity_all_fields() {
         use nautilus_core::Params;
 
