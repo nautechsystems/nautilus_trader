@@ -163,6 +163,35 @@ fn test_coinm_data_rejects_usdm_raw_trades() {
 }
 
 #[rstest]
+#[case::spot(BinanceProductType::Spot, BinanceSpotMarketDataMode::Json)]
+#[case::sbe(BinanceProductType::Spot, BinanceSpotMarketDataMode::Sbe)]
+#[case::usdm(BinanceProductType::UsdM, BinanceSpotMarketDataMode::Json)]
+#[case::coinm(BinanceProductType::CoinM, BinanceSpotMarketDataMode::Json)]
+fn test_data_client_rejects_blank_credentials(
+    #[case] product_type: BinanceProductType,
+    #[case] spot_market_data_mode: BinanceSpotMarketDataMode,
+    #[values("", " \t")] blank: &str,
+) {
+    let config = BinanceDataClientConfig {
+        product_type,
+        spot_market_data_mode,
+        api_key: Some("test-key".into()),
+        api_secret: Some(blank.into()),
+        proxy_url: Some(INVALID_PROXY.into()),
+        ..Default::default()
+    };
+
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let result = BinanceDataClientFactory::new().create(CLIENT_ID, &config, cache.into(), clock);
+
+    assert_eq!(
+        result.err().expect("expected credential error").to_string(),
+        "`api_secret` must not be blank"
+    );
+}
+
+#[rstest]
 #[case::spot(BinanceProductType::Spot, false)]
 #[case::usdm(BinanceProductType::UsdM, false)]
 #[case::usdm_raw(BinanceProductType::UsdM, true)]

@@ -123,7 +123,7 @@ use crate::{
             BINANCE_NAUTILUS_FUTURES_BROKER_ID, BINANCE_NO_SUCH_ORDER_CODE, BINANCE_VENUE,
             BINANCE_WS_HEARTBEAT_SECS,
         },
-        credential::resolve_credentials,
+        credential::resolve_execution_credentials,
         dispatch::{
             CancelTarget, OrderIdentity, PendingOperation, PendingRequest, WsDispatchState,
         },
@@ -223,7 +223,7 @@ impl BinanceFuturesExecutionClient {
     /// # Errors
     ///
     /// Returns an error if the HTTP client fails to initialize, credentials are
-    /// missing, or the product type is not a futures type (`UsdM` or `CoinM`).
+    /// missing or blank, or the product type is not a futures type (`UsdM` or `CoinM`).
     pub fn new(
         core: ExecutionClientCore,
         config: BinanceExecutionClientConfig,
@@ -239,18 +239,7 @@ impl BinanceFuturesExecutionClient {
             }
         }
 
-        let (api_key, api_secret) = resolve_credentials(
-            config
-                .api_key
-                .as_ref()
-                .map(|value| value.expose_secret().to_owned()),
-            config
-                .api_secret
-                .as_ref()
-                .map(|value| value.expose_secret().to_owned()),
-            config.environment,
-            product_type,
-        )?;
+        let (api_key, api_secret) = resolve_execution_credentials(&config)?;
         let proxy_url = config
             .proxy_url
             .as_ref()
@@ -1777,8 +1766,6 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
     }
 
     async fn connect(&mut self) -> anyhow::Result<()> {
-        self.subscribe_instruments();
-
         if self.core.session_established()
             && self.session_tasks.is_open()
             && self.pending_tasks.is_open()
@@ -1789,6 +1776,11 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
         if !self.pending_tasks.is_open() || !self.session_tasks.is_open() {
             self.disconnect().await?;
         }
+
+        let (api_key, api_secret) = resolve_execution_credentials(&self.config)?;
+        let api_key = SecretString::from(api_key);
+        let api_secret = SecretString::from(api_secret);
+        self.subscribe_instruments();
 
         if !self.pending_tasks.is_open() {
             self.await_pending_tasks().await?;
@@ -1873,19 +1865,6 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
             *key_guard = Some(listen_key.clone());
         }
 
-        let (api_key, api_secret) = resolve_credentials(
-            self.config
-                .api_key
-                .as_ref()
-                .map(|value| value.expose_secret().to_owned()),
-            self.config
-                .api_secret
-                .as_ref()
-                .map(|value| value.expose_secret().to_owned()),
-            self.config.environment,
-            self.product_type,
-        )?;
-
         let private_base_url = self.config.base_url_ws.clone().map_or_else(
             || get_ws_private_base_url(self.product_type, self.config.environment).to_string(),
             |url| {
@@ -1924,8 +1903,8 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
         let ws_build_params = WsBuildParams {
             product_type: self.product_type,
             environment: self.config.environment,
-            api_key: SecretString::from(api_key.clone()),
-            api_secret: SecretString::from(api_secret.clone()),
+            api_key,
+            api_secret,
             private_base_url: private_base_url.clone(),
             transport_backend: self.config.transport_backend,
             proxy_url: self.config.proxy_url.clone(),
@@ -5551,6 +5530,8 @@ mod tests {
     use std::{
         cell::RefCell,
         collections::HashMap,
+        io::ErrorKind,
+        net::TcpListener,
         rc::Rc,
         sync::{
             Arc,
@@ -6194,6 +6175,60 @@ mod tests {
             BinanceFuturesExecutionClient::new(core, config).unwrap(),
             cache,
         )
+    }
+
+    #[tokio::test]
+    async fn test_connect_rejects_blank_credentials_before_startup() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (mut client, _) = test_execution_client(format!("http://{address}"));
+        let config = Arc::make_mut(&mut client.config);
+        config.base_url_ws = Some(format!("ws://{address}"));
+        config.api_secret = Some(" \t".into());
+
+        let error = client.connect().await.unwrap_err();
+
+        assert_eq!(error.to_string(), "`api_secret` must not be blank");
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        assert!(!client.is_connected());
+        assert!(client.instrument_subscription.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_reconnect_closes_previous_listen_key_before_rejecting_blank_credentials() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
+            let tx = tx.clone();
+            async move {
+                tx.send((request.method().clone(), request.uri().path().to_string()))
+                    .unwrap();
+                axum::Json(serde_json::Value::default())
+            }
+        });
+
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (mut client, _) = test_execution_client(format!("http://{address}"));
+        *client.listen_key.write() = Some("previous-key".into());
+        client.stop().unwrap();
+        let config = Arc::make_mut(&mut client.config);
+        config.base_url_ws = Some(format!("ws://{address}"));
+        config.api_key = Some("".into());
+
+        let error = client.connect().await.unwrap_err();
+
+        assert_eq!(error.to_string(), "`api_key` must not be blank");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            (axum::http::Method::DELETE, "/fapi/v1/listenKey".to_string())
+        );
+        assert!(rx.is_empty());
+        assert!(client.listen_key.read().is_none());
+        assert!(!client.is_connected());
+        server.abort();
     }
 
     #[rstest]

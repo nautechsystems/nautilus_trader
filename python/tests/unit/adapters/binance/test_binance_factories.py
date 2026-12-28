@@ -196,11 +196,132 @@ def test_binance_exec_config_preserves_trade_lite(
     assert config.use_trade_lite is use_trade_lite
 
 
-def test_live_node_builder_accepts_binance_data_factory() -> None:
+@pytest.mark.parametrize(
+    ("api_key", "api_secret", "env_key", "env_secret", "field"),
+    [
+        ("", None, SMOKE_API_KEY, SMOKE_API_SECRET, "api_key"),
+        ("", SMOKE_API_SECRET, SMOKE_API_KEY, SMOKE_API_SECRET, "api_key"),
+        (SMOKE_API_KEY, " \t", SMOKE_API_KEY, SMOKE_API_SECRET, "api_secret"),
+        (None, None, "\n", SMOKE_API_SECRET, "api_key"),
+        (None, None, SMOKE_API_KEY, " ", "api_secret"),
+        (None, None, None, "\t", "api_secret"),
+    ],
+)
+def test_binance_spot_sbe_rejects_blank_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+    api_key: str | None,
+    api_secret: str | None,
+    env_key: str | None,
+    env_secret: str,
+    field: str,
+) -> None:
+    """
+    Spot SBE rejects a blank credential even when the other field is missing.
+    """
+    if env_key is None:
+        monkeypatch.delenv("BINANCE_TESTNET_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("BINANCE_TESTNET_API_KEY", env_key)
+    monkeypatch.setenv("BINANCE_TESTNET_API_SECRET", env_secret)
+
+    config = BinanceDataClientConfig(
+        environment=BinanceEnvironment.TESTNET,
+        api_key=api_key,
+        api_secret=api_secret,
+    )
+
+    builder = LiveNode.builder("BINANCE-DATA", TraderId("TESTER-001"), Environment.SANDBOX)
+    builder = builder.add_data_client(None, BinanceDataClientFactory(), config)
+
+    with pytest.raises(RuntimeError, match=rf"^`{field}` must not be blank$"):
+        builder.build()
+
+
+@pytest.mark.parametrize(
+    "product_type",
+    [BinanceProductType.SPOT, BinanceProductType.USD_M, BinanceProductType.COIN_M],
+)
+@pytest.mark.parametrize(
+    ("api_key", "api_secret", "field"),
+    [(" ", None, "api_key"), (None, "", "api_secret")],
+)
+def test_binance_execution_rejects_blank_override(
+    monkeypatch: pytest.MonkeyPatch,
+    product_type: BinanceProductType,
+    api_key: str | None,
+    api_secret: str | None,
+    field: str,
+) -> None:
+    """
+    A blank execution credential overrides a populated environment variable.
+    """
+    monkeypatch.setenv("BINANCE_DEMO_API_KEY", SMOKE_API_KEY)
+    monkeypatch.setenv("BINANCE_DEMO_API_SECRET", SMOKE_API_SECRET)
+
+    config = BinanceExecutionClientConfig(
+        account_id=AccountId("BINANCE-001"),
+        product_type=product_type,
+        environment=BinanceEnvironment.DEMO,
+        api_key=api_key,
+        api_secret=api_secret,
+    )
+
+    builder = LiveNode.builder("BINANCE-EXEC", TraderId("TESTER-001"), Environment.SANDBOX)
+    builder = builder.add_exec_client(None, BinanceExecutionClientFactory(), config)
+
+    with pytest.raises(RuntimeError, match=rf"^`{field}` must not be blank$"):
+        builder.build()
+
+
+@pytest.mark.parametrize(
+    "product_type",
+    [BinanceProductType.SPOT, BinanceProductType.USD_M, BinanceProductType.COIN_M],
+)
+def test_binance_data_rejects_incomplete_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+    product_type: BinanceProductType,
+) -> None:
+    """
+    Data clients reject a configured key paired with an environment-only secret.
+    """
+    monkeypatch.setenv("BINANCE_DEMO_API_SECRET", SMOKE_API_SECRET)
+
+    config = BinanceDataClientConfig(
+        product_type=product_type,
+        environment=BinanceEnvironment.DEMO,
+        api_key=SMOKE_API_KEY,
+    )
+
+    builder = LiveNode.builder("BINANCE-DATA", TraderId("TESTER-001"), Environment.SANDBOX)
+    builder = builder.add_data_client(None, BinanceDataClientFactory(), config)
+
+    with pytest.raises(RuntimeError, match=r"^Missing API credentials$"):
+        builder.build()
+
+
+@pytest.mark.parametrize(
+    ("product_type", "mode"),
+    [
+        (BinanceProductType.SPOT, BinanceSpotMarketDataMode.Sbe),
+        (BinanceProductType.SPOT, BinanceSpotMarketDataMode.Json),
+        (BinanceProductType.USD_M, BinanceSpotMarketDataMode.Json),
+        (BinanceProductType.COIN_M, BinanceSpotMarketDataMode.Json),
+    ],
+)
+def test_live_node_builder_accepts_binance_data_factory(
+    monkeypatch: pytest.MonkeyPatch,
+    product_type: BinanceProductType,
+    mode: BinanceSpotMarketDataMode,
+) -> None:
     """
     Test live node builder accepts binance data factory.
     """
     trader_id = TraderId.from_str("TESTER-001")
+    monkeypatch.delenv("BINANCE_API_SECRET", raising=False)
+    if mode == BinanceSpotMarketDataMode.Sbe:
+        monkeypatch.delenv("BINANCE_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("BINANCE_API_KEY", " ")
 
     node = (
         LiveNode.builder("BINANCE-DATA-PYTEST-001", trader_id, Environment.LIVE)
@@ -208,7 +329,8 @@ def test_live_node_builder_accepts_binance_data_factory() -> None:
             None,
             BinanceDataClientFactory(),
             BinanceDataClientConfig(
-                product_type=BinanceProductType.SPOT,
+                product_type=product_type,
+                spot_market_data_mode=mode,
                 environment=BinanceEnvironment.LIVE,
             ),
         )
@@ -219,12 +341,14 @@ def test_live_node_builder_accepts_binance_data_factory() -> None:
     assert node.environment == Environment.LIVE
 
 
-def test_live_node_builder_accepts_binance_exec_factory() -> None:
+def test_live_node_builder_accepts_binance_exec_factory(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     Test live node builder accepts binance exec factory.
     """
     trader_id = TraderId.from_str("TESTER-001")
     account_id = AccountId.from_str("BINANCE-001")
+    monkeypatch.delenv("BINANCE_API_KEY", raising=False)
+    monkeypatch.delenv("BINANCE_API_SECRET", raising=False)
 
     node = (
         LiveNode.builder("BINANCE-EXEC-PYTEST-001", trader_id, Environment.LIVE)

@@ -1826,10 +1826,18 @@ Binance US uses the same variable names as Global Live.
 
 - **Execution.** Each explicit `api_key` or `api_secret` takes precedence. The client reads each omitted
   field from its environment variable. Missing execution credentials stop the node build.
+  Futures execution checks again before each new session and rejects missing or blank credentials.
 - **Data.** Set both fields in the config or omit both. Providing just one stops the build, even if the
   other is available in the environment. Public JSON and Futures data need neither field.
 - **Spot SBE streams.** If you omit both fields, the client looks up the pair in the environment.
   A missing pair prevents connection. A pair with an invalid Ed25519 private key stops the build.
+- **Instrument loading.** The standalone `load_binance_instruments` function rejects blank credentials
+  in the config before sending a request.
+
+The build rejects empty or whitespace-only credentials from the config or from environment variables
+used for fallback. An explicit blank value prevents fallback. When Spot SBE reads the environment, it
+rejects a blank value even if the other variable is unset. The error names the blank field without
+showing its value. Validation preserves non-blank values, including line breaks in PEM keys.
 
 A successful build does not confirm venue permissions.
 
