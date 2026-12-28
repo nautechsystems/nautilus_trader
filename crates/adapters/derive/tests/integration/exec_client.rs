@@ -113,6 +113,7 @@ use rstest::rstest;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
 use ustr::Ustr;
 
 const TEST_WALLET: &str = "0x000000000000000000000000000000000000aaaa";
@@ -18730,6 +18731,224 @@ async fn test_canceled_partial_ioc_late_fill_reaches_execution_engine(#[case] re
     assert_eq!(positions[0].side, PositionSide::Long);
     assert_eq!(positions[0].quantity, Quantity::from("0.500"));
     assert_eq!(positions[0].commissions(), vec![Money::from("0.5 USDC")]);
+}
+
+struct StallingProxy {
+    addr: SocketAddr,
+    stalled: tokio::sync::oneshot::Receiver<()>,
+    release: tokio::sync::oneshot::Sender<()>,
+}
+
+// Relays one WebSocket connection and stops reading client bytes once they pass `limit`
+async fn start_stalling_proxy(upstream: SocketAddr, limit: usize) -> StallingProxy {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stalled_tx, stalled) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+
+    tokio::spawn(async move {
+        let (client, _) = listener.accept().await.unwrap();
+        let server = tokio::net::TcpStream::connect(upstream).await.unwrap();
+        let (mut client_rx, mut client_tx) = client.into_split();
+        let (mut server_rx, mut server_tx) = server.into_split();
+        tokio::spawn(async move { tokio::io::copy(&mut server_rx, &mut client_tx).await });
+
+        let mut head = (&mut client_rx).take(limit as u64);
+        tokio::io::copy(&mut head, &mut server_tx).await.unwrap();
+        stalled_tx.send(()).unwrap();
+        release_rx.await.unwrap();
+        let _ = tokio::io::copy(&mut client_rx, &mut server_tx).await;
+    });
+
+    StallingProxy {
+        addr,
+        stalled,
+        release,
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_timeout_behind_blocked_write_denies_only_unsent_commands() {
+    let instrument_id = InstrumentId::from("ETH-PERP.DERIVE");
+    let modified_id = ClientOrderId::from("STRAT-MODIFIED");
+    let canceled_id = ClientOrderId::from("STRAT-CANCELED");
+    let queued_id = ClientOrderId::from("STRAT-QUEUED");
+    // Exceeds the loopback socket buffers, so its write cannot finish while the proxy stalls
+    let blocking_id = ClientOrderId::from("B".repeat(12 * 1024 * 1024));
+
+    let ws_state = WsState::default();
+    let ws_addr = start_ws_server(ws_state.clone()).await;
+    let proxy = start_stalling_proxy(ws_addr, 64 * 1024).await;
+    let rest_state = RestState {
+        get_order_responses: ws_state.native_orders.clone(),
+        ..Default::default()
+    };
+    let mut tc = build_client_with_config(rest_state, WsState::default(), None, |mut config| {
+        config.base_url_ws = Some(ws_url(proxy.addr).into());
+        config.ws_timeout_secs = Some(1);
+        config.max_matching_requests_per_second = Some(100);
+        config.max_per_instrument_matching_requests_per_second = Some(100);
+        config
+    })
+    .await;
+    tc.client.connect().await.unwrap();
+
+    let submit = |client_order_id| {
+        let order = build_limit_order(
+            instrument_id,
+            client_order_id,
+            OrderSide::Buy,
+            Price::from("3500.00"),
+            Quantity::from("1.000"),
+        );
+        tc.cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+        tc.client.submit_order(submit_cmd(&order)).unwrap();
+    };
+
+    let modify = || {
+        let command = ModifyOrder::new(
+            TraderId::from("TRADER-001"),
+            Some(ClientId::from("DERIVE")),
+            StrategyId::from("S-1"),
+            instrument_id,
+            modified_id,
+            Some(VenueOrderId::from("ord-modified")),
+            Some(Quantity::from("2.000")),
+            Some(Price::from("3505.00")),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+        tc.client.modify_order(command).unwrap();
+    };
+
+    let cancel = |client_order_id, venue_order_id| {
+        let command = CancelOrder::new(
+            TraderId::from("TRADER-001"),
+            Some(ClientId::from("DERIVE")),
+            StrategyId::from("S-1"),
+            instrument_id,
+            client_order_id,
+            Some(VenueOrderId::from(venue_order_id)),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+        tc.client.cancel_order(command).unwrap();
+    };
+
+    for (client_order_id, venue_order_id) in
+        [(modified_id, "ord-modified"), (canceled_id, "ord-canceled")]
+    {
+        let order = order_json_with(
+            venue_order_id,
+            client_order_id.as_str(),
+            "buy",
+            "ETH-PERP",
+            1_700_000_001_000,
+            "open",
+        );
+        *ws_state.order_reply.lock().await =
+            Some(json!({"result": {"order": order, "trades": []}}));
+        submit(client_order_id);
+        let _ = drain_until(
+            &mut tc.rx,
+            |e| matches!(e, ExecutionEvent::Order(OrderEventAny::Accepted(_))),
+            "live order accepted",
+        )
+        .await;
+    }
+
+    submit(blocking_id);
+    tokio::time::timeout(Duration::from_secs(5), proxy.stalled)
+        .await
+        .unwrap()
+        .unwrap();
+    submit(queued_id);
+    modify();
+    cancel(canceled_id, "ord-canceled");
+
+    let mut failures = Vec::new();
+
+    while failures.len() < 3 {
+        let event = drain_until(
+            &mut tc.rx,
+            |e| {
+                matches!(e, ExecutionEvent::Order(event) if !matches!(event, OrderEventAny::Submitted(_)))
+            },
+            "local failure",
+        )
+        .await;
+
+        let ExecutionEvent::Order(event) = event else {
+            unreachable!()
+        };
+
+        failures.push((
+            event.client_order_id(),
+            event.event_type(),
+            event.message().map(|reason| reason.to_string()),
+        ));
+    }
+
+    failures.sort_by_key(|(id, _, _)| *id);
+    proxy.release.send(()).unwrap();
+
+    // Commands that share the ordered connection arrive after anything written before them
+    modify();
+    let updated = drain_until(
+        &mut tc.rx,
+        |e| matches!(e, ExecutionEvent::Order(_)),
+        "later modify applied",
+    )
+    .await;
+    cancel(modified_id, "ord-replaced-1");
+    wait_until(
+        || async { !ws_state.cancelled_orders.lock().await.is_empty() },
+        "later cancel written",
+    )
+    .await;
+
+    let reason = Some("Order request timed out before dispatch".to_string());
+    assert_eq!(
+        failures,
+        [
+            (canceled_id, OrderEventType::CancelDenied, reason.clone()),
+            (modified_id, OrderEventType::ModifyDenied, reason.clone()),
+            (queued_id, OrderEventType::Rejected, reason),
+        ]
+    );
+    let ExecutionEvent::Order(OrderEventAny::Updated(updated)) = updated else {
+        panic!("expected the later modify to apply, was {updated:?}");
+    };
+
+    assert_eq!(updated.client_order_id, modified_id);
+    assert_eq!(
+        updated.venue_order_id,
+        Some(VenueOrderId::from("ord-replaced-1"))
+    );
+
+    let submitted = ws_state.submitted_orders.lock().await;
+    let labels: Vec<_> = submitted
+        .iter()
+        .map(|body| ClientOrderId::from(body["label"].as_str().unwrap()))
+        .collect();
+    assert_eq!(labels.len(), 3);
+    assert!(labels == [modified_id, canceled_id, blocking_id]);
+    let replaced = ws_state.replace_orders.lock().await;
+    assert_eq!(replaced.len(), 1);
+    assert_eq!(replaced[0]["order_id_to_cancel"], "ord-modified");
+    let canceled = ws_state.cancelled_orders.lock().await;
+    assert_eq!(canceled.len(), 1);
+    assert_eq!(canceled[0]["order_id"], "ord-replaced-1");
+    assert_eq!(ws_state.request_methods.lock().await.len(), 1);
 }
 
 #[rstest]

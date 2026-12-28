@@ -1018,12 +1018,16 @@ lists remain supported.
 
 ### Order rejection semantics
 
-State-changing writes (`submit_order`, `modify_order`, `cancel_order`) are sent once over the
-WebSocket and **are not replayed**. The WebSocket request outcome determines whether the
-adapter emits a rejection or waits for reconciliation.
+The adapter sends each state-changing write (`submit_order`, `modify_order`, `cancel_order`) at most
+once over the WebSocket.
 
 If the private WebSocket session is unavailable, the adapter can reject commands before sending them
 with `WebSocket execution session is unavailable`.
+
+If a timeout, reconnect, or disconnect ends a queued request before the adapter starts to write it, the
+adapter can prove it stayed local. It emits `OrderRejected` for a tracked submit after `OrderSubmitted`, `OrderModifyDenied`
+for a pending modification, or `OrderCancelDenied` for a per-order cancel, including cancels in explicit batches.
+A modify or cancel denial settles the command and leaves the order subject to venue updates.
 
 #### Definitive failures
 
@@ -1069,7 +1073,8 @@ narrow:
 - A successful response whose venue order ID cannot be represented. The adapter retains the known command
   identity and pending replacement state for reconciliation. If that ID remains unrepresentable, status and
   fill reports cannot track the venue order. Inspect venue state using the logged command identity.
-- Request timeouts, dropped responses on reconnect, and transport errors.
+- Timeouts, reconnects, disconnects, and transport errors after the adapter starts to write a request, when
+  delivery stays unconfirmed.
 
 This distinction protects both sides of the order lifecycle. A false terminal rejection can make the engine
 treat a live order as rejected. A false ambiguous outcome can leave an unplaced order hanging in `Submitted`
@@ -1159,8 +1164,7 @@ definitive local throttling error before enqueueing the write. Instrument credit
 HTTP order methods and direct WebSocket signed-order methods accept already-signed bodies.
 Callers must account for pacing delays within those signatures' validity periods.
 
-Venue throttling remains a definitive rejection. Transport failures, timeouts, and ambiguous write outcomes
-require reconciliation. The adapter does not blindly retry signed writes.
+Venue throttling is a definitive rejection. Writes with unconfirmed delivery require reconciliation.
 
 ## WebSocket recovery
 
@@ -1200,7 +1204,7 @@ frame as a dead connection. The selected transport can report a missed Pong soon
   cache refresh. The initial private subscription deadline includes waiting for session recovery. After the
   subscribed account refresh, startup requires an authenticated session on the current socket within
   `ws_timeout_secs`. Heartbeat detection and reconnect backoff use separate timing.
-- **State-changing requests.** The adapter sends them once and never replays them. See
+- **State-changing requests.** The adapter sends them at most once. See
   [Order rejection semantics](#order-rejection-semantics).
 - **Execution session recovery.** After three retryable failures on one connection or a recovery request
   timeout, the execution client replaces the socket and keeps retrying. The delay between attempts to replace the
@@ -1446,7 +1450,7 @@ Class/struct: `DeriveExecutionClientConfig`.
 | `ws_timeout_secs`         | `None`    | Per-operation WebSocket timeout (login, subscribe, read, write) in seconds. Unset uses 10s. |
 | `ws_connect_timeout_secs` | `15`      | WebSocket handshake timeout per connection attempt, in seconds.                             |
 | `transport_backend`       | `Sockudo` | WebSocket transport backend (`Sockudo` or `Tungstenite`).                                   |
-| `max_retries`             | `3`       | Retry attempts for idempotent REST reads. Order writes are sent once and never replayed.    |
+| `max_retries`             | `3`       | Retry attempts for idempotent REST reads. Order writes are sent at most once.               |
 | `retry_delay_initial_ms`  | `100`     | Initial REST retry delay in milliseconds.                                                   |
 | `retry_delay_max_ms`      | `5,000`   | Maximum REST retry backoff in milliseconds.                                                 |
 
