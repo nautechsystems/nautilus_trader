@@ -1085,6 +1085,8 @@ class StrategyConfig:
     @property
     def market_exit_reduce_only(self) -> bool: ...
     @property
+    def cancel_algo_orders_on_start(self) -> bool: ...
+    @property
     def use_uuid_client_order_ids(self) -> bool: ...
     @property
     def use_hyphens_in_client_order_ids(self) -> bool: ...
@@ -1107,6 +1109,7 @@ class StrategyConfig:
         market_exit_max_attempts: int = 100,
         market_exit_time_in_force: model.TimeInForce = model.TimeInForce.GTC,
         market_exit_reduce_only: bool = True,
+        cancel_algo_orders_on_start: bool = False,
         use_uuid_client_order_ids: bool = False,
         use_hyphens_in_client_order_ids: bool = True,
         log_events: bool = True,

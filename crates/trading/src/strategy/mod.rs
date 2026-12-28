@@ -1431,6 +1431,9 @@ pub trait Strategy: DataActor {
     ///
     /// Override this method to implement custom initialization logic.
     /// The default implementation reactivates GTD timers if `manage_gtd_expiry` is enabled.
+    /// An override replaces this step: when `manage_gtd_expiry` is enabled, it must call
+    /// [`Strategy::reactivate_gtd_timers`] to keep managed expiry for open GTD orders restored from
+    /// the cache. Implementing [`DataActor::on_start`] does not replace this step.
     ///
     /// # Errors
     ///
@@ -2156,6 +2159,56 @@ where
 
         Ok(())
     }
+}
+
+/// Requests cancellation of the strategy's working execution algorithm orders if
+/// [`StrategyConfig::cancel_algo_orders_on_start`] is enabled.
+///
+/// Runtime hosts call this before [`Strategy::on_start`], so an override cannot skip it. A failed
+/// request is logged and does not prevent the remaining requests.
+///
+/// # Errors
+///
+/// Returns an error if the option is enabled and the strategy is not registered.
+#[doc(hidden)]
+pub fn cancel_algo_orders_on_start<T>(strategy: &mut T) -> anyhow::Result<()>
+where
+    T: Strategy + StrategyNative + ?Sized,
+{
+    let core = StrategyNative::strategy_core_mut(strategy);
+    if !core.config.cancel_algo_orders_on_start {
+        return Ok(());
+    }
+
+    let strategy_id = registered_strategy_id(core)?;
+
+    if !core.actor.is_registered() {
+        anyhow::bail!("Strategy {strategy_id} is not registered with a trader");
+    }
+
+    let client_order_ids: Vec<ClientOrderId> = core
+        .cache_ref()
+        .orders_open(None, None, Some(&strategy_id), None, None)
+        .into_iter()
+        .filter(|order| order.exec_algorithm_id().is_some() && order.status().is_cancellable())
+        .map(|order| order.client_order_id())
+        .collect();
+
+    if !client_order_ids.is_empty() {
+        log::info!(
+            "Canceling {} working execution algorithm order{} for {strategy_id}",
+            client_order_ids.len(),
+            if client_order_ids.len() == 1 { "" } else { "s" }
+        );
+    }
+
+    for client_order_id in client_order_ids {
+        if let Err(e) = strategy.cancel_order(client_order_id, None, None) {
+            log::error!("Failed to cancel execution algorithm order {client_order_id}: {e}");
+        }
+    }
+
+    Ok(())
 }
 
 /// Routes a time event through framework-managed strategy handlers.
@@ -3028,7 +3081,8 @@ mod tests {
             order::spec::{
                 OrderAcceptedSpec, OrderCancelDeniedSpec, OrderCancelRejectedSpec,
                 OrderCanceledSpec, OrderEmulatedSpec, OrderExpiredSpec, OrderFillVoidedSpec,
-                OrderFilledSpec, OrderModifyRejectedSpec, OrderRejectedSpec, OrderReleasedSpec,
+                OrderFilledSpec, OrderModifyRejectedSpec, OrderPendingCancelSpec,
+                OrderPendingUpdateSpec, OrderRejectedSpec, OrderReleasedSpec, OrderTriggeredSpec,
                 OrderUpdatedSpec,
             },
         },
@@ -3088,6 +3142,7 @@ mod tests {
     #[derive(Debug)]
     struct StartOverrideStrategy {
         core: StrategyCore,
+        open_statuses_on_start: Vec<OrderStatus>,
     }
 
     #[derive(Debug)]
@@ -3135,6 +3190,13 @@ mod tests {
 
     nautilus_strategy!(StartOverrideStrategy, {
         fn on_start(&mut self) -> anyhow::Result<()> {
+            self.open_statuses_on_start = self
+                .core
+                .cache_ref()
+                .orders_open(None, None, None, None, None)
+                .iter()
+                .map(|order| order.status())
+                .collect();
             Ok(())
         }
     });
@@ -3590,6 +3652,132 @@ mod tests {
             Some(ClientOrderId::from(client_order_id)),
             None,
         ))
+    }
+
+    fn make_algorithm_order(
+        client_order_id: &str,
+        strategy_id: &str,
+        exec_algorithm_id: Option<&str>,
+        status: OrderStatus,
+    ) -> OrderAny {
+        let client_order_id = ClientOrderId::from(client_order_id);
+        let mut builder = OrderTestBuilder::new(OrderType::StopLimit);
+        builder
+            .trader_id(TraderId::from("TRADER-001"))
+            .strategy_id(StrategyId::from(strategy_id))
+            .instrument_id(InstrumentId::from("BTCUSDT.BINANCE"))
+            .client_order_id(client_order_id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1.0"))
+            .price(Price::from("50000.0"))
+            .trigger_price(Price::from("49000.0"));
+
+        if let Some(exec_algorithm_id) = exec_algorithm_id {
+            builder
+                .exec_algorithm_id(ExecAlgorithmId::from(exec_algorithm_id))
+                .exec_spawn_id(ClientOrderId::from("O-1"));
+        }
+
+        let mut order = builder.build();
+        if status == OrderStatus::Initialized {
+            return order;
+        }
+
+        let account_id = AccountId::from("ACC-001");
+        let venue_order_id = VenueOrderId::from(client_order_id.as_str());
+        order
+            .apply(TestOrderEventStubs::submitted(&order, account_id))
+            .unwrap();
+
+        if status == OrderStatus::Submitted {
+            return order;
+        }
+
+        order
+            .apply(TestOrderEventStubs::accepted(
+                &order,
+                account_id,
+                venue_order_id,
+            ))
+            .unwrap();
+
+        let trader_id = order.trader_id();
+        let strategy_id = order.strategy_id();
+        let instrument_id = order.instrument_id();
+
+        let event = match status {
+            OrderStatus::Accepted => return order,
+            OrderStatus::Triggered => OrderEventAny::Triggered(
+                OrderTriggeredSpec::builder()
+                    .trader_id(trader_id)
+                    .strategy_id(strategy_id)
+                    .instrument_id(instrument_id)
+                    .client_order_id(client_order_id)
+                    .venue_order_id(venue_order_id)
+                    .account_id(account_id)
+                    .build(),
+            ),
+            OrderStatus::PendingUpdate => OrderEventAny::PendingUpdate(
+                OrderPendingUpdateSpec::builder()
+                    .trader_id(trader_id)
+                    .strategy_id(strategy_id)
+                    .instrument_id(instrument_id)
+                    .client_order_id(client_order_id)
+                    .venue_order_id(venue_order_id)
+                    .account_id(account_id)
+                    .build(),
+            ),
+            OrderStatus::PendingCancel => OrderEventAny::PendingCancel(
+                OrderPendingCancelSpec::builder()
+                    .trader_id(trader_id)
+                    .strategy_id(strategy_id)
+                    .instrument_id(instrument_id)
+                    .client_order_id(client_order_id)
+                    .venue_order_id(venue_order_id)
+                    .account_id(account_id)
+                    .build(),
+            ),
+            OrderStatus::PartiallyFilled => OrderEventAny::Filled(
+                OrderFilledSpec::builder()
+                    .trader_id(trader_id)
+                    .strategy_id(strategy_id)
+                    .instrument_id(instrument_id)
+                    .client_order_id(client_order_id)
+                    .venue_order_id(venue_order_id)
+                    .account_id(account_id)
+                    .order_side(OrderSide::Buy)
+                    .order_type(OrderType::StopLimit)
+                    .last_qty(Quantity::from("0.4"))
+                    .last_px(Price::from("50000.0"))
+                    .build(),
+            ),
+            OrderStatus::Canceled => make_canceled(client_order_id),
+            _ => panic!("Unsupported order status {status}"),
+        };
+
+        order.apply(event).unwrap();
+        assert_eq!(order.status(), status);
+        order
+    }
+
+    fn save_exec_commands() -> TypedIntoMessageSavingHandler<TradingCommand> {
+        let (handler, messages) =
+            get_typed_into_message_saving_handler(Some(Ustr::from("ExecEngine.queue_execute")));
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::exec_engine_queue_execute(),
+            handler,
+        );
+        messages
+    }
+
+    fn canceled_order_ids(commands: &[TradingCommand]) -> Vec<String> {
+        commands
+            .iter()
+            .map(|command| match command {
+                TradingCommand::CancelOrder(command) => command.client_order_id.to_string(),
+                _ => panic!("Expected CancelOrder, was {command:?}"),
+            })
+            .collect()
     }
 
     fn add_order_to_cache(strategy: &TestStrategy, order: &OrderAny) {
@@ -5303,6 +5491,7 @@ mod tests {
                 order_id_tag: Some("001".to_string()),
                 ..Default::default()
             }),
+            open_statuses_on_start: Vec::new(),
         };
 
         strategy
@@ -5317,6 +5506,50 @@ mod tests {
         assert_eq!(
             client_order_id,
             ClientOrderId::from("O-19700101-000000-001-001-4")
+        );
+    }
+
+    #[rstest]
+    fn test_start_cancels_algorithm_orders_when_strategy_overrides_on_start() {
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+
+        let portfolio = Rc::new(RefCell::new(Portfolio::new(
+            clock.clone(),
+            cache.clone(),
+            None,
+        )));
+
+        let order = make_algorithm_order("O-1", "TEST-001", Some("TWAP"), OrderStatus::Accepted);
+        cache
+            .borrow_mut()
+            .add_order(order, None, None, false)
+            .unwrap();
+        cache.borrow_mut().build_index();
+        let exec_messages = save_exec_commands();
+
+        let mut strategy = StartOverrideStrategy {
+            core: StrategyCore::new(StrategyConfig {
+                strategy_id: Some(StrategyId::from("TEST-001")),
+                order_id_tag: Some("001".to_string()),
+                cancel_algo_orders_on_start: true,
+                ..Default::default()
+            }),
+            open_statuses_on_start: Vec::new(),
+        };
+
+        strategy
+            .core
+            .register(TraderId::from("TRADER-001"), clock, cache, portfolio)
+            .unwrap();
+        strategy.initialize().unwrap();
+
+        strategy.start().unwrap();
+
+        assert_eq!(canceled_order_ids(&exec_messages.get_messages()), ["O-1"]);
+        assert_eq!(
+            strategy.open_statuses_on_start,
+            [OrderStatus::PendingCancel]
         );
     }
 
@@ -7896,6 +8129,154 @@ mod tests {
                 OrderStatus::Accepted
             );
         }
+    }
+
+    #[rstest]
+    #[case::enabled(true)]
+    #[case::disabled(false)]
+    fn test_component_start_cancels_working_algorithm_orders(#[case] enabled: bool) {
+        let mut strategy = create_test_strategy();
+        assert!(!strategy.core.config.cancel_algo_orders_on_start);
+        strategy.core.config.cancel_algo_orders_on_start = enabled;
+        register_strategy(&mut strategy);
+
+        let selected = [
+            ("O-1", OrderStatus::Accepted),
+            ("O-2", OrderStatus::Triggered),
+            ("O-3", OrderStatus::PendingUpdate),
+            ("O-4", OrderStatus::PartiallyFilled),
+        ];
+
+        let skipped = [
+            ("O-5", "TEST-001", Some("TWAP"), OrderStatus::Initialized),
+            ("O-6", "TEST-001", Some("TWAP"), OrderStatus::Submitted),
+            ("O-7", "TEST-001", Some("TWAP"), OrderStatus::PendingCancel),
+            ("O-8", "TEST-001", Some("TWAP"), OrderStatus::Canceled),
+            ("O-9", "TEST-001", None, OrderStatus::Accepted),
+            ("O-10", "OTHER-002", Some("TWAP"), OrderStatus::Accepted),
+        ];
+
+        for (id, status) in selected {
+            let order = make_algorithm_order(id, "TEST-001", Some("TWAP"), status);
+            add_order_to_cache(&strategy, &order);
+        }
+
+        for (id, strategy_id, exec_algorithm_id, status) in skipped {
+            let order = make_algorithm_order(id, strategy_id, exec_algorithm_id, status);
+            add_order_to_cache(&strategy, &order);
+        }
+
+        strategy.core.cache_rc().borrow_mut().build_index();
+
+        let exec_messages = save_exec_commands();
+        let (algo_handler, algo_messages) =
+            get_any_saving_handler::<TradingCommand>(Some(Ustr::from("TWAP.execute")));
+        msgbus::register_any("TWAP.execute".into(), algo_handler);
+
+        Component::start(&mut strategy).unwrap();
+
+        let commands = exec_messages.get_messages();
+
+        let expected_ids = if enabled {
+            vec!["O-1", "O-2", "O-3", "O-4"]
+        } else {
+            vec![]
+        };
+
+        assert_eq!(strategy.state(), ComponentState::Running);
+        assert_eq!(strategy.start_calls, 1);
+        assert_eq!(canceled_order_ids(&commands), expected_ids);
+        assert!(algo_messages.get_messages().is_empty());
+
+        let cache = strategy.core.cache_ref();
+
+        for (id, status) in selected {
+            let expected = if enabled {
+                OrderStatus::PendingCancel
+            } else {
+                status
+            };
+
+            let order = cache.order(&ClientOrderId::from(id)).unwrap();
+            assert_eq!(order.status(), expected, "{id}");
+        }
+
+        for (id, _, _, status) in skipped {
+            let order = cache.order(&ClientOrderId::from(id)).unwrap();
+            assert_eq!(order.status(), status, "{id}");
+        }
+    }
+
+    #[rstest]
+    fn test_component_start_routes_algorithm_cancel_to_order_client() {
+        let mut strategy = create_test_strategy();
+        strategy.core.config.cancel_algo_orders_on_start = true;
+        register_strategy(&mut strategy);
+        let order = make_algorithm_order("O-1", "TEST-001", Some("TWAP"), OrderStatus::Accepted);
+        let client_id = ClientId::from("BINANCE-2");
+        strategy
+            .core
+            .cache_rc()
+            .borrow_mut()
+            .add_order(order.clone(), None, Some(client_id), true)
+            .unwrap();
+        strategy.core.cache_rc().borrow_mut().build_index();
+        let exec_messages = save_exec_commands();
+
+        Component::start(&mut strategy).unwrap();
+
+        let commands = exec_messages.get_messages();
+
+        let [TradingCommand::CancelOrder(command)] = commands.as_slice() else {
+            panic!("Expected one CancelOrder, was {commands:?}");
+        };
+
+        assert_eq!(command.trader_id, order.trader_id());
+        assert_eq!(command.client_id, Some(client_id));
+        assert_eq!(command.strategy_id, order.strategy_id());
+        assert_eq!(command.instrument_id, order.instrument_id());
+        assert_eq!(command.client_order_id, order.client_order_id());
+        assert_eq!(command.venue_order_id, order.venue_order_id());
+    }
+
+    #[rstest]
+    fn test_cancel_algo_orders_on_start_requires_registration() {
+        let mut strategy = create_test_strategy();
+        strategy.core.config.cancel_algo_orders_on_start = true;
+
+        let error = cancel_algo_orders_on_start(&mut strategy).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Strategy TEST-001 is not registered with a trader"
+        );
+    }
+
+    #[rstest]
+    fn test_component_start_continues_after_algorithm_cancel_error() {
+        let mut strategy = create_test_strategy();
+        strategy.core.config.cancel_algo_orders_on_start = true;
+        register_strategy(&mut strategy);
+        let mut failing =
+            make_algorithm_order("O-1", "TEST-001", Some("TWAP"), OrderStatus::Accepted);
+
+        let OrderAny::StopLimit(order) = &mut failing else {
+            panic!("Expected a StopLimitOrder");
+        };
+
+        order.account_id = None;
+        let succeeding =
+            make_algorithm_order("O-2", "TEST-001", Some("TWAP"), OrderStatus::Accepted);
+        add_order_to_cache(&strategy, &failing);
+        add_order_to_cache(&strategy, &succeeding);
+        strategy.core.cache_rc().borrow_mut().build_index();
+        let exec_messages = save_exec_commands();
+
+        Component::start(&mut strategy).unwrap();
+
+        let commands = exec_messages.get_messages();
+        assert_eq!(strategy.state(), ComponentState::Running);
+        assert_eq!(canceled_order_ids(&commands), ["O-2"]);
     }
 
     #[rstest]

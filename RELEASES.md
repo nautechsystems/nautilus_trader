@@ -5,6 +5,7 @@ Released on TBD (UTC).
 ### Enhancements
 
 - Added `DataActor` streaming data subscriptions and unsubscriptions without a native core
+- Added `StrategyConfig.cancel_algo_orders_on_start` to request cancellation of algorithm orders on start
 - Added support for Binance Global Spot order book snapshots up to 7,500 levels per side
 
 ### Breaking Changes
@@ -13,6 +14,7 @@ Released on TBD (UTC).
 - Renamed `Position::inverse_gross_pnl_closed` to `gross_pnl_closed`
 - Changed position `realized_return` to divide total closing PnL by the entry value of the closed quantity
 - Changed Arrow columns for order and fill records; migrate catalogs before consolidating or filtering on new columns
+- Changed Python `StrategyConfig` argument order after `market_exit_reduce_only`; pass later arguments by keyword
 
 ### Security
 

@@ -97,6 +97,7 @@ macro_rules! nautilus_strategy {
 
             fn dispatch_start(&mut self) -> $crate::_macro_reexports::anyhow::Result<()> {
                 self.$field.restore_order_id_counts();
+                $crate::strategy::cancel_algo_orders_on_start(self)?;
                 $crate::strategy::Strategy::on_start(self)?;
                 $crate::_macro_reexports::DataActor::on_start(self)
             }

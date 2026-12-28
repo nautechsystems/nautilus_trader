@@ -416,6 +416,7 @@ pub(crate) mod serial_tests {
             StartupMassStatusExecutionClient, StartupMassStatusExecutionClientConfig,
             StartupMassStatusExecutionClientFactory, add_reconciliation_test_account,
         },
+        startup_execution::run_until_started,
         *,
     };
 
@@ -3783,6 +3784,90 @@ pub(crate) mod serial_tests {
         }
 
         node.stop().await.unwrap();
+        node.dispose();
+    }
+
+    #[rstest]
+    #[case::working(true, OrderStatus::Accepted, 1, OrderStatus::PendingCancel)]
+    #[case::closed_at_venue(true, OrderStatus::Canceled, 0, OrderStatus::Canceled)]
+    #[case::disabled(false, OrderStatus::Accepted, 0, OrderStatus::Accepted)]
+    #[tokio::test]
+    async fn test_strategy_start_cancels_reconciled_algorithm_order(
+        #[case] enabled: bool,
+        #[case] venue_status: OrderStatus,
+        #[case] expected_cancels: usize,
+        #[case] expected_status: OrderStatus,
+    ) {
+        let client_id = ClientId::from("SOURCE-CLIENT");
+        let account_id = AccountId::from("BLOCKING-REPORT-001");
+        let venue = Venue::from("SOURCE");
+        let strategy_id = StrategyId::from("CANCEL-ALGO-001");
+        let client_order_id = ClientOrderId::from("O-ALGO");
+        let venue_order_id = VenueOrderId::from("V-ALGO");
+        let state = StartupMassStatusClientState::default();
+        let mut mass_status =
+            ExecutionMassStatus::new(client_id, account_id, venue, UnixNanos::default(), None);
+        mass_status.add_order_reports(vec![test_order_report(
+            account_id,
+            client_order_id,
+            venue_order_id,
+            venue_status,
+        )]);
+        *state.mass_status.lock() = Some(mass_status);
+        let mut node = live_node_with_available_mass_status(
+            "CancelAlgoOrdersNode",
+            state.clone(),
+            client_id,
+            account_id,
+            venue,
+        );
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .strategy_id(strategy_id)
+            .instrument_id(crypto_perpetual_ethusdt().id())
+            .client_order_id(client_order_id)
+            .quantity(Quantity::from("10.0"))
+            .price(Price::from("100.0"))
+            .exec_algorithm_id(ExecAlgorithmId::from("TWAP"))
+            .exec_spawn_id(client_order_id)
+            .build();
+        let submitted = TestOrderEventStubs::submitted(&order, account_id);
+        order.apply(submitted).unwrap();
+        let accepted = TestOrderEventStubs::accepted(&order, account_id, venue_order_id);
+        order.apply(accepted).unwrap();
+
+        {
+            let cache = node.kernel().cache();
+            let mut cache = cache.borrow_mut();
+            cache
+                .add_order(order, None, Some(client_id), false)
+                .unwrap();
+            cache.build_index();
+        }
+
+        node.add_strategy(TestStrategy::new(StrategyConfig {
+            strategy_id: Some(strategy_id),
+            cancel_algo_orders_on_start: enabled,
+            ..Default::default()
+        }))
+        .unwrap();
+
+        run_until_started(&mut node, NodeRunMode::Owned).await;
+
+        let order = node
+            .kernel()
+            .cache()
+            .borrow()
+            .order_owned(&client_order_id)
+            .unwrap();
+        assert_eq!(
+            state.cancel_orders_received.load(Ordering::Relaxed),
+            expected_cancels
+        );
+        assert_eq!(
+            state.cancel_orders_while_connected.load(Ordering::Relaxed),
+            expected_cancels > 0
+        );
+        assert_eq!(order.status(), expected_status);
         node.dispose();
     }
 

@@ -513,6 +513,7 @@ def test_strategy_construction_with_config() -> None:
         100,
         TimeInForce.GTC,
         False,
+        False,
         True,
         True,
         True,
@@ -2201,6 +2202,7 @@ def test_strategy_config_defaults() -> None:
     assert config.market_exit_max_attempts == 100
     assert config.market_exit_time_in_force == TimeInForce.GTC
     assert config.market_exit_reduce_only is True
+    assert config.cancel_algo_orders_on_start is False
     assert config.use_uuid_client_order_ids is False
     assert config.use_hyphens_in_client_order_ids is True
     assert config.log_events is True
@@ -2226,6 +2228,7 @@ def test_strategy_config_with_explicit_values() -> None:
         5,
         TimeInForce.IOC,
         False,
+        True,
         False,
         False,
         False,
@@ -2244,6 +2247,7 @@ def test_strategy_config_with_explicit_values() -> None:
     assert config.market_exit_max_attempts == 5
     assert config.market_exit_time_in_force == TimeInForce.IOC
     assert config.market_exit_reduce_only is False
+    assert config.cancel_algo_orders_on_start is True
     assert config.use_uuid_client_order_ids is False
     assert config.use_hyphens_in_client_order_ids is False
     assert config.log_events is False

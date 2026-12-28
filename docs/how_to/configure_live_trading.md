@@ -463,9 +463,11 @@ For a complete parameter list see the `StrategyConfig`
 | `external_order_instrument_ids` | None    | Serializable intent to claim external orders and reconciliation activity by instrument.            |
 | `manage_contingent_orders`      | False   | Manage open, non-active-local OTO, OCO, and OUO relationships.                                     |
 | `manage_gtd_expiry`             | False   | Manage GTD expirations for orders.                                                                 |
+| `cancel_algo_orders_on_start`   | False   | Request cancellation of working execution algorithm orders on start.                               |
 
 See [Claiming external orders](../concepts/strategies.md#claiming-external-orders) for active claim
-lifecycle and runtime updates.
+lifecycle and runtime updates, and [Live restarts](../concepts/execution/algorithms.md#live-restarts)
+for the orders that `cancel_algo_orders_on_start` selects.
 
 The `OrderEmulator` retains active-local contingent orders. See
 [Advanced orders](../concepts/orders/advanced.md#strategy-managed-contingencies) for ownership and
