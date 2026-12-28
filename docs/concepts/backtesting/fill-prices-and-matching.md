@@ -43,7 +43,7 @@ With an L1 book, the recorded market exposes only the best bid and ask:
 | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------- |
 | `MARKET`, `MARKET_IF_TOUCHED`, `STOP_MARKET`, and `TRAILING_STOP_MARKET` | Use the market or trigger-price rule, then fill any residual one tick worse.    |
 | `MARKET_TO_LIMIT`                                                        | Uses the best opposite quote, then rests the remainder at the first fill price. |
-| Limit-style taker                                                        | Uses the best crossed quote, bounded by the limit price.                        |
+| Limit-style taker                                                        | Uses the best crossed quote or trigger-price rule, bounded by the limit price.  |
 | Limit-style maker                                                        | Uses the limit price when matched by a trade or market move.                    |
 
 After eligible market-style orders exhaust displayed L1 size, the engine fills the residual one
@@ -62,13 +62,13 @@ book, the engine fills at the order's limit price. It caps that fill's quantity 
 Fill models can change prices or provide a synthetic depth book. See
 [fill models](fill-models.md).
 
-### Triggered market-order fills with bars
+### Triggered order fills with bars
 
-Bar execution distinguishes a gap from an intrabar move for `STOP_MARKET`, `MARKET_IF_TOUCHED`, and
-`TRAILING_STOP_MARKET` orders.
+Bar execution distinguishes a gap from an intrabar move when it triggers an order.
 
-If the bar opens beyond the trigger, the order fills at the simulated market price. For example, a
-SELL stop at 100 can fill at 90 when the next bar opens at 90.
+If the bar opens beyond the trigger, a market-style order fills at the simulated market price. For
+example, a SELL stop at 100 can fill at 90 when the next bar opens at 90. A limit-style order uses
+the same price when its limit allows it, and otherwise rests at its limit.
 
 If the bar opens before the trigger and a later high, low, or close moves through it, the engine
 uses the trigger price. For example:
@@ -77,6 +77,16 @@ uses the trigger price. For example:
 1. The bar opens at 102.
 1. The low reaches 98.
 1. The order fills at 100.
+
+The trigger price also applies to `STOP_LIMIT`, `LIMIT_IF_TOUCHED`, and `TRAILING_STOP_LIMIT` orders
+when the limit allows it, even if the high, low, or close ends beyond the limit. For example, a SELL
+stop-limit with a trigger at 95 and a limit at 94 fills at 95 when the low reaches 90. If the trigger
+is outside the limit, the order rests at its limit after triggering.
+
+A limit-style fill cannot exceed the size of the high, low, or close that triggers it. Any remainder
+rests at the limit instead of filling one tick worse. This rule for limit-style orders does not apply
+to post-only orders, orders already resting after a trigger, or fill models that supply their own
+book or fill limit orders inside the spread.
 
 This rule assumes a continuous move through the trigger. Use quote, trade, or order book data when
 the strategy requires more precise gap and path behavior.
@@ -90,7 +100,7 @@ Mark prices can use any precision supported by the build, including precision fi
 instrument's tick size.
 
 Marks supply no executable prices or liquidity. Triggered orders use the normal fill rules against
-the executable market. Mark-triggered market orders use market prices even during bar execution;
+the executable market. Mark-triggered orders use market prices even during bar execution;
 they do not use the bar trigger-price rule above. Mark-price bars do not drive execution.
 
 ### Trailing stops

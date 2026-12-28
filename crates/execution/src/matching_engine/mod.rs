@@ -3773,7 +3773,7 @@ impl OrderMatchingEngine {
         if self.core.is_limit_matched(order.order_side(), limit_px) {
             let mut snapshot = order.clone();
             snapshot.set_liquidity_side(LiquiditySide::Taker);
-            self.fill_limit_order_with_snapshot(snapshot);
+            self.fill_limit_order_with_snapshot(snapshot, None);
 
             // A remainder from the initial taker attempt rests as maker
             if self.core.order_exists(order.client_order_id())
@@ -4443,17 +4443,26 @@ impl OrderMatchingEngine {
         &mut self,
         order: &OrderAny,
         leaves_qty: Quantity,
+        bar_trigger_price: Option<Price>,
         journal: Option<&mut ConsumptionJournal>,
     ) -> Vec<(Price, Quantity)> {
         let order_price = order.price().expect("Limit order must have a price");
+
+        // A bar trigger price fill takes the size of the leg even when the leg ends beyond the limit
+        let crossing_price = match (bar_trigger_price, order.order_side()) {
+            (None, _) => order_price,
+            (Some(_), OrderSide::Buy) => Price::max(FIXED_PRECISION),
+            (Some(_), OrderSide::Sell) => Price::min(FIXED_PRECISION),
+        };
 
         // Simulating only the requested quantity can miss liquidity behind depleted levels
         let mut fills = if self.config.liquidity_consumption {
             let size_prec = self.instrument.size_precision();
             self.book
-                .get_all_crossed_levels(order.order_side(), order_price, size_prec)
+                .get_all_crossed_levels(order.order_side(), crossing_price, size_prec)
         } else {
-            let book_order = BookOrder::new(order.order_side(), order_price, order.quantity(), 1);
+            let book_order =
+                BookOrder::new(order.order_side(), crossing_price, order.quantity(), 1);
             self.book.simulate_fills(&book_order)
         };
 
@@ -4467,17 +4476,21 @@ impl OrderMatchingEngine {
             return fills;
         }
 
-        // Keep the original book levels for consumption when maker fill prices change
-        let book_prices = if order.liquidity_side() == Some(LiquiditySide::Maker) {
-            let prices = self
-                .config
-                .liquidity_consumption
-                .then(|| fills.iter().map(|(price, _)| *price).collect::<Vec<_>>());
+        // Keep the original book levels for consumption when fill prices change
+        let is_maker = order.liquidity_side() == Some(LiquiditySide::Maker);
+        let book_prices = (self.config.liquidity_consumption
+            && (is_maker || bar_trigger_price.is_some()))
+        .then(|| fills.iter().map(|(price, _)| *price).collect::<Vec<_>>());
+
+        if let Some(trigger_price) = bar_trigger_price {
+            for (price, _) in &mut fills {
+                *price = trigger_price;
+            }
+        }
+
+        if is_maker {
             self.adjust_maker_fill_prices(order, order_price, &mut fills);
-            prices
-        } else {
-            None
-        };
+        }
 
         self.apply_liquidity_consumption(
             fills,
@@ -4664,6 +4677,7 @@ impl OrderMatchingEngine {
         &mut self,
         order: &OrderAny,
         leaves_qty: Quantity,
+        bar_trigger_price: Option<Price>,
         journal: Option<&mut ConsumptionJournal>,
     ) -> anyhow::Result<Vec<(Price, Quantity)>> {
         if let Some(book) = self.fill_model.get_orderbook_for_fill_simulation(
@@ -4673,11 +4687,19 @@ impl OrderMatchingEngine {
             self.core.ask,
         )? && let Some(limit_price) = order.price()
         {
+            // The bar trigger price does not apply to a book from the fill model, so a leg beyond
+            // the limit leaves the order resting
+            if bar_trigger_price.is_some()
+                && !self.core.is_limit_matched(order.order_side(), limit_price)
+            {
+                return Ok(Vec::new());
+            }
+
             let book_order = BookOrder::new(order.order_side(), limit_price, order.quantity(), 0);
             return Ok(book.simulate_fills(&book_order));
         }
 
-        Ok(self.determine_limit_price_and_volume(order, leaves_qty, journal))
+        Ok(self.determine_limit_price_and_volume(order, leaves_qty, bar_trigger_price, journal))
     }
 
     /// Fills a market order against the current order book.
@@ -4879,6 +4901,14 @@ impl OrderMatchingEngine {
     ///
     /// Panics if the order has no price (design error).
     pub fn fill_limit_order(&mut self, client_order_id: ClientOrderId) {
+        self.fill_limit_order_at(client_order_id, None);
+    }
+
+    fn fill_limit_order_at(
+        &mut self,
+        client_order_id: ClientOrderId,
+        bar_trigger_price: Option<Price>,
+    ) {
         let mut order = match self.order_snapshot(client_order_id) {
             Some(order) => order,
             None => {
@@ -4891,10 +4921,14 @@ impl OrderMatchingEngine {
             order.set_liquidity_side(liquidity_side);
         }
 
-        self.fill_limit_order_with_snapshot(order);
+        self.fill_limit_order_with_snapshot(order, bar_trigger_price);
     }
 
-    fn fill_limit_order_with_snapshot(&mut self, mut order: OrderAny) {
+    fn fill_limit_order_with_snapshot(
+        &mut self,
+        mut order: OrderAny,
+        bar_trigger_price: Option<Price>,
+    ) {
         if !self.prepare_order_fill(&mut order) {
             return;
         }
@@ -5024,6 +5058,7 @@ impl OrderMatchingEngine {
         let mut fills = match self.determine_limit_fill_model_price_and_volume(
             &order,
             leaves_qty,
+            bar_trigger_price,
             journal.as_mut(),
         ) {
             Ok(fills) => fills,
@@ -7501,7 +7536,18 @@ impl OrderMatchingEngine {
             return;
         }
 
-        if self.core.is_limit_matched(order.order_side(), price) {
+        // When a bar leg moves through the trigger, fill at the trigger price if the limit allows it
+        // (a taker trigger), wherever the leg ends. A model that fills limits inside the spread
+        // prices them itself, and supplies no book when the leg ends beyond the limit.
+        let bar_trigger_price = (!self.fill_at_market
+            && self.book_type == BookType::L1_MBP
+            && order.trigger_type() != Some(TriggerType::MarkPrice)
+            && liquidity_side == LiquiditySide::Taker
+            && !order.is_post_only()
+            && !Self::fill_limit_inside_spread_or_false(&self.fill_model))
+        .then_some(trigger_price);
+
+        if bar_trigger_price.is_some() || self.core.is_limit_matched(order.order_side(), price) {
             if order.is_post_only() {
                 self.reject_triggered_post_only_order(client_order_id, order, price);
                 return;
@@ -7510,7 +7556,7 @@ impl OrderMatchingEngine {
             self.set_cached_matching_liquidity_side(client_order_id, LiquiditySide::Taker);
             self.sync_core_entry(order, false);
             self.with_causation(fill_causation_id, |engine| {
-                engine.fill_limit_order(client_order_id);
+                engine.fill_limit_order_at(client_order_id, bar_trigger_price);
             });
 
             return;
