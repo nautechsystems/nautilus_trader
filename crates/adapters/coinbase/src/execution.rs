@@ -48,7 +48,7 @@ use nautilus_live::{
 };
 use nautilus_model::{
     accounts::AccountAny,
-    enums::{AccountType, OmsType, OrderStatus, OrderType, TriggerType},
+    enums::{AccountType, OmsType, OrderStatus, OrderType, TimeInForce, TriggerType},
     events::{OrderDeniedReason, OrderEventAny, OrderUpdated},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Symbol, TradeId, TraderId,
@@ -68,7 +68,7 @@ use crate::{
     common::{
         consts::COINBASE_VENUE,
         credential::CoinbaseCredential,
-        enums::{CoinbaseProductType, CoinbaseWsChannel},
+        enums::{CoinbaseProductType, CoinbaseTimeInForce, CoinbaseWsChannel},
     },
     config::CoinbaseExecutionClientConfig,
     http::{
@@ -960,6 +960,7 @@ impl ExecutionClient for CoinbaseExecutionClient {
                     price,
                     trigger_price,
                     trigger_type,
+                    expire_time,
                     post_only,
                     submitted_product_id: Some(instrument_id.symbol.inner()),
                 },
@@ -2261,6 +2262,7 @@ fn prepare_user_order_report(
         ..
     } = carrier;
     let have_context = context.is_some();
+    let is_gtd = report.time_in_force == TimeInForce::Gtd;
     if let Some(meta) = context {
         if report.price.is_none() {
             report.price = meta.price;
@@ -2274,6 +2276,7 @@ fn prepare_user_order_report(
             report.trigger_type = meta.trigger_type;
         }
 
+        report.expire_time = report.expire_time.or(meta.expire_time.filter(|_| is_gtd));
         report.post_only = meta.post_only;
         if let Some(submitted) = meta.submitted_product_id {
             report.instrument_id = InstrumentId::new(Symbol::new(submitted), *COINBASE_VENUE);
@@ -2287,9 +2290,9 @@ fn prepare_user_order_report(
         _ => true,
     };
 
-    if !safe {
+    if !safe || (is_gtd && report.expire_time.is_none()) {
         log::warn!(
-            "Suppressed unsafe OrderStatusReport for {} {}: missing price/trigger after enrichment",
+            "Suppressed unsafe OrderStatusReport for {} {}: missing price/trigger/expiry after enrichment",
             report.order_type,
             update.order_id
         );
@@ -2321,7 +2324,11 @@ async fn resolve_order_context(
         }
     }
 
-    if let Some(meta) = external_order_contexts.lock().get(&update.order_id) {
+    // A GTD update cannot use a context without an expiry, so it reads REST again
+    if let Some(meta) = external_order_contexts.lock().get(&update.order_id)
+        && (update.time_in_force != CoinbaseTimeInForce::GoodUntilDateTime
+            || meta.expire_time.is_some())
+    {
         return Some(meta.clone());
     }
 
@@ -2353,6 +2360,7 @@ async fn resolve_order_context(
                 price: rest_report.price,
                 trigger_price: rest_report.trigger_price,
                 trigger_type: rest_report.trigger_type,
+                expire_time: rest_report.expire_time.filter(|ts| !ts.is_zero()),
                 post_only: post_only_from_rest,
                 submitted_product_id: None,
             };
@@ -2371,13 +2379,14 @@ async fn resolve_order_context(
     }
 }
 
-// Restores price and trigger fields omitted from unfilled user-channel reports
+// Restores price, trigger, and expiry fields absent from unfilled user-channel reports
 // using submit-time metadata keyed by client_order_id.
 #[derive(Clone, Debug, Default)]
 struct OrderContext {
     price: Option<Price>,
     trigger_price: Option<Price>,
     trigger_type: Option<TriggerType>,
+    expire_time: Option<UnixNanos>,
     post_only: bool,
     // The `product_id` the order was submitted with. Coinbase rewrites
     // aliased products to the canonical id on the user channel, so
@@ -2422,7 +2431,7 @@ mod tests {
     };
     use nautilus_model::{
         accounts::CashAccount,
-        enums::{AccountType, OrderSide, TimeInForce},
+        enums::{AccountType, OrderSide},
         events::{AccountState, OrderEventAny, OrderPendingCancel, OrderPendingUpdate},
         identifiers::{Symbol, TraderId, Venue},
         instruments::{
@@ -2448,7 +2457,7 @@ mod tests {
             },
         },
         http::models::CreateOrderResponse,
-        websocket::messages::WsOrderUpdate,
+        websocket::messages::{CoinbaseWsMessage, WsOrderUpdate},
     };
 
     fn execution_core(config: &CoinbaseExecutionClientConfig) -> ExecutionClientCore {
@@ -3293,6 +3302,7 @@ mod tests {
             price: Some(Price::from("100.00")),
             trigger_price: Some(Price::from("99.00")),
             trigger_type: Some(TriggerType::LastPrice),
+            expire_time: Some(UnixNanos::from(1)),
             post_only: true,
             submitted_product_id: Some(Ustr::from("BTC-USDC")),
         };
@@ -3318,6 +3328,7 @@ mod tests {
             assert_eq!(retained.price, context.price);
             assert_eq!(retained.trigger_price, context.trigger_price);
             assert_eq!(retained.trigger_type, context.trigger_type);
+            assert_eq!(retained.expire_time, context.expire_time);
             assert_eq!(retained.post_only, context.post_only);
             assert_eq!(retained.submitted_product_id, context.submitted_product_id);
         }
@@ -3517,7 +3528,14 @@ mod tests {
     }
 
     fn make_carrier_with_kind(update: WsOrderUpdate, is_snapshot: bool) -> UserOrderUpdate {
-        let instrument = test_instrument();
+        make_carrier_with_instrument(update, test_instrument(), is_snapshot)
+    }
+
+    fn make_carrier_with_instrument(
+        update: WsOrderUpdate,
+        instrument: InstrumentAny,
+        is_snapshot: bool,
+    ) -> UserOrderUpdate {
         let report = crate::websocket::parse::parse_ws_user_event_to_order_status_report(
             &update,
             &instrument,
@@ -3549,6 +3567,7 @@ mod tests {
         fills: serde_json::Value,
         fills_targeted: Option<serde_json::Value>,
         fail_fills: bool,
+        fail_order: bool,
         orders: AHashMap<String, serde_json::Value>,
         discover_orders: bool,
         on_discovery: Option<Box<dyn FnOnce() + Send>>,
@@ -3589,6 +3608,7 @@ mod tests {
                 fills: serde_json::json!({"fills": [second, first], "cursor": ""}),
                 fills_targeted: None,
                 fail_fills: false,
+                fail_order: false,
                 orders: AHashMap::new(),
                 discover_orders: true,
                 on_discovery: None,
@@ -3596,7 +3616,7 @@ mod tests {
                 on_order: None,
             }));
 
-            let router = axum::Router::new().fallback(axum::routing::get({
+            let router = axum::Router::new().fallback(axum::routing::any({
                 let state = Arc::clone(&state);
                 move |uri: axum::http::Uri| {
                     let state = Arc::clone(&state);
@@ -3746,6 +3766,11 @@ mod tests {
                 return self.response_fills(uri);
             } else if uri.path().ends_with("/orders/historical/batch") {
                 self.response_orders()
+            } else if self.fail_order {
+                return (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    serde_json::Value::Null,
+                );
             } else {
                 if let Some(action) = self.on_order.take() {
                     action();
@@ -4207,6 +4232,7 @@ mod tests {
             price: Some(Price::from("100.50")),
             trigger_price: Some(Price::from("99.00")),
             trigger_type: Some(TriggerType::LastPrice),
+            expire_time: Some(UnixNanos::from(1)),
             post_only: true,
             submitted_product_id: Some(Ustr::from("BTC-USDC")),
         };
@@ -5554,6 +5580,451 @@ mod tests {
         assert_eq!(positions[0].quantity, Quantity::from("1.00000000"));
         assert_eq!(positions[0].avg_px_open, Decimal::from(112));
         assert_eq!(positions[0].commissions(), vec![Money::from("0.10 USD")]);
+    }
+
+    #[rstest]
+    #[case::limit(GTD_LIMIT, "38052.16", None)]
+    #[case::stop_limit(GTD_STOP_LIMIT, "60684.84", Some("60203.22"))]
+    #[tokio::test]
+    async fn test_external_gtd_update_caches_order_with_rest_expiry(
+        #[case] payloads: (&str, &str, &str),
+        #[case] price: &str,
+        #[case] trigger_price: Option<&str>,
+        #[values(false, true)] is_snapshot: bool,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let node = recovery_node();
+        let (carrier, expire_time) = setup_external_gtd(&spec, &node, payloads, is_snapshot);
+
+        spec.recovery.handle_update(carrier.clone()).await;
+        let mut reports = spec.reports();
+        apply_recovery_reports(&node, &reports);
+        spec.recovery.handle_update(carrier.clone()).await;
+        reports.extend(spec.reports());
+
+        let cache = node.kernel().cache.borrow();
+        let order = cache.order(&ClientOrderId::from("TEST-1")).unwrap();
+        assert_eq!(reports.len(), 4);
+
+        for report in &reports {
+            let ExecutionReport::Order(report) = report else {
+                panic!("expected order report, was {report:?}");
+            };
+
+            assert_eq!(report.expire_time, Some(expire_time));
+        }
+
+        assert_eq!(order.status(), OrderStatus::Accepted);
+        assert_eq!(order.time_in_force(), TimeInForce::Gtd);
+        assert_eq!(order.expire_time(), Some(expire_time));
+        assert_eq!(order.order_type(), carrier.report.order_type);
+        assert_eq!(order.quantity(), Quantity::from("0.00004000"));
+        assert_eq!(order.price(), Some(Price::from(price)));
+        assert_eq!(order.trigger_price(), trigger_price.map(Price::from));
+        assert_eq!(spec.state.lock().requests.len(), 1);
+    }
+
+    // The REST parser returns no expiry for every case except the Unix epoch, which it returns as zero
+    #[rstest]
+    #[case::absent(None, None)]
+    #[case::empty(Some(""), None)]
+    #[case::invalid(Some("not-a-time"), None)]
+    #[case::year_one(Some("0001-01-01T00:00:00Z"), None)]
+    #[case::epoch(Some("1970-01-01T00:00:00Z"), Some(UnixNanos::default()))]
+    #[tokio::test]
+    async fn test_external_gtd_update_waits_for_usable_rest_expiry(
+        #[case] end_time: Option<&str>,
+        #[case] parsed: Option<UnixNanos>,
+        #[values(GTD_LIMIT, GTD_STOP_LIMIT)] payloads: (&str, &str, &str),
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let node = recovery_node();
+        let (carrier, expire_time) = setup_external_gtd(&spec, &node, payloads, false);
+        let usable = spec.state.lock().order.clone();
+
+        {
+            let mut state = spec.state.lock();
+            let configuration = state.order["order"]["order_configuration"]
+                .as_object_mut()
+                .unwrap()
+                .values_mut()
+                .next()
+                .unwrap()
+                .as_object_mut()
+                .unwrap();
+
+            match end_time {
+                Some(end_time) => configuration.insert("end_time".into(), end_time.into()),
+                None => configuration.remove("end_time"),
+            };
+        }
+
+        let rest_report = spec
+            .recovery
+            .http_client
+            .request_order_status_report(
+                AccountId::from("COINBASE-001"),
+                None,
+                Some(carrier.report.venue_order_id),
+            )
+            .await
+            .unwrap();
+        spec.state.lock().requests.clear();
+
+        spec.recovery.handle_update(carrier.clone()).await;
+        let unusable = spec.reports();
+        spec.state.lock().order = usable;
+        spec.recovery.handle_update(carrier).await;
+        apply_recovery_reports(&node, &spec.reports());
+
+        let cache = node.kernel().cache.borrow();
+        let order = cache.order(&ClientOrderId::from("TEST-1")).unwrap();
+        assert_eq!(rest_report.expire_time, parsed);
+        assert!(unusable.is_empty());
+        assert_eq!(order.expire_time(), Some(expire_time));
+        assert_eq!(spec.state.lock().requests.len(), 2);
+    }
+
+    #[rstest]
+    #[case::limit(GTD_LIMIT)]
+    #[case::stop_limit(GTD_STOP_LIMIT)]
+    #[tokio::test]
+    async fn test_external_gtd_update_retries_failed_rest_read(
+        #[case] payloads: (&str, &str, &str),
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let node = recovery_node();
+        let (carrier, expire_time) = setup_external_gtd(&spec, &node, payloads, false);
+
+        spec.state.lock().fail_order = true;
+        spec.recovery.handle_update(carrier.clone()).await;
+        let failed = spec.reports();
+        spec.state.lock().fail_order = false;
+        spec.recovery.handle_update(carrier).await;
+        apply_recovery_reports(&node, &spec.reports());
+
+        let cache = node.kernel().cache.borrow();
+        let order = cache.order(&ClientOrderId::from("TEST-1")).unwrap();
+        assert!(failed.is_empty());
+        assert_eq!(order.expire_time(), Some(expire_time));
+        assert_eq!(spec.state.lock().requests.len(), 2);
+    }
+
+    // An unknown channel time in force parses as GTC, so those updates publish GTC reports with no expiry
+    #[rstest]
+    #[tokio::test]
+    async fn test_external_gtd_update_reads_rest_after_unknown_time_in_force(
+        #[values(false, true)] rest_omits_time_in_force: bool,
+        #[values(GTD_LIMIT, GTD_STOP_LIMIT)] payloads: (&str, &str, &str),
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let node = recovery_node();
+        let (carrier, expire_time) = setup_external_gtd(&spec, &node, payloads, false);
+        let usable = spec.state.lock().order.clone();
+
+        {
+            let mut state = spec.state.lock();
+            let order = state.order["order"].as_object_mut().unwrap();
+
+            for configuration in order["order_configuration"]
+                .as_object_mut()
+                .unwrap()
+                .values_mut()
+            {
+                configuration.as_object_mut().unwrap().remove("end_time");
+            }
+
+            if rest_omits_time_in_force {
+                order.remove("time_in_force");
+            }
+        }
+
+        let mut update = *carrier.update.clone();
+        update.time_in_force = CbTif::Unknown;
+        let unknown = make_carrier_with_instrument(update, carrier.instrument.clone(), false);
+        let mut published = Vec::new();
+        let mut requests = Vec::new();
+
+        for (carrier, order) in [
+            (unknown.clone(), None),
+            (unknown, None),
+            (carrier.clone(), None),
+            (carrier, Some(usable)),
+        ] {
+            if let Some(order) = order {
+                spec.state.lock().order = order;
+            }
+
+            spec.recovery.handle_update(carrier).await;
+            published.push(
+                spec.reports()
+                    .into_iter()
+                    .map(|report| match report {
+                        ExecutionReport::Order(report) => {
+                            (report.time_in_force, report.expire_time)
+                        }
+                        other => panic!("expected order report, was {other:?}"),
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            requests.push(spec.state.lock().requests.len());
+        }
+
+        assert_eq!(
+            published,
+            vec![
+                vec![(TimeInForce::Gtc, None); 2],
+                vec![(TimeInForce::Gtc, None); 2],
+                vec![],
+                vec![(TimeInForce::Gtd, Some(expire_time)); 2],
+            ]
+        );
+        assert_eq!(requests, vec![1, 1, 2, 3]);
+    }
+
+    #[rstest]
+    #[case::gtc(CbTif::GoodUntilCancelled, None)]
+    #[case::gtd(
+        CbTif::GoodUntilDateTime,
+        Some(UnixNanos::from(4_000_000_000_000_000_000))
+    )]
+    fn test_own_order_report_carries_expiry_for_gtd_only(
+        #[case] time_in_force: CbTif,
+        #[case] expire_time: Option<UnixNanos>,
+    ) {
+        let mut update = make_user_order_update("0", "1.0", "0", "0", CbStatus::Open);
+        update.time_in_force = time_in_force;
+        let carrier = make_carrier(update);
+        let mut expected = *carrier.report.clone();
+        expected.price = Some(Price::from("100.00"));
+        expected.expire_time = expire_time;
+        let context = OrderContext {
+            expire_time: Some(UnixNanos::from(4_000_000_000_000_000_000)),
+            ..make_limit_context()
+        };
+
+        let report = prepare_user_order_report(carrier, Some(context));
+
+        assert_eq!(report, Some(expected));
+    }
+
+    #[tokio::test]
+    async fn test_external_gtc_update_reads_rest_once() {
+        let mut spec = RecoverySpec::new().await;
+        let update = make_user_order_update("0", "1.0", "0", "0", CbStatus::Open);
+        let mut expected = *make_carrier(update.clone()).report;
+        expected.price = Some(Price::from("10000.00"));
+
+        for _ in 0..2 {
+            spec.recovery
+                .handle_update(make_carrier(update.clone()))
+                .await;
+            let reports = spec.reports();
+
+            assert_eq!(reports.len(), 2);
+
+            for report in reports {
+                let ExecutionReport::Order(report) = report else {
+                    panic!("expected order report, was {report:?}");
+                };
+
+                expected.report_id = report.report_id;
+                assert_eq!(*report, expected);
+            }
+        }
+
+        assert_eq!(spec.state.lock().requests.len(), 1);
+    }
+
+    #[rstest]
+    #[case::gtc(TimeInForce::Gtc, CbTif::GoodUntilCancelled)]
+    #[case::gtd(TimeInForce::Gtd, CbTif::GoodUntilDateTime)]
+    #[tokio::test]
+    async fn test_own_order_amendments_keep_native_events_without_rest_reads(
+        #[case] time_in_force: TimeInForce,
+        #[case] channel_time_in_force: CbTif,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+
+        {
+            let mut state = spec.state.lock();
+            state.orders.insert(
+                "orders".into(),
+                serde_json::json!({
+                    "success": true,
+                    "success_response": {
+                        "order_id": "venue-1",
+                        "product_id": "BTC-USD",
+                        "side": "BUY",
+                        "client_order_id": "client-1",
+                    },
+                }),
+            );
+            state
+                .orders
+                .insert("edit".into(), serde_json::json!({"success": true}));
+        }
+
+        let expire_time = UnixNanos::from(4_000_000_000_000_000_000);
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(TraderId::from("TRADER-001"))
+            .strategy_id(StrategyId::from("STRATEGY-007"))
+            .instrument_id(InstrumentId::from("BTC-USD.COINBASE"))
+            .client_order_id(ClientOrderId::from("client-1"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1.00000000"))
+            .price(Price::from("100.00"))
+            .time_in_force(time_in_force)
+            .expire_time(expire_time)
+            .build();
+        let node = recovery_node();
+        node.kernel()
+            .cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+        spec.attach(&node);
+
+        {
+            let client = spec.client.as_mut().unwrap();
+            client.http_client = spec.recovery.http_client.clone();
+            client.instruments_cache = Arc::clone(&spec.recovery.instruments);
+            client.order_contexts = Arc::clone(&spec.recovery.order_contexts);
+            client
+                .submit_order(SubmitOrder::from_order(
+                    &order,
+                    order.trader_id(),
+                    None,
+                    None,
+                    UUID4::new(),
+                    UnixNanos::default(),
+                ))
+                .unwrap();
+        }
+
+        spec.apply(&node);
+        let accepted = tokio::time::timeout(Duration::from_secs(5), spec.rx.recv())
+            .await
+            .expect("OrderAccepted deadline")
+            .unwrap();
+
+        let ExecutionEvent::Order(event @ OrderEventAny::Accepted(_)) = accepted else {
+            panic!("expected OrderAccepted, was {accepted:?}");
+        };
+
+        node.kernel().exec_engine.borrow_mut().process(&event);
+
+        let mut update = make_user_order_update("0", "1.0", "0", "0", CbStatus::Open);
+        update.time_in_force = channel_time_in_force;
+        spec.recovery
+            .handle_update(make_carrier(update.clone()))
+            .await;
+        assert!(spec.rx.try_recv().is_err());
+
+        let modify = ModifyOrder::new(
+            order.trader_id(),
+            None,
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            Some(VenueOrderId::from("venue-1")),
+            Some(Quantity::from("2.00000000")),
+            Some(Price::from("101.00")),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        spec.client.as_ref().unwrap().modify_order(modify).unwrap();
+        let order_contexts = Arc::clone(&spec.recovery.order_contexts);
+        wait_until_async(
+            || {
+                let amended = order_contexts
+                    .lock()
+                    .get("client-1")
+                    .is_some_and(|context| context.price == Some(Price::from("101.00")));
+                async move { amended }
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+
+        update.leaves_quantity = "2.0".into();
+        spec.recovery.handle_update(make_carrier(update)).await;
+        spec.apply(&node);
+
+        let cache = node.kernel().cache.borrow();
+        let order = cache.order(&ClientOrderId::from("client-1")).unwrap();
+        let events = order.events();
+        let requests = spec.state.lock().requests.clone();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                OrderEventAny::Initialized(_),
+                OrderEventAny::Submitted(_),
+                OrderEventAny::Accepted(_),
+                OrderEventAny::Updated(_),
+            ]
+        ));
+        assert_eq!(order.status(), OrderStatus::Accepted);
+        assert_eq!(order.quantity(), Quantity::from("2.00000000"));
+        assert_eq!(order.price(), Some(Price::from("101.00")));
+        assert_eq!(order.expire_time(), Some(expire_time));
+        assert_eq!(
+            requests,
+            vec![
+                "/api/v3/brokerage/orders".to_string(),
+                "/api/v3/brokerage/orders/edit".to_string(),
+            ]
+        );
+    }
+
+    const GTD_LIMIT: (&str, &str, &str) = (
+        include_str!("../test_data/ws_user_gtd_limit.json"),
+        include_str!("../test_data/http_order_gtd_limit.json"),
+        "2026-12-28T11:54:44.024Z",
+    );
+
+    const GTD_STOP_LIMIT: (&str, &str, &str) = (
+        include_str!("../test_data/ws_user_gtd_stop_limit.json"),
+        include_str!("../test_data/http_order_gtd_stop_limit.json"),
+        "2026-12-28T11:54:45.053Z",
+    );
+
+    fn setup_external_gtd(
+        spec: &RecoverySpec,
+        node: &LiveNode,
+        (user_message, rest_order, end_time): (&str, &str, &str),
+        is_snapshot: bool,
+    ) -> (UserOrderUpdate, UnixNanos) {
+        let InstrumentAny::CurrencyPair(mut pair) = test_instrument() else {
+            unreachable!()
+        };
+
+        pair.id = InstrumentId::from("BTC-USDC.COINBASE");
+        pair.raw_symbol = Symbol::from("BTC-USDC");
+        pair.quote_currency = Currency::USDC();
+        let instrument = InstrumentAny::CurrencyPair(pair);
+        spec.recovery.http_client.cache_instrument(&instrument);
+        node.kernel()
+            .cache
+            .borrow_mut()
+            .add_instrument(instrument.clone())
+            .unwrap();
+        spec.state.lock().order = serde_json::from_str(rest_order).unwrap();
+
+        let CoinbaseWsMessage::User { mut events, .. } =
+            serde_json::from_str(user_message).unwrap()
+        else {
+            panic!("expected user channel message");
+        };
+
+        let update = events.remove(0).orders.remove(0);
+        let carrier = make_carrier_with_instrument(update, instrument, is_snapshot);
+        let expire_time = crate::http::parse::parse_rfc3339_timestamp(end_time).unwrap();
+        (carrier, expire_time)
     }
 
     fn apply_recovery_reports(node: &LiveNode, reports: &[ExecutionReport]) {

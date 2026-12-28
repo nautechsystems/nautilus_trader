@@ -769,8 +769,17 @@ older than a previously published recovery leaves the batch pending. A slow, fai
 read delays all processing on the user channel, including acceptances, amendments, reconnect account
 refreshes, and futures balance updates. Those messages queue until the read completes.
 
-The user channel omits `price`, `stop_price`, `trigger_type`, and `post_only`. The client fills these
-fields from submit-time metadata for its own orders and from REST enrichment for external orders.
+The client does not read `limit_price`, `stop_price`, `post_only`, or `end_time` from user-channel
+updates, and the channel has no trigger type field. For `GTD` limit orders, the channel sends
+`0001-01-01T00:00:00Z` as `end_time`. The client takes these values from other sources:
+
+- **Own orders.** The client uses its submission and modification metadata.
+- **External orders.** On an unfilled, non-terminal update for a limit or stop order, the client reads the
+  order over REST. It caches the result, so later updates need no further read.
+- **Unavailable values.** If that read fails, or returns an external `GTD` order without a usable `end_time`,
+  the client logs a warning and publishes no order status report for that update. It reads the order again on
+  the next unfilled, non-terminal update.
+
 For orders submitted by this client, non-snapshot user updates emit native amendments using the
 reported quantity and captured submission or modification metadata. User-channel snapshots and fill
 recovery preserve cached limit and trigger prices. Recovery updates cached base quantity before
@@ -1026,10 +1035,10 @@ The current Python examples show how to pair these configs with
 - **Position reports are always empty for Cash accounts.** Coinbase spot has
   no positions. Derivatives (CFM) position reports come from `cfm/positions`
   and appear only on Margin clients.
-- **User-channel updates omit `price`, `stop_price`, `trigger_type`, and `post_only`.** The client retains
-  submission and modification metadata for its own orders. It enriches external orders with
-  `/orders/historical/{venue_order_id}` when an unfilled, non-terminal update needs a missing price.
-  It retains that enrichment until a closed REST status is published. The lookup adds latency.
+- **External orders need a REST lookup.** The client does not take prices, trigger type, post-only flag,
+  or expiry from user-channel updates. It reads an external limit or stop order from
+  `/orders/historical/{venue_order_id}` and caches these values until a closed REST status is published.
+  The lookup adds latency.
   The metadata supplies external order status reports; known orders use native lifecycle events.
   See [User WebSocket channel](#user-websocket-channel) for amendments and fill recovery.
 - **MARKET orders default to IOC.** A `MarketOrder` constructed with the Nautilus default `TimeInForce::Gtc`
