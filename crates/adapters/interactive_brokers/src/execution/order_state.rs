@@ -1596,7 +1596,7 @@ impl ExecutionSession {
             None,
         );
         self.exec_sender
-            .send(ExecutionEvent::Order(OrderEventAny::Accepted(event)))
+            .send(ExecutionEvent::OrderAcknowledged(event))
             .map_err(|e| anyhow::anyhow!("Failed to send order accepted event: {e}"))?;
         context.acknowledged = true;
         context.acceptance_sent = true;

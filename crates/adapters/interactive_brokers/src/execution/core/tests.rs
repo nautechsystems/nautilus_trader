@@ -536,7 +536,7 @@ trait ExecutionEvents {
 
     fn next_accepted(&mut self) -> OrderAccepted {
         match self.next_event() {
-            ExecutionEvent::Order(OrderEventAny::Accepted(event)) => event,
+            ExecutionEvent::OrderAcknowledged(event) => event,
             event => panic!("Expected accepted order event, was {event:?}"),
         }
     }
@@ -5766,6 +5766,7 @@ async fn unconfirmed_cancel_keeps_its_command_until_the_order_is_cancelled() {
             let label = event_label(&event);
             match event {
                 ExecutionEvent::Order(event) => (label, event.causation_id()),
+                ExecutionEvent::OrderAcknowledged(accepted) => (label, accepted.causation_id),
                 event => panic!("Expected order event, was {event:?}"),
             }
         })
@@ -7603,7 +7604,7 @@ async fn linked_order_cleanup_not_found_requires_two_complete_absences(
         }
         (10147, true) => {
             let [
-                ExecutionEvent::Order(OrderEventAny::Accepted(accepted)),
+                ExecutionEvent::OrderAcknowledged(accepted),
                 ExecutionEvent::Order(OrderEventAny::Canceled(canceled)),
             ] = events.as_slice()
             else {
@@ -9410,7 +9411,7 @@ fn list_submit_definitive_partial_failure_preserves_prefix_and_omits_tail() {
     assert!(fixture.emit_accepted(prior_id));
     assert!(matches!(
         fixture.events.next_event(),
-        ExecutionEvent::Order(OrderEventAny::Accepted(event))
+        ExecutionEvent::OrderAcknowledged(event)
             if event.client_order_id == prior_client_id
                 && event.venue_order_id == VenueOrderId::from(prior_id.to_string())
                 && event.account_id == AccountId::from("IB-LIST-001")
@@ -10281,7 +10282,7 @@ async fn list_submit_ambiguous_partial_failure_retains_attempted_children_only()
     assert!(fixture.emit_accepted(prior_id));
     assert!(matches!(
         fixture.events.next_event(),
-        ExecutionEvent::Order(OrderEventAny::Accepted(event))
+        ExecutionEvent::OrderAcknowledged(event)
             if event.client_order_id == prior_client_id
                 && event.venue_order_id == VenueOrderId::from(prior_id.to_string())
     ));
@@ -10324,7 +10325,7 @@ async fn list_submit_ambiguous_partial_failure_retains_attempted_children_only()
 
     assert!(matches!(
         fixture.events.next_event(),
-        ExecutionEvent::Order(OrderEventAny::Accepted(event))
+        ExecutionEvent::OrderAcknowledged(event)
             if event.client_order_id == current_client_id
                 && event.venue_order_id == VenueOrderId::from(current_id.to_string())
     ));
@@ -12717,7 +12718,7 @@ async fn open_order_routed_by_exchange_param_keeps_tracked_instrument(
     let mut accepted = Vec::new();
 
     while let Ok(event) = fixture.events.try_recv() {
-        if let ExecutionEvent::Order(OrderEventAny::Accepted(event)) = event {
+        if let ExecutionEvent::OrderAcknowledged(event) = event {
             accepted.push((event.client_order_id, event.instrument_id));
         }
     }
@@ -14127,7 +14128,7 @@ async fn test_handle_order_status_canceled_emits_canceled_event() {
 
     assert!(matches!(
         fixture.events.next_event(),
-        ExecutionEvent::Order(OrderEventAny::Accepted(event))
+        ExecutionEvent::OrderAcknowledged(event)
             if event.client_order_id == client_order_id
     ));
 
@@ -14207,7 +14208,7 @@ async fn test_opra_cancel_status_preserves_canonical_instrument_identity() {
 
     assert!(matches!(
         fixture.events.next_event(),
-        ExecutionEvent::Order(OrderEventAny::Accepted(event))
+        ExecutionEvent::OrderAcknowledged(event)
             if event.instrument_id == instrument_id
     ));
     assert!(matches!(
@@ -14264,7 +14265,7 @@ async fn test_process_order_update_stream_emits_accepted_then_canceled() {
     let accepted_event = fixture.events.next_event();
     assert!(matches!(
         accepted_event,
-        ExecutionEvent::Order(OrderEventAny::Accepted(_))
+        ExecutionEvent::OrderAcknowledged(_)
     ));
 
     let canceled_event = fixture.events.next_event();
@@ -17043,7 +17044,7 @@ fn event_label(event: &ExecutionEvent) -> &'static str {
         ExecutionEvent::Order(OrderEventAny::ModifyRejected(_)) => "modify_rejected",
         ExecutionEvent::Order(OrderEventAny::CancelRejected(_)) => "cancel_rejected",
         ExecutionEvent::Order(OrderEventAny::Canceled(_)) => "canceled",
-        ExecutionEvent::Order(OrderEventAny::Accepted(_)) => "accepted",
+        ExecutionEvent::OrderAcknowledged(_) => "accepted",
         _ => "other",
     }
 }
@@ -17264,7 +17265,7 @@ async fn run_notice_cell(cell: &NoticeCell) -> CellOutcome {
             ExecutionEvent::Order(OrderEventAny::CancelRejected(e)) => {
                 reasons.push(e.reason.to_string());
             }
-            ExecutionEvent::Order(OrderEventAny::Accepted(e)) => {
+            ExecutionEvent::OrderAcknowledged(e) => {
                 venues.push(e.venue_order_id.to_string());
             }
             ExecutionEvent::Order(OrderEventAny::Canceled(e)) => {
@@ -19547,7 +19548,7 @@ async fn test_process_order_update_stream_clears_market_order_update_prices() {
     let accepted_event = fixture.events.next_event();
     assert!(matches!(
         accepted_event,
-        ExecutionEvent::Order(OrderEventAny::Accepted(_))
+        ExecutionEvent::OrderAcknowledged(_)
     ));
 
     let updated_event = fixture.events.next_updated();
@@ -19617,7 +19618,7 @@ async fn execution_without_commission_flushes_with_zero_marker() {
 
     assert!(matches!(
         fixture.events.next_event(),
-        ExecutionEvent::Order(OrderEventAny::Accepted(event))
+        ExecutionEvent::OrderAcknowledged(event)
             if event.client_order_id == client_order_id
     ));
     assert!(matches!(
@@ -19708,7 +19709,7 @@ async fn test_pending_commission_report_leaves_the_real_fee_to_pair(#[case] repo
 
     assert!(matches!(
         fixture.events.next_event(),
-        ExecutionEvent::Order(OrderEventAny::Accepted(_))
+        ExecutionEvent::OrderAcknowledged(_)
     ));
     let fill = fixture.events.next_filled();
     assert_eq!(fill.trade_id, TradeId::from("exec-pending-fee"));
@@ -19860,7 +19861,7 @@ async fn test_late_commission_report_with_unknown_currency_fails_and_stream_cont
     assert!(matches!(outcome, OrderUpdateStreamOutcome::Ended));
     assert!(matches!(
         fixture.events.next_event(),
-        ExecutionEvent::Order(OrderEventAny::Accepted(_))
+        ExecutionEvent::OrderAcknowledged(_)
     ));
     fixture.events.assert_no_event();
 }
@@ -19915,7 +19916,7 @@ async fn test_pending_commission_report_alone_flushes_at_zero_commission() {
     );
     assert!(matches!(
         fixture.events.next_event(),
-        ExecutionEvent::Order(OrderEventAny::Accepted(_))
+        ExecutionEvent::OrderAcknowledged(_)
     ));
     let fill = fixture.events.next_filled();
     assert_eq!(fill.trade_id, TradeId::from("exec-pending-only"));
@@ -20065,7 +20066,7 @@ async fn test_unrepresentable_commission_reports_fill_at_zero_commission(#[case]
 
     assert!(matches!(
         fixture.events.next_event(),
-        ExecutionEvent::Order(OrderEventAny::Accepted(_))
+        ExecutionEvent::OrderAcknowledged(_)
     ));
     let fill = fixture.events.next_filled();
     assert_eq!(fill.trade_id, TradeId::from("exec-huge-fee"));
@@ -20139,7 +20140,7 @@ async fn execution_without_commission_currency_stays_pending_until_its_instrumen
     assert!(executions_without_currency.is_empty());
     assert!(matches!(
         fixture.events.next_event(),
-        ExecutionEvent::Order(OrderEventAny::Accepted(event))
+        ExecutionEvent::OrderAcknowledged(event)
             if event.client_order_id == client_order_id
     ));
     assert!(matches!(
@@ -20285,7 +20286,7 @@ async fn first_partial_fill_preserves_strategy_cancel(
     let accepted = fixture.events.next_accepted();
     assert_eq!(accepted.client_order_id, client_order_id);
     assert_eq!(accepted.venue_order_id, venue_order_id);
-    AsyncRunner::handle_exec_event(ExecutionEvent::Order(OrderEventAny::Accepted(accepted)));
+    AsyncRunner::handle_exec_event(ExecutionEvent::OrderAcknowledged(accepted));
     assert_eq!(
         cache.borrow().order(&client_order_id).unwrap().status(),
         OrderStatus::Accepted
@@ -20415,7 +20416,7 @@ async fn test_process_order_update_stream_emits_fill_after_commission_report(
         let accepted_event = fixture.events.next_event();
         assert!(matches!(
             accepted_event,
-            ExecutionEvent::Order(OrderEventAny::Accepted(event))
+            ExecutionEvent::OrderAcknowledged(event)
                 if event.client_order_id == client_order_id
         ));
     }
@@ -20482,7 +20483,7 @@ async fn test_process_order_update_stream_retains_terminal_identity_for_late_fil
 
     assert!(matches!(
         fixture.events.next_event(),
-        ExecutionEvent::Order(OrderEventAny::Accepted(event))
+        ExecutionEvent::OrderAcknowledged(event)
             if event.client_order_id == client_order_id
     ));
     fixture.events.assert_no_event();
@@ -20559,7 +20560,7 @@ async fn test_process_order_update_stream_retains_terminal_combo_routing() {
     // IB reports the combo execution first; its fill goes out after both leg fills
     assert!(matches!(
         fixture.events.next_event(),
-        ExecutionEvent::Order(OrderEventAny::Accepted(event))
+        ExecutionEvent::OrderAcknowledged(event)
             if event.client_order_id == client_order_id
     ));
     assert!(matches!(
@@ -23808,7 +23809,7 @@ async fn test_run_order_update_stream_rebinds_after_error_and_end() {
         for expected in ["Accepted", "Canceled", "Accepted"] {
             let event = fixture.events.recv().await.expect("event");
             let name = match event {
-                ExecutionEvent::Order(OrderEventAny::Accepted(_)) => "Accepted",
+                ExecutionEvent::OrderAcknowledged(_) => "Accepted",
                 ExecutionEvent::Order(OrderEventAny::Canceled(_)) => "Canceled",
                 other => panic!("unexpected order event: {other:?}"),
             };
@@ -27234,7 +27235,7 @@ async fn test_order_listing_and_working_frame_share_first_acceptance(
             .await
             .unwrap()
             .unwrap();
-        let ExecutionEvent::Order(OrderEventAny::Accepted(accepted)) = event else {
+        let ExecutionEvent::OrderAcknowledged(accepted) = event else {
             panic!("Expected query acceptance, received {event:?}");
         };
         assert_eq!(accepted.client_order_id, id);
@@ -27318,9 +27319,9 @@ async fn test_order_listing_and_working_frame_share_first_acceptance(
     let mut accepted = 0;
     let mut updated = 0;
 
-    for event in streamed {
-        match &event {
-            ExecutionEvent::Order(OrderEventAny::Accepted(event)) => {
+    for event in &streamed {
+        match event {
+            ExecutionEvent::OrderAcknowledged(event) => {
                 assert_eq!(event.client_order_id, id);
                 assert_eq!(event.venue_order_id, venue_id);
                 accepted += 1;
@@ -27346,6 +27347,14 @@ async fn test_order_listing_and_working_frame_share_first_acceptance(
     client.ib_client.as_ref().unwrap().disconnect().await;
     assert_eq!(updated, u64::from(deferred_echo));
     assert_eq!(accepted, u64::from(listing != AcceptanceListing::Query));
+
+    let engine = Rc::new(RefCell::new(engine));
+    ExecutionEngine::register_msgbus_handlers(&engine);
+
+    for event in streamed {
+        AsyncRunner::handle_exec_event(event);
+    }
+    assert_eq!(cache.borrow().order(&id).unwrap().status(), expected_status);
 
     let state = client.orders.lock().unwrap();
     let tracked = &state.active_orders[&QUERY_COMBO_ORDER_ID];
@@ -28156,7 +28165,7 @@ async fn test_status_keeps_an_order_of_a_linked_list_sent_in_part() {
 
     let events = fixture.events.drain_events();
     assert!(
-        matches!(events.as_slice(), [ExecutionEvent::Order(OrderEventAny::Accepted(accepted))] if accepted.client_order_id == client_order_id),
+        matches!(events.as_slice(), [ExecutionEvent::OrderAcknowledged(accepted)] if accepted.client_order_id == client_order_id),
         "unexpected events: {events:?}"
     );
     let state = fixture.orders().lock().unwrap();
@@ -28316,7 +28325,7 @@ async fn test_order_pending_creation_requires_correlated_update(#[case] invalid:
     assert_eq!(
         events
             .iter()
-            .filter(|event| matches!(event, ExecutionEvent::Order(OrderEventAny::Accepted(_))))
+            .filter(|event| matches!(event, ExecutionEvent::OrderAcknowledged(_)))
             .count(),
         usize::from(invalid.starts_with("status"))
     );
@@ -35854,7 +35863,7 @@ async fn recovery_replays_deferred_open_order_with_permanent_id() {
     let venue_order_id = VenueOrderId::from("PERM-42");
     assert_eq!(accepted.venue_order_id, venue_order_id);
     assert_eq!(updated.price, Some(Price::from("101.00")));
-    AsyncRunner::handle_exec_event(ExecutionEvent::Order(OrderEventAny::Accepted(accepted)));
+    AsyncRunner::handle_exec_event(ExecutionEvent::OrderAcknowledged(accepted));
     AsyncRunner::handle_exec_event(ExecutionEvent::Order(OrderEventAny::Updated(updated)));
 
     fixture
@@ -35925,7 +35934,7 @@ async fn test_working_order_recovery_accepts_then_publishes_partial_fill(
         ]
     );
     assert_eq!(events.len(), 2, "events: {events:?}");
-    let ExecutionEvent::Order(OrderEventAny::Accepted(accepted)) = &events[0] else {
+    let ExecutionEvent::OrderAcknowledged(accepted) = &events[0] else {
         panic!("the working order must be accepted, was {:?}", events[0]);
     };
     assert_eq!(
@@ -36761,7 +36770,7 @@ async fn test_fill_in_the_matcher_pairs_with_a_late_commission_report() {
 
     assert!(matches!(
         fixture.events.next_event(),
-        ExecutionEvent::Order(OrderEventAny::Accepted(_))
+        ExecutionEvent::OrderAcknowledged(_)
     ));
     let fill = fixture.events.next_filled();
     assert_eq!(
@@ -37340,7 +37349,7 @@ async fn test_exec_details_replay_after_zero_commission_flush_emits_no_fill(
 
     assert!(matches!(
         fixture.events.next_event(),
-        ExecutionEvent::Order(OrderEventAny::Accepted(_))
+        ExecutionEvent::OrderAcknowledged(_)
     ));
     assert!(matches!(
         fixture.events.next_event(),
