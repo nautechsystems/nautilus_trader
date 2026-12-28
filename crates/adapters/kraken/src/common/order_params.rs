@@ -19,7 +19,9 @@ use nautilus_common::messages::execution::{CancelOrder, ModifyOrder, SubmitOrder
 use nautilus_core::{nanos::UnixNanos, string::secret::SecretString};
 use nautilus_model::{
     enums::{OrderSide, OrderType, TimeInForce, TriggerType},
+    instruments::{Instrument, InstrumentAny},
     orders::{Order, any::OrderAny},
+    types::Price,
 };
 
 use crate::{
@@ -33,6 +35,43 @@ use crate::{
     },
 };
 
+/// Returns the decimal scale Kraken accepts for order prices on `instrument`.
+///
+/// For instruments whose `price_precision` exceeds the tick size's own scale (such as tokenized
+/// assets with a 5-decimal WebSocket display scale and a `0.01` order tick), this returns the
+/// tick's scale (`2`) so valid prices serialize as `729.04` rather than `729.04000`.
+pub(crate) fn order_price_wire_scale(instrument: &InstrumentAny) -> u8 {
+    let tick_scale = instrument
+        .price_increment()
+        .as_decimal()
+        .normalize()
+        .scale();
+    u8::try_from(tick_scale)
+        .unwrap_or(instrument.price_precision())
+        .min(instrument.price_precision())
+}
+
+/// Validates `price` against `instrument`'s price grid and returns both the instrument-precision
+/// normalized price and the tick-scaled wire price to send to Kraken.
+///
+/// # Errors
+///
+/// Returns an error if `price` is not aligned to `instrument.price_increment()` or requires
+/// rounding.
+pub(crate) fn validate_and_scale_order_price(
+    instrument: &InstrumentAny,
+    price: Price,
+    field: &str,
+) -> Result<(Price, Price), String> {
+    let normalized = instrument
+        .try_normalize_price(price)
+        .map_err(|e| format!("Invalid {field}: {e}"))?;
+    let wire_scale = price.precision.min(order_price_wire_scale(instrument));
+    let wire_price = Price::from_raw_checked(normalized.raw(), wire_scale)
+        .map_err(|e| format!("Invalid {field}: {e}"))?;
+    Ok((normalized, wire_price))
+}
+
 /// Builds WebSocket `add_order` parameters from a Nautilus submit command and the cached order.
 ///
 /// # Errors
@@ -45,6 +84,24 @@ use crate::{
 pub fn build_add_order_params(
     cmd: &SubmitOrder,
     order: &OrderAny,
+    token: SecretString,
+    leverage: Option<u16>,
+) -> anyhow::Result<KrakenWsAddOrderParams> {
+    build_add_order_params_with_prices(
+        cmd,
+        order,
+        order.price(),
+        order.trigger_price(),
+        token,
+        leverage,
+    )
+}
+
+pub(crate) fn build_add_order_params_with_prices(
+    cmd: &SubmitOrder,
+    order: &OrderAny,
+    price: Option<Price>,
+    trigger_price: Option<Price>,
     token: SecretString,
     leverage: Option<u16>,
 ) -> anyhow::Result<KrakenWsAddOrderParams> {
@@ -85,7 +142,7 @@ pub fn build_add_order_params(
         OrderType::Limit | OrderType::StopLimit | OrderType::LimitIfTouched
     );
 
-    if is_limit_order && order.price().is_none() {
+    if is_limit_order && price.is_none() {
         anyhow::bail!("limit_price is required for order type {order_type:?}");
     }
 
@@ -103,7 +160,7 @@ pub fn build_add_order_params(
             | OrderType::LimitIfTouched
     );
 
-    let limit_price = order.price().map(|p| p.as_decimal());
+    let limit_price = price.map(|p| p.as_decimal());
     let trigger = if is_conditional {
         let trigger_ref = match order.trigger_type() {
             Some(TriggerType::IndexPrice) => KrakenSpotTrigger::Index,
@@ -113,7 +170,7 @@ pub fn build_add_order_params(
             ),
         };
 
-        order.trigger_price().map(|tp| KrakenWsTriggerParams {
+        trigger_price.map(|tp| KrakenWsTriggerParams {
             reference: trigger_ref,
             price: tp.as_decimal(),
             price_type: None,
@@ -172,6 +229,15 @@ pub fn build_amend_order_params(
     cmd: &ModifyOrder,
     token: SecretString,
 ) -> KrakenWsAmendOrderParams {
+    build_amend_order_params_with_prices(cmd, cmd.price, cmd.trigger_price, token)
+}
+
+pub(crate) fn build_amend_order_params_with_prices(
+    cmd: &ModifyOrder,
+    price: Option<Price>,
+    trigger_price: Option<Price>,
+    token: SecretString,
+) -> KrakenWsAmendOrderParams {
     let order_id = cmd.venue_order_id.as_ref().map(|id| id.to_string());
     let cl_ord_id = if order_id.is_none() {
         Some(truncate_cl_ord_id(&cmd.client_order_id))
@@ -184,8 +250,8 @@ pub fn build_amend_order_params(
         order_id,
         cl_ord_id,
         order_qty: cmd.quantity.map(|q| q.as_decimal()),
-        limit_price: cmd.price.map(|p| p.as_decimal()),
-        trigger_price: cmd.trigger_price.map(|p| p.as_decimal()),
+        limit_price: price.map(|p| p.as_decimal()),
+        trigger_price: trigger_price.map(|p| p.as_decimal()),
     }
 }
 

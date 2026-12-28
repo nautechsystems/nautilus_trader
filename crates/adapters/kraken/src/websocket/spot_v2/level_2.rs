@@ -703,7 +703,7 @@ fn checksum_mismatch(
 ///
 /// `AssetPairs` declares it as `pair_decimals`, and for tokenized assets the WebSocket v2
 /// `instrument` channel updates it from `ws_display_price_precision`.
-pub(crate) fn price_wire_scale(instrument: &InstrumentAny) -> u8 {
+fn price_wire_scale(instrument: &InstrumentAny) -> u8 {
     instrument
         .info()
         .and_then(|info| info.get(KRAKEN_PAIR_DECIMALS_KEY))
@@ -717,7 +717,7 @@ pub(crate) fn price_wire_scale(instrument: &InstrumentAny) -> u8 {
 /// For tokenized assets, the WebSocket v2 `instrument` channel may report a `qty_precision`
 /// different from the instrument's `size_precision` (which preserves REST `lot_decimals` for
 /// historical fills).
-pub(crate) fn qty_wire_scale(instrument: &InstrumentAny) -> u8 {
+fn qty_wire_scale(instrument: &InstrumentAny) -> u8 {
     instrument
         .info()
         .and_then(|info| info.get(KRAKEN_QTY_DECIMALS_KEY))

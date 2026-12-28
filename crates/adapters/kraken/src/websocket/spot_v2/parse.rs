@@ -33,7 +33,6 @@ use rust_decimal::Decimal;
 
 use super::{
     enums::{KrakenExecType, KrakenLiquidityInd, KrakenWsOrderStatus},
-    level_2::{price_wire_scale, qty_wire_scale},
     messages::{
         KrakenSpotWsMessage, KrakenWsBookData, KrakenWsBookLevel, KrakenWsExecutionData,
         KrakenWsExecutionTriggers, KrakenWsOhlcData, KrakenWsOrderResponse, KrakenWsTickerData,
@@ -44,19 +43,6 @@ use crate::common::{
     enums::{KrakenOrderSide, KrakenOrderType, KrakenSpotTrigger, KrakenTimeInForce},
     parse::{echoed_client_order_id, get_currency, parse_trigger_type, parse_venue_order_id},
 };
-
-/// Returns the price precision used to parse Spot v2 WebSocket market data without rounding
-/// finer wire display scales while keeping `instrument.price_precision()` at the order tick.
-pub(super) fn ws_price_precision(instrument: &InstrumentAny) -> u8 {
-    instrument
-        .price_precision()
-        .max(price_wire_scale(instrument))
-}
-
-/// Returns the size precision used to parse Spot v2 WebSocket market data without rounding.
-pub(super) fn ws_size_precision(instrument: &InstrumentAny) -> u8 {
-    instrument.size_precision().max(qty_wire_scale(instrument))
-}
 
 /// Parses Kraken WebSocket ticker data into a Nautilus quote tick.
 ///
@@ -70,8 +56,8 @@ pub fn parse_quote_tick(
     ts_init: UnixNanos,
 ) -> anyhow::Result<QuoteTick> {
     let instrument_id = instrument.id();
-    let price_precision = ws_price_precision(instrument);
-    let size_precision = ws_size_precision(instrument);
+    let price_precision = instrument.price_precision();
+    let size_precision = instrument.size_precision();
 
     let bid_price = Price::from_decimal_dp(ticker.bid, price_precision).with_context(|| {
         format!("Failed to construct bid Price with precision {price_precision}")
@@ -117,8 +103,8 @@ pub fn parse_trade_tick(
     ts_init: UnixNanos,
 ) -> anyhow::Result<TradeTick> {
     let instrument_id = instrument.id();
-    let price_precision = ws_price_precision(instrument);
-    let size_precision = ws_size_precision(instrument);
+    let price_precision = instrument.price_precision();
+    let size_precision = instrument.size_precision();
 
     let price = Price::from_decimal_dp(trade.price, price_precision)
         .with_context(|| format!("Failed to construct Price with precision {price_precision}"))?;
@@ -162,8 +148,8 @@ pub fn parse_book_deltas(
     ts_init: UnixNanos,
 ) -> anyhow::Result<Vec<OrderBookDelta>> {
     let instrument_id = instrument.id();
-    let price_precision = ws_price_precision(instrument);
-    let size_precision = ws_size_precision(instrument);
+    let price_precision = instrument.price_precision();
+    let size_precision = instrument.size_precision();
 
     let ts_event = datetime_to_nanos(book.timestamp, "book.timestamp")?;
 
@@ -321,8 +307,8 @@ pub fn parse_ws_bar(
     ts_init: UnixNanos,
 ) -> anyhow::Result<Bar> {
     let instrument_id = instrument.id();
-    let price_precision = ws_price_precision(instrument);
-    let size_precision = ws_size_precision(instrument);
+    let price_precision = instrument.price_precision();
+    let size_precision = instrument.size_precision();
 
     let open = Price::from_decimal_dp(ohlc.open, price_precision)?;
     let high = Price::from_decimal_dp(ohlc.high, price_precision)?;

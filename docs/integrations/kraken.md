@@ -271,6 +271,14 @@ The adapter validates it by default against a local shadow book, using `pair_dec
 for prices and `lot_decimals` for quantities from `AssetPairs`. Some pairs have a wire
 price scale one digit finer than their tick size. The instrument retains that finer
 scale in its metadata so checksum rendering does not truncate price digits.
+For tokenized assets (xStocks), REST `AssetPairs` reports the order tick precision and
+`lot_decimals`, while the Spot v2 `book` channel renders levels at the wire scales from
+the `instrument` channel (`ws_display_price_precision` and `qty_precision`). The Spot
+data client subscribes to `instrument` with `include_tokenized_assets: true`, buffers
+tokenized market data until usable precision metadata arrives, raises `price_precision`
+to the wire display scale (never below the tick precision) while keeping the REST
+`price_increment` tick enforced on orders, and retains Kraken's active wire price and
+quantity scales in metadata for checksum validation.
 Kraken Futures `book` messages carry no checksum.
 
 Repeated checksum mismatches keep the book in recovery. To disable L2 checksum validation:

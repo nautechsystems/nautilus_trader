@@ -322,6 +322,11 @@ impl KrakenSpotWebSocketClient {
         self.auth_token.clone()
     }
 
+    /// Returns a cloned handle to the client's shared subscription state.
+    pub(crate) fn subscriptions_handle(&self) -> SubscriptionState {
+        self.subscriptions.clone()
+    }
+
     /// Connects to the WebSocket server.
     pub async fn connect(&mut self) -> Result<(), KrakenWsError> {
         let connect_lock = Arc::clone(&self.connect_lock);

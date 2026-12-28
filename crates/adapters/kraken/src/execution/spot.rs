@@ -74,11 +74,15 @@ use super::{
 };
 use crate::{
     common::{
-        consts::{KRAKEN_SPOT_POST_ONLY_ERROR, KRAKEN_VENUE},
+        consts::{
+            KRAKEN_PAIR_DECIMALS_KEY, KRAKEN_QTY_DECIMALS_KEY, KRAKEN_SPOT_POST_ONLY_ERROR,
+            KRAKEN_VENUE,
+        },
         enums::{KrakenOrderSide, KrakenOrderType, KrakenSpotTrigger, KrakenTimeInForce},
         order_params::{
-            build_add_order_params, build_amend_order_params, build_cancel_order_params,
-            compute_ws_time_in_force, format_expire_time,
+            build_add_order_params_with_prices, build_amend_order_params_with_prices,
+            build_cancel_order_params, compute_ws_time_in_force, format_expire_time,
+            validate_and_scale_order_price,
         },
         parse::truncate_cl_ord_id,
     },
@@ -425,6 +429,72 @@ impl KrakenSpotExecutionClient {
         Ok(ws_result?)
     }
 
+    fn lookup_order_instrument(&self, instrument_id: &InstrumentId) -> Option<InstrumentAny> {
+        self.instruments
+            .load()
+            .get(instrument_id)
+            .cloned()
+            .or_else(|| {
+                self.http
+                    .get_cached_instrument(&instrument_id.symbol.inner())
+            })
+            .or_else(|| self.core.cache().instrument(instrument_id).cloned())
+    }
+
+    fn validate_order_prices(
+        &self,
+        instrument_id: &InstrumentId,
+        order_type: OrderType,
+        price: Option<Price>,
+        trigger_price: Option<Price>,
+    ) -> Result<ValidatedOrderPrices, String> {
+        let is_trailing = matches!(
+            order_type,
+            OrderType::TrailingStopMarket | OrderType::TrailingStopLimit
+        );
+
+        let Some(instrument) = self.lookup_order_instrument(instrument_id) else {
+            return Ok(ValidatedOrderPrices {
+                price,
+                trigger_price,
+                wire_price: price,
+                wire_trigger_price: trigger_price,
+            });
+        };
+
+        let (normalized_price, wire_price) = if is_trailing {
+            (price, price)
+        } else {
+            match price {
+                Some(p) => {
+                    let (norm, wire) = validate_and_scale_order_price(&instrument, p, "price")?;
+                    (Some(norm), Some(wire))
+                }
+                None => (None, None),
+            }
+        };
+
+        let (normalized_trigger, wire_trigger) = if is_trailing {
+            (trigger_price, trigger_price)
+        } else {
+            match trigger_price {
+                Some(tp) => {
+                    let (norm, wire) =
+                        validate_and_scale_order_price(&instrument, tp, "trigger_price")?;
+                    (Some(norm), Some(wire))
+                }
+                None => (None, None),
+            }
+        };
+
+        Ok(ValidatedOrderPrices {
+            price: normalized_price,
+            trigger_price: normalized_trigger,
+            wire_price,
+            wire_trigger_price: wire_trigger,
+        })
+    }
+
     fn submit_single_order(
         &self,
         command: &SubmitOrder,
@@ -444,6 +514,19 @@ impl KrakenSpotExecutionClient {
             self.emitter.emit_order_denied(order, &reason);
             return;
         }
+
+        let prices = match self.validate_order_prices(
+            &order.instrument_id(),
+            order.order_type(),
+            order.price(),
+            order.trigger_price(),
+        ) {
+            Ok(prices) => prices,
+            Err(reason) => {
+                self.emitter.emit_order_denied(order, &reason);
+                return;
+            }
+        };
 
         let client_order_id = order.client_order_id();
 
@@ -465,13 +548,13 @@ impl KrakenSpotExecutionClient {
         // (base units) on the WS path. Force REST.
         let use_ws_trade = resolve_use_ws_trade(command.params.as_ref(), self.config.use_ws_trade);
         if use_ws_trade && self.ws.is_active() && !order.is_quote_quantity() {
-            match self.submit_via_ws(command, order, leverage) {
+            match self.submit_via_ws(command, order, prices, leverage) {
                 Ok(()) => return,
                 Err(e) => log::warn!("Kraken WS submit_order fallback to REST: {e}"),
             }
         }
 
-        self.submit_via_rest(order, task_name, leverage);
+        self.submit_via_rest(order, prices, task_name, leverage);
     }
 
     /// Returns the function that links a submitted order to the venue order ID of its REST reply.
@@ -499,7 +582,13 @@ impl KrakenSpotExecutionClient {
         }
     }
 
-    fn submit_via_rest(&self, order: &OrderAny, task_name: &'static str, leverage: Option<u16>) {
+    fn submit_via_rest(
+        &self,
+        order: &OrderAny,
+        prices: ValidatedOrderPrices,
+        task_name: &'static str,
+        leverage: Option<u16>,
+    ) {
         let account_id = self.core.account_id;
         let client_order_id = order.client_order_id();
         let strategy_id = order.strategy_id();
@@ -509,8 +598,8 @@ impl KrakenSpotExecutionClient {
         let quantity = order.quantity();
         let time_in_force = order.time_in_force();
         let expire_time = order.expire_time();
-        let price = order.price();
-        let trigger_price = order.trigger_price();
+        let price = prices.wire_price;
+        let trigger_price = prices.wire_trigger_price;
         let trigger_type = order.trigger_type();
         let trailing_offset = order.trailing_offset();
         let limit_offset = order.limit_offset();
@@ -587,6 +676,7 @@ impl KrakenSpotExecutionClient {
         &self,
         command: &SubmitOrder,
         order: &OrderAny,
+        prices: ValidatedOrderPrices,
         leverage: Option<u16>,
     ) -> anyhow::Result<()> {
         let token = self
@@ -594,7 +684,14 @@ impl KrakenSpotExecutionClient {
             .auth_token_blocking()
             .ok_or_else(|| anyhow::anyhow!("missing WS auth token"))?;
 
-        let params = build_add_order_params(command, order, token, leverage)?;
+        let params = build_add_order_params_with_prices(
+            command,
+            order,
+            prices.wire_price,
+            prices.wire_trigger_price,
+            token,
+            leverage,
+        )?;
 
         let identity = PendingRequest {
             operation: PendingOperation::Submit,
@@ -740,8 +837,8 @@ impl KrakenSpotExecutionClient {
     }
 
     fn modify_single_order(&self, cmd: &ModifyOrder) {
-        let cmd = match self.prepare_amend(cmd) {
-            Ok(cmd) => cmd,
+        let (cmd, prices) = match self.prepare_amend(cmd) {
+            Ok(prepared) => prepared,
             Err(reason) => {
                 log::warn!("{reason}: client_order_id={}", cmd.client_order_id);
                 self.emitter.emit_order_modify_denied_event(
@@ -749,7 +846,7 @@ impl KrakenSpotExecutionClient {
                     cmd.instrument_id,
                     cmd.client_order_id,
                     cmd.venue_order_id,
-                    reason,
+                    &reason,
                     self.clock.get_time_ns(),
                     Some(cmd.command_id),
                 );
@@ -759,73 +856,113 @@ impl KrakenSpotExecutionClient {
 
         let use_ws_trade = resolve_use_ws_trade(cmd.params.as_ref(), self.config.use_ws_trade);
         if use_ws_trade && self.ws.is_active() {
-            match self.amend_via_ws(&cmd) {
+            match self.amend_via_ws(&cmd, prices) {
                 Ok(()) => return,
                 Err(e) => log::warn!("Kraken WS amend_order fallback to REST: {e}"),
             }
         }
 
-        self.amend_via_rest(&cmd);
+        self.amend_via_rest(&cmd, prices);
     }
 
     fn prepare_amend<'a>(
         &self,
         cmd: &'a ModifyOrder,
-    ) -> Result<Cow<'a, ModifyOrder>, &'static str> {
+    ) -> Result<(Cow<'a, ModifyOrder>, ValidatedOrderPrices), String> {
         let mut cmd = Cow::Borrowed(cmd);
 
-        let Some(trigger) = cmd.trigger_price else {
-            return Ok(cmd);
+        if let Some(trigger) = cmd.trigger_price {
+            let cache = self.core.cache();
+            let order = cache.order(&cmd.client_order_id);
+            let venue_order_id = cmd
+                .venue_order_id
+                .or_else(|| order.as_ref().and_then(|order| order.venue_order_id()));
+            let venue_type =
+                venue_order_id.and_then(|id| self.ws_dispatch_state.venue_order_type(id.as_str()));
+            let order = order.filter(|order| order.venue_order_id() == venue_order_id);
+            let kind = trail_kind(order.as_deref(), venue_type);
+            if kind == TrailKind::Fixed {
+                // A shortened client ID can identify an older order while submission is in flight
+                let venue_order_id = venue_order_id.ok_or_else(|| {
+                    "Cannot amend the trigger without a Kraken Spot venue order ID".to_string()
+                })?;
+
+                if cmd.venue_order_id.is_none() {
+                    cmd.to_mut().venue_order_id = Some(venue_order_id);
+                }
+            } else {
+                let current_trigger = order.and_then(|order| order.trigger_price());
+                if current_trigger == Some(trigger) {
+                    if cmd.quantity.is_none() && cmd.price.is_none() {
+                        return Err(
+                            "Kraken Spot amend has nothing to change: the trigger is unchanged"
+                                .to_string(),
+                        );
+                    }
+
+                    cmd.to_mut().trigger_price = None;
+                } else {
+                    return match kind {
+                        TrailKind::Trailing => Err(
+                            "A Kraken Spot trailing stop's trigger is an offset, not an absolute price"
+                                .to_string(),
+                        ),
+                        _ => Err(
+                            "Cannot tell whether this Kraken Spot stop is a trailing stop"
+                                .to_string(),
+                        ),
+                    };
+                }
+            }
+        }
+
+        let prices = match self.lookup_order_instrument(&cmd.instrument_id) {
+            Some(instrument) => {
+                let (normalized_price, wire_price) = match cmd.price {
+                    Some(price) => {
+                        let (norm, wire) =
+                            validate_and_scale_order_price(&instrument, price, "price")?;
+                        (Some(norm), Some(wire))
+                    }
+                    None => (None, None),
+                };
+
+                let (normalized_trigger, wire_trigger) = match cmd.trigger_price {
+                    Some(trigger) => {
+                        let (norm, wire) =
+                            validate_and_scale_order_price(&instrument, trigger, "trigger_price")?;
+                        (Some(norm), Some(wire))
+                    }
+                    None => (None, None),
+                };
+
+                ValidatedOrderPrices {
+                    price: normalized_price,
+                    trigger_price: normalized_trigger,
+                    wire_price,
+                    wire_trigger_price: wire_trigger,
+                }
+            }
+            None => ValidatedOrderPrices {
+                price: cmd.price,
+                trigger_price: cmd.trigger_price,
+                wire_price: cmd.price,
+                wire_trigger_price: cmd.trigger_price,
+            },
         };
 
-        let cache = self.core.cache();
-        let order = cache.order(&cmd.client_order_id);
-        let venue_order_id = cmd
-            .venue_order_id
-            .or_else(|| order.as_ref().and_then(|order| order.venue_order_id()));
-        let venue_type =
-            venue_order_id.and_then(|id| self.ws_dispatch_state.venue_order_type(id.as_str()));
-        let order = order.filter(|order| order.venue_order_id() == venue_order_id);
-        let kind = trail_kind(order.as_deref(), venue_type);
-        if kind == TrailKind::Fixed {
-            // A shortened client ID can identify an older order while submission is in flight
-            let venue_order_id = venue_order_id
-                .ok_or("Cannot amend the trigger without a Kraken Spot venue order ID")?;
-
-            if cmd.venue_order_id.is_none() {
-                cmd.to_mut().venue_order_id = Some(venue_order_id);
-            }
-
-            return Ok(cmd);
-        }
-
-        let current_trigger = order.and_then(|order| order.trigger_price());
-        if current_trigger == Some(trigger) {
-            if cmd.quantity.is_none() && cmd.price.is_none() {
-                return Err("Kraken Spot amend has nothing to change: the trigger is unchanged");
-            }
-
-            cmd.to_mut().trigger_price = None;
-            return Ok(cmd);
-        }
-
-        match kind {
-            TrailKind::Trailing => {
-                Err("A Kraken Spot trailing stop's trigger is an offset, not an absolute price")
-            }
-            _ => Err("Cannot tell whether this Kraken Spot stop is a trailing stop"),
-        }
+        Ok((cmd, prices))
     }
 
-    fn amend_via_rest(&self, cmd: &ModifyOrder) {
+    fn amend_via_rest(&self, cmd: &ModifyOrder, prices: ValidatedOrderPrices) {
         let command_id = cmd.command_id;
         let client_order_id = cmd.client_order_id;
         let venue_order_id = cmd.venue_order_id;
         let strategy_id = cmd.strategy_id;
         let instrument_id = cmd.instrument_id;
         let quantity = cmd.quantity;
-        let price = cmd.price;
-        let trigger_price = cmd.trigger_price;
+        let price = prices.wire_price;
+        let trigger_price = prices.wire_trigger_price;
 
         log::debug!(
             "Modifying order: venue_order_id={venue_order_id:?}, client_order_id={client_order_id}"
@@ -885,13 +1022,18 @@ impl KrakenSpotExecutionClient {
         });
     }
 
-    fn amend_via_ws(&self, cmd: &ModifyOrder) -> anyhow::Result<()> {
+    fn amend_via_ws(&self, cmd: &ModifyOrder, prices: ValidatedOrderPrices) -> anyhow::Result<()> {
         let token = self
             .ws
             .auth_token_blocking()
             .ok_or_else(|| anyhow::anyhow!("missing WS auth token"))?;
 
-        let params = build_amend_order_params(cmd, token);
+        let params = build_amend_order_params_with_prices(
+            cmd,
+            prices.wire_price,
+            prices.wire_trigger_price,
+            token,
+        );
 
         let identity = PendingRequest {
             operation: PendingOperation::Amend,
@@ -899,8 +1041,8 @@ impl KrakenSpotExecutionClient {
             venue_order_ids: vec![cmd.venue_order_id],
             ts_sent_ns: 0,
             new_quantity: cmd.quantity,
-            new_price: cmd.price,
-            new_trigger_price: cmd.trigger_price,
+            new_price: prices.price,
+            new_trigger_price: prices.trigger_price,
         };
 
         self.order_request_state
@@ -1156,13 +1298,17 @@ impl KrakenSpotExecutionClient {
         });
     }
 
-    fn batch_add_via_ws(&self, orders: &[OrderAny], leverage: Option<u16>) -> anyhow::Result<()> {
+    fn batch_add_via_ws(
+        &self,
+        orders: &[(OrderAny, ValidatedOrderPrices)],
+        leverage: Option<u16>,
+    ) -> anyhow::Result<()> {
         let token = self
             .ws
             .auth_token_blocking()
             .ok_or_else(|| anyhow::anyhow!("missing WS auth token"))?;
 
-        let first = orders
+        let (first, _) = orders
             .first()
             .ok_or_else(|| anyhow::anyhow!("batch_add requires at least one order"))?;
         let symbol = first.instrument_id().symbol.inner().to_string();
@@ -1170,8 +1316,8 @@ impl KrakenSpotExecutionClient {
         let mut batch_orders = Vec::with_capacity(orders.len());
         let mut client_order_ids = Vec::with_capacity(orders.len());
 
-        for order in orders {
-            batch_orders.push(build_batch_order(order, leverage)?);
+        for (order, prices) in orders {
+            batch_orders.push(build_batch_order(order, *prices, leverage)?);
             client_order_ids.push(order.client_order_id());
         }
 
@@ -1199,6 +1345,85 @@ impl KrakenSpotExecutionClient {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct ValidatedOrderPrices {
+    price: Option<Price>,
+    trigger_price: Option<Price>,
+    wire_price: Option<Price>,
+    wire_trigger_price: Option<Price>,
+}
+
+/// Preserves WebSocket-learned precision metadata on a cached [`TokenizedAsset`] when a raw REST
+/// `AssetPairs` snapshot arrives during execution client startup.
+fn preserve_tokenized_ws_precision(rest: &mut InstrumentAny, cached: &InstrumentAny) {
+    let (InstrumentAny::TokenizedAsset(rest_asset), InstrumentAny::TokenizedAsset(cached_asset)) =
+        (rest, cached)
+    else {
+        return;
+    };
+
+    if rest_asset.id != cached_asset.id {
+        return;
+    }
+
+    let cached_has_ws_price = cached_asset.price_precision > rest_asset.price_precision
+        || cached_asset
+            .info
+            .as_ref()
+            .is_some_and(|info| info.contains_key(KRAKEN_PAIR_DECIMALS_KEY));
+    let cached_has_ws_qty = cached_asset.size_precision > rest_asset.size_precision
+        || cached_asset.size_increment != rest_asset.size_increment
+        || cached_asset
+            .info
+            .as_ref()
+            .is_some_and(|info| info.contains_key(KRAKEN_QTY_DECIMALS_KEY));
+
+    if !cached_has_ws_price && !cached_has_ws_qty {
+        return;
+    }
+
+    if cached_has_ws_price {
+        let tick_decimal = rest_asset.price_increment.as_decimal().normalize();
+        let tick_precision =
+            u8::try_from(tick_decimal.scale()).unwrap_or(rest_asset.price_precision);
+        let effective_precision = cached_asset.price_precision.max(tick_precision);
+        if let Ok(increment) = Price::from_decimal_dp(tick_decimal, effective_precision) {
+            rest_asset.price_precision = effective_precision;
+            rest_asset.price_increment = increment;
+        }
+    }
+
+    if cached_has_ws_qty {
+        let effective_size_precision = rest_asset.size_precision.max(cached_asset.size_precision);
+        if let Ok(increment) = Quantity::from_decimal_dp(
+            cached_asset.size_increment.as_decimal(),
+            effective_size_precision,
+        ) {
+            rest_asset.size_precision = effective_size_precision;
+            rest_asset.size_increment = increment;
+        }
+    }
+
+    let mut merged_info: indexmap::IndexMap<String, serde_json::Value> = rest_asset
+        .info
+        .iter()
+        .flat_map(Params::borrowed_entries)
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+
+    for key in [KRAKEN_PAIR_DECIMALS_KEY, KRAKEN_QTY_DECIMALS_KEY] {
+        if let Some(value) = cached_asset.info.as_ref().and_then(|info| info.get(key)) {
+            merged_info.insert(key.to_string(), value.clone());
+        } else if (key == KRAKEN_PAIR_DECIMALS_KEY && cached_has_ws_price)
+            || (key == KRAKEN_QTY_DECIMALS_KEY && cached_has_ws_qty)
+        {
+            merged_info.shift_remove(key);
+        }
+    }
+
+    rest_asset.info = (!merged_info.is_empty()).then(|| Params::new(merged_info));
+}
+
 type BatchOrderTuple = (
     InstrumentId,
     ClientOrderId,
@@ -1221,6 +1446,7 @@ type BatchOrderTuple = (
 
 fn build_batch_order(
     order: &OrderAny,
+    prices: ValidatedOrderPrices,
     leverage: Option<u16>,
 ) -> anyhow::Result<KrakenWsBatchAddOrder> {
     let order_type = order.order_type();
@@ -1260,7 +1486,7 @@ fn build_batch_order(
         OrderType::Limit | OrderType::StopLimit | OrderType::LimitIfTouched
     );
 
-    if is_limit_order && order.price().is_none() {
+    if is_limit_order && prices.wire_price.is_none() {
         anyhow::bail!("limit_price is required for batch order type {order_type:?}");
     }
 
@@ -1289,7 +1515,7 @@ fn build_batch_order(
             ),
         };
 
-        order.trigger_price().map(|tp| KrakenWsTriggerParams {
+        prices.wire_trigger_price.map(|tp| KrakenWsTriggerParams {
             reference: trigger_ref,
             price: tp.as_decimal(),
             price_type: None,
@@ -1308,7 +1534,7 @@ fn build_batch_order(
         order_type: kraken_order_type,
         side,
         order_qty: order.quantity().as_decimal(),
-        limit_price: order.price().map(|p| p.as_decimal()),
+        limit_price: prices.wire_price.map(|p| p.as_decimal()),
         cl_ord_id: Some(truncate_cl_ord_id(&order.client_order_id())),
         time_in_force: ws_tif,
         expire_time,
@@ -1467,17 +1693,42 @@ impl ExecutionClient for KrakenSpotExecutionClient {
                 .await
                 .context("Failed to load Kraken spot instruments")?;
             let current = self.instruments.load();
+            let cache = self.core.cache();
             let accepted: Vec<_> = snapshot
                 .instruments
                 .iter()
-                .filter(|instrument| {
-                    current
-                        .get(&instrument.id())
-                        .is_none_or(|cached| cached.ts_init() <= instrument.ts_init())
+                .map(|instrument| {
+                    let cached = match (
+                        current.get(&instrument.id()),
+                        cache.instrument(&instrument.id()),
+                    ) {
+                        (Some(a), Some(b)) => {
+                            if b.ts_init() > a.ts_init() {
+                                Some(b)
+                            } else {
+                                Some(a)
+                            }
+                        }
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+
+                    if let Some(cached) = cached {
+                        if cached.ts_init() > instrument.ts_init() {
+                            return cached.clone();
+                        }
+
+                        let mut merged = instrument.clone();
+                        preserve_tokenized_ws_precision(&mut merged, cached);
+                        return merged;
+                    }
+
+                    instrument.clone()
                 })
-                .cloned()
                 .collect();
 
+            drop(cache);
             log::debug!("Loaded {} Spot instruments", accepted.len());
             self.http.cache_instrument_snapshot(&snapshot, &accepted);
             self.core.set_instruments_initialized();
@@ -1533,7 +1784,11 @@ impl ExecutionClient for KrakenSpotExecutionClient {
 
             self.instruments.rcu(|m| {
                 for instrument in self.http.instruments_cache.load().values() {
-                    m.insert(instrument.id(), instrument.clone());
+                    if m.get(&instrument.id())
+                        .is_none_or(|prev| prev.ts_init() <= instrument.ts_init())
+                    {
+                        m.insert(instrument.id(), instrument.clone());
+                    }
                 }
             });
 
@@ -1915,6 +2170,19 @@ impl ExecutionClient for KrakenSpotExecutionClient {
                 continue;
             }
 
+            let prices = match self.validate_order_prices(
+                &order.instrument_id(),
+                order.order_type(),
+                order.price(),
+                order.trigger_price(),
+            ) {
+                Ok(prices) => prices,
+                Err(reason) => {
+                    self.emitter.emit_order_denied(order, &reason);
+                    continue;
+                }
+            };
+
             let client_order_id = order.client_order_id();
             let kraken_cl_ord_id = truncate_cl_ord_id(&client_order_id);
 
@@ -1934,8 +2202,8 @@ impl ExecutionClient for KrakenSpotExecutionClient {
                 order.quantity(),
                 order.time_in_force(),
                 order.expire_time(),
-                order.price(),
-                order.trigger_price(),
+                prices.wire_price,
+                prices.wire_trigger_price,
                 order.trigger_type(),
                 order.trailing_offset(),
                 order.limit_offset(),
@@ -1947,7 +2215,7 @@ impl ExecutionClient for KrakenSpotExecutionClient {
             ));
 
             order_meta.push((order.strategy_id(), order.instrument_id(), client_order_id));
-            prepared_orders.push(order.clone());
+            prepared_orders.push((order.clone(), prices));
         }
 
         if order_tuples.is_empty() {
@@ -1956,10 +2224,10 @@ impl ExecutionClient for KrakenSpotExecutionClient {
 
         let use_ws_trade = resolve_use_ws_trade(cmd.params.as_ref(), self.config.use_ws_trade);
         if use_ws_trade && self.ws.is_active() && (2..=15).contains(&prepared_orders.len()) {
-            let any_quote_qty = prepared_orders.iter().any(|o| o.is_quote_quantity());
+            let any_quote_qty = prepared_orders.iter().any(|(o, _)| o.is_quote_quantity());
             let symbols_match = prepared_orders
                 .windows(2)
-                .all(|w| w[0].instrument_id() == w[1].instrument_id());
+                .all(|w| w[0].0.instrument_id() == w[1].0.instrument_id());
 
             if any_quote_qty {
                 log::debug!(
@@ -3005,5 +3273,573 @@ mod tests {
         let trade_ids: Vec<TradeId> = fills.iter().map(|fill| fill.trade_id).collect();
         let expected: Vec<TradeId> = read_trades.iter().chain(added).map(TradeId::new).collect();
         assert_eq!(trade_ids, expected);
+    }
+
+    fn make_tokenized_spyx_instrument(price_precision: u8) -> InstrumentAny {
+        use nautilus_model::{
+            enums::{AssetClass, CurrencyType},
+            instruments::tokenized_asset::TokenizedAsset,
+        };
+        use rust_decimal_macros::dec;
+
+        let mut info = indexmap::IndexMap::new();
+        if price_precision > 2 {
+            info.insert(
+                super::KRAKEN_QTY_DECIMALS_KEY.to_string(),
+                serde_json::json!(6),
+            );
+        }
+
+        InstrumentAny::TokenizedAsset(
+            TokenizedAsset::builder()
+                .instrument_id(InstrumentId::from("SPYx/USD.KRAKEN"))
+                .raw_symbol(Symbol::new("SPYxUSD"))
+                .asset_class(AssetClass::Equity)
+                .base_currency(Currency::new("SPYx", 8, 0, "SPYx", CurrencyType::Crypto))
+                .quote_currency(Currency::USD())
+                .price_precision(price_precision)
+                .size_precision(8)
+                .price_increment(Price::from_decimal_dp(dec!(0.01), price_precision).unwrap())
+                .size_increment(Quantity::from(if price_precision > 2 {
+                    "0.00000100"
+                } else {
+                    "0.00000001"
+                }))
+                .maybe_info((!info.is_empty()).then(|| Params::new(info)))
+                .ts_event(UnixNanos::new(100))
+                .ts_init(UnixNanos::new(100))
+                .build()
+                .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_tokenized_order_tick_validation_and_tick_scale_wire_prices() {
+        use std::sync::Mutex;
+
+        use nautilus_common::{
+            clients::ExecutionClient,
+            messages::execution::{ModifyOrder, SubmitOrder, SubmitOrderList},
+        };
+        use nautilus_core::string::secret::SecretString;
+        use nautilus_model::{
+            enums::TriggerType,
+            events::OrderEventAny,
+            identifiers::OrderListId,
+            instruments::Instrument,
+            orders::{LimitOrder, Order, OrderAny, OrderList, StopLimitOrder},
+        };
+        use rust_decimal_macros::dec;
+
+        use crate::common::enums::KrakenOrderType;
+
+        let captured_requests: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let add_capture = Arc::clone(&captured_requests);
+        let amend_capture = Arc::clone(&captured_requests);
+
+        let router = Router::new()
+            .route(
+                "/0/private/AddOrder",
+                post(move |body: String| {
+                    let add_capture = Arc::clone(&add_capture);
+                    async move {
+                        add_capture
+                            .lock()
+                            .unwrap()
+                            .push(("AddOrder".to_string(), body));
+                        axum::Json(json!({
+                            "error": [],
+                            "result": {
+                                "descr": {"order": "buy 1.0 SPYxUSD @ limit 729.04"},
+                                "txid": ["OADDED-11111-AAAAAA"]
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/0/private/AmendOrder",
+                post(move |body: String| {
+                    let amend_capture = Arc::clone(&amend_capture);
+                    async move {
+                        amend_capture
+                            .lock()
+                            .unwrap()
+                            .push(("AmendOrder".to_string(), body));
+                        axum::Json(json!({
+                            "error": [],
+                            "result": {
+                                "amend_id": "AMEND-1"
+                            }
+                        }))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let spyx = make_tokenized_spyx_instrument(5);
+        let spyx_id = spyx.id();
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        cache.borrow_mut().add_instrument(spyx.clone()).unwrap();
+
+        let core = ExecutionClientCore::new(
+            TraderId::from("TRADER-001"),
+            ClientId::from("KRAKEN"),
+            *KRAKEN_VENUE,
+            OmsType::Netting,
+            AccountId::from("KRAKEN-001"),
+            AccountType::Cash,
+            None,
+            Rc::clone(&cache),
+        );
+
+        let config = KrakenExecutionClientConfig {
+            api_key: "test-key".into(),
+            api_secret: "c2VjcmV0".into(),
+            base_url: Some(format!("http://{addr}")),
+            use_ws_trade: false,
+            ..Default::default()
+        };
+
+        let mut client = KrakenSpotExecutionClient::new(core, config).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+        let sender: EventSender<ExecutionEvent> = tx.into();
+        client.emitter.set_sender(sender);
+        client.on_instrument(spyx);
+        client.ws_dispatch_state.record_order_report_types(
+            &[(
+                VenueOrderId::from("OADDED-11111-AAAAAA"),
+                KrakenOrderType::StopLossLimit,
+            )],
+            &[],
+        );
+
+        let trader_id = TraderId::from("TRADER-001");
+        let strategy_id = StrategyId::from("S-001");
+        let ts = UnixNanos::new(1_700_000_000_000_000_000);
+
+        // 1. Single submit with off-tick limit price (729.04100) is denied before Kraken
+        let bad_limit = OrderAny::Limit(LimitOrder::new(
+            trader_id,
+            strategy_id,
+            spyx_id,
+            ClientOrderId::from("O-BAD-LIMIT"),
+            OrderSide::Buy,
+            Quantity::from("1.00000000"),
+            Price::from("729.04100"),
+            TimeInForce::Gtc,
+            None,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            ts,
+        ));
+        cache
+            .borrow_mut()
+            .add_order(bad_limit.clone(), None, None, false)
+            .unwrap();
+        let bad_limit_cmd = SubmitOrder::new(
+            trader_id,
+            Some(ClientId::from("KRAKEN")),
+            strategy_id,
+            spyx_id,
+            bad_limit.client_order_id(),
+            bad_limit.init_event().clone(),
+            None,
+            None,
+            None,
+            UUID4::new(),
+            ts,
+            None,
+        );
+        client.submit_order(bad_limit_cmd).unwrap();
+
+        match rx.try_recv().expect("expected OrderDenied") {
+            ExecutionEvent::Order(OrderEventAny::Denied(denied)) => {
+                assert_eq!(denied.client_order_id, ClientOrderId::from("O-BAD-LIMIT"));
+                assert!(
+                    denied
+                        .reason
+                        .as_str()
+                        .contains("not aligned to price increment")
+                );
+            }
+            other => panic!("expected OrderDenied, received {other:?}"),
+        }
+
+        // 2. Single submit with off-tick trigger price (729.04001) is denied before Kraken
+        let bad_stop = OrderAny::StopLimit(StopLimitOrder::new(
+            trader_id,
+            strategy_id,
+            spyx_id,
+            ClientOrderId::from("O-BAD-STOP"),
+            OrderSide::Buy,
+            Quantity::from("1.00000000"),
+            Price::from("729.05000"),
+            Price::from("729.04001"),
+            TriggerType::LastPrice,
+            TimeInForce::Gtc,
+            None,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            ts,
+        ));
+        cache
+            .borrow_mut()
+            .add_order(bad_stop.clone(), None, None, false)
+            .unwrap();
+        let bad_stop_cmd = SubmitOrder::new(
+            trader_id,
+            Some(ClientId::from("KRAKEN")),
+            strategy_id,
+            spyx_id,
+            bad_stop.client_order_id(),
+            bad_stop.init_event().clone(),
+            None,
+            None,
+            None,
+            UUID4::new(),
+            ts,
+            None,
+        );
+        client.submit_order(bad_stop_cmd).unwrap();
+
+        match rx
+            .try_recv()
+            .expect("expected OrderDenied for stop trigger")
+        {
+            ExecutionEvent::Order(OrderEventAny::Denied(denied)) => {
+                assert_eq!(denied.client_order_id, ClientOrderId::from("O-BAD-STOP"));
+                assert!(
+                    denied
+                        .reason
+                        .as_str()
+                        .contains("not aligned to price increment")
+                );
+            }
+            other => panic!("expected OrderDenied, received {other:?}"),
+        }
+
+        // 3. Batch submit denies off-tick item and sends valid 5dp price at tick scale (729.04)
+        let batch_bad = OrderAny::Limit(LimitOrder::new(
+            trader_id,
+            strategy_id,
+            spyx_id,
+            ClientOrderId::from("O-BATCH-BAD"),
+            OrderSide::Buy,
+            Quantity::from("1.00000000"),
+            Price::from("729.04100"),
+            TimeInForce::Gtc,
+            None,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            ts,
+        ));
+        let batch_good = OrderAny::Limit(LimitOrder::new(
+            trader_id,
+            strategy_id,
+            spyx_id,
+            ClientOrderId::from("O-BATCH-GOOD"),
+            OrderSide::Buy,
+            Quantity::from("1.00000000"),
+            Price::from("729.04000"),
+            TimeInForce::Gtc,
+            None,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            ts,
+        ));
+        cache
+            .borrow_mut()
+            .add_order(batch_bad.clone(), None, None, false)
+            .unwrap();
+        cache
+            .borrow_mut()
+            .add_order(batch_good.clone(), None, None, false)
+            .unwrap();
+        let order_list = OrderList::new(
+            OrderListId::from("OL-1"),
+            spyx_id,
+            strategy_id,
+            vec![batch_bad.client_order_id(), batch_good.client_order_id()],
+            ts,
+        );
+        let batch_cmd = SubmitOrderList::new(
+            trader_id,
+            Some(ClientId::from("KRAKEN")),
+            strategy_id,
+            order_list,
+            vec![
+                batch_bad.init_event().clone(),
+                batch_good.init_event().clone(),
+            ],
+            None,
+            None,
+            None,
+            UUID4::new(),
+            ts,
+            None,
+        );
+        client.submit_order_list(batch_cmd).unwrap();
+
+        match rx.try_recv().expect("expected batch OrderDenied") {
+            ExecutionEvent::Order(OrderEventAny::Denied(denied)) => {
+                assert_eq!(denied.client_order_id, ClientOrderId::from("O-BATCH-BAD"));
+                assert!(
+                    denied
+                        .reason
+                        .as_str()
+                        .contains("not aligned to price increment")
+                );
+            }
+            other => panic!("expected OrderDenied, received {other:?}"),
+        }
+
+        match rx.try_recv().expect("expected batch OrderSubmitted") {
+            ExecutionEvent::Order(OrderEventAny::Submitted(submitted)) => {
+                assert_eq!(
+                    submitted.client_order_id,
+                    ClientOrderId::from("O-BATCH-GOOD")
+                );
+            }
+            other => panic!("expected OrderSubmitted, received {other:?}"),
+        }
+
+        // 4. Modify denies off-tick limit price and off-tick trigger price before Kraken
+        let bad_mod_px = ModifyOrder::new(
+            trader_id,
+            Some(ClientId::from("KRAKEN")),
+            strategy_id,
+            spyx_id,
+            ClientOrderId::from("O-BATCH-GOOD"),
+            Some(VenueOrderId::from("OADDED-11111-AAAAAA")),
+            None,
+            Some(Price::from("729.04100")),
+            None,
+            UUID4::new(),
+            ts,
+            None,
+            None,
+        );
+        client.modify_order(bad_mod_px).unwrap();
+
+        match rx.try_recv().expect("expected OrderModifyDenied") {
+            ExecutionEvent::Order(OrderEventAny::ModifyDenied(denied)) => {
+                assert!(
+                    denied
+                        .reason
+                        .as_str()
+                        .contains("not aligned to price increment")
+                );
+            }
+            other => panic!("expected ModifyDenied, received {other:?}"),
+        }
+
+        let bad_mod_trig = ModifyOrder::new(
+            trader_id,
+            Some(ClientId::from("KRAKEN")),
+            strategy_id,
+            spyx_id,
+            ClientOrderId::from("O-BATCH-GOOD"),
+            Some(VenueOrderId::from("OADDED-11111-AAAAAA")),
+            None,
+            None,
+            Some(Price::from("728.50100")),
+            UUID4::new(),
+            ts,
+            None,
+            None,
+        );
+        client.modify_order(bad_mod_trig).unwrap();
+
+        match rx.try_recv().expect("expected trigger OrderModifyDenied") {
+            ExecutionEvent::Order(OrderEventAny::ModifyDenied(denied)) => {
+                assert!(
+                    denied
+                        .reason
+                        .as_str()
+                        .contains("not aligned to price increment")
+                );
+            }
+            other => panic!("expected ModifyDenied, received {other:?}"),
+        }
+
+        // 5. Valid modify sends tick-scale prices (729.04 / 728.50) over REST and WS
+        let good_mod = ModifyOrder::new(
+            trader_id,
+            Some(ClientId::from("KRAKEN")),
+            strategy_id,
+            spyx_id,
+            ClientOrderId::from("O-BATCH-GOOD"),
+            Some(VenueOrderId::from("OADDED-11111-AAAAAA")),
+            None,
+            Some(Price::from("729.04000")),
+            Some(Price::from("728.50000")),
+            UUID4::new(),
+            ts,
+            None,
+            None,
+        );
+        let (_, amend_prices) = client.prepare_amend(&good_mod).unwrap();
+        assert_eq!(amend_prices.price, Some(Price::from("729.04000")));
+        assert_eq!(amend_prices.trigger_price, Some(Price::from("728.50000")));
+        assert_eq!(amend_prices.wire_price, Some(Price::from("729.04")));
+        assert_eq!(amend_prices.wire_trigger_price, Some(Price::from("728.50")));
+
+        let ws_amend = super::build_amend_order_params_with_prices(
+            &good_mod,
+            amend_prices.wire_price,
+            amend_prices.wire_trigger_price,
+            SecretString::from("tok"),
+        );
+        assert_eq!(ws_amend.limit_price, Some(dec!(729.04)));
+        assert_eq!(ws_amend.trigger_price, Some(dec!(728.50)));
+        assert_eq!(ws_amend.limit_price.unwrap().to_string(), "729.04");
+        assert_eq!(ws_amend.trigger_price.unwrap().to_string(), "728.50");
+
+        let batch_prices = client
+            .validate_order_prices(
+                &spyx_id,
+                batch_good.order_type(),
+                batch_good.price(),
+                batch_good.trigger_price(),
+            )
+            .unwrap();
+        let ws_batch_item = super::build_batch_order(&batch_good, batch_prices, None).unwrap();
+        assert_eq!(ws_batch_item.limit_price, Some(dec!(729.04)));
+        assert_eq!(ws_batch_item.limit_price.unwrap().to_string(), "729.04");
+
+        client.modify_order(good_mod).unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while captured_requests.lock().unwrap().len() < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("expected AddOrder and AmendOrder HTTP requests");
+
+        let requests = captured_requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let add_body = requests
+            .iter()
+            .find(|(op, _)| op == "AddOrder")
+            .map(|(_, body)| body.as_str())
+            .expect("AddOrder request");
+        assert!(
+            add_body.contains("price=729.04") && !add_body.contains("729.04000"),
+            "AddOrder body must send tick scale 729.04, received: {add_body}"
+        );
+
+        let amend_body = requests
+            .iter()
+            .find(|(op, _)| op == "AmendOrder")
+            .map(|(_, body)| body.as_str())
+            .expect("AmendOrder request");
+        assert!(
+            amend_body.contains("limit_price=729.04")
+                && amend_body.contains("trigger_price=728.50")
+                && !amend_body.contains("729.04000")
+                && !amend_body.contains("728.50000"),
+            "AmendOrder body must send tick scale 729.04 / 728.50, received: {amend_body}"
+        );
+    }
+
+    #[rstest]
+    fn test_tokenized_execution_preserves_ws_precision_and_five_decimal_fills() {
+        use nautilus_model::instruments::Instrument;
+
+        use crate::websocket::spot_v2::{
+            messages::KrakenWsExecutionData, parse::parse_ws_fill_report,
+        };
+
+        let cached_ws = make_tokenized_spyx_instrument(5);
+        let mut rest_raw = make_tokenized_spyx_instrument(2);
+
+        super::preserve_tokenized_ws_precision(&mut rest_raw, &cached_ws);
+        assert_eq!(rest_raw.price_precision(), 5);
+        assert_eq!(rest_raw.price_increment(), Price::from("0.01"));
+        assert_eq!(rest_raw.size_precision(), 8);
+        assert_eq!(rest_raw.size_increment(), Quantity::from("0.00000100"));
+
+        let exec: KrakenWsExecutionData = serde_json::from_value(json!({
+            "exec_type": "trade",
+            "order_id": "OEXEC-12345-AAAAA",
+            "exec_id": "TEXEC-12345-AAAAA",
+            "symbol": "SPYx/USD",
+            "side": "buy",
+            "order_type": "limit",
+            "order_status": "filled",
+            "last_qty": 0.12345678,
+            "last_price": 729.04123,
+            "liquidity_ind": "m",
+            "timestamp": "2024-01-01T00:00:01Z"
+        }))
+        .unwrap();
+
+        let fill = parse_ws_fill_report(
+            &exec,
+            &rest_raw,
+            AccountId::from("KRAKEN-001"),
+            UnixNanos::new(1_700_000_000_000_000_000),
+        )
+        .unwrap();
+        assert_eq!(fill.last_px, Price::from("729.04123"));
+        assert_eq!(fill.last_px.precision, 5);
+        assert_eq!(fill.last_qty, Quantity::from("0.12345678"));
     }
 }

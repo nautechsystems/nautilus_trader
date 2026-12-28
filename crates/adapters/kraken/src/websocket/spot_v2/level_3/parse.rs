@@ -34,7 +34,6 @@ use super::{
     book_id::BookOrderIdHasher,
     messages::{KrakenL3EventType, KrakenL3OrderEvent, KrakenL3Snapshot, KrakenL3UpdateData},
 };
-use crate::websocket::spot_v2::parse::{ws_price_precision, ws_size_precision};
 
 fn datetime_to_nanos(value: Timestamp, field: &str) -> anyhow::Result<UnixNanos> {
     Ok(UnixNanos::from(
@@ -83,8 +82,8 @@ pub(crate) fn parse_l3_snapshot(
     open_orders: &mut AHashMap<u64, CachedL3Order>,
 ) -> anyhow::Result<OrderBookDeltas> {
     let instrument_id = instrument.id();
-    let price_precision = ws_price_precision(instrument);
-    let size_precision = ws_size_precision(instrument);
+    let price_precision = instrument.price_precision();
+    let size_precision = instrument.size_precision();
 
     let ts_event = datetime_to_nanos(snap.timestamp, "snap.timestamp")?;
     let snapshot_flags = RecordFlag::F_SNAPSHOT as u8;
@@ -199,8 +198,8 @@ pub(crate) fn parse_l3_update(
     depth: u32,
 ) -> anyhow::Result<(Option<OrderBookDeltas>, UnixNanos)> {
     let instrument_id = instrument.id();
-    let price_precision = ws_price_precision(instrument);
-    let size_precision = ws_size_precision(instrument);
+    let price_precision = instrument.price_precision();
+    let size_precision = instrument.size_precision();
 
     let ts_event = datetime_to_nanos(update.timestamp, "update.timestamp")?;
 
