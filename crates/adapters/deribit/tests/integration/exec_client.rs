@@ -57,7 +57,7 @@ use nautilus_common::{
         execution::{
             BatchCancelOrders, CancelAllOrders, CancelOrder, ExecutionReport, GenerateFillReports,
             GenerateOrderStatusReport, GenerateOrderStatusReports, GeneratePositionStatusReports,
-            ModifyOrder, SubmitOrder, SubmitOrderList,
+            ModifyOrder, QueryAccount, SubmitOrder, SubmitOrderList,
         },
         system::{SocketState, SocketStateChanged},
     },
@@ -104,7 +104,7 @@ use nautilus_model::{
     orders::{Order, OrderAny, OrderList, OrderTestBuilder, stubs::TestOrderEventStubs},
     position::Position,
     reports::{FillReport, OrderStatusReport},
-    types::{AccountBalance, Currency, CurrencyLookupError, Money, Price, Quantity},
+    types::{AccountBalance, Currency, CurrencyLookupError, MarginBalance, Money, Price, Quantity},
 };
 use nautilus_network::{http::HttpClient, websocket::TransportBackend};
 use nautilus_trading::{
@@ -192,6 +192,7 @@ struct TestServerState {
     get_instruments_count: Arc<AtomicUsize>,
     fail_get_instruments: Arc<AtomicBool>,
     fail_account_snapshot: Arc<AtomicBool>,
+    account_snapshot: Arc<tokio::sync::Mutex<Option<Value>>>,
     notification: Arc<tokio::sync::Mutex<Option<Value>>>,
     hold_ws_upgrades: Arc<AtomicBool>,
     ws_upgrade_attempts: Arc<AtomicUsize>,
@@ -233,7 +234,7 @@ async fn handle_jsonrpc_request(
             handle_get_instruments(id, params).await
         }
         "public/get_instrument" => handle_get_instrument(&state, id, params).await,
-        "private/get_account_summaries" => account_summary_response(&state, id),
+        "private/get_account_summaries" => account_summary_response(&state, id).await,
         "private/get_order_state"
         | "private/get_open_orders"
         | "private/get_open_orders_by_instrument"
@@ -300,14 +301,19 @@ async fn await_response_gate(gate: &ResponseGate) {
     }
 }
 
-fn account_summary_response(state: &TestServerState, id: u64) -> Response {
+async fn account_summary_response(state: &TestServerState, id: u64) -> Response {
     let mut data = if state.fail_account_snapshot.swap(false, Ordering::SeqCst) {
         json!({
             "jsonrpc": "2.0",
             "error": {"code": 10001, "message": "probe_account_snapshot_failed"}
         })
     } else {
-        load_json("http_get_account_summaries.json")
+        state
+            .account_snapshot
+            .lock()
+            .await
+            .clone()
+            .unwrap_or_else(|| load_json("http_get_account_summaries.json"))
     };
 
     data["id"] = json!(id);
@@ -1041,6 +1047,277 @@ fn add_test_account_to_cache(cache: &Rc<RefCell<Cache>>, account_id: AccountId) 
 
     let account = AccountAny::Margin(MarginAccount::new(account_state, true));
     cache.borrow_mut().add_account(account).unwrap();
+}
+
+fn portfolio_summary(
+    currency: &str,
+    total: u32,
+    free: u32,
+    initial: u32,
+    maintenance: u32,
+    cross_collateral: bool,
+) -> Value {
+    let (margin_balance, available_funds) = if cross_collateral {
+        (150, 135)
+    } else {
+        (total, free)
+    };
+
+    json!({
+        "currency": currency,
+        "balance": total,
+        "equity": total,
+        "margin_balance": margin_balance,
+        "available_funds": available_funds,
+        "available_withdrawal_funds": free,
+        "initial_margin": initial,
+        "maintenance_margin": maintenance,
+        "cross_collateral_enabled": cross_collateral,
+    })
+}
+
+async fn set_account_snapshot(state: &TestServerState, summaries: &[Value]) {
+    *state.account_snapshot.lock().await = Some(json!({
+        "jsonrpc": "2.0",
+        "result": {"summaries": summaries},
+        "testnet": true,
+        "usOut": 1_699_999_999_001_000_u64,
+    }));
+}
+
+async fn send_portfolio_update(state: &TestServerState, summary: &Value) {
+    wait_until_async(
+        || async { state.notification.lock().await.is_none() },
+        Duration::from_secs(5),
+    )
+    .await;
+    let currency = summary["currency"].as_str().unwrap();
+    *state.notification.lock().await = Some(json!({
+        "jsonrpc": "2.0",
+        "method": "subscription",
+        "params": {"channel": format!("user.portfolio.{currency}"), "data": summary},
+    }));
+}
+
+async fn apply_next_account_state(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    cache: &Rc<RefCell<Cache>>,
+) -> AccountState {
+    let ExecutionEvent::Account(state) =
+        recv_until(rx, |event| matches!(event, ExecutionEvent::Account(_))).await
+    else {
+        unreachable!();
+    };
+
+    cache.borrow_mut().update_account_state(&state).unwrap();
+    state
+}
+
+fn portfolio_balance(total: &str, locked: &str, free: &str) -> AccountBalance {
+    AccountBalance::new(Money::from(total), Money::from(locked), Money::from(free))
+}
+
+fn portfolio_margin(initial: &str, maintenance: &str) -> MarginBalance {
+    MarginBalance::new(Money::from(initial), Money::from(maintenance), None)
+}
+
+fn assert_cached_portfolio(
+    cache: &Rc<RefCell<Cache>>,
+    account_id: AccountId,
+    balances: &[AccountBalance],
+    margins: &[MarginBalance],
+) {
+    let cache = cache.borrow();
+    let account = cache.account(&account_id).unwrap();
+
+    let AccountAny::Margin(account) = &*account else {
+        panic!("Expected a margin account");
+    };
+
+    assert_eq!(account.balances.len(), balances.len());
+
+    for balance in balances {
+        assert_eq!(account.balances.get(&balance.currency), Some(balance));
+    }
+
+    assert_eq!(account.account_margins.len(), margins.len());
+
+    for margin in margins {
+        assert_eq!(account.account_margin(&margin.currency), Some(*margin));
+    }
+
+    assert!(account.margins.is_empty());
+}
+
+#[rstest]
+#[case::segregated(false, 0, 0)]
+#[case::cross_collateral(true, 3, 1)]
+#[tokio::test]
+async fn test_exec_portfolio_applies_explicit_zero_and_preserves_other_margins(
+    #[case] cross_collateral: bool,
+    #[case] initial_at_zero: u32,
+    #[case] maintenance_at_zero: u32,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    let account_id = client.account_id();
+
+    let summary = |currency, total, free, initial, maintenance| {
+        portfolio_summary(
+            currency,
+            total,
+            free,
+            initial,
+            maintenance,
+            cross_collateral,
+        )
+    };
+
+    set_account_snapshot(
+        &state,
+        &[summary("BTC", 10, 7, 3, 1), summary("ETH", 20, 15, 5, 2)],
+    )
+    .await;
+
+    let (connected, startup) =
+        tokio::join!(client.connect(), apply_next_account_state(&mut rx, &cache));
+    connected.unwrap();
+    let eth_open = portfolio_balance("20 ETH", "5 ETH", "15 ETH");
+    let eth_margin = portfolio_margin("5 ETH", "2 ETH");
+    assert_eq!(startup.account_id, account_id);
+    assert!(startup.is_reported);
+    assert_cached_portfolio(
+        &cache,
+        account_id,
+        &[portfolio_balance("10 BTC", "3 BTC", "7 BTC"), eth_open],
+        &[portfolio_margin("3 BTC", "1 BTC"), eth_margin],
+    );
+
+    send_portfolio_update(&state, &summary("BTC", 12, 8, 4, 2)).await;
+    let btc = apply_next_account_state(&mut rx, &cache).await;
+    let btc_live = portfolio_balance("12 BTC", "4 BTC", "8 BTC");
+    assert_eq!(btc.balances, [btc_live]);
+    assert_cached_portfolio(
+        &cache,
+        account_id,
+        &[btc_live, eth_open],
+        &[portfolio_margin("4 BTC", "2 BTC"), eth_margin],
+    );
+
+    let btc_zero = summary("BTC", 0, 0, initial_at_zero, maintenance_at_zero);
+    let zero = portfolio_balance("0 BTC", "0 BTC", "0 BTC");
+    let btc_margin_at_zero = cross_collateral.then(|| portfolio_margin("3 BTC", "1 BTC"));
+    send_portfolio_update(&state, &btc_zero).await;
+    let event = apply_next_account_state(&mut rx, &cache).await;
+    assert_eq!(event.account_id, account_id);
+    assert_eq!(event.account_type, AccountType::Margin);
+    assert_eq!(event.base_currency, None);
+    assert_eq!(event.ts_event, event.ts_init);
+    assert!(event.is_reported);
+    assert_eq!(event.balances, [zero]);
+    let margins = [eth_margin]
+        .into_iter()
+        .chain(btc_margin_at_zero)
+        .collect::<Vec<_>>();
+    assert_cached_portfolio(&cache, account_id, &[zero, eth_open], &margins);
+
+    let usdc_positive = summary("USDC", 31, 25, 6, 2);
+    send_portfolio_update(&state, &btc_zero).await;
+    send_portfolio_update(&state, &usdc_positive).await;
+    let event = apply_next_account_state(&mut rx, &cache).await;
+    let usdc = portfolio_balance("31 USDC", "6 USDC", "25 USDC");
+    let usdc_margin = portfolio_margin("6 USDC", "2 USDC");
+    assert_eq!(event.balances, [usdc]);
+    let margins = [eth_margin, usdc_margin]
+        .into_iter()
+        .chain(btc_margin_at_zero)
+        .collect::<Vec<_>>();
+    assert_cached_portfolio(&cache, account_id, &[zero, eth_open, usdc], &margins);
+
+    set_account_snapshot(
+        &state,
+        &[
+            summary("BTC", 18, 11, initial_at_zero, maintenance_at_zero),
+            summary("ETH", 24, 18, 6, 4),
+        ],
+    )
+    .await;
+    client
+        .query_account(QueryAccount::new(
+            test_trader_id(),
+            Some(*DERIBIT_CLIENT_ID),
+            account_id,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .unwrap();
+    apply_next_account_state(&mut rx, &cache).await;
+    let eth_refreshed = portfolio_balance("24 ETH", "6 ETH", "18 ETH");
+    let eth_margin_refreshed = portfolio_margin("6 ETH", "4 ETH");
+    let refreshed_margins = [eth_margin_refreshed]
+        .into_iter()
+        .chain(btc_margin_at_zero)
+        .collect::<Vec<_>>();
+    assert_cached_portfolio(
+        &cache,
+        account_id,
+        &[
+            portfolio_balance("18 BTC", "7 BTC", "11 BTC"),
+            eth_refreshed,
+            usdc,
+        ],
+        &refreshed_margins,
+    );
+
+    send_portfolio_update(&state, &usdc_positive).await;
+    let event = apply_next_account_state(&mut rx, &cache).await;
+    assert_eq!(event.balances, [usdc]);
+    let margins = [eth_margin_refreshed, usdc_margin]
+        .into_iter()
+        .chain(btc_margin_at_zero)
+        .collect::<Vec<_>>();
+    assert_cached_portfolio(
+        &cache,
+        account_id,
+        &[
+            portfolio_balance("18 BTC", "7 BTC", "11 BTC"),
+            eth_refreshed,
+            usdc,
+        ],
+        &margins,
+    );
+
+    send_portfolio_update(&state, &btc_zero).await;
+    let event = apply_next_account_state(&mut rx, &cache).await;
+    assert_eq!(event.balances, [zero]);
+    assert_cached_portfolio(&cache, account_id, &[zero, eth_refreshed, usdc], &margins);
+
+    let auth_count = state.auth_request_count.load(Ordering::Relaxed);
+    state.hold_ws_upgrades.store(true, Ordering::SeqCst);
+    state.disconnect_trigger.store(true, Ordering::SeqCst);
+    wait_until_async(
+        || async { *state.connection_count.lock().await == 0 },
+        Duration::from_secs(5),
+    )
+    .await;
+    state.disconnect_trigger.store(false, Ordering::SeqCst);
+    state.hold_ws_upgrades.store(false, Ordering::SeqCst);
+    wait_until_async(
+        || async {
+            client.is_connected() && state.auth_request_count.load(Ordering::Relaxed) > auth_count
+        },
+        Duration::from_secs(10),
+    )
+    .await;
+
+    send_portfolio_update(&state, &btc_zero).await;
+    let event = apply_next_account_state(&mut rx, &cache).await;
+    assert_eq!(event.balances, [zero]);
+    assert_cached_portfolio(&cache, account_id, &[zero, eth_refreshed, usdc], &margins);
+    client.disconnect().await.unwrap();
+    assert!(!client.is_connected());
 }
 
 #[rstest]

@@ -63,7 +63,7 @@ use nautilus_live::{
 use nautilus_model::{
     accounts::AccountAny,
     enums::{AccountType, OmsType, OrderType, PositionSide, TimeInForce},
-    events::{OrderDenied, OrderDeniedReason, OrderEventAny},
+    events::{AccountState, OrderDenied, OrderDeniedReason, OrderEventAny},
     identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, Venue, VenueOrderId},
     instruments::{CryptoOption, Instrument, InstrumentAny},
     orders::{Order, OrderAny},
@@ -78,6 +78,7 @@ use serde::Serialize;
 
 use crate::{
     common::{
+        account::PortfolioState,
         capabilities::{is_market_style_order, validate_order},
         consts::{DERIBIT_VENUE, DERIBIT_WS_HEARTBEAT_SECS},
         enums::{DeribitProductType, resolve_trigger_type},
@@ -112,6 +113,7 @@ pub struct DeribitExecutionClient {
     clock: &'static AtomicTime,
     config: DeribitExecutionClientConfig,
     emitter: ExecutionEventEmitter,
+    portfolio: Arc<Mutex<PortfolioState>>,
     http_client: DeribitHttpClient,
     ws_client: DeribitWebSocketClient,
     instrument_subscription: Option<InstrumentSubscription>,
@@ -182,6 +184,7 @@ impl DeribitExecutionClient {
             proxy_url,
         )
         .context("failed to create WebSocket client for execution")?
+        .with_portfolio_for_execution(true)
         .with_socket_control(SocketControl::new(
             core.client_id,
             Some(*DERIBIT_VENUE),
@@ -208,6 +211,7 @@ impl DeribitExecutionClient {
             clock,
             config,
             emitter,
+            portfolio: Arc::default(),
             http_client,
             ws_client,
             instrument_subscription: None,
@@ -335,7 +339,7 @@ impl DeribitExecutionClient {
             .request_account_state(account_id)
             .await
             .context("failed to request account state")?;
-        self.emitter.try_send_account_state(account_state)?;
+        publish_account_snapshot(account_state, &self.emitter, &self.portfolio)?;
 
         tokio::time::timeout(ACCOUNT_REGISTRATION_TIMEOUT, async {
             while self.core.cache().account(&account_id).is_none() {
@@ -526,12 +530,13 @@ impl DeribitExecutionClient {
         stream: impl futures_util::Stream<Item = NautilusWsMessage> + Send + 'static,
     ) -> anyhow::Result<()> {
         let emitter = self.emitter.clone();
+        let portfolio = Arc::clone(&self.portfolio);
 
         self.session_tasks.spawn(async move {
             pin_mut!(stream);
 
             while let Some(message) = stream.next().await {
-                dispatch_ws_message(message, &emitter);
+                dispatch_ws_message(message, &emitter, &portfolio);
             }
         })?;
 
@@ -1060,6 +1065,7 @@ impl ExecutionClient for DeribitExecutionClient {
         // Set account ID for order/fill reports
         self.ws_client.set_account_id(self.core.account_id);
 
+        self.portfolio.lock().clear_observations();
         self.initialize_account().await?;
 
         self.load_execution_instruments().await?;
@@ -1381,6 +1387,7 @@ impl ExecutionClient for DeribitExecutionClient {
         let http_client = self.http_client.clone();
         let account_id = self.core.account_id;
         let emitter = self.emitter.clone();
+        let portfolio = Arc::clone(&self.portfolio);
 
         self.spawn_task("query_account", async move {
             let account_state = http_client
@@ -1388,8 +1395,7 @@ impl ExecutionClient for DeribitExecutionClient {
                 .await
                 .context("failed to query account state (check API credentials are valid)")?;
 
-            emitter.send_account_state(account_state);
-            Ok(())
+            publish_account_snapshot(account_state, &emitter, &portfolio)
         });
 
         Ok(())
@@ -2306,11 +2312,50 @@ fn is_expired_option(instrument: &InstrumentAny, now: UnixNanos) -> bool {
     matches!(instrument, InstrumentAny::CryptoOption(option) if option.expiration_ns <= now)
 }
 
+fn publish_account_snapshot(
+    state: AccountState,
+    emitter: &ExecutionEventEmitter,
+    portfolio: &Mutex<PortfolioState>,
+) -> anyhow::Result<()> {
+    let balances = state.balances.clone();
+    let margins = state.margins.clone();
+    let ts_init = state.ts_init;
+    let mut portfolio = portfolio.lock();
+    emitter.try_send_account_state(state)?;
+    portfolio.record_snapshot(balances, margins, ts_init);
+    Ok(())
+}
+
+fn publish_portfolio_update(
+    mut state: AccountState,
+    emitter: &ExecutionEventEmitter,
+    portfolio: &Mutex<PortfolioState>,
+) -> anyhow::Result<()> {
+    let mut portfolio = portfolio.lock();
+
+    let Some((balance, margin)) = portfolio.changed_update(&state) else {
+        return Ok(());
+    };
+
+    // Applying a balance update replaces the account's complete margin set
+    state.margins = portfolio.margins_with_update(balance.currency, margin);
+    let ts_init = state.ts_init;
+    emitter.try_send_account_state(state)?;
+    portfolio.record_update(balance, margin, ts_init);
+    Ok(())
+}
+
 /// Dispatches a WebSocket message using the event emitter.
-fn dispatch_ws_message(message: NautilusWsMessage, emitter: &ExecutionEventEmitter) {
+fn dispatch_ws_message(
+    message: NautilusWsMessage,
+    emitter: &ExecutionEventEmitter,
+    portfolio: &Mutex<PortfolioState>,
+) {
     match message {
         NautilusWsMessage::AccountState(state) => {
-            emitter.send_account_state(state);
+            if let Err(e) = publish_portfolio_update(state, emitter, portfolio) {
+                log::warn!("{e}");
+            }
         }
         NautilusWsMessage::OrderStatusReports(reports) => {
             log::debug!("Processing {} order status report(s)", reports.len());
@@ -2360,6 +2405,7 @@ fn dispatch_ws_message(message: NautilusWsMessage, emitter: &ExecutionEventEmitt
             log::warn!("WebSocket error: {e}");
         }
         NautilusWsMessage::Reconnected => {
+            portfolio.lock().clear_observations();
             log::info!("WebSocket reconnected");
         }
         NautilusWsMessage::Authenticated(auth) => {
@@ -3271,6 +3317,180 @@ mod tests {
     }
 
     #[rstest]
+    fn account_publication_failure_leaves_portfolio_unchanged() {
+        let (mut emitter, rx) = dispatch_test_rig();
+        drop(rx);
+        let portfolio = Mutex::default();
+
+        let state = |total, locked, free, initial, maintenance| {
+            AccountState::new(
+                emitter.account_id(),
+                AccountType::Margin,
+                vec![AccountBalance::new(
+                    Money::from(total),
+                    Money::from(locked),
+                    Money::from(free),
+                )],
+                vec![MarginBalance::new(
+                    Money::from(initial),
+                    Money::from(maintenance),
+                    None,
+                )],
+                true,
+                UUID4::new(),
+                UnixNanos::default(),
+                UnixNanos::default(),
+                None,
+            )
+        };
+
+        let eth = state("12 ETH", "3 ETH", "9 ETH", "3 ETH", "1 ETH");
+        let btc = state("8 BTC", "2 BTC", "6 BTC", "2 BTC", "1 BTC");
+
+        let snapshot_error = publish_account_snapshot(eth, &emitter, &portfolio).unwrap_err();
+        let update_error = publish_portfolio_update(btc.clone(), &emitter, &portfolio).unwrap_err();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        emitter.set_sender(tx);
+        publish_portfolio_update(btc.clone(), &emitter, &portfolio).unwrap();
+
+        let ExecutionEvent::Account(published) = rx.try_recv().unwrap() else {
+            panic!("Expected account state");
+        };
+
+        assert!(
+            snapshot_error
+                .to_string()
+                .starts_with("Failed to send account state")
+        );
+        assert!(
+            update_error
+                .to_string()
+                .starts_with("Failed to send account state")
+        );
+        assert_eq!(published.balances, btc.balances);
+        assert_eq!(published.margins, btc.margins);
+        assert_eq!(published.event_id, btc.event_id);
+    }
+
+    #[rstest]
+    #[case::snapshot_includes_currency(true, false)]
+    #[case::snapshot_omits_currency(false, false)]
+    #[case::queued_reconnect(true, true)]
+    fn pending_portfolio_observation_respects_later_http_snapshot(
+        #[case] includes_btc: bool,
+        #[case] queued_reconnect: bool,
+    ) {
+        let (emitter, mut rx) = dispatch_test_rig();
+        let portfolio = Mutex::default();
+
+        let state = |balance, margin, time| {
+            let ts_init = UnixNanos::from(time);
+
+            AccountState::new(
+                emitter.account_id(),
+                AccountType::Margin,
+                vec![balance],
+                vec![margin],
+                true,
+                UUID4::new(),
+                ts_init,
+                ts_init,
+                None,
+            )
+        };
+
+        let btc = AccountBalance::new(
+            Money::from("10 BTC"),
+            Money::from("3 BTC"),
+            Money::from("7 BTC"),
+        );
+
+        let btc_margin = MarginBalance::new(Money::from("3 BTC"), Money::from("1 BTC"), None);
+        publish_portfolio_update(state(btc, btc_margin, 1), &emitter, &portfolio).unwrap();
+        rx.try_recv().unwrap();
+
+        let zero = Money::zero(Currency::BTC());
+
+        let queued_balance = if includes_btc {
+            btc
+        } else {
+            AccountBalance::new(zero, zero, zero)
+        };
+
+        let queued = state(queued_balance, btc_margin, 2);
+
+        let (snapshot_balance, snapshot_margin) = if includes_btc {
+            (
+                AccountBalance::new(
+                    Money::from("11 BTC"),
+                    Money::from("2 BTC"),
+                    Money::from("9 BTC"),
+                ),
+                MarginBalance::new(Money::from("2 BTC"), Money::from("1 BTC"), None),
+            )
+        } else {
+            (
+                AccountBalance::new(
+                    Money::from("20 ETH"),
+                    Money::from("4 ETH"),
+                    Money::from("16 ETH"),
+                ),
+                MarginBalance::new(Money::from("4 ETH"), Money::from("2 ETH"), None),
+            )
+        };
+
+        let mut snapshot = state(snapshot_balance, snapshot_margin, 3);
+        snapshot.ts_event = UnixNanos::from(1);
+        publish_account_snapshot(snapshot, &emitter, &portfolio).unwrap();
+
+        let ExecutionEvent::Account(snapshot) = rx.try_recv().unwrap() else {
+            panic!("Expected account snapshot");
+        };
+
+        assert_eq!(snapshot.balances, [snapshot_balance]);
+        assert_eq!(snapshot.margins, [snapshot_margin]);
+
+        if queued_reconnect {
+            dispatch_ws_message(NautilusWsMessage::Reconnected, &emitter, &portfolio);
+        }
+
+        publish_portfolio_update(queued.clone(), &emitter, &portfolio).unwrap();
+        let queued_result = rx.try_recv();
+
+        if includes_btc {
+            assert!(matches!(
+                queued_result,
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ));
+        } else {
+            let ExecutionEvent::Account(update) = queued_result.unwrap() else {
+                panic!("Expected queued balance for an omitted currency");
+            };
+
+            assert_eq!(update.event_id, queued.event_id);
+            assert_eq!(update.balances, [queued_balance]);
+            assert_eq!(update.margins, [snapshot_margin]);
+        }
+
+        let fresh = state(queued_balance, btc_margin, 4);
+        publish_portfolio_update(fresh.clone(), &emitter, &portfolio).unwrap();
+
+        let ExecutionEvent::Account(update) = rx.try_recv().unwrap() else {
+            panic!("Expected a portfolio event");
+        };
+
+        let margins = (!includes_btc)
+            .then_some(snapshot_margin)
+            .into_iter()
+            .chain([btc_margin])
+            .collect::<Vec<_>>();
+
+        assert_eq!(update.event_id, fresh.event_id);
+        assert_eq!(update.balances, [queued_balance]);
+        assert_eq!(update.margins, margins);
+    }
+
+    #[rstest]
     fn test_local_command_denial_preserves_owner_and_venue_id(
         #[values(false, true)] modify: bool,
         #[values(false, true)] cached_venue: bool,
@@ -3428,7 +3648,11 @@ mod tests {
             None,
         );
 
-        dispatch_ws_message(NautilusWsMessage::OrderFilled(filled), &emitter);
+        dispatch_ws_message(
+            NautilusWsMessage::OrderFilled(filled),
+            &emitter,
+            &Mutex::default(),
+        );
 
         assert!(matches!(
             rx.try_recv().unwrap(),
@@ -3444,7 +3668,11 @@ mod tests {
         let (emitter, mut rx) = dispatch_test_rig();
         let report = fill_report();
 
-        dispatch_ws_message(NautilusWsMessage::FillReports(vec![report]), &emitter);
+        dispatch_ws_message(
+            NautilusWsMessage::FillReports(vec![report]),
+            &emitter,
+            &Mutex::default(),
+        );
 
         assert!(matches!(
             rx.try_recv().unwrap(),

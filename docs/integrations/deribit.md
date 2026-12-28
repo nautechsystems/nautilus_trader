@@ -838,6 +838,15 @@ margin), not to Deribit's combined `user.changes` channel, so no position push r
 Live position state is maintained by Nautilus from the fills on `user.trades`, and
 `private/get_positions` supplies the venue snapshot that reconciliation compares against.
 
+The execution client publishes portfolio changes per currency, including explicit zero balances.
+It clears a currency's account-wide margin entry when both margin requirements are zero and
+retains balances and live margins for other currencies. The HTTP account snapshot sets the
+account-wide margins at startup and replaces them on account queries. See
+[Margin scopes](../concepts/accounting.md#margin-scopes).
+
+The standalone Rust WebSocket client emits events for individual currencies. It filters portfolio
+notifications when both equity and cash balance are zero.
+
 #### Option expiry
 
 While connected, the execution client checks for confirmed delivery of expired options with open

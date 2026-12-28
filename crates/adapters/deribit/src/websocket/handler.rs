@@ -46,8 +46,8 @@ use nautilus_model::{
     data::{Bar, CustomData, Data, DataType, InstrumentStatus},
     enums::{MarketStatusAction, OrderSide, OrderType},
     events::{
-        AccountState, OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderFilled,
-        OrderModifyDenied, OrderModifyRejected, OrderRejected,
+        OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderFilled, OrderModifyDenied,
+        OrderModifyRejected, OrderRejected,
     },
     identifiers::{
         AccountId, ClientOrderId, InstrumentId, StrategyId, Symbol, TradeId, TraderId, VenueOrderId,
@@ -99,6 +99,7 @@ use crate::{
         sync::{BookKey, BookSyncTracker, UnsubscribedOutcome},
     },
     common::{
+        account::PortfolioState,
         consts::{DERIBIT_RATE_LIMIT_KEY_ORDER, DERIBIT_VENUE, DERIBIT_WS_SUBSCRIPTION_KEY},
         enums::DeribitInstrumentState,
         parse::{parse_portfolio_to_account_state, use_cost_for_bar_volume},
@@ -390,7 +391,7 @@ pub struct DeribitWsFeedHandler {
     emitted_trades: FifoCache<(VenueOrderId, TradeId), REPLAY_CACHE_CAPACITY>,
     pending_bars: AHashMap<String, Bar>,
     bars_timestamp_on_close: bool,
-    last_account_states: AHashMap<String, AccountState>,
+    portfolio: Option<PortfolioState>,
     book_depth_subs: Arc<tokio::sync::Mutex<SubscriptionState>>,
     book_sync: BookSyncTracker,
     book_cmd_tx: Option<CommandSender>,
@@ -481,7 +482,7 @@ impl DeribitWsFeedHandler {
             emitted_trades: FifoCache::new(),
             pending_bars: AHashMap::new(),
             bars_timestamp_on_close,
-            last_account_states: AHashMap::new(),
+            portfolio: Some(PortfolioState::default()),
             book_depth_subs: Arc::new(tokio::sync::Mutex::new(SubscriptionState::new('.'))),
             book_sync: BookSyncTracker::default(),
             book_cmd_tx: None,
@@ -534,6 +535,12 @@ impl DeribitWsFeedHandler {
 
     /// Sets the account ID for order/fill reports.
     pub fn set_account_id(&mut self, account_id: AccountId) {
+        if self.account_id != Some(account_id)
+            && let Some(portfolio) = &mut self.portfolio
+        {
+            *portfolio = PortfolioState::default();
+        }
+
         self.account_id = Some(account_id);
     }
 
@@ -546,7 +553,6 @@ impl DeribitWsFeedHandler {
     fn clear_state(&mut self) {
         let pending_count = self.pending_requests.len();
         let bars_count = self.pending_bars.len();
-        let account_count = self.last_account_states.len();
         let book_count = self.book_sync.len();
         let outgoing_count = self.pending_outgoing.len();
 
@@ -555,19 +561,28 @@ impl DeribitWsFeedHandler {
         self.subscription_requests.clear();
         self.subscription_send = None;
         self.pending_bars.clear();
-        self.last_account_states.clear();
+
+        if let Some(portfolio) = &mut self.portfolio {
+            *portfolio = PortfolioState::default();
+        }
+
         self.book_sync.reset_on_reconnect();
         self.pending_outgoing.clear();
 
         log::debug!(
             "Reset state: pending_requests={pending_count}, pending_bars={bars_count}, \
-            account_states={account_count}, book_sync={book_count}, \
+            book_sync={book_count}, \
             pending_outgoing={outgoing_count}"
         );
     }
 
     pub(crate) fn set_book_depth_subs(&mut self, subs: Arc<tokio::sync::Mutex<SubscriptionState>>) {
         self.book_depth_subs = subs;
+    }
+
+    pub(super) fn with_portfolio_for_execution(mut self, enabled: bool) -> Self {
+        self.portfolio = (!enabled).then(PortfolioState::default);
+        self
     }
 
     /// Generates a unique request ID.
@@ -1614,6 +1629,42 @@ impl DeribitWsFeedHandler {
         }
     }
 
+    fn process_portfolio(&mut self, data: &str, ts_init: UnixNanos) -> Option<NautilusWsMessage> {
+        let Some(account_id) = self.account_id else {
+            log::warn!("Cannot parse portfolio: account_id not set");
+            return None;
+        };
+
+        let portfolio = match serde_json::from_str::<DeribitPortfolioMsg>(data) {
+            Ok(portfolio) => portfolio,
+            Err(e) => {
+                log::warn!("Failed to deserialize portfolio: {e}");
+                return None;
+            }
+        };
+
+        // Only native execution can publish a zero with all live account margins
+        if self.portfolio.is_some() && portfolio.equity.is_zero() && portfolio.balance.is_zero() {
+            return None;
+        }
+
+        let account_state = match parse_portfolio_to_account_state(&portfolio, account_id, ts_init)
+        {
+            Ok(account_state) => account_state,
+            Err(e) => {
+                log::warn!("Failed to parse portfolio to AccountState: {e}");
+                return None;
+            }
+        };
+
+        if let Some(portfolio) = &mut self.portfolio {
+            let (balance, margin) = portfolio.changed_update(&account_state)?;
+            portfolio.record_update(balance, margin, account_state.ts_init);
+        }
+
+        Some(NautilusWsMessage::AccountState(account_state))
+    }
+
     /// Processes a raw WebSocket message.
     async fn process_raw_message(&mut self, text: &str) -> Option<NautilusWsMessage> {
         if text == RECONNECTED {
@@ -1621,6 +1672,10 @@ impl DeribitWsFeedHandler {
 
             self.auth_tracker.invalidate();
             self.clear_state();
+
+            if self.portfolio.is_none() {
+                let _ = self.out_tx.send(NautilusWsMessage::Reconnected);
+            }
 
             return Some(NautilusWsMessage::Reconnected);
         }
@@ -2766,60 +2821,7 @@ impl DeribitWsFeedHandler {
                             }
                         }
                         DeribitWsChannel::UserPortfolio => {
-                            match serde_json::from_str::<DeribitPortfolioMsg>(data.get()) {
-                                Ok(portfolio) => {
-                                    // Skip zero-balance currencies (common with cross-collateral)
-                                    // Only check equity and balance - initial_margin can be non-zero
-                                    // for all currencies when cross-collateral is enabled
-                                    if portfolio.equity.is_zero() && portfolio.balance.is_zero() {
-                                        log::trace!(
-                                            "Skipping zero-balance portfolio for {}",
-                                            portfolio.currency
-                                        );
-                                        return None;
-                                    }
-
-                                    // Require account_id for parsing
-                                    let Some(account_id) = self.account_id else {
-                                        log::warn!("Cannot parse portfolio: account_id not set");
-                                        return None;
-                                    };
-
-                                    match parse_portfolio_to_account_state(
-                                        &portfolio, account_id, ts_init,
-                                    ) {
-                                        Ok(account_state) => {
-                                            // Check for duplicate per currency
-                                            let currency_key = portfolio.currency.clone();
-
-                                            if let Some(last) =
-                                                self.last_account_states.get(&currency_key)
-                                                && account_state.has_same_balances_and_margins(last)
-                                            {
-                                                log::trace!(
-                                                    "Skipping duplicate portfolio update for {}",
-                                                    portfolio.currency
-                                                );
-                                                return None;
-                                            }
-
-                                            self.last_account_states
-                                                .insert(currency_key, account_state.clone());
-                                            return Some(NautilusWsMessage::AccountState(
-                                                account_state,
-                                            ));
-                                        }
-                                        Err(e) => {
-                                            log::warn!(
-                                                "Failed to parse portfolio to AccountState: {e}"
-                                            );
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    log::warn!("Failed to deserialize portfolio: {e}");
-                                }
-                            }
+                            return self.process_portfolio(data.get(), ts_init);
                         }
                         _ => {
                             // Unhandled channel - return raw
@@ -3975,7 +3977,7 @@ mod tests {
         instruments::Instrument,
         orderbook::OrderBook,
         orders::{Order, OrderTestBuilder, stubs::TestOrderEventStubs},
-        types::{Currency, Money, Price, Quantity},
+        types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
     };
     use nautilus_network::{
         ratelimiter::quota::Quota,
@@ -4027,6 +4029,84 @@ mod tests {
             .instruments_cache
             .insert(instrument.raw_symbol().inner(), instrument);
         handler
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn standalone_portfolio_keeps_deduplication_local_to_currency_and_account() {
+        let mut handler = routing_test_handler();
+
+        let update = |currency: &str, total: u32, free: u32, initial_margin: u32| {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "subscription",
+                "params": {
+                    "channel": "user.portfolio.any",
+                    "data": {
+                        "currency": currency,
+                        "equity": total,
+                        "balance": total,
+                        "margin_balance": total,
+                        "available_funds": free,
+                        "initial_margin": initial_margin,
+                        "maintenance_margin": 0,
+                    }
+                }
+            })
+            .to_string()
+        };
+
+        let btc = update("BTC", 10, 7, 3);
+        let eth = update("ETH", 20, 16, 4);
+        let btc_zero = update("BTC", 0, 0, 0);
+
+        let first = handler.process_raw_message(&btc).await;
+        let other = handler.process_raw_message(&eth).await;
+        let repeated_btc = handler.process_raw_message(&btc).await;
+        let zero = handler.process_raw_message(&btc_zero).await;
+        let reconnect = handler.process_raw_message(RECONNECTED).await;
+        let after_reconnect = handler.process_raw_message(&btc).await;
+        let next_id = AccountId::from("DERIBIT-002");
+        handler.set_account_id(next_id);
+        let next_account = handler.process_raw_message(&btc).await;
+
+        assert!(repeated_btc.is_none());
+        assert!(zero.is_none());
+        assert!(matches!(reconnect, Some(NautilusWsMessage::Reconnected)));
+        let old_id = AccountId::from("DERIBIT-001");
+
+        let btc_balance = AccountBalance::new(
+            Money::from("10 BTC"),
+            Money::from("3 BTC"),
+            Money::from("7 BTC"),
+        );
+
+        let btc_margin =
+            MarginBalance::new(Money::from("3 BTC"), Money::zero(Currency::BTC()), None);
+
+        for (event, account_id, balance, margin) in [
+            (first, old_id, btc_balance, btc_margin),
+            (
+                other,
+                old_id,
+                AccountBalance::new(
+                    Money::from("20 ETH"),
+                    Money::from("4 ETH"),
+                    Money::from("16 ETH"),
+                ),
+                MarginBalance::new(Money::from("4 ETH"), Money::zero(Currency::ETH()), None),
+            ),
+            (after_reconnect, old_id, btc_balance, btc_margin),
+            (next_account, next_id, btc_balance, btc_margin),
+        ] {
+            let Some(NautilusWsMessage::AccountState(state)) = event else {
+                panic!("Expected portfolio account state");
+            };
+
+            assert_eq!(state.account_id, account_id);
+            assert_eq!(state.balances, [balance]);
+            assert_eq!(state.margins, [margin]);
+        }
     }
 
     #[tokio::test]

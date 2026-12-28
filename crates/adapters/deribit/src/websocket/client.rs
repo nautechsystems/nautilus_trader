@@ -136,6 +136,7 @@ pub struct DeribitWebSocketClient {
     book_stale_threshold_secs: u64,
     cancellation_token: CancellationToken,
     account_id: Option<AccountId>,
+    portfolio_for_execution: bool,
     bars_timestamp_on_close: bool,
     subscribe_errors: Arc<Mutex<Vec<String>>>,
     transport_backend: TransportBackend,
@@ -256,6 +257,7 @@ impl DeribitWebSocketClient {
             book_stale_threshold_secs: 120,
             cancellation_token: CancellationToken::new(),
             account_id: None,
+            portfolio_for_execution: false,
             bars_timestamp_on_close: true,
             subscribe_errors: Arc::new(Mutex::new(Vec::new())),
             transport_backend,
@@ -268,6 +270,11 @@ impl DeribitWebSocketClient {
         self.signal.store(true, Ordering::Relaxed);
         self.handler_tasks.begin_shutdown();
         self.cancellation_token.cancel();
+    }
+
+    pub(crate) fn with_portfolio_for_execution(mut self, enabled: bool) -> Self {
+        self.portfolio_for_execution = enabled;
+        self
     }
 
     /// Configures socket state reporting and reconnect control.
@@ -740,7 +747,8 @@ impl DeribitWebSocketClient {
             self.subscribe_errors.clone(),
         )
         .with_cancellation_token(self.handler_tasks.cancellation_token())
-        .with_instruments_cache(Arc::clone(&self.instruments_cache));
+        .with_instruments_cache(Arc::clone(&self.instruments_cache))
+        .with_portfolio_for_execution(self.portfolio_for_execution);
 
         handler = self.attach_private_session(&ws_client, handler);
 

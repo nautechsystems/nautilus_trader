@@ -810,16 +810,16 @@ pub struct DeribitUserTradeMsg {
 pub struct DeribitPortfolioMsg {
     /// Currency code (e.g., "BTC", "ETH", "USDC", "USDT").
     pub currency: String,
-    /// Account equity (balance + unrealized PnL). Used for zero-balance filtering.
+    /// Account equity in this currency. Supplies `AccountBalance.total` in cross-collateral mode.
     #[serde(deserialize_with = "deserialize_decimal_token_borrowed")]
     pub equity: Decimal,
-    /// Account balance. Used for zero-balance filtering.
+    /// Cash balance in this currency, excluding open futures PnL and options mark value.
     #[serde(deserialize_with = "deserialize_decimal_token_borrowed")]
     pub balance: Decimal,
-    /// Available funds for trading. Maps to AccountBalance.free.
+    /// Funds available for trading. Supplies `AccountBalance.free` in segregated mode.
     #[serde(deserialize_with = "deserialize_decimal_token_borrowed")]
     pub available_funds: Decimal,
-    /// Margin balance. Maps to AccountBalance.total.
+    /// Margin balance. Supplies `AccountBalance.total` in segregated mode.
     #[serde(deserialize_with = "deserialize_decimal_token_borrowed")]
     pub margin_balance: Decimal,
     /// Initial margin requirement. Maps to MarginBalance.initial.
@@ -834,7 +834,7 @@ pub struct DeribitPortfolioMsg {
     /// Whether cross-collateral is enabled for this currency
     #[serde(default)]
     pub cross_collateral_enabled: Option<bool>,
-    /// Available withdrawal funds (per-currency withdrawable amount)
+    /// Withdrawable funds. Supplies `AccountBalance.free` in cross-collateral mode.
     #[serde(
         default,
         deserialize_with = "deserialize_optional_decimal_token_borrowed"
