@@ -65,8 +65,9 @@ use crate::{
     common::{
         enums::{BybitExecType, BybitOrderStatus, BybitProductType},
         parse::{
-            bybit_rejection_due_post_only, extract_raw_symbol, get_currency, make_bybit_symbol,
-            parse_instrument_price, parse_millis_timestamp, parse_quantity_with_precision,
+            bybit_rejection_due_post_only, extract_raw_symbol, get_currency, is_price_unset,
+            make_bybit_symbol, parse_instrument_price, parse_millis_timestamp,
+            parse_quantity_with_precision,
         },
     },
     http::{error::is_bybit_ambiguous_order_error_code, models::BybitFeeRate},
@@ -2167,7 +2168,7 @@ fn parse_order_snapshot(
         parse_quantity_with_precision(&order.qty, instrument.size_precision(), "order.qty").ok()?;
 
     let parse_price = |value: &str, field: &str| {
-        if value.is_empty() || value == "0" {
+        if is_price_unset(value) {
             return Some(None);
         }
 
@@ -2512,7 +2513,7 @@ mod tests {
     use nautilus_model::{
         accounts::MarginAccount,
         enums::{AccountType, OrderSide, OrderStatus, OrderType, TimeInForce},
-        events::OrderEventAny,
+        events::{OrderEventAny, OrderPendingUpdate},
         identifiers::{
             AccountId, ClientOrderId, InstrumentId, PositionId, StrategyId, TraderId, VenueOrderId,
         },
@@ -2559,6 +2560,19 @@ mod tests {
         let json = load_test_json("http_get_instruments_spot.json");
         let response: BybitInstrumentSpotResponse = serde_json::from_str(&json).unwrap();
         let instrument = &response.result.list[0];
+        let ts = UnixNanos::new(1_700_000_000_000_000_000);
+        parse_spot_instrument(instrument, ts, ts).unwrap()
+    }
+
+    fn xrpusdc_spot_instrument() -> InstrumentAny {
+        let json = load_test_json("http_get_instruments_spot.json");
+        let mut response: BybitInstrumentSpotResponse = serde_json::from_str(&json).unwrap();
+        let instrument = &mut response.result.list[0];
+        instrument.symbol = Ustr::from("XRPUSDC");
+        instrument.base_coin = Ustr::from("XRP");
+        instrument.quote_coin = Ustr::from("USDC");
+        instrument.lot_size_filter.base_precision = "0.01".to_string();
+        instrument.price_filter.tick_size = "0.0001".to_string();
         let ts = UnixNanos::new(1_700_000_000_000_000_000);
         parse_spot_instrument(instrument, ts, ts).unwrap()
     }
@@ -5236,6 +5250,75 @@ mod tests {
     }
 
     #[rstest]
+    #[case::price("0.7277", "7.60")]
+    #[case::quantity("0.7269", "8.60")]
+    fn test_dispatch_spot_amendment_updates_limit_order(#[case] price: &str, #[case] qty: &str) {
+        let instrument = xrpusdc_spot_instrument();
+        let mut ctx = DispatchTestContext::new();
+        ctx.instruments = build_instruments(std::slice::from_ref(&instrument));
+        let client_order_id = ClientOrderId::from("client-spot-1");
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(client_order_id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("7.60"))
+            .price(Price::from("0.7269"))
+            .submit(true)
+            .build();
+        ctx.state.order_identities.insert(
+            client_order_id,
+            OrderIdentity {
+                instrument_id: instrument.id(),
+                strategy_id: order.strategy_id(),
+                order_side: OrderSide::Buy,
+                order_type: OrderType::Limit,
+                venue_position_id: None,
+            },
+        );
+
+        ctx.state.seed_order_snapshot(&order);
+
+        let json = load_test_json("ws_account_order_spot.json");
+        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        ctx.dispatch_value(&value);
+
+        let ExecutionEvent::Order(accepted) = ctx.rx.try_recv().unwrap() else {
+            panic!("Expected an order event");
+        };
+
+        order.apply(accepted).unwrap();
+        order
+            .apply(OrderEventAny::PendingUpdate(OrderPendingUpdate::new(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                client_order_id,
+                Some(test_account_id()),
+                UUID4::new(),
+                UnixNanos::default(),
+                UnixNanos::default(),
+                false,
+                order.venue_order_id(),
+                None,
+            )))
+            .unwrap();
+        assert_eq!(order.status(), OrderStatus::PendingUpdate);
+
+        value["data"][0]["price"] = price.into();
+        value["data"][0]["qty"] = qty.into();
+        value["data"][0]["updatedTime"] = "1798488324688".into();
+        ctx.dispatch_value(&value);
+        let updated = ctx.recv_updated();
+        order.apply(OrderEventAny::Updated(updated)).unwrap();
+
+        assert_eq!(updated.trigger_price, None);
+        assert_eq!(order.status(), OrderStatus::Accepted);
+        assert_eq!(order.price(), Some(Price::from(price)));
+        assert_eq!(order.quantity(), Quantity::from(qty));
+        assert_eq!(order.trigger_price(), None);
+    }
+
+    #[rstest]
     fn test_dispatch_order_updated_on_quantity_change() {
         let mut ctx = DispatchTestContext::new();
         let value = new_order_value();
@@ -6466,7 +6549,12 @@ mod tests {
 
     #[rstest]
     #[case::limit_order("30000", "0", Some(Price::from("30000.00")), None)]
+    #[case::limit_order_padded_trigger("30000", "0.0000", Some(Price::from("30000.00")), None)]
     #[case::conditional("0", "29000", None, Some(Price::from("29000.00")))]
+    #[case::conditional_padded_price("0.0000", "29000", None, Some(Price::from("29000.00")))]
+    #[case::conditional_small_trigger("0.0000", "0.2", None, Some(Price::from("0.20")))]
+    #[case::invalid_price("0.0.0", "29000", None, Some(Price::from("29000.00")))]
+    #[case::invalid_trigger("30000", "0.0.0", Some(Price::from("30000.00")), None)]
     #[case::both(
         "30000",
         "29000",
