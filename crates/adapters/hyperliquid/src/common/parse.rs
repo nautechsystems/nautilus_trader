@@ -511,6 +511,31 @@ pub(crate) fn validate_market_order_time_in_force(
     Ok(())
 }
 
+// Trigger requests carry no TIF, so a trigger-limit order rests as GTC once triggered
+pub(crate) fn validate_order_time_in_force(
+    order_type: OrderType,
+    time_in_force: TimeInForce,
+    is_post_only: bool,
+) -> Result<(), OrderDeniedReason> {
+    let is_supported = match order_type {
+        OrderType::Limit if is_post_only => time_in_force == TimeInForce::Gtc,
+        OrderType::Market
+        | OrderType::Limit
+        | OrderType::StopMarket
+        | OrderType::MarketIfTouched => {
+            matches!(time_in_force, TimeInForce::Gtc | TimeInForce::Ioc)
+        }
+        OrderType::StopLimit | OrderType::LimitIfTouched => time_in_force == TimeInForce::Gtc,
+        _ => true, // Unsupported order types fail their own check
+    };
+
+    if is_supported {
+        Ok(())
+    } else {
+        Err(OrderDeniedReason::UnsupportedTimeInForce(time_in_force))
+    }
+}
+
 fn determine_tpsl_type(
     order_type: OrderType,
     order_side: OrderSide,
@@ -614,7 +639,8 @@ pub fn bar_type_to_interval(bar_type: &BarType) -> anyhow::Result<HyperliquidBar
 ///
 /// # Errors
 ///
-/// Returns an error if a `Market`, `StopMarket`, or `MarketIfTouched` order uses `Fok`.
+/// Returns an error if the order's time in force is not supported for its type, or if
+/// `slippage_bps` gives a trigger-market order an invalid limit price.
 pub fn order_to_hyperliquid_request_with_asset(
     order: &OrderAny,
     asset: u32,
@@ -636,7 +662,8 @@ pub fn order_to_hyperliquid_request_with_asset(
 ///
 /// # Errors
 ///
-/// Returns an error if a `Market`, `StopMarket`, or `MarketIfTouched` order uses `Fok`.
+/// Returns an error if the order's time in force is not supported for its type, or if
+/// `slippage_bps` gives a trigger-market order an invalid limit price.
 pub fn order_to_hyperliquid_request_with_asset_and_cloid(
     order: &OrderAny,
     asset: u32,
@@ -645,15 +672,26 @@ pub fn order_to_hyperliquid_request_with_asset_and_cloid(
     slippage_bps: u32,
     cloid: Option<Cloid>,
 ) -> anyhow::Result<HyperliquidExchangePlaceOrderRequest> {
-    validate_market_order_time_in_force(order.order_type(), order.time_in_force())?;
-    order_to_hyperliquid_request_with_optional_decimals(
+    validate_order_time_in_force(
+        order.order_type(),
+        order.time_in_force(),
+        order.is_post_only(),
+    )?;
+    let request = order_to_hyperliquid_request_with_optional_decimals(
         order,
         asset,
         Some(price_decimals),
         should_normalize_prices,
         slippage_bps,
         cloid,
-    )
+    )?;
+
+    // A market order has a zero placeholder until the caller prices it from a quote
+    if order.order_type() != OrderType::Market {
+        validate_derived_price(order.order_type(), request.price)?;
+    }
+
+    Ok(request)
 }
 
 /// Converts a Nautilus order to Hyperliquid request when the instrument
@@ -822,6 +860,26 @@ pub(crate) fn derive_trigger_limit_price(
 ) -> Decimal {
     let derived = derive_limit_from_trigger(reference, is_buy, slippage_bps);
     clamp_price_to_precision(round_order_price(derived), price_decimals, is_buy).normalize()
+}
+
+pub(crate) fn validate_derived_price(
+    order_type: OrderType,
+    price: Decimal,
+) -> Result<(), OrderDeniedReason> {
+    let is_derived = matches!(
+        order_type,
+        OrderType::Market | OrderType::StopMarket | OrderType::MarketIfTouched
+    );
+
+    if is_derived && price <= Decimal::ZERO {
+        return Err(OrderDeniedReason::ValidationFailed {
+            detail: format!(
+                "derived limit price must be positive after slippage and rounding, was {price}"
+            ),
+        });
+    }
+
+    Ok(())
 }
 
 /// Derives a limit price from a trigger price with a configurable
@@ -2344,6 +2402,20 @@ mod tests {
         assert_eq!(tight, dec!(100.6));
         assert_eq!(wide, dec!(108.11));
         assert!(wide > tight);
+    }
+
+    // The standard-precision price range is smaller
+    #[cfg(feature = "high-precision")]
+    #[rstest]
+    fn test_derived_prices_do_not_overflow_at_maximum_price_and_slippage() {
+        let max_price = "17014118346046";
+        let quote = make_quote(max_price, max_price);
+
+        let market = derive_market_order_price(&quote, true, 8, u32::MAX);
+        let trigger = derive_trigger_limit_price(quote.ask_price.as_decimal(), true, 8, u32::MAX);
+
+        assert_eq!(market, dec!(7307500000000000000));
+        assert_eq!(trigger, dec!(7307525199071052303));
     }
 
     // Locks in the field-selection invariant; diverging from it would silently

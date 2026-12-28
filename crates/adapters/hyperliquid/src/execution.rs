@@ -77,7 +77,8 @@ use crate::{
             derive_market_order_price, derive_trigger_limit_price, extract_error_message,
             extract_inner_error, extract_inner_errors, normalize_or_validate_wire_price,
             order_to_hyperliquid_request_with_optional_decimals,
-            parse_combined_account_balances_and_margins, validate_market_order_time_in_force,
+            parse_combined_account_balances_and_margins, validate_derived_price,
+            validate_market_order_time_in_force, validate_order_time_in_force,
         },
     },
     config::HyperliquidExecutionClientConfig,
@@ -178,10 +179,20 @@ impl HyperliquidExecutionClient {
         self.pending_tasks.all_finished()
     }
 
-    fn resolve_slippage_bps(&self, params: Option<&Params>) -> u32 {
-        params
-            .and_then(|p| p.get_u64("market_order_slippage_bps"))
-            .map_or(self.config.market_order_slippage_bps, |v| v as u32)
+    fn resolve_slippage_bps(&self, params: Option<&Params>) -> Result<u32, OrderDeniedReason> {
+        let Some(value) = params.and_then(|p| p.get("market_order_slippage_bps")) else {
+            return Ok(self.config.market_order_slippage_bps);
+        };
+
+        let value = value
+            .as_u64()
+            .ok_or_else(|| OrderDeniedReason::ValidationFailed {
+                detail: "market_order_slippage_bps must be an unsigned integer".to_string(),
+            })?;
+
+        u32::try_from(value).map_err(|_| OrderDeniedReason::ValidationFailed {
+            detail: "market_order_slippage_bps exceeds u32 range".to_string(),
+        })
     }
 
     fn validate_order(&self, order: &OrderAny) -> anyhow::Result<()> {
@@ -195,8 +206,43 @@ impl HyperliquidExecutionClient {
 
     fn validate_order_submission(&self, order: &OrderAny) -> anyhow::Result<()> {
         self.validate_order(order)?;
-        validate_market_order_time_in_force(order.order_type(), order.time_in_force())?;
+        validate_order_time_in_force(
+            order.order_type(),
+            order.time_in_force(),
+            order.is_post_only(),
+        )?;
         Ok(())
+    }
+
+    fn resolve_limit_price(
+        &self,
+        order: &OrderAny,
+        converted_price: Decimal,
+        price_decimals: Option<u8>,
+        slippage_bps: u32,
+    ) -> Result<Decimal, OrderDeniedReason> {
+        let order_type = order.order_type();
+        let mut price = converted_price;
+
+        if order_type == OrderType::Market {
+            let instrument_id = order.instrument_id();
+            let cache = self.core.cache();
+
+            let quote =
+                cache
+                    .quote(&instrument_id)
+                    .ok_or(OrderDeniedReason::MarketPriceUnavailable {
+                        order_type,
+                        instrument_id,
+                    })?;
+
+            let is_buy = order.order_side() == OrderSide::Buy;
+            price =
+                derive_market_order_price(quote, is_buy, price_decimals.unwrap_or(2), slippage_bps);
+        }
+
+        validate_derived_price(order_type, price)?;
+        Ok(price)
     }
 
     fn order_request(
@@ -248,6 +294,29 @@ impl HyperliquidExecutionClient {
             }
         }
 
+        Ok(request)
+    }
+
+    fn list_order_request(
+        &self,
+        order: &OrderAny,
+        slippage_bps: Result<u32, OrderDeniedReason>,
+    ) -> anyhow::Result<HyperliquidExchangePlaceOrderRequest> {
+        self.validate_order_submission(order)?;
+        let request = self.order_request(order, slippage_bps?)?;
+        let order_type = order.order_type();
+        let instrument_id = order.instrument_id();
+
+        // The request keeps a zero price for a MARKET order without a cached quote
+        if order_type == OrderType::Market && self.core.cache().quote(&instrument_id).is_none() {
+            return Err(OrderDeniedReason::MarketPriceUnavailable {
+                order_type,
+                instrument_id,
+            }
+            .into());
+        }
+
+        validate_derived_price(order_type, request.price)?;
         Ok(request)
     }
 
@@ -1478,24 +1547,28 @@ impl ExecutionClient for HyperliquidExecutionClient {
         };
 
         let price_decimals = http_client.get_price_precision_for_symbol(symbol);
-        let slippage_bps = self.resolve_slippage_bps(cmd.params.as_ref());
-        let mut hyperliquid_order = match order_to_hyperliquid_request_with_optional_decimals(
-            &order,
-            asset,
-            price_decimals,
-            self.config.normalize_prices,
-            slippage_bps,
-            None,
-        ) {
-            Ok(req) => req,
-            Err(e) => {
-                self.emitter.emit_order_denied(
+
+        let conversion = self
+            .resolve_slippage_bps(cmd.params.as_ref())
+            .map_err(anyhow::Error::from)
+            .and_then(|slippage_bps| {
+                let request = order_to_hyperliquid_request_with_optional_decimals(
                     &order,
-                    &OrderDeniedReason::ValidationFailed {
-                        detail: format!("Order conversion failed: {e}"),
-                    }
-                    .to_string(),
-                );
+                    asset,
+                    price_decimals,
+                    self.config.normalize_prices,
+                    slippage_bps,
+                    None,
+                )?;
+                Ok((slippage_bps, request))
+            });
+
+        let (slippage_bps, mut hyperliquid_order) = match conversion {
+            Ok(converted) => converted,
+            Err(e) => {
+                let reason =
+                    submission_validation_reason(&e, |e| format!("Order conversion failed: {e}"));
+                self.emitter.emit_order_denied(&order, &reason);
                 return Ok(());
             }
         };
@@ -1527,30 +1600,16 @@ impl ExecutionClient for HyperliquidExecutionClient {
             }
         }
 
-        if order.order_type() == OrderType::Market {
-            let instrument_id = order.instrument_id();
-            let cache = self.core.cache();
-            match cache.quote(&instrument_id) {
-                Some(quote) => {
-                    let is_buy = order.order_side() == OrderSide::Buy;
-                    hyperliquid_order.price = derive_market_order_price(
-                        quote,
-                        is_buy,
-                        price_decimals.unwrap_or(2),
-                        slippage_bps,
-                    );
-                }
-                None => {
-                    self.emitter.emit_order_denied(
-                        &order,
-                        &OrderDeniedReason::MarketPriceUnavailable {
-                            order_type: order.order_type(),
-                            instrument_id,
-                        }
-                        .to_string(),
-                    );
-                    return Ok(());
-                }
+        match self.resolve_limit_price(
+            &order,
+            hyperliquid_order.price,
+            price_decimals,
+            slippage_bps,
+        ) {
+            Ok(price) => hyperliquid_order.price = price,
+            Err(reason) => {
+                self.emitter.emit_order_denied(&order, &reason.to_string());
+                return Ok(());
             }
         }
 
@@ -1644,30 +1703,11 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
         let mut valid_orders = Vec::new();
         let mut hyperliquid_orders = Vec::new();
+        let mut denials = Vec::new();
 
         for order in &orders {
-            match self
-                .validate_order_submission(order)
-                .and_then(|()| self.order_request(order, slippage_bps))
-            {
+            match self.list_order_request(order, slippage_bps.clone()) {
                 Ok(request) => {
-                    // Deny MARKET orders without a cached quote, matching
-                    // the single-order path.
-                    if order.order_type() == OrderType::Market {
-                        let instrument_id = order.instrument_id();
-                        if self.core.cache().quote(&instrument_id).is_none() {
-                            self.emitter.emit_order_denied(
-                                order,
-                                &OrderDeniedReason::MarketPriceUnavailable {
-                                    order_type: order.order_type(),
-                                    instrument_id,
-                                }
-                                .to_string(),
-                            );
-                            continue;
-                        }
-                    }
-
                     hyperliquid_orders.push(request);
                     valid_orders.push(order.clone());
                 }
@@ -1676,28 +1716,24 @@ impl ExecutionClient for HyperliquidExecutionClient {
                         format!("Order conversion failed: {e}")
                     });
 
-                    self.emitter.emit_order_denied(order, &reason);
+                    denials.push((order.clone(), reason));
                 }
             }
         }
 
-        // A bracket whose entry failed conversion must not submit its
-        // children: they would rest at the venue as orphan exits.
-        if determine_order_list_grouping(&orders) == HyperliquidExchangeGrouping::NormalTpsl
-            && valid_orders
-                .first()
-                .is_none_or(|o| o.client_order_id() != orders[0].client_order_id())
-        {
-            for order in &valid_orders {
-                self.emitter.emit_order_denied(
-                    order,
-                    &OrderDeniedReason::OrderListDenied {
-                        order_list_id: cmd.order_list.id,
-                    }
-                    .to_string(),
-                );
+        // Linked orders submit together or not at all: a denied entry would leave
+        // orphan exits, and a denied exit would leave the others unprotected.
+        if !denials.is_empty() && has_linked_orders(&orders) {
+            let reason = OrderDeniedReason::OrderListDenied {
+                order_list_id: cmd.order_list.id,
             }
-            return Ok(());
+            .to_string();
+
+            denials.extend(valid_orders.drain(..).map(|order| (order, reason.clone())));
+        }
+
+        for (order, reason) in &denials {
+            self.emitter.emit_order_denied(order, reason);
         }
 
         if valid_orders.is_empty() {
@@ -1845,7 +1881,6 @@ impl ExecutionClient for HyperliquidExecutionClient {
         let http_client = self.http_client.clone();
         let symbol = cmd.instrument_id.symbol.inner();
         let should_normalize = self.config.normalize_prices;
-        let slippage_bps = self.resolve_slippage_bps(cmd.params.as_ref());
 
         // A modify replaces a base-denominated size, and a quote target cannot
         // be reconciled against the venue's base-denominated fill reports.
@@ -1961,15 +1996,23 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
         // Build base request from cached order (derives slippage-adjusted
         // limit for trigger-market types like StopMarket/MarketIfTouched)
-        let mut hyperliquid_order = match order_to_hyperliquid_request_with_optional_decimals(
-            &order,
-            asset,
-            price_decimals,
-            should_normalize,
-            slippage_bps,
-            None,
-        ) {
-            Ok(mut req) => {
+        let conversion = self
+            .resolve_slippage_bps(cmd.params.as_ref())
+            .map_err(anyhow::Error::from)
+            .and_then(|slippage_bps| {
+                let request = order_to_hyperliquid_request_with_optional_decimals(
+                    &order,
+                    asset,
+                    price_decimals,
+                    should_normalize,
+                    slippage_bps,
+                    None,
+                )?;
+                Ok((slippage_bps, request))
+            });
+
+        let mut hyperliquid_order = match conversion {
+            Ok((slippage_bps, mut req)) => {
                 let applied = (|| -> anyhow::Result<()> {
                     if let Some(p) = cmd.price.or(order.price()) {
                         req.price = normalize_or_validate_wire_price(
@@ -1989,6 +2032,8 @@ impl ExecutionClient for HyperliquidExecutionClient {
                             slippage_bps,
                         );
                     }
+
+                    validate_derived_price(order.order_type(), req.price)?;
                     req.size = quantity.as_decimal().normalize();
 
                     if let (Some(tp), HyperliquidExchangeOrderKind::Trigger { trigger }) =
@@ -2724,7 +2769,9 @@ impl ExecutionClient for HyperliquidExecutionClient {
             .map_err(|e| anyhow::anyhow!("Hyperliquid session task admission is closed: {e}"))?;
 
         for parent_id in ready_bracket_parents {
-            if let Some(children) = self.staged_brackets.lock().activate(&parent_id) {
+            if let Some(children) =
+                release_staged_children(&parent_id, &self.staged_brackets, &self.emitter)
+            {
                 spawn_staged_children(
                     children,
                     &self.emitter,
@@ -4028,7 +4075,7 @@ fn handle_staged_parent_report(
             .and_then(|(parent_id, _, has_fill)| has_fill.then_some(parent_id)));
 
     if let Some(parent_id) = staged_parent_fill
-        && let Some(children) = staged_brackets.lock().activate(&parent_id)
+        && let Some(children) = release_staged_children(&parent_id, staged_brackets, emitter)
     {
         spawn_staged_children(
             children,
@@ -4629,6 +4676,18 @@ struct StagedBracketChild {
     request: HyperliquidExchangePlaceOrderRequest,
 }
 
+impl StagedBracketChild {
+    fn validate_submission(&self) -> Result<(), OrderDeniedReason> {
+        let order_type = self.order.order_type();
+        validate_order_time_in_force(
+            order_type,
+            self.order.time_in_force(),
+            self.order.is_post_only(),
+        )?;
+        validate_derived_price(order_type, self.request.price)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HeldChildrenAction {
     Hold,
@@ -4662,6 +4721,30 @@ impl StagedBracketState {
         self.track_active(&children);
 
         Some(children)
+    }
+
+    fn take_unsupported(
+        &mut self,
+        parent_id: &ClientOrderId,
+    ) -> Vec<(OrderAny, OrderDeniedReason)> {
+        let Some(children) = self.children_by_parent.get_mut(parent_id) else {
+            return Vec::new();
+        };
+
+        let mut unsupported = Vec::new();
+        children.retain(|child| match child.validate_submission() {
+            Ok(()) => true,
+            Err(reason) => {
+                unsupported.push((child.order.clone(), reason));
+                false
+            }
+        });
+
+        if children.is_empty() {
+            self.children_by_parent.remove(parent_id);
+        }
+
+        unsupported
     }
 
     fn restore_active(&mut self, children: &[StagedBracketChild]) {
@@ -5494,6 +5577,14 @@ fn order_normal_tpsl_submission(
     pairs.into_iter().unzip()
 }
 
+fn has_linked_orders(orders: &[OrderAny]) -> bool {
+    orders.iter().any(|order| {
+        order.contingency_type().is_some()
+            || order.parent_order_id().is_some()
+            || order.linked_order_ids().is_some_and(|ids| !ids.is_empty())
+    })
+}
+
 fn submission_validation_reason(
     error: &anyhow::Error,
     detail: impl FnOnce(&anyhow::Error) -> String,
@@ -5691,6 +5782,24 @@ async fn post_order_batch(
     for (order, cloid_hex) in orders.iter().zip(cloid_hexes.iter()) {
         rejection_route.resolve_without_post_rejection(order, ts, cloid_hex);
     }
+}
+
+// Restore can hold a child from an earlier version that submission would now deny
+fn release_staged_children(
+    parent_id: &ClientOrderId,
+    staged_brackets: &Mutex<StagedBracketState>,
+    emitter: &ExecutionEventEmitter,
+) -> Option<Vec<StagedBracketChild>> {
+    let (unsupported, children) = {
+        let mut state = staged_brackets.lock();
+        (state.take_unsupported(parent_id), state.activate(parent_id))
+    };
+
+    for (order, reason) in &unsupported {
+        emitter.emit_order_denied(order, &reason.to_string());
+    }
+
+    children
 }
 
 #[expect(clippy::too_many_arguments)]

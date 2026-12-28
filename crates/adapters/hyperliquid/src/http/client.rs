@@ -92,7 +92,7 @@ use crate::{
             outcome_token_from_nautilus_symbol, parse_combined_account_balances_and_margins,
             parse_outcome_nautilus_symbol, parse_outcome_symbol, parse_spot_account_balances,
             parse_trigger_order_type, parse_trigger_order_type_label,
-            time_in_force_to_hyperliquid_tif, validate_market_order_time_in_force,
+            time_in_force_to_hyperliquid_tif, validate_derived_price, validate_order_time_in_force,
         },
     },
     data::{candle_to_bar, funding_entry_to_update},
@@ -2797,7 +2797,7 @@ impl HyperliquidHttpClient {
         time_in_force: TimeInForce,
         client_order_id: Option<ClientOrderId>,
     ) -> Result<()> {
-        validate_market_order_time_in_force(order_type, time_in_force)
+        validate_order_time_in_force(order_type, time_in_force, post_only)
             .map_err(|e| Error::bad_request(e.to_string()))?;
         let symbol = instrument_id.symbol.inner();
         let asset_id = self.get_asset_index_for_symbol(symbol).ok_or_else(|| {
@@ -4487,7 +4487,7 @@ impl HyperliquidHttpClient {
         post_only: bool,
         reduce_only: bool,
     ) -> Result<OrderStatusReport> {
-        validate_market_order_time_in_force(order_type, time_in_force)
+        validate_order_time_in_force(order_type, time_in_force, post_only)
             .map_err(|e| Error::bad_request(e.to_string()))?;
         let symbol = instrument_id.symbol.inner();
         let asset = self.get_asset_index_for_symbol(symbol).ok_or_else(|| {
@@ -4513,14 +4513,20 @@ impl HyperliquidHttpClient {
                 OrderType::StopMarket | OrderType::MarketIfTouched
             ) =>
             {
-                trigger_price.map_or(Decimal::ZERO, |tp| {
-                    derive_trigger_limit_price(
-                        tp.as_decimal(),
-                        is_buy,
-                        price_precision.unwrap_or(2),
-                        self.market_order_slippage_bps,
-                    )
-                })
+                match trigger_price {
+                    Some(tp) => {
+                        let price = derive_trigger_limit_price(
+                            tp.as_decimal(),
+                            is_buy,
+                            price_precision.unwrap_or(2),
+                            self.market_order_slippage_bps,
+                        );
+                        validate_derived_price(order_type, price)
+                            .map_err(|e| Error::bad_request(e.to_string()))?;
+                        price
+                    }
+                    None => Decimal::ZERO,
+                }
             }
             None => return Err(Error::bad_request("Limit orders require a price")),
         };
@@ -4534,23 +4540,9 @@ impl HyperliquidHttpClient {
                 },
             },
             OrderType::Limit => {
-                let tif = if post_only {
-                    HyperliquidExchangeTif::Alo
-                } else {
-                    match time_in_force {
-                        TimeInForce::Gtc => HyperliquidExchangeTif::Gtc,
-                        TimeInForce::Ioc => HyperliquidExchangeTif::Ioc,
-                        TimeInForce::Fok
-                        | TimeInForce::Day
-                        | TimeInForce::Gtd
-                        | TimeInForce::AtTheOpen
-                        | TimeInForce::AtTheClose => {
-                            return Err(Error::bad_request(format!(
-                                "Time in force {time_in_force:?} not supported"
-                            )));
-                        }
-                    }
-                };
+                let tif = time_in_force_to_hyperliquid_tif(time_in_force, post_only)
+                    .map_err(|e| Error::bad_request(format!("{e}")))?;
+
                 HyperliquidExchangeOrderKind::Limit {
                     limit: HyperliquidExchangeLimitParams { tif },
                 }
@@ -4756,8 +4748,12 @@ impl HyperliquidHttpClient {
                 )));
             }
 
-            validate_market_order_time_in_force(order.order_type(), order.time_in_force())
-                .map_err(|e| Error::bad_request(e.to_string()))?;
+            validate_order_time_in_force(
+                order.order_type(),
+                order.time_in_force(),
+                order.is_post_only(),
+            )
+            .map_err(|e| Error::bad_request(e.to_string()))?;
             let instrument_id = order.instrument_id();
             let symbol = instrument_id.symbol.inner();
             let asset = self.get_asset_index_for_symbol(symbol).ok_or_else(|| {
@@ -4775,6 +4771,13 @@ impl HyperliquidHttpClient {
                 None,
             )
             .map_err(|e| Error::bad_request(format!("Failed to convert order: {e}")))?;
+
+            // A market order has a zero placeholder on this path
+            if order.order_type() != OrderType::Market {
+                validate_derived_price(order.order_type(), request.price)
+                    .map_err(|e| Error::bad_request(e.to_string()))?;
+            }
+
             client_order_ids.push(order.client_order_id());
             hyperliquid_orders.push(request);
         }

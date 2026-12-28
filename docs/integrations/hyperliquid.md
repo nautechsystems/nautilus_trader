@@ -714,8 +714,9 @@ rejects features that do not apply:
 - Trigger order types (`StopMarket`, `StopLimit`, `MarketIfTouched`,
   `LimitIfTouched`, trailing stops).
 
-`Limit` and `Market` orders with `GTC`, `IOC`, or `ALO` time-in-force are supported. The venue minimum is 10
-quote tokens of notional. Size `order_qty` in whole tokens so that `order_qty * limit_price >= 10`.
+`Limit` and `Market` orders are supported with the same [time in force](#time-in-force) values as other products,
+including post-only `Limit` orders. The venue minimum is 10 quote tokens of notional. Size `order_qty` in whole
+tokens so that `order_qty * limit_price >= 10`.
 
 ### Settlement dispatch
 
@@ -1415,6 +1416,8 @@ for the entry, it looks up the entry too. If a lookup fails, the connection fail
 - **Child quantity**: The adapter submits a child for its full quantity, even when a sibling at the
   venue partially filled while the adapter was disconnected. The child is reduce-only, but it can
   close part of a position that other orders opened in the same instrument.
+- **Child price**: The adapter prices a restored `STOP_MARKET` or `MARKET_IF_TOUCHED` child from the
+  configured slippage. It does not keep a `market_order_slippage_bps` override from the submission.
 
 The adapter does not restore:
 
@@ -1426,12 +1429,44 @@ The adapter does not restore:
   neither sends nor cancels the held children.
 - **Held `FOK` market and trigger-market children**: A child that already reached the venue can
   appear as an external order under its CLOID.
+- **Lists with a `LIMIT` order that the adapter cannot convert**: For example, a `LIMIT` take profit
+  without `post_only` that has `GTD`. The adapter logs the same `Cannot restore staged bracket` warning
+  and neither sends nor cancels the held children.
+- **Unsent children that would be denied**: If a child unknown to the venue has another
+  [unsupported time in force](#time-in-force) or no positive
+  [derived limit price](#market-order-pricing), the adapter holds it but never sends it. When the entry
+  has a fill, the adapter emits `OrderDenied` for that child and submits the other children, so a denied
+  stop loss leaves the position without that protection. If you cancel the child first, or the bracket no
+  longer needs it, the adapter emits `OrderCanceled` instead.
+
+  If the entry filled before the node started, the node processes this `OrderDenied` before the strategy
+  runs, so it does not call `on_order_denied`. When the denied child is the stop loss, the strategy starts
+  with a position that has no stop. In `on_start`, check the cached status of the exits for `DENIED`.
+
+### Denied order lists
+
+If a member of an order list fails the adapter's checks, the other members' outcome depends on whether
+the list contains linked orders:
+
+- **Linked orders**: If any member has a contingency type, a parent order, or linked order IDs, as in a
+  bracket or an exit pair, the adapter denies the whole list and sends nothing. Members that fail keep
+  their own denial reason, and the others receive `ORDER_LIST_DENIED`.
+- **Independent orders**: The adapter denies only the members that fail and sends the others.
 
 ### Market-order pricing
 
 Market orders use IOC limits priced from the best ask for buys or best bid for sells, plus a slippage buffer.
-Set `market_order_slippage_bps` on `HyperliquidExecutionClientConfig` (default 50 bps), or override it per order
-in `SubmitOrder.params`. Prices are rounded to venue constraints before submission.
+Set `market_order_slippage_bps` on `HyperliquidExecutionClientConfig` (default 50 bps), or override it in the
+`params` of `SubmitOrder`, `SubmitOrderList`, or `ModifyOrder`. Prices are rounded to venue constraints before
+submission.
+
+The execution client emits `OrderDenied` with `VALIDATION_FAILED`, or `OrderModifyDenied` for a modification,
+and does not send the order when:
+
+- **The override is invalid**: It must be an integer in `[0, 4294967295]`, whatever the order type.
+- **The derived limit price is not positive**: `MARKET`, `STOP_MARKET`, and `MARKET_IF_TOUCHED` sells need a
+  buffer below 10,000 bps, from the override or the configuration. A smaller buffer also fails if a low price
+  rounds down to zero. The adapter sets no lower maximum for buys.
 
 For `STOP_MARKET` and `MARKET_IF_TOUCHED`, which have no limit price, the adapter derives one from the trigger
 price with the same buffer. It applies the [significant-figure rule](#price-normalization), then
@@ -1512,10 +1547,24 @@ so excess precision produces a misleading "user or API wallet does not exist" er
 | `FOK`         | -          | -    | *Not supported*.     |
 | `GTD`         | -          | -    | *Not supported*.     |
 
-The execution client emits `OrderDenied` before submission for `MARKET`, `STOP_MARKET`, and
-`MARKET_IF_TOUCHED` orders with `FOK`. Direct HTTP and WebSocket submissions and replacements return
-an error before posting these orders. The adapter submits `MARKET` orders with `GTC` or `IOC` as
-IOC limit orders.
+For both product types, supported values depend on the order type:
+
+| Order type                         | `GTC` | `IOC` | Venue request                              |
+| ---------------------------------- | ----- | ----- | ------------------------------------------ |
+| `MARKET`                           | ✓     | ✓     | IOC limit.                                 |
+| `LIMIT`                            | ✓     | ✓     | Limit with the same time in force.         |
+| `LIMIT` with `post_only`           | ✓     | -     | ALO limit.                                 |
+| `STOP_MARKET`, `MARKET_IF_TOUCHED` | ✓     | ✓     | Trigger order, which has no time in force. |
+| `STOP_LIMIT`, `LIMIT_IF_TOUCHED`   | ✓     | -     | Trigger order, which rests once triggered. |
+
+All other combinations, including any order with `FOK`, `GTD`, `DAY`, `AT_THE_OPEN`, or `AT_THE_CLOSE`,
+are unsupported because the venue request cannot carry them:
+
+- **Execution client submission**: Emits `OrderDenied` with `UNSUPPORTED_TIME_IN_FORCE` and does not send
+  the order. For order lists, see [Denied order lists](#denied-order-lists).
+- **Execution client modification**: Does not check the time in force, so an order that is already working
+  with such a value can still be modified. The replacement does not carry that value either.
+- **Direct HTTP and WebSocket submission or replacement**: Returns an error before posting.
 
 Venue `orderStatus` and `historicalOrders` payloads can report `FrontendMarket`
 or `LiquidationMarket` instead of `IOC`. The adapter maps both to `IOC` and does
@@ -1542,12 +1591,12 @@ Unique fills received after closure still reconcile with their venue quantities 
 
 | Instruction      | Perpetuals | Spot | Notes                                                        |
 | ---------------- | ---------- | ---- | ------------------------------------------------------------ |
-| `post_only`      | ✓          | ✓    | Equivalent to ALO time in force.                             |
+| `post_only`      | ✓          | ✓    | `LIMIT` with `GTC` only; sent as ALO.                        |
 | `reduce_only`    | ✓          | ✓    | [Close-only orders](#reduce-only-fill-quantity).             |
 | `quote_quantity` | ✓          | ✓    | Quote amount converted to a base size from the cached quote. |
 
 :::info
-Post-only orders use Hyperliquid's ALO (Add-Liquidity-Only) lane. Orders that would match immediately
+Post-only `LIMIT` orders use Hyperliquid's ALO (Add-Liquidity-Only) lane. Orders that would match immediately
 are rejected and emit `OrderRejected`.
 :::
 
@@ -2524,7 +2573,7 @@ pages within the request's time bounds and row limit.
 | `ws_post_timeout_secs`          | `10`              | WebSocket trading request timeout in seconds.                                                                                              |
 | `normalize_prices`              | `True`            | Normalize prices to the venue's decimal and significant-figure limits before submission.                                                   |
 | `include_builder_attribution`   | `True`            | Zero-fee Nautilus builder attribution on eligible mainnet orders.                                                                          |
-| `market_order_slippage_bps`     | `50`              | MARKET and stop-trigger slippage in bps; overridable in `SubmitOrder.params`.                                                              |
+| `market_order_slippage_bps`     | `50`              | MARKET and stop-trigger slippage in bps. See [Market-order pricing](#market-order-pricing).                                                |
 | `outcome_settlement_poll_secs`  | `0`               | Interval (seconds) between HIP-4 `outcomeMeta` polls (Rust only). Disabled because venue fills cover settlement.                           |
 | `scheduled_cancel_timeout_secs` | `None`            | Account-wide timeout in seconds, at least 15; refreshes every third of the timeout. See [Scheduled cancellation](#scheduled-cancellation). |
 | `proxy_url`                     | `None`            | Optional HTTP and WebSocket proxy.                                                                                                         |
