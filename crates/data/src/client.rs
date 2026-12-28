@@ -230,23 +230,11 @@ impl DataClientAdapter {
         retain_on_failure: bool,
     ) {
         for command in [&cmd, &retained] {
-            if let Some(bar_types) = command.bar_types()
-                && let Err(e) = ensure_routable_bar_types(bar_types, command.client_id().is_some())
-            {
-                log_command_error(
-                    &format_args!(
-                        "Subscribe {} command {}",
-                        self.client_id(),
-                        command.command_id()
-                    ),
-                    &e,
-                );
-                return;
-            }
-
-            if let Some(ids) = command.instrument_ids()
-                && let Err(e) = ensure_routable_instrument_ids(ids, command.client_id().is_some())
-            {
+            if let Err(e) = ensure_routable_members(
+                command.bar_types(),
+                command.instrument_ids(),
+                command.client_id().is_some(),
+            ) {
                 log_command_error(
                     &format_args!(
                         "Subscribe {} command {}",
@@ -282,7 +270,7 @@ impl DataClientAdapter {
 
         for member in split_subscribe(retained) {
             let key = SubscriptionKey::from_subscribe(&member);
-            if self.has_active_subscription(&member) {
+            if self.has_active_subscription_key(&key) {
                 self.subscriptions_active
                     .retain(key, member.command_id(), member);
             } else {
@@ -327,7 +315,7 @@ impl DataClientAdapter {
         if let Err(e) = &result {
             let subscription = pending
                 .iter()
-                .filter(|(_, member)| !self.has_active_subscription(member))
+                .filter(|(key, _)| !self.has_active_subscription_key(key))
                 .map(|(key, _)| key.log_context())
                 .collect::<Vec<_>>()
                 .join(", ");
@@ -351,7 +339,7 @@ impl DataClientAdapter {
         retain_on_failure: bool,
     ) {
         for (key, member) in pending {
-            let accepted = succeeded || self.has_active_subscription(&member);
+            let accepted = succeeded || self.has_active_subscription_key(&key);
             // Engine-owned intent survives failure until its matching release
             if !accepted && !retain_on_failure {
                 continue;
@@ -367,24 +355,29 @@ impl DataClientAdapter {
     }
 
     #[must_use]
-    #[rustfmt::skip]
     pub(crate) fn has_active_subscription(&self, cmd: &SubscribeCommand) -> bool {
-        match cmd {
-            SubscribeCommand::Data(cmd) => self.subscriptions_custom.contains(&cmd.data_type),
-            SubscribeCommand::Instrument(cmd) => !cmd.instrument_ids.is_empty() && cmd.instrument_ids.iter().all(|id| self.subscriptions_instrument.contains(id)),
-            SubscribeCommand::Instruments(cmd) => self.subscriptions_instrument_venue.contains(&cmd.venue),
-            SubscribeCommand::BookDeltas(cmd) => !cmd.instrument_ids.is_empty() && cmd.instrument_ids.iter().all(|id| self.subscriptions_book_deltas.contains(id)),
-            SubscribeCommand::BookDepth(cmd) => !cmd.instrument_ids.is_empty() && cmd.instrument_ids.iter().all(|id| self.subscriptions_book_depth.contains(id)),
-            SubscribeCommand::Quotes(cmd) => !cmd.instrument_ids.is_empty() && cmd.instrument_ids.iter().all(|id| self.subscriptions_quotes.contains(id)),
-            SubscribeCommand::Trades(cmd) => !cmd.instrument_ids.is_empty() && cmd.instrument_ids.iter().all(|id| self.subscriptions_trades.contains(id)),
-            SubscribeCommand::Bars(cmd) => !cmd.bar_types.is_empty() && cmd.bar_types.iter().all(|bar_type| self.subscriptions_bars.contains(bar_type)),
-            SubscribeCommand::MarkPrices(cmd) => !cmd.instrument_ids.is_empty() && cmd.instrument_ids.iter().all(|id| self.subscriptions_mark_prices.contains(id)),
-            SubscribeCommand::IndexPrices(cmd) => !cmd.instrument_ids.is_empty() && cmd.instrument_ids.iter().all(|id| self.subscriptions_index_prices.contains(id)),
-            SubscribeCommand::FundingRates(cmd) => !cmd.instrument_ids.is_empty() && cmd.instrument_ids.iter().all(|id| self.subscriptions_funding_rates.contains(id)),
-            SubscribeCommand::InstrumentStatus(cmd) => !cmd.instrument_ids.is_empty() && cmd.instrument_ids.iter().all(|id| self.subscriptions_instrument_status.contains(id)),
-            SubscribeCommand::InstrumentClose(cmd) => !cmd.instrument_ids.is_empty() && cmd.instrument_ids.iter().all(|id| self.subscriptions_instrument_close.contains(id)),
-            SubscribeCommand::OptionGreeks(cmd) => !cmd.instrument_ids.is_empty() && cmd.instrument_ids.iter().all(|id| self.subscriptions_option_greeks.contains(id)),
-            SubscribeCommand::BookSnapshots(_) | SubscribeCommand::OptionChain(_) => self.subscriptions_active.contains(&SubscriptionKey::from_subscribe(cmd)),
+        self.has_active_subscription_key(&SubscriptionKey::from_subscribe(cmd))
+    }
+
+    #[must_use]
+    #[rustfmt::skip]
+    fn has_active_subscription_key(&self, key: &SubscriptionKey) -> bool {
+        match key {
+            SubscriptionKey::Data(data_type) => self.subscriptions_custom.contains(data_type),
+            SubscriptionKey::Instrument(id) => self.subscriptions_instrument.contains(id),
+            SubscriptionKey::Instruments(venue) => self.subscriptions_instrument_venue.contains(venue),
+            SubscriptionKey::BookDeltas(id) => self.subscriptions_book_deltas.contains(id),
+            SubscriptionKey::BookDepth(id) => self.subscriptions_book_depth.contains(id),
+            SubscriptionKey::BookSnapshots(_, _) | SubscriptionKey::OptionChain(_, _) => self.subscriptions_active.contains(key),
+            SubscriptionKey::Quotes(id) => self.subscriptions_quotes.contains(id),
+            SubscriptionKey::Trades(id) => self.subscriptions_trades.contains(id),
+            SubscriptionKey::Bars(bar_type) => self.subscriptions_bars.contains(bar_type),
+            SubscriptionKey::MarkPrices(id) => self.subscriptions_mark_prices.contains(id),
+            SubscriptionKey::IndexPrices(id) => self.subscriptions_index_prices.contains(id),
+            SubscriptionKey::FundingRates(id) => self.subscriptions_funding_rates.contains(id),
+            SubscriptionKey::InstrumentStatus(id) => self.subscriptions_instrument_status.contains(id),
+            SubscriptionKey::InstrumentClose(id) => self.subscriptions_instrument_close.contains(id),
+            SubscriptionKey::OptionGreeks(id) => self.subscriptions_option_greeks.contains(id),
         }
     }
 
@@ -438,23 +431,11 @@ impl DataClientAdapter {
 
     #[inline]
     pub fn execute_unsubscribe(&mut self, cmd: &UnsubscribeCommand) {
-        if let Some(bar_types) = cmd.bar_types()
-            && let Err(e) = ensure_routable_bar_types(bar_types, cmd.client_id().is_some())
-        {
-            log_command_error(
-                &format_args!(
-                    "Unsubscribe {} command {}",
-                    self.client_id(),
-                    cmd.command_id()
-                ),
-                &e,
-            );
-            return;
-        }
-
-        if let Some(ids) = cmd.instrument_ids()
-            && let Err(e) = ensure_routable_instrument_ids(ids, cmd.client_id().is_some())
-        {
+        if let Err(e) = ensure_routable_members(
+            cmd.bar_types(),
+            cmd.instrument_ids(),
+            cmd.client_id().is_some(),
+        ) {
             log_command_error(
                 &format_args!(
                     "Unsubscribe {} command {}",
@@ -518,12 +499,7 @@ impl DataClientAdapter {
         let members = split_unsubscribe(command);
         for member in &members {
             let key = SubscriptionKey::from_unsubscribe(member);
-            let subscribe = self
-                .subscriptions_active
-                .get_mut(&key)
-                .map(|entry| entry.command.clone());
-
-            if subscribe.is_none_or(|subscribe| !self.has_active_subscription(&subscribe)) {
+            if !self.has_active_subscription_key(&key) {
                 self.subscriptions_active.remove(&key);
             }
         }
@@ -783,86 +759,6 @@ impl DataClientAdapter {
         )
     }
 
-    fn subscribe_batch<T: Copy + Eq + Hash + Display>(
-        subscriptions: &mut AHashSet<T>,
-        members: &[T],
-        label: &str,
-        accepted: fn(&SubscriptionError) -> &[T],
-        dispatch: impl FnOnce(&[T]) -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
-        let ids: Vec<_> = members
-            .iter()
-            .copied()
-            .filter(|id| !subscriptions.contains(id))
-            .collect();
-
-        if ids.is_empty() {
-            return Ok(());
-        }
-
-        let result = dispatch(&ids);
-
-        let reported: AHashSet<_> = match &result {
-            Ok(()) => AHashSet::new(),
-            Err(e) => e
-                .downcast_ref::<SubscriptionError>()
-                .map_or(&[][..], accepted)
-                .iter()
-                .copied()
-                .collect(),
-        };
-
-        for id in ids
-            .iter()
-            .filter(|id| result.is_ok() || reported.contains(*id))
-        {
-            subscriptions.insert(*id);
-            log_info!("Subscribed {id} {label}", color = LogColor::Blue);
-        }
-
-        result
-    }
-
-    fn unsubscribe_batch<T: Copy + Eq + Hash + Display>(
-        subscriptions: &mut AHashSet<T>,
-        members: &[T],
-        label: &str,
-        accepted: fn(&SubscriptionError) -> &[T],
-        dispatch: impl FnOnce(&[T]) -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
-        let ids: Vec<_> = members
-            .iter()
-            .copied()
-            .filter(|id| subscriptions.contains(id))
-            .collect();
-
-        if ids.is_empty() {
-            return Ok(());
-        }
-
-        let result = dispatch(&ids);
-
-        let reported: AHashSet<_> = match &result {
-            Ok(()) => AHashSet::new(),
-            Err(e) => e
-                .downcast_ref::<SubscriptionError>()
-                .map_or(&[][..], accepted)
-                .iter()
-                .copied()
-                .collect(),
-        };
-
-        for id in ids
-            .iter()
-            .filter(|id| result.is_ok() || reported.contains(*id))
-        {
-            subscriptions.remove(id);
-            log_info!("Unsubscribed {id} {label}", color = LogColor::Blue);
-        }
-
-        result
-    }
-
     /// Subscribes to bars for a bar type, updating internal state and forwarding to the client.
     ///
     /// # Errors
@@ -1118,6 +1014,58 @@ impl DataClientAdapter {
         )
     }
 
+    fn subscribe_batch<T: Copy + Eq + Hash + Display>(
+        subscriptions: &mut AHashSet<T>,
+        members: &[T],
+        label: &str,
+        accepted: fn(&SubscriptionError) -> &[T],
+        dispatch: impl FnOnce(&[T]) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let ids: Vec<_> = members
+            .iter()
+            .copied()
+            .filter(|id| !subscriptions.contains(id))
+            .collect();
+
+        if ids.is_empty() {
+            return Ok(());
+        }
+
+        let result = dispatch(&ids);
+        for id in accepted_members(ids, &result, accepted) {
+            subscriptions.insert(id);
+            log_info!("Subscribed {id} {label}", color = LogColor::Blue);
+        }
+
+        result
+    }
+
+    fn unsubscribe_batch<T: Copy + Eq + Hash + Display>(
+        subscriptions: &mut AHashSet<T>,
+        members: &[T],
+        label: &str,
+        accepted: fn(&SubscriptionError) -> &[T],
+        dispatch: impl FnOnce(&[T]) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let ids: Vec<_> = members
+            .iter()
+            .copied()
+            .filter(|id| subscriptions.contains(id))
+            .collect();
+
+        if ids.is_empty() {
+            return Ok(());
+        }
+
+        let result = dispatch(&ids);
+        for id in accepted_members(ids, &result, accepted) {
+            subscriptions.remove(&id);
+            log_info!("Unsubscribed {id} {label}", color = LogColor::Blue);
+        }
+
+        result
+    }
+
     pub(crate) fn execute_tracked_subscribe<T>(
         client: &mut dyn DataClient,
         set: &mut AHashSet<T>,
@@ -1260,4 +1208,39 @@ impl DataClientAdapter {
     pub fn request_book_depth(&self, req: RequestBookDepth) -> anyhow::Result<()> {
         self.client.request_book_depth(req)
     }
+}
+
+fn ensure_routable_members(
+    bar_types: Option<&[BarType]>,
+    instrument_ids: Option<&[InstrumentId]>,
+    has_client_id: bool,
+) -> anyhow::Result<()> {
+    if let Some(bar_types) = bar_types {
+        ensure_routable_bar_types(bar_types, has_client_id)?;
+    }
+
+    if let Some(ids) = instrument_ids {
+        ensure_routable_instrument_ids(ids, has_client_id)?;
+    }
+
+    Ok(())
+}
+
+fn accepted_members<T: Copy + Eq + Hash>(
+    ids: Vec<T>,
+    result: &anyhow::Result<()>,
+    accepted: fn(&SubscriptionError) -> &[T],
+) -> Vec<T> {
+    let Err(e) = result else {
+        return ids;
+    };
+
+    let reported: AHashSet<_> = e
+        .downcast_ref::<SubscriptionError>()
+        .map_or(&[][..], accepted)
+        .iter()
+        .copied()
+        .collect();
+
+    ids.into_iter().filter(|id| reported.contains(id)).collect()
 }
