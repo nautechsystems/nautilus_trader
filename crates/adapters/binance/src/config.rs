@@ -516,8 +516,10 @@ impl BinanceExecutionClientConfig {
     ///
     /// # Errors
     ///
-    /// Returns an error if the receive-window, WS trading setup timeout, provider, or Binance US
-    /// settings are invalid.
+    /// Returns an error if the receive window, retry delays, WS trading setup timeout, provider,
+    /// or Binance US settings are invalid. For Futures, `futures_leverages` rejects zero
+    /// leverage and `futures_margin_types` rejects [`BinanceMarginType::Unknown`].
+    /// Both maps reject blank symbol keys.
     pub fn validate(&self) -> anyhow::Result<()> {
         validate_recv_window(self.recv_window_ms)?;
         validate_retry_config(&self.retry_config())?;
@@ -539,6 +541,24 @@ impl BinanceExecutionClientConfig {
             );
         }
 
+        if self.product_type.is_futures() {
+            for (symbol, &leverage) in self.futures_leverages.iter().flatten() {
+                validate_futures_symbol("futures_leverages", symbol)?;
+                anyhow::ensure!(
+                    leverage > 0,
+                    "futures_leverages[{symbol:?}] must be greater than 0"
+                );
+            }
+
+            for (symbol, &margin_type) in self.futures_margin_types.iter().flatten() {
+                validate_futures_symbol("futures_margin_types", symbol)?;
+                anyhow::ensure!(
+                    margin_type != BinanceMarginType::Unknown,
+                    "futures_margin_types[{symbol:?}] must specify cross or isolated margin"
+                );
+            }
+        }
+
         Ok(())
     }
 
@@ -550,6 +570,14 @@ impl BinanceExecutionClientConfig {
             ..crate::common::http::retry_config()
         }
     }
+}
+
+fn validate_futures_symbol(setting: &str, symbol: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !symbol.trim().is_empty(),
+        "{setting}[{symbol:?}] symbol must not be blank"
+    );
+    Ok(())
 }
 
 fn validate_retry_config(config: &RetryConfig) -> anyhow::Result<()> {
@@ -744,6 +772,96 @@ oms_type = "Hedging"
             toml::from_str("ws_trading_setup_timeout_ms = 250").unwrap();
 
         assert_eq!(config.ws_trading_setup_timeout_ms, 250);
+    }
+
+    #[rstest]
+    fn test_exec_config_rejects_unknown_toml_margin_type() {
+        let config: BinanceExecutionClientConfig = toml::from_str(
+            r#"
+product_type = "USD_M"
+futures_leverages = { BTCUSDT = 17 }
+futures_margin_types = { BTCUSDT = "ISOLTAED" }
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.validate().unwrap_err().to_string(),
+            r#"futures_margin_types["BTCUSDT"] must specify cross or isolated margin"#
+        );
+    }
+
+    #[rstest]
+    #[case("", 17, r#"futures_leverages[""] symbol must not be blank"#)]
+    #[case("  ", 17, r#"futures_leverages["  "] symbol must not be blank"#)]
+    #[case("BTCUSDT", 0, r#"futures_leverages["BTCUSDT"] must be greater than 0"#)]
+    fn test_exec_config_rejects_invalid_leverage(
+        #[values(BinanceProductType::UsdM, BinanceProductType::CoinM)]
+        product_type: BinanceProductType,
+        #[case] symbol: &str,
+        #[case] leverage: u32,
+        #[case] expected: &str,
+    ) {
+        let config = BinanceExecutionClientConfig {
+            product_type,
+            futures_leverages: Some(HashMap::from([
+                ("ETHUSDT".to_string(), 8),
+                (symbol.to_string(), leverage),
+            ])),
+            ..Default::default()
+        };
+
+        assert_eq!(config.validate().unwrap_err().to_string(), expected);
+    }
+
+    #[rstest]
+    #[case("", r#"futures_margin_types[""] symbol must not be blank"#)]
+    #[case(" \t", r#"futures_margin_types[" \t"] symbol must not be blank"#)]
+    fn test_exec_config_rejects_blank_margin_type_symbol(
+        #[values(BinanceProductType::UsdM, BinanceProductType::CoinM)]
+        product_type: BinanceProductType,
+        #[case] symbol: &str,
+        #[case] expected: &str,
+    ) {
+        let config = BinanceExecutionClientConfig {
+            product_type,
+            futures_margin_types: Some(HashMap::from([
+                ("ETHUSDT".to_string(), BinanceMarginType::Cross),
+                (symbol.to_string(), BinanceMarginType::Isolated),
+            ])),
+            ..Default::default()
+        };
+
+        assert_eq!(config.validate().unwrap_err().to_string(), expected);
+    }
+
+    #[rstest]
+    fn test_exec_config_accepts_futures_settings() {
+        let config: BinanceExecutionClientConfig = toml::from_str(
+            r#"
+product_type = "COIN_M"
+futures_leverages = { BTCUSD_PERP = 1, ETHUSD_PERP = 150 }
+futures_margin_types = { BTCUSD_PERP = "CROSSED", ETHUSD_PERP = "isolated" }
+"#,
+        )
+        .unwrap();
+
+        config.validate().unwrap();
+    }
+
+    #[rstest]
+    fn test_exec_config_ignores_futures_settings_for_spot() {
+        let config = BinanceExecutionClientConfig {
+            product_type: BinanceProductType::Spot,
+            futures_leverages: Some(HashMap::from([(String::new(), 0)])),
+            futures_margin_types: Some(HashMap::from([(
+                String::new(),
+                BinanceMarginType::Unknown,
+            )])),
+            ..Default::default()
+        };
+
+        config.validate().unwrap();
     }
 
     #[rstest]

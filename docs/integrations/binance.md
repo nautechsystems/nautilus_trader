@@ -1624,6 +1624,22 @@ Query `/api/v3/exchangeInfo` (Spot), `/fapi/v1/exchangeInfo` (USD-M), or `/dapi/
 | `bnfcr_currency`                   | `USDT`    | Currency used to resolve `BNFCR` balances and fees.                     |
 | `transport_backend`                | `Sockudo` | WebSocket transport backend.                                            |
 
+#### Futures leverage and margin types
+
+For USD-M and COIN-M Futures, use Binance symbols such as `BTCUSDT` or `BTCUSD_PERP` as keys.
+Both settings reject empty and whitespace-only keys.
+
+- `futures_leverages` takes positive integers. Binance sets the leverage limit for each symbol.
+- `futures_margin_types` accepts cross or isolated margin. Use `BinanceMarginType.CROSS` or
+  `BinanceMarginType.ISOLATED` in Python and `BinanceMarginType::Cross` or `BinanceMarginType::Isolated`
+  in Rust. TOML accepts `CROSSED` and `ISOLATED`, or `cross` and `isolated`.
+
+Python checks both settings when you construct `BinanceExecutionClientConfig`. Rust checks them when you
+call `validate()` or create the execution client. Invalid entries stop startup before any account changes.
+
+If Binance returns an API error for a leverage request, the client logs a warning and continues startup.
+Transport errors and unexpected HTTP responses stop startup.
+
 ### Live node configuration
 
 Use `BinanceDataClientConfig` with `BinanceDataClientFactory` and `BinanceExecutionClientConfig` with

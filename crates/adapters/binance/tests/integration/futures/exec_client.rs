@@ -34,7 +34,7 @@ use axum::{
         Query, Request, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::{HeaderMap, Method, StatusCode},
+    http::{HeaderMap, Method, StatusCode, Uri},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -47,11 +47,12 @@ use nautilus_binance::{
             BINANCE_UNEXPECTED_RESPONSE_CODE, BINANCE_VENUE,
         },
         encoder::encode_broker_id,
-        enums::{BinanceEnvironment, BinanceProductType},
+        enums::{BinanceEnvironment, BinanceMarginType, BinanceProductType},
         parse::{parse_coinm_instrument, parse_usdm_instrument},
         symbol::format_binance_symbol,
     },
     config::{BinanceExecutionClientConfig, BinanceInstrumentProviderConfig},
+    factories::BinanceExecutionClientFactory,
     futures::{
         execution::{BINANCE_VENUE_ORDER_ID_IS_ALGO_ID_PARAM, BinanceFuturesExecutionClient},
         http::{
@@ -65,6 +66,7 @@ use nautilus_common::{
     clients::{ExecutionClient, ExecutionReportTask},
     clock::VirtualClock,
     enums::LogLevel,
+    factories::ExecutionClientFactory,
     live::{
         get_runtime,
         runner::{replace_system_event_sender, set_exec_event_sender},
@@ -1392,44 +1394,44 @@ async fn start_exec_test_server() -> SocketAddr {
     addr
 }
 
-async fn start_exec_test_server_with_leverage_reject() -> SocketAddr {
-    // Only the leverage route rejects; the rest mirror the base server.
-    let router = create_exec_test_router().route(
-        "/fapi/v1/leverage",
-        post(|headers: HeaderMap| async move {
+async fn start_exec_test_server_with_settings_reject(
+    leverage_message: &'static str,
+) -> (SocketAddr, Arc<Mutex<Vec<Uri>>>) {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let captured = requests.clone();
+
+    let reject = |code, msg| {
+        post(move |headers: HeaderMap| async move {
             if !has_auth_headers(&headers) {
                 return unauthorized_response();
             }
-            (
-                StatusCode::BAD_REQUEST,
-                [("content-type", "application/json")],
-                json!({"code": -4028, "msg": "Leverage 75 is not valid"}).to_string(),
+
+            command_response(
+                CommandResponse::VenueReject { code, msg },
+                &serde_json::Value::Null,
             )
-                .into_response()
-        }),
-    );
+        })
+    };
+
+    let leverage = reject(-4028, leverage_message);
+    let margin_type = reject(-4046, "No need to change margin type");
+
+    let router = create_exec_test_router()
+        .route("/fapi/v1/leverage", leverage.clone())
+        .route("/dapi/v1/leverage", leverage)
+        .route("/fapi/v1/marginType", margin_type.clone())
+        .route("/dapi/v1/marginType", margin_type)
+        .layer(middleware::from_fn(move |request: Request, next: Next| {
+            captured.lock().push(request.uri().clone());
+            next.run(request)
+        }));
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
-    tokio::spawn(async move {
-        axum::serve(listener, router.into_make_service())
-            .await
-            .unwrap();
-    });
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
-    let health_url = format!("http://{addr}/fapi/v1/ping");
-    let http_client = HttpClient::builder().build().unwrap();
-    wait_until_async(
-        || {
-            let url = health_url.clone();
-            let client = http_client.clone();
-            async move { client.get(url, None, None, Some(1), None).await.is_ok() }
-        },
-        Duration::from_secs(5),
-    )
-    .await;
-
-    addr
+    (addr, requests)
 }
 
 async fn start_exec_test_server_with_command_responses(
@@ -2716,9 +2718,111 @@ async fn test_disconnect_succeeds_when_listen_key_is_already_absent() {
 }
 
 #[rstest]
+#[case(BinanceProductType::UsdM, "BTCUSDT", "ETHUSDT", "fapi")]
+#[case(BinanceProductType::CoinM, "BTCUSD_PERP", "ETHUSD_PERP", "dapi")]
+#[tokio::test]
+async fn test_futures_settings_rejected_before_account_requests(
+    #[case] product_type: BinanceProductType,
+    #[case] symbol: &str,
+    #[case] other: &str,
+    #[case] api: &str,
+    #[values(false, true)] use_factory: bool,
+) {
+    let (addr, requests) =
+        start_exec_test_server_with_settings_reject("Leverage 17 is not valid").await;
+
+    let mut config = BinanceExecutionClientConfig {
+        product_type,
+        base_url_http: Some(format!("http://{addr}")),
+        base_url_ws: Some(format!("ws://{addr}/ws")),
+        use_ws_trading: false,
+        api_key: Some("test_api_key".into()),
+        api_secret: Some("test_api_secret".into()),
+        futures_leverages: Some(HashMap::from([(symbol.to_string(), 17)])),
+        futures_margin_types: Some(HashMap::from([
+            (symbol.to_string(), BinanceMarginType::Cross),
+            (other.to_string(), BinanceMarginType::Unknown),
+        ])),
+        ..Default::default()
+    };
+
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    add_test_account_to_cache(&cache, config.account_id);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    set_exec_event_sender(tx);
+
+    let create = |config: &BinanceExecutionClientConfig| {
+        let trader_id = TraderId::from("TESTER-001");
+
+        if use_factory {
+            return BinanceExecutionClientFactory::new().create(
+                trader_id,
+                "BINANCE",
+                config,
+                cache.clone().into(),
+                Rc::new(RefCell::new(VirtualClock::new())),
+            );
+        }
+
+        let core = ExecutionClientCore::new(
+            trader_id,
+            *BINANCE_CLIENT_ID,
+            *BINANCE_VENUE,
+            OmsType::Netting,
+            config.account_id,
+            AccountType::Margin,
+            None,
+            cache.clone(),
+        );
+
+        let client = BinanceFuturesExecutionClient::new(core, config.clone())?;
+        Ok(Box::new(client))
+    };
+
+    let error = match create(&config) {
+        Err(e) => e,
+        Ok(mut client) => {
+            let _ = client.connect().await;
+            panic!(
+                "invalid margin type reached startup with {} requests",
+                requests.lock().len()
+            );
+        }
+    };
+
+    assert_eq!(
+        error.to_string(),
+        format!("futures_margin_types[{other:?}] must specify cross or isolated margin")
+    );
+    assert!(requests.lock().is_empty());
+
+    config.futures_margin_types.as_mut().unwrap().remove(other);
+    let mut client = create(&config).unwrap();
+    client.connect().await.unwrap();
+    assert!(client.is_connected());
+    client.disconnect().await.unwrap();
+
+    let requests = requests.lock();
+    let settings: Vec<_> = requests
+        .iter()
+        .filter(|uri| uri.path().ends_with("/leverage") || uri.path().ends_with("/marginType"))
+        .collect();
+    assert_eq!(settings.len(), 2);
+    assert_eq!(settings[0].path(), format!("/{api}/v1/leverage"));
+    assert_eq!(settings[1].path(), format!("/{api}/v1/marginType"));
+    let Query(leverage) = Query::<HashMap<String, String>>::try_from_uri(settings[0]).unwrap();
+    let Query(margin) = Query::<HashMap<String, String>>::try_from_uri(settings[1]).unwrap();
+    assert_eq!(leverage["symbol"], symbol);
+    assert_eq!(leverage["leverage"], "17");
+    assert_eq!(margin["symbol"], symbol);
+    assert_eq!(margin["marginType"], "CROSSED");
+}
+
+#[rstest]
 #[tokio::test]
 async fn test_connect_succeeds_when_set_leverage_rejected() {
-    let addr = start_exec_test_server_with_leverage_reject().await;
+    let (addr, _requests) =
+        start_exec_test_server_with_settings_reject("Leverage 75 is not valid").await;
     let base_url_http = format!("http://{addr}");
     let base_url_ws = format!("ws://{addr}/ws");
 
