@@ -3615,12 +3615,18 @@ impl KrakenSpotHttpClient {
                 );
             }
 
-            if let Some(offset) = trailing_offset {
-                builder.price(offset.to_string());
-            }
+            if let Some(trailing_offset) = trailing_offset {
+                builder.price(format!("{trailing_offset:+}"));
 
-            if let Some(offset) = limit_offset {
-                builder.price2(offset.to_string());
+                // Kraken measures the limit from the trigger, Nautilus from the market
+                if let Some(limit_offset) = limit_offset {
+                    let trigger_to_limit = match order_side {
+                        OrderSide::Buy => limit_offset - trailing_offset,
+                        OrderSide::Sell => trailing_offset - limit_offset,
+                    };
+
+                    builder.price2(format!("{trigger_to_limit:+}"));
+                }
             }
         } else if is_conditional {
             if let Some(trigger) = trigger_price {
@@ -4184,25 +4190,54 @@ mod tests {
         assert_eq!(params.price, Some("50000".to_string()));
     }
 
+    /// A trailing order's `price` is its distance from the market with a `+` on both sides, and its
+    /// `price2` leads from the trigger to the limit. `limit_offset` is measured from the market, so
+    /// with the market at 1000 a SELL trailing by 50 with a limit offset of 75 has its trigger at
+    /// 950 and its limit at 925, which is `-25`.
     #[rstest]
-    fn test_build_add_order_params_sets_trailing_offsets() {
+    #[case::sell_limit_below_trigger(OrderSide::Sell, "50", Some("75"), "+50", Some("-25"))]
+    #[case::sell_limit_above_trigger(OrderSide::Sell, "50", Some("25"), "+50", Some("+25"))]
+    #[case::sell_limit_at_trigger(OrderSide::Sell, "50", Some("50"), "+50", Some("+0"))]
+    #[case::sell_limit_at_market(OrderSide::Sell, "50", Some("0"), "+50", Some("+50"))]
+    #[case::sell_limit_above_market(OrderSide::Sell, "50", Some("-10"), "+50", Some("+60"))]
+    #[case::sell_market(OrderSide::Sell, "50", None, "+50", None)]
+    #[case::buy_limit_above_trigger(OrderSide::Buy, "50", Some("75"), "+50", Some("+25"))]
+    #[case::buy_limit_below_trigger(OrderSide::Buy, "50", Some("25"), "+50", Some("-25"))]
+    #[case::buy_limit_at_trigger(OrderSide::Buy, "50.0", Some("50.00"), "+50.0", Some("+0.00"))]
+    #[case::buy_limit_at_market(OrderSide::Buy, "50", Some("0"), "+50", Some("-50"))]
+    #[case::buy_limit_below_market(OrderSide::Buy, "50", Some("-10"), "+50", Some("-60"))]
+    #[case::buy_market(OrderSide::Buy, "50", None, "+50", None)]
+    #[case::fractional(OrderSide::Buy, "0.5", Some("0.75"), "+0.5", Some("+0.25"))]
+    fn test_build_add_order_params_sends_trailing_offsets_as_relative_prices(
+        #[case] order_side: OrderSide,
+        #[case] trailing_offset: Decimal,
+        #[case] limit_offset: Option<&str>,
+        #[case] expected_price: &str,
+        #[case] expected_price2: Option<&str>,
+    ) {
         let client = KrakenSpotHttpClient::default();
         let instrument_id = cache_test_spot_instrument(&client);
+
+        let (order_type, price) = if limit_offset.is_some() {
+            (OrderType::TrailingStopLimit, Some(Price::from("49900")))
+        } else {
+            (OrderType::TrailingStopMarket, None)
+        };
 
         let params = client
             .build_add_order_params(
                 instrument_id,
                 ClientOrderId::new("spot-trailing"),
-                OrderSide::Sell,
-                OrderType::TrailingStopLimit,
+                order_side,
+                order_type,
                 Quantity::from("0.01"),
                 TimeInForce::Gtc,
                 None,
-                Some(Price::from("49900")),
+                price,
                 None,
                 Some(TriggerType::LastPrice),
-                Some(Decimal::from(50)),
-                Some(Decimal::from(25)),
+                Some(trailing_offset),
+                limit_offset.map(|offset| offset.parse().unwrap()),
                 false,
                 false,
                 false,
@@ -4212,8 +4247,8 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(params.price, Some("50".to_string()));
-        assert_eq!(params.price2, Some("25".to_string()));
+        assert_eq!(params.price.as_deref(), Some(expected_price));
+        assert_eq!(params.price2.as_deref(), expected_price2);
         assert_eq!(params.trigger, None);
         assert_eq!(params.displayvol, Some("0.005".to_string()));
     }

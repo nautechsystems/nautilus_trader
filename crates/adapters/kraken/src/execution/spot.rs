@@ -740,8 +740,8 @@ impl KrakenSpotExecutionClient {
     }
 
     fn modify_single_order(&self, cmd: &ModifyOrder) {
-        let cmd = match self.prepare_amend(cmd) {
-            Ok(cmd) => cmd,
+        let (cmd, rest_only) = match self.prepare_amend(cmd) {
+            Ok(prepared) => prepared,
             Err(reason) => {
                 log::warn!("{reason}: client_order_id={}", cmd.client_order_id);
                 self.emitter.emit_order_modify_denied_event(
@@ -757,7 +757,9 @@ impl KrakenSpotExecutionClient {
             }
         };
 
-        let use_ws_trade = resolve_use_ws_trade(cmd.params.as_ref(), self.config.use_ws_trade);
+        let use_ws_trade =
+            !rest_only && resolve_use_ws_trade(cmd.params.as_ref(), self.config.use_ws_trade);
+
         if use_ws_trade && self.ws.is_active() {
             match self.amend_via_ws(&cmd) {
                 Ok(()) => return,
@@ -768,15 +770,15 @@ impl KrakenSpotExecutionClient {
         self.amend_via_rest(&cmd);
     }
 
+    /// Returns the amend to send for `cmd` and whether it must go over REST, or the reason to deny it.
     fn prepare_amend<'a>(
         &self,
         cmd: &'a ModifyOrder,
-    ) -> Result<Cow<'a, ModifyOrder>, &'static str> {
+    ) -> Result<(Cow<'a, ModifyOrder>, bool), &'static str> {
         let mut cmd = Cow::Borrowed(cmd);
-
-        let Some(trigger) = cmd.trigger_price else {
-            return Ok(cmd);
-        };
+        if cmd.price.is_none() && cmd.trigger_price.is_none() {
+            return Ok((cmd, false));
+        }
 
         let cache = self.core.cache();
         let order = cache.order(&cmd.client_order_id);
@@ -787,6 +789,39 @@ impl KrakenSpotExecutionClient {
             venue_order_id.and_then(|id| self.ws_dispatch_state.venue_order_type(id.as_str()));
         let order = order.filter(|order| order.venue_order_id() == venue_order_id);
         let kind = trail_kind(order.as_deref(), venue_type);
+
+        // Reconciliation can hold a trailing-stop-limit, as a stop-limit, only once it triggers and its
+        // limit is an absolute price, which a WebSocket amend would still read as an offset
+        let is_rebuilt = order
+            .as_ref()
+            .is_some_and(|order| order.order_type() == OrderType::StopLimit);
+
+        let rest_only = cmd.price.is_some()
+            && match kind {
+                TrailKind::Fixed => false,
+                TrailKind::Trailing => is_rebuilt,
+                TrailKind::Unknown => true,
+            };
+
+        if kind == TrailKind::Trailing
+            && !rest_only
+            && let Some(price) = cmd.price
+        {
+            if order.as_ref().and_then(|order| order.price()) != Some(price) {
+                return Err("Moving the limit of a Kraken Spot trailing stop is not supported");
+            }
+
+            if cmd.quantity.is_none() && cmd.trigger_price.is_none() {
+                return Err("Kraken Spot amend has nothing to change: the limit is unchanged");
+            }
+
+            cmd.to_mut().price = None;
+        }
+
+        let Some(trigger) = cmd.trigger_price else {
+            return Ok((cmd, rest_only));
+        };
+
         if kind == TrailKind::Fixed {
             // A shortened client ID can identify an older order while submission is in flight
             let venue_order_id = venue_order_id
@@ -796,7 +831,7 @@ impl KrakenSpotExecutionClient {
                 cmd.to_mut().venue_order_id = Some(venue_order_id);
             }
 
-            return Ok(cmd);
+            return Ok((cmd, rest_only));
         }
 
         let current_trigger = order.and_then(|order| order.trigger_price());
@@ -806,7 +841,7 @@ impl KrakenSpotExecutionClient {
             }
 
             cmd.to_mut().trigger_price = None;
-            return Ok(cmd);
+            return Ok((cmd, rest_only));
         }
 
         match kind {
@@ -2205,6 +2240,21 @@ fn validate_order(order: &OrderAny, account_type: AccountType) -> Result<(), Str
     {
         return Err(format!(
             "Kraken Spot only supports Price trailing offset type: received {offset_type:?}"
+        ));
+    }
+
+    if order.activation_price().is_some() {
+        return Err(
+            "Kraken Spot trailing stops trail from submission and do not support an activation price"
+                .to_string(),
+        );
+    }
+
+    if let Some(offset) = order.trailing_offset()
+        && offset <= Decimal::ZERO
+    {
+        return Err(format!(
+            "Kraken Spot trailing stops require a positive trailing offset: received {offset}"
         ));
     }
 

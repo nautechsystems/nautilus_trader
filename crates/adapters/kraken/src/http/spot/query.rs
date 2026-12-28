@@ -466,14 +466,14 @@ mod tests {
             .side(KrakenOrderSide::Buy)
             .order_type(KrakenOrderType::TrailingStop)
             .volume("0.01")
-            .price("500")
+            .price("+500")
             .build()
             .unwrap();
 
         let encoded = serde_urlencoded::to_string(&params).unwrap();
 
         assert!(encoded.contains("ordertype=trailing-stop"));
-        assert!(encoded.contains("price=500"));
+        assert!(encoded.contains("price=%2B500"));
     }
 
     #[rstest]
@@ -483,16 +483,16 @@ mod tests {
             .side(KrakenOrderSide::Buy)
             .order_type(KrakenOrderType::TrailingStopLimit)
             .volume("0.01")
-            .price("500")
-            .price2("100")
+            .price("+500")
+            .price2("-100")
             .build()
             .unwrap();
 
         let encoded = serde_urlencoded::to_string(&params).unwrap();
 
         assert!(encoded.contains("ordertype=trailing-stop-limit"));
-        assert!(encoded.contains("price=500"));
-        assert!(encoded.contains("price2=100"));
+        assert!(encoded.contains("price=%2B500"));
+        assert!(encoded.contains("price2=-100"));
     }
 
     #[rstest]
