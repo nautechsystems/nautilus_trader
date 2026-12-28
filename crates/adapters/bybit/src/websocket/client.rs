@@ -643,6 +643,7 @@ impl BybitWebSocketClient {
             auth_tracker.clone(),
             self.auth_wait_timeout,
             subscriptions.clone(),
+            requires_auth,
             option_subscriptions.clone(),
             Arc::clone(self.order_instruments()),
             self.rate_limiter.clone(),
@@ -674,6 +675,7 @@ impl BybitWebSocketClient {
                                 &subscription_guard,
                                 &replay_guard,
                                 &cmd_tx_for_reconnect,
+                                &mut handler,
                             )
                             .await;
                         } else {
@@ -2772,9 +2774,11 @@ async fn replay_public_subscriptions(
     subscription_guard: &tokio::sync::Mutex<()>,
     replay_guard: &Mutex<()>,
     cmd_tx: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
+    handler: &mut BybitWsFeedHandler,
 ) {
     let _guard = subscription_guard.lock().await;
     let _replay = replay_guard.lock();
+    handler.capture_public_commands();
     let topics = subscriptions.reset_after_reconnect();
     replay_subscriptions(topics, cmd_tx);
 }
@@ -2861,11 +2865,14 @@ fn ticker_topic(instrument_id: InstrumentId) -> String {
 pub(crate) mod tests {
     use futures_util::{SinkExt, Stream, StreamExt};
     use nautilus_common::testing::wait_until_async;
-    use nautilus_network::websocket::auth::AuthState;
-    use nautilus_testkit::connection::race_command_with_publication;
+    use nautilus_network::{mode::ReconnectRequestOutcome, websocket::auth::AuthState};
+    use nautilus_testkit::{clock::with_clock_hold, connection::race_command_with_publication};
     use rstest::rstest;
     use serde_json::json;
-    use tokio::net::{TcpListener, TcpStream};
+    use tokio::{
+        io::AsyncReadExt,
+        net::{TcpListener, TcpStream},
+    };
     use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
     use super::*;
@@ -2875,7 +2882,9 @@ pub(crate) mod tests {
             parse::parse_option_instrument,
             testing::{eth_option_definition, eth_option_instrument, load_test_json},
         },
-        websocket::{messages::BybitWsFrame, parse_bybit_ws_frame},
+        websocket::{
+            handler::tests::create_test_handler, messages::BybitWsFrame, parse_bybit_ws_frame,
+        },
     };
 
     const BTC_OPTION_TICKER: &str = "tickers.BTC-26MAR27-45000-C-USDT";
@@ -3953,13 +3962,15 @@ pub(crate) mod tests {
             assert!(commands.poll_recv(&mut cx).is_pending());
         };
 
-        let replay = || {
+        let replay = || async {
             replay_public_subscriptions(
                 &subscriptions,
                 &client.subscription_guard,
                 &client.replay_guard,
                 &sender,
+                &mut create_test_handler(),
             )
+            .await;
         };
 
         update(true);
@@ -3975,6 +3986,175 @@ pub(crate) mod tests {
         drop(guard);
         replay.await;
         assert!(commands.is_empty());
+    }
+
+    #[rstest]
+    #[case::brief_loss(false)]
+    #[case::extended_loss(true)]
+    #[tokio::test]
+    async fn test_public_replay_replaces_buffered_and_queued_commands(
+        #[case] extended: bool,
+        #[values(true, false)] retire: bool,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (message_handler, raw_rx) = channel_epoch_message_handler();
+        let address = listener.local_addr().unwrap();
+        let config = WebSocketConfig::builder()
+            .url(format!("ws://{address}"))
+            .connect_timeout_ms(5_000)
+            .reconnect_delay_initial_ms(10)
+            .build()
+            .unwrap();
+        let connect = WebSocketClient::epoch_builder()
+            .config(config)
+            .epoch_handler(message_handler)
+            .connect();
+        let (transport, _first) = tokio::join!(connect, accept_option_socket(&listener));
+        let transport = transport.unwrap();
+        let reconnect = transport.reconnect_handle();
+
+        let ws_client = BybitWebSocketClient::new_public(None, 20);
+        let (commands, sender, subscriptions) = book_command_channel(&ws_client).await;
+        let sender = sender.read().await.clone();
+
+        let mut handler = BybitWsFeedHandler::new(
+            CancellationToken::new(),
+            commands,
+            raw_rx,
+            tokio::sync::mpsc::unbounded_channel().0,
+            ws_client.auth_tracker.clone(),
+            AUTH_WAIT_TIMEOUT,
+            subscriptions.clone(),
+            false,
+            None,
+            Arc::clone(ws_client.order_instruments()),
+            ws_client.rate_limiter.clone(),
+            Arc::clone(&ws_client.recv_window_ms),
+        );
+
+        sender.send(HandlerCommand::SetClient(transport)).unwrap();
+
+        let btc = InstrumentId::from("BTCUSDT-LINEAR.BYBIT");
+        let eth = InstrumentId::from("ETHUSDT-LINEAR.BYBIT");
+        let bar = BarType::from("BTCUSDT-LINEAR.BYBIT-1-MINUTE-LAST-EXTERNAL");
+        let interval = BybitKlineInterval::Minute1;
+        ws_client
+            .queue_trade_subscription(btc, true, |_| ())
+            .unwrap();
+        ws_client
+            .queue_bar_subscription(bar, interval, true)
+            .unwrap();
+        ws_client
+            .queue_bar_subscription(bar, interval, true)
+            .unwrap();
+
+        // Poll the handler through enqueue, then request reconnect before the writer runs
+        let mut next = Box::pin(handler.next());
+        assert!(futures_util::poll!(&mut next).is_pending());
+        assert_eq!(
+            reconnect.request_reconnect(),
+            ReconnectRequestOutcome::Accepted
+        );
+
+        if retire {
+            ws_client
+                .queue_trade_subscription(btc, false, |_| ())
+                .unwrap();
+        }
+
+        ws_client
+            .queue_bar_subscription(bar, interval, false)
+            .unwrap();
+        ws_client.subscribe_ticker(btc).await.unwrap();
+        assert!(futures_util::poll!(&mut next).is_pending());
+
+        if extended {
+            let fail_attempt = async {
+                let mut attempt = tokio::time::timeout(Duration::from_secs(10), async {
+                    let (mut attempt, _) = listener.accept().await.unwrap();
+                    let mut request = [0; 4];
+                    attempt.read_exact(&mut request).await.unwrap();
+                    assert_eq!(&request, b"GET ");
+                    attempt
+                })
+                .await
+                .unwrap();
+
+                // Withhold the upgrade past the retry budget and observe the peer close
+                tokio::time::pause();
+                with_clock_hold("failed reconnect handshake", async {
+                    tokio::time::advance(Duration::from_secs(125)).await;
+                    attempt.read_to_end(&mut Vec::new()).await.unwrap();
+                })
+                .await;
+
+                tokio::time::resume();
+            };
+
+            tokio::select! {
+                biased;
+                event = &mut next => panic!("Unexpected message: {event:?}"),
+                () = fail_attempt => {}
+            }
+        }
+
+        let mut replacement = accept_option_socket(&listener).await;
+        let event = tokio::time::timeout(Duration::from_secs(5), next)
+            .await
+            .unwrap();
+        assert!(matches!(event, Some(BybitWsMessage::Reconnected)));
+
+        // These commands are still queued when the reconnect branch snapshots intent
+        ws_client
+            .queue_trade_subscription(eth, true, |_| ())
+            .unwrap();
+        ws_client.subscribe_ticker(eth).await.unwrap();
+        ws_client.unsubscribe_ticker(eth).await.unwrap();
+        replay_public_subscriptions(
+            &subscriptions,
+            &ws_client.subscription_guard,
+            &ws_client.replay_guard,
+            &sender,
+            &mut handler,
+        )
+        .await;
+        assert!(subscriptions.pending_unsubscribe_topics().is_empty());
+        assert_eq!(subscriptions.get_reference_count("kline.1.BTCUSDT"), 1);
+
+        ws_client
+            .queue_trade_subscription(eth, false, |_| ())
+            .unwrap();
+        ws_client.subscribe_ticker(eth).await.unwrap();
+
+        let receive = async {
+            let mut expected = vec![
+                ("subscribe", "kline.1.BTCUSDT"),
+                ("subscribe", "publicTrade.ETHUSDT"),
+                ("subscribe", "tickers.BTCUSDT"),
+                ("unsubscribe", "publicTrade.ETHUSDT"),
+                ("subscribe", "tickers.ETHUSDT"),
+            ];
+
+            if !retire {
+                expected.insert(1, ("subscribe", "publicTrade.BTCUSDT"));
+            }
+
+            for (op, topic) in expected {
+                let frame = replacement.next().await.unwrap().unwrap();
+                let request: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                assert_eq!(request, json!({"op": op, "args": [topic], "req_id": topic}));
+            }
+        };
+
+        tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(5), receive) => result.unwrap(),
+            event = handler.next() => panic!("Unexpected message: {event:?}"),
+        }
+        sender.send(HandlerCommand::Disconnect).unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(5), handler.next())
+            .await
+            .unwrap();
+        assert!(event.is_none());
     }
 
     #[tokio::test]
@@ -4000,11 +4180,13 @@ pub(crate) mod tests {
         let guard = ws_client.subscription_guard.lock().await;
         cancel.cancel();
         let mut unsubscribe = std::pin::pin!(ws_client.unsubscribe_book(instrument_id, &quote));
+        let mut handler = create_test_handler();
         let mut replay = std::pin::pin!(replay_public_subscriptions(
             &subscriptions,
             &ws_client.subscription_guard,
             &ws_client.replay_guard,
             &sender,
+            &mut handler,
         ));
         assert!(futures_util::poll!(&mut unsubscribe).is_pending());
         assert!(futures_util::poll!(&mut replay).is_pending());
@@ -4093,6 +4275,7 @@ pub(crate) mod tests {
             &client.subscription_guard,
             &client.replay_guard,
             &sender,
+            &mut create_test_handler(),
         )
         .await;
 
