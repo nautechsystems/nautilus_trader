@@ -3098,28 +3098,8 @@ async fn test_unsupported_submit_sizing_denies_before_sending(
         let valid_id = ClientOrderId::from("valid-sizing");
         let valid = order(valid_id, false, None);
 
-        let order_list = OrderList::new(
-            OrderListId::from("sizing-list"),
-            instrument_id,
-            test_strategy_id(),
-            vec![valid_id, invalid_id],
-            UnixNanos::default(),
-        );
-
         client
-            .submit_order_list(SubmitOrderList::new(
-                test_trader_id(),
-                Some(*DERIBIT_CLIENT_ID),
-                test_strategy_id(),
-                order_list,
-                vec![valid.init_event().clone(), invalid.init_event().clone()],
-                None,
-                None,
-                None,
-                UUID4::new(),
-                UnixNanos::default(),
-                None,
-            ))
+            .submit_order_list(submit_order_list_command("sizing-list", &[valid, invalid]))
             .unwrap();
         expected.push((valid_id, Ustr::from("ORDER_LIST_DENIED: sizing-list")));
     } else {
@@ -3187,31 +3167,8 @@ async fn test_submit_order_list_sends_all_valid_orders() {
         sell,
     ];
 
-    let order_list = OrderList::new(
-        OrderListId::from("list-submit"),
-        test_instrument_id(),
-        test_strategy_id(),
-        orders.iter().map(Order::client_order_id).collect(),
-        UnixNanos::default(),
-    );
-
     client
-        .submit_order_list(SubmitOrderList::new(
-            test_trader_id(),
-            Some(*DERIBIT_CLIENT_ID),
-            test_strategy_id(),
-            order_list,
-            orders
-                .iter()
-                .map(|order| order.init_event().clone())
-                .collect(),
-            None,
-            None,
-            None,
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-        ))
+        .submit_order_list(submit_order_list_command("list-submit", &orders))
         .unwrap();
 
     let mut submitted = Vec::new();
@@ -3257,45 +3214,143 @@ async fn test_submit_order_list_sends_all_valid_orders() {
 }
 
 #[rstest]
-#[case(OrderType::Market, "market")]
-#[case(OrderType::StopMarket, "stop_market")]
-#[case(OrderType::MarketIfTouched, "take_market")]
+#[case(OrderType::Market, TimeInForce::Gtc, "market", None)]
+#[case(OrderType::StopMarket, TimeInForce::Gtc, "stop_market", None)]
+#[case(OrderType::MarketIfTouched, TimeInForce::Gtc, "take_market", None)]
+#[case(
+    OrderType::StopMarket,
+    TimeInForce::Gtd,
+    "stop_market",
+    Some("good_til_day")
+)]
+#[case(
+    OrderType::MarketIfTouched,
+    TimeInForce::Gtd,
+    "take_market",
+    Some("good_til_day")
+)]
 #[tokio::test]
-async fn test_market_style_submit_omits_time_in_force(
+async fn test_market_style_submit_time_in_force(
     #[case] order_type: OrderType,
+    #[case] tif: TimeInForce,
     #[case] deribit_order_type: &str,
+    #[case] expected_tif: Option<&str>,
+    #[values(false, true)] batch: bool,
 ) {
     let (addr, state) = start_test_server().await.unwrap();
-    let request_count = state.command_request_count.clone();
-    let command_requests = state.command_requests.clone();
     let (mut client, _rx, cache) = create_test_execution_client(addr);
     add_test_account_to_cache(&cache, AccountId::from("DERIBIT-001"));
     client.connect().await.unwrap();
 
-    let client_order_id = ClientOrderId::new("market-submit-tif-test-001");
-    let order_any = add_order_to_cache(&cache, client_order_id, order_type, TimeInForce::Ioc);
+    let buy_id = ClientOrderId::from("market-style-buy");
+    let sell_id = ClientOrderId::from("market-style-sell");
 
-    client
-        .submit_order(submit_order_command(&order_any))
-        .unwrap();
+    let orders = [
+        add_order_to_cache(&cache, buy_id, order_type, OrderSide::Buy, tif),
+        add_order_to_cache(&cache, sell_id, order_type, OrderSide::Sell, tif),
+    ];
 
-    wait_for_command_requests(&request_count, 1).await;
+    if batch {
+        client
+            .submit_order_list(submit_order_list_command("market-style-list", &orders))
+            .unwrap();
+    } else {
+        for order in &orders {
+            client.submit_order(submit_order_command(order)).unwrap();
+        }
+    }
 
-    let requests = command_requests.lock().await;
-    let params = find_command_request_params(&requests, client_order_id);
+    wait_for_command_requests(&state.command_request_count, 2).await;
+    let requests = state.command_requests.lock().await;
 
-    assert_eq!(
-        params.get("type").and_then(Value::as_str),
-        Some(deribit_order_type)
-    );
-    assert_eq!(params.get("amount").and_then(Value::as_f64), Some(1.0));
-    assert!(params.get("contracts").is_none());
-    assert!(
-        params.get("time_in_force").is_none(),
-        "market-style order params should omit time_in_force, was {params:?}"
-    );
+    assert_eq!(requests.len(), 2);
 
+    for (client_order_id, method) in [(buy_id, "private/buy"), (sell_id, "private/sell")] {
+        let request = find_command_request(&requests, client_order_id);
+        let params = &request["params"];
+
+        assert_eq!(request["method"].as_str(), Some(method));
+        assert_eq!(params["type"].as_str(), Some(deribit_order_type));
+        assert_eq!(params["amount"].as_f64(), Some(1.0));
+        assert!(params.get("contracts").is_none());
+        assert_eq!(
+            params.get("time_in_force").cloned(),
+            expected_tif.map(Value::from)
+        );
+    }
+
+    drop(requests);
     client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_market_style_unsupported_time_in_force_denies_before_sending(
+    #[values(OrderType::Market, OrderType::StopMarket, OrderType::MarketIfTouched)]
+    order_type: OrderType,
+    #[values(
+        TimeInForce::Ioc,
+        TimeInForce::Fok,
+        TimeInForce::Day,
+        TimeInForce::AtTheOpen,
+        TimeInForce::AtTheClose
+    )]
+    tif: TimeInForce,
+    #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
+    #[values(false, true)] batch: bool,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("DERIBIT-001"));
+    client.connect().await.unwrap();
+
+    while rx.try_recv().is_ok() {}
+
+    let denied_id = ClientOrderId::from("unsupported-tif");
+    let denied = add_order_to_cache(&cache, denied_id, order_type, side, tif);
+    let mut expected = Vec::new();
+
+    if batch {
+        let valid_id = ClientOrderId::from("supported-tif");
+        let valid = add_limit_order_to_cache(&cache, valid_id, TimeInForce::Gtc);
+
+        client
+            .submit_order_list(submit_order_list_command("tif-list", &[valid, denied]))
+            .unwrap();
+        expected.push((valid_id, "ORDER_LIST_DENIED: tif-list".to_string()));
+    } else {
+        client.submit_order(submit_order_command(&denied)).unwrap();
+    }
+
+    expected.push((denied_id, format!("UNSUPPORTED_TIME_IN_FORCE: {tif}")));
+
+    let events = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|event| match event {
+            ExecutionEvent::Order(OrderEventAny::Denied(denied)) => {
+                Some((denied.client_order_id, denied.reason.to_string()))
+            }
+            ExecutionEvent::Order(event) => panic!("Expected only denials, was {event:?}"),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+
+    // The later request proves the server had the chance to receive an earlier one
+    let control_id = ClientOrderId::from("control");
+    let control = add_limit_order_to_cache(&cache, control_id, TimeInForce::Gtc);
+    client.submit_order(submit_order_command(&control)).unwrap();
+    wait_for_command_requests(&state.command_request_count, 1).await;
+    client.disconnect().await.unwrap();
+
+    let labels = state
+        .command_requests
+        .lock()
+        .await
+        .iter()
+        .map(|request| request["params"]["label"].clone())
+        .collect::<Vec<_>>();
+
+    assert_eq!(events, expected);
+    assert_eq!(labels, [Value::from("control")]);
 }
 
 #[rstest]
@@ -3309,7 +3364,13 @@ async fn test_limit_submit_sends_time_in_force() {
     client.connect().await.unwrap();
 
     let client_order_id = ClientOrderId::new("limit-submit-tif-test-001");
-    let order_any = add_order_to_cache(&cache, client_order_id, OrderType::Limit, TimeInForce::Fok);
+    let order_any = add_order_to_cache(
+        &cache,
+        client_order_id,
+        OrderType::Limit,
+        OrderSide::Buy,
+        TimeInForce::Fok,
+    );
 
     client
         .submit_order(submit_order_command(&order_any))
@@ -4034,13 +4095,20 @@ fn add_limit_order_to_cache(
     client_order_id: ClientOrderId,
     time_in_force: TimeInForce,
 ) -> OrderAny {
-    add_order_to_cache(cache, client_order_id, OrderType::Limit, time_in_force)
+    add_order_to_cache(
+        cache,
+        client_order_id,
+        OrderType::Limit,
+        OrderSide::Buy,
+        time_in_force,
+    )
 }
 
 fn add_order_to_cache(
     cache: &Rc<RefCell<Cache>>,
     client_order_id: ClientOrderId,
     order_type: OrderType,
+    order_side: OrderSide,
     time_in_force: TimeInForce,
 ) -> OrderAny {
     let mut builder = OrderTestBuilder::new(order_type);
@@ -4049,9 +4117,13 @@ fn add_order_to_cache(
         .strategy_id(test_strategy_id())
         .instrument_id(test_instrument_id())
         .client_order_id(client_order_id)
-        .side(OrderSide::Buy)
+        .side(order_side)
         .quantity(Quantity::from("1"))
         .time_in_force(time_in_force);
+
+    if time_in_force == TimeInForce::Gtd {
+        builder.expire_time(UnixNanos::from(1_800_000_000_000_000_000));
+    }
 
     match order_type {
         OrderType::Limit => {
@@ -4164,6 +4236,33 @@ fn submit_order_command(order: &OrderAny) -> SubmitOrder {
         order.instrument_id(),
         order.client_order_id(),
         order.init_event().clone(),
+        None,
+        None,
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+    )
+}
+
+fn submit_order_list_command(order_list_id: &str, orders: &[OrderAny]) -> SubmitOrderList {
+    let order_list = OrderList::new(
+        OrderListId::from(order_list_id),
+        orders[0].instrument_id(),
+        test_strategy_id(),
+        orders.iter().map(Order::client_order_id).collect(),
+        UnixNanos::default(),
+    );
+
+    SubmitOrderList::new(
+        test_trader_id(),
+        Some(*DERIBIT_CLIENT_ID),
+        test_strategy_id(),
+        order_list,
+        orders
+            .iter()
+            .map(|order| order.init_event().clone())
+            .collect(),
         None,
         None,
         None,
