@@ -685,7 +685,7 @@ fn emit_recovered_reports(
             } else if let Some(order) = snapshot.tracked.get(&client_order_id)
                 && let Some(update) = state.current_order_update(&client_order_id)
                 && order.update != Some(update)
-                && update.quantity >= report.filled_qty
+                && update.quantity > report.filled_qty
             {
                 // Keep an amendment confirmed after the snapshot, the report may predate it
                 report.quantity = update.quantity;
@@ -2215,6 +2215,49 @@ mod tests {
         assert_eq!(order.price(), Some(Price::from("2100.00")));
         assert_eq!(order.filled_qty(), Quantity::from("6.000"));
         assert_eq!(order.status(), OrderStatus::Filled);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_recovery_keeps_venue_quantity_over_older_amendment(
+        #[values(false, true)] use_trade_lite: bool,
+    ) {
+        // The old stream reduces the order from 10 to 5, then the venue raises it back to 10
+        let mut amendment = stream_update("O-1", "AMENDMENT", "NEW", 0, ("0", "0"));
+        amendment["o"]["q"] = json!("5");
+        let stream = vec![
+            stream_update("O-1", "AMENDMENT", "NEW", 0, ("0", "0")),
+            stream_trade_lite("O-1", 1, "5"),
+            stream_update("O-1", "TRADE", "PARTIALLY_FILLED", 1, ("5", "5")),
+            stream_trade_lite("O-1", 2, "5"),
+            stream_update("O-1", "TRADE", "FILLED", 2, ("5", "10")),
+        ];
+        let stream_len = stream.len();
+        let open = json!([venue_order("O-1", "NEW", "0", 1_000)]);
+        let (venue, mut ctx, mut events, server) = start_gap_venue(GapVenue {
+            open_at_connect: open.clone(),
+            open,
+            open_after_drain: Some(json!([venue_order("O-1", "PARTIALLY_FILLED", "5", 4_000)])),
+            stream,
+            ..Default::default()
+        })
+        .await;
+        Arc::get_mut(&mut ctx.dispatch_ctx).unwrap().use_trade_lite = use_trade_lite;
+        track_order(&ctx, ClientOrderId::from("O-1"), OrderType::Limit);
+        spawn_old_stream(&ctx, venue, vec![amendment]).await;
+
+        let events = recover_and_drain(&ctx, &mut events, stream_len).await;
+        server.abort();
+
+        let cache = apply_to_engine("O-1", Some(OrderType::Limit), &events);
+        let cache = cache.borrow();
+        let order = cache.order(&ClientOrderId::from("O-1")).unwrap();
+        assert_eq!(order.status(), OrderStatus::Filled);
+        assert_eq!(order.quantity(), Quantity::from("10.000"));
+        assert_eq!(order.filled_qty(), Quantity::from("10.000"));
+        let positions = cache.positions(None, None, None, None, None);
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].quantity, Quantity::from("10.000"));
     }
 
     #[rstest]
