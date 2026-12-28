@@ -910,45 +910,94 @@ refresh, which polls at the interval set by `update_instruments_interval_mins`.
 
 ## Data subscriptions
 
-Mark prices, index prices, and funding rates apply to both standard and HIP-3 perpetuals.
+The **Snapshot** column covers one-time requests to the data client.
 
 | Data type         | Sub. | Snapshot | Hist. | Nautilus type                 | Notes                                            |
 | ----------------- | ---- | -------- | ----- | ----------------------------- | ------------------------------------------------ |
-| Trade ticks       | ✓    | -        | ✓     | `TradeTick`                   | WebSocket trades; `recentTrades`.                |
+| Order book deltas | ✓    | -        | -     | `OrderBookDeltas`             | L2 MBP updates from the configured feed.         |
+| Order book depth  | ✓    | -        | -     | `OrderBookDepth`              | Up to 10 price levels per side.                  |
+| Order book (REST) | -    | ✓        | -     | `OrderBook`                   | `l2Book`. Periodic snapshots use the cache.      |
+| Quote ticks       | ✓    | -        | -     | `QuoteTick`                   | Two-sided `bbo` updates on blocks with a change. |
+| Trade ticks       | ✓    | -        | ✓     | `TradeTick`                   | WebSocket `trades` and REST `recentTrades`.      |
 | Public trades     | ✓    | -        | ✓     | `HyperliquidPublicTrade`      | Opt-in custom data with counterparties and hash. |
-| Quote ticks       | ✓    | -        | -     | `QuoteTick`                   | Best bid/offer.                                  |
-| Order book deltas | ✓    | ✓        | -     | `OrderBookDelta`              | L2 snapshots.                                    |
-| Order book depth  | ✓    | -        | -     | `OrderBookDepth`              | Top-10 L2 snapshots.                             |
 | Bars              | ✓    | -        | ✓     | `Bar`                         | Supported intervals below.                       |
-| Mark prices       | ✓    | -        | -     | `MarkPriceUpdate`             | Perpetual mark price ticks.                      |
-| Index prices      | ✓    | -        | -     | `IndexPriceUpdate`            | Underlying reference prices.                     |
-| Funding rates     | ✓    | -        | ✓     | `FundingRateUpdate`           | `fundingHistory` endpoint.                       |
-| Instrument status | ✓    | ✓        | -     | `InstrumentStatus`            | Polled with the instrument refresh.              |
-| Open interest     | ✓    | -        | -     | `HyperliquidOpenInterest`     | Custom data from `activeAssetCtx`.               |
+| Mark prices       | ✓    | -        | -     | `MarkPriceUpdate`             | Spot and perpetuals.                             |
+| Index prices      | ✓    | -        | -     | `IndexPriceUpdate`            | Perpetual oracle prices.                         |
+| Funding rates     | ✓    | -        | ✓     | `FundingRateUpdate`           | Perpetuals only.                                 |
+| Open interest     | ✓    | -        | -     | `HyperliquidOpenInterest`     | Custom data for perpetuals.                      |
+| Instrument status | ✓    | -        | -     | `InstrumentStatus`            | Cached status, then changes on refresh.          |
 | All mids          | ✓    | -        | -     | `HyperliquidAllMids`          | Custom data from `allMids`.                      |
 | All dex contexts  | ✓    | -        | -     | `HyperliquidAllDexsAssetCtxs` | Custom data from `allDexsAssetCtxs`.             |
 | TWAP history      | ✓    | -        | -     | `HyperliquidTwapHistory`      | Opt-in custom data from `userTwapHistory`.       |
 | TWAP slice fills  | ✓    | -        | -     | `HyperliquidTwapSliceFill`    | Opt-in custom data from `userTwapSliceFills`.    |
 
-Historical quotes are unsupported.
+The [WebSocket `activeAssetCtx` subscription][hyperliquid-websocket-subscriptions] supplies `markPx` for spot,
+standard perpetuals, and HIP-3 perpetuals. Only perpetual contexts supply `oraclePx`, `funding`, and
+`openInterest`. The adapter publishes the first value for each subscribed field and subsequent changes.
+These messages carry no venue timestamp, so the adapter sets both `ts_event` and `ts_init` to its local processing time.
 
-Trade, bar, and funding rate history requests apply inclusive time bounds before the row limit.
+Live quotes, trades, and default `l2Book` updates use venue time for `ts_event` and local processing time
+for `ts_init`. Live external bars use the candle open for `ts_event` and local publication time for `ts_init`.
+
+### Order book snapshots
+
+For a **one-time snapshot**, `request_book_snapshot` returns a request ID. On success, your strategy receives
+an L2 market-by-price (`L2_MBP`) `OrderBook` in `on_book`. The adapter fetches up to 20 levels per side from
+[REST `l2Book`](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#l2-book-snapshot).
+It applies `depth` locally, so `depth=5` keeps up to five bids and five asks. Each applied level uses venue time.
+The response uses the adapter clock for `ts_init`.
+
+For **periodic snapshots**, `subscribe_book_at_interval` delivers the data engine's cached `OrderBook` to
+`on_book`. Live deltas update the cache. Before the first delta arrives, you can receive a book from an
+earlier REST request. The configured [book feed](#order-books) and [precision controls](#order-book-precision-controls)
+apply only to live subscriptions.
+
+### Historical requests
+
+The adapter does not support historical quotes or order books. Trade, bar, and funding rate requests
+apply inclusive time bounds before the row limit.
 The adapter rejects a supplied bound outside the range of unsigned 64-bit UNIX nanoseconds before
 querying Hyperliquid. When a funding rate request supplies both bounds, `start` must precede `end`.
 
-For completed historical bars, the bounds apply to the exact close (`ts_init`), one millisecond
-after Hyperliquid's inclusive candle end. The bar's `ts_event` labels the open.
+With a positive `limit`, the client selects up to that many matching rows. It returns trades and funding
+rates in ascending time order and preserves the venue's response order for bars.
+
+| Request       | With `start`      | Without `start` | Time used for bounds |
+| ------------- | ----------------- | --------------- | -------------------- |
+| Trades        | Newest matches.   | Newest matches. | Trade time.          |
+| Bars          | First matches.    | First matches.  | Exact close.         |
+| Funding rates | Earliest matches. | Newest matches. | Funding time.        |
+
+For historical trades and funding rates, `ts_event` and `ts_init` both use the venue time.
+For completed historical bars, `ts_event` labels the open and `ts_init` is the exact close, one millisecond
+after Hyperliquid's inclusive candle end. The response itself uses the adapter clock for `ts_init`.
+
+### Historical bar requests
+
+The client makes one [`candleSnapshot`](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#candle-snapshot)
+request and excludes unfinished bars. Hyperliquid retains the latest 5,000 candles per interval.
+Without `start`, the client looks back 1,000 intervals from `end` or the current time, regardless of `limit`.
+It counts each month as 30 days for this calculation and stops at the UNIX epoch.
+
+### Historical funding rate requests
+
+For [`fundingHistory`](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint/perpetuals#retrieve-historical-funding-rates),
+the data client pages forward in batches of up to 500 rows. It uses the current time if `end` is absent
+or in the future. The strategy method `request_funding_rates` rejects a future `start` or `end` before
+the request reaches the data client. In Python, `limit=0` has the same effect as omitting `limit`.
+
+- **With `start`**, the client requests the full range unless it reaches `limit` first.
+- **Without `start`**, it looks back `limit + 1` hours from the effective end time and keeps the newest
+  `limit` rows. If you omit `limit` too, it looks back 169 hours and keeps up to 168 rows.
 
 ### Historical trade requests
 
-The data client fetches the bounded, newest-first `recentTrades` snapshot for `RequestTrades` and for
-`RequestCustomData` with `HyperliquidPublicTrade`.
+The data client fetches one bounded, newest-first `recentTrades` snapshot for `RequestTrades` and for
+`RequestCustomData` with `HyperliquidPublicTrade`. Neither request can page back to older trades.
 
 - Both requests require the exact instrument ID in the data client's loaded instrument set.
-- The client returns matching trades in ascending event time. An optional `limit`
-  keeps up to that many of the most recent matches. If a request bound precedes the oldest trade in
-  a nonempty snapshot, the client logs a warning and returns the available subset, which can be empty.
-
+- If a request bound precedes the oldest trade in a nonempty snapshot, the client logs a warning
+  and returns the available subset, which can be empty.
 - **HTTP 200 with `[]`** completes either request successfully with an empty batch.
 - **HTTP 422** completes either accepted request with `DataEvent::RequestFailed`.
 
@@ -1105,8 +1154,15 @@ self.subscribe_data(
 ```
 
 Public trades share one venue `trades` subscription with `TradeTick` when both are requested.
-Each event includes its counterparty data and is independently Arrow-serializable, so catalog recording
-and queries need no join with a separate `users` event. See [historical trade requests](#historical-trade-requests)
+Both use the venue's `tid` as `trade_id`, which can recur across blocks. To identify a trade, use
+`(ts_event, instrument_id, trade_id)`.
+
+The WebSocket client suppresses replays of `HyperliquidPublicTrade` while the venue key
+`(time, coin, tid)` remains in its 10,000-entry cache. `TradeTick` bypasses this cache, so a replay
+can produce another tick.
+
+Each `HyperliquidPublicTrade` serializes independently to Arrow, so catalog recording and queries need
+no join to recover the buyer and seller. See [historical trade requests](#historical-trade-requests)
 for snapshot coverage and completion behavior.
 
 #### TWAP history and fills
@@ -1181,8 +1237,9 @@ self.subscribe_data(
 )
 ```
 
-Venue snapshot batches set `is_snapshot=True` on every row/fill from that
-batch so consumers can clear and rebuild local TWAP state.
+The adapter emits each history row or slice fill separately. Every row in a snapshot has
+`is_snapshot=True`. The adapter sends no batch boundary and emits nothing for an empty snapshot.
+Do not clear local state on each flagged row. That would discard earlier rows in the same snapshot.
 
 #### Custom data callbacks
 
