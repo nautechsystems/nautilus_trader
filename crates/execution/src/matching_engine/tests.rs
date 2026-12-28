@@ -72,7 +72,9 @@ use crate::{
     matching_engine::config::{OrderMatchingEngineConfig, OrderPriorityResetPolicy},
     models::{
         fee::{FeeModel, FeeModelAny, FeeModelHandle, MakerTakerFeeModel},
-        fill::{FillModel, FillModelHandle},
+        fill::{
+            BestPriceFillModel, FillModel, FillModelAny, FillModelHandle, OneTickSlippageFillModel,
+        },
     },
 };
 
@@ -7532,6 +7534,514 @@ fn test_quote_bar_close_restores_market_fill_and_clears_pair() {
     assert!(engine.fill_at_market);
     assert_eq!(engine.last_bar_bid, None);
     assert_eq!(engine.last_bar_ask, None);
+}
+
+// Bars whose executable side for `side` follows `ohlc`, warmed up with a flat bar at 100
+fn process_trigger_bar(
+    engine: &mut OrderMatchingEngine,
+    price_types: &[&str],
+    side: OrderSide,
+    ohlc: [&str; 4],
+    volume: &str,
+    ts: u64,
+) {
+    for price_type in price_types {
+        // Keep a spread of 1.00 on quote bars by shifting the side the order does not trade on
+        let shift = match (*price_type, side) {
+            ("BID", OrderSide::Buy) => dec!(-1),
+            ("ASK", OrderSide::Sell) => dec!(1),
+            _ => dec!(0),
+        };
+        let [open, high, low, close] =
+            ohlc.map(|px| Price::from_decimal_dp(Price::from(px).as_decimal() + shift, 2).unwrap());
+        engine.process_bar(&Bar::new(
+            BarType::from(format!("ETHUSDT-PERP.BINANCE-1-MINUTE-{price_type}-EXTERNAL").as_str()),
+            open,
+            high,
+            low,
+            close,
+            Quantity::from(volume),
+            ts.into(),
+            ts.into(),
+        ));
+    }
+}
+
+fn bar_trigger_engine(
+    price_types: &[&str],
+    side: OrderSide,
+    liquidity_consumption: bool,
+) -> (OrderMatchingEngine, Rc<RefCell<Vec<OrderEventAny>>>) {
+    let (mut engine, events) = custom_book_engine(BookType::L1_MBP, liquidity_consumption, false);
+    engine.book.reset();
+    engine.core.reset();
+    engine.config.bar_execution = true;
+    process_trigger_bar(&mut engine, price_types, side, ["100.00"; 4], "100.000", 2);
+    (engine, events)
+}
+
+fn bar_trigger_order(
+    order_type: OrderType,
+    side: OrderSide,
+    trigger: &str,
+    limit: &str,
+    quantity: &str,
+) -> OrderTestBuilder {
+    let mut builder = OrderTestBuilder::new(order_type);
+    builder
+        .instrument_id(crypto_perpetual_ethusdt().id())
+        .client_order_id(ClientOrderId::from("BAR-TRIGGER"))
+        .side(side)
+        .trigger_price(Price::from(trigger))
+        .price(Price::from(limit))
+        .quantity(Quantity::from(quantity))
+        .submit(true);
+    builder
+}
+
+fn accept_bar_trigger_order(engine: &mut OrderMatchingEngine, mut order: OrderAny) {
+    process_cached_order(engine, &mut order, AccountId::from("SIM-001"));
+    assert_eq!(
+        engine
+            .cache
+            .borrow()
+            .order(&order.client_order_id())
+            .unwrap()
+            .status(),
+        OrderStatus::Accepted
+    );
+}
+
+fn take_fills(events: &Rc<RefCell<Vec<OrderEventAny>>>) -> Vec<(Price, Quantity, LiquiditySide)> {
+    events
+        .borrow_mut()
+        .drain(..)
+        .filter_map(|event| match event {
+            OrderEventAny::Filled(fill) => Some((fill.last_px, fill.last_qty, fill.liquidity_side)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn bar_trigger_status(engine: &OrderMatchingEngine) -> OrderStatus {
+    engine
+        .cache
+        .borrow()
+        .order(&ClientOrderId::from("BAR-TRIGGER"))
+        .unwrap()
+        .status()
+}
+
+#[rstest]
+#[case::buy_touch(OrderType::LimitIfTouched, OrderSide::Buy, "95.00", "95.00", ["100.00", "101.00", "90.00", "95.00"])]
+#[case::sell_touch(OrderType::LimitIfTouched, OrderSide::Sell, "105.00", "105.00", ["100.00", "110.00", "99.00", "103.00"])]
+#[case::buy_stop_at_limit(OrderType::StopLimit, OrderSide::Buy, "105.00", "105.00", ["100.00", "110.00", "99.00", "108.00"])]
+#[case::buy_stop_leg_inside_limit(OrderType::StopLimit, OrderSide::Buy, "105.00", "115.00", ["100.00", "110.00", "99.00", "108.00"])]
+#[case::sell_stop_leg_inside_limit(OrderType::StopLimit, OrderSide::Sell, "95.00", "85.00", ["100.00", "101.00", "90.00", "92.00"])]
+#[case::sell_stop_leg_beyond_limit(OrderType::StopLimit, OrderSide::Sell, "95.00", "94.00", ["100.00", "101.00", "90.00", "92.00"])]
+fn test_bar_limit_style_trigger_fills_at_trigger_price(
+    #[case] order_type: OrderType,
+    #[case] side: OrderSide,
+    #[case] trigger: &str,
+    #[case] limit: &str,
+    #[case] ohlc: [&str; 4],
+    #[values(&["LAST"], &["BID", "ASK"])] price_types: &[&str],
+) {
+    let (mut engine, events) = bar_trigger_engine(price_types, side, false);
+    let order = bar_trigger_order(order_type, side, trigger, limit, "1.000").build();
+    accept_bar_trigger_order(&mut engine, order);
+
+    process_trigger_bar(&mut engine, price_types, side, ohlc, "100.000", 3);
+
+    assert_eq!(
+        take_fills(&events),
+        vec![(
+            Price::from(trigger),
+            Quantity::from("1.000"),
+            LiquiditySide::Taker
+        )]
+    );
+    assert_eq!(bar_trigger_status(&engine), OrderStatus::Filled);
+}
+
+// The high trails the sell trigger to 107 and the low crosses it, the low trails the buy trigger
+// to 93 and the close crosses it
+#[rstest]
+#[case::sell_on_low(OrderSide::Sell, "97.00", "96.00", ["100.00", "110.00", "90.00", "95.00"], "107.00")]
+#[case::buy_on_close(OrderSide::Buy, "103.00", "104.00", ["100.00", "101.00", "90.00", "99.00"], "93.00")]
+fn test_bar_trailing_stop_limit_fills_at_trailed_trigger_price(
+    #[case] side: OrderSide,
+    #[case] trigger: &str,
+    #[case] limit: &str,
+    #[case] ohlc: [&str; 4],
+    #[case] expected: &str,
+    #[values(&["LAST"], &["BID", "ASK"])] price_types: &[&str],
+) {
+    let (mut engine, events) = bar_trigger_engine(price_types, side, false);
+    let order = bar_trigger_order(OrderType::TrailingStopLimit, side, trigger, limit, "1.000")
+        .trailing_offset(dec!(3))
+        .limit_offset(dec!(4))
+        .trailing_offset_type(TrailingOffsetType::Price)
+        .build();
+    accept_bar_trigger_order(&mut engine, order);
+
+    process_trigger_bar(&mut engine, price_types, side, ohlc, "100.000", 3);
+
+    assert_eq!(
+        take_fills(&events),
+        vec![(
+            Price::from(expected),
+            Quantity::from("1.000"),
+            LiquiditySide::Taker
+        )]
+    );
+    assert_eq!(bar_trigger_status(&engine), OrderStatus::Filled);
+}
+
+#[rstest]
+#[case::buy_touch(OrderType::LimitIfTouched, OrderSide::Buy, "95.00", "95.00", ["90.00", "93.00", "89.00", "92.00"], Some("90.00"))]
+#[case::sell_touch(OrderType::LimitIfTouched, OrderSide::Sell, "105.00", "105.00", ["110.00", "112.00", "107.00", "108.00"], Some("110.00"))]
+#[case::buy_stop(OrderType::StopLimit, OrderSide::Buy, "105.00", "115.00", ["110.00", "112.00", "107.00", "108.00"], Some("110.00"))]
+#[case::sell_stop_beyond_limit(OrderType::StopLimit, OrderSide::Sell, "95.00", "94.00", ["90.00", "93.00", "89.00", "92.00"], None)]
+fn test_bar_gap_open_keeps_market_price_for_limit_style_trigger(
+    #[case] order_type: OrderType,
+    #[case] side: OrderSide,
+    #[case] trigger: &str,
+    #[case] limit: &str,
+    #[case] ohlc: [&str; 4],
+    #[case] expected: Option<&str>,
+    #[values(&["LAST"], &["BID", "ASK"])] price_types: &[&str],
+) {
+    let (mut engine, events) = bar_trigger_engine(price_types, side, false);
+    let order = bar_trigger_order(order_type, side, trigger, limit, "1.000").build();
+    accept_bar_trigger_order(&mut engine, order);
+
+    process_trigger_bar(&mut engine, price_types, side, ohlc, "100.000", 3);
+
+    let expected: Vec<_> = expected
+        .map(|px| {
+            (
+                Price::from(px),
+                Quantity::from("1.000"),
+                LiquiditySide::Taker,
+            )
+        })
+        .into_iter()
+        .collect();
+    let status = if expected.is_empty() {
+        OrderStatus::Triggered
+    } else {
+        OrderStatus::Filled
+    };
+    assert_eq!(take_fills(&events), expected);
+    assert_eq!(bar_trigger_status(&engine), status);
+}
+
+// The order triggers on the gap open and rests, so the next bar matches it at the price of its leg
+#[rstest]
+fn test_bar_order_resting_after_trigger_keeps_leg_price(
+    #[values(&["LAST"], &["BID", "ASK"])] price_types: &[&str],
+) {
+    let side = OrderSide::Sell;
+    let (mut engine, events) = bar_trigger_engine(price_types, side, false);
+    let order = bar_trigger_order(OrderType::StopLimit, side, "95.00", "94.00", "1.000").build();
+    accept_bar_trigger_order(&mut engine, order);
+    let gap = ["90.00", "93.00", "89.00", "92.00"];
+    process_trigger_bar(&mut engine, price_types, side, gap, "100.000", 3);
+    assert_eq!(take_fills(&events), vec![]);
+
+    let rally = ["92.00", "97.00", "91.00", "93.00"];
+    process_trigger_bar(&mut engine, price_types, side, rally, "100.000", 4);
+
+    assert_eq!(
+        take_fills(&events),
+        vec![(
+            Price::from("97.00"),
+            Quantity::from("1.000"),
+            LiquiditySide::Taker
+        )]
+    );
+}
+
+#[rstest]
+#[case::buy_stop(OrderType::StopLimit, OrderSide::Buy, "105.00", "103.00", ["100.00", "110.00", "104.00", "108.00"])]
+#[case::sell_stop(OrderType::StopLimit, OrderSide::Sell, "95.00", "97.00", ["100.00", "101.00", "90.00", "92.00"])]
+fn test_bar_trigger_outside_limit_rests(
+    #[case] order_type: OrderType,
+    #[case] side: OrderSide,
+    #[case] trigger: &str,
+    #[case] limit: &str,
+    #[case] mut ohlc: [&str; 4],
+    #[values(&["LAST"], &["BID", "ASK"])] price_types: &[&str],
+) {
+    let (mut engine, events) = bar_trigger_engine(price_types, side, false);
+    let order = bar_trigger_order(order_type, side, trigger, limit, "1.000").build();
+    accept_bar_trigger_order(&mut engine, order);
+
+    if side == OrderSide::Buy {
+        // The high triggers the order, and no later leg reaches its limit
+        ohlc[0] = "104.00";
+    }
+    process_trigger_bar(&mut engine, price_types, side, ohlc, "100.000", 3);
+
+    assert_eq!(take_fills(&events), vec![]);
+    assert_eq!(bar_trigger_status(&engine), OrderStatus::Triggered);
+}
+
+// Each leg has a size of 1, so 2 rest at the limit until the next bar trades above it
+#[rstest]
+fn test_bar_limit_style_trigger_partial_fill_rests_remainder_at_limit(
+    #[values(&["LAST"], &["BID", "ASK"])] price_types: &[&str],
+    #[values(false, true)] liquidity_consumption: bool,
+) {
+    let side = OrderSide::Sell;
+    let (mut engine, events) = bar_trigger_engine(price_types, side, liquidity_consumption);
+    let order = bar_trigger_order(OrderType::StopLimit, side, "95.00", "94.00", "3.000").build();
+    accept_bar_trigger_order(&mut engine, order);
+
+    let drop = ["100.00", "101.00", "90.00", "92.00"];
+    process_trigger_bar(&mut engine, price_types, side, drop, "4.000", 3);
+
+    let one = Quantity::from("1.000");
+    assert_eq!(
+        take_fills(&events),
+        vec![(Price::from("95.00"), one, LiquiditySide::Taker)]
+    );
+    assert_eq!(bar_trigger_status(&engine), OrderStatus::PartiallyFilled);
+    let resting = engine
+        .core
+        .get_order(ClientOrderId::from("BAR-TRIGGER"))
+        .unwrap();
+    assert_eq!(resting.limit_price, Some(Price::from("94.00")));
+
+    let below_limit = ["92.00", "93.00", "91.00", "93.00"];
+    process_trigger_bar(&mut engine, price_types, side, below_limit, "4.000", 4);
+    assert_eq!(take_fills(&events), vec![]);
+
+    let touch_limit = ["93.00", "94.00", "91.00", "92.00"];
+    process_trigger_bar(&mut engine, price_types, side, touch_limit, "4.000", 5);
+    assert_eq!(
+        take_fills(&events),
+        vec![(Price::from("94.00"), one, LiquiditySide::Taker)]
+    );
+}
+
+#[rstest]
+#[case::ioc(TimeInForce::Ioc, 1)]
+#[case::fok(TimeInForce::Fok, 0)]
+fn test_bar_limit_style_trigger_cancels_immediate_remainder(
+    #[case] time_in_force: TimeInForce,
+    #[case] fills: usize,
+) {
+    let side = OrderSide::Sell;
+    let (mut engine, events) = bar_trigger_engine(&["LAST"], side, false);
+    let order = bar_trigger_order(OrderType::StopLimit, side, "95.00", "94.00", "3.000")
+        .time_in_force(time_in_force)
+        .build();
+    accept_bar_trigger_order(&mut engine, order);
+
+    let drop = ["100.00", "101.00", "90.00", "92.00"];
+    process_trigger_bar(&mut engine, &["LAST"], side, drop, "4.000", 3);
+
+    let fill = (
+        Price::from("95.00"),
+        Quantity::from("1.000"),
+        LiquiditySide::Taker,
+    );
+    assert_eq!(take_fills(&events), vec![fill; fills]);
+    assert_eq!(bar_trigger_status(&engine), OrderStatus::Canceled);
+}
+
+#[rstest]
+fn test_bar_limit_style_triggers_share_consumed_leg_size() {
+    let side = OrderSide::Buy;
+    let (mut engine, events) = bar_trigger_engine(&["LAST"], side, true);
+    for id in ["FIRST", "SECOND"] {
+        let order = bar_trigger_order(OrderType::LimitIfTouched, side, "95.00", "95.00", "0.750")
+            .client_order_id(ClientOrderId::from(id))
+            .build();
+        accept_bar_trigger_order(&mut engine, order);
+    }
+
+    let drop = ["100.00", "101.00", "90.00", "98.00"];
+    process_trigger_bar(&mut engine, &["LAST"], side, drop, "4.000", 3);
+
+    let trigger = Price::from("95.00");
+    assert_eq!(
+        take_fills(&events),
+        vec![
+            (trigger, Quantity::from("0.750"), LiquiditySide::Taker),
+            (trigger, Quantity::from("0.250"), LiquiditySide::Taker),
+        ]
+    );
+}
+
+#[rstest]
+#[case::touch_would_take(
+    OrderType::LimitIfTouched,
+    OrderSide::Buy,
+    "95.00",
+    "95.00",
+    OrderStatus::Rejected
+)]
+#[case::stop_beyond_limit_rests(
+    OrderType::StopLimit,
+    OrderSide::Sell,
+    "95.00",
+    "94.00",
+    OrderStatus::Triggered
+)]
+fn test_bar_post_only_limit_style_trigger_never_takes(
+    #[case] order_type: OrderType,
+    #[case] side: OrderSide,
+    #[case] trigger: &str,
+    #[case] limit: &str,
+    #[case] expected: OrderStatus,
+) {
+    let (mut engine, events) = bar_trigger_engine(&["LAST"], side, false);
+    let order = bar_trigger_order(order_type, side, trigger, limit, "1.000")
+        .post_only(true)
+        .build();
+    accept_bar_trigger_order(&mut engine, order);
+    // The engine applies the post-only rejection to the cache itself
+    let saved_events = events.clone();
+    let cache = engine.cache.clone();
+    engine.set_event_handler(Rc::new(move |event| {
+        if matches!(event, OrderEventAny::Triggered(_)) {
+            cache.borrow_mut().update_order(&event).unwrap();
+        }
+        saved_events.borrow_mut().push(event);
+    }));
+
+    let drop = ["100.00", "101.00", "90.00", "92.00"];
+    process_trigger_bar(&mut engine, &["LAST"], side, drop, "100.000", 3);
+
+    assert_eq!(take_fills(&events), vec![]);
+    assert_eq!(bar_trigger_status(&engine), expected);
+}
+
+#[rstest]
+#[case::one_tick_slippage(
+    FillModelAny::OneTickSlippage(OneTickSlippageFillModel::default()),
+    Some("90.01")
+)]
+#[case::best_price(FillModelAny::BestPrice(BestPriceFillModel::default()), Some("90.00"))]
+fn test_bar_limit_style_trigger_keeps_fill_model_book(
+    #[case] fill_model: FillModelAny,
+    #[case] touch_fill: Option<&str>,
+) {
+    let drop = ["100.00", "101.00", "90.00", "92.00"];
+
+    for (order_type, side, limit, expected) in [
+        (
+            OrderType::LimitIfTouched,
+            OrderSide::Buy,
+            "95.00",
+            touch_fill,
+        ),
+        (OrderType::StopLimit, OrderSide::Sell, "94.00", None),
+    ] {
+        let (mut engine, events) = bar_trigger_engine(&["LAST"], side, false);
+        engine.set_fill_model(fill_model.clone().into());
+        let order = bar_trigger_order(order_type, side, "95.00", limit, "1.000").build();
+        accept_bar_trigger_order(&mut engine, order);
+
+        process_trigger_bar(&mut engine, &["LAST"], side, drop, "100.000", 3);
+
+        let prices: Vec<_> = take_fills(&events).into_iter().map(|fill| fill.0).collect();
+        let expected: Vec<_> = expected.map(Price::from).into_iter().collect();
+        assert_eq!(prices, expected);
+    }
+}
+
+// The model's bid of 1499.00 would fill the order, but the leg ends beyond its limit
+#[rstest]
+fn test_bar_limit_style_trigger_beyond_limit_rests_with_custom_fill_book() {
+    let side = OrderSide::Sell;
+    let (mut engine, events) = bar_trigger_engine(&["LAST"], side, false);
+    set_custom_fill_book(&mut engine, "10.000", false);
+    let order = bar_trigger_order(OrderType::StopLimit, side, "95.00", "94.00", "1.000").build();
+    accept_bar_trigger_order(&mut engine, order);
+
+    let drop = ["100.00", "101.00", "90.00", "92.00"];
+    process_trigger_bar(&mut engine, &["LAST"], side, drop, "100.000", 3);
+
+    assert_eq!(take_fills(&events), vec![]);
+    assert_eq!(bar_trigger_status(&engine), OrderStatus::Triggered);
+}
+
+// Bars only drive an L1 book, so hold the bar leg state while the depth book moves
+#[rstest]
+#[case::l2_book(BookType::L2_MBP, TriggerType::Default)]
+#[case::l3_book(BookType::L3_MBO, TriggerType::Default)]
+#[case::mark_trigger(BookType::L1_MBP, TriggerType::MarkPrice)]
+fn test_limit_style_trigger_keeps_book_price_outside_bar_rule(
+    #[case] book_type: BookType,
+    #[case] trigger_type: TriggerType,
+) {
+    let (mut engine, events) = custom_book_engine(book_type, false, false);
+    let side = OrderSide::Buy;
+    let order = bar_trigger_order(OrderType::StopLimit, side, "1505.00", "1520.00", "1.000")
+        .trigger_type(trigger_type)
+        .build();
+    accept_bar_trigger_order(&mut engine, order);
+    if book_type == BookType::L1_MBP {
+        engine.process_quote_tick(&QuoteTick::new(
+            engine.instrument.id(),
+            Price::from("1499.00"),
+            Price::from("1501.00"),
+            Quantity::from("10.000"),
+            Quantity::from("10.000"),
+            2.into(),
+            2.into(),
+        ));
+    }
+    engine.set_fill_at_market(false);
+
+    if trigger_type == TriggerType::MarkPrice {
+        engine.process_mark_price(&MarkPriceUpdate::new(
+            engine.instrument.id(),
+            Price::from("1510.00"),
+            2.into(),
+            2.into(),
+        ));
+    } else {
+        for (action, price) in [
+            (BookAction::Add, "1510.00"),
+            (BookAction::Delete, "1501.00"),
+        ] {
+            engine
+                .process_order_book_delta(&OrderBookDelta::new(
+                    engine.instrument.id(),
+                    action,
+                    BookOrder::new(
+                        OrderSide::Sell,
+                        Price::from(price),
+                        Quantity::from("10.000"),
+                        u64::from(action == BookAction::Add),
+                    ),
+                    RecordFlag::F_LAST as u8,
+                    2,
+                    2.into(),
+                    2.into(),
+                ))
+                .unwrap();
+        }
+    }
+
+    let expected = if trigger_type == TriggerType::MarkPrice {
+        "1501.00"
+    } else {
+        "1510.00"
+    };
+    assert_eq!(
+        take_fills(&events),
+        vec![(
+            Price::from(expected),
+            Quantity::from("1.000"),
+            LiquiditySide::Taker
+        )]
+    );
 }
 
 #[rstest]
