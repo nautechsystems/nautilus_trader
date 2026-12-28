@@ -1785,13 +1785,16 @@ pub fn map_order_side(side: OrderSide) -> CoinbaseOrderSide {
 ///
 /// Maps `quantity` to `base_size` when `is_quote_quantity` is false. Only
 /// `MARKET` buys accept `is_quote_quantity = true`, which maps to `quote_size`.
-/// `LIMIT` and `STOP_LIMIT` require `price`. `STOP_LIMIT` also requires
-/// `trigger_price`. `GTD` orders require `expire_time`.
 ///
 /// # Errors
 ///
-/// Returns an error if the order type, time in force, or quantity unit is unsupported,
-/// a required field is missing, or `reduce_only = true`.
+/// Returns an error if:
+/// - The order type, time in force, or quantity unit is unsupported.
+/// - `reduce_only` is true.
+/// - `post_only` is true for any order other than `LIMIT` with `GTC` or `GTD`.
+/// - A `LIMIT` or `STOP_LIMIT` order lacks `price`.
+/// - A `STOP_LIMIT` order lacks `trigger_price`.
+/// - A `GTD` order lacks `expire_time`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_order_configuration(
     order_type: OrderType,
@@ -1903,6 +1906,11 @@ pub fn build_order_configuration(
         }),
     };
 
+    anyhow::ensure!(
+        !post_only || kind.supports_post_only(),
+        "Post-only orders on Coinbase require LIMIT with GTC or GTD"
+    );
+
     Ok(configuration)
 }
 
@@ -1914,6 +1922,12 @@ pub(crate) enum OrderConfigurationKind {
     LimitFok,
     StopLimitGtc,
     StopLimitGtd,
+}
+
+impl OrderConfigurationKind {
+    pub(crate) const fn supports_post_only(&self) -> bool {
+        matches!(self, Self::LimitGtc | Self::LimitGtd)
+    }
 }
 
 pub(crate) const fn order_configuration_kind(
@@ -2322,6 +2336,31 @@ mod tests {
             OrderConfiguration::LimitGtc(l) => assert!(l.limit_limit_gtc.post_only),
             other => panic!("expected LimitGtc, was {other:?}"),
         }
+    }
+
+    #[rstest]
+    #[case::missing_expiry(None, "GTD STOP_LIMIT requires expire_time")]
+    #[case::with_expiry(
+        Some(UnixNanos::from(1_800_000_000_000_000_000)),
+        "Post-only orders on Coinbase require LIMIT with GTC or GTD"
+    )]
+    fn test_build_order_configuration_stop_limit_gtd_post_only(
+        #[case] expire_time: Option<UnixNanos>,
+        #[case] message: &str,
+    ) {
+        let result = build_order_configuration(
+            OrderType::StopLimit,
+            OrderSide::Buy,
+            Quantity::from("1"),
+            Some(Price::from("100.00")),
+            Some(Price::from("99.00")),
+            TimeInForce::Gtd,
+            expire_time,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(result.unwrap_err().to_string(), message);
     }
 
     #[rstest]

@@ -498,6 +498,20 @@ and noted there as *Not currently implemented* by the adapter.
 | `post_only`   | ✓    | ✓         | ✓      | LIMIT GTC and LIMIT GTD only.                                                 |
 | `reduce_only` | -    | -         | -      | *Not supported by Coinbase*; see [Derivatives trading](#derivatives-trading). |
 
+After checking [quantity units](#quantity-units), the execution client runs the following checks in order.
+On the first failure, it emits `OrderDenied` without emitting `OrderSubmitted` or sending an HTTP request.
+
+1. **Post-only.** The client denies post-only `LIMIT FOK` and `STOP_LIMIT` orders with `UNSUPPORTED_POST_ONLY`.
+1. **Display quantity.** Any `display_qty` value, including zero or the full order quantity, causes
+   `VALIDATION_FAILED: Coinbase does not support display quantities`.
+1. **Stop trigger.** Coinbase triggers [stop orders](https://docs.cdp.coinbase.com/coinbase-app/advanced-trade-apis/guides/orders#stop-orders)
+   on the last trade price. For `STOP_LIMIT`, use `TriggerType.DEFAULT` or `TriggerType.LAST_PRICE`.
+   Other trigger types cause `VALIDATION_FAILED: Coinbase does not support trigger type {trigger_type}`.
+
+**Direct Rust calls.** The `http::client::build_order_configuration` function returns an error for
+unsupported `post_only = true` combinations, including `MARKET` orders. `CoinbaseHttpClient::submit_order`
+returns that error without sending a request. Neither function accepts a display quantity or a trigger type.
+
 ### Time in force
 
 The adapter validates the order type, reduce-only flag, and instrument before it checks time in

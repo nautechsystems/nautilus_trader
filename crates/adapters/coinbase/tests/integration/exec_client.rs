@@ -73,7 +73,10 @@ use nautilus_live::{
 };
 use nautilus_model::{
     accounts::{AccountAny, CashAccount},
-    enums::{AccountType, OmsType, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
+    enums::{
+        AccountType, OmsType, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce,
+        TriggerType,
+    },
     events::{AccountState, OrderEventAny, OrderPendingCancel},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId,
@@ -2048,33 +2051,147 @@ async fn test_submit_order_denies_unsupported_quote_qty(
     #[case] side: OrderSide,
     #[case] time_in_force: TimeInForce,
 ) {
+    let order = order_builder(order_type, side, time_in_force, true).build();
+    assert_submit_order_denies_quote_qty(&order).await;
+}
+
+#[rstest]
+#[case::market_gtc(OrderType::Market, TimeInForce::Gtc)]
+#[case::market_ioc(OrderType::Market, TimeInForce::Ioc)]
+#[case::market_fok(OrderType::Market, TimeInForce::Fok)]
+#[case::limit_fok(OrderType::Limit, TimeInForce::Fok)]
+#[case::stop_limit_gtc(OrderType::StopLimit, TimeInForce::Gtc)]
+#[case::stop_limit_gtd(OrderType::StopLimit, TimeInForce::Gtd)]
+#[tokio::test]
+async fn test_submit_order_denies_unsupported_post_only(
+    #[case] order_type: OrderType,
+    #[case] time_in_force: TimeInForce,
+    #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
+) {
+    let order = order_builder(order_type, side, time_in_force, false)
+        .post_only(true)
+        .build();
+
+    if order_type != OrderType::Market {
+        assert_exec_submit_order_denied(&order, "UNSUPPORTED_POST_ONLY").await;
+    }
+
+    assert_http_submit_order_error(
+        &order,
+        true,
+        "Post-only orders on Coinbase require LIMIT with GTC or GTD",
+    )
+    .await;
+}
+
+#[rstest]
+#[case::limit_gtc(OrderType::Limit, TimeInForce::Gtc)]
+#[case::limit_gtd(OrderType::Limit, TimeInForce::Gtd)]
+#[case::limit_fok(OrderType::Limit, TimeInForce::Fok)]
+#[case::stop_limit_gtc(OrderType::StopLimit, TimeInForce::Gtc)]
+#[case::stop_limit_gtd(OrderType::StopLimit, TimeInForce::Gtd)]
+#[tokio::test]
+async fn test_exec_submit_order_denies_display_qty(
+    #[case] order_type: OrderType,
+    #[case] time_in_force: TimeInForce,
+    #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
+    #[values("0.00", "0.01", "0.02")] display_qty: &str,
+) {
+    let order = order_builder(order_type, side, time_in_force, false)
+        .display_qty(Quantity::from(display_qty))
+        .build();
+    assert_exec_submit_order_denied(
+        &order,
+        "VALIDATION_FAILED: Coinbase does not support display quantities",
+    )
+    .await;
+}
+
+#[rstest]
+#[case(TriggerType::MarkPrice)]
+#[case(TriggerType::IndexPrice)]
+#[case(TriggerType::BidAsk)]
+#[case(TriggerType::DoubleLast)]
+#[case(TriggerType::DoubleBidAsk)]
+#[case(TriggerType::LastOrBidAsk)]
+#[case(TriggerType::MidPoint)]
+#[tokio::test]
+async fn test_exec_submit_order_denies_unsupported_trigger_type(
+    #[case] trigger_type: TriggerType,
+    #[values(TimeInForce::Gtc, TimeInForce::Gtd)] time_in_force: TimeInForce,
+    #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
+) {
+    let order = order_builder(OrderType::StopLimit, side, time_in_force, false)
+        .trigger_type(trigger_type)
+        .build();
+    let reason =
+        format!("VALIDATION_FAILED: Coinbase does not support trigger type {trigger_type}");
+    assert_exec_submit_order_denied(&order, &reason).await;
+}
+
+#[tokio::test]
+async fn test_submit_order_denies_quote_qty_before_unsupported_instructions() {
+    let order = order_builder(OrderType::StopLimit, OrderSide::Buy, TimeInForce::Gtc, true)
+        .post_only(true)
+        .display_qty(Quantity::from("0.01"))
+        .trigger_type(TriggerType::MarkPrice)
+        .build();
+    assert_submit_order_denies_quote_qty(&order).await;
+}
+
+async fn assert_submit_order_denies_quote_qty(order: &OrderAny) {
+    assert_exec_submit_order_denied(order, "UNSUPPORTED_QUOTE_QUANTITY").await;
+    assert_http_submit_order_error(
+        order,
+        order.is_post_only(),
+        "The Coinbase adapter supports quote quantity only for MARKET BUY orders",
+    )
+    .await;
+}
+
+async fn assert_exec_submit_order_denied(order: &OrderAny, reason: &str) {
     let state = TestState::default();
     let addr = start_mock_server(state.clone()).await;
-    let http_client = create_http_client(addr);
     let (mut client, mut rx, cache) =
         make_exec_client_with_events_and_cache(addr, AccountType::Cash);
     client.start().unwrap();
-    let instrument = bootstrap_btc_usd_instrument(&http_client).await;
+    let instrument = bootstrap_btc_usd_instrument(&create_http_client(addr)).await;
     client.on_instrument(instrument);
-    let order = submit_order(&client, &cache, order_type, side, time_in_force, true);
+    submit_order(&client, &cache, order);
     let event = rx.try_recv().expect("missing OrderDenied");
 
     let ExecutionEvent::Order(OrderEventAny::Denied(denied)) = event else {
         panic!("Expected OrderDenied, was {event:?}");
     };
 
-    let result = http_client
+    assert_eq!(denied.trader_id, order.trader_id());
+    assert_eq!(denied.strategy_id, order.strategy_id());
+    assert_eq!(denied.instrument_id, order.instrument_id());
+    assert_eq!(denied.client_order_id, order.client_order_id());
+    assert_eq!(denied.reason.as_str(), reason);
+    assert_eq!(
+        rx.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
+    assert!(state.requests_for("/orders").is_empty());
+}
+
+async fn assert_http_submit_order_error(order: &OrderAny, post_only: bool, message: &str) {
+    let state = TestState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let client = create_http_client(addr);
+    let result = client
         .submit_order(
             order.client_order_id(),
             order.instrument_id(),
-            side,
-            order_type,
+            order.order_side(),
+            order.order_type(),
             order.quantity(),
-            time_in_force,
+            order.time_in_force(),
             order.price(),
             order.trigger_price(),
             order.expire_time(),
-            order.is_post_only(),
+            post_only,
             order.is_quote_quantity(),
             None,
             None,
@@ -2083,19 +2200,7 @@ async fn test_submit_order_denies_unsupported_quote_qty(
         )
         .await;
 
-    assert_eq!(denied.trader_id, order.trader_id());
-    assert_eq!(denied.strategy_id, order.strategy_id());
-    assert_eq!(denied.instrument_id, order.instrument_id());
-    assert_eq!(denied.client_order_id, order.client_order_id());
-    assert_eq!(denied.reason, "UNSUPPORTED_QUOTE_QUANTITY");
-    assert_eq!(
-        rx.try_recv().unwrap_err(),
-        tokio::sync::mpsc::error::TryRecvError::Empty
-    );
-    assert_eq!(
-        result.unwrap_err().to_string(),
-        "The Coinbase adapter supports quote quantity only for MARKET BUY orders"
-    );
+    assert_eq!(result.unwrap_err().to_string(), message);
     assert!(state.requests_for("/orders").is_empty());
 }
 
@@ -2177,14 +2282,26 @@ async fn test_exec_submit_order_transmits_supported_configuration(
         expected_configuration[key]["stop_direction"] = json!("STOP_DIRECTION_STOP_DOWN");
     }
 
-    assert_exec_submit_order_configuration(
-        order_type,
-        side,
-        time_in_force,
-        false,
-        expected_configuration,
-    )
-    .await;
+    let mut builder = order_builder(order_type, side, time_in_force, false);
+    let order = builder.build();
+    assert_exec_submit_order_configuration(&order, &expected_configuration).await;
+
+    if order_type == OrderType::StopLimit {
+        let order = builder.trigger_type(TriggerType::LastPrice).build();
+        assert_exec_submit_order_configuration(&order, &expected_configuration).await;
+    } else if order_type == OrderType::Limit
+        && matches!(time_in_force, TimeInForce::Gtc | TimeInForce::Gtd)
+    {
+        let key = if time_in_force == TimeInForce::Gtc {
+            "limit_limit_gtc"
+        } else {
+            "limit_limit_gtd"
+        };
+
+        expected_configuration[key]["post_only"] = json!(false);
+        let order = builder.post_only(false).build();
+        assert_exec_submit_order_configuration(&order, &expected_configuration).await;
+    }
 }
 
 #[rstest]
@@ -2197,23 +2314,11 @@ async fn test_exec_submit_order_market_buy_with_quote_qty(
     #[case] key: &str,
 ) {
     let expected = json!({key: {"quote_size": "123.45"}});
-    assert_exec_submit_order_configuration(
-        OrderType::Market,
-        OrderSide::Buy,
-        time_in_force,
-        true,
-        expected,
-    )
-    .await;
+    let order = order_builder(OrderType::Market, OrderSide::Buy, time_in_force, true).build();
+    assert_exec_submit_order_configuration(&order, &expected).await;
 }
 
-async fn assert_exec_submit_order_configuration(
-    order_type: OrderType,
-    side: OrderSide,
-    time_in_force: TimeInForce,
-    is_quote_quantity: bool,
-    expected_configuration: Value,
-) {
+async fn assert_exec_submit_order_configuration(order: &OrderAny, expected_configuration: &Value) {
     let state = TestState::default();
     state.enqueue(
         "/orders",
@@ -2225,14 +2330,7 @@ async fn assert_exec_submit_order_configuration(
     client.start().unwrap();
     let instrument = bootstrap_btc_usd_instrument(&create_http_client(addr)).await;
     client.on_instrument(instrument);
-    let order = submit_order(
-        &client,
-        &cache,
-        order_type,
-        side,
-        time_in_force,
-        is_quote_quantity,
-    );
+    submit_order(&client, &cache, order);
 
     let event = rx.try_recv().expect("missing OrderSubmitted");
 
@@ -2255,18 +2353,16 @@ async fn assert_exec_submit_order_configuration(
     assert_eq!(accepted.venue_order_id, VenueOrderId::new("venue-accepted"));
     assert_eq!(requests.len(), 1);
     let body = requests[0].body.as_ref().expect("POST body captured");
-    assert_eq!(body["side"], side.to_string());
-    assert_eq!(body["order_configuration"], expected_configuration);
+    assert_eq!(body["side"], order.order_side().to_string());
+    assert_eq!(&body["order_configuration"], expected_configuration);
 }
 
-fn submit_order(
-    client: &CoinbaseExecutionClient,
-    cache: &RefCell<Cache>,
+fn order_builder(
     order_type: OrderType,
     side: OrderSide,
     time_in_force: TimeInForce,
     is_quote_quantity: bool,
-) -> OrderAny {
+) -> OrderTestBuilder {
     let quantity = if is_quote_quantity { "123.45" } else { "0.02" };
     let mut builder = OrderTestBuilder::new(order_type);
     builder
@@ -2289,7 +2385,10 @@ fn submit_order(
         builder.expire_time(UnixNanos::from(1_800_000_000_000_000_000));
     }
 
-    let order = builder.build();
+    builder
+}
+
+fn submit_order(client: &CoinbaseExecutionClient, cache: &RefCell<Cache>, order: &OrderAny) {
     cache
         .borrow_mut()
         .add_order(order.clone(), None, Some(*COINBASE_CLIENT_ID), false)
@@ -2297,7 +2396,7 @@ fn submit_order(
 
     client
         .submit_order(SubmitOrder::from_order(
-            &order,
+            order,
             order.trader_id(),
             Some(*COINBASE_CLIENT_ID),
             None,
@@ -2305,8 +2404,6 @@ fn submit_order(
             UnixNanos::default(),
         ))
         .unwrap();
-
-    order
 }
 
 #[rstest]
