@@ -1600,12 +1600,17 @@ impl DataClient for BybitDataClient {
     fn subscribe_trades(&mut self, cmd: SubscribeTrades) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
             let product_type = Self::get_product_type_for_instrument(instrument_id);
+            let ws_client = self.get_ws_client_for_product(product_type)?;
+            if product_type == BybitProductType::Option {
+                return self.update_option_trade_subscription(ws_client, instrument_id, true);
+            }
 
-            let ws = self.get_ws_client_for_product(product_type)?.clone();
+            let ws_client = ws_client.clone();
             self.trade_subs.insert(instrument_id);
             self.spawn_ws(
                 async move {
-                    ws.subscribe_trades(instrument_id)
+                    ws_client
+                        .subscribe_trades(instrument_id)
                         .await
                         .context("trades subscription")
                 },
@@ -1835,12 +1840,17 @@ impl DataClient for BybitDataClient {
     fn unsubscribe_trades(&mut self, cmd: &UnsubscribeTrades) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
             let product_type = Self::get_product_type_for_instrument(instrument_id);
+            let ws_client = self.get_ws_client_for_product(product_type)?;
+            if product_type == BybitProductType::Option {
+                return self.update_option_trade_subscription(ws_client, instrument_id, false);
+            }
 
-            let ws = self.get_ws_client_for_product(product_type)?.clone();
+            let ws_client = ws_client.clone();
             self.trade_subs.remove(&instrument_id);
             self.spawn_ws(
                 async move {
-                    ws.unsubscribe_trades(instrument_id)
+                    ws_client
+                        .unsubscribe_trades(instrument_id)
                         .await
                         .context("trades unsubscribe")
                 },
@@ -2788,6 +2798,32 @@ impl BybitDataClient {
         Ok(())
     }
 
+    fn update_option_trade_subscription(
+        &self,
+        ws_client: &BybitWebSocketClient,
+        instrument_id: InstrumentId,
+        subscribe: bool,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !subscribe || self.command_tasks.is_open(),
+            "Bybit data command task admission is closed"
+        );
+
+        if self.trade_subs.contains(&instrument_id) == subscribe {
+            return Ok(());
+        }
+
+        ws_client.queue_option_trade_subscription(instrument_id, subscribe, || {
+            if subscribe {
+                self.trade_subs.insert(instrument_id);
+            } else {
+                self.trade_subs.remove(&instrument_id);
+            }
+        })?;
+
+        Ok(())
+    }
+
     fn update_option_ticker_subscription(
         &self,
         ws_client: &BybitWebSocketClient,
@@ -3421,7 +3457,7 @@ pub(crate) mod tests {
         parse_option_instrument(instrument, ts, ts).unwrap()
     }
 
-    async fn connect_option_ticker_client() -> (
+    async fn connect_option_data_client() -> (
         BybitDataClient,
         TcpListener,
         WebSocketStream<TcpStream>,
@@ -3648,7 +3684,7 @@ pub(crate) mod tests {
     #[case::index_prices_last("index_prices")]
     #[tokio::test]
     async fn test_option_ticker_registration_and_retirement(#[case] surviving: &str) {
-        let (mut client, listener, mut socket, _events) = connect_option_ticker_client().await;
+        let (mut client, listener, mut socket, _events) = connect_option_data_client().await;
         let mut output = Box::pin(client.ws_clients[0].stream());
         let ws_client = client.ws_clients[0].clone();
         let (subscriptions, subscription_guard) = option_subscription_state(&ws_client);
@@ -3839,7 +3875,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn test_option_ticker_registration_after_capacity_frees() {
-        let (mut client, _listener, mut socket, mut events) = connect_option_ticker_client().await;
+        let (mut client, _listener, mut socket, mut events) = connect_option_data_client().await;
         let mut output = Box::pin(client.ws_clients[0].stream());
         let ws_client = client.ws_clients[0].clone();
         let (subscriptions, _) = option_subscription_state(&ws_client);
@@ -5445,6 +5481,200 @@ pub(crate) mod tests {
 
         assert!(recovery.cancellation.is_cancelled());
         assert!(!client.book_subscriptions.contains_key(&instrument_id));
+    }
+
+    #[tokio::test]
+    async fn test_option_trade_registration_after_capacity_frees() {
+        let (mut client, _listener, mut socket, _events) = connect_option_data_client().await;
+        let mut output = Box::pin(client.ws_clients[0].stream());
+        let ws_client = client.ws_clients[0].clone();
+        let (subscriptions, _) = option_subscription_state(&ws_client);
+        let first = InstrumentId::from("BTC-26MAR27-45000-C-OPTION.BYBIT");
+        let second = InstrumentId::from("BTC-26MAR27-46000-C-OPTION.BYBIT");
+        let third = InstrumentId::from("BTC-26MAR27-47000-C-OPTION.BYBIT");
+        let refused = InstrumentId::from("ETH-26MAR27-1600-C-OPTION.BYBIT");
+        let trade_topic = "publicTrade.BTC";
+        let refused_topic = "publicTrade.ETH";
+        let retired = "tickers.TRADE-FIXTURE-0";
+
+        for index in 0..BYBIT_OPTION_SUBSCRIPTION_LIMIT - 1 {
+            let topic = format!("tickers.TRADE-FIXTURE-{index}");
+            subscriptions.add_reference(&topic);
+            subscriptions.mark_subscribe(&topic);
+            subscriptions.confirm_subscribe(&topic);
+        }
+
+        let batch = SubscribeTrades::new(
+            [second, refused, third],
+            Some(*BYBIT_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        client
+            .subscribe_trades(batch.with_instrument_ids(first))
+            .unwrap();
+        receive_option_request(&mut socket, "subscribe", trade_topic).await;
+        send_option_frame(&mut socket, option_response(&[trade_topic], &[])).await;
+        await_option_responses(&mut socket, &mut output).await;
+
+        let error = client.subscribe_trades(batch.clone()).unwrap_err();
+        let acceptance = error.downcast_ref::<SubscriptionError>().unwrap();
+        assert_eq!(acceptance.instrument_ids_accepted, [second, third]);
+        let expected_error = format!(
+            "Client error: Option WebSocket subscription limit is {BYBIT_OPTION_SUBSCRIPTION_LIMIT} arguments per connection, requested {}",
+            BYBIT_OPTION_SUBSCRIPTION_LIMIT + 1,
+        );
+        assert_eq!(acceptance.source.to_string(), expected_error);
+        assert_eq!(subscriptions.get_reference_count(trade_topic), 3);
+        assert_eq!(subscriptions.get_reference_count(refused_topic), 0);
+        assert_eq!(
+            *client.trade_subs.load().as_ref(),
+            AHashSet::from([first, second, third])
+        );
+        assert_eq!(
+            *ws_client.trade_subs().load().as_ref(),
+            AHashSet::from([first, second, third])
+        );
+        assert!(
+            !subscriptions
+                .all_topics()
+                .iter()
+                .any(|topic| topic == refused_topic)
+        );
+
+        ws_client
+            .unsubscribe(vec![retired.to_string()])
+            .await
+            .unwrap();
+        receive_option_request(&mut socket, "unsubscribe", retired).await;
+        let subscribe = batch.with_instrument_ids(refused);
+        let error = client.subscribe_trades(subscribe.clone()).unwrap_err();
+        let acceptance = error.downcast_ref::<SubscriptionError>().unwrap();
+        assert!(acceptance.instrument_ids_accepted.is_empty());
+        assert_eq!(acceptance.source.to_string(), expected_error);
+        assert_eq!(subscriptions.pending_unsubscribe_topics(), [retired]);
+        assert_eq!(subscriptions.get_reference_count(refused_topic), 0);
+        assert!(!client.trade_subs.contains(&refused));
+        assert!(!ws_client.trade_subs().contains(&refused));
+
+        send_option_frame(&mut socket, option_response(&[retired], &[])).await;
+        await_option_responses(&mut socket, &mut output).await;
+        assert!(subscriptions.pending_unsubscribe_topics().is_empty());
+        assert_eq!(
+            ws_client.subscription_count(),
+            BYBIT_OPTION_SUBSCRIPTION_LIMIT - 1
+        );
+
+        client.subscribe_trades(subscribe).unwrap();
+        receive_option_request(&mut socket, "subscribe", refused_topic).await;
+        send_option_frame(&mut socket, option_response(&[refused_topic], &[])).await;
+        await_option_responses(&mut socket, &mut output).await;
+        assert_eq!(subscriptions.get_reference_count(trade_topic), 3);
+        assert_eq!(subscriptions.get_reference_count(refused_topic), 1);
+        assert_eq!(
+            ws_client.subscription_count(),
+            BYBIT_OPTION_SUBSCRIPTION_LIMIT
+        );
+        assert!(client.trade_subs.contains(&refused));
+        assert!(ws_client.trade_subs().contains(&refused));
+        client.ws_clients[0].close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_option_trade_registration_and_retirement_are_synchronous() {
+        let (mut client, listener, mut socket, _events) = connect_option_data_client().await;
+        let mut output = Box::pin(client.ws_clients[0].stream());
+        let ws_client = client.ws_clients[0].clone();
+        let (subscriptions, subscription_guard) = option_subscription_state(&ws_client);
+        let first = InstrumentId::from("BTC-26MAR27-45000-C-OPTION.BYBIT");
+        let second = InstrumentId::from("BTC-26MAR27-46000-C-OPTION.BYBIT");
+        let unregistered = InstrumentId::from("BTC-26MAR27-47000-C-OPTION.BYBIT");
+        let topic = "publicTrade.BTC";
+
+        let subscribe = SubscribeTrades::new(
+            [first, second],
+            Some(*BYBIT_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        let release = UnsubscribeTrades::new(
+            [first, unregistered],
+            Some(*BYBIT_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        let guard = subscription_guard.lock().await;
+        client.subscribe_trades(subscribe.clone()).unwrap();
+        client
+            .subscribe_trades(subscribe.with_instrument_ids(second))
+            .unwrap();
+        assert_eq!(subscriptions.get_reference_count(topic), 2);
+
+        client.unsubscribe_trades(&release).unwrap();
+        assert_eq!(subscriptions.get_reference_count(topic), 1);
+        assert_eq!(subscriptions.pending_subscribe_topics(), [topic]);
+        assert_eq!(*client.trade_subs.load().as_ref(), AHashSet::from([second]));
+        assert_eq!(
+            *ws_client.trade_subs().load().as_ref(),
+            AHashSet::from([second])
+        );
+
+        client
+            .unsubscribe_trades(&release.with_instrument_ids(second))
+            .unwrap();
+        assert_eq!(subscriptions.get_reference_count(topic), 0);
+        assert_eq!(subscriptions.pending_unsubscribe_topics(), [topic]);
+        assert!(client.trade_subs.is_empty());
+        assert!(ws_client.trade_subs().is_empty());
+        drop(guard);
+
+        receive_option_request(&mut socket, "subscribe", topic).await;
+        send_option_frame(&mut socket, option_response(&[topic], &[])).await;
+        receive_option_request(&mut socket, "unsubscribe", topic).await;
+        send_option_frame(&mut socket, option_response(&[topic], &[])).await;
+        await_option_responses(&mut socket, &mut output).await;
+        assert!(subscriptions.all_topics().is_empty());
+        assert!(subscriptions.pending_unsubscribe_topics().is_empty());
+        assert_eq!(subscriptions.get_reference_count(topic), 0);
+
+        socket.close(None).await.unwrap();
+        let mut socket = accept_option_socket(&listener).await;
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), output.next())
+                .await
+                .unwrap(),
+            Some(BybitWsMessage::Reconnected)
+        ));
+
+        let control_topic = "tickers.BTC-26MAR27-45000-C";
+        client
+            .subscribe_quotes(SubscribeQuotes::new(
+                first,
+                Some(*BYBIT_CLIENT_ID),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+            .unwrap();
+        receive_option_request(&mut socket, "subscribe", control_topic).await;
+        send_option_frame(&mut socket, option_response(&[control_topic], &[])).await;
+        await_option_responses(&mut socket, &mut output).await;
+        assert_eq!(subscriptions.all_topics(), [control_topic]);
+        client.ws_clients[0].close().await.unwrap();
     }
 
     #[tokio::test]

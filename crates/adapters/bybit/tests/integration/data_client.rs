@@ -2701,6 +2701,7 @@ async fn reconnect_market_session(
     registry: &SocketReconnectRegistry,
     state: &TestServerState,
     endpoint: &str,
+    socket_id: usize,
 ) {
     state.upgrade_gate.send_replace(false);
     let handle = registry
@@ -2713,7 +2714,7 @@ async fn reconnect_market_session(
     state.subscriptions.lock().await.clear();
     state.subscription_events.lock().await.clear();
     state.upgrade_gate.send_replace(true);
-    wait_for_socket_registrations(state, &[3]).await;
+    wait_for_socket_registrations(state, &[socket_id]).await;
 }
 
 async fn assert_market_subscription(state: &TestServerState, topic: &str) {
@@ -2736,6 +2737,26 @@ async fn next_market_event(rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEve
     })
     .await
     .expect("timeout waiting for trade or bar")
+}
+
+fn mixed_option_trade_frame(topic: &str) -> Value {
+    let base = load_test_data("ws_public_trade.json");
+    let mut first_row = base["data"][0].clone();
+    first_row["s"] = json!("ETH-26JUN26-16000-P");
+    first_row["p"] = json!("12.4");
+    first_row["v"] = json!("2");
+    first_row["i"] = json!("first-contract");
+    let mut second_row = first_row.clone();
+    second_row["s"] = json!("ETH-26JUN26-16500-P");
+    second_row["p"] = json!("15.1");
+    second_row["v"] = json!("3");
+    second_row["S"] = json!("Sell");
+    second_row["i"] = json!("second-contract");
+    second_row["T"] = json!(1_709_891_679_001_u64);
+    let mut mixed = base;
+    mixed["topic"] = json!(topic);
+    mixed["data"] = json!([first_row, second_row]);
+    mixed
 }
 
 #[rstest]
@@ -2771,22 +2792,7 @@ async fn test_option_trade_replacement_after_fresh_session(#[case] end: MarketSe
         )
     };
 
-    let base = load_test_data("ws_public_trade.json");
-    let mut first_row = base["data"][0].clone();
-    first_row["s"] = json!("ETH-26JUN26-16000-P");
-    first_row["p"] = json!("12.4");
-    first_row["v"] = json!("2");
-    first_row["i"] = json!("first-contract");
-    let mut second_row = first_row.clone();
-    second_row["s"] = json!("ETH-26JUN26-16500-P");
-    second_row["p"] = json!("15.1");
-    second_row["v"] = json!("3");
-    second_row["S"] = json!("Sell");
-    second_row["i"] = json!("second-contract");
-    second_row["T"] = json!(1_709_891_679_001_u64);
-    let mut mixed = base;
-    mixed["topic"] = json!(topic);
-    mixed["data"] = json!([first_row, second_row]);
+    let mixed = mixed_option_trade_frame(topic);
     state
         .subscription_frames
         .lock()
@@ -2830,7 +2836,7 @@ async fn test_option_trade_replacement_after_fresh_session(#[case] end: MarketSe
                 row["T"] = json!(timestamp);
             }
 
-            reconnect_market_session(&registry, &state, "bybit-option-data-streams").await;
+            reconnect_market_session(&registry, &state, "bybit-option-data-streams", 3).await;
         }
 
         let Data::Trade(tick) = next_market_event(&mut rx).await else {
@@ -2852,6 +2858,123 @@ async fn test_option_trade_replacement_after_fresh_session(#[case] end: MarketSe
         assert_market_subscription(&state, topic).await;
     }
 
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_option_trade_release_filters_mixed_contracts_on_replay() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    state.new_option_listed.store(true, Ordering::Relaxed);
+    let mut config = create_test_config(addr);
+    config.product_types = vec![BybitProductType::Option];
+    config.base_url_ws_public = Some(format!("ws://{addr}/v5/public/option"));
+    let registry = SocketReconnectRegistry::default();
+    let mut client = registry
+        .scope(|| BybitDataClient::new(*BYBIT_CLIENT_ID, config))
+        .unwrap();
+    let first = InstrumentId::from("ETH-26JUN26-16000-P-OPTION.BYBIT");
+    let second = InstrumentId::from("ETH-26JUN26-16500-P-OPTION.BYBIT");
+    let topic = "publicTrade.ETH";
+
+    let subscribe = SubscribeTrades::new(
+        [first, second],
+        Some(*BYBIT_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    let release = UnsubscribeTrades::new(
+        first,
+        Some(*BYBIT_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    client.subscribe_trades(subscribe).unwrap();
+    assert_market_subscription(&state, topic).await;
+
+    let mixed = mixed_option_trade_frame(topic);
+    state.stream_updates.lock().await.push(mixed.clone());
+
+    for (id, price, qty, side, trade_id, timestamp) in [
+        (
+            first,
+            "12.4",
+            "2",
+            AggressorSide::Buy,
+            "first-contract",
+            1_709_891_679_000,
+        ),
+        (
+            second,
+            "15.1",
+            "3",
+            AggressorSide::Sell,
+            "second-contract",
+            1_709_891_679_001,
+        ),
+    ] {
+        let Data::Trade(tick) = next_market_event(&mut rx).await else {
+            panic!("Expected a mixed frame trade for {id}");
+        };
+
+        assert_eq!(
+            tick,
+            TradeTick::new(
+                id,
+                Price::from(price),
+                Quantity::from(qty),
+                side,
+                TradeId::from(trade_id),
+                UnixNanos::new(timestamp * 1_000_000),
+                tick.ts_init,
+            ),
+        );
+    }
+
+    client.unsubscribe_trades(&release).unwrap();
+    let mut replay = mixed;
+    replay["data"][1]["i"] = json!("replayed-contract");
+    replay["data"][1]["T"] = json!(1_709_891_679_002_u64);
+    state
+        .subscription_frames
+        .lock()
+        .await
+        .insert(topic, vec![replay]);
+    reconnect_market_session(&registry, &state, "bybit-option-data-streams", 2).await;
+
+    let Data::Trade(tick) = next_market_event(&mut rx).await else {
+        panic!("Expected a replayed trade for the surviving contract");
+    };
+
+    assert_eq!(
+        tick,
+        TradeTick::new(
+            second,
+            Price::from("15.1"),
+            Quantity::from("3"),
+            AggressorSide::Sell,
+            TradeId::from("replayed-contract"),
+            UnixNanos::new(1_709_891_679_002_000_000),
+            tick.ts_init,
+        ),
+    );
+    assert_market_subscription(&state, topic).await;
+
+    client
+        .unsubscribe_trades(&release.with_instrument_ids(second))
+        .unwrap();
+    wait_for_server_topics(&state, &[]).await;
     client.disconnect().await.unwrap();
 }
 
@@ -2940,7 +3063,7 @@ async fn test_kline_replacement_after_fresh_session(#[case] end: MarketSessionEn
                 frame["data"][0]["timestamp"] = json!(start + 58_999);
             }
 
-            reconnect_market_session(&registry, &state, "bybit-linear-data-streams").await;
+            reconnect_market_session(&registry, &state, "bybit-linear-data-streams", 3).await;
         }
 
         let Data::Bar(bar) = next_market_event(&mut rx).await else {
