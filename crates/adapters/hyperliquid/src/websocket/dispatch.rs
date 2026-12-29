@@ -736,10 +736,19 @@ impl WsDispatchState {
         self.released_cancel_notify.notify_one();
     }
 
-    // Cancel safe: released cancels stay queued until a call returns them
-    pub(crate) async fn recv_released_cancels(&self) -> Vec<OrderStatusReport> {
+    // Cancel safe: released cancels stay queued until a call that accepts their order returns them
+    pub(crate) async fn recv_released_cancels(
+        &self,
+        accepts: impl Fn(&ClientOrderId) -> bool,
+    ) -> Vec<OrderStatusReport> {
         loop {
-            let released = std::mem::take(&mut *self.released_cancels.lock());
+            let released: Vec<_> = self
+                .released_cancels
+                .lock()
+                .extract_if(.., |report| {
+                    report.client_order_id.as_ref().is_none_or(&accepts)
+                })
+                .collect();
 
             if !released.is_empty() {
                 return released;
@@ -2106,7 +2115,7 @@ mod tests {
         rejected.join().unwrap();
         assert_eq!(filled.join().unwrap(), DispatchOutcome::Tracked);
 
-        if let Some(released) = state.recv_released_cancels().now_or_never() {
+        if let Some(released) = state.recv_released_cancels(|_| true).now_or_never() {
             assert_eq!(released.len(), 1);
             dispatch_order_event(&released[0], &state, &emitter, UnixNanos::default());
         }
@@ -2455,7 +2464,7 @@ mod tests {
 
     fn released_cancels(state: &WsDispatchState) -> Vec<OrderStatusReport> {
         state
-            .recv_released_cancels()
+            .recv_released_cancels(|_| true)
             .now_or_never()
             .unwrap_or_default()
     }

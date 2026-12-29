@@ -2156,7 +2156,8 @@ has a modify pending, or already has an update waiting, since history can trigge
 the client cannot identify, for lack of a CLOID, also waits if any tracked order was open, since a recovered or
 waiting cancel can identify it.
 If another reconnect happens first, held updates wait for the newest reconnect's read, which covers both gaps,
-and apply right after it is replayed. If that read fails, they wait for any earlier read still running.
+and apply right after it is replayed. If that read fails, they wait
+for any earlier first read still running, or for the newest reconnect's follow-up read if it succeeds first.
 
 History can lag live state by several seconds and omit events just before reconnect. Five seconds after the
 first read, a follow-up history read covers the same window through the same path, applying missed events

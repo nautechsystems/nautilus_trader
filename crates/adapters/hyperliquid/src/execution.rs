@@ -15,7 +15,9 @@
 
 //! Live execution client implementation for the Hyperliquid adapter.
 
-use std::{cell::RefCell, future::Future, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::RefCell, collections::VecDeque, future::Future, rc::Rc, sync::Arc, time::Duration,
+};
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
@@ -4207,8 +4209,8 @@ struct InitialRecovery {
     pending_reads: usize,
     orders: AHashSet<ClientOrderId>,
     held_orders: AHashSet<ClientOrderId>,
-    held: Vec<ExecutionReport>,
-    released: Option<Vec<ExecutionReport>>,
+    // Kept as the stream messages they arrived in
+    held: VecDeque<Vec<ExecutionReport>>,
     older_follow_up: Option<History>,
 }
 
@@ -4276,7 +4278,9 @@ impl InitialRecovery {
                 true
             });
 
-        self.held.extend(held);
+        if !held.is_empty() {
+            self.held.push_back(held);
+        }
         *reports = live;
     }
 
@@ -4306,10 +4310,6 @@ impl InitialRecovery {
         self.orders.clear();
         self.held_orders.clear();
 
-        if !self.held.is_empty() {
-            self.released = Some(std::mem::take(&mut self.held));
-        }
-
         self.older_follow_up.take().filter(|_| !replayed)
     }
 }
@@ -4325,35 +4325,44 @@ async fn next_execution_event(
 ) -> Option<(NautilusWsMessage, Option<u64>)> {
     // Released and overdue terminal reports take the same path, so bracket siblings react to them,
     // and history is built here, against the dispatch state it replays into.
-    let can_release_overdue = fallback
-        .recovered_epoch
-        .is_some_and(|epoch| ws_client.active_connection_epoch() == Some(epoch));
+    // An outstanding initial read can recover a fill that only a parked cancel identifies, and it
+    // releases the held reports, so overdue cancels and a closed stream wait for it.
+    let recovering = initial_recovery.window.is_some();
+    let can_release_overdue = !recovering
+        && fallback
+            .recovered_epoch
+            .is_some_and(|epoch| ws_client.active_connection_epoch() == Some(epoch));
 
     if !can_release_overdue {
         fallback.queued_at_deadline = None;
     }
 
-    // The venue can close the stream before the read that held reports wait for completes
-    let recovering = initial_recovery.window.is_some();
-
-    // Held reports follow the history batch that released them, ahead of newer stream events
     let mut from_history = false;
     let mut event = tokio::select! {
         biased;
-        Some(reports) = std::future::ready(initial_recovery.released.take()) => {
-            Some((NautilusWsMessage::ExecutionReports(reports), None))
-        }
-        released = dispatch_state.recv_released_cancels() => {
+        // Cancels of orders in recovery stay queued on the client, so a disconnect cannot drop them
+        released = dispatch_state
+            .recv_released_cancels(|id| !initial_recovery.orders.contains(id)) => {
             let reports = released.into_iter().map(ExecutionReport::Order).collect();
             Some((NautilusWsMessage::ExecutionReports(reports), None))
+        }
+        // Held messages follow the history that settled recovery, ahead of newer stream events. A
+        // released cancel goes before each, since it can identify a fill or close a bracket sibling.
+        () = std::future::ready(()), if !recovering && !initial_recovery.held.is_empty() => {
+            initial_recovery
+                .held
+                .pop_front()
+                .map(|reports| (NautilusWsMessage::ExecutionReports(reports), None))
         }
         Some((history, window, phase)) = history_rx.recv() => {
             // The newer read covers this window too, and replaying an older snapshot ahead of it
             // could close an order on a leg the newer one shows replaced
             if phase == HistoryPhase::FollowUp && initial_recovery.superseded(window) {
-                if let Ok(history) = history {
-                    initial_recovery.older_follow_up = Some(history);
+                match history {
+                    Ok(history) => initial_recovery.older_follow_up = Some(history),
+                    Err(e) => log::error!("Failed the follow-up history read: {e:#}"),
                 }
+
                 return Some((NautilusWsMessage::ExecutionReports(Vec::new()), None));
             }
 
@@ -8947,7 +8956,7 @@ mod tests {
         super::dispatch_order_fill(&fill, &state, &emitter, UnixNanos::default());
 
         for released in state
-            .recv_released_cancels()
+            .recv_released_cancels(|_| true)
             .now_or_never()
             .unwrap_or_default()
         {
@@ -9173,7 +9182,7 @@ mod tests {
         if fills_before_status < 2 {
             let released = tokio::time::timeout(
                 std::time::Duration::from_secs(1),
-                state.recv_released_cancels(),
+                state.recv_released_cancels(|_| true),
             )
             .await
             .unwrap();
@@ -9333,7 +9342,10 @@ mod tests {
             ));
         }
 
-        assert!(futures_util::FutureExt::now_or_never(restored.recv_released_cancels()).is_none());
+        assert!(
+            futures_util::FutureExt::now_or_never(restored.recv_released_cancels(|_| true))
+                .is_none()
+        );
         assert!(restored.lookup_context(&cid).is_none());
     }
 
@@ -9404,7 +9416,7 @@ mod tests {
         assert_eq!(order.filled_qty(), Quantity::from("0.00002"));
         assert_eq!(outcome, super::DispatchOutcome::Skip);
         assert_eq!(
-            restored.recv_released_cancels().now_or_never(),
+            restored.recv_released_cancels(|_| true).now_or_never(),
             Some(vec![canceled])
         );
     }
@@ -9543,7 +9555,9 @@ mod tests {
                 ExecutionEvent::Order(OrderEventAny::Filled(_))
             ]
         ));
-        assert!(futures_util::FutureExt::now_or_never(state.recv_released_cancels()).is_none());
+        assert!(
+            futures_util::FutureExt::now_or_never(state.recv_released_cancels(|_| true)).is_none()
+        );
     }
 
     #[rstest]
@@ -9577,7 +9591,9 @@ mod tests {
         assert_eq!(fill.trade_id, TradeId::new("T-FULL"));
         assert_eq!(replay, super::DispatchOutcome::Skip);
         assert_eq!(state.lookup_context(&cid), None);
-        assert!(futures_util::FutureExt::now_or_never(state.recv_released_cancels()).is_none());
+        assert!(
+            futures_util::FutureExt::now_or_never(state.recv_released_cancels(|_| true)).is_none()
+        );
     }
 
     #[rstest]
@@ -9624,7 +9640,7 @@ mod tests {
             state.previous_filled_qty(&cid),
             Some(Quantity::from("0.00005"))
         );
-        let pending = state.recv_released_cancels();
+        let pending = state.recv_released_cancels(|_| true);
         assert!(futures_util::FutureExt::now_or_never(pending).is_none());
     }
 
@@ -9721,7 +9737,7 @@ mod tests {
         } else {
             tokio::time::timeout(
                 std::time::Duration::from_secs(1),
-                state.recv_released_cancels(),
+                state.recv_released_cancels(|_| true),
             )
             .await
             .unwrap()
@@ -11277,6 +11293,28 @@ mod tests {
             .collect()
     }
 
+    fn take_released(recovery: &mut super::InitialRecovery) -> Vec<String> {
+        if recovery.window.is_some() {
+            return Vec::new();
+        }
+
+        let reports: Vec<_> = recovery.held.drain(..).flatten().collect();
+        report_keys(&reports)
+    }
+
+    fn release_cancel(state: &WsDispatchState, client_order_id: &str, leg: &str) {
+        let cid = ClientOrderId::new(client_order_id);
+        let venue_order_id = VenueOrderId::new(leg);
+        state.register_context(test_context(cid));
+        state.record_venue_order_id(cid, venue_order_id);
+        let modify = state.mark_pending_modify(cid, venue_order_id, Quantity::from("0.0001"));
+        let canceled = make_status_report(Some(client_order_id), leg, OrderStatus::Canceled);
+        let (emitter, _) = test_emitter();
+        let outcome = super::dispatch_order_event(&canceled, state, &emitter, UnixNanos::default());
+        assert_eq!(outcome, super::DispatchOutcome::Skip);
+        state.clear_modify_generation(&cid, modify);
+    }
+
     #[rstest]
     #[case::not_open_at_reconnect(false, Some("100"), true, "101", &["fill T-1", "order 101"])]
     #[case::unbound(true, None, false, "100", &[])]
@@ -11327,13 +11365,7 @@ mod tests {
         recovery.settle(window, HistoryPhase::Initial, true);
 
         assert_eq!(report_keys(&reports), live);
-        assert_eq!(
-            recovery
-                .released
-                .take()
-                .map(|reports| report_keys(&reports)),
-            (!held.is_empty()).then_some(held)
-        );
+        assert_eq!(take_released(&mut recovery), held);
     }
 
     #[rstest]
@@ -11370,7 +11402,7 @@ mod tests {
         // The first read does not cover the second gap, so it releases nothing
         recovery.start(second, &state, &StagedBracketState::default());
         recovery.settle(first, HistoryPhase::Initial, true);
-        assert!(recovery.released.is_none());
+        assert!(take_released(&mut recovery).is_empty());
 
         let mut reports = vec![ExecutionReport::Fill(make_fill_report(
             Some(held_cid.as_str()),
@@ -11382,7 +11414,7 @@ mod tests {
 
         recovery.settle(second, HistoryPhase::Initial, true);
         assert_eq!(
-            report_keys(&recovery.released.take().unwrap()),
+            take_released(&mut recovery),
             ["order 101", "fill T-1", "fill T-3"]
         );
 
@@ -11428,10 +11460,7 @@ mod tests {
         recovery.settle(window, HistoryPhase::Initial, true);
 
         assert!(reports.is_empty());
-        assert_eq!(
-            report_keys(&recovery.released.take().unwrap()),
-            ["fill T-1"]
-        );
+        assert_eq!(take_released(&mut recovery), ["fill T-1"]);
     }
 
     #[rstest]
@@ -11468,7 +11497,7 @@ mod tests {
         recovery.settle(window, HistoryPhase::Initial, true);
 
         assert!(reports.is_empty());
-        assert_eq!(report_keys(&recovery.released.take().unwrap()), expected);
+        assert_eq!(take_released(&mut recovery), expected);
     }
 
     #[rstest]
@@ -11499,13 +11528,252 @@ mod tests {
 
         // The older read can still bind the replacement that makes this cancel stale
         recovery.settle(second, HistoryPhase::Initial, false);
-        assert!(recovery.released.is_none());
+        assert!(take_released(&mut recovery).is_empty());
 
         recovery.settle(super::RecoveryWindow { epoch, ..first }, phase, replayed);
-        assert_eq!(
-            report_keys(&recovery.released.take().unwrap()),
-            ["order 100"]
+        assert_eq!(take_released(&mut recovery), ["order 100"]);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_initial_recovery_delivers_held_reports_after_stream_closes() {
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-CLOSED");
+        state.register_context(test_context(cid));
+        let window = super::RecoveryWindow {
+            ts_start: UnixNanos::default(),
+            epoch: 1,
+        };
+        let mut recovery_window = Some(window);
+        let mut recovery = super::InitialRecovery::default();
+        recovery.start(window, &state, &StagedBracketState::default());
+        recovery.hold(
+            &mut vec![ExecutionReport::Order(make_status_report(
+                Some(cid.as_str()),
+                "100",
+                OrderStatus::Canceled,
+            ))],
+            &state,
         );
+        let mut fallback = super::CancelFallback::default();
+        let http_client = make_http_client();
+        let (history_tx, mut history_rx) = tokio::sync::mpsc::unbounded_channel();
+        // A client that never connected reads as a closed stream
+        let mut ws_client = make_ws_client();
+        let mut next_event = || {
+            super::next_execution_event(
+                &mut recovery_window,
+                &mut recovery,
+                &mut fallback,
+                &mut history_rx,
+                &mut ws_client,
+                &http_client,
+                &state,
+            )
+            .now_or_never()
+        };
+
+        assert!(next_event().is_none(), "the closed stream ended recovery");
+        history_tx
+            .send((
+                Err(anyhow::anyhow!("read failed")),
+                window,
+                HistoryPhase::Initial,
+            ))
+            .unwrap();
+        let mut delivered = Vec::new();
+
+        while let Some((super::NautilusWsMessage::ExecutionReports(reports), _)) =
+            next_event().expect("recovery must finish once the read completes")
+        {
+            delivered.extend(report_keys(&reports));
+        }
+
+        assert_eq!(delivered, ["order 100"]);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_initial_recovery_leaves_released_cancels_in_dispatch_state() {
+        let state = WsDispatchState::new();
+        let window = super::RecoveryWindow {
+            ts_start: UnixNanos::default(),
+            epoch: 1,
+        };
+        let mut recovery_window = Some(window);
+        let mut recovery = super::InitialRecovery::default();
+        release_cancel(&state, "O-RELEASED", "100");
+        recovery.start(window, &state, &StagedBracketState::default());
+        release_cancel(&state, "O-AFTER-RECONNECT", "200");
+        let mut fallback = super::CancelFallback::default();
+        let http_client = make_http_client();
+        let (_history_tx, mut history_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut ws_client = make_ws_client();
+        let mut next_event = || {
+            super::next_execution_event(
+                &mut recovery_window,
+                &mut recovery,
+                &mut fallback,
+                &mut history_rx,
+                &mut ws_client,
+                &http_client,
+                &state,
+            )
+            .now_or_never()
+            .map(|event| match event {
+                Some((super::NautilusWsMessage::ExecutionReports(reports), _)) => {
+                    report_keys(&reports)
+                }
+                event => panic!("expected execution reports: {event:?}"),
+            })
+        };
+
+        assert_eq!(next_event(), Some(vec!["order 200".to_string()]));
+        assert_eq!(next_event(), None);
+        // A session that ends here drops its recovery state, but the client keeps the dispatch state
+        let queued = state
+            .recv_released_cancels(|_| true)
+            .now_or_never()
+            .unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].venue_order_id, VenueOrderId::new("100"));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_released_cancels_go_before_each_held_message() {
+        let state = WsDispatchState::new();
+        let window = super::RecoveryWindow {
+            ts_start: UnixNanos::default(),
+            epoch: 1,
+        };
+        let mut recovery_window = Some(window);
+        let mut recovery = super::InitialRecovery::default();
+        state.register_context(test_context(ClientOrderId::new("O-1")));
+        recovery.start(window, &state, &StagedBracketState::default());
+
+        // The cancel identifies the first fill, so dispatch must see it before that fill
+        for trade_id in ["T-1", "T-2"] {
+            let fill = make_fill_report(None, "100", trade_id);
+            recovery.hold(&mut vec![ExecutionReport::Fill(fill)], &state);
+        }
+        release_cancel(&state, "O-1", "100");
+        recovery.settle(window, HistoryPhase::Initial, true);
+        let mut fallback = super::CancelFallback::default();
+        let http_client = make_http_client();
+        let (_history_tx, mut history_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut ws_client = make_ws_client();
+        let mut next_event = || {
+            super::next_execution_event(
+                &mut recovery_window,
+                &mut recovery,
+                &mut fallback,
+                &mut history_rx,
+                &mut ws_client,
+                &http_client,
+                &state,
+            )
+            .now_or_never()
+            .unwrap()
+            .map(|(message, _)| match message {
+                super::NautilusWsMessage::ExecutionReports(reports) => report_keys(&reports),
+                message => panic!("expected execution reports: {message:?}"),
+            })
+        };
+
+        assert_eq!(next_event(), Some(vec!["order 100".to_string()]));
+        assert_eq!(next_event(), Some(vec!["fill T-1".to_string()]));
+        // Dispatching a held message can release another cancel
+        release_cancel(&state, "O-2", "200");
+        assert_eq!(next_event(), Some(vec!["order 200".to_string()]));
+        assert_eq!(next_event(), Some(vec!["fill T-2".to_string()]));
+        assert_eq!(next_event(), None);
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_overdue_cancel_waits_for_initial_recovery() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new().route("/ws", get(|upgrade| bootstrap_ws(upgrade, false)));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut ws_client = HyperliquidWebSocketClient::new(
+            Some(format!("ws://{address}/ws")),
+            HyperliquidEnvironment::Testnet,
+            None,
+            TransportBackend::default(),
+            None,
+        );
+        ws_client.connect().await.unwrap();
+
+        let state = WsDispatchState::new();
+        let (emitter, _) = test_emitter();
+        let cid = ClientOrderId::new("O-CANCEL-RECOVERING");
+        state.register_context(test_context(cid));
+        let mut canceled = make_status_report(Some(cid.as_str()), "100", OrderStatus::Canceled);
+        canceled.filled_qty = Quantity::from("0.00004");
+        let outcome =
+            super::dispatch_order_event(&canceled, &state, &emitter, UnixNanos::default());
+        assert_eq!(outcome, super::DispatchOutcome::Skip);
+        tokio::time::timeout(Duration::from_secs(10), state.wait_overdue_cancel())
+            .await
+            .unwrap();
+
+        // The newest reconnect's reads both failed while an older initial read is still running
+        let [older, newest] = [1, 2].map(|epoch| super::RecoveryWindow {
+            ts_start: UnixNanos::default(),
+            epoch,
+        });
+        let mut recovery_window = Some(newest);
+        let mut recovery = super::InitialRecovery::default();
+        recovery.start(older, &state, &StagedBracketState::default());
+        recovery.start(newest, &state, &StagedBracketState::default());
+        recovery.settle(newest, HistoryPhase::Initial, false);
+        recovery.settle(newest, HistoryPhase::FollowUp, false);
+        let mut fallback = super::CancelFallback {
+            recovered_epoch: ws_client.active_connection_epoch(),
+            ..super::CancelFallback::default()
+        };
+        assert_eq!(fallback.recovered_epoch, Some(0));
+        let http_client = make_http_client();
+        let (history_tx, mut history_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut next_event = || {
+            super::next_execution_event(
+                &mut recovery_window,
+                &mut recovery,
+                &mut fallback,
+                &mut history_rx,
+                &mut ws_client,
+                &http_client,
+                &state,
+            )
+            .now_or_never()
+        };
+
+        // The older read can still recover the fill that only the parked cancel can identify
+        assert!(next_event().is_none());
+        assert_eq!(
+            state.pending_cancel_client_order_id(VenueOrderId::new("100")),
+            Some(cid)
+        );
+
+        history_tx
+            .send((
+                Err(anyhow::anyhow!("read failed")),
+                older,
+                HistoryPhase::Initial,
+            ))
+            .unwrap();
+        let released = [next_event(), next_event()].map(|event| match event {
+            Some(Some((super::NautilusWsMessage::ExecutionReports(reports), _))) => {
+                report_keys(&reports)
+            }
+            event => panic!("expected execution reports: {event:?}"),
+        });
+        assert_eq!(released, [vec![], vec!["order 100".to_string()]]);
+
+        ws_client.disconnect().await.unwrap();
+        server.abort();
     }
 
     #[rstest]
