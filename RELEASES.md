@@ -28,6 +28,7 @@ Released on TBD (UTC).
 - Changed exhaustive `RiskEngineConfig`/`LiveRiskEngineConfig` literals to require `initial_trading_state` (`Active`)
 - Changed Python `FillReport` and `OrderStatusReport` `to_dict()["avg_px"]` to `str | None`. Parse `str` with `Decimal`
 - Changed Python `ExecutionMassStatus.to_dict()` to encode nested `avg_px` values as strings when set
+- Changed Python `@customdataclass` `to_dict()` to encode set `Decimal` fields as `str`; parse `str` with `Decimal`
 
 ### Security
 
@@ -48,6 +49,7 @@ Released on TBD (UTC).
 - Fixed Parquet consolidation rejecting directories that mix records with and without later optional columns
 - Fixed Parquet consolidation and migration rejecting Arrow records written back from a catalog query
 - Fixed Python `LiveNode` runs omitting the underlying cause of reconciliation and component startup failures
+- Fixed Python `@customdataclass` JSON, Arrow, and Parquet catalog round trips for `Decimal` fields
 - Fixed Binance Spot sending `icebergQty` when `display_qty` is not below the order quantity
 - Fixed Binance book snapshot and bulk instrument requests hanging on failure or cancellation
 - Fixed Binance trade, bar, and open interest requests hanging on failure or cancellation
