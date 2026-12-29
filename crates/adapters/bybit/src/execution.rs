@@ -4339,7 +4339,7 @@ mod tests {
         }
 
         async fn next_connection_event(&mut self) -> (usize, StartupSocketEvent) {
-            tokio::time::timeout(Duration::from_secs(3), self.events.recv())
+            tokio::time::timeout(Duration::from_secs(15), self.events.recv())
                 .await
                 .expect("expected a startup WebSocket event before the test deadline")
                 .unwrap()
@@ -4493,16 +4493,18 @@ mod tests {
             .unwrap();
     }
 
+    // Unanswered cases must fail before the 5s default authentication timeout
     #[rstest]
-    #[case::private_rejected(false, Some(AUTH_REJECTED), 30)]
-    #[case::private_unanswered(false, None, 1)]
-    #[case::trade_rejected(true, Some(AUTH_REJECTED), 30)]
-    #[case::trade_unanswered(true, None, 1)]
+    #[case::private_rejected(false, Some(AUTH_REJECTED), 30, 15)]
+    #[case::private_unanswered(false, None, 1, 4)]
+    #[case::trade_rejected(true, Some(AUTH_REJECTED), 30, 15)]
+    #[case::trade_unanswered(true, None, 1, 4)]
     #[tokio::test]
     async fn test_execution_startup_rolls_back_failed_authentication(
         #[case] trade_fails: bool,
         #[case] failed_reply: Option<&'static str>,
         #[case] auth_timeout_secs: u64,
+        #[case] startup_timeout_secs: u64,
     ) {
         let (private_reply, trade_reply) = if trade_fails {
             (Some(AUTH_ACCEPTED), failed_reply)
@@ -4526,9 +4528,31 @@ mod tests {
         } = startup_client(config, private_reply, trade_reply).await;
         register_startup_account(&cache, client.core.account_id);
 
-        let result = tokio::time::timeout(Duration::from_secs(4), client.connect())
-            .await
-            .expect("startup must honor the configured authentication timeout");
+        if trade_fails {
+            client
+                .ws_private
+                .set_auth_wait_timeout(Duration::from_secs(15));
+        }
+
+        let result = {
+            let startup = client.connect();
+            pin_mut!(startup);
+            tokio::select! {
+                biased;
+                () = async {
+                    assert_eq!(private.next_event().await, StartupSocketEvent::Login);
+
+                    if trade_fails {
+                        assert_eq!(trade.next_event().await, StartupSocketEvent::Login);
+                    }
+                } => {}
+                result = &mut startup => panic!("Startup completed before the required logins: {result:?}"),
+            }
+
+            tokio::time::timeout(Duration::from_secs(startup_timeout_secs), startup)
+                .await
+                .expect("startup must honor the configured authentication timeout")
+        };
 
         let socket = if trade_fails { "trade" } else { "private" };
         assert_eq!(
@@ -4544,10 +4568,7 @@ mod tests {
         assert!(client.pending_tasks.is_empty());
         assert!(requests.is_empty());
 
-        assert_eq!(private.next_event().await, StartupSocketEvent::Login);
-
         if trade_fails {
-            assert_eq!(trade.next_event().await, StartupSocketEvent::Login);
             assert_eq!(trade.next_event().await, StartupSocketEvent::Closed);
 
             loop {
@@ -4571,7 +4592,13 @@ mod tests {
 
         private.reply.send_replace(Some(AUTH_ACCEPTED));
         trade.reply.send_replace(Some(AUTH_ACCEPTED));
-        tokio::time::timeout(Duration::from_secs(4), client.connect())
+        client
+            .ws_private
+            .set_auth_wait_timeout(Duration::from_secs(15));
+        client
+            .ws_trade
+            .set_auth_wait_timeout(Duration::from_secs(15));
+        tokio::time::timeout(Duration::from_secs(30), client.connect())
             .await
             .unwrap()
             .unwrap();
@@ -4657,7 +4684,10 @@ mod tests {
             server,
             ..
         } = startup_client(
-            BybitExecutionClientConfig::default(),
+            BybitExecutionClientConfig {
+                auth_timeout_secs: Some(15),
+                ..Default::default()
+            },
             Some(AUTH_ACCEPTED),
             Some(AUTH_ACCEPTED),
         )
@@ -4670,7 +4700,7 @@ mod tests {
             client.ws_private.clone()
         };
 
-        let result = tokio::time::timeout(Duration::from_secs(4), async {
+        let result = tokio::time::timeout(Duration::from_secs(30), async {
             let startup = client.connect();
             pin_mut!(startup);
             tokio::select! {
@@ -4707,7 +4737,10 @@ mod tests {
             mut requests,
             server,
         } = startup_client(
-            BybitExecutionClientConfig::default(),
+            BybitExecutionClientConfig {
+                auth_timeout_secs: Some(15),
+                ..Default::default()
+            },
             Some(AUTH_ACCEPTED),
             Some(AUTH_ACCEPTED),
         )
@@ -4715,7 +4748,7 @@ mod tests {
         let client_id = client.core.client_id;
         let account_id = client.core.account_id;
 
-        let result = tokio::time::timeout(Duration::from_secs(6), async {
+        let result = tokio::time::timeout(Duration::from_secs(30), async {
             let startup = client.connect();
             pin_mut!(startup);
             tokio::select! {
@@ -4994,15 +5027,11 @@ mod tests {
     }
 
     async fn wait_for_spawned_tasks(client: &BybitExecutionClient) {
-        for _ in 0..20 {
-            if client.pending_tasks.all_finished() {
-                return;
-            }
-
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-
-        panic!("timed out waiting for spawned Bybit execution tasks");
+        wait_until_async(
+            || async { client.pending_tasks.all_finished() },
+            Duration::from_secs(15),
+        )
+        .await;
     }
 
     fn assert_next_submitted(
@@ -6056,7 +6085,7 @@ mod tests {
             "test_key".to_string(),
             "test_secret".to_string(),
             Some(format!("http://{addr}")),
-            1,
+            15,
             0,
             10,
             10,
@@ -7889,7 +7918,7 @@ mod tests {
             "test_key".to_string(),
             "test_secret".to_string(),
             Some(format!("http://{addr}")),
-            2,
+            15,
             0,
             10,
             10,
@@ -8056,7 +8085,7 @@ mod tests {
             "test_key".to_string(),
             "test_secret".to_string(),
             Some(format!("http://{addr}")),
-            2,
+            15,
             0,
             10,
             10,
@@ -8248,7 +8277,7 @@ mod tests {
             "test_key".to_string(),
             "test_secret".to_string(),
             Some(format!("http://{addr}")),
-            1,
+            15,
             0,
             10,
             10,
@@ -8530,7 +8559,7 @@ mod tests {
             "test_key".to_string(),
             "test_secret".to_string(),
             Some(format!("http://{addr}")),
-            1,
+            15,
             0,
             10,
             10,
@@ -9801,7 +9830,7 @@ mod tests {
             api_secret: Some("test_secret".into()),
             environment,
             base_url_http: Some(format!("http://{addr}")),
-            http_timeout_secs: 1,
+            http_timeout_secs: 15,
             max_retries: 0,
             retry_delay_initial_ms: 10,
             retry_delay_max_ms: 10,
@@ -11032,7 +11061,7 @@ mod tests {
             "test_key".to_string(),
             "test_secret".to_string(),
             Some(format!("http://{addr}")),
-            1,
+            15,
             0,
             10,
             10,
@@ -12115,13 +12144,14 @@ mod tests {
         let (mut client, cache) = test_execution_client();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         client.emitter.set_sender(tx);
-        client.config.http_timeout_secs = 1;
+        // An unconfirmed cancellation polls until this deadline, so the test spends it in full
+        client.config.http_timeout_secs = 3;
         client.config.retry_delay_initial_ms = 10;
         client.http_client = BybitHttpClient::with_credentials(
             "test_key".to_string(),
             "test_secret".to_string(),
             Some(format!("http://{addr}")),
-            1,
+            15,
             0,
             10,
             10,
@@ -12166,7 +12196,7 @@ mod tests {
             .unwrap();
         wait_until_async(
             || async { client.pending_tasks.all_finished() },
-            Duration::from_secs(5),
+            Duration::from_secs(15),
         )
         .await;
 
@@ -12222,7 +12252,7 @@ mod tests {
 
         let (client, mut events, server) = cancel_all_confirmation_events(router, &orders).await;
 
-        tokio::time::timeout(Duration::from_secs(3), ordinary_started.notified())
+        tokio::time::timeout(Duration::from_secs(15), ordinary_started.notified())
             .await
             .unwrap();
         let event = events

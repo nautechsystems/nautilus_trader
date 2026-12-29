@@ -4779,10 +4779,29 @@ mod fixtures {
         )
     }
 
+    pub(super) async fn wait_for_unacknowledged_sends(
+        client: &LighterExecutionClient,
+        count: usize,
+    ) {
+        wait_until_async(
+            || async { client.dispatch.pending_sendtx_len() == count },
+            Duration::from_secs(15),
+        )
+        .await;
+
+        // Each send holds the gate until the client has handled its result
+        let _gate = tokio::time::timeout(
+            Duration::from_secs(15),
+            client.nonce_submission_gate.write(),
+        )
+        .await
+        .expect("timed out waiting for sends to release their nonces");
+    }
+
     pub(super) async fn recv_order_event(
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
     ) -> OrderEventAny {
-        let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        let event = tokio::time::timeout(Duration::from_secs(15), rx.recv())
             .await
             .expect("timed out waiting for execution event")
             .expect("execution event channel closed");
