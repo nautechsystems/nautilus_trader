@@ -606,8 +606,11 @@ async fn handle_info(State(state): State<TestServerState>, body: axum::body::Byt
 
 async fn handle_info_user_fills(state: &TestServerState) -> Response {
     if state.pause_next_user_fills.swap(false, Ordering::AcqRel) {
+        // Queue for the release before reporting the pause, so paused requests resume in order
+        let mut release = std::pin::pin!(state.info_release.notified());
+        release.as_mut().enable();
         state.info_started.notify_one();
-        state.info_release.notified().await;
+        release.await;
     }
 
     if state
@@ -3752,19 +3755,27 @@ async fn test_reconnect_older_follow_up_waits_for_newer_initial_read(
     *state.user_fills_response.lock().await = Some(json!([]));
     *state.historical_orders_response.lock().await =
         Some(json!([accepted, external_canceled_order(997, ts_ms + 1)]));
+    state.pause_next_user_fills.store(true, Ordering::Release);
     request_user_streams_reconnect(&registry).await;
-    let bound = recv_order_report(&mut rx, "997").await;
-    assert!(matches!(bound.as_slice(), [OrderEventAny::Accepted(_)]));
+    tokio::time::timeout(Duration::from_secs(10), state.info_started.notified())
+        .await
+        .unwrap();
 
+    // Arm the follow-up pause before letting the initial read finish
     let mut older_orders = vec![external_canceled_order(998, ts_ms + 1)];
 
-    if newer_read_fails {
-        *state.user_fills_response.lock().await = Some(json!([fill]));
-    } else {
+    if !newer_read_fails {
         older_orders.push(canceled.clone());
     }
     *state.historical_orders_response.lock().await = Some(json!(older_orders));
     state.pause_next_user_fills.store(true, Ordering::Release);
+    state.info_release.notify_one();
+    let bound = recv_order_report(&mut rx, "997").await;
+    assert!(matches!(bound.as_slice(), [OrderEventAny::Accepted(_)]));
+
+    if newer_read_fails {
+        *state.user_fills_response.lock().await = Some(json!([fill]));
+    }
     tokio::time::timeout(Duration::from_secs(10), state.info_started.notified())
         .await
         .unwrap();
@@ -3779,9 +3790,15 @@ async fn test_reconnect_older_follow_up_waits_for_newer_initial_read(
         .await
         .unwrap();
 
-    // Waiters release in order, so the older follow-up completes first
+    // Each read task holds the dispatch state until it has handed its history to the stream loop,
+    // so the older follow-up is queued ahead of the newer read once its reference is gone.
+    let holders = Arc::strong_count(client.ws_dispatch_state());
     state.info_release.notify_one();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_until_async(
+        || async { Arc::strong_count(client.ws_dispatch_state()) < holders },
+        Duration::from_secs(10),
+    )
+    .await;
     state
         .fail_user_fills_count
         .store(usize::from(newer_read_fails), Ordering::Release);
@@ -3840,8 +3857,6 @@ async fn test_disconnect_during_initial_read_delivers_held_reports() {
             Duration::from_secs(5),
         )
         .await;
-        // Let the stream loop see the closed socket before the read completes
-        tokio::time::sleep(Duration::from_millis(100)).await;
         state.info_release.notify_one();
     });
     disconnected.unwrap();

@@ -4400,7 +4400,9 @@ async fn next_execution_event(
             let replayed = history_complete && reports.is_ok();
 
             if let Some(older) = initial_recovery.settle(window, phase, replayed) {
-                reports = build_reports(older);
+                reports = build_reports(older).inspect_err(|e| {
+                    log::error!("Failed to replay the older follow-up history read: {e:#}");
+                });
             }
 
             // An older read cannot settle a gap reopened by a newer reconnect
