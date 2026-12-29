@@ -876,11 +876,12 @@ async fn connect_reads_each_event_and_series_once_per_pass() {
         let ids = market_ids(&tickers);
 
         for (n, ticker) in tickers.iter().enumerate() {
-            peer.set_event(ticker, if n % 2 == 0 { "EVENT-A" } else { "EVENT-B" });
+            peer.set_event(ticker, ["EVENT-A", "EVENT-B", "EVENT-C"][n % 3]);
         }
 
         peer.set_series("EVENT-A", "SERIES-A");
         peer.set_series("EVENT-B", "SERIES-B");
+        peer.set_series("EVENT-C", "SERIES-A");
         let (mut client, mut events) = startup_client(&peer, &ids);
 
         client.connect().await.unwrap();
@@ -896,6 +897,7 @@ async fn connect_reads_each_event_and_series_once_per_pass() {
             "/trade-api/v2/series/SERIES-A".into(),
             "/trade-api/v2/events/EVENT-B?exclude_markets=true".into(),
             "/trade-api/v2/series/SERIES-B".into(),
+            "/trade-api/v2/events/EVENT-C?exclude_markets=true".into(),
         ];
         assert_eq!(
             *peer.request_paths.lock().unwrap(),
@@ -904,7 +906,7 @@ async fn connect_reads_each_event_and_series_once_per_pass() {
 
         for (n, id) in ids.iter().enumerate() {
             let instrument = definition(&mut events).await;
-            let series = if n % 2 == 0 { "SERIES-A" } else { "SERIES-B" };
+            let series = if n % 3 == 1 { "SERIES-B" } else { "SERIES-A" };
             assert_eq!(instrument.id, *id);
             assert_eq!(
                 instrument.info.as_ref().unwrap()["series"]["ticker"],
