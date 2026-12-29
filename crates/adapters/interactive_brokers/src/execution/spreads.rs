@@ -186,6 +186,7 @@ impl ExecutionSession {
 pub(super) struct CachedLegFill {
     /// The ID of the leg execution, which `fill` names with the leg's position.
     pub(super) execution_id: TradeId,
+    pub(super) spread_order_id: ClientOrderId,
     pub(super) fill: FillReport,
 }
 
@@ -311,6 +312,7 @@ impl InteractiveBrokersExecutionClient {
     /// Returns the leg fills of the combo orders `is_cached` names, whose combo fill is in
     /// `evidence`, under the identities the live path gives them.
     pub(super) fn cached_combo_leg_fills(
+        &self,
         evidence: &FillEvidence,
         is_cached: impl Fn(&ClientOrderId) -> bool,
     ) -> Vec<CachedLegFill> {
@@ -324,14 +326,42 @@ impl InteractiveBrokersExecutionClient {
                         && is_spread_instrument_id(&report.instrument_id)
                 })?;
                 let spread_order_id = spread.client_order_id.filter(&is_cached)?;
+                let mut leg = leg.clone();
+                leg.instrument_id = self.spread_leg_id(&spread.instrument_id, &leg.instrument_id);
                 let client_order_id =
                     Self::leg_client_order_id(spread_order_id.as_str(), &leg.instrument_id);
                 Some(CachedLegFill {
                     execution_id: leg.trade_id,
-                    fill: Self::leg_fill_report(leg, &spread.instrument_id, client_order_id),
+                    spread_order_id,
+                    fill: Self::leg_fill_report(&leg, &spread.instrument_id, client_order_id),
                 })
             })
             .collect()
+    }
+
+    // The spread's own ID for the leg whose contract `instrument_id` names, as the live path
+    // names a leg
+    fn spread_leg_id(
+        &self,
+        spread_instrument_id: &InstrumentId,
+        instrument_id: &InstrumentId,
+    ) -> InstrumentId {
+        let contract_id = |id: &InstrumentId| {
+            self.instrument_provider
+                .instrument_id_to_ib_contract(id)
+                .map(|contract| contract.contract_id)
+                .filter(|contract_id| *contract_id != 0)
+        };
+        let reported = contract_id(instrument_id);
+
+        parse_spread_instrument_id_to_legs(spread_instrument_id)
+            .ok()
+            .and_then(|legs| {
+                legs.into_iter()
+                    .map(|(leg_id, _)| leg_id)
+                    .find(|leg_id| reported.is_some() && contract_id(leg_id) == reported)
+            })
+            .unwrap_or(*instrument_id)
     }
 
     pub(super) fn get_leg_position(

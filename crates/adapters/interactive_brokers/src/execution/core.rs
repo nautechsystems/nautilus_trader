@@ -131,6 +131,7 @@ use super::{
     incarnations::OrderIncarnationGroup,
     order_state::{CancelWhenWorked, shows_unconfirmed_cancel},
     parse::parse_order_data_to_report,
+    spreads::CachedLegFill,
     unconfirmed_orders::{
         Action as UnconfirmedAction, Link as UnconfirmedLink, Log as UnconfirmedLog,
         SPEC_GAP_LOG_PREFIX, TrackerEvent as UnconfirmedTrackerEvent, UnconfirmedOrders,
@@ -1323,27 +1324,129 @@ impl InteractiveBrokersExecutionClient {
         Ok(())
     }
 
-    // The leg fills of cached combo orders that the order update stream delivered and the cache
-    // does not hold yet: their events apply once the node has started
-    fn queued_combo_leg_fills(
+    // Publishes the leg fills of cached combo orders that the cache holds but no cached position
+    // does, so the leg positions of the order's strategy get them: a leg has no order of its own,
+    // and a report of its fill would make an external one
+    async fn publish_missed_combo_leg_fills(&self) -> anyhow::Result<()> {
+        let has_combo_order = self
+            .core
+            .cache()
+            .orders_refs(None, None, None, None, None)
+            .iter()
+            .any(|order| {
+                order.account_id() == Some(self.core.account_id)
+                    && is_spread_instrument_id(&order.instrument_id())
+            });
+
+        if !has_combo_order {
+            return Ok(());
+        }
+        let ts_init = get_atomic_clock_realtime().get_time_ns();
+        // The most IB serves: the fills of a node that was down can be from earlier days
+        let window = u64::from(MAX_EXECUTION_DAYS.unsigned_abs()) * NANOSECONDS_IN_DAY;
+        let cmd = GenerateFillReportsBuilder::default()
+            .ts_init(ts_init)
+            .start(Some(UnixNanos::from(
+                ts_init.as_u64().saturating_sub(window),
+            )))
+            .build()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let evidence = self.report_client()?.generate_fill_evidence(cmd).await?;
+        self.publish_cached_combo_leg_fills(&evidence)?;
+        Ok(())
+    }
+
+    // Publishes each leg fill of a cached combo order that no cached position holds, once, and
+    // returns those fills: their events apply after the reports of the same read
+    fn publish_cached_combo_leg_fills(
         &self,
         evidence: &parse::FillEvidence,
     ) -> anyhow::Result<Vec<FillReport>> {
-        let state = self.orders.lock()?;
-        let cache = self.core.cache();
+        let legs = {
+            let cache = self.core.cache();
+            self.cached_combo_leg_fills(evidence, |id| cache.order(id).is_some())
+        };
+        let mut unapplied = Vec::new();
 
-        Ok(
-            Self::cached_combo_leg_fills(evidence, |id| cache.order(id).is_some())
-                .into_iter()
-                .filter(|leg| {
-                    state
-                        .streamed_executions
-                        .contains_key(leg.execution_id.as_str())
-                        && !self.position_holds_trade(&leg.fill)
-                })
-                .map(|leg| leg.fill)
-                .collect(),
-        )
+        for CachedLegFill {
+            execution_id,
+            spread_order_id,
+            fill,
+        } in legs
+        {
+            if self.position_holds_trade(&fill) {
+                continue;
+            }
+            // The order update stream can have published it, or publish it later
+            let publish = {
+                let mut state = self.orders.lock()?;
+                let order_id = state.order_id_map.get(&spread_order_id).copied();
+                order_id
+                    .and_then(|order_id| state.order_mut(order_id))
+                    .is_none_or(|order| order.spread_fill_ids.insert(execution_id.to_string()))
+            };
+
+            if publish {
+                let event = self.combo_leg_filled(&spread_order_id, &fill)?;
+                get_exec_event_sender()
+                    .send(ExecutionEvent::Order(OrderEventAny::Filled(event)))?;
+            }
+            unapplied.push(fill);
+        }
+        Ok(unapplied)
+    }
+
+    // The fill event of a combo leg, under the trader and strategy of the combo order
+    fn combo_leg_filled(
+        &self,
+        spread_order_id: &ClientOrderId,
+        fill: &FillReport,
+    ) -> anyhow::Result<OrderFilled> {
+        let cache = self.core.cache();
+        let order = cache
+            .order(spread_order_id)
+            .with_context(|| format!("Order {spread_order_id} is not cached"))?;
+        let instrument = self
+            .instrument_provider
+            .find(&fill.instrument_id)
+            .with_context(|| format!("Leg instrument {} is not loaded", fill.instrument_id))?;
+        let mut client_order_id = fill
+            .client_order_id
+            .context("Leg fill has no client order ID")?;
+        let mut venue_order_id = fill.venue_order_id;
+
+        // An earlier start that did not cache the combo order made an order of the leg, which
+        // ended with the fills it had: a later fill needs IDs of its own
+        if cache.order(&client_order_id).is_some()
+            || cache.client_order_id(&venue_order_id).is_some()
+        {
+            client_order_id = ClientOrderId::from(format!("{client_order_id}-{}", fill.trade_id));
+            venue_order_id = VenueOrderId::from(format!("{venue_order_id}-{}", fill.trade_id));
+        }
+
+        Ok(OrderFilled::new(
+            order.trader_id(),
+            order.strategy_id(),
+            fill.instrument_id,
+            client_order_id,
+            venue_order_id,
+            fill.account_id,
+            fill.trade_id,
+            fill.order_side,
+            order.order_type(),
+            fill.last_qty,
+            fill.last_px,
+            instrument.quote_currency(),
+            LiquiditySide::NoLiquiditySide,
+            UUID4::new(),
+            fill.ts_event,
+            fill.ts_init,
+            true,
+            None,
+            Some(fill.commission),
+            None,
+            None,
+        ))
     }
 
     // Whether a cached position, open, closed, or an archived cycle, holds the trade of `fill`
@@ -1352,7 +1455,7 @@ impl InteractiveBrokersExecutionClient {
         let account_id = Some(&fill.account_id);
 
         cache
-            .positions(None, Some(&fill.instrument_id), None, account_id, None)
+            .positions(None, None, None, account_id, None)
             .iter()
             .any(|position| {
                 position.trade_ids.contains(&fill.trade_id)
@@ -1361,10 +1464,7 @@ impl InteractiveBrokersExecutionClient {
             || cache
                 .position_snapshots(None, account_id)
                 .iter()
-                .any(|position| {
-                    position.instrument_id == fill.instrument_id
-                        && position.trade_ids.contains(&fill.trade_id)
-                })
+                .any(|position| position.trade_ids.contains(&fill.trade_id))
     }
 
     // Takes `fills` out of the positions IB reports, so reconciliation leaves them to their events
@@ -2435,6 +2535,11 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
         self.publish_order_and_fill_instruments(client.as_ref())
             .await;
 
+        // Before startup reconciliation and the strategies start, so both see the leg positions
+        if let Err(e) = self.publish_missed_combo_leg_fills().await {
+            log::warn!("Failed to read the IB leg fills of cached combo orders: {e:#}");
+        }
+
         // Subscribe to PnL updates
         let client_for_pnl = Arc::clone(&client); // Clone Arc
 
@@ -2710,8 +2815,9 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
             &fill_evidence,
             &self.instrument_provider,
         );
-        let queued_leg_fills = self.queued_combo_leg_fills(&fill_evidence)?;
-        self.exclude_from_position_reports(&mut position_reports, &queued_leg_fills, ts_now);
+        // Those a connect did not apply, as for a fill made since
+        let unapplied_leg_fills = self.publish_cached_combo_leg_fills(&fill_evidence)?;
+        self.exclude_from_position_reports(&mut position_reports, &unapplied_leg_fills, ts_now);
         let (leg_order_reports, leg_fill_reports) = Self::spread_leg_reconciliation_reports(
             &fill_evidence,
             |client_order_id| self.core.cache().order(client_order_id).is_some(),

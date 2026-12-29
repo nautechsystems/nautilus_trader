@@ -13656,7 +13656,7 @@ async fn test_startup_validates_occ_listings_for_working_spreads(
 ) {
     let _ = log::set_logger(&RECOVERY_WARNINGS);
     log::set_max_level(log::LevelFilter::Warn);
-    let (mut client, _, cache) =
+    let (mut client, _events, cache) =
         create_test_execution_client_for_account(AccountId::from("IB-DU123"));
     let provider = &client.instrument_provider;
     let (spread_id, owner, alias, _) = cache_occ_spread(provider, true);
@@ -22761,7 +22761,7 @@ async fn spread_mass_status_uses_broker_identity_over_order_reference(#[case] co
         done_rx,
     ));
     let cache = Rc::new(RefCell::new(Cache::default()));
-    let (client, _, spread_id) = connect_query_test_client(port, cache.clone()).await;
+    let (client, _events, spread_id) = connect_query_test_client(port, cache.clone()).await;
     let account_id = client.core.account_id;
     let parent_id = ClientOrderId::from("O-123");
     let hedge_id = ClientOrderId::from("O-123:hedge");
@@ -28953,7 +28953,7 @@ async fn test_terminal_recovery_mass_status_uses_retry_evidence() {
         done_rx,
     ));
     let cache = Rc::new(RefCell::new(Cache::default()));
-    let (client, _, spread_id) = connect_query_test_client(port, cache.clone()).await;
+    let (client, _events, spread_id) = connect_query_test_client(port, cache.clone()).await;
     let id = ClientOrderId::from("O-COMBO");
     let venue_id = ib_venue_order_id(QUERY_COMBO_ORDER_ID, TEST_COMBO_PERM_ID);
     let mut order = OrderTestBuilder::new(OrderType::Limit)
@@ -39979,10 +39979,15 @@ impl VenueFill {
             side,
             ..combo.clone()
         };
+        let (long_side, short_side) = if order.action == "BUY" {
+            ("BOT", "SLD")
+        } else {
+            ("SLD", "BOT")
+        };
         vec![
             combo.clone(),
-            leg("02.01", VENUE_SHORT_LEG, "SLD"),
-            leg("03.01", VENUE_LONG_LEG, "BOT"),
+            leg("02.01", VENUE_SHORT_LEG, short_side),
+            leg("03.01", VENUE_LONG_LEG, long_side),
         ]
     }
 
@@ -40534,12 +40539,64 @@ struct StartupRun {
     after_start: Vec<VenueFill>,
 }
 
+// What a node's cache database holds for the next start
+#[derive(Default)]
+struct SavedCache {
+    orders: Vec<OrderAny>,
+    positions: Vec<Position>,
+    snapshots: Vec<Position>,
+}
+
+impl SavedCache {
+    fn of(cache: &Rc<RefCell<Cache>>) -> Self {
+        let cache = cache.borrow();
+        Self {
+            orders: cache
+                .orders(None, None, None, None, None)
+                .iter()
+                .map(|order| (**order).clone())
+                .collect(),
+            positions: cache
+                .positions(None, None, None, None, None)
+                .iter()
+                .map(|position| (**position).clone())
+                .collect(),
+            snapshots: cache.position_snapshots(None, None),
+        }
+    }
+
+    fn restore(&self, cache: &Rc<RefCell<Cache>>) {
+        let mut cache = cache.borrow_mut();
+
+        for order in &self.orders {
+            cache
+                .add_order(order.clone(), None, Some(ClientId::from("IB")), false)
+                .unwrap();
+        }
+
+        for position in &self.snapshots {
+            cache.snapshot_position(position).unwrap();
+        }
+
+        // A database holds the events of a position's current cycle, not of its archived ones
+        for position in &self.positions {
+            let instrument = cache.instrument(&position.instrument_id).unwrap().clone();
+            let mut rebuilt = Position::new(&instrument, position.events[0].clone());
+
+            for event in &position.events[1..] {
+                rebuilt.apply(event);
+            }
+            cache.add_position(&rebuilt, OmsType::Netting).unwrap();
+        }
+    }
+}
+
 // Starts a live node with the IB execution client against `run.venue`, on the cache `seed` fills
 // with the instruments of the tests, then stops it, which applies the events still queued
 async fn start_node_against(
     run: StartupRun,
     seed: impl FnOnce(&Rc<RefCell<Cache>>, &[InstrumentAny]),
-) -> (anyhow::Result<()>, StartedState) {
+) -> (anyhow::Result<()>, StartedState, SavedCache) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
@@ -40597,10 +40654,11 @@ async fn start_node_against(
     }
     // Disposal clears the cache
     let state = StartedState::of(&cache);
+    let saved = SavedCache::of(&cache);
     node.dispose();
     done_tx.send(()).unwrap();
     server.await.unwrap();
-    (result, state)
+    (result, state, saved)
 }
 
 fn venue_order(
@@ -40679,7 +40737,7 @@ async fn test_startup_counts_a_fill_made_at_any_point_once(
         after_start: Vec::new(),
     };
 
-    let (result, state) = start_node_against(run, |cache, instruments| {
+    let (result, state, _) = start_node_against(run, |cache, instruments| {
         cache_position(cache, &instruments[0], OrderSide::Buy, "1");
         cache_working_order(cache, &order, instruments[0].id());
     })
@@ -40709,7 +40767,7 @@ async fn test_startup_counts_a_fill_made_after_the_start_once() {
         after_start: vec![VenueFill::of(&order, "E-FILL.01.01", 1.0)],
     };
 
-    let (result, state) = start_node_against(run, |cache, instruments| {
+    let (result, state, _) = start_node_against(run, |cache, instruments| {
         cache_position(cache, &instruments[0], OrderSide::Buy, "1");
         cache_working_order(cache, &order, instruments[0].id());
     })
@@ -40756,7 +40814,7 @@ async fn test_startup_counts_another_clients_fill_once(#[case] at: FillPoint) {
         after_start: Vec::new(),
     };
 
-    let (result, state) = start_node_against(run, |cache, instruments| {
+    let (result, state, _) = start_node_against(run, |cache, instruments| {
         cache_position(cache, &instruments[0], OrderSide::Buy, "1");
     })
     .await;
@@ -40777,14 +40835,17 @@ async fn test_startup_counts_another_clients_fill_once(#[case] at: FillPoint) {
     );
 }
 
+#[rstest]
+#[case::before_positions(FillPoint::Before(261, 1))]
+#[case::between_positions_and_executions(FillPoint::After(261, 1))]
 #[tokio::test]
-async fn test_startup_counts_a_cached_combo_leg_fill_once() {
+async fn test_startup_counts_a_cached_combo_leg_fill_once(#[case] at: FillPoint) {
     let order = venue_order("O-COMBO", VENUE_COMBO, "BUY", 1.0);
     let run = StartupRun {
         venue: StartupVenue {
             orders: vec![order.clone()],
             steps: vec![FillStep {
-                at: FillPoint::Before(261, 1),
+                at,
                 fills: VenueFill::combo(&order, "E-COMBO", 1.0),
                 streamed: true,
             }],
@@ -40794,7 +40855,7 @@ async fn test_startup_counts_a_cached_combo_leg_fill_once() {
         after_start: Vec::new(),
     };
 
-    let (result, state) = start_node_against(run, |cache, _| {
+    let (result, state, _) = start_node_against(run, |cache, _| {
         cache_working_order(cache, &order, create_test_spread_instrument());
     })
     .await;
@@ -40832,7 +40893,7 @@ async fn test_startup_counts_a_currency_pair_fill_once_with_a_lookback() {
         after_start: Vec::new(),
     };
 
-    let (result, state) = start_node_against(run, |cache, _| {
+    let (result, state, _) = start_node_against(run, |cache, _| {
         cache_working_order(cache, &order, InstrumentId::from("EUR/USD.IDEALPRO"));
     })
     .await;
@@ -40866,7 +40927,7 @@ async fn test_startup_fails_when_executions_never_stop() {
         after_start: Vec::new(),
     };
 
-    let (result, _) = start_node_against(run, |cache, _| {
+    let (result, _, _) = start_node_against(run, |cache, _| {
         cache_working_order(cache, &order, equity_aapl().id());
     })
     .await;
@@ -40876,5 +40937,280 @@ async fn test_startup_fails_when_executions_never_stop() {
         "Failed to get mass status from IB: IB made a new execution during every read of the \
          account for 2s, so the positions and orders cannot be matched to the executions; start \
          the node again when the account is quiet"
+    );
+}
+
+fn combo_order(
+    order_ref: &'static str,
+    perm_id: i64,
+    action: &'static str,
+    quantity: f64,
+) -> VenueOrder {
+    let order = venue_order(order_ref, VENUE_COMBO, action, quantity);
+    VenueOrder {
+        order_id: order.order_id + i32::try_from(perm_id - TEST_COMBO_PERM_ID).unwrap(),
+        perm_id,
+        ..order
+    }
+}
+
+// The leg positions of `quantity` combos `strategy_id` holds
+fn leg_positions(strategy_id: &str, quantity: Decimal) -> Vec<(String, String, Decimal)> {
+    open_positions(&[
+        ("SPY C400.SMART", strategy_id, quantity),
+        ("SPY C410.SMART", strategy_id, -quantity),
+    ])
+}
+
+// Starts a node on `saved` against TWS as it stands after `fills` of `orders`
+async fn restart_node_after(
+    orders: &[VenueOrder],
+    fills: &[Vec<VenueFill>],
+    saved: &SavedCache,
+) -> (StartedState, SavedCache) {
+    let mut venue = StartupVenue {
+        orders: orders.to_vec(),
+        ..Default::default()
+    };
+    venue.apply(&fills.concat());
+    let run = StartupRun {
+        venue,
+        lookback_mins: None,
+        after_start: Vec::new(),
+    };
+
+    let (result, state, saved) = start_node_against(run, |cache, _| saved.restore(cache)).await;
+
+    result.unwrap();
+    (state, saved)
+}
+
+// The cache of a strategy whose combo order TWS works
+fn saved_combo_orders(orders: &[VenueOrder]) -> SavedCache {
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    register_account(&cache, AccountId::from("IB-DU123"));
+
+    for order in orders {
+        cache_working_order(&cache, order, create_test_spread_instrument());
+    }
+    SavedCache::of(&cache)
+}
+
+// Leg fills made while the node was down reach the leg positions of the strategy once, over two
+// restarts, and the later fill of the partly filled order joins them
+#[tokio::test]
+async fn test_restarts_apply_each_leg_fill_of_a_cached_combo_once() {
+    let orders = [combo_order("O-COMBO", TEST_COMBO_PERM_ID, "BUY", 2.0)];
+    let first = VenueFill::combo(&orders[0], "E-FIRST", 1.0);
+    let second = VenueFill::combo(&orders[0], "E-SECOND", 1.0);
+    let commission = |saved: &SavedCache| {
+        saved
+            .positions
+            .iter()
+            .map(|position| position.commissions())
+            .collect::<Vec<_>>()
+    };
+
+    let (applied, saved) = restart_node_after(
+        &orders,
+        std::slice::from_ref(&first),
+        &saved_combo_orders(&orders),
+    )
+    .await;
+    let (repeated, saved) = restart_node_after(&orders, std::slice::from_ref(&first), &saved).await;
+    let (added, saved) = restart_node_after(&orders, &[first, second], &saved).await;
+
+    let one = StartedState {
+        positions: leg_positions("S-001", dec!(1)),
+        fills: order_fills(&[("O-COMBO", &["E-FIRST.01.01"])]),
+        external_fills: Vec::new(),
+    };
+    assert_eq!(applied, one);
+    assert_eq!(repeated, one);
+    assert_eq!(
+        added,
+        StartedState {
+            positions: leg_positions("S-001", dec!(2)),
+            fills: order_fills(&[("O-COMBO", &["E-FIRST.01.01", "E-SECOND.01.01"])]),
+            external_fills: Vec::new(),
+        }
+    );
+    assert_eq!(
+        commission(&saved),
+        vec![vec![Money::from("1.60 USD")], vec![Money::from("1.60 USD")]]
+    );
+}
+
+#[tokio::test]
+async fn test_restart_applies_the_leg_fill_the_cache_lacks() {
+    let orders = [combo_order("O-COMBO", TEST_COMBO_PERM_ID, "BUY", 1.0)];
+    let fills = VenueFill::combo(&orders[0], "E-COMBO", 1.0);
+    let without_short_leg: Vec<VenueFill> = fills
+        .iter()
+        .filter(|fill| fill.contract.contract_id != VENUE_SHORT_LEG.contract_id)
+        .cloned()
+        .collect();
+
+    let (partial, saved) =
+        restart_node_after(&orders, &[without_short_leg], &saved_combo_orders(&orders)).await;
+    let (complete, _) = restart_node_after(&orders, &[fills], &saved).await;
+
+    assert_eq!(
+        partial.positions,
+        open_positions(&[("SPY C400.SMART", "S-001", dec!(1))])
+    );
+    assert_eq!(complete.positions, leg_positions("S-001", dec!(1)));
+    assert_eq!(complete.external_fills, Vec::<Vec<String>>::new());
+}
+
+// The first cycle of each leg position is in its archive, not in the open position, and the
+// order update stream repeats its execution after the start
+#[tokio::test]
+async fn test_leg_fills_of_a_closed_position_cycle_are_not_applied_again() {
+    let orders = [
+        combo_order("O-OPEN", TEST_COMBO_PERM_ID, "BUY", 1.0),
+        combo_order("O-CLOSE", TEST_COMBO_PERM_ID + 1, "SELL", 1.0),
+        combo_order("O-REOPEN", TEST_COMBO_PERM_ID + 2, "BUY", 1.0),
+    ];
+    let fills = [
+        VenueFill::combo(&orders[0], "E-OPEN", 1.0),
+        VenueFill::combo(&orders[1], "E-CLOSE", 1.0),
+        VenueFill::combo(&orders[2], "E-REOPEN", 1.0),
+    ];
+    let mut venue = StartupVenue {
+        orders: orders.to_vec(),
+        ..Default::default()
+    };
+    venue.apply(&fills.concat());
+    let run = StartupRun {
+        venue,
+        lookback_mins: None,
+        after_start: fills[0].clone(),
+    };
+    let working = saved_combo_orders(&orders);
+
+    let (result, applied, saved) = start_node_against(run, |cache, _| working.restore(cache)).await;
+    // TWS no longer lists the close, so only the archive shows that the opening fill is applied
+    let restart = StartupRun {
+        venue: StartupVenue {
+            positions: vec![(VENUE_LONG_LEG, 1.0), (VENUE_SHORT_LEG, -1.0)],
+            orders: orders.to_vec(),
+            fills: [fills[0].clone(), fills[2].clone()].concat(),
+            ..Default::default()
+        },
+        lookback_mins: None,
+        after_start: Vec::new(),
+    };
+    let (restart_result, restarted, _) =
+        start_node_against(restart, |cache, _| saved.restore(cache)).await;
+
+    result.unwrap();
+    restart_result.unwrap();
+    assert_eq!(saved.snapshots.len(), 2);
+    assert_eq!(applied.positions, leg_positions("S-001", dec!(1)));
+    assert_eq!(restarted.positions, leg_positions("S-001", dec!(1)));
+    assert_eq!(restarted.external_fills, Vec::<Vec<String>>::new());
+}
+
+// A combo order placed in TWS is external, and so are the orders its legs got while the node did
+// not cache it. A fill made later reaches the same external positions
+#[tokio::test]
+async fn test_restart_applies_the_later_leg_fill_of_a_combo_placed_in_tws() {
+    let orders = [combo_order("", TEST_COMBO_PERM_ID, "BUY", 2.0)];
+    let first = VenueFill::combo(&orders[0], "E-FIRST", 1.0);
+    let second = VenueFill::combo(&orders[0], "E-SECOND", 1.0);
+
+    let (adopted, saved) = restart_node_after(
+        &orders,
+        std::slice::from_ref(&first),
+        &SavedCache::default(),
+    )
+    .await;
+    let (added, _) = restart_node_after(&orders, &[first, second], &saved).await;
+
+    let leg_fills = [
+        vec!["E-FIRST.02.01-1".to_string()],
+        vec!["E-FIRST.03.01-0".to_string()],
+    ];
+    assert_eq!(adopted.positions, leg_positions("EXTERNAL", dec!(1)));
+    assert_eq!(
+        adopted.external_fills,
+        [vec!["E-FIRST.01.01".to_string()]]
+            .into_iter()
+            .chain(leg_fills.clone())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(added.positions, leg_positions("EXTERNAL", dec!(2)));
+    assert_eq!(
+        added.external_fills,
+        [vec![
+            "E-FIRST.01.01".to_string(),
+            "E-SECOND.01.01".to_string()
+        ]]
+        .into_iter()
+        .chain(leg_fills)
+        .collect::<Vec<_>>()
+    );
+}
+
+// A second mass status before the events apply, as with an order the client tracks, publishes no
+// leg fill again
+#[rstest]
+#[tokio::test]
+async fn test_mass_status_publishes_each_cached_combo_leg_fill_once() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+
+    let server = tokio::spawn(serve_order_lists_venue(
+        listener,
+        vec![combo_open_order_frame("Submitted")],
+        Vec::new(),
+        combo_execution_frames,
+        done_rx,
+    ));
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let (client, mut events, spread_id) = connect_query_test_client(port, cache.clone()).await;
+    let order = VenueOrder {
+        order_id: QUERY_COMBO_ORDER_ID,
+        ..combo_order("O-COMBO", TEST_COMBO_PERM_ID, "BUY", 1.0)
+    };
+    cache_working_order(&cache, &order, spread_id);
+    track_query_combo_order(&client, spread_id);
+
+    client.generate_mass_status(None).await.unwrap();
+    client.generate_mass_status(None).await.unwrap();
+
+    done_tx.send(()).unwrap();
+    server.await.unwrap();
+    let mut filled = Vec::new();
+
+    while let Ok(event) = events.try_recv() {
+        if let ExecutionEvent::Order(OrderEventAny::Filled(fill)) = event {
+            filled.push((
+                fill.strategy_id,
+                fill.client_order_id.to_string(),
+                fill.order_side,
+                fill.last_qty,
+            ));
+        }
+    }
+    filled.sort_by(|a, b| a.1.cmp(&b.1));
+    assert_eq!(
+        filled,
+        vec![
+            (
+                StrategyId::from("S-001"),
+                "O-COMBO-LEG-SPY C400".to_string(),
+                OrderSide::Buy,
+                Quantity::from(1),
+            ),
+            (
+                StrategyId::from("S-001"),
+                "O-COMBO-LEG-SPY C410".to_string(),
+                OrderSide::Sell,
+                Quantity::from(1),
+            ),
+        ]
     );
 }

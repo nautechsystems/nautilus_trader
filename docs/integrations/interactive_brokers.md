@@ -1512,7 +1512,8 @@ of 30 seconds ends such a start before the default `request_timeout` of 60 secon
 A fill that the stream delivers during the start reaches the cache after the node starts. The mass status
 leaves it to the stream where the reports cannot give it to both the order and the position:
 
-- **Cached combo leg**: the fill is taken out of the leg's position report.
+- **Cached combo leg**: the fill is taken out of the leg's position report, see
+  [Generic spreads](#generic-spreads).
 - **Currency pair with `reconciliation_lookback_mins` set**: the order is left out of the order and fill
   reports when the stream delivered each of its fills that the cache lacks.
 
@@ -1943,9 +1944,20 @@ be loaded is logged with the cause, and only its fills are skipped. Startup fill
 combo-level fills. For a combo order the cache does not hold, such as after a restart with an empty cache, the
 mass status also reports each leg as a filled order with its fills, under the client order ID, venue order ID,
 and trade ID the live path gives the leg fill. The leg positions then rebuild from those fills with their
-commissions. The mass status leaves out all legs of a combo order the cache holds, as the live path applied the
-leg fills it received. A leg fill IB made while the node was down then reconciles from IB's position reports,
-without its execution or commission.
+commissions. For a combo order the cache holds, a report cannot keep the order's strategy, so the execution client
+publishes an `OrderFilled` event for each leg fill that no cached position holds, open, closed, or archived.
+The event has the identity and commission the live path gives the leg fill, and the combo order's strategy:
+
+- **On connect**: the client reads the executions of the last 7 days when the cache holds a combo order.
+  These events apply before startup reconciliation, so the strategies start with the leg positions.
+- **In the mass status**: the client publishes the leg fills still missing, such as one made since the
+  connect. Their events apply after the node starts, and the leg position reports leave them out until then.
+
+When an earlier start did not cache the combo order, its legs got orders of their own, which ended with the
+fills they had. A later leg fill then takes these leg IDs with the execution ID as a suffix.
+
+A position that the node no longer holds, such as a purged closed one, does not show its fills as applied.
+The client publishes such a fill again, and reconciliation offsets it against the position IB reports.
 
 Startup skips orders whose security type is excluded by `filter_sec_types`. For other orders,
 startup fails if the adapter cannot resolve a listed order that could still be working. A later
