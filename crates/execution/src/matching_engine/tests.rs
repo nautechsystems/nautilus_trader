@@ -1567,6 +1567,90 @@ fn test_position_sync_includes_newly_activated_oto_child(#[values(false, true)] 
     assert_eq!(child.leaves_qty(), Quantity::from("2.000"));
 }
 
+// An unapplied amendment decides which position a linked order reduces, as it does once applied
+#[rstest]
+fn test_reduce_only_linked_order_matches_position_by_amended_quantity() {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let mut engine = OrderMatchingEngine::new(
+        instrument.clone(),
+        1,
+        FillModelHandle::default(),
+        FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into(),
+        BookType::L2_MBP,
+        OmsType::Hedging,
+        AccountType::Margin,
+        Rc::new(RefCell::new(VirtualClock::new())),
+        cache.clone(),
+        OrderMatchingEngineConfig::default(),
+    );
+    engine.set_event_handler(Rc::new(|_| {}));
+    let position_id = PositionId::from("LINKED-POSITION");
+    let (_, fill) = pending_position_fill(
+        &instrument,
+        position_id,
+        "LINKED-OPEN",
+        OrderSide::Buy,
+        "1.000",
+    );
+    let account_id = fill.account_id;
+    cache
+        .borrow_mut()
+        .add_position(&Position::new(&instrument, fill), OmsType::Hedging)
+        .unwrap();
+    let linked_id = ClientOrderId::from("LINKED-EXIT");
+    let mut linked = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .client_order_id(linked_id)
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("1.000"))
+        .price(Price::from("2000.00"))
+        .reduce_only(true)
+        .submit(true)
+        .build();
+    let closing = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(instrument.id())
+        .client_order_id(ClientOrderId::from("LINKED-CLOSE"))
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("1.000"))
+        .linked_order_ids(vec![linked_id])
+        .build();
+    process_cached_order(&mut engine, &mut linked, account_id);
+    assert_eq!(
+        engine.reduce_only_linked_order_ids(&closing, Some(position_id)),
+        vec![linked_id]
+    );
+
+    engine.process_modify(
+        &ModifyOrder::new(
+            linked.trader_id(),
+            None,
+            linked.strategy_id(),
+            instrument.id(),
+            linked_id,
+            None,
+            Some(Quantity::from("1.500")),
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ),
+        account_id,
+    );
+
+    assert_eq!(
+        cache.borrow().order(&linked_id).unwrap().quantity(),
+        Quantity::from("1.000")
+    );
+    assert!(
+        engine
+            .reduce_only_linked_order_ids(&closing, Some(position_id))
+            .is_empty()
+    );
+}
+
 pub(super) fn pending_position_fill(
     instrument: &InstrumentAny,
     position_id: PositionId,

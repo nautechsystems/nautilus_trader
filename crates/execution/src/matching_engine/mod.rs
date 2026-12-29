@@ -1386,20 +1386,15 @@ impl OrderMatchingEngine {
             .iter_orders()
             .filter(|order| {
                 !self.resting_order_matches_current_instrument(order)
-                    || !self.cached_order_matches_current_instrument(order.client_order_id)
+                    || !self.order_matches_current_instrument(order.client_order_id)
             })
             .map(|order| order.client_order_id)
             .collect();
 
         for client_order_id in client_order_ids {
-            let order = self
-                .cache
-                .borrow()
-                .order(&client_order_id)
-                .map(|o| o.clone());
-
-            if let Some(order) = order
-                && (order.is_inflight() || order.is_open())
+            // The cache can still show an order in the book as local
+            if let Some(order) = self.order_snapshot(client_order_id)
+                && !order.is_closed()
             {
                 log::warn!(
                     "Canceling order {client_order_id} after instrument update: \
@@ -1417,13 +1412,10 @@ impl OrderMatchingEngine {
         }
     }
 
-    fn cached_order_matches_current_instrument(&self, client_order_id: ClientOrderId) -> bool {
-        self.cache
-            .borrow()
-            .order(&client_order_id)
-            .is_none_or(|order| {
-                Self::quantity_matches_precision(order.quantity(), self.instrument.size_precision())
-            })
+    fn order_matches_current_instrument(&self, client_order_id: ClientOrderId) -> bool {
+        self.order_snapshot(client_order_id).is_none_or(|order| {
+            Self::quantity_matches_precision(order.quantity(), self.instrument.size_precision())
+        })
     }
 
     fn resting_order_matches_current_instrument(&self, order: &RestingOrder) -> bool {
@@ -2414,12 +2406,7 @@ impl OrderMatchingEngine {
         if cancel_open_orders {
             let open_orders: Vec<RestingOrder> = self.get_open_orders();
             for order_info in &open_orders {
-                let order = {
-                    let cache = self.cache.borrow();
-                    cache.order_owned(&order_info.client_order_id)
-                };
-
-                if let Some(order) = order {
+                if let Some(order) = self.order_snapshot(order_info.client_order_id) {
                     self.cancel_order(&order, None);
                 }
             }
@@ -3481,6 +3468,9 @@ impl OrderMatchingEngine {
                     order_side,
                 ))
                 .map(|order| order.client_order_id())
+                // The cache can still show an order held by this engine as local
+                .chain(self.core.iter_orders().map(|order| order.client_order_id))
+                .chain(self.orders.pending_oto_order_ids.borrow().iter().copied())
                 .filter(|client_order_id| !excluded.contains(client_order_id))
                 .collect()
         };
@@ -3489,11 +3479,27 @@ impl OrderMatchingEngine {
         client_order_ids.dedup();
 
         for client_order_id in client_order_ids {
-            let Some(order) = self.order_snapshot(client_order_id) else {
+            let Some(mut order) = self.order_snapshot(client_order_id) else {
                 continue;
             };
 
-            if !order.is_inflight() && !order.is_open() {
+            // The parked orders are those of every instrument of the venue
+            if order.instrument_id() != instrument_id
+                || order_side.is_some_and(|side| side != order.order_side())
+            {
+                continue;
+            }
+
+            if let Err(e) = self.apply_deferred_submission(&mut order, false) {
+                log::error!("Cannot cancel order {client_order_id}: {e}");
+                continue;
+            }
+
+            if order.account_id() != Some(account_id) {
+                continue;
+            }
+
+            if order.is_closed() {
                 self.purge_stale_core_entry(client_order_id);
                 continue;
             }
@@ -6304,7 +6310,10 @@ impl OrderMatchingEngine {
                 cache.order(id).is_some_and(|linked| {
                     linked.strategy_id() == order.strategy_id()
                         && Self::position_id_for_order(&cache, &linked).or_else(|| {
-                            self.position_for_order_in_cache(&cache, &linked)
+                            self.order_snapshot(**id)
+                                .and_then(|linked| {
+                                    self.position_for_order_in_cache(&cache, &linked)
+                                })
                                 .map(|position| position.id)
                         }) == position_id
                 })
@@ -6326,14 +6335,16 @@ impl OrderMatchingEngine {
                 continue;
             };
 
-            if !order.is_reduce_only() || !order.is_open() || !order.is_passive() {
+            // The cache can still show an order in the book as local or submitted
+            if !order.is_reduce_only() || order.is_closed() || !order.is_passive() {
                 continue;
             }
 
             let matches_position = match cache.position_id(&resting.client_order_id) {
                 Some(id) => *id == position_id,
                 None => self
-                    .position_for_order_in_cache(&cache, &order)
+                    .order_snapshot(resting.client_order_id)
+                    .and_then(|order| self.position_for_order_in_cache(&cache, &order))
                     .is_some_and(|position| position.id == position_id),
             };
 
@@ -6462,7 +6473,7 @@ impl OrderMatchingEngine {
                 continue;
             };
 
-            if sibling.is_closed() || sibling.is_active_local() || !sibling.is_passive() {
+            if sibling.is_closed() || !sibling.is_passive() {
                 continue;
             }
 
