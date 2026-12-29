@@ -55,6 +55,14 @@ impl ExecutionSession {
 
         {
             let mut state = self.orders.lock()?;
+            if state.leg_fills_left_to_positions.contains(&fill_id) {
+                log::debug!(
+                    "Fill {fill_id} of spread order {} was left to position reconciliation, skipping",
+                    fill.client_order_id,
+                );
+                return Ok(());
+            }
+
             if let Some(order) = state.order_mut(fill.order_id)
                 && !order.spread_fill_ids.insert(fill_id)
             {

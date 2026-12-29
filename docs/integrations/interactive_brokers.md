@@ -569,15 +569,16 @@ Every notice that proves nothing about an order whose last status held it `Inact
 handling until a recording shows what it means, except that a 202, a warning, or a data notice of such an order
 only logs.
 
-After acceptance, a notice emits `OrderModifyRejected` when it refuses the pending modify, by a code IB sends
-for refused modifies in the order's last status, including a refusal up to 1 second after an open-order
-message reflected the modify. A 355, 10242, or 10318 under order ID 0 refuses the modify only when it is the
-one request pending across the orders. A 388 (size below the board lot) under the order's own ID refuses
-the pending modify of a working order, and the order keeps working. A cancel reply that refuses the pending
-cancel emits `OrderCancelRejected`. A 201 for a working order with a modify pending and then a cancel pending refuses the
-modify with `OrderModifyRejected`, never the cancel, also when TWS delivers it on the cancel's request; the
-cancel then ends with its `Cancelled` status. A 10148 for state `Filled` refuses the cancel also when the order
-has no last status, as after a new connection.
+After acceptance, a notice emits `OrderModifyRejected` when it refuses the pending modify, by a code IB sends for
+refused modifies in the order's last status, including a refusal up to 1 second after an open-order message
+reflected the modify. The notice does not say which modify it answers, so a refusal that arrives after a later
+modify was sent rejects the later one. A 355, 10242, or 10318 under order ID 0 refuses the modify only when it is
+the one request pending across the orders. A 388 (size below the board lot) under the order's own ID refuses the
+pending modify of a working order, and the order keeps working. A cancel reply that refuses the pending cancel
+emits `OrderCancelRejected`. A 201 for a working order with a modify pending and then a cancel pending refuses the
+modify with `OrderModifyRejected`, never the cancel, also when TWS delivers it on the cancel's request; the cancel
+then ends with its `Cancelled` status. A 10148 for state `Filled` refuses the cancel also when the order has no
+last status, as after a new connection.
 What TWS answers to a cancel of a finished order depends on the time since the order finished, not on the
 connection: 10148 with the state at first, 10147 later (see
 [Orders TWS may never have created](#orders-tws-may-never-have-created)). TWS sends no executions of an order
@@ -1495,10 +1496,10 @@ Mass status requests query three independent IB sources:
   the lookback within that period, or rely on a persisted cache that holds the orders.
 
   TWS can leave a request for the executions of earlier days without an end. Connect asks for the
-  last 7 days once. When TWS does not list them within `request_timeout`, or answers with an error,
-  the client reads the current day only and warns that fills of earlier days were not read. A mass
-  status whose lookback starts on an earlier day then fails, and startup with it: start the node
-  without a lookback, which reads the current day only.
+  last 7 days once. When TWS does not list them within 10 seconds, or within a shorter
+  `request_timeout`, or answers with an error, the client reads the current day only and warns that
+  fills of earlier days were not read. A mass status whose lookback starts on an earlier day then
+  fails, and startup with it: start the node without a lookback, which reads the current day only.
 
   IB stamps an execution in UTC or with a time zone name. The adapter resolves IANA names, the main
   Windows time zone IDs, gateway names such as `BRT`, `SGT`, or `British Summer Time`, and the
@@ -1536,19 +1537,33 @@ leaves it to the stream where the reports cannot give it to both the order and t
 
 - **Cached combo leg**: the fill is taken out of the leg's position report, see
   [Generic spreads](#generic-spreads).
-- **Currency pair with `reconciliation_lookback_mins` set**: a cached order whose fills the cache lacks
-  is left out of the order and fill reports. The client publishes an `OrderFilled` event for each of
-  those fills that the stream did not deliver, such as one made while the node was down, and
-  `OrderCanceled` or `OrderExpired` when IB lists the order ended so. It does this when the stream
-  delivered each of the fills, or when the cached and missing fills add up to IB's filled quantity.
+- **Currency pair with `reconciliation_lookback_mins` set**: when the stream delivered each fill that
+  a cached order lacks, the order is left out of the order and fill reports. When it delivered some
+  of them and not others, the start fails with an error that names the order: start the node again,
+  as a new start has no delivered fill.
 
 The adapter reports no position for a forex pair. IB's `CASH` position rows are TWS's virtual FX
 position, which can differ from the account's cash and executions, and the currencies held are
 account balances. A forex position therefore comes from fills. With `reconciliation_lookback_mins`
 set, fill reports read at startup cannot open or add to a forex position (see
 [bounded history safety](../concepts/execution/reconciliation_startup.md#bounded-history-safety)),
-so keep forex orders and positions in a persisted cache: a cached order gets its missing fills as
-events. Without a lookback, reconciliation rebuilds forex positions from the fills IB returns.
+so keep forex orders and positions in a persisted cache. Without a lookback, reconciliation rebuilds
+forex positions from the fills IB returns.
+
+On connect, the execution client publishes an `OrderFilled` event for each listed fill that a cached
+currency pair order lacks and the stream does not deliver, such as one made while the node was down.
+The events apply before startup reconciliation, so the strategies start with the positions, and
+reconciliation then reports the quantity and end of the order as for any other. The order's trade IDs
+show which fills it lacks, and a correction of an execution it holds is not one of them. When the
+cached quantity of an order cannot take all its missing fills, such as after a change in TWS, the
+client publishes none, warns, and leaves the order to reconciliation, which with a lookback applies
+the fills to the order only.
+
+When IB counts a quantity as filled and lists no execution for it, reconciliation can infer a fill
+under a trade ID of its own. Once a cached position holds that fill, the client publishes no execution
+made before it, so the position does not get the quantity twice. It compares TWS's execution time with
+the inferred fill's time, so a clock difference can move this boundary. When IB no longer lists the
+order, reconciliation can still add the listed execution to the order's filled quantity.
 
 Position updates do not create synthetic order status reports. If IB returns a position without
 matching order or fill history, the execution engine can adopt the position from the position report
@@ -1977,24 +1992,40 @@ The event has the identity and commission the live path gives the leg fill, and 
 
 The client does this on connect, so the events apply before startup reconciliation, and the strategies start
 with the leg positions. A missing fill does not prove that the position lacks it: an earlier correction, a
-purge, or a corrected execution can hold it. For each leg contract, the client therefore adds up:
+purge, or a corrected execution can hold it.
 
-- the cached positions of all strategies of the account,
-- the fills the order update stream delivered that are not applied yet, and
-- the leg fills that no cached position holds.
+A fill made before the current cycle of a cached position opened is history that the position left out,
+such as a round trip made before the node first ran. For each leg contract, the client neither
+publishes nor counts a fill older than the latest opening among the account's cached positions of that
+contract, open or closed. It then adds up:
+
+- the cached positions of all strategies of the account, and
+- every remaining listed fill of the contract that no cached position holds: the leg fills to publish,
+  and any other, such as the fill of a plain order on the leg, which reconciliation applies or offsets.
 
 It publishes the leg fills of that contract only when the sum equals IB's position, with a contract IB lists no
 position for counting as flat. It reads the positions and the executions with no execution between them, as a
 mass status does. Otherwise it warns once, naming the contract, and reconciliation settles the position from
 IB's position report. A mass status publishes no leg fill: it leaves the delivered ones out of the leg position
-reports until their events apply.
+reports until their events apply, and leaves the others to those reports, so it skips a later copy of one.
 
 When an earlier start did not cache the combo order, its legs got orders of their own, which ended with the
 fills they had. A later leg fill then takes these leg IDs with the execution ID as a suffix.
 
-Positions purged from the cache do not show their fills as applied. When the fills net to zero, such as an
-opening and a closing order, the sum still equals IB's position, so the client publishes them again and the
-realized PnL of that round trip counts twice.
+These checks have limits:
+
+- **Purged or corrected positions**: positions purged from the cache give no opening time and do not show
+  their fills as applied, and neither does a position that an earlier start corrected under trade IDs of
+  its own. When such fills net to zero, such as an opening and a closing order, the sum still equals IB's
+  position, so the client publishes them again and the realized PnL of that round trip counts twice.
+- **Same second**: an earlier fill stamped in the same second as the cycle's opening is still published.
+- **Clock difference**: a position that reconciliation opened without an execution carries a local
+  timestamp, so a difference from TWS's clock can move the boundary.
+- **Fill missed while running**: a later connect does not publish a leg fill older than the current
+  cycle's opening. Reconciliation still settles the quantity, but not that fill's realized PnL.
+- **Other fills**: the boundary applies only to what the client publishes on connect. The execution
+  engine applies any live fill the adapter sends, however old.
+- **Hedging OMS**: the boundary is not verified for hedging positions.
 
 Startup skips orders whose security type is excluded by `filter_sec_types`. For other orders,
 startup fails if the adapter cannot resolve a listed order that could still be working. A later

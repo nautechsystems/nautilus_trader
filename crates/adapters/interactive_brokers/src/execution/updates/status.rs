@@ -103,7 +103,12 @@ impl ExecutionSession {
                     return Ok(());
                 }
                 normalized.order_id = order_id;
-                context
+                // The context of an order with a second permanent ID is a snapshot, and a refusal
+                // the status carries compares with the modifies sent until now
+                let Some(order) = state.active_orders.get(&order_id) else {
+                    return Ok(());
+                };
+                order.clone()
             }
             OrderCorrelation::Duplicate { context, .. } => {
                 log::warn!(

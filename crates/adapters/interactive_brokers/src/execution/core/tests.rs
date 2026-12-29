@@ -34,6 +34,7 @@ use ibapi::{
     },
 };
 use nautilus_common::{
+    actor::DataActor,
     cache::{Cache, CacheView},
     clock::{Clock, VirtualClock},
     factories::{ClientConfig, DataClientFactory, ExecutionClientFactory},
@@ -53,6 +54,7 @@ use nautilus_live::{
     config::{LiveExecutionEngineConfig, LiveNodeConfig},
     execution::{failure::CommandFailure, submission::SubmissionRecoveryPolicy},
     manager::{ExecutionManager, ExecutionManagerConfig},
+    node::LiveNode,
     runner::AsyncRunner,
 };
 use nautilus_model::{
@@ -84,6 +86,10 @@ use nautilus_model::{
     position::Position,
     reports::PositionStatusReport,
     types::{Currency, MarginBalance, Money, Price, Quantity},
+};
+use nautilus_trading::{
+    nautilus_strategy,
+    strategy::{StrategyConfig, StrategyCore},
 };
 use rstest::rstest;
 use rust_decimal::Decimal;
@@ -39993,6 +39999,8 @@ struct VenueOrder {
     contract: VenueContract,
     action: &'static str,
     quantity: f64,
+    /// The quantity IB counts as filled beyond the executions it lists.
+    unlisted_filled: f64,
 }
 
 #[derive(Clone)]
@@ -40005,6 +40013,9 @@ struct VenueFill {
     order_ref: &'static str,
     side: &'static str,
     quantity: f64,
+    price: f64,
+    /// When TWS made the fill, or the time of the request when unset.
+    at: Option<jiff::Timestamp>,
 }
 
 impl VenueFill {
@@ -40019,6 +40030,8 @@ impl VenueFill {
             order_ref: order.order_ref,
             side: if order.action == "BUY" { "BOT" } else { "SLD" },
             quantity,
+            price: 2.5,
+            at: None,
         }
     }
 
@@ -40052,10 +40065,12 @@ impl VenueFill {
     }
 
     fn execution_frame(&self, request_id: i64) -> Vec<u8> {
-        let time = jiff::Timestamp::now()
+        let time = self
+            .at
+            .unwrap_or_else(jiff::Timestamp::now)
             .strftime("%Y%m%d %H:%M:%S UTC")
             .to_string();
-        let price = 2.5;
+        let price = self.price;
         let mut execution = Vec::new();
         proto_varint_field(&mut execution, 1, self.order_id as u64);
         proto_bytes_field(&mut execution, 2, self.execution_id.as_bytes());
@@ -40123,6 +40138,8 @@ enum EarlierDays {
 #[derive(Default)]
 struct StartupVenue {
     positions: Vec<(VenueContract, f64)>,
+    /// Average costs of positions by contract ID, where not the default of 2.5.
+    avg_costs: Vec<(i32, f64)>,
     orders: Vec<VenueOrder>,
     fills: Vec<VenueFill>,
     steps: Vec<FillStep>,
@@ -40212,7 +40229,8 @@ impl StartupVenue {
                     && fill.contract.contract_id == order.contract.contract_id
             })
             .map(|fill| fill.quantity)
-            .sum()
+            .sum::<f64>()
+            + order.unlisted_filled
     }
 
     // The open orders (`completed` false) or completed orders reply
@@ -40340,7 +40358,12 @@ impl StartupVenue {
                     proto_bytes_field(&mut position, 1, b"DU123");
                     proto_bytes_field(&mut position, 2, &contract.proto());
                     proto_bytes_field(&mut position, 3, quantity.to_string().as_bytes());
-                    proto_double_field(&mut position, 4, 2.5);
+                    let avg_cost = self
+                        .avg_costs
+                        .iter()
+                        .find(|(contract_id, _)| *contract_id == contract.contract_id)
+                        .map_or(2.5, |(_, avg_cost)| *avg_cost);
+                    proto_double_field(&mut position, 4, avg_cost);
                     proto_frame(261, &position)
                 })
                 .chain(std::iter::once(proto_frame(262, &[])))
@@ -40787,6 +40810,16 @@ async fn start_node_against(
     run: StartupRun,
     seed: impl FnOnce(&Rc<RefCell<Cache>>, &[InstrumentAny]),
 ) -> (anyhow::Result<()>, StartedState, SavedCache) {
+    start_node_with(run, 2, seed, |_| {}).await
+}
+
+// As `start_node_against`, with `add` adding to the node before it starts
+async fn start_node_with(
+    run: StartupRun,
+    request_timeout: u64,
+    seed: impl FnOnce(&Rc<RefCell<Cache>>, &[InstrumentAny]),
+    add: impl FnOnce(&mut LiveNode),
+) -> (anyhow::Result<()>, StartedState, SavedCache) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
@@ -40824,7 +40857,7 @@ async fn start_node_against(
                 port,
                 client_id: 7,
                 account_id: Some("DU123".to_string()),
-                request_timeout: 2,
+                request_timeout,
                 ..Default::default()
             }),
         )
@@ -40841,6 +40874,7 @@ async fn start_node_against(
     }
     register_account(&cache, AccountId::from("IB-DU123"));
     seed(&cache, &instruments);
+    add(&mut node);
 
     let result = tokio::time::timeout(Duration::from_secs(60), node.start())
         .await
@@ -40882,6 +40916,7 @@ fn venue_order(
         contract,
         action,
         quantity,
+        unlisted_filled: 0.0,
     }
 }
 
@@ -40999,6 +41034,8 @@ async fn test_startup_counts_another_clients_fill_once(#[case] at: FillPoint) {
         order_ref: "",
         side: "SLD",
         quantity: 1.0,
+        price: 2.5,
+        at: None,
     };
     let run = StartupRun {
         venue: StartupVenue {
@@ -41353,10 +41390,190 @@ async fn test_restart_applies_the_later_leg_fill_of_a_combo_placed_in_tws() {
     );
 }
 
+// A round trip of a combo and then a sale of one leg, all made by other programs before the node
+// first ran. Its first start keeps the sale alone on that leg, which the second must not undo,
+// while a combo fill of the node made in between still reaches the node's strategy. With one price
+// for every fill the average stays, and only the realized PnL shows a replay
+#[rstest]
+#[case::average_changes(3.5, 3.0, None, false)]
+#[case::average_stays(2.5, 2.5, None, false)]
+#[case::lookback(3.5, 3.0, Some(60), false)]
+#[case::combo_filled_while_down(3.5, 3.0, None, true)]
+#[tokio::test]
+async fn test_restart_does_not_apply_leg_fills_of_earlier_position_cycles(
+    #[case] buy_price: f64,
+    #[case] sell_price: f64,
+    #[case] lookback_mins: Option<u32>,
+    #[case] combo_filled_while_down: bool,
+) {
+    let buy = combo_order("", TEST_COMBO_PERM_ID, "BUY", 1.0);
+    let sell = combo_order("", TEST_COMBO_PERM_ID + 1, "SELL", 1.0);
+    let sale = venue_order("", VENUE_SHORT_LEG, "SELL", 1.0);
+    let working = combo_order("O-COMBO", TEST_COMBO_PERM_ID + 2, "BUY", 1.0);
+    let now = jiff::Timestamp::now();
+    let at = |fill: VenueFill, price: f64, seconds_ago: i64| VenueFill {
+        price,
+        at: Some(now - jiff::SignedDuration::from_secs(seconds_ago)),
+        ..fill
+    };
+    let fills: Vec<VenueFill> = VenueFill::combo(&buy, "E-BUY", 1.0)
+        .into_iter()
+        .map(|fill| at(fill, buy_price, 30))
+        .chain(
+            VenueFill::combo(&sell, "E-SELL", 1.0)
+                .into_iter()
+                .map(|fill| at(fill, sell_price, 20)),
+        )
+        .chain([at(VenueFill::of(&sale, "E-SALE.01.01", 1.0), 2.5, 10)])
+        .collect();
+    let run = |missed: bool| {
+        let mut venue = StartupVenue {
+            positions: vec![(VENUE_SHORT_LEG, -1.0)],
+            // The sale's price less its commission, as TWS reports a short position's cost
+            avg_costs: vec![(VENUE_SHORT_LEG.contract_id, 1.7)],
+            orders: vec![buy.clone(), sell.clone(), sale.clone()],
+            fills: fills.clone(),
+            ..Default::default()
+        };
+
+        if missed {
+            venue.orders.push(working.clone());
+            venue.apply(
+                &VenueFill::combo(&working, "E-NEW", 1.0)
+                    .into_iter()
+                    .map(|fill| at(fill, 2.5, 0))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        StartupRun {
+            venue,
+            lookback_mins,
+            after_start: Vec::new(),
+        }
+    };
+    let short_leg = |saved: &SavedCache| {
+        saved
+            .positions
+            .iter()
+            .filter(|position| position.instrument_id.to_string() == "SPY C410.SMART")
+            .filter(|position| position.strategy_id == StrategyId::external())
+            .map(|position| {
+                (
+                    position.signed_decimal_qty(),
+                    position.avg_px_open,
+                    position.realized_pnl,
+                    position
+                        .trade_ids
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<std::collections::BTreeSet<_>>(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let (result, _, saved) = start_node_against(run(false), |_, _| {}).await;
+    result.unwrap();
+    let first = short_leg(&saved);
+    let (result, state, restarted) =
+        start_node_against(run(combo_filled_while_down), |cache, _| {
+            saved.restore(cache);
+
+            if combo_filled_while_down {
+                cache_working_order(cache, &working, create_test_spread_instrument());
+            }
+        })
+        .await;
+
+    result.unwrap();
+    assert_eq!(short_leg(&restarted), first);
+    let strategy_legs: Vec<_> = state
+        .positions
+        .into_iter()
+        .filter(|(_, strategy, _)| strategy == "S-001")
+        .collect();
+    let expected = if combo_filled_while_down {
+        leg_positions("S-001", dec!(1))
+    } else {
+        Vec::new()
+    };
+    assert_eq!(strategy_legs, expected);
+}
+
+// A combo order of a strategy fills before and after a stop, while the external position a sale of
+// one leg opened is older than both fills. The strategy's own position of that leg opened later,
+// and the second fill, newer than that, reaches it
+#[tokio::test]
+async fn test_restart_applies_the_later_leg_fill_beside_an_older_position_of_its_contract() {
+    let sale = venue_order("", VENUE_SHORT_LEG, "SELL", 1.0);
+    let working = combo_order("O-COMBO", TEST_COMBO_PERM_ID, "BUY", 2.0);
+    let now = jiff::Timestamp::now();
+    let at = |fill: VenueFill, seconds_ago: i64| VenueFill {
+        at: Some(now - jiff::SignedDuration::from_secs(seconds_ago)),
+        ..fill
+    };
+    let combo = |prefix: &str, seconds_ago: i64| -> Vec<VenueFill> {
+        VenueFill::combo(&working, prefix, 1.0)
+            .into_iter()
+            .map(|fill| at(fill, seconds_ago))
+            .collect()
+    };
+    let before: Vec<VenueFill> = std::iter::once(at(VenueFill::of(&sale, "E-SALE.01.01", 1.0), 30))
+        .chain(combo("E-FIRST", 20))
+        .collect();
+    let after = [before.clone(), combo("E-SECOND", 0)].concat();
+    let run = |fills: &[VenueFill]| {
+        let mut venue = StartupVenue {
+            orders: vec![sale.clone(), working.clone()],
+            ..Default::default()
+        };
+        venue.apply(fills);
+        StartupRun {
+            venue,
+            lookback_mins: None,
+            after_start: Vec::new(),
+        }
+    };
+
+    let (result, first, saved) = start_node_against(run(&before), |cache, _| {
+        cache_working_order(cache, &working, create_test_spread_instrument());
+    })
+    .await;
+    result.unwrap();
+    let (result, restarted, _) =
+        start_node_against(run(&after), |cache, _| saved.restore(cache)).await;
+
+    result.unwrap();
+    let positions = |combos: Decimal| {
+        open_positions(&[
+            ("SPY C400.SMART", "S-001", combos),
+            ("SPY C410.SMART", "EXTERNAL", dec!(-1)),
+            ("SPY C410.SMART", "S-001", -combos),
+        ])
+    };
+    let external_fills = vec![vec!["E-SALE.01.01".to_string()]];
+    assert_eq!(
+        first,
+        StartedState {
+            positions: positions(dec!(1)),
+            fills: order_fills(&[("O-COMBO", &["E-FIRST.01.01"])]),
+            external_fills: external_fills.clone(),
+        }
+    );
+    assert_eq!(
+        restarted,
+        StartedState {
+            positions: positions(dec!(2)),
+            fills: order_fills(&[("O-COMBO", &["E-FIRST.01.01", "E-SECOND.01.01"])]),
+            external_fills,
+        }
+    );
+}
+
 fn unpublished_leg_warning(contract_id: i32, instrument: &str, held: &str, ib: &str) -> String {
     format!(
         "Leg fills of {instrument} (contract ID {contract_id}) are not published: the cached \
-         positions, the queued fills, and these fills give {held}, but IB holds {ib}, so \
+         positions and the fills they do not hold give {held}, but IB holds {ib}, so \
          reconciliation settles the position"
     )
 }
@@ -41697,8 +41914,433 @@ async fn test_startup_gives_a_currency_pair_position_the_fills_made_while_down(
     );
 }
 
+// A resting order of the strategy on one leg filled while the node was down too, so IB holds none
+// of that leg
+#[tokio::test]
+async fn test_leg_fill_is_published_beside_another_fill_of_its_contract() {
+    let combo = combo_order("O-COMBO", TEST_COMBO_PERM_ID, "BUY", 1.0);
+    let stop = venue_order("O-STOP", VENUE_LONG_LEG, "SELL", 1.0);
+    let run = StartupRun {
+        venue: StartupVenue {
+            positions: vec![(VENUE_LONG_LEG, 0.0), (VENUE_SHORT_LEG, -1.0)],
+            orders: vec![combo.clone(), stop.clone()],
+            fills: VenueFill::combo(&combo, "E-COMBO", 1.0)
+                .into_iter()
+                .chain([VenueFill::of(&stop, "E-STOP.01.01", 1.0)])
+                .collect(),
+            ..Default::default()
+        },
+        lookback_mins: None,
+        after_start: Vec::new(),
+    };
+
+    let (result, state, _) = start_node_against(run, |cache, instruments| {
+        cache_working_order(cache, &combo, create_test_spread_instrument());
+        cache_working_order(cache, &stop, instruments[3].id());
+    })
+    .await;
+
+    result.unwrap();
+    assert_eq!(
+        state,
+        StartedState {
+            positions: open_positions(&[("SPY C410.SMART", "S-001", dec!(-1))]),
+            fills: order_fills(&[
+                ("O-COMBO", &["E-COMBO.01.01"]),
+                ("O-STOP", &["E-STOP.01.01"]),
+            ]),
+            external_fills: Vec::new(),
+        }
+    );
+}
+
+// The combo fills after the connect read, so the mass status leaves its legs to the position
+// report, and the order update stream delivers the executions after the start
+#[tokio::test]
+async fn test_leg_fill_left_to_the_position_report_is_not_published_later() {
+    let order = venue_order("O-COMBO", VENUE_COMBO, "BUY", 1.0);
+    let fills = VenueFill::combo(&order, "E-COMBO", 1.0);
+    let run = StartupRun {
+        venue: StartupVenue {
+            orders: vec![order.clone()],
+            steps: vec![FillStep {
+                at: FillPoint::Before(261, 2),
+                fills: fills.clone(),
+                streamed: false,
+            }],
+            ..Default::default()
+        },
+        lookback_mins: None,
+        after_start: fills,
+    };
+
+    let (result, state, _) = start_node_against(run, |cache, _| {
+        cache_working_order(cache, &order, create_test_spread_instrument());
+    })
+    .await;
+
+    result.unwrap();
+    assert_eq!(state.positions, leg_positions("EXTERNAL", dec!(1)));
+}
+
+// TWS counts a fill older than the lookback in the order's filled quantity without listing it
+#[tokio::test]
+async fn test_startup_keeps_a_streamed_currency_fill_when_ib_counts_more_than_it_lists() {
+    let order = venue_order("O-CASH", VENUE_EUR_USD, "BUY", 1000.0);
+    let run = StartupRun {
+        venue: StartupVenue {
+            orders: vec![VenueOrder {
+                unlisted_filled: 200.0,
+                ..order.clone()
+            }],
+            fills: vec![VenueFill::of(&order, "E-DOWN.01.01", 400.0)],
+            steps: vec![FillStep {
+                at: FillPoint::Before(261, 1),
+                fills: vec![VenueFill::of(&order, "E-CASH.01.01", 400.0)],
+                streamed: true,
+            }],
+            ..Default::default()
+        },
+        lookback_mins: Some(60),
+        after_start: Vec::new(),
+    };
+
+    let (result, state, _) = start_node_against(run, |cache, _| {
+        cache_working_order(cache, &order, InstrumentId::from("EUR/USD.IDEALPRO"));
+    })
+    .await;
+
+    result.unwrap();
+    assert_eq!(
+        state,
+        StartedState {
+            positions: open_positions(&[("EUR/USD.IDEALPRO", "S-001", dec!(800))]),
+            fills: order_fills(&[("O-CASH", &["E-CASH.01.01", "E-DOWN.01.01"])]),
+            external_fills: Vec::new(),
+        }
+    );
+}
+
+// Records the open positions a strategy sees as it starts
+struct RecordPositionsOnStart {
+    core: StrategyCore,
+    cache: Rc<RefCell<Cache>>,
+    positions: Rc<RefCell<Vec<(String, String, Decimal)>>>,
+}
+
+impl Debug for RecordPositionsOnStart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(stringify!(RecordPositionsOnStart))
+    }
+}
+
+impl DataActor for RecordPositionsOnStart {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        *self.positions.borrow_mut() = StartedState::of(&self.cache).positions;
+        Ok(())
+    }
+}
+
+nautilus_strategy!(RecordPositionsOnStart);
+
+#[tokio::test]
+async fn test_strategy_starts_with_the_currency_position_of_fills_made_while_down() {
+    let order = venue_order("O-CASH", VENUE_EUR_USD, "BUY", 1000.0);
+    let run = StartupRun {
+        venue: StartupVenue {
+            orders: vec![order.clone()],
+            fills: vec![VenueFill::of(&order, "E-DOWN.01.01", 1000.0)],
+            ..Default::default()
+        },
+        lookback_mins: Some(60),
+        after_start: Vec::new(),
+    };
+    let positions = Rc::new(RefCell::new(Vec::new()));
+
+    let (result, _, _) = start_node_with(
+        run,
+        2,
+        |cache, _| {
+            cache_working_order(cache, &order, InstrumentId::from("EUR/USD.IDEALPRO"));
+        },
+        |node| {
+            let strategy = RecordPositionsOnStart {
+                core: StrategyCore::new(StrategyConfig {
+                    strategy_id: Some(StrategyId::from("S-001")),
+                    ..Default::default()
+                }),
+                cache: node.kernel().cache(),
+                positions: Rc::clone(&positions),
+            };
+            node.add_strategy(strategy).unwrap();
+        },
+    )
+    .await;
+
+    result.unwrap();
+    assert_eq!(
+        *positions.borrow(),
+        open_positions(&[("EUR/USD.IDEALPRO", "S-001", dec!(1000))])
+    );
+}
+
+// TWS lowered the order's quantity, and it filled while the node was down
+#[tokio::test]
+async fn test_startup_gives_a_currency_order_the_quantity_ib_has() {
+    let order = venue_order("O-CASH", VENUE_EUR_USD, "BUY", 1500.0);
+    let run = StartupRun {
+        venue: StartupVenue {
+            orders: vec![VenueOrder {
+                quantity: 1000.0,
+                ..order.clone()
+            }],
+            fills: vec![VenueFill::of(&order, "E-DOWN.01.01", 1000.0)],
+            ..Default::default()
+        },
+        lookback_mins: Some(60),
+        after_start: Vec::new(),
+    };
+
+    let (result, state, saved) = start_node_against(run, |cache, _| {
+        cache_working_order(cache, &order, InstrumentId::from("EUR/USD.IDEALPRO"));
+    })
+    .await;
+
+    result.unwrap();
+    assert_eq!(
+        state.positions,
+        open_positions(&[("EUR/USD.IDEALPRO", "S-001", dec!(1000))])
+    );
+    assert_eq!(
+        order_states(&saved),
+        vec![(
+            Quantity::from("1000"),
+            Quantity::from("1000"),
+            OrderStatus::Filled
+        )]
+    );
+}
+
+// The quantity, filled quantity, and status of each cached order
+fn order_states(saved: &SavedCache) -> Vec<(Quantity, Quantity, OrderStatus)> {
+    saved
+        .orders
+        .iter()
+        .map(|order| (order.quantity(), order.filled_qty(), order.status()))
+        .collect()
+}
+
+// The cached quantity cannot take the fill, so reconciliation gets the order with IB's quantity
+#[tokio::test]
+async fn test_currency_fills_beyond_the_cached_quantity_are_left_to_reconciliation() {
+    let logs = capture_startup_warnings();
+    let order = venue_order("O-CASH", VENUE_EUR_USD, "BUY", 1000.0);
+    let run = StartupRun {
+        venue: StartupVenue {
+            orders: vec![VenueOrder {
+                quantity: 1500.0,
+                ..order.clone()
+            }],
+            fills: vec![VenueFill::of(&order, "E-DOWN.01.01", 1500.0)],
+            ..Default::default()
+        },
+        lookback_mins: Some(60),
+        after_start: Vec::new(),
+    };
+
+    let (result, state, saved) = start_node_against(run, |cache, _| {
+        cache_working_order(cache, &order, InstrumentId::from("EUR/USD.IDEALPRO"));
+    })
+    .await;
+
+    result.unwrap();
+    assert_eq!(state.positions, Vec::new());
+    assert_eq!(state.fills, order_fills(&[("O-CASH", &["E-DOWN.01.01"])]));
+    assert_eq!(
+        order_states(&saved),
+        vec![(
+            Quantity::from("1500"),
+            Quantity::from("1500"),
+            OrderStatus::Filled
+        )]
+    );
+    assert_eq!(
+        startup_warnings(&logs, "Fills of order "),
+        vec![
+            "Fills of order O-CASH are not published: they would fill 1500 of its quantity 1000, \
+             so reconciliation settles the order"
+                .to_string()
+        ]
+    );
+}
+
+// One fill is beyond the cached quantity and another comes during the start, so reconciliation
+// cannot give one to the position without the other. The next start has no streamed fill
+#[tokio::test]
+async fn test_startup_fails_when_a_currency_order_has_fills_the_stream_does_not_deliver_too() {
+    let order = venue_order("O-CASH", VENUE_EUR_USD, "BUY", 1000.0);
+    let at_tws = VenueOrder {
+        quantity: 1500.0,
+        ..order.clone()
+    };
+    let down = VenueFill::of(&order, "E-DOWN.01.01", 1100.0);
+    let during = VenueFill::of(&order, "E-CASH.01.01", 400.0);
+    let run = StartupRun {
+        venue: StartupVenue {
+            orders: vec![at_tws.clone()],
+            fills: vec![down.clone()],
+            steps: vec![FillStep {
+                at: FillPoint::Before(261, 1),
+                fills: vec![during.clone()],
+                streamed: true,
+            }],
+            ..Default::default()
+        },
+        lookback_mins: Some(60),
+        after_start: Vec::new(),
+    };
+
+    let (failed, _, saved) = start_node_against(run, |cache, _| {
+        cache_working_order(cache, &order, InstrumentId::from("EUR/USD.IDEALPRO"));
+    })
+    .await;
+    let again = StartupRun {
+        venue: StartupVenue {
+            orders: vec![at_tws],
+            fills: vec![down, during],
+            ..Default::default()
+        },
+        lookback_mins: Some(60),
+        after_start: Vec::new(),
+    };
+    let (result, _, saved) = start_node_against(again, |cache, _| saved.restore(cache)).await;
+
+    assert_eq!(
+        format!("{:#}", failed.unwrap_err()),
+        "Failed to get mass status from IB: order O-CASH has fills the order update stream \
+         delivered during the start and fills it did not, so its position would miss the latter; \
+         start the node again"
+    );
+    result.unwrap();
+    assert_eq!(
+        order_states(&saved),
+        vec![(
+            Quantity::from("1500"),
+            Quantity::from("1500"),
+            OrderStatus::Filled
+        )]
+    );
+}
+
+// TWS lists the correction of an execution the cached order holds under its first revision
+#[tokio::test]
+async fn test_corrected_currency_execution_is_not_published_again() {
+    let order = venue_order("O-CASH", VENUE_EUR_USD, "BUY", 2000.0);
+    let first = VenueFill::of(&order, "E-DOWN.01.01", 1000.0);
+    let run = |fills| StartupRun {
+        venue: StartupVenue {
+            orders: vec![order.clone()],
+            fills,
+            ..Default::default()
+        },
+        lookback_mins: Some(60),
+        after_start: Vec::new(),
+    };
+    let correction = VenueFill::of(&order, "E-DOWN.01.02", 1000.0);
+
+    let seed = |cache: &Rc<RefCell<Cache>>, _: &[InstrumentAny]| {
+        cache_working_order(cache, &order, InstrumentId::from("EUR/USD.IDEALPRO"));
+    };
+
+    let (first_only, applied, saved) = start_node_against(run(vec![first.clone()]), seed).await;
+    let (again, restarted, _) =
+        start_node_against(run(vec![first.clone(), correction.clone()]), |cache, _| {
+            saved.restore(cache);
+        })
+        .await;
+    let (both, lacked, _) = start_node_against(run(vec![first, correction]), seed).await;
+
+    first_only.unwrap();
+    again.unwrap();
+    both.unwrap();
+    let position = open_positions(&[("EUR/USD.IDEALPRO", "S-001", dec!(1000))]);
+    assert_eq!(applied.positions, position);
+    assert_eq!(restarted.positions, position);
+    assert_eq!(lacked.positions, position);
+}
+
+// A start that does not list an execution TWS counts in the order's filled quantity infers a fill
+// for it, which a lookback keeps out of the position. A later start that lists the execution, but
+// no longer the order, gives the position that quantity once, and a fill made since the first
+// start too. Reconciliation alone adds the listed execution to the order's filled quantity
+#[rstest]
+#[case::no_lookback(None, false)]
+#[case::lookback(Some(60), false)]
+#[case::filled_again_while_down(None, true)]
+#[tokio::test]
+async fn test_restart_does_not_publish_a_currency_fill_an_inferred_fill_stands_for(
+    #[case] lookback_mins: Option<u32>,
+    #[case] filled_again: bool,
+) {
+    let order = venue_order("O-CASH", VENUE_EUR_USD, "BUY", 2000.0);
+    let down = VenueFill {
+        at: Some(jiff::Timestamp::now() - jiff::SignedDuration::from_secs(10)),
+        ..VenueFill::of(&order, "E-DOWN.01.01", 500.0)
+    };
+    let first = StartupRun {
+        venue: StartupVenue {
+            orders: vec![VenueOrder {
+                unlisted_filled: 500.0,
+                ..order.clone()
+            }],
+            ..Default::default()
+        },
+        lookback_mins,
+        after_start: Vec::new(),
+    };
+
+    let (result, applied, saved) = start_node_against(first, |cache, _| {
+        cache_working_order(cache, &order, InstrumentId::from("EUR/USD.IDEALPRO"));
+    })
+    .await;
+    result.unwrap();
+    let mut fills = vec![down];
+
+    if filled_again {
+        // TWS times are whole seconds, so the later fill takes a later one
+        fills.push(VenueFill {
+            at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_secs(2)),
+            ..VenueFill::of(&order, "E-NEW.01.01", 300.0)
+        });
+    }
+    let second = StartupRun {
+        venue: StartupVenue {
+            fills,
+            ..Default::default()
+        },
+        lookback_mins,
+        after_start: Vec::new(),
+    };
+    let (result, restarted, _) = start_node_against(second, |cache, _| saved.restore(cache)).await;
+
+    result.unwrap();
+    let position = |quantity: Decimal| open_positions(&[("EUR/USD.IDEALPRO", "S-001", quantity)]);
+    assert_eq!(
+        applied.positions,
+        if lookback_mins.is_some() {
+            Vec::new()
+        } else {
+            position(dec!(500))
+        }
+    );
+    assert_eq!(
+        restarted.positions,
+        position(if filled_again { dec!(800) } else { dec!(500) })
+    );
+}
+
 // The connect reads the executions of earlier days once, and a start without a lookback uses the
-// current day when TWS does not list them
+// current day when TWS does not list them, after 10 s at most
 #[rstest]
 #[case::unanswered(EarlierDays::Unanswered)]
 #[case::refused(EarlierDays::Refused)]
@@ -41721,7 +42363,21 @@ async fn test_connect_reads_executions_of_earlier_days_once(#[case] earlier_days
     let saved = saved_combo_orders(&orders);
     let logs = capture_startup_warnings();
 
-    let (result, state, _) = start_node_against(run, |cache, _| saved.restore(cache)).await;
+    // No reply ends an unanswered request, so move the clock on once TWS has it
+    if earlier_days == EarlierDays::Unanswered {
+        let requests = Arc::clone(&requests);
+        tokio::spawn(async move {
+            while *requests.lock() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(10)).await;
+            tokio::time::resume();
+        });
+    }
+
+    let (result, state, _) =
+        start_node_with(run, 60, |cache, _| saved.restore(cache), |_| {}).await;
 
     result.unwrap();
     assert_eq!(state.positions, leg_positions("S-001", dec!(1)));
@@ -42102,6 +42758,47 @@ fn test_refusal_of_a_modify_leaves_a_later_modify_pending() {
     assert_eq!(
         fixture.orders().lock().unwrap().active_orders[&55].pending_modify,
         Some(modify)
+    );
+}
+
+// A second permanent ID keeps a snapshot of the order, which counts the modifies sent until then
+#[rstest]
+#[tokio::test]
+async fn test_refusal_in_a_status_rejects_a_modify_sent_after_a_second_permanent_id() {
+    let (mut fixture, client_order_id) = fixture_with_accepted_order(55);
+    {
+        let account_id = fixture.session.account_id;
+        let mut state = fixture.orders().lock().unwrap();
+        state.active_orders.get_mut(&55).unwrap().perm_id = 1_001;
+        let parent = state.active_orders[&55].clone();
+        state.record_incarnation(55, &parent, account_id, 1_002, None, false);
+        let order = state.active_orders.get_mut(&55).unwrap();
+        order.open_request(OrderRequest::Modify);
+        order.modifies_sent += 1;
+        order.pending_modify = Some(PendingModifyValues {
+            total_quantity: Some(2.0),
+            limit_price: None,
+            aux_price: None,
+            trail_stop_price: None,
+            command_id: None,
+        });
+    }
+    let mut status = create_test_order_status(55, "Inactive");
+    status.perm_id = 1_001;
+
+    fixture
+        .handle_update(&OrderUpdate::OrderStatus(status))
+        .await
+        .unwrap();
+
+    let OrderEventAny::ModifyRejected(rejected) = fixture.events.next_order_event() else {
+        panic!("expected a modify rejected event");
+    };
+    assert_eq!(rejected.client_order_id, client_order_id);
+    fixture.events.assert_no_event();
+    assert_eq!(
+        fixture.orders().lock().unwrap().active_orders[&55].pending_modify,
+        None
     );
 }
 
