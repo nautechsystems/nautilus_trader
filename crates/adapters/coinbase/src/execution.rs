@@ -17,7 +17,7 @@
 
 mod reports;
 
-use std::{collections::hash_map::Entry, future::Future, sync::Arc, time::Duration};
+use std::{borrow::Cow, collections::hash_map::Entry, future::Future, sync::Arc, time::Duration};
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
@@ -1021,10 +1021,7 @@ impl ExecutionClient for CoinbaseExecutionClient {
                             emitter.emit_order_accepted(&order, venue_order_id, ts_event);
                         }
                     } else {
-                        let reason = response.error_response.as_ref().map_or_else(
-                            || response.failure_reason.clone(),
-                            |e| format!("{}: {}", e.error, e.message),
-                        );
+                        let reason = submit_rejection_reason(&response);
 
                         // Coinbase also sends this code for orders that are not post-only
                         let due_post_only = post_only && is_coinbase_post_only_rejection(&response);
@@ -1038,7 +1035,7 @@ impl ExecutionClient for CoinbaseExecutionClient {
                             strategy_id,
                             instrument_id,
                             client_order_id,
-                            &format!("submit-order-rejected: {reason}"),
+                            &reason,
                             ts_event,
                             due_post_only,
                         );
@@ -1581,6 +1578,108 @@ fn validate_order(
     }
 
     Ok(())
+}
+
+fn submit_rejection_reason(response: &CreateOrderResponse) -> String {
+    const PREFIX: &str = "submit-order-rejected: ";
+    const UNKNOWN: &str = "UNKNOWN_FAILURE_REASON";
+
+    let specific =
+        |reason: &&str| !matches!(*reason, "" | UNKNOWN | "UNKNOWN_PREVIEW_FAILURE_REASON");
+    let failure = sanitize_strategy_reason(&response.failure_reason);
+    let fallback = Some(failure.trim()).filter(specific);
+
+    let Some(e) = &response.error_response else {
+        return format!("{PREFIX}{}", fallback.unwrap_or(UNKNOWN));
+    };
+
+    let error = sanitize_strategy_reason(&e.error);
+    let mut message = sanitize_strategy_reason(&e.message);
+    if !error.trim().is_empty() && specific(&message.trim()) {
+        return format!("{PREFIX}{error}: {message}");
+    }
+
+    let new_order = sanitize_strategy_reason(&e.new_order_failure_reason);
+    let preview = sanitize_strategy_reason(&e.preview_failure_reason);
+    let code = [new_order.trim(), preview.trim(), error.trim()]
+        .into_iter()
+        .find(specific)
+        .or(fallback);
+
+    if code.is_none() && !specific(&message.trim()) {
+        message = sanitize_strategy_reason(&e.error_details);
+    }
+
+    match (code, Some(message.trim()).filter(specific)) {
+        (Some(code), Some(message)) => format!("{PREFIX}{code}: {message}"),
+        (code, message) => format!("{PREFIX}{}", code.or(message).unwrap_or(UNKNOWN)),
+    }
+}
+
+fn sanitize_strategy_reason(text: &str) -> Cow<'_, str> {
+    const MAX_REASON_CHARS: usize = 256;
+
+    let separator = |ch: char| {
+        ch.is_control()
+            || ch.is_whitespace()
+            || matches!(
+                ch,
+                '\u{00ad}'
+                    | '\u{061c}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}'
+                    | '\u{feff}'
+            )
+    };
+
+    let tag_start = |i: usize, ch: char| {
+        ch == '<'
+            && text[i + 1..]
+                .starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?'))
+    };
+
+    if text.char_indices().enumerate().all(|(n, (i, ch))| {
+        n < MAX_REASON_CHARS && !tag_start(i, ch) && (ch == ' ' || !separator(ch))
+    }) {
+        return Cow::Borrowed(text);
+    }
+
+    let mut in_tag = false;
+    let mut quote = None;
+    let mut space = true;
+
+    let mut reason: String = text
+        .char_indices()
+        .filter_map(|(i, ch)| {
+            if in_tag {
+                match (quote, ch) {
+                    (None, '>') => in_tag = false,
+                    (None, '"' | '\'') => quote = Some(ch),
+                    (Some(q), _) if q == ch => quote = None,
+                    _ => {}
+                }
+
+                return None;
+            }
+
+            in_tag = tag_start(i, ch);
+            let was_space = space;
+            space = in_tag || separator(ch);
+            match (space, was_space) {
+                (true, true) => None,
+                (true, false) => Some(' '),
+                (false, _) => Some(ch),
+            }
+        })
+        .take(MAX_REASON_CHARS)
+        .collect();
+
+    if reason.ends_with(' ') {
+        reason.pop();
+    }
+
+    Cow::Owned(reason)
 }
 
 fn is_coinbase_post_only_rejection(response: &CreateOrderResponse) -> bool {
@@ -8609,6 +8708,153 @@ mod tests {
             due_post_only,
         )
         .await;
+    }
+
+    #[rstest]
+    #[case::stop_below_last_trade(
+        serde_json::json!({
+            "error": "UNKNOWN_FAILURE_REASON",
+            "message": "",
+            "error_details": "",
+            "preview_failure_reason": "PREVIEW_STOP_PRICE_BELOW_LAST_TRADE_PRICE",
+        }),
+        "PREVIEW_STOP_PRICE_BELOW_LAST_TRADE_PRICE",
+    )]
+    #[case::error(serde_json::json!({"error": "INVALID_PRICE_PRECISION"}), "INVALID_PRICE_PRECISION")]
+    #[case::message(serde_json::json!({"message": "Order refused"}), "Order refused")]
+    #[case::details(serde_json::json!({"error_details": "Size too small"}), "Size too small")]
+    #[case::multiline_details(
+        serde_json::json!({"error_details": "Size\n\ttoo\u{0}small\n"}),
+        "Size too small",
+    )]
+    #[case::markup_details(
+        serde_json::json!({"error_details": "<b>Price</b> must be < 100\u{202e} and > 5"}),
+        "Price must be < 100 and > 5",
+    )]
+    #[case::comparison_details(
+        serde_json::json!({"error_details": "<b title='> 4'>Size</b> must be >= 5"}),
+        "Size must be >= 5",
+    )]
+    #[case::placeholder_message(
+        serde_json::json!({"message": "UNKNOWN_FAILURE_REASON", "error_details": "Size too small"}),
+        "Size too small",
+    )]
+    #[case::invisible_message(
+        serde_json::json!({"message": "\u{200b}<br/>\u{2066}", "error_details": "Invalid size"}),
+        "Invalid size",
+    )]
+    #[case::invisible_message_with_error(
+        serde_json::json!({
+            "error": "UNKNOWN_FAILURE_REASON",
+            "message": "\u{200b}<br/>\u{2066}",
+            "new_order_failure_reason": "\u{0}",
+            "preview_failure_reason": "PREVIEW_INVALID_LIMIT_PRICE",
+        }),
+        "PREVIEW_INVALID_LIMIT_PRICE",
+    )]
+    #[case::placeholder_pair(
+        serde_json::json!({
+            "error": "UNKNOWN_FAILURE_REASON",
+            "message": "UNKNOWN_FAILURE_REASON",
+            "error_details": "Size too small",
+        }),
+        "Size too small",
+    )]
+    #[case::clean_pair(
+        serde_json::json!({"error": "INSUFFICIENT_FUND", "message": "  Insufficient  funds "}),
+        "INSUFFICIENT_FUND:   Insufficient  funds ",
+    )]
+    #[case::multiline_pair(
+        serde_json::json!({"error": "<b>INSUFFICIENT_FUND</b>", "message": "Insufficient\nfunds"}),
+        "INSUFFICIENT_FUND: Insufficient funds",
+    )]
+    #[case::long_details(
+        serde_json::json!({"error_details": "é".repeat(257)}),
+        &"é".repeat(256),
+    )]
+    #[case::empty_details(serde_json::json!({"error_details": "\u{0}"}), "UNKNOWN_FAILURE_REASON")]
+    #[case::preview(
+        serde_json::json!({"preview_failure_reason": "PREVIEW_INVALID_LIMIT_PRICE"}),
+        "PREVIEW_INVALID_LIMIT_PRICE",
+    )]
+    #[case::new_order(
+        serde_json::json!({"new_order_failure_reason": "INSUFFICIENT_FUND"}),
+        "INSUFFICIENT_FUND",
+    )]
+    #[case::missing_error(
+        serde_json::json!({
+            "message": "Order refused",
+            "error_details": "Size too small",
+            "preview_failure_reason": "PREVIEW_INVALID_LIMIT_PRICE",
+            "new_order_failure_reason": "INVALID_LIMIT_PRICE",
+        }),
+        "INVALID_LIMIT_PRICE: Order refused",
+    )]
+    #[case::missing_message(
+        serde_json::json!({
+            "error": "UNKNOWN_FAILURE_REASON",
+            "error_details": "Size too small",
+            "preview_failure_reason": "UNKNOWN_PREVIEW_FAILURE_REASON",
+            "new_order_failure_reason": "UNKNOWN_FAILURE_REASON",
+        }),
+        "Size too small",
+    )]
+    #[case::missing_details(
+        serde_json::json!({
+            "error": "UNKNOWN_FAILURE_REASON",
+            "message": "Order refused",
+            "preview_failure_reason": "PREVIEW_INVALID_LIMIT_PRICE",
+            "new_order_failure_reason": "INVALID_LIMIT_PRICE",
+        }),
+        "UNKNOWN_FAILURE_REASON: Order refused",
+    )]
+    #[case::missing_preview(
+        serde_json::json!({
+            "error": "UNKNOWN_FAILURE_REASON",
+            "message": " ",
+            "error_details": "Price out of range",
+            "new_order_failure_reason": "INVALID_LIMIT_PRICE",
+        }),
+        "INVALID_LIMIT_PRICE",
+    )]
+    #[case::missing_new_order(
+        serde_json::json!({
+            "error": "UNKNOWN_FAILURE_REASON",
+            "message": "",
+            "error_details": "Price out of range",
+            "preview_failure_reason": "PREVIEW_INVALID_LIMIT_PRICE",
+        }),
+        "PREVIEW_INVALID_LIMIT_PRICE",
+    )]
+    #[case::empty(serde_json::json!({}), "UNKNOWN_FAILURE_REASON")]
+    #[tokio::test]
+    async fn test_submit_rejection_uses_available_reason(
+        #[case] error: serde_json::Value,
+        #[case] reason: &str,
+    ) {
+        let response = serde_json::json!({"success": false, "error_response": error});
+
+        assert_submit_rejected(response, TimeInForce::Gtc, false, reason, false).await;
+    }
+
+    #[rstest]
+    #[case::empty(serde_json::json!({}), "INVALID_LIMIT_PRICE_POST_ONLY")]
+    #[case::message(
+        serde_json::json!({"message": "Order refused"}),
+        "INVALID_LIMIT_PRICE_POST_ONLY: Order refused",
+    )]
+    #[tokio::test]
+    async fn test_submit_rejection_falls_back_to_failure_reason_without_changing_post_only_flag(
+        #[case] error: serde_json::Value,
+        #[case] reason: &str,
+    ) {
+        let response = serde_json::json!({
+            "success": false,
+            "failure_reason": "INVALID_LIMIT_PRICE_POST_ONLY",
+            "error_response": error,
+        });
+
+        assert_submit_rejected(response, TimeInForce::Gtc, true, reason, false).await;
     }
 
     #[rstest]

@@ -341,8 +341,11 @@ pub struct OrderSuccessResponse {
 /// Order creation error details.
 #[derive(Clone, Debug, Deserialize)]
 pub struct OrderErrorResponse {
+    #[serde(default)]
     pub error: String,
+    #[serde(default)]
     pub message: String,
+    #[serde(default)]
     pub error_details: String,
     #[serde(default)]
     pub preview_failure_reason: String,
