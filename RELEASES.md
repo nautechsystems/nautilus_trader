@@ -25,6 +25,8 @@ Released on TBD (UTC).
 - Changed order, fill, and mass-status Arrow columns; migrate catalogs before filtering on new columns
 - Changed Python `StrategyConfig` argument order after `market_exit_reduce_only`; pass later arguments by keyword
 - Changed exhaustive `RiskEngineConfig`/`LiveRiskEngineConfig` literals to require `initial_trading_state` (`Active`)
+- Changed Python `FillReport` and `OrderStatusReport` `to_dict()["avg_px"]` to `str | None`. Parse `str` with `Decimal`
+- Changed Python `ExecutionMassStatus.to_dict()` to encode nested `avg_px` values as strings when set
 
 ### Security
 

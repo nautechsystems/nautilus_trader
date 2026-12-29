@@ -50,7 +50,7 @@ from nautilus_trader.model import TriggerType
 from nautilus_trader.model import VenueOrderId
 
 
-def make_fill_report(instrument_id: InstrumentId) -> object:
+def make_fill_report(instrument_id: InstrumentId, avg_px: Decimal | None = None) -> object:
     """
     Make fill report.
     """
@@ -64,6 +64,7 @@ def make_fill_report(instrument_id: InstrumentId) -> object:
         last_px=Price.from_str("1.00010"),
         commission=Money.from_str("2.00 USD"),
         liquidity_side=LiquiditySide.TAKER,
+        avg_px=avg_px,
         ts_event=10,
         ts_init=11,
         client_order_id=ClientOrderId("O-1"),
@@ -177,7 +178,7 @@ def make_order_status_report(instrument_id: InstrumentId, include_optionals: obj
         limit_offset=Decimal("0.0001"),
         trailing_offset=Decimal("0.0002"),
         trailing_offset_type=TrailingOffsetType.PRICE,
-        avg_px=Decimal("1.00005"),
+        avg_px=Decimal("1.00005000000000001230"),
         display_qty=Quantity.from_int(50_000),
         post_only=True,
         reduce_only=False,
