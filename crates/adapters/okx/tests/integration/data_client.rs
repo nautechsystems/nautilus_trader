@@ -45,8 +45,9 @@ use nautilus_common::{
         data::{
             BookResponse, InstrumentResponse, InstrumentsResponse, RequestBars,
             RequestBookSnapshot, RequestFundingRates, RequestInstrument, RequestInstruments,
-            RequestOptionChainReferencePrice, RequestTrades, SubscribeBookDepth, SubscribeQuotes,
-            SubscribeTrades, UnsubscribeBookDepth, UnsubscribeQuotes, UnsubscribeTrades,
+            RequestOptionChainReferencePrice, RequestTrades, SubscribeBookDepth,
+            SubscribeInstrument, SubscribeInstrumentStatus, SubscribeQuotes, SubscribeTrades,
+            UnsubscribeBookDepth, UnsubscribeQuotes, UnsubscribeTrades,
         },
     },
     testing::wait_until_async,
@@ -2217,11 +2218,56 @@ async fn dropping_client_completes_pending_market_data_request() {
 }
 
 #[rstest]
+#[case::spot(vec![OKXInstrumentType::Spot], "BTC-USDT.OKX", "SPOT")]
+#[case::mixed(vec![OKXInstrumentType::Margin, OKXInstrumentType::Spot], "BTC-USDT.OKX", "SPOT")]
+#[case::margin(vec![OKXInstrumentType::Margin], "BTC-USDT.OKX", "MARGIN")]
+#[case::swap(vec![OKXInstrumentType::Margin], "BTC-USDT-SWAP.OKX", "SWAP")]
+#[tokio::test]
+async fn individual_instrument_subscriptions_select_product(
+    #[case] instrument_types: Vec<OKXInstrumentType>,
+    #[case] symbol: &str,
+    #[case] expected: &str,
+) {
+    let (mut client, mut received, server) = connect_captured_data_client(instrument_types).await;
+    let instrument_id = InstrumentId::from(symbol);
+
+    let definition = SubscribeInstrument::new(
+        instrument_id,
+        Some(*OKX_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    let status = SubscribeInstrumentStatus::new(
+        instrument_id,
+        Some(*OKX_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    client.subscribe_instrument(definition).unwrap();
+    assert_instrument_subscription(&mut received, expected).await;
+
+    client.subscribe_instrument_status(status).unwrap();
+    assert_instrument_subscription(&mut received, expected).await;
+
+    client.disconnect().await.unwrap();
+    server.abort();
+}
+
+#[rstest]
 #[case("BTC-USD_UM_XPERP-310404.OKX")]
 #[case("BTC-USD_UM-261030.OKX")]
 #[tokio::test]
 async fn usd_margined_futures_use_regular_subscriptions(#[case] instrument_id: &str) {
-    let (mut client, mut received, server) = connect_captured_data_client().await;
+    let (mut client, mut received, server) =
+        connect_captured_data_client(vec![OKXInstrumentType::Futures]).await;
     let instrument_id = InstrumentId::from(instrument_id);
     client
         .subscribe_quotes(SubscribeQuotes::new(
@@ -2357,7 +2403,8 @@ async fn quote_resubscribe_preserves_wire_order(
     #[case] channel: &str,
     #[case] id_key: &str,
 ) {
-    let (mut client, mut received, server) = connect_captured_data_client().await;
+    let (mut client, mut received, server) =
+        connect_captured_data_client(vec![OKXInstrumentType::Futures]).await;
     let id = InstrumentId::from(instrument);
 
     let subscribe = SubscribeQuotes::new(
@@ -2407,12 +2454,14 @@ async fn quote_resubscribe_preserves_wire_order(
     );
 }
 
-async fn connect_captured_data_client() -> (
+async fn connect_captured_data_client(
+    instrument_types: Vec<OKXInstrumentType>,
+) -> (
     OKXDataClient,
     tokio::sync::mpsc::UnboundedReceiver<(&'static str, Value)>,
     tokio::task::JoinHandle<()>,
 ) {
-    let (captured, received) = tokio::sync::mpsc::unbounded_channel();
+    let (captured, mut received) = tokio::sync::mpsc::unbounded_channel();
     let mut router = Router::new();
 
     for endpoint in ["/public", "/business"] {
@@ -2433,7 +2482,16 @@ async fn connect_captured_data_client() -> (
 
     let router = router.route(
         "/api/v5/public/instruments",
-        get(|| async { Json(load_test_data("http_get_instruments_futures.json")) }),
+        get(|Query(params): Query<HashMap<String, String>>| async move {
+            let fixture = match params["instType"].as_str() {
+                "FUTURES" => "http_get_instruments_futures.json",
+                "MARGIN" => "http_get_instruments_margin.json",
+                "SPOT" => "http_get_instruments_spot.json",
+                product => panic!("unexpected instrument type {product}"),
+            };
+
+            Json(load_test_data(fixture))
+        }),
     );
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2442,7 +2500,7 @@ async fn connect_captured_data_client() -> (
     let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
     replace_data_event_sender(sender);
     let config = OKXDataClientConfig::builder()
-        .instrument_types(vec![OKXInstrumentType::Futures])
+        .instrument_types(instrument_types.clone())
         .base_url_http(format!("http://{addr}"))
         .base_url_ws_public(format!("ws://{addr}/public"))
         .base_url_ws_business(format!("ws://{addr}/business"))
@@ -2451,7 +2509,29 @@ async fn connect_captured_data_client() -> (
         .build();
     let mut client = OKXDataClient::new(*OKX_CLIENT_ID, config).unwrap();
     client.connect().await.unwrap();
+
+    for inst_type in instrument_types {
+        let expected = inst_type.as_ref().to_ascii_uppercase();
+        assert_instrument_subscription(&mut received, &expected).await;
+    }
+
     (client, received, server)
+}
+
+async fn assert_instrument_subscription(
+    received: &mut tokio::sync::mpsc::UnboundedReceiver<(&'static str, Value)>,
+    expected: &str,
+) {
+    let (endpoint, frame) = tokio::time::timeout(Duration::from_secs(5), received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(endpoint, "/public");
+    assert_eq!(frame["op"], "subscribe");
+    assert_eq!(
+        frame["args"],
+        json!([{"channel": "instruments", "instType": expected}])
+    );
 }
 
 async fn capture_subscription_frames(
@@ -2466,9 +2546,7 @@ async fn capture_subscription_frames(
             continue;
         }
 
-        if request["args"][0]["channel"] != "instruments" {
-            captured.send((endpoint, request.clone())).unwrap();
-        }
+        captured.send((endpoint, request.clone())).unwrap();
 
         for arg in request["args"].as_array().unwrap() {
             let response = json!({"event": operation, "arg": arg}).to_string();

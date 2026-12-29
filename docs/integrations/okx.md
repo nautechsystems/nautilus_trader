@@ -111,6 +111,15 @@ list, the client caches and publishes WebSocket event contract definitions only 
 list. The client delivers instrument status independently of this filter, including when the series
 is unknown.
 
+`SPOT` and `MARGIN` share two-part symbols such as `BTC-USDT`. For these symbols,
+`OKXDataClientConfig.instrument_types` determines the `instType` for single-instrument REST requests
+and individual definition and status subscriptions on the public `instruments` channel.
+
+- **Margin only** (`instrument_types=[OKXInstrumentType.MARGIN]`) selects `MARGIN`. If the REST row
+  for the requested ID reports a different `instType`, the request fails without updating the caches.
+- **All other configurations** select `SPOT`, including the default and mixed-product selections.
+  If the configuration excludes `SPOT`, the request fails without updating the caches.
+
 For a single-instrument request, the data client adds the `.OKX` suffix to the returned instrument or spread
 ID and checks it against the requested ID. For an event contract with non-empty `instrument_families`, the
 client searches the configured series listings for an `EVENTS` definition with the requested ID and the
