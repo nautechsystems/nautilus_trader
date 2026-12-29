@@ -93,6 +93,7 @@ pub struct PrivateState {
     pub(super) positions: HashMap<InstrumentId, Decimal>,
     pub(super) external_leaves: HashMap<(InstrumentId, OrderSide), Decimal>,
     positions_ts: HashMap<InstrumentId, UnixNanos>,
+    flat_settlements: HashSet<InstrumentId>,
     positions_initialized: bool,
     notices_fills: HashMap<TradeId, FillNotice>,
     covered_fills: HashMap<InstrumentId, UnixNanos>,
@@ -249,6 +250,7 @@ impl PrivateState {
             positions: HashMap::new(),
             external_leaves: HashMap::new(),
             positions_ts: HashMap::new(),
+            flat_settlements: HashSet::new(),
             positions_initialized: false,
             notices_fills: HashMap::new(),
             covered_fills: HashMap::new(),
@@ -271,6 +273,7 @@ impl PrivateState {
     pub(super) fn rebase(&mut self) {
         self.ledger.rebase();
         self.positions_initialized = false;
+        self.flat_settlements.clear();
         self.invalidate_coverage();
     }
 
@@ -1256,13 +1259,20 @@ impl PrivateState {
                         self.observe_affirmative_order(Some(client), Some(venue));
                     }
                 }
-                sources.venues.insert(Arc::from(venue));
+                let venue_key = Arc::<str>::from(venue);
+                sources.venues.insert(Arc::clone(&venue_key));
                 if let Some(client) = client {
+                    let client = Arc::<str>::from(client);
                     sources
                         .links
-                        .entry(Arc::from(venue))
+                        .entry(Arc::clone(&venue_key))
                         .or_default()
-                        .insert(Arc::from(client));
+                        .insert(Arc::clone(&client));
+                    sources
+                        .venues_by_client
+                        .entry(client)
+                        .or_default()
+                        .insert(venue_key);
                 }
 
                 if let Some(client) = linked {
@@ -3023,26 +3033,42 @@ impl PrivateState {
         &self,
         plans: &[OrderPlan],
         settlements: &[Settlement],
+        crosses: &[CrossCandidate],
     ) -> anyhow::Result<()> {
         for settlement in settlements {
             let id = settlement.instrument_id;
+            let depends_on_cross = crosses
+                .iter()
+                .any(|cross| self.orders[&cross.client].order.instrument_id() == id);
+            let closes = |plan: &OrderPlan| !plan.incomplete_fills && plan.result.is_closed();
+            let mut plans_are_closed = true;
+
+            for plan in plans
+                .iter()
+                .filter(|plan| plan.result.instrument_id() == id)
+            {
+                anyhow::ensure!(plan.mapped, "settlement has unmapped order evidence");
+                // New external orders may only appear in the plans
+                plans_are_closed &= !depends_on_cross || closes(plan);
+            }
             anyhow::ensure!(
-                plans
-                    .iter()
-                    .filter(|plan| plan.result.instrument_id() == id)
-                    .all(|plan| plan.mapped),
-                "settlement has unmapped order evidence"
-            );
-            anyhow::ensure!(
-                self.orders.values().all(|context| {
-                    context.order.is_closed()
-                        || context.order.instrument_id() != id
-                        || plans.iter().any(|plan| {
-                            plan.original.client_order_id() == context.order.client_order_id()
-                                && !plan.incomplete_fills
-                                && plan.result.is_closed()
-                        })
-                }),
+                plans_are_closed
+                    && self.orders.values().all(|context| {
+                        let order = &context.order;
+                        let client = order.client_order_id();
+                        order.is_closed()
+                            || order.instrument_id() != id
+                            || (depends_on_cross
+                                && order.status() == OrderStatus::Submitted
+                                && crosses
+                                    .binary_search_by(|cross| {
+                                        cross.client.as_str().cmp(client.as_str())
+                                    })
+                                    .is_ok())
+                            || plans.iter().any(|plan| {
+                                plan.original.client_order_id() == client && closes(plan)
+                            })
+                    }),
                 "settlement has unresolved orders"
             );
             self.barrier
@@ -3059,6 +3085,7 @@ impl PrivateState {
         plans: &[OrderPlan],
         positions: &HashMap<InstrumentId, Decimal>,
         settlements: &[Settlement],
+        crosses: &[CrossCandidate],
     ) -> anyhow::Result<HashMap<InstrumentId, Decimal>> {
         let mut positions = positions.clone();
         let mut timestamps = self.positions_ts.clone();
@@ -3078,14 +3105,42 @@ impl PrivateState {
             ..
         } in settlements
         {
-            anyhow::ensure!(
-                timestamps.get(id).is_none_or(|last| *last <= *timestamp),
-                "settlement precedes collected execution evidence"
-            );
+            if timestamps.get(id).is_some_and(|last| *last > *timestamp) {
+                let has_execution = plans
+                    .iter()
+                    .any(|plan| plan.result.instrument_id() == *id && plan.has_events())
+                    || crosses
+                        .iter()
+                        .any(|cross| self.orders[&cross.client].order.instrument_id() == *id);
+                anyhow::ensure!(
+                    !has_execution
+                        && positions.get(id).is_some_and(Decimal::is_zero)
+                        && self.can_reauthorize_flat_settlement(
+                            *id,
+                            *value,
+                            *timestamp,
+                            &self.barrier.lock().expect("settlement barrier lock"),
+                        ),
+                    "settlement precedes collected execution evidence"
+                );
+            }
             apply_settlement(&mut positions, *id, *value)?;
         }
 
         Ok(positions)
+    }
+
+    fn can_reauthorize_flat_settlement(
+        &self,
+        id: InstrumentId,
+        value: Decimal,
+        timestamp: UnixNanos,
+        barrier: &SettlementBarrier,
+    ) -> bool {
+        self.flat_settlements.contains(&id)
+            && self.positions.get(&id).is_some_and(Decimal::is_zero)
+            && !barrier.is_blocked()
+            && barrier.requested().contains(&(id, value, timestamp))
     }
 
     // A command can change an order after its plan was built; the next pass replans it
@@ -3136,6 +3191,7 @@ impl PrivateState {
             }
 
             apply_fill(&mut self.positions, report.instrument_id, &report)?;
+            self.flat_settlements.remove(&report.instrument_id);
             self.orders
                 .get_mut(&id)
                 .expect("plan owns context")
@@ -3268,7 +3324,12 @@ impl PrivateState {
     ) -> anyhow::Result<()> {
         let id = report.instrument_id;
         let timestamp = report.ts_last;
+        let flat = report.signed_decimal_qty.is_zero();
         emitter.try_send_execution_report(ExecutionReport::Position(Box::new(report)))?;
+
+        if !flat {
+            self.flat_settlements.remove(&id);
+        }
         self.positions_ts
             .entry(id)
             .and_modify(|last| *last = (*last).max(timestamp))
@@ -3283,6 +3344,7 @@ impl PrivateState {
         ts_event: UnixNanos,
         ts_init: UnixNanos,
         emitter: &ExecutionEventEmitter,
+        barrier: &mut SettlementBarrier,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             value >= Decimal::ZERO && value <= Decimal::ONE,
@@ -3291,7 +3353,8 @@ impl PrivateState {
         anyhow::ensure!(
             self.positions_ts
                 .get(&instrument.id)
-                .is_none_or(|last| *last <= ts_event),
+                .is_none_or(|last| *last <= ts_event)
+                || self.can_reauthorize_flat_settlement(instrument.id, value, ts_event, barrier),
             "settlement precedes collected execution evidence"
         );
         anyhow::ensure!(
@@ -3304,12 +3367,14 @@ impl PrivateState {
             .get(&instrument.id)
             .copied()
             .unwrap_or(Decimal::ZERO);
-        self.barrier
-            .lock()
-            .expect("settlement barrier lock")
-            .prepare(instrument.id, value, ts_event, exposure)?;
+        let was_sealed = barrier.sealed(instrument.id);
+        barrier.prepare(instrument.id, value, ts_event, exposure)?;
         let mut positions = self.positions.clone();
         if !apply_settlement(&mut positions, instrument.id, value)? {
+            // The first preparation owns the barrier's exposure for this signature
+            if !was_sealed {
+                self.flat_settlements.insert(instrument.id);
+            }
             return Ok(());
         }
 
@@ -3345,17 +3410,18 @@ pub(super) struct RecoverySources {
     venues: HashSet<Arc<str>>,
     clients: HashSet<ClientOrderId>,
     links: HashMap<Arc<str>, HashSet<Arc<str>>>,
+    venues_by_client: HashMap<Arc<str>, HashSet<Arc<str>>>,
 }
 
 impl RecoverySources {
     fn conflicting_order_identity(&self, client: &str, venue: &str) -> bool {
         self.links
             .get(venue)
-            .is_some_and(|clients| clients.iter().any(|known| known.as_ref() != client))
+            .is_some_and(|clients| clients.len() > 1 || !clients.contains(client))
             || self
-                .links
-                .iter()
-                .any(|(id, clients)| id.as_ref() != venue && clients.contains(client))
+                .venues_by_client
+                .get(client)
+                .is_some_and(|venues| venues.len() > 1 || !venues.contains(venue))
     }
 }
 
@@ -3868,6 +3934,22 @@ pub(super) mod tests {
         source.initial_count_fp = FixedPoint(Decimal::from(2));
         source.expiration_time = Field::Null;
         source
+    }
+
+    fn neutral_recovery_row(instrument: &BinaryOption) -> VenueOrder {
+        let mut row = source(instrument, OrderSide::Buy);
+        row.status = VenueStatus::Canceled;
+        row.fill_count_fp = FixedPoint(Decimal::ZERO);
+        row.remaining_count_fp = FixedPoint(Decimal::ZERO);
+        for amount in [
+            &mut row.maker_fill_cost_dollars,
+            &mut row.taker_fill_cost_dollars,
+            &mut row.maker_fees_dollars,
+            &mut row.taker_fees_dollars,
+        ] {
+            *amount = FixedPoint(Decimal::ZERO);
+        }
+        row
     }
 
     fn report(source: &VenueOrder, instrument: &BinaryOption, account_id: AccountId) -> FillReport {
@@ -4441,6 +4523,215 @@ pub(super) mod tests {
     }
 
     #[rstest]
+    #[case::forward(false)]
+    #[case::reverse(true)]
+    fn recovery_source_links_match_the_observed_relation(#[case] reverse: bool) {
+        let (mut submission, _output, _refresh) =
+            cross_submission("index-active", false, false, true);
+        admit_cross(&mut submission);
+        let mut state = submission.state.lock().unwrap();
+        let mut sources = RecoverySources::default();
+        let mut row = neutral_recovery_row(&submission.definition);
+        let clients = [
+            "raw-index-alpha",
+            "raw-index-beta",
+            "raw-index-gamma",
+            "absent",
+        ];
+        let venues = ["index-1", "index-2", "index-3", "absent"];
+        let mut edges = [(0, 0), (1, 1), (0, 0), (0, 2), (2, 0), (0, 1), (1, 1)];
+        if reverse {
+            edges.reverse();
+        }
+        let check = |sources: &RecoverySources, observed: &[(usize, usize)]| {
+            for (i, client) in clients.iter().enumerate() {
+                for (j, venue) in venues.iter().enumerate() {
+                    assert_eq!(
+                        sources.conflicting_order_identity(client, venue),
+                        observed.iter().any(|&(c, v)| (c == i) != (v == j)),
+                        "{client} {venue} {observed:?}"
+                    );
+                }
+            }
+        };
+        check(&sources, &[]);
+
+        for (index, &(c, v)) in edges.iter().enumerate() {
+            row.client_order_id = clients[c].to_owned();
+            row.order_id = venues[v].to_owned();
+            assert!(existing_client_id(&row.client_order_id).is_none());
+            state.observe_recovery_source(&mut sources, RecoverySource::Order(&row));
+            check(&sources, &edges[..=index]);
+        }
+        assert!(sources.clients.is_empty());
+        assert_eq!(sources.links[venues[0]].len(), 2);
+        assert_eq!(sources.venues_by_client[clients[0]].len(), 3);
+
+        row.client_order_id.clear();
+        row.order_id = "empty-client-venue".to_owned();
+        state.observe_recovery_source(&mut sources, RecoverySource::Order(&row));
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut fill: Fill = serde_json::from_value(fixtures["fills"]["fills"][0].clone()).unwrap();
+        fill.order_id = "fill-only-venue".to_owned();
+        state.observe_recovery_source(&mut sources, RecoverySource::Fill(&fill));
+        for venue in [&row.order_id, &fill.order_id] {
+            assert!(sources.venues.contains(venue.as_str()));
+            assert!(!sources.links.contains_key(venue.as_str()));
+            assert!(!sources.conflicting_order_identity("absent", venue));
+        }
+        assert!(!sources.venues_by_client.contains_key(""));
+        check(&sources, &edges);
+
+        let mut active_pass = RecoverySources::default();
+
+        for i in 0..1_000 {
+            row.client_order_id = format!("indexed-client-{i}");
+            row.order_id = format!("indexed-venue-{i}");
+            for _ in 0..2 {
+                state.observe_recovery_source(&mut active_pass, RecoverySource::Order(&row));
+            }
+        }
+        assert_eq!(active_pass.links.len(), 1_000);
+        assert_eq!(active_pass.venues_by_client.len(), 1_000);
+        assert!(active_pass.links.values().all(|clients| clients.len() == 1));
+        assert!(
+            active_pass
+                .venues_by_client
+                .values()
+                .all(|venues| venues.len() == 1)
+        );
+
+        for i in [0, 500, 999] {
+            let client = format!("indexed-client-{i}");
+            let venue = format!("indexed-venue-{i}");
+            assert!(!active_pass.conflicting_order_identity(&client, &venue));
+            assert!(active_pass.conflicting_order_identity(&client, "absent"));
+            assert!(active_pass.conflicting_order_identity("absent", &venue));
+        }
+        assert!(!active_pass.conflicting_order_identity("absent", "absent"));
+        check(&RecoverySources::default(), &[]);
+        assert!(state.has_single_creates());
+    }
+
+    #[rstest]
+    #[case::rest_then_ws(true, false)]
+    #[case::ws_then_rest(false, false)]
+    #[case::rest_then_fill(true, true)]
+    #[case::fill_then_rest(false, true)]
+    fn recovery_identity_retains_affirmative_evidence(
+        #[case] rest_first: bool,
+        #[case] use_fill: bool,
+    ) {
+        let (mut affected, _output, _refresh) =
+            cross_submission("index-affected", false, false, true);
+        let (mut unrelated, _output, _refresh) =
+            cross_submission("index-unrelated", false, false, true);
+        unrelated.state = Arc::clone(&affected.state);
+        admit_cross(&mut affected);
+        admit_cross(&mut unrelated);
+        let mut state = affected.state.lock().unwrap();
+        for submission in [&affected, &unrelated] {
+            state.resolve_single_create(&submission.order, false);
+        }
+
+        let mut sources = RecoverySources::default();
+        let mut row = neutral_recovery_row(&affected.definition);
+        row.client_order_id = affected.order.client_order_id().to_string();
+        row.order_id = "index-rest-venue".to_owned();
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut fill: Fill = serde_json::from_value(fixtures["fills"]["fills"][0].clone()).unwrap();
+        fill.order_id.clone_from(&row.order_id);
+        let notice = cross_wire(&affected.order, "index-ws-venue");
+        let observe = |state: &mut PrivateState, sources: &mut RecoverySources| {
+            if use_fill {
+                state.observe_recovery_source(sources, RecoverySource::Fill(&fill));
+            } else {
+                let message = serde_json::from_value(notice.clone()).unwrap();
+                state.observe_notice_identity(&message, sources);
+                cross_notice(state, notice.clone());
+            }
+        };
+
+        if !rest_first {
+            observe(&mut state, &mut sources);
+        }
+        state.observe_recovery_source(&mut sources, RecoverySource::Order(&row));
+        if rest_first {
+            observe(&mut state, &mut sources);
+        }
+        state.clear_notices(u64::MAX, &[]);
+        cross_notice(&mut state, cross_wire(&affected.order, &row.order_id));
+        cross_notice(
+            &mut state,
+            cross_wire(&unrelated.order, "index-unrelated-venue"),
+        );
+        assert_eq!(
+            state.cross_candidates(
+                u64::MAX,
+                affected.emitter.account_id(),
+                &RecoverySources::default(),
+                &empty_cross_snapshot(),
+                &[],
+            ),
+            [CrossCandidate {
+                client: unrelated.order.client_order_id(),
+                venue: "index-unrelated-venue".into(),
+            }]
+        );
+    }
+
+    #[rstest]
+    #[case::forward(false)]
+    #[case::reverse(true)]
+    fn recovery_venue_collision_disqualifies_both_clients(#[case] reverse: bool) {
+        let (mut first, _first_output, _first_refresh) =
+            cross_submission("index-first", false, false, true);
+        let (mut second, _second_output, _second_refresh) =
+            cross_submission("index-second", false, false, true);
+        second.state = Arc::clone(&first.state);
+        admit_cross(&mut first);
+        admit_cross(&mut second);
+        let mut state = first.state.lock().unwrap();
+        let mut orders = [&first.order, &second.order];
+        if reverse {
+            orders.reverse();
+        }
+        let mut sources = RecoverySources::default();
+        let mut row = neutral_recovery_row(&first.definition);
+        row.order_id = "index-shared-venue".to_owned();
+
+        for order in orders {
+            state.resolve_single_create(order, false);
+            row.client_order_id = order.client_order_id().to_string();
+            state.observe_recovery_source(&mut sources, RecoverySource::Order(&row));
+        }
+        assert_eq!(sources.links[row.order_id.as_str()].len(), 2);
+        assert!(!state.has_single_creates());
+
+        for order in orders {
+            let client = order.client_order_id();
+            cross_notice(&mut state, cross_wire(order, &row.order_id));
+            assert_eq!(
+                state.ledger.client_reservation(client),
+                Some(Decimal::new(75, 2))
+            );
+        }
+        assert!(
+            state
+                .cross_candidates(
+                    u64::MAX,
+                    first.emitter.account_id(),
+                    &RecoverySources::default(),
+                    &empty_cross_snapshot(),
+                    &[],
+                )
+                .is_empty()
+        );
+    }
+
+    #[rstest]
     #[case::clean("clean")]
     #[case::cold_restore("cold")]
     #[case::warm_restore("warm")]
@@ -4599,18 +4890,7 @@ pub(super) mod tests {
                 submission.state.lock().unwrap().restore(other);
             }
             "rest_client" | "rest_venue" => {
-                let mut row = source(&submission.definition, OrderSide::Buy);
-                row.status = VenueStatus::Canceled;
-                row.fill_count_fp = FixedPoint(Decimal::ZERO);
-                row.remaining_count_fp = FixedPoint(Decimal::ZERO);
-                for amount in [
-                    &mut row.maker_fill_cost_dollars,
-                    &mut row.taker_fill_cost_dollars,
-                    &mut row.maker_fees_dollars,
-                    &mut row.taker_fees_dollars,
-                ] {
-                    *amount = FixedPoint(Decimal::ZERO);
-                }
+                let mut row = neutral_recovery_row(&submission.definition);
                 row.order_id = if case == "rest_venue" {
                     venue.as_str()
                 } else {
@@ -5517,7 +5797,7 @@ pub(super) mod tests {
         let openings = state.openings(&plans, &[position], &[]).unwrap();
         assert_eq!(openings[&instrument.id], Decimal::ZERO);
         assert_eq!(
-            state.preview(&plans, &openings, &[]).unwrap()[&instrument.id],
+            state.preview(&plans, &openings, &[], &[]).unwrap()[&instrument.id],
             net
         );
         state.apply_plans(Vec::from(plans), &emitter).unwrap();
@@ -5541,6 +5821,8 @@ pub(super) mod tests {
             .insert(instrument.id, UnixNanos::from(123));
         let (emitter, mut output) = emitter();
         let value = value.parse().unwrap();
+        let barrier = Arc::clone(&state.barrier);
+        let mut barrier = barrier.lock().unwrap();
         assert_eq!(
             state
                 .settle(
@@ -5548,7 +5830,8 @@ pub(super) mod tests {
                     value,
                     UnixNanos::from(122),
                     UnixNanos::from(456),
-                    &emitter
+                    &emitter,
+                    &mut barrier,
                 )
                 .unwrap_err()
                 .to_string(),
@@ -5561,6 +5844,7 @@ pub(super) mod tests {
                 UnixNanos::from(124),
                 UnixNanos::from(456),
                 &emitter,
+                &mut barrier,
             )
             .unwrap();
         state
@@ -5570,6 +5854,7 @@ pub(super) mod tests {
                 UnixNanos::from(124),
                 UnixNanos::from(457),
                 &emitter,
+                &mut barrier,
             )
             .unwrap();
 
@@ -5778,7 +6063,8 @@ pub(super) mod tests {
                             value: Decimal::ONE,
                             ts_event: UnixNanos::from(544),
                             net: None
-                        }]
+                        }],
+                        &[],
                     )
                     .unwrap_err()
                     .to_string(),
@@ -5789,7 +6075,7 @@ pub(super) mod tests {
                 }
             );
             let positions = state
-                .preview(std::slice::from_ref(&plan), &state.positions, &[])
+                .preview(std::slice::from_ref(&plan), &state.positions, &[], &[])
                 .unwrap();
             assert_eq!(
                 positions[&instrument.id],
@@ -6705,14 +6991,14 @@ pub(super) mod tests {
         let openings = state.openings(&[], &[], &settlements).unwrap();
         assert_eq!(
             state
-                .preview(&[], &openings, &[settlement(122)])
+                .preview(&[], &openings, &[settlement(122)], &[])
                 .unwrap_err()
                 .to_string(),
             "settlement precedes collected execution evidence"
         );
         assert_eq!(state.positions, openings);
         assert_eq!(state.positions_ts[&instrument.id], UnixNanos::from(123));
-        let projected = state.preview(&[], &openings, &settlements).unwrap();
+        let projected = state.preview(&[], &openings, &settlements, &[]).unwrap();
         assert_eq!(projected[&instrument.id], Decimal::ZERO);
         assert!(state.ledger.total_is_unknown());
         assert_eq!(state.positions, openings);
@@ -7050,11 +7336,13 @@ pub(super) mod tests {
                         ts_event: UnixNanos::from(150),
                         net: None
                     }],
+                    &[],
                 )
                 .unwrap_err()
                 .to_string(),
             "settlement precedes collected execution evidence"
         );
+        let barrier = Arc::clone(&state.barrier);
         assert_eq!(
             state
                 .settle(
@@ -7062,7 +7350,8 @@ pub(super) mod tests {
                     Decimal::ONE,
                     UnixNanos::from(150),
                     UnixNanos::from(211),
-                    &emitter
+                    &emitter,
+                    &mut barrier.lock().unwrap(),
                 )
                 .unwrap_err()
                 .to_string(),
@@ -7070,6 +7359,144 @@ pub(super) mod tests {
         );
         assert_eq!(state.positions[&instrument.id], Decimal::new(75, 2));
         assert_eq!(output.len(), 0);
+    }
+
+    #[rstest]
+    #[case::identical_flat(true, Decimal::ZERO, Decimal::ONE, 100, true)]
+    #[case::first_flat(false, Decimal::ZERO, Decimal::ONE, 100, false)]
+    #[case::previously_exposed(true, Decimal::ONE, Decimal::ONE, 100, false)]
+    #[case::changed_value(true, Decimal::ZERO, Decimal::ZERO, 100, false)]
+    #[case::changed_time(true, Decimal::ZERO, Decimal::ONE, 101, false)]
+    fn only_identical_flat_settlement_reauthorizes_after_newer_position_report(
+        #[case] prepare_first: bool,
+        #[case] opening: Decimal,
+        #[case] value: Decimal,
+        #[case] timestamp: u64,
+        #[case] reauthorized: bool,
+    ) {
+        use nautilus_common::live::sender::EventSender;
+        use nautilus_model::accounts::AccountAny;
+
+        use super::super::settlement::{Registration, publish_close};
+
+        let instrument = instrument();
+        let id = instrument.id;
+        let (emitter, mut events) = emitter();
+        let mut state = PrivateState::new();
+        let initial_ts = UnixNanos::from(100);
+        let current_ts = UnixNanos::from(200);
+        state
+            .seed_positions([(id, opening, UnixNanos::from(1))])
+            .unwrap();
+        let (sender, mut closes) = tokio::sync::mpsc::unbounded_channel();
+        let sender: EventSender<_> = sender.into();
+        let barrier = Arc::clone(&state.barrier);
+        let _registration = Registration::new(sender.clone(), &barrier);
+        let close = InstrumentClose::new(
+            id,
+            Price::from("1.00"),
+            InstrumentCloseType::ContractExpired,
+            initial_ts,
+            initial_ts,
+        );
+        assert!(!publish_close(&sender, close).unwrap());
+
+        if prepare_first {
+            state
+                .settle(
+                    &instrument,
+                    Decimal::ONE,
+                    initial_ts,
+                    initial_ts,
+                    &emitter,
+                    &mut barrier.lock().unwrap(),
+                )
+                .unwrap();
+
+            if !opening.is_zero() {
+                assert!(
+                    matches!(events.try_recv().unwrap(), ExecutionEvent::Report(ExecutionReport::Position(report)) if report.ts_last == initial_ts)
+                );
+            }
+        }
+        assert!(events.is_empty());
+
+        let report = PositionStatusReport::new(
+            emitter.account_id(),
+            id,
+            PositionSide::Flat,
+            Quantity::zero(instrument.size_precision),
+            current_ts,
+            current_ts,
+            None,
+            None,
+            None,
+        );
+        state.apply_position(report.clone(), &emitter).unwrap();
+        assert!(
+            matches!(events.try_recv().unwrap(), ExecutionEvent::Report(ExecutionReport::Position(actual)) if *actual == report)
+        );
+        state.invalidate_coverage();
+
+        let timestamp = UnixNanos::from(timestamp);
+        let settlements = [Settlement {
+            instrument_id: id,
+            value,
+            ts_event: timestamp,
+            net: None,
+        }];
+        let projected = state.preview(&[], &state.positions, &settlements, &[]);
+        let settled = state.settle(
+            &instrument,
+            value,
+            timestamp,
+            current_ts,
+            &emitter,
+            &mut barrier.lock().unwrap(),
+        );
+
+        if reauthorized {
+            assert_eq!(projected.unwrap()[&id], Decimal::ZERO);
+            settled.unwrap();
+            assert!(!publish_close(&sender, close).unwrap());
+            let mut cache = Cache::default();
+            state
+                .ledger
+                .refresh(Decimal::new(100_001, 4), HashMap::new())
+                .unwrap();
+            state.epoch = Some((1, 1));
+            state.publish_balance(&emitter, current_ts).unwrap();
+            let ExecutionEvent::Account(account) = events.try_recv().unwrap() else {
+                panic!("expected the marked account");
+            };
+            cache.add_account(AccountAny::from(account)).unwrap();
+            barrier
+                .lock()
+                .unwrap()
+                .observe(&cache, emitter.account_id());
+            assert!(publish_close(&sender, close).unwrap());
+            assert!(
+                matches!(closes.try_recv().unwrap(), DataEvent::Data(Data::InstrumentClose(actual)) if actual == close)
+            );
+            assert!(
+                state
+                    .preview(&[], &state.positions, &settlements, &[])
+                    .is_err()
+            );
+        } else {
+            assert_eq!(
+                projected.unwrap_err().to_string(),
+                "settlement precedes collected execution evidence"
+            );
+            assert_eq!(
+                settled.unwrap_err().to_string(),
+                "settlement precedes collected execution evidence"
+            );
+            assert!(!publish_close(&sender, close).unwrap());
+        }
+        assert_eq!(state.positions_ts[&id], current_ts);
+        assert!(events.is_empty());
+        assert!(closes.is_empty());
     }
 
     #[rstest]
@@ -8665,8 +9092,16 @@ pub(super) mod tests {
                 .all(|context| context.order.is_closed())
         );
         let ts_event = UnixNanos::from(u64::MAX - 1000);
+        let barrier = Arc::clone(&state.barrier);
         state
-            .settle(&instrument, Decimal::ONE, ts_event, ts_event, &emitter)
+            .settle(
+                &instrument,
+                Decimal::ONE,
+                ts_event,
+                ts_event,
+                &emitter,
+                &mut barrier.lock().unwrap(),
+            )
             .unwrap();
 
         let close = InstrumentClose::new(
@@ -8786,8 +9221,16 @@ pub(super) mod tests {
         }
 
         let timestamp = UnixNanos::from(u64::MAX - 1000);
+        let barrier = Arc::clone(&state.barrier);
         state
-            .settle(&instrument, Decimal::ONE, timestamp, timestamp, &emitter)
+            .settle(
+                &instrument,
+                Decimal::ONE,
+                timestamp,
+                timestamp,
+                &emitter,
+                &mut barrier.lock().unwrap(),
+            )
             .unwrap();
         let prior_trade = fill.trade_id;
         fill.trade_id = TradeId::from("late-unapplied");
@@ -8878,11 +9321,120 @@ pub(super) mod tests {
 
         assert_eq!(
             state
-                .check_settlements(&[], &[settlement])
+                .check_settlements(&[], &[settlement], &[])
                 .unwrap_err()
                 .to_string(),
             "settlement has unresolved orders"
         );
+    }
+
+    #[rstest]
+    fn settlement_preflight_projects_a_cross_and_checks_new_external_orders() {
+        let (mut submission, mut output, _refresh) =
+            cross_submission("settlement-cross", false, false, true);
+        admit_cross(&mut submission);
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            ExecutionEvent::Account(_)
+        ));
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Submitted(_))
+        ));
+
+        let mut state = submission.state.lock().unwrap();
+        let instrument = &submission.definition;
+        let emitter = &submission.emitter;
+        let client = submission.order.client_order_id();
+        let venue = VenueOrderId::from("settlement-cross-venue");
+        let ts_settled = UnixNanos::from(u64::MAX - 1_000);
+        state.resolve_single_create(&submission.order, false);
+        state
+            .seed_positions([(instrument.id, Decimal::new(25, 2), UnixNanos::from(1))])
+            .unwrap();
+        cross_notice(&mut state, cross_wire(&submission.order, venue.as_str()));
+        let cutoff = state.begin_recovery();
+        let crosses = state.cross_candidates(
+            cutoff,
+            emitter.account_id(),
+            &RecoverySources::default(),
+            &empty_cross_snapshot(),
+            &[],
+        );
+        assert_eq!(crosses, [CrossCandidate { client, venue }]);
+        let settlements = [Settlement {
+            instrument_id: instrument.id,
+            value: Decimal::ONE,
+            ts_event: ts_settled,
+            net: None,
+        }];
+        state
+            .check_settlements(&[], &settlements, &crosses)
+            .unwrap();
+
+        let mut row = neutral_recovery_row(instrument);
+        row.client_order_id.clear();
+        row.order_id = "external-resting-venue".to_owned();
+        row.status = VenueStatus::Resting;
+        row.remaining_count_fp = FixedPoint(Decimal::new(125, 2));
+        let plan = state
+            .plan_order(&row, &[], instrument, emitter, ts_settled)
+            .unwrap()
+            .unwrap();
+        assert!(plan.is_open() && plan.mapped);
+        assert!(!state.orders.contains_key(&plan.result.client_order_id()));
+        assert_eq!(
+            state
+                .check_settlements(&[plan], &settlements, &crosses)
+                .unwrap_err()
+                .to_string(),
+            "settlement has unresolved orders"
+        );
+
+        let barrier = Arc::clone(&state.barrier);
+        let mut barrier = barrier.lock().unwrap();
+        assert_eq!(
+            state
+                .settle(
+                    instrument,
+                    Decimal::ONE,
+                    ts_settled,
+                    ts_settled,
+                    emitter,
+                    &mut barrier
+                )
+                .unwrap_err()
+                .to_string(),
+            "settlement has unresolved orders"
+        );
+        assert!(!barrier.sealed(instrument.id));
+        let rejection = state
+            .stage_rejection(client, submit::POST_ONLY_CROSS_REASON, true, emitter)
+            .unwrap();
+        barrier.receipt(state.route_rejection(client, rejection, emitter).unwrap());
+        state.clear_cross_notice(venue);
+        state
+            .settle(
+                instrument,
+                Decimal::ONE,
+                ts_settled,
+                ts_settled,
+                emitter,
+                &mut barrier,
+            )
+            .unwrap();
+        assert!(barrier.sealed(instrument.id));
+        assert!(!state.has_market_notice(instrument.id));
+        assert!(state.ledger.client_reservation(client).is_none());
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Rejected(_))
+        ));
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            ExecutionEvent::Report(ExecutionReport::Position(report)) if report.quantity.is_zero()
+        ));
+        assert!(output.is_empty());
     }
 
     #[rstest]
