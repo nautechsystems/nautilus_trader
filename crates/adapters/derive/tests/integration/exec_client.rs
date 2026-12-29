@@ -359,8 +359,7 @@ async fn handle_get_order_history(
     state.order_history_calls.lock().await.push(parsed);
 
     let mut pages = state.order_history_pages.lock().await;
-    if !pages.is_empty() {
-        let page = pages.remove(0);
+    if let Some(page) = pages.try_remove(0) {
         return (StatusCode::OK, Json(json!({"id": 1, "result": page}))).into_response();
     }
 
@@ -396,8 +395,7 @@ async fn handle_get_trade_history(
     // `trade_history_pages` lets pagination tests sequence one response per
     // call; when empty, fall back to the single canned response.
     let mut pages = state.trade_history_pages.lock().await;
-    if !pages.is_empty() {
-        let page = pages.remove(0);
+    if let Some(page) = pages.try_remove(0) {
         return (StatusCode::OK, Json(json!({"id": 1, "result": page}))).into_response();
     }
 

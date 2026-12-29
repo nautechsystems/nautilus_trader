@@ -495,6 +495,7 @@ strip = "symbols"
 panic = "abort"
 incremental = false
 codegen-units = 1
+trim-paths = "all"
 
 [profile.release-debugging]
 inherits = "release"
@@ -502,6 +503,7 @@ incremental = true
 debug = "full"
 strip = false
 lto = false
+trim-paths = "none"
 
 # -----------------------------------------------------------------------------
 # Benchmarks
@@ -518,6 +520,7 @@ debug = "full"
 strip = false
 lto = false
 incremental = true
+trim-paths = "none"
 # Cargo ignores `panic` for bench profile (harness requires unwind to catch failures)
 
 # -----------------------------------------------------------------------------
@@ -542,6 +545,7 @@ strip = false
 lto = "fat"
 incremental = false
 codegen-units = 1
+trim-paths = "none"
 
 # -----------------------------------------------------------------------------
 # Workspace lints
@@ -678,6 +682,10 @@ unreadable_literal = "warn"
 large_digit_groups = "warn"
 doc_markdown = "warn"
 explicit_deref_methods = "warn"
+ifs_as_logical_ops = "warn"
+deprecated_attributes_without_since = "warn"
+bufreader_stdin = "warn"
+empty_enums = "warn"
 
 # Security and robustness
 disallowed_methods = "warn"
