@@ -579,13 +579,9 @@ mod tests {
     }
 
     #[rstest]
-    #[case::retirement(None, false)]
-    #[case::snapshot(Some("1"), false)]
-    #[case::malformed_snapshot(Some("bad size"), true)]
     #[tokio::test]
     async fn gamma_recovery_retires_pending_disagreement(
-        #[case] snapshot_size: Option<&str>,
-        #[case] pending: bool,
+        #[values(None, Some("1"), Some("bad size"))] snapshot_size: Option<&str>,
     ) {
         let (client, mut rx) = gamma_recovery_client(&[0.01, 0.001], Router::new()).await;
         let id = fixture_yes_instrument_id();
@@ -602,9 +598,8 @@ mod tests {
         );
 
         if let Some(size) = snapshot_size {
-            let prices = [("0.5", size), ("0.6", "1")];
             let MarketWsMessage::Book(mut snapshot) =
-                make_snapshot(TEST_CONDITION_ID, TEST_TOKEN_ID_YES, &prices)
+                make_snapshot(TEST_CONDITION_ID, TEST_TOKEN_ID_YES, &[("0.5", size)])
             else {
                 unreachable!()
             };
@@ -624,7 +619,7 @@ mod tests {
                 .lock()
                 .disagreements
                 .contains_key(&token),
-            pending
+            snapshot_size == Some("bad size")
         );
         assert_eq!(
             client.instruments.get_cloned(&id).is_some(),

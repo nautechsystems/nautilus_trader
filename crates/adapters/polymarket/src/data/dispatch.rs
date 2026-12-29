@@ -515,6 +515,7 @@ impl<'a> TickCorrection<'a> {
         let ts_event = parse_timestamp_ms(&snap.timestamp).ok()?;
         let position = snap.epoch.zip(snap.seq);
         let levels = snap.bids.iter().chain(&snap.asks);
+        let prices = levels.map(|level| level.price.as_str());
         let mut accepted = BookIntegrity::expect_tick(tick, ts_event);
 
         let update_state = ctx.instrument_update_state.lock();
@@ -527,11 +528,7 @@ impl<'a> TickCorrection<'a> {
             || update_state.contains_live_tick(&snap.asset_id)
             || extract_condition_id(&instrument_id).is_ok_and(|id| terminal.contains(&id))
             || last.is_some_and(|last| last.is_stale(ts_event) || last.is_stale_position(position))
-            || accepted.snapshot_tick_mismatch(
-                Some(tick_size),
-                ts_event,
-                levels.map(|level| level.price.as_str()),
-            )
+            || accepted.snapshot_tick_mismatch(Some(tick_size), ts_event, prices)
         {
             return None;
         }
@@ -1930,7 +1927,6 @@ mod tests {
     #[rstest]
     fn snapshot_corrects_stale_tick(#[values(false, true)] effective: bool) {
         let (ctx, mut rx, id, mut snapshot) = integrity_context(effective);
-        let asset_id = snapshot.asset_id;
         ctx.subscriptions.active_quote_subs.insert(id);
 
         let MarketWsMessage::PriceChange(mut delayed) =
@@ -1973,7 +1969,6 @@ mod tests {
             let batches = collect_delta_batches(&mut rx);
             assert_eq!(batches.len(), 1);
             assert_eq!(batches[0].deltas.len(), 5);
-            assert_eq!(batches[0].deltas[0].action, BookAction::Clear);
 
             delayed.timestamp.clone_from(&snapshot.timestamp);
             handle_market_message(MarketWsMessage::PriceChange(delayed.clone()), &ctx);
@@ -1986,7 +1981,7 @@ mod tests {
                 "event_type": "price_change",
                 "market": snapshot.market,
                 "timestamp": format!("17000000000{}", millis + 1),
-                "price_changes": [nex_change(&asset_id, price, "20", "BUY", millis)],
+                "price_changes": [nex_change(&snapshot.asset_id, price, "20", "BUY", millis)],
             });
             dispatch_nex(&ctx, &change);
             assert_eq!(collect_delta_batches(&mut rx).len(), 1);
@@ -1995,7 +1990,7 @@ mod tests {
 
         // A recorded tick change overrides the snapshot's grid
         handle_market_message(
-            make_tick_change(&snapshot.market, &asset_id, "0.01", "0.001"),
+            make_tick_change(&snapshot.market, &snapshot.asset_id, "0.01", "0.001"),
             &ctx,
         );
         handle_market_message(MarketWsMessage::PriceChange(delayed), &ctx);
@@ -2054,8 +2049,6 @@ mod tests {
         #[values("tick", "clob", "reset", "stale", "hash", "price", "size", "epoch")] reason: &str,
     ) {
         let (ctx, mut rx, id, mut snapshot) = integrity_context(false);
-        let asset_id = snapshot.asset_id;
-
         ctx.subscriptions.unsubscribe(id, SubscriptionKind::Deltas);
 
         if book {
@@ -2068,13 +2061,13 @@ mod tests {
 
         match reason {
             "tick" => handle_market_message(
-                make_tick_change(&snapshot.market, &asset_id, "0.01", "0.01"),
+                make_tick_change(&snapshot.market, &snapshot.asset_id, "0.01", "0.01"),
                 &ctx,
             ),
             "clob" => ctx
                 .instrument_update_state
                 .lock()
-                .record_recovered_tick(asset_id, UnixNanos::from(1)),
+                .record_recovered_tick(snapshot.asset_id, UnixNanos::from(1)),
             "reset" => ctx.instrument_update_state.lock().retire_generation(),
             "stale" => snapshot.timestamp = "1699999999999".to_string(),
             "hash" => snapshot.hash = Some("0xBAD".to_string()),

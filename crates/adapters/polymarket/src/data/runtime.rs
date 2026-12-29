@@ -166,6 +166,7 @@ impl DataSubscriptions {
         self.last_quotes.remove(&instrument_id);
 
         let mut state = self.instrument_update_state.lock();
+        // Snapshots recheck the routing and commit under this lock, so none can add the entry back
         self.last_snapshot_ticks.remove(&instrument_id);
 
         if let Some(token_id) = token_id {
