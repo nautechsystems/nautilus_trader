@@ -10,6 +10,7 @@ Released on TBD (UTC).
 - Added Python classes for the bundled example strategies, `DataTester`, and `ExecTester`
 - Added `StrategyConfig.cancel_algo_orders_on_start` to request cancellation of algorithm orders on start
 - Added `Strategy::submit_order_with` and `submit_order_list_with` builders for order submission options
+- Added risk `initial_trading_state` and `LiveNodeHandle.set_trading_state` (#5556), thanks for reporting @raphaelnz
 - Added support for Binance Global Spot order book snapshots up to 7,500 levels per side
 
 ### Breaking Changes
@@ -23,6 +24,7 @@ Released on TBD (UTC).
 - Changed position `realized_return` to divide total closing PnL by the entry value of the closed quantity
 - Changed order, fill, and mass-status Arrow columns; migrate catalogs before filtering on new columns
 - Changed Python `StrategyConfig` argument order after `market_exit_reduce_only`; pass later arguments by keyword
+- Changed exhaustive `RiskEngineConfig`/`LiveRiskEngineConfig` literals to require `initial_trading_state` (`Active`)
 
 ### Security
 

@@ -52,7 +52,10 @@ use nautilus_core::{
     UUID4,
     python::{to_pyruntime_err, to_pyvalue_err},
 };
-use nautilus_model::identifiers::{ActorId, ExecAlgorithmId, InstrumentId, StrategyId, TraderId};
+use nautilus_model::{
+    enums::TradingState,
+    identifiers::{ActorId, ExecAlgorithmId, InstrumentId, StrategyId, TraderId},
+};
 use nautilus_portfolio::{config::PortfolioConfig, python::PyPortfolio};
 use nautilus_system::{get_global_pyo3_registry, python::registration::extract_strategy_oms_type};
 #[cfg(feature = "examples")]
@@ -181,6 +184,32 @@ impl PyLiveNodeHandle {
     #[pyo3(name = "is_running")]
     fn py_is_running(&self) -> bool {
         self.inner.is_running()
+    }
+
+    /// Requests a risk-engine trading state change on the node's event loop.
+    ///
+    /// Only the latest pending request is retained (last-write-wins), so rapid calls before the
+    /// node applies them can skip intermediate states. Requests pending when startup starts the
+    /// trader (`run` or `run_async`) apply before strategies start. While the run loop executes,
+    /// pending requests apply before each queued execution command is dispatched (commands that
+    /// already cleared risk still route to execution) and on the 100 ms periodic check. Read
+    /// `trading_state` to observe the last applied state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the node is already stopped or disposed.
+    #[pyo3(name = "set_trading_state")]
+    fn py_set_trading_state(&self, state: TradingState) -> PyResult<()> {
+        self.inner
+            .set_trading_state(state)
+            .map_err(to_pyruntime_err)
+    }
+
+    /// Returns the last applied risk-engine trading state.
+    #[getter]
+    #[pyo3(name = "trading_state")]
+    fn py_trading_state(&self) -> TradingState {
+        self.inner.trading_state()
     }
 
     /// Returns the node's current lifecycle state.

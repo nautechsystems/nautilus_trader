@@ -85,6 +85,7 @@
 
 use std::{
     any::Any,
+    cell::RefCell,
     collections::VecDeque,
     fmt::Debug,
     future::Future,
@@ -115,12 +116,14 @@ use nautilus_common::{
 use nautilus_core::{UUID4, datetime::secs_to_nanos_unchecked};
 use nautilus_execution::client::ExecutionClientAdapter;
 use nautilus_model::{
+    enums::TradingState,
     events::OrderEventAny,
     identifiers::{ClientId, ClientOrderId, InstrumentId, StrategyId, TraderId},
     orders::Order,
     reports::ExecutionMassStatus,
 };
 use nautilus_network::mode::ReconnectRequestOutcome;
+use nautilus_risk::engine::RiskEngine;
 #[cfg(feature = "python")]
 use nautilus_system::trader::Trader;
 use nautilus_system::{
@@ -176,6 +179,7 @@ pub use state::{LiveNodeHandle, NodeRunMode, NodeState};
 /// `Pending`. Under a host event loop that starves the adapter I/O tasks feeding those channels,
 /// which shows up as lapsed heartbeats and reconnects rather than as backpressure.
 const DISPATCHES_PER_YIELD: usize = 64;
+const MAX_TRADING_STATE_SYNC_STEPS: usize = 8;
 
 static NODE_PROCESS_OWNED: AtomicBool = AtomicBool::new(false);
 
@@ -203,6 +207,7 @@ pub struct LiveNode {
     pending: PendingEvents,
     config: LiveNodeConfig,
     handle: LiveNodeHandle,
+    trading_state_observer_token: Option<u64>,
     exec_manager: ExecutionManager,
     exec_clients: Vec<LiveExecutionClient>,
     socket_registry: SocketReconnectRegistry,
@@ -238,12 +243,24 @@ impl LiveNode {
             exec_manager.register_submission_retention(client);
         }
 
+        let observer_handle = handle.clone();
+        let trading_state_observer_token = Some(
+            kernel
+                .risk_engine
+                .borrow_mut()
+                .set_trading_state_observer(Box::new(move |state| {
+                    observer_handle.set_trading_state_observed(state);
+                }))
+                .expect("newly built RiskEngine must not already have a trading state observer"),
+        );
+
         Self {
             kernel,
             runner: Some(runner),
             pending: PendingEvents::default(),
             config,
             handle,
+            trading_state_observer_token,
             exec_manager,
             exec_clients,
             socket_registry,
@@ -293,7 +310,7 @@ impl LiveNode {
             );
         }
 
-        let handle = LiveNodeHandle::new();
+        let handle = LiveNodeHandle::with_trading_state(config.risk_engine.initial_trading_state);
         let runner = AsyncRunner::new();
         runner.bind_senders_for_node(handle.clone());
 
@@ -498,6 +515,7 @@ impl LiveNode {
         }
 
         self.handle.set_shutting_down();
+        self.sync_trading_state();
 
         #[cfg(feature = "plugin")]
         let controller_stop_result = self.plugins.stop_controllers();
@@ -548,6 +566,14 @@ impl LiveNode {
     /// Returns an error if [`NautilusKernel::try_dispose`] fails.
     pub fn try_dispose(&mut self) -> anyhow::Result<()> {
         self.close_external_ingress();
+
+        if let Some(token) = self.trading_state_observer_token.take() {
+            self.kernel
+                .risk_engine
+                .borrow_mut()
+                .clear_trading_state_observer(token);
+        }
+
         self.handle.set_stopped();
         let dispose_result = self.kernel.try_dispose();
         drop(self.runner.take());
@@ -575,6 +601,8 @@ impl LiveNode {
         let mut processed = 0;
 
         loop {
+            self.sync_trading_state();
+
             let Ok(pending) = drain_callbacks().await else {
                 break;
             };
@@ -596,6 +624,7 @@ impl LiveNode {
             }
         }
 
+        self.sync_trading_state();
         self.runner = Some(runner);
         self.pending.exec_evts = deferred_exec_events;
         processed
@@ -1174,6 +1203,7 @@ impl LiveNode {
             log::info!(
                 "Event-store replay loaded; skipping live client connection and reconciliation"
             );
+            self.sync_trading_state();
             return self.finish_startup_replay().await;
         }
 
@@ -1212,7 +1242,9 @@ impl LiveNode {
                 if integrated {
                     let mut receivers =
                         RunnerReceivers::for_startup(&mut self.runner, &self.handle);
-                    flush_all_pending(&mut self.pending, &mut receivers);
+                    flush_all_pending(&mut self.pending, &mut receivers, || {
+                        Self::sync_trading_state_into(&self.handle, &self.kernel.risk_engine);
+                    });
                 }
 
                 return self
@@ -1299,6 +1331,23 @@ impl LiveNode {
             return self.abort_live_startup(reason, Ok(()), integrated).await;
         }
 
+        // Apply pending trading state before strategies can submit in on_start
+        self.sync_trading_state();
+
+        if let Err(e) = Self::check_startup_callbacks() {
+            return self
+                .abort_live_startup(
+                    "Callback dispatch failed during startup",
+                    Err(e),
+                    integrated,
+                )
+                .await;
+        }
+
+        if let Some(reason) = self.startup_abort_reason() {
+            return self.abort_live_startup(reason, Ok(()), integrated).await;
+        }
+
         self.start_trader_and_controllers(integrated).await?;
 
         let (events, commands) = standalone_system.unwrap_or_else(|| {
@@ -1311,6 +1360,7 @@ impl LiveNode {
         debug_assert!(!integrated || self.pending.is_empty());
         self.process_system_events(events);
         self.process_system_commands(commands);
+        self.sync_trading_state();
         self.finish_startup_trader(integrated).await
     }
 
@@ -1324,10 +1374,13 @@ impl LiveNode {
             buffer_time_and_execution(&mut self.pending, &mut receivers);
             buffer_system(&mut self.pending, &mut receivers);
             runner.flush_pending_data_once();
-            self.pending.drain(|event| {
-                self.exec_manager
-                    .dispatch_exec_event(event, &self.kernel.exec_engine);
-            });
+            self.pending.drain(
+                |event| {
+                    self.exec_manager
+                        .dispatch_exec_event(event, &self.kernel.exec_engine);
+                },
+                || Self::sync_trading_state_into(&self.handle, &self.kernel.risk_engine),
+            );
         } else {
             buffer_execution_events(&mut self.pending, &mut receivers, false);
 
@@ -1508,13 +1561,16 @@ impl LiveNode {
                 () = &mut stop_signal, if is_running => {
                     shutdown = Some(self.initiate_shutdown());
                 }
-                _ = stop_check_timer.tick(), if is_running => {
-                    if self.handle.should_stop() {
-                        log::info!("Received stop signal from handle");
-                        shutdown = Some(self.initiate_shutdown());
-                    } else if self.kernel.is_shutdown_requested() {
-                        log::info!("Received ShutdownSystem command, shutting down");
-                        shutdown = Some(self.initiate_shutdown());
+                _ = stop_check_timer.tick(), if is_running || is_shutting_down => {
+                    self.sync_trading_state();
+                    if is_running {
+                        if self.handle.should_stop() {
+                            log::info!("Received stop signal from handle");
+                            shutdown = Some(self.initiate_shutdown());
+                        } else if self.kernel.is_shutdown_requested() {
+                            log::info!("Received ShutdownSystem command, shutting down");
+                            shutdown = Some(self.initiate_shutdown());
+                        }
                     }
                 }
                 () = async {
@@ -2012,6 +2068,35 @@ impl LiveNode {
         }
     }
 
+    fn sync_trading_state(&self) {
+        Self::sync_trading_state_into(&self.handle, &self.kernel.risk_engine);
+    }
+
+    fn sync_trading_state_into(handle: &LiveNodeHandle, risk_engine: &Rc<RefCell<RiskEngine>>) {
+        for _ in 0..MAX_TRADING_STATE_SYNC_STEPS {
+            let Some(state) = handle.take_pending_trading_state() else {
+                return;
+            };
+
+            risk_engine.borrow_mut().set_trading_state(state);
+        }
+
+        if let Some(pending) = handle.take_pending_trading_state() {
+            log::error!(
+                "Trading state synchronization did not converge after \
+                 {MAX_TRADING_STATE_SYNC_STEPS} updates (pending={pending:?}); \
+                 halting trading to fail closed"
+            );
+            risk_engine
+                .borrow_mut()
+                .set_trading_state(TradingState::Halted);
+            // Discard the pending slot to break oscillation; this can also consume a concurrent
+            // external request during nonconvergence while trading remains halted
+            let _ = handle.take_pending_trading_state();
+            handle.set_trading_state_observed(TradingState::Halted);
+        }
+    }
+
     fn process_reconciliation_events(&mut self, events: &[OrderEventAny]) {
         if events.is_empty() {
             self.publish_submission_recovery_exhaustions();
@@ -2115,6 +2200,7 @@ impl LiveNode {
     }
 
     fn process_exec_command(&mut self, message: DispatchMessage<TradingCommandMessage>) {
+        self.sync_trading_state();
         message.dispatch_trading(|message| {
             if message.endpoint() == MessagingSwitchboard::exec_engine_execute() {
                 self.observe_exec_command_before_dispatch(message.command());
@@ -2314,10 +2400,13 @@ impl LiveNode {
         buffer_pending(&mut self.pending, &mut receivers);
         self.pending.data_cmds.clear();
         self.pending.exec_cmds.clear();
-        self.pending.drain(|event| {
-            self.exec_manager
-                .dispatch_exec_event(event, &self.kernel.exec_engine);
-        });
+        self.pending.drain(
+            |event| {
+                self.exec_manager
+                    .dispatch_exec_event(event, &self.kernel.exec_engine);
+            },
+            || Self::sync_trading_state_into(&self.handle, &self.kernel.risk_engine),
+        );
 
         if let Some(mut ingress) = self.external_msgbus.take() {
             ingress.close();
@@ -2372,6 +2461,7 @@ impl LiveNode {
     async fn abort_started_trader(&mut self, reason: &str, integrated: bool) -> anyhow::Result<()> {
         log::info!("{reason}, aborting startup");
         self.handle.set_shutting_down();
+        self.sync_trading_state();
 
         #[cfg(feature = "plugin")]
         let controller_stop_result = self.plugins.stop_controllers();
@@ -2442,6 +2532,7 @@ impl LiveNode {
         let mut settle_callbacks = true;
 
         loop {
+            self.sync_trading_state();
             let event = tokio::select! {
                 biased;
 
@@ -2470,6 +2561,7 @@ impl LiveNode {
             settle_callbacks = true;
         }
 
+        self.sync_trading_state();
         Ok(processed)
     }
 
@@ -2499,6 +2591,8 @@ impl LiveNode {
     }
 
     fn initiate_shutdown(&mut self) -> TraderShutdown {
+        self.sync_trading_state();
+
         #[cfg(feature = "plugin")]
         if let Err(e) = self.plugins.stop_controllers() {
             log::error!("Error stopping plug-in controllers: {e}");
@@ -2604,6 +2698,7 @@ impl LiveNode {
         let kernel_result = self.kernel.finalize_stop().await;
 
         self.handle.set_stopped();
+        self.sync_trading_state();
 
         if !unresolved_submissions.is_empty() {
             errors.push(format!(
@@ -3458,9 +3553,13 @@ fn flush_pending_data(
 /// Flushes all channel receivers into `pending`, then drains everything.
 ///
 /// A failed connection can leave messages queued when its future resolves.
-fn flush_all_pending(pending: &mut PendingEvents, receivers: &mut RunnerReceivers<'_>) {
+fn flush_all_pending(
+    pending: &mut PendingEvents,
+    receivers: &mut RunnerReceivers<'_>,
+    before_exec_cmd: impl FnMut(),
+) {
     buffer_pending(pending, receivers);
-    pending.drain(AsyncRunner::handle_exec_event);
+    pending.drain(AsyncRunner::handle_exec_event, before_exec_cmd);
 }
 
 fn buffer_pending(pending: &mut PendingEvents, receivers: &mut RunnerReceivers<'_>) {
@@ -3584,7 +3683,11 @@ impl PendingEvents {
     }
 
     /// Drains all remaining pending events.
-    fn drain(&mut self, mut dispatch: impl FnMut(ExecutionEvent)) {
+    fn drain(
+        &mut self,
+        mut dispatch: impl FnMut(ExecutionEvent),
+        mut before_exec_cmd: impl FnMut(),
+    ) {
         let total = self.data_evts.len()
             + self.data_cmds.len()
             + self.exec_evts.len()
@@ -3614,6 +3717,7 @@ impl PendingEvents {
         }
 
         for cmd in self.exec_cmds.drain(..) {
+            before_exec_cmd();
             AsyncRunner::handle_trading_command(cmd);
         }
     }
@@ -7481,7 +7585,7 @@ mod tests {
             metrics: &RunnerMetrics::default(),
         };
 
-        flush_all_pending(&mut pending, &mut receivers);
+        flush_all_pending(&mut pending, &mut receivers, || {});
 
         let system_events = pending
             .take_system_events()
@@ -7581,7 +7685,7 @@ mod tests {
             metrics: &RunnerMetrics::default(),
         };
 
-        flush_all_pending(&mut pending, &mut receivers);
+        flush_all_pending(&mut pending, &mut receivers, || {});
 
         assert_eq!(received.borrow().as_slice(), &["order", "report", "order"]);
         assert!(pending.exec_evts.is_empty());
@@ -7883,7 +7987,7 @@ mod tests {
             metrics: &RunnerMetrics::default(),
         };
 
-        flush_all_pending(&mut pending, &mut receivers);
+        flush_all_pending(&mut pending, &mut receivers, || {});
 
         // Account events are forwarded immediately, never buffered in pending
         assert!(pending.exec_evts.is_empty());
@@ -7932,7 +8036,7 @@ mod tests {
             );
 
             assert!(!pending.is_empty());
-            pending.drain(AsyncRunner::handle_exec_event);
+            pending.drain(AsyncRunner::handle_exec_event, || {});
 
             assert!(pending.is_empty());
             assert_eq!(risk_commands.borrow().len(), 1);
@@ -8072,7 +8176,7 @@ mod tests {
             send_batch_and_fill();
         }
 
-        flush_all_pending(&mut pending, &mut receivers);
+        flush_all_pending(&mut pending, &mut receivers, || {});
 
         let received = received.borrow();
         assert_eq!(
