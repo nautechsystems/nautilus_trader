@@ -220,11 +220,6 @@ impl PerContractFeeModel {
     }
 }
 
-fn mul_checked(lhs: Decimal, rhs: Decimal) -> anyhow::Result<Decimal> {
-    lhs.checked_mul(rhs)
-        .ok_or_else(|| anyhow::anyhow!("commission calculation overflow"))
-}
-
 impl FeeModel for PerContractFeeModel {
     fn get_commission(
         &self,
@@ -316,14 +311,7 @@ impl FeeModel for MakerTakerFeeModel {
         instrument: &InstrumentAny,
         _underlying_px: Option<Price>,
     ) -> anyhow::Result<Money> {
-        let liquidity_side = order
-            .liquidity_side()
-            .ok_or_else(|| anyhow::anyhow!("Liquidity side not set"))?;
-        if liquidity_side == LiquiditySide::NoLiquiditySide {
-            anyhow::bail!("Liquidity side not set");
-        }
-
-        let rate = self.schedule.rate_for(instrument.id(), liquidity_side)?;
+        let rate = resolve_schedule_rate(&self.schedule, order, instrument)?;
         calculate_maker_taker_commission(instrument, fill_quantity, fill_px, rate, Some(false))
     }
 }
@@ -393,14 +381,7 @@ impl FeeModel for ProbabilityPriceFeeModel {
             anyhow::bail!("ProbabilityPriceFeeModel requires a fill price in [0, 1]");
         }
 
-        let liquidity_side = order
-            .liquidity_side()
-            .ok_or_else(|| anyhow::anyhow!("Liquidity side not set"))?;
-        if liquidity_side == LiquiditySide::NoLiquiditySide {
-            anyhow::bail!("Liquidity side not set");
-        }
-
-        let fee_rate = self.schedule.rate_for(instrument.id(), liquidity_side)?;
+        let fee_rate = resolve_schedule_rate(&self.schedule, order, instrument)?;
 
         let one_minus_p = Decimal::ONE - fill_price;
         let commission = mul_checked(fill_quantity.as_decimal(), fee_rate)
@@ -485,15 +466,7 @@ impl FeeModel for CappedOptionFeeModel {
         underlying_px: Option<Price>,
     ) -> anyhow::Result<Money> {
         check_option_instrument(instrument, "CappedOptionFeeModel")?;
-        let liquidity_side = order
-            .liquidity_side()
-            .ok_or_else(|| anyhow::anyhow!("Liquidity side not set"))?;
-        if liquidity_side == LiquiditySide::NoLiquiditySide {
-            anyhow::bail!("Liquidity side not set");
-        }
-
-        let rate = self.schedule.rate_for(instrument.id(), liquidity_side)?;
-        check_fee_rate(rate, "fee_rate")?;
+        let rate = resolve_schedule_rate(&self.schedule, order, instrument)?;
         let multiplier = instrument.multiplier().as_decimal();
         let rate_fee = if instrument.is_inverse() {
             rate
@@ -530,6 +503,14 @@ fn capped_option_underlying_price(underlying_px: Option<Price>) -> anyhow::Resul
         "Underlying price must be non-negative"
     );
     Ok(price)
+}
+
+fn commission_currency(instrument: &InstrumentAny) -> Currency {
+    if instrument.is_inverse() {
+        instrument.settlement_currency()
+    } else {
+        instrument.quote_currency()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -596,20 +577,30 @@ impl FeeModel for TieredNotionalOptionFeeModel {
         _underlying_px: Option<Price>,
     ) -> anyhow::Result<Money> {
         check_option_instrument(instrument, "TieredNotionalOptionFeeModel")?;
-        let liquidity_side = order
-            .liquidity_side()
-            .ok_or_else(|| anyhow::anyhow!("Liquidity side not set"))?;
-        if liquidity_side == LiquiditySide::NoLiquiditySide {
-            anyhow::bail!("Liquidity side not set");
-        }
-
-        let rate = self.schedule.rate_for(instrument.id(), liquidity_side)?;
-        check_fee_rate(rate, "fee_rate")?;
+        let rate = resolve_schedule_rate(&self.schedule, order, instrument)?;
         let notional =
             instrument.try_calculate_notional_value(fill_quantity, fill_px, Some(false))?;
         let total = mul_checked(notional.as_decimal(), rate)?;
         Money::from_decimal(total, notional.currency).map_err(Into::into)
     }
+}
+
+fn mul_checked(lhs: Decimal, rhs: Decimal) -> anyhow::Result<Decimal> {
+    lhs.checked_mul(rhs)
+        .ok_or_else(|| anyhow::anyhow!("commission calculation overflow"))
+}
+
+fn resolve_schedule_rate(
+    schedule: &MakerTakerFeeSchedule,
+    order: &OrderAny,
+    instrument: &InstrumentAny,
+) -> anyhow::Result<Decimal> {
+    let liquidity_side = order
+        .liquidity_side()
+        .filter(|side| *side != LiquiditySide::NoLiquiditySide)
+        .ok_or_else(|| anyhow::anyhow!("Liquidity side not set"))?;
+
+    schedule.rate_for(instrument.id(), liquidity_side)
 }
 
 fn check_fee_rate(rate: Decimal, name: &str) -> anyhow::Result<()> {
@@ -627,12 +618,4 @@ fn check_option_instrument(instrument: &InstrumentAny, model_name: &str) -> anyh
         anyhow::bail!("{model_name} requires an option instrument");
     }
     Ok(())
-}
-
-fn commission_currency(instrument: &InstrumentAny) -> Currency {
-    if instrument.is_inverse() {
-        instrument.settlement_currency()
-    } else {
-        instrument.quote_currency()
-    }
 }

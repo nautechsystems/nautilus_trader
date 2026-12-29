@@ -1257,6 +1257,64 @@ fn test_tiered_notional_option_fee_model_requires_liquidity_side(
     assert_eq!(result.unwrap_err().to_string(), "Liquidity side not set");
 }
 
+#[rstest]
+#[case::maker_taker(
+    FeeModelAny::MakerTaker(MakerTakerFeeModel::new(dec!(0.0001), dec!(0.0002))),
+    InstrumentAny::CurrencyPair(audusd_sim()),
+    Price::from("1.0"),
+    None
+)]
+#[case::probability_price(
+    FeeModelAny::ProbabilityPrice(ProbabilityPriceFeeModel::new(dec!(0.01), dec!(0.02))),
+    InstrumentAny::BinaryOption(binary_option()),
+    Price::from("0.500"),
+    None
+)]
+#[case::capped_option(
+    FeeModelAny::CappedOption(CappedOptionFeeModel::new(dec!(0.0001), dec!(0.0003), None).unwrap()),
+    InstrumentAny::CryptoOption(crypto_option_btc_deribit::default()),
+    Price::from("100.00"),
+    Some(Price::from("50000.00"))
+)]
+#[case::tiered_notional_option(
+    FeeModelAny::TieredNotionalOption(
+        TieredNotionalOptionFeeModel::new(dec!(0.0002), dec!(0.0005)).unwrap()
+    ),
+    InstrumentAny::CryptoOption(crypto_option_btc_deribit::default()),
+    Price::from("100.00"),
+    None
+)]
+fn test_schedule_fee_models_reject_unset_liquidity_side(
+    #[case] fee_model: FeeModelAny,
+    #[case] instrument: InstrumentAny,
+    #[case] fill_px: Price,
+    #[case] underlying_px: Option<Price>,
+    #[values(None, Some(LiquiditySide::NoLiquiditySide))] liquidity_side: Option<LiquiditySide>,
+) {
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .side(OrderSide::Buy)
+        .price(fill_px)
+        .quantity(Quantity::from("1.0"))
+        .build();
+
+    let OrderAny::Limit(ref mut limit_order) = order else {
+        unreachable!("expected limit order");
+    };
+
+    limit_order.liquidity_side = liquidity_side;
+
+    let result = fee_model.get_commission(
+        &order,
+        Quantity::from("1.0"),
+        fill_px,
+        &instrument,
+        underlying_px,
+    );
+
+    assert_eq!(result.unwrap_err().to_string(), "Liquidity side not set");
+}
+
 fn option_fill_order(instrument: &InstrumentAny, liquidity_side: LiquiditySide) -> OrderAny {
     let limit_order = OrderTestBuilder::new(OrderType::Limit)
         .instrument_id(instrument.id())

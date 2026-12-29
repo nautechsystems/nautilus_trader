@@ -749,3 +749,108 @@ fn test_market_hours_fill_model_switches_liquidity_and_preserves_clone_state() {
         );
     }
 }
+
+#[rstest]
+fn test_default_fill_model_defaults_to_always_fill_without_slippage() {
+    let mut model = DefaultFillModel::default();
+
+    assert!(model.is_limit_filled().unwrap());
+    assert!(!model.is_slipped().unwrap());
+}
+
+#[rstest]
+fn test_competition_aware_fill_model_default_uses_default_liquidity_factor() {
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+    let order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(instrument.id())
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(100))
+        .build();
+    let best_bid = Price::from("0.80000");
+    let best_ask = Price::from("0.80010");
+    let mut model = CompetitionAwareFillModel::default();
+
+    let book = model
+        .get_orderbook_for_fill_simulation(&instrument, &order, Some(best_bid), Some(best_ask))
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(
+        book.bids_as_map(None).into_iter().collect::<Vec<_>>(),
+        vec![(dec!(0.80000), dec!(300))]
+    );
+    assert_eq!(
+        book.asks_as_map(None).into_iter().collect::<Vec<_>>(),
+        vec![(dec!(0.80010), dec!(300))]
+    );
+}
+
+#[rstest]
+fn test_volume_sensitive_fill_model_default_uses_default_recent_volume() {
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+    let order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(instrument.id())
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(100))
+        .build();
+    let best_bid = Price::from("0.80000");
+    let best_ask = Price::from("0.80010");
+    let mut model = VolumeSensitiveFillModel::default();
+
+    let book = model
+        .get_orderbook_for_fill_simulation(&instrument, &order, Some(best_bid), Some(best_ask))
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(
+        book.bids_as_map(None).into_iter().collect::<Vec<_>>(),
+        vec![
+            (dec!(0.80000), dec!(250)),
+            (dec!(0.79999), dec!(10_000_000_000)),
+        ]
+    );
+    assert_eq!(
+        book.asks_as_map(None).into_iter().collect::<Vec<_>>(),
+        vec![
+            (dec!(0.80010), dec!(250)),
+            (dec!(0.80011), dec!(10_000_000_000)),
+        ]
+    );
+}
+
+#[rstest]
+fn test_fill_model_any_reset_restarts_seeded_sequence() {
+    let mut model = FillModelAny::Default(DefaultFillModel::new(0.5, 0.25, Some(42)).unwrap());
+
+    let expected: Vec<_> = (0..16)
+        .map(|_| {
+            (
+                model.is_limit_filled().unwrap(),
+                model.is_slipped().unwrap(),
+            )
+        })
+        .collect();
+
+    assert!(expected.windows(2).any(|window| window[0] != window[1]));
+
+    model.reset().unwrap();
+
+    let actual: Vec<_> = (0..16)
+        .map(|_| {
+            (
+                model.is_limit_filled().unwrap(),
+                model.is_slipped().unwrap(),
+            )
+        })
+        .collect();
+
+    assert_eq!(actual, expected);
+}
+
+#[rstest]
+fn test_fill_model_any_is_slipped_dispatches_to_model() {
+    let mut model = FillModelAny::Default(DefaultFillModel::new(0.0, 1.0, Some(42)).unwrap());
+
+    assert!(!model.is_limit_filled().unwrap());
+    assert!(model.is_slipped().unwrap());
+}
