@@ -1745,19 +1745,20 @@ fn apply_instrument(
 fn apply_instruments(
     lifecycle: &LifecycleTracker,
     instruments: Vec<BinaryOption>,
+    mut failures: Vec<String>,
     stamp: self::lifecycle::ReadStamp,
     context: &Mutex<HashMap<InstrumentId, BinaryOption>>,
     sender: &EventSender<DataEvent>,
 ) -> anyhow::Result<()> {
-    match lifecycle.stage(instruments, stamp, context) {
-        Ok(batch) => batch.commit(context, sender),
-        Err(rejected) => {
-            let failures: Vec<_> = rejected
-                .iter()
-                .map(|(id, e)| format!("{id} ({e})"))
-                .collect();
-            anyhow::bail!("failed to load Kalshi markets: {}", failures.join(", "))
-        }
+    let staged = lifecycle.stage(instruments, stamp, context);
+
+    if let Err(rejected) = &staged {
+        failures.extend(rejected.iter().map(|(id, e)| format!("{id} ({e})")));
+    }
+
+    match staged {
+        Ok(batch) if failures.is_empty() => batch.commit(context, sender),
+        _ => anyhow::bail!("failed to load Kalshi markets: {}", failures.join(", ")),
     }
 }
 
@@ -1779,7 +1780,9 @@ async fn refresh(
 
     // The data engine drops connect error text, so the failed markets are logged here
     loaded
-        .and_then(|instruments| apply_instruments(lifecycle, instruments, stamp, context, sender))
+        .and_then(|(instruments, failures)| {
+            apply_instruments(lifecycle, instruments, failures, stamp, context, sender)
+        })
         .inspect_err(|e| {
             if !sender.is_closed() {
                 log::error!("Kalshi startup aborted: {}", e.to_string().escape_debug());

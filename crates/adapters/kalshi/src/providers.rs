@@ -312,10 +312,12 @@ impl KalshiInstrumentProvider {
     }
 
     /// Loads definitions in the order of `ids`, reading each distinct event and series once.
+    ///
+    /// Returns them with a reason for each market that could not be loaded.
     pub(crate) async fn load_markets(
         &self,
         ids: &[InstrumentId],
-    ) -> anyhow::Result<Vec<BinaryOption>> {
+    ) -> anyhow::Result<(Vec<BinaryOption>, Vec<String>)> {
         let mut listed = self.list_markets(ids).await?;
         let mut events = HashMap::new();
         let mut series = HashMap::new();
@@ -341,12 +343,7 @@ impl KalshiInstrumentProvider {
             }
         }
 
-        anyhow::ensure!(
-            failures.is_empty(),
-            "failed to load Kalshi markets: {}",
-            failures.join(", ")
-        );
-        Ok(instruments)
+        Ok((instruments, failures))
     }
 
     async fn list_markets(&self, ids: &[InstrumentId]) -> anyhow::Result<HashMap<String, Market>> {

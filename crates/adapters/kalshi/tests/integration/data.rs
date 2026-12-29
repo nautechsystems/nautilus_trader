@@ -977,6 +977,39 @@ async fn connect_fails_naming_every_unloadable_market() {
 }
 
 #[tokio::test]
+async fn connect_names_unreadable_and_rejected_markets_together() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let peer = Peer::new().await;
+        let ids = market_ids(&["MARKET-OK", "UNSETTLED", "NO-MARKET"]);
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
+        let mut unsettled = fixtures["definitions"]["live"]["market"].clone();
+        unsettled["ticker"] = "UNSETTLED".into();
+        unsettled["status"] = "finalized".into();
+
+        peer.set_reply(
+            "markets/UNSETTLED",
+            200,
+            serde_json::json!({"market": unsettled}),
+        );
+        peer.set_reply("markets/NO-MARKET", 404, Value::Null);
+        peer.set_reply("historical/markets/NO-MARKET", 404, Value::Null);
+
+        let (mut client, mut events) = startup_client(&peer, &ids);
+
+        assert_eq!(
+            client.connect().await.unwrap_err().to_string(),
+            "failed to load Kalshi markets: NO-MARKET.KALSHI (market not found), \
+             UNSETTLED.KALSHI (finalized market has no settlement value)"
+        );
+        assert!(events.try_recv().is_err());
+        assert!(client.is_disconnected());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn connect_names_markets_that_fail_in_the_second_pass() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let mut peer = Peer::new().await;
