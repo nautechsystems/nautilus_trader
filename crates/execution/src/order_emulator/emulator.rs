@@ -323,26 +323,22 @@ impl OrderEmulator {
         }
 
         if let Some(parent_order_id) = order.parent_order_id() {
-            let parent_order = self.cache.borrow().order_owned(&parent_order_id);
-            if parent_order.is_none() {
+            let Some(parent_order) = self.cache.borrow().order_owned(&parent_order_id) else {
                 log::warn!(
                     "Parent {parent_order_id} missing during reactivation of {client_order_id}"
                 );
-            }
+                self.cancel_managed_order(&order);
+                return;
+            };
 
-            if parent_order
-                .as_ref()
-                .is_none_or(|parent| self.should_cancel_reactivated_child(parent))
-            {
-                let actions = self.manager.cancel_order(&order);
-                self.dispatch_manager_actions(actions);
+            if self.should_cancel_reactivated_child(&parent_order) {
+                self.cancel_managed_order(&order);
                 return;
             }
 
-            if parent_order.is_some_and(|parent| {
-                parent.contingency_type() == Some(ContingencyType::Oto)
-                    && (parent.is_active_local() || parent.filled_qty() == Quantity::zero(0))
-            }) {
+            if parent_order.contingency_type() == Some(ContingencyType::Oto)
+                && (parent_order.is_active_local() || parent_order.filled_qty().is_zero())
+            {
                 return; // Process contingency order later once parent triggered
             }
         }
@@ -447,17 +443,11 @@ impl OrderEmulator {
     fn unsubscribe_all_market_data(&mut self) {
         // Sort so the emitted unsubscribe commands, and the UUID4 draws they consume,
         // follow the same sequence across runs; the handler maps are AHash-backed.
-        let mut quote_instrument_ids: Vec<_> = self.quote_handlers.keys().copied().collect();
-        quote_instrument_ids.sort();
-
-        for instrument_id in quote_instrument_ids {
+        for instrument_id in self.subscribed_quotes() {
             self.unsubscribe_quotes_for_instrument(instrument_id);
         }
 
-        let mut trade_instrument_ids: Vec<_> = self.trade_handlers.keys().copied().collect();
-        trade_instrument_ids.sort();
-
-        for instrument_id in trade_instrument_ids {
+        for instrument_id in self.subscribed_trades() {
             self.unsubscribe_trades_for_instrument(instrument_id);
         }
     }
@@ -555,6 +545,11 @@ impl OrderEmulator {
         }
     }
 
+    fn cancel_managed_order(&mut self, order: &OrderAny) {
+        let actions = self.manager.cancel_order(order);
+        self.dispatch_manager_actions(actions);
+    }
+
     /// # Panics
     ///
     /// Panics if the emulation trigger type is not set or if the order is not in the cache.
@@ -571,8 +566,6 @@ impl OrderEmulator {
             return;
         }
 
-        let emulation_trigger = order.emulation_trigger();
-
         if !self
             .manager
             .get_submit_order_commands()
@@ -581,121 +574,53 @@ impl OrderEmulator {
             self.manager.cache_submit_order_command(command.clone());
         }
 
-        assert!(
-            emulation_trigger.is_some(),
-            "order.emulation_trigger must be set"
-        );
+        let emulation_trigger = order
+            .emulation_trigger()
+            .expect("order.emulation_trigger must be set");
 
         if !matches!(
             emulation_trigger,
-            Some(TriggerType::Default | TriggerType::BidAsk | TriggerType::LastPrice)
+            TriggerType::Default | TriggerType::BidAsk | TriggerType::LastPrice
         ) {
             log::error!("Cannot emulate order: `TriggerType` {emulation_trigger:?} not supported");
-            let actions = self.manager.cancel_order(&order);
-            self.dispatch_manager_actions(actions);
+            self.cancel_managed_order(&order);
             return;
         }
 
-        let emulation_trigger = emulation_trigger.expect("emulation trigger must be set");
-        let strategy_id = command.strategy_id;
-        let position_id = command.position_id;
-
-        let trigger_instrument_id = order
-            .trigger_instrument_id()
-            .unwrap_or_else(|| order.instrument_id());
+        let trigger_instrument_id = trigger_instrument_id(&order);
 
         let Some(mut matching_core) =
             self.get_or_create_matching_core(trigger_instrument_id, emulation_trigger)
         else {
-            let actions = self.manager.cancel_order(&order);
-            self.dispatch_manager_actions(actions);
+            self.cancel_managed_order(&order);
             return;
         };
 
-        // Update trailing stop
-        if matches!(
-            order.order_type(),
-            OrderType::TrailingStopMarket | OrderType::TrailingStopLimit
-        ) {
-            self.update_trailing_stop_order(&mut order);
-            if order.trigger_price().is_none()
-                && is_order_activated(&order)
-                && order.status() != OrderStatus::Emulated
-            {
-                log::error!(
-                    "Cannot handle trailing stop order with no trigger_price and no market updates"
-                );
-
-                let actions = self.manager.cancel_order(&order);
-                self.dispatch_manager_actions(actions);
-                return;
-            }
+        if is_trailing_stop(order.order_type()) && !self.prepare_trailing_stop_submit(&mut order) {
+            return;
         }
 
-        self.check_monitoring(strategy_id, position_id);
+        self.check_monitoring(command.strategy_id, command.position_id);
 
-        // Check if immediately marketable
         let match_info = matching_core_entry(&order);
-
         if let Some(action) = match_emulated_order(&matching_core, &match_info) {
             self.dispatch_match_action(action);
         }
 
-        // Handle data subscriptions
-        match emulation_trigger {
-            TriggerType::Default | TriggerType::BidAsk => {
-                if !self.quote_handlers.contains_key(&trigger_instrument_id) {
-                    self.subscribe_quotes_for_instrument(trigger_instrument_id);
-                }
-            }
-            TriggerType::LastPrice => {
-                if !self.trade_handlers.contains_key(&trigger_instrument_id) {
-                    self.subscribe_trades_for_instrument(trigger_instrument_id);
-                }
-            }
-            _ => {
-                log::error!("Invalid TriggerType: {emulation_trigger:?}");
-                return;
-            }
-        }
+        self.subscribe_market_data(trigger_instrument_id, emulation_trigger);
 
-        // Check if order was already released
         if !self
             .manager
             .get_submit_order_commands()
-            .contains_key(&order.client_order_id())
+            .contains_key(&client_order_id)
         {
             return; // Already released
         }
 
-        // Hold in matching core
         matching_core.add_order(match_info);
 
-        if order.status() == OrderStatus::Initialized {
-            let event = OrderEmulated::new(
-                order.trader_id(),
-                order.strategy_id(),
-                order.instrument_id(),
-                order.client_order_id(),
-                UUID4::new(),
-                self.clock.borrow().timestamp_ns(),
-                self.clock.borrow().timestamp_ns(),
-            );
-
-            let event = OrderEventAny::Emulated(event);
-
-            order = match self.cache.borrow_mut().update_order(&event) {
-                Ok(order) => order,
-                Err(e) => {
-                    log::error!("Cannot apply order event: {e:?}");
-                    return;
-                }
-            };
-
-            self.send_risk_event(event.clone());
-
-            let topic = get_event_order_topic(order.strategy_id());
-            msgbus::publish_order_event(topic, &event);
+        if order.status() == OrderStatus::Initialized && !self.emulate_order(&mut order) {
+            return;
         }
 
         // Since we are cloning the matching core, we need to insert it back into the original hashmap
@@ -703,6 +628,68 @@ impl OrderEmulator {
             .insert(trigger_instrument_id, matching_core);
 
         log::info!("Emulating {order}");
+    }
+
+    fn prepare_trailing_stop_submit(&mut self, order: &mut OrderAny) -> bool {
+        self.update_trailing_stop_order(order);
+
+        if order.trigger_price().is_none()
+            && is_order_activated(order)
+            && order.status() != OrderStatus::Emulated
+        {
+            log::error!(
+                "Cannot handle trailing stop order with no trigger_price and no market updates"
+            );
+            self.cancel_managed_order(order);
+            return false;
+        }
+
+        true
+    }
+
+    fn subscribe_market_data(
+        &mut self,
+        instrument_id: InstrumentId,
+        emulation_trigger: TriggerType,
+    ) {
+        match emulation_trigger {
+            TriggerType::Default | TriggerType::BidAsk
+                if !self.quote_handlers.contains_key(&instrument_id) =>
+            {
+                self.subscribe_quotes_for_instrument(instrument_id);
+            }
+            TriggerType::LastPrice if !self.trade_handlers.contains_key(&instrument_id) => {
+                self.subscribe_trades_for_instrument(instrument_id);
+            }
+            _ => {}
+        }
+    }
+
+    fn emulate_order(&self, order: &mut OrderAny) -> bool {
+        let event = OrderEmulated::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            UUID4::new(),
+            self.clock.borrow().timestamp_ns(),
+            self.clock.borrow().timestamp_ns(),
+        );
+
+        let event = OrderEventAny::Emulated(event);
+        *order = match self.cache.borrow_mut().update_order(&event) {
+            Ok(order) => order,
+            Err(e) => {
+                log::error!("Cannot apply order event: {e:?}");
+                return false;
+            }
+        };
+
+        self.send_risk_event(event.clone());
+
+        let topic = get_event_order_topic(order.strategy_id());
+        msgbus::publish_order_event(topic, &event);
+        true
     }
 
     fn get_or_create_matching_core(
@@ -715,21 +702,17 @@ impl OrderEmulator {
             return Some(matching_core.clone());
         }
 
-        // Handle synthetic instruments
-        let (instrument_id, price_increment) = if instrument_id.is_synthetic() {
-            let synthetic = self.cache.borrow().try_synthetic(&instrument_id).cloned();
-
-            match synthetic {
-                Ok(synthetic) => (synthetic.id, synthetic.price_increment),
-                Err(e) => {
-                    log::error!("Cannot emulate order: {e}");
-                    return None;
+        let (instrument_id, price_increment) = {
+            let cache = self.cache.borrow();
+            if instrument_id.is_synthetic() {
+                match cache.try_synthetic(&instrument_id) {
+                    Ok(synthetic) => (synthetic.id, synthetic.price_increment),
+                    Err(e) => {
+                        log::error!("Cannot emulate order: {e}");
+                        return None;
+                    }
                 }
-            }
-        } else {
-            let instrument = self.cache.borrow().instrument(&instrument_id).cloned();
-
-            if let Some(instrument) = instrument {
+            } else if let Some(instrument) = cache.instrument(&instrument_id) {
                 (instrument.id(), instrument.price_increment())
             } else {
                 log::error!("Cannot emulate order: no instrument {instrument_id} for trigger");
@@ -756,9 +739,7 @@ impl OrderEmulator {
             .orders_for_ids(&command.order_list.client_order_ids, &command);
 
         for order in &orders {
-            let order = self.cache.borrow().order_owned(&order.client_order_id());
-
-            let Some(order) = order else {
+            let Some(order) = self.cache.borrow().order_owned(&order.client_order_id()) else {
                 continue;
             };
 
@@ -768,9 +749,8 @@ impl OrderEmulator {
 
             if let Some(parent_order_id) = order.parent_order_id() {
                 let cache = self.cache.borrow();
-                let parent_order = if let Some(parent_order) = cache.order(&parent_order_id) {
-                    parent_order
-                } else {
+
+                let Some(parent_order) = cache.order(&parent_order_id) else {
                     log::error!("Parent order for {} not found", order.client_order_id());
                     continue;
                 };
@@ -793,9 +773,7 @@ impl OrderEmulator {
     }
 
     fn handle_modify_order(&mut self, command: &ModifyOrder) {
-        let order = self.cache.borrow().order_owned(&command.client_order_id);
-
-        let Some(order) = order else {
+        let Some(order) = self.cache.borrow().order_owned(&command.client_order_id) else {
             self.deny_modify_command(command, "Order not found in cache");
             return;
         };
@@ -805,16 +783,8 @@ impl OrderEmulator {
             return;
         }
 
-        let price = match command.price {
-            Some(price) => Some(price),
-            None => order.price(),
-        };
-
-        let trigger_price = match command.trigger_price {
-            Some(trigger_price) => Some(trigger_price),
-            None => order.trigger_price(),
-        };
-
+        let price = command.price.or_else(|| order.price());
+        let trigger_price = command.trigger_price.or_else(|| order.trigger_price());
         let ts_now = self.clock.borrow().timestamp_ns();
 
         let event = OrderUpdated::new(
@@ -842,14 +812,13 @@ impl OrderEmulator {
         self.apply_order_event(&event);
 
         // A synchronous event handler may supersede this update before dispatch returns
-        let order = self
+        let Some(order) = self
             .cache
             .borrow()
             .order(&command.client_order_id)
             .filter(|order| order.last_event() == &event)
-            .map(|order| order.clone());
-
-        let Some(order) = order else {
+            .map(|order| order.clone())
+        else {
             return;
         };
 
@@ -861,27 +830,21 @@ impl OrderEmulator {
             return;
         }
 
-        let trigger_instrument_id = order
-            .trigger_instrument_id()
-            .unwrap_or_else(|| order.instrument_id());
-        let (action, match_info) = if let Some(matching_core) =
-            self.matching_cores.get_mut(&trigger_instrument_id)
-        {
-            if let Err(e) = matching_core.delete_order(order.client_order_id()) {
-                log::debug!("Cannot update order match info: {e:?}");
-            }
+        let trigger_instrument_id = trigger_instrument_id(&order);
 
-            let match_info = matching_core_entry(&order);
-
-            (match_emulated_order(matching_core, &match_info), match_info)
-        } else {
+        let Some(matching_core) = self.matching_cores.get_mut(&trigger_instrument_id) else {
             log::error!(
                 "Cannot handle `ModifyOrder`: no matching core for trigger instrument {trigger_instrument_id}"
             );
             return;
         };
 
-        if let Some(action) = action {
+        if let Err(e) = matching_core.delete_order(order.client_order_id()) {
+            log::debug!("Cannot update order match info: {e:?}");
+        }
+
+        let match_info = matching_core_entry(&order);
+        if let Some(action) = match_emulated_order(matching_core, &match_info) {
             self.dispatch_match_action(action);
         }
 
@@ -903,9 +866,7 @@ impl OrderEmulator {
     }
 
     pub fn handle_cancel_order(&mut self, command: CancelOrder) {
-        let order = self.cache.borrow().order_owned(&command.client_order_id);
-
-        let Some(order) = order else {
+        let Some(order) = self.cache.borrow().order_owned(&command.client_order_id) else {
             self.deny_cancel_command(&command, "Order not found in cache");
             return;
         };
@@ -915,15 +876,10 @@ impl OrderEmulator {
             return;
         }
 
-        let trigger_instrument_id = order
-            .trigger_instrument_id()
-            .unwrap_or_else(|| order.instrument_id());
+        let trigger_instrument_id = trigger_instrument_id(&order);
 
-        let matching_core = if let Some(core) = self.matching_cores.get(&trigger_instrument_id) {
-            core
-        } else {
-            let actions = self.manager.cancel_order(&order);
-            self.dispatch_manager_actions(actions);
+        let Some(matching_core) = self.matching_cores.get(&trigger_instrument_id) else {
+            self.cancel_managed_order(&order);
             return;
         };
 
@@ -934,8 +890,7 @@ impl OrderEmulator {
             // Order not held in the emulator
             self.send_exec_command(TradingCommand::CancelOrder(command));
         } else {
-            let actions = self.manager.cancel_order(&order);
-            self.dispatch_manager_actions(actions);
+            self.cancel_managed_order(&order);
         }
     }
 
@@ -972,8 +927,8 @@ impl OrderEmulator {
             let Some(order) = self.cache.borrow().order_owned(&id) else {
                 continue;
             };
-            let actions = self.manager.cancel_order(&order);
-            self.dispatch_manager_actions(actions);
+
+            self.cancel_managed_order(&order);
         }
     }
 
@@ -1019,32 +974,31 @@ impl OrderEmulator {
         log::debug!("Processing {deltas:?}");
 
         let instrument_id = &deltas.instrument_id;
-        if let Some(matching_core) = self.matching_cores.get_mut(instrument_id) {
-            if let Some(book) = self.cache.borrow().order_book(instrument_id) {
-                let best_bid = book.best_bid_price();
-                let best_ask = book.best_ask_price();
 
-                if let Some(best_bid) = best_bid {
-                    matching_core.set_bid_raw(best_bid);
-                }
-
-                if let Some(best_ask) = best_ask {
-                    matching_core.set_ask_raw(best_ask);
-                }
-            } else {
-                log::error!(
-                    "Cannot handle `OrderBookDeltas`: no book being maintained for {}",
-                    deltas.instrument_id
-                );
-            }
-
-            self.iterate_orders(instrument_id);
-        } else {
+        let Some(matching_core) = self.matching_cores.get_mut(instrument_id) else {
             log::error!(
                 "Cannot handle `OrderBookDeltas`: no matching core for instrument {}",
                 deltas.instrument_id
             );
+            return;
+        };
+
+        if let Some(book) = self.cache.borrow().order_book(instrument_id) {
+            if let Some(best_bid) = book.best_bid_price() {
+                matching_core.set_bid_raw(best_bid);
+            }
+
+            if let Some(best_ask) = book.best_ask_price() {
+                matching_core.set_ask_raw(best_ask);
+            }
+        } else {
+            log::error!(
+                "Cannot handle `OrderBookDeltas`: no book being maintained for {}",
+                deltas.instrument_id
+            );
         }
+
+        self.iterate_orders(instrument_id);
     }
 
     pub fn on_quote_tick(&mut self, quote: QuoteTick) {
@@ -1082,51 +1036,32 @@ impl OrderEmulator {
     fn iterate_orders(&mut self, instrument_id: &InstrumentId) {
         // Process bid actions before ask actions so cross-side
         // contingencies (OCO/OUO) mutate state between sides
-        let bid_actions = if let Some(matching_core) = self.matching_cores.get_mut(instrument_id) {
-            matching_core
-                .iter_bid_orders()
-                .filter_map(|order| match_emulated_order(matching_core, order))
-                .collect::<Vec<_>>()
-        } else {
+        if !self.dispatch_side_matches(instrument_id, OrderSide::Buy) {
             log::error!("Cannot iterate orders: no matching core for instrument {instrument_id}");
             return;
-        };
-
-        for action in bid_actions {
-            self.dispatch_held_match(action, instrument_id);
         }
 
-        let ask_actions = if let Some(matching_core) = self.matching_cores.get_mut(instrument_id) {
-            matching_core
-                .iter_ask_orders()
-                .filter_map(|order| match_emulated_order(matching_core, order))
-                .collect::<Vec<_>>()
-        } else {
+        if !self.dispatch_side_matches(instrument_id, OrderSide::Sell) {
             return;
-        };
-
-        for action in ask_actions {
-            self.dispatch_held_match(action, instrument_id);
         }
 
         // Re-snapshot orders after actions to avoid stale trailing stop updates
-        let orders = if let Some(matching_core) = self.matching_cores.get(instrument_id) {
-            matching_core.get_orders()
-        } else {
+        let Some(orders) = self
+            .matching_cores
+            .get(instrument_id)
+            .map(OrderMatchingCore::get_orders)
+        else {
             return;
         };
 
         for match_info in orders {
-            if !matches!(
-                match_info.order_type,
-                OrderType::TrailingStopMarket | OrderType::TrailingStopLimit
-            ) {
+            if !is_trailing_stop(match_info.order_type) {
                 continue;
             }
 
-            let mut order = match self.cache.borrow().order_owned(&match_info.client_order_id) {
-                Some(order) => order,
-                None => continue,
+            let Some(mut order) = self.cache.borrow().order_owned(&match_info.client_order_id)
+            else {
+                continue;
             };
 
             if order.is_closed() {
@@ -1137,6 +1072,29 @@ impl OrderEmulator {
         }
 
         self.drain_pending_messages();
+    }
+
+    fn dispatch_side_matches(&mut self, instrument_id: &InstrumentId, side: OrderSide) -> bool {
+        let Some(matching_core) = self.matching_cores.get(instrument_id) else {
+            return false;
+        };
+
+        let actions: Vec<_> = match side {
+            OrderSide::Buy => matching_core
+                .iter_bid_orders()
+                .filter_map(|order| match_emulated_order(matching_core, order))
+                .collect(),
+            OrderSide::Sell => matching_core
+                .iter_ask_orders()
+                .filter_map(|order| match_emulated_order(matching_core, order))
+                .collect(),
+        };
+
+        for action in actions {
+            self.dispatch_held_match(action, instrument_id);
+        }
+
+        true
     }
 
     fn dispatch_held_match(&mut self, action: MatchAction, instrument_id: &InstrumentId) {
@@ -1171,13 +1129,7 @@ impl OrderEmulator {
     pub fn cancel_order(&mut self, order: &OrderAny) {
         log::info!("Canceling order {}", order.client_order_id());
 
-        let mut order = order.clone();
-        order.set_emulation_trigger(None);
-
-        let trigger_instrument_id = order
-            .trigger_instrument_id()
-            .unwrap_or(order.instrument_id());
-
+        let trigger_instrument_id = trigger_instrument_id(order);
         if let Some(matching_core) = self.matching_cores.get_mut(&trigger_instrument_id)
             && let Err(e) = matching_core.delete_order(order.client_order_id())
         {
@@ -1189,7 +1141,7 @@ impl OrderEmulator {
 
         self.cache
             .borrow_mut()
-            .update_order_pending_cancel_local(&order);
+            .update_order_pending_cancel_local(order);
 
         let ts_now = self.clock.borrow().timestamp_ns();
         let event = OrderCanceled::new(
@@ -1279,12 +1231,9 @@ impl OrderEmulator {
     }
 
     fn release_order(&mut self, client_order_id: ClientOrderId, release_type: ReleaseType) {
-        let kind = match release_type {
-            ReleaseType::Limit => "limit",
-            ReleaseType::Market => "market",
-        };
+        let kind = release_type.as_str();
 
-        let Some(mut order) = self.cache.borrow().order_owned(&client_order_id) else {
+        let Some(order) = self.cache.borrow().order_owned(&client_order_id) else {
             log::error!("Cannot fill {kind} order: order {client_order_id} not found in cache");
             return;
         };
@@ -1297,9 +1246,7 @@ impl OrderEmulator {
             return;
         }
 
-        let trigger_instrument_id = order
-            .trigger_instrument_id()
-            .unwrap_or(order.instrument_id());
+        let trigger_instrument_id = trigger_instrument_id(&order);
 
         let Some(matching_core) = self.matching_cores.get(&trigger_instrument_id) else {
             log::error!(
@@ -1353,22 +1300,28 @@ impl OrderEmulator {
             }
         }
 
-        let transformed = match limit_order {
+        let transformed = self.finalize_released_order(&order, limit_order);
+
+        self.submit_released_order(&transformed, command, released_price, release_type);
+    }
+
+    fn finalize_released_order(
+        &self,
+        order: &OrderAny,
+        limit_order: Option<LimitOrder>,
+    ) -> OrderAny {
+        match limit_order {
             Some(mut transformed) => {
                 transformed.liquidity_side = order.liquidity_side();
-
                 transformed.prepend_events(order.events().into_iter().cloned());
                 OrderAny::Limit(transformed)
             }
             None => {
-                order.set_emulation_trigger(None);
-                let mut transformed = self.transform_market_order(&order);
+                let mut transformed = self.transform_market_order(order);
                 transformed.prepend_events(order.events().into_iter().cloned());
                 OrderAny::Market(transformed)
             }
-        };
-
-        self.submit_released_order(&order, &transformed, command, released_price, release_type);
+        }
     }
 
     fn validate_release(
@@ -1486,13 +1439,12 @@ impl OrderEmulator {
 
     fn submit_released_order(
         &self,
-        order: &OrderAny,
         transformed: &OrderAny,
         mut command: SubmitOrder,
         released_price: Price,
         release_type: ReleaseType,
     ) {
-        let client_order_id = order.client_order_id();
+        let client_order_id = transformed.client_order_id();
         command.order_init = OrderInitialized::from(transformed);
         let add_result = self.cache.borrow_mut().add_order(
             transformed.clone(),
@@ -1504,7 +1456,7 @@ impl OrderEmulator {
         if let Err(e) = add_result {
             log::error!("Failed to add order: {e}");
         } else {
-            let topic = get_event_order_topic(order.strategy_id());
+            let topic = get_event_order_topic(transformed.strategy_id());
             msgbus::publish_order_event(topic, transformed.last_event());
         }
 
@@ -1522,9 +1474,9 @@ impl OrderEmulator {
         };
 
         let event = OrderEventAny::Released(OrderReleased::new(
-            order.trader_id(),
-            order.strategy_id(),
-            order.instrument_id(),
+            transformed.trader_id(),
+            transformed.strategy_id(),
+            transformed.instrument_id(),
             client_order_id,
             released_price,
             event_id,
@@ -1532,7 +1484,7 @@ impl OrderEmulator {
             ts_init,
         ));
 
-        let transformed = match self.cache.borrow_mut().update_order(&event) {
+        let updated = match self.cache.borrow_mut().update_order(&event) {
             Ok(order) => order,
             Err(e) => {
                 log::error!("Failed to apply order event: {e}");
@@ -1544,15 +1496,10 @@ impl OrderEmulator {
 
         log::info!("Releasing order {client_order_id}");
 
-        let strategy_id = match release_type {
-            ReleaseType::Limit => transformed.strategy_id(),
-            ReleaseType::Market => order.strategy_id(),
-        };
-
-        let topic = get_event_order_topic(strategy_id);
+        let topic = get_event_order_topic(updated.strategy_id());
         msgbus::publish_order_event(topic, &event);
 
-        if let Some(exec_algorithm_id) = order.exec_algorithm_id() {
+        if let Some(exec_algorithm_id) = transformed.exec_algorithm_id() {
             self.send_algo_command(command, exec_algorithm_id);
         } else {
             self.send_risk_command(TradingCommand::SubmitOrder(command));
@@ -1560,9 +1507,7 @@ impl OrderEmulator {
     }
 
     fn update_trailing_stop_order(&mut self, order: &mut OrderAny) {
-        let trigger_instrument_id = order
-            .trigger_instrument_id()
-            .unwrap_or_else(|| order.instrument_id());
+        let trigger_instrument_id = trigger_instrument_id(order);
 
         let Some(matching_core) = self.matching_cores.get(&trigger_instrument_id) else {
             log::error!(
@@ -1571,27 +1516,9 @@ impl OrderEmulator {
             return;
         };
 
-        let mut bid = matching_core.bid;
-        let mut ask = matching_core.ask;
-        let mut last = matching_core.last;
         let price_increment = matching_core.price_increment;
-        let instrument_id = matching_core.instrument_id;
-        if bid.is_none() || ask.is_none() || last.is_none() {
-            if let Some(q) = self.cache.borrow().quote(&instrument_id) {
-                bid.get_or_insert(q.bid_price);
-                ask.get_or_insert(q.ask_price);
-            }
-
-            if let Some(t) = self.cache.borrow().trade(&instrument_id) {
-                last.get_or_insert(t.price);
-            }
-        }
-
-        if order.emulation_trigger() == Some(TriggerType::LastPrice) {
-            bid = last;
-            ask = last;
-        }
-
+        let (bid, ask, last) =
+            self.resolve_trailing_stop_prices(matching_core, order.emulation_trigger());
         let was_activated = is_order_activated(order);
 
         if !self.maybe_activate_trailing_stop(order, bid, ask, last) {
@@ -1654,6 +1581,35 @@ impl OrderEmulator {
         self.refresh_matching_core_entry(order, trigger_instrument_id);
 
         self.send_risk_event(wrapped);
+    }
+
+    fn resolve_trailing_stop_prices(
+        &self,
+        matching_core: &OrderMatchingCore,
+        emulation_trigger: Option<TriggerType>,
+    ) -> (Option<Price>, Option<Price>, Option<Price>) {
+        let mut bid = matching_core.bid;
+        let mut ask = matching_core.ask;
+        let mut last = matching_core.last;
+        if bid.is_none() || ask.is_none() || last.is_none() {
+            let cache = self.cache.borrow();
+            let instrument_id = matching_core.instrument_id;
+            if let Some(q) = cache.quote(&instrument_id) {
+                bid.get_or_insert(q.bid_price);
+                ask.get_or_insert(q.ask_price);
+            }
+
+            if let Some(t) = cache.trade(&instrument_id) {
+                last.get_or_insert(t.price);
+            }
+        }
+
+        if emulation_trigger == Some(TriggerType::LastPrice) {
+            bid = last;
+            ask = last;
+        }
+
+        (bid, ask, last)
     }
 
     fn refresh_matching_core_entry(
@@ -1787,56 +1743,62 @@ impl OrderEmulator {
 
     fn deny_modify_command(&self, command: &ModifyOrder, reason: &str) {
         let ts_now = self.clock.borrow().timestamp_ns();
-        let order = self.cache.borrow().order_owned(&command.client_order_id);
 
-        let mut event = OrderModifyDenied::new(
-            order.as_ref().map_or(command.trader_id, Order::trader_id),
-            order
-                .as_ref()
-                .map_or(command.strategy_id, Order::strategy_id),
-            order
-                .as_ref()
-                .map_or(command.instrument_id, Order::instrument_id),
-            command.client_order_id,
-            reason.into(),
-            UUID4::new(),
-            ts_now,
-            ts_now,
-            order
-                .as_ref()
-                .and_then(Order::venue_order_id)
-                .or(command.venue_order_id),
-            order.as_ref().and_then(Order::account_id),
-        );
-        event.causation_id = Some(command.command_id);
-        self.apply_command_denied(&OrderEventAny::ModifyDenied(event));
+        let event = {
+            let cache = self.cache.borrow();
+            let order = cache.order(&command.client_order_id);
+            let order = order.as_deref();
+
+            let mut event = OrderModifyDenied::new(
+                order.map_or(command.trader_id, Order::trader_id),
+                order.map_or(command.strategy_id, Order::strategy_id),
+                order.map_or(command.instrument_id, Order::instrument_id),
+                command.client_order_id,
+                reason.into(),
+                UUID4::new(),
+                ts_now,
+                ts_now,
+                order
+                    .and_then(Order::venue_order_id)
+                    .or(command.venue_order_id),
+                order.and_then(Order::account_id),
+            );
+
+            event.causation_id = Some(command.command_id);
+            OrderEventAny::ModifyDenied(event)
+        };
+
+        self.apply_command_denied(&event);
     }
 
     fn deny_cancel_command(&self, command: &CancelOrder, reason: &str) {
         let ts_now = self.clock.borrow().timestamp_ns();
-        let order = self.cache.borrow().order_owned(&command.client_order_id);
 
-        let mut event = OrderCancelDenied::new(
-            order.as_ref().map_or(command.trader_id, Order::trader_id),
-            order
-                .as_ref()
-                .map_or(command.strategy_id, Order::strategy_id),
-            order
-                .as_ref()
-                .map_or(command.instrument_id, Order::instrument_id),
-            command.client_order_id,
-            reason.into(),
-            UUID4::new(),
-            ts_now,
-            ts_now,
-            order
-                .as_ref()
-                .and_then(Order::venue_order_id)
-                .or(command.venue_order_id),
-            order.as_ref().and_then(Order::account_id),
-        );
-        event.causation_id = Some(command.command_id);
-        self.apply_command_denied(&OrderEventAny::CancelDenied(event));
+        let event = {
+            let cache = self.cache.borrow();
+            let order = cache.order(&command.client_order_id);
+            let order = order.as_deref();
+
+            let mut event = OrderCancelDenied::new(
+                order.map_or(command.trader_id, Order::trader_id),
+                order.map_or(command.strategy_id, Order::strategy_id),
+                order.map_or(command.instrument_id, Order::instrument_id),
+                command.client_order_id,
+                reason.into(),
+                UUID4::new(),
+                ts_now,
+                ts_now,
+                order
+                    .and_then(Order::venue_order_id)
+                    .or(command.venue_order_id),
+                order.and_then(Order::account_id),
+            );
+
+            event.causation_id = Some(command.command_id);
+            OrderEventAny::CancelDenied(event)
+        };
+
+        self.apply_command_denied(&event);
     }
 
     fn apply_command_denied(&self, event: &OrderEventAny) {
@@ -1852,6 +1814,15 @@ impl OrderEmulator {
 enum ReleaseType {
     Limit,
     Market,
+}
+
+impl ReleaseType {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Limit => "limit",
+            Self::Market => "market",
+        }
+    }
 }
 
 fn publish_order_event(event: &OrderEventAny) {
@@ -1904,15 +1875,12 @@ fn matching_core_entry(order: &OrderAny) -> RestingOrder {
     let trigger_price = order.trigger_price();
 
     // A trailing limit must stay inert while it waits for its first trigger price
-    let (trigger_price, limit_price) = if matches!(
-        order_type,
-        OrderType::TrailingStopMarket | OrderType::TrailingStopLimit
-    ) && (!is_activated || trigger_price.is_none())
-    {
-        (None, None)
-    } else {
-        (trigger_price, order.price())
-    };
+    let (trigger_price, limit_price) =
+        if is_trailing_stop(order_type) && (!is_activated || trigger_price.is_none()) {
+            (None, None)
+        } else {
+            (trigger_price, order.price())
+        };
 
     RestingOrder::new_with_trigger_type(
         order.client_order_id(),
@@ -1922,6 +1890,19 @@ fn matching_core_entry(order: &OrderAny) -> RestingOrder {
         trigger_price,
         limit_price,
         is_activated,
+    )
+}
+
+fn trigger_instrument_id(order: &OrderAny) -> InstrumentId {
+    order
+        .trigger_instrument_id()
+        .unwrap_or_else(|| order.instrument_id())
+}
+
+const fn is_trailing_stop(order_type: OrderType) -> bool {
+    matches!(
+        order_type,
+        OrderType::TrailingStopMarket | OrderType::TrailingStopLimit
     )
 }
 
@@ -1964,10 +1945,12 @@ mod tests {
     };
     use nautilus_core::UUID4;
     use nautilus_model::{
-        enums::{OmsType, OrderSide, OrderType, TrailingOffsetType, TriggerType},
+        data::{OrderBookDelta, OrderBookDeltas},
+        enums::{BookType, OmsType, OrderSide, OrderType, TrailingOffsetType, TriggerType},
         events::OrderFilled,
         identifiers::{ClientOrderId, TradeId, VenueOrderId},
         instruments::{CryptoPerpetual, Instrument, InstrumentAny},
+        orderbook::OrderBook,
         orders::{OrderTestBuilder, stubs::OrderFilledTestBuilder},
         position::Position,
         types::{Price, Quantity},
@@ -3678,5 +3661,110 @@ mod tests {
             child_id,
             OrderStatus::Emulated,
         );
+    }
+
+    #[rstest]
+    fn test_on_order_book_deltas_updates_core_and_releases_emulated_order(
+        instrument: CryptoPerpetual,
+    ) {
+        let (_clock, cache, emulator) = create_emulator();
+        let risk_commands = register_risk_command_handler("RiskEngine.queue_execute.book_deltas");
+        add_instrument_to_cache(&cache, &instrument);
+
+        let deltas = OrderBookDeltas::new(
+            instrument.id(),
+            vec![OrderBookDelta::clear(
+                instrument.id(),
+                0,
+                0.into(),
+                0.into(),
+            )],
+        );
+
+        // Missing matching core must return without panicking
+        emulator.borrow_mut().on_order_book_deltas(&deltas);
+
+        let order = create_stop_market_order(&instrument, TriggerType::BidAsk);
+        let client_order_id = order.client_order_id();
+        submit_to_emulator(&cache, &emulator, &instrument, &order);
+
+        let mut book = OrderBook::new(instrument.id(), BookType::L1_MBP);
+        let quote = create_quote_tick(&instrument, "5099.00", "5101.00");
+        book.update_quote_tick(&quote).unwrap();
+        cache.borrow_mut().add_order_book(book).unwrap();
+
+        emulator.borrow_mut().on_order_book_deltas(&deltas);
+
+        let emulator_ref = emulator.borrow();
+        let core = emulator_ref.get_matching_core(&instrument.id()).unwrap();
+        assert_eq!(core.bid, Some(Price::from("5099.00")));
+        assert_eq!(core.ask, Some(Price::from("5101.00")));
+        assert!(!core.order_exists(client_order_id));
+        assert_eq!(
+            cache.borrow().order(&client_order_id).unwrap().status(),
+            OrderStatus::Released
+        );
+        assert!(matches!(
+            risk_commands.get_messages().as_slice(),
+            [TradingCommand::SubmitOrder(cmd)] if cmd.client_order_id == client_order_id
+        ));
+    }
+
+    #[rstest]
+    fn test_submit_activated_trailing_stop_without_trigger_or_market_data_cancels(
+        instrument: CryptoPerpetual,
+    ) {
+        let (_clock, cache, emulator) = create_emulator();
+        add_instrument_to_cache(&cache, &instrument);
+        let mut order = OrderTestBuilder::new(OrderType::TrailingStopMarket)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("O-TRAILING-NO-DATA"))
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from(1))
+            .trailing_offset(dec!(10))
+            .trailing_offset_type(TrailingOffsetType::Price)
+            .emulation_trigger(TriggerType::BidAsk)
+            .build();
+        OrderEmulator::set_trailing_stop_activated(&mut order, Price::from("5050.00"));
+        let client_order_id = order.client_order_id();
+        let command = create_submit_order(&instrument, &order);
+        cache
+            .borrow_mut()
+            .add_order(order, None, None, false)
+            .unwrap();
+
+        emulator.borrow_mut().handle_submit_order(&command);
+
+        let emulator_ref = emulator.borrow();
+        let core = emulator_ref.get_matching_core(&instrument.id()).unwrap();
+        assert_eq!(
+            cache.borrow().order(&client_order_id).unwrap().status(),
+            OrderStatus::Canceled
+        );
+        assert!(!core.order_exists(client_order_id));
+        assert!(
+            !emulator_ref
+                .get_submit_order_commands()
+                .contains_key(&client_order_id)
+        );
+        assert!(emulator_ref.subscribed_quotes().is_empty());
+        assert_eq!(emulator_ref.subscribed_strategy_count(), 0);
+    }
+
+    #[cfg(debug_assertions)]
+    #[rstest]
+    #[should_panic(expected = "duplicate add_order for")]
+    fn test_duplicate_submit_order_panics_on_duplicate_core_entry(instrument: CryptoPerpetual) {
+        let (_clock, cache, emulator) = create_emulator();
+        add_instrument_to_cache(&cache, &instrument);
+        let order = create_stop_market_order(&instrument, TriggerType::BidAsk);
+        let command = create_submit_order(&instrument, &order);
+        cache
+            .borrow_mut()
+            .add_order(order, None, None, false)
+            .unwrap();
+
+        emulator.borrow_mut().handle_submit_order(&command);
+        emulator.borrow_mut().handle_submit_order(&command);
     }
 }
