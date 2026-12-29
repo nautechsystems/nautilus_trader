@@ -881,7 +881,7 @@ pub(super) async fn handle_text_message(
         Some("subscribe") => handle_subscription_message(socket, state, &value).await,
         Some(
             "order.create" | "order.create-batch" | "order.amend" | "order.cancel"
-            | "order.amend-batch",
+            | "order.amend-batch" | "order.cancel-batch",
         ) => handle_order_message(socket, state, op.unwrap(), &value).await,
         _ => true,
     }
