@@ -387,9 +387,9 @@ the list, or in a batch whose response cannot be decoded, is loaded as a
 [direct live request](#pagination-and-archived-definitions), including the archive lookup.
 
 If a pass cannot load every selected market, `connect()` fails and the data client logs each market
-it found unloadable with a reason. A pass that fails while loading publishes none of its
-definitions. A failed list request, or another failure not specific to one record (such as HTTP 403
-or exhausted retries), stops the pass early, so the log can omit markets that were not yet checked.
+it found unloadable with a reason. That pass publishes none of its definitions. A failed list
+request, or another failure not specific to one record (such as HTTP 403 or exhausted retries),
+stops the pass early, so the log can omit markets that were not yet checked.
 
 Kalshi list responses can lag direct reads. The second pass can therefore miss a change made just
 before lifecycle confirmation, and a reconnect soon after a market change can fail for that market

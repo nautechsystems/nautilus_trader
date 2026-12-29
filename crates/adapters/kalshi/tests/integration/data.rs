@@ -2423,6 +2423,60 @@ async fn reconnect_fails_explicitly_when_fresh_metadata_is_unavailable() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn reconnect_with_one_stale_market_publishes_nothing() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let peer = Peer::new().await;
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
+        let mut market = fixtures["definitions"]["live"]["market"].clone();
+        market["updated_time"] = "2026-10-17T03:45:02Z".into();
+        *peer.market.lock().unwrap() = Some(market.clone());
+        let mut current = market.clone();
+        current["ticker"] = "MARKET-A".into();
+        peer.set_reply(
+            "markets/MARKET-A",
+            200,
+            serde_json::json!({"market": current}),
+        );
+        let ids = market_ids(&["MARKET-A", "MARKET-B"]);
+        let (mut client, mut events) = startup_client(&peer, &ids);
+        client.connect().await.unwrap();
+        client.disconnect().await.unwrap();
+
+        for id in &ids {
+            assert_eq!(definition(&mut events).await.id, *id);
+        }
+
+        assert!(events.try_recv().is_err());
+        market["updated_time"] = "2026-10-17T03:45:01Z".into();
+        *peer.market.lock().unwrap() = Some(market);
+
+        assert_eq!(
+            client.connect().await.unwrap_err().to_string(),
+            "failed to load Kalshi markets: \
+             MARKET-B.KALSHI (fresh instrument metadata is unavailable during recovery)"
+        );
+        assert!(events.try_recv().is_err());
+        assert!(client.is_disconnected());
+        client
+            .subscribe_instrument_status(SubscribeInstrumentStatus::new(
+                ids[0],
+                Some(*KALSHI_CLIENT_ID),
+                None,
+                UUID4::new(),
+                UnixNanos::from(2),
+                None,
+                None,
+            ))
+            .unwrap();
+        assert!(events.try_recv().is_err());
+        client.disconnect().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 #[rstest::rstest]
 #[case::quotes(true)]
 #[case::trades(false)]

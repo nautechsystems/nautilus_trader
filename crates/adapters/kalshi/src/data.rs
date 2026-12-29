@@ -1739,14 +1739,7 @@ fn apply_instrument(
     sender: &EventSender<DataEvent>,
 ) -> anyhow::Result<()> {
     lifecycle.apply(instrument, stamp, context, sender)?;
-    anyhow::ensure!(
-        context
-            .lock()
-            .expect("context lock is not poisoned")
-            .contains_key(&id),
-        "fresh instrument metadata is unavailable during recovery"
-    );
-    Ok(())
+    self::lifecycle::ensure_fresh(context, id)
 }
 
 fn apply_instruments(
@@ -1756,22 +1749,16 @@ fn apply_instruments(
     context: &Mutex<HashMap<InstrumentId, BinaryOption>>,
     sender: &EventSender<DataEvent>,
 ) -> anyhow::Result<()> {
-    let mut failures = Vec::new();
-
-    for instrument in instruments {
-        let id = instrument.id;
-
-        if let Err(e) = apply_instrument(lifecycle, id, instrument, stamp, context, sender) {
-            failures.push(format!("{id} ({e})"));
+    match lifecycle.stage(instruments, stamp, context) {
+        Ok(batch) => batch.commit(context, sender),
+        Err(rejected) => {
+            let failures: Vec<_> = rejected
+                .iter()
+                .map(|(id, e)| format!("{id} ({e})"))
+                .collect();
+            anyhow::bail!("failed to load Kalshi markets: {}", failures.join(", "))
         }
     }
-
-    anyhow::ensure!(
-        failures.is_empty(),
-        "failed to load Kalshi markets: {}",
-        failures.join(", ")
-    );
-    Ok(())
 }
 
 async fn refresh(
