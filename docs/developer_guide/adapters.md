@@ -2710,8 +2710,11 @@ report.
 Data tests cover each advertised request and subscription, plus:
 
 - Instrument identity, precision, and freshness.
-- Exactly one completion per request after success, an empty result, failure, and shutdown.
-- Snapshot and incremental order-book boundaries.
+- Exactly one completion with the original request ID after success, an empty result, failure, and shutdown.
+  Test a provider error separately from a successful empty result. If a later page fails, check that
+  `DataEvent::RequestFailed` includes any usable rows and the adapter does not certify source coverage.
+- Snapshot and incremental order-book boundaries. If the venue supplies a snapshot sequence number
+  or generation time, check each available field against the venue payload, even for an empty snapshot.
 - Multiple symbols or product families sharing a connection.
 - Acknowledgement, rejection, unsubscribe, reconnect, and resubscribe behavior.
 - Malformed or unknown messages without loss of subsequent valid data.
@@ -2743,6 +2746,28 @@ Keep adapter tests focused on adapter behavior. The
 [execution testing specification](spec_exec_testing.md) define the shared scenario catalogs and
 skip rules. Link to them instead of copying partial lists into an adapter README.
 
+#### Historical request boundaries
+
+Use a fixed set of venue rows to check the outgoing queries, the adapter's response, and the rows the
+actor receives. When the rows implement `HasTsInit`, the data engine trims the batch to the inclusive
+bounds on `ts_init` before delivery. This can hide a filtering error in the adapter.
+
+Exercise each supported combination of `start`, `end`, and `limit`, including requests with no time bounds.
+
+- Test limits at and just above the page size. For example, if the venue returns 100 trades per page
+  and the adapter supports pagination, provide at least 101 trades and request 100, then 101.
+  Check the second page's cursor and the ordered trade IDs. Include distinct trades with the same
+  timestamp across the page boundary.
+- Place bounds at a row's `ts_init` and just to either side. If the venue accepts only millisecond
+  timestamps, start one microsecond after a trade's `ts_init` and check that the adapter excludes it.
+- If recent and historical endpoints overlap, test windows on either side of the cutoff and across it.
+  Include an empty recent page for which the history endpoint still has rows. Check for missing or
+  duplicate rows where the adapter switches endpoints.
+
+Check [request completion](#request-completion) separately from source coverage. For example, if a
+single response reaches the limit before the adapter verifies the whole range, expect a plain
+`DataEvent::Response`. The actor still receives a completed envelope.
+
 ### Acceptance testing
 
 Run acceptance tests only after deterministic tests pass. Use testnet or a controlled account and
@@ -2757,6 +2782,8 @@ record:
 Acceptance tests must verify events and venue state, not only the absence of errors. Clean up open
 orders and positions according to the test plan, and never infer production support from one happy
 path.
+
+For historical requests, [compare the full result with venue data](spec_data_testing.md#historical-request-validation).
 
 Provide the applicable tester entry points:
 

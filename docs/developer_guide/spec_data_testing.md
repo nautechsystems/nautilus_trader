@@ -84,8 +84,9 @@ or microseconds.
   pass: that is coarse precision, not a scale error.
 - Live stream `ts_event` should be near wall-clock time for the session. Historical
   request results may be older and still valid if the scale is nanoseconds.
-- `ts_init` is the local clock when Nautilus created the object. Small `ts_event` >
-  `ts_init` skew is possible when the venue clock is ahead.
+- For live data, `ts_init` records when Nautilus created the object. Small `ts_event` >
+  `ts_init` skew is possible when the venue clock is ahead. For historical rows, follow the
+  [replay timestamp rules](adapters.md#historical-market-data-timestamps).
 
 `DataTester` warns when `ts_event` or `ts_init` fails the scale check on these data types, including
 historical batches of each:
@@ -98,6 +99,40 @@ historical batches of each:
 
 It does not check reconstructed books in `on_book`. Treat a warning as a failure for the case that
 produced the message.
+
+---
+
+## Historical request validation
+
+A request can return the expected number of rows from the wrong time window. With `log_data` enabled,
+`DataTester` logs the count and up to five rows per historical batch. It also supplies a default start
+time when you omit `request_start`.
+
+Run the check on a node with no registered catalogs. A catalog can supply the rows itself, and the
+catalog query planner can fill in omitted bounds. Use a custom actor to test requests without a
+start time and to capture every batch. Verify that the adapter receives the intended request.
+
+In `on_data_response`, check both `completed` and `failure_reason`. A failed request can still deliver
+partial data through the typed callbacks. Even a successful completion does not prove that the source
+covered the whole range.
+
+1. Determine the reference window from the request and the adapter's documented defaults for omitted
+   bounds. For example, an adapter can look back a fixed number of bars from `end` when you omit `start`.
+1. Query the venue independently for the same instrument and data type. Use a fixed window of finalized
+   data and collect all pages for that window, including any extra rows from rounded query bounds.
+1. Apply the time bounds and the effective limit (including any default) in the documented order.
+   Check whether the limit keeps the earliest or latest rows. If the venue limits a wider time window
+   before the adapter filters to the exact bounds, rows outside the requested window can consume the limit.
+1. Compare the full ordered result with the actor's rows. For trades, check IDs, timestamps, prices,
+   and sizes. For bars, check the bar type, timestamps, and OHLCV values.
+1. Repeat at the [historical request boundaries](adapters.md#historical-request-boundaries) you can
+   reproduce with stable data. If the venue limits access to older rows, report which part of the window
+   you could verify.
+
+For example, suppose the adapter selects the latest bars by close time. Request five one-second bars
+through an inclusive end of `12:00:05`. If the venue has a finalized bar for each second, expect closes
+from `12:00:01` through `12:00:05`. Five consecutive bars ending at `11:59:21` fail this check even if
+every OHLCV value is valid.
 
 ---
 
