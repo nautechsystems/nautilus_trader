@@ -1803,7 +1803,7 @@ fn is_coinbase_explicit_command_rejection(err: &anyhow::Error) -> bool {
 fn is_coinbase_ambiguous_submit_failure(err: &anyhow::Error) -> bool {
     matches!(
         coinbase_http_error(err),
-        Some(CoinbaseHttpError::RateLimit { .. })
+        Some(CoinbaseHttpError::RateLimit { .. } | CoinbaseHttpError::Http { .. })
     ) || is_coinbase_ambiguous_command_failure(err)
 }
 
@@ -4183,6 +4183,7 @@ mod tests {
 
     struct RecoveryResponses {
         order: serde_json::Value,
+        submit_status: StatusCode,
         submit_requests: Vec<Value>,
         cancel_requests: Vec<Value>,
         cancel_responses: VecDeque<Value>,
@@ -4235,6 +4236,7 @@ mod tests {
 
             let state = Arc::new(Mutex::new(RecoveryResponses {
                 order,
+                submit_status: StatusCode::OK,
                 submit_requests: Vec::new(),
                 cancel_requests: Vec::new(),
                 cancel_responses: VecDeque::new(),
@@ -4543,7 +4545,13 @@ mod tests {
                 self.orders.get(order_id).unwrap_or(&self.order).clone()
             };
 
-            (axum::http::StatusCode::OK, value)
+            let status = if uri.path() == CREATE_ORDER {
+                self.submit_status
+            } else {
+                StatusCode::OK
+            };
+
+            (status, value)
         }
 
         fn response_fills(
@@ -9093,7 +9101,7 @@ mod tests {
         let mut response: Value = serde_json::from_str(CREATE_SUCCESS).unwrap();
         response["success_response"][field] = value.into();
 
-        Box::pin(assert_submit_pending(response)).await;
+        Box::pin(assert_submit_pending(StatusCode::OK, response)).await;
     }
 
     #[rstest]
@@ -9113,7 +9121,34 @@ mod tests {
             response.as_object_mut().unwrap().remove("success_response");
         }
 
-        Box::pin(assert_submit_pending(response)).await;
+        Box::pin(assert_submit_pending(StatusCode::OK, response)).await;
+    }
+
+    #[rstest]
+    #[case::redirect(StatusCode::TEMPORARY_REDIRECT)]
+    #[case::timeout(StatusCode::REQUEST_TIMEOUT)]
+    #[case::conflict(StatusCode::CONFLICT)]
+    #[case::unprocessable(StatusCode::UNPROCESSABLE_ENTITY)]
+    #[tokio::test]
+    async fn test_submit_http_error_keeps_order_pending(#[case] status: StatusCode) {
+        Box::pin(assert_submit_pending(status, Value::Null)).await;
+    }
+
+    #[rstest]
+    #[case::bad_request(StatusCode::BAD_REQUEST)]
+    #[case::unauthorized(StatusCode::UNAUTHORIZED)]
+    #[case::forbidden(StatusCode::FORBIDDEN)]
+    #[tokio::test]
+    async fn test_submit_http_refusal_rejects_order(#[case] status: StatusCode) {
+        assert_submit_rejected(
+            status,
+            Value::Null,
+            TimeInForce::Gtc,
+            true,
+            "failed to submit order",
+            false,
+        )
+        .await;
     }
 
     fn assert_submit_request(spec: &RecoverySpec) {
@@ -9125,8 +9160,9 @@ mod tests {
         assert_eq!(state.submit_requests[0]["side"], "BUY");
     }
 
-    async fn assert_submit_pending(response: Value) {
+    async fn assert_submit_pending(status: StatusCode, response: Value) {
         let mut spec = RecoverySpec::new().await;
+        spec.state.lock().submit_status = status;
         let (order, node) = submit_limit_order(&mut spec, response, TimeInForce::Gtc, true).await;
         let submitted = spec.rx.try_recv().unwrap();
         assert!(matches!(
@@ -9182,7 +9218,15 @@ mod tests {
         let response = serde_json::from_str(response).unwrap();
         let reason = "INVALID_LIMIT_PRICE_POST_ONLY: Invalid limit price for post-only order";
 
-        assert_submit_rejected(response, time_in_force, post_only, reason, post_only).await;
+        assert_submit_rejected(
+            StatusCode::OK,
+            response,
+            time_in_force,
+            post_only,
+            reason,
+            post_only,
+        )
+        .await;
     }
 
     #[rstest]
@@ -9225,6 +9269,7 @@ mod tests {
         let due_post_only = post_only && is_post_only_code;
 
         assert_submit_rejected(
+            StatusCode::OK,
             response,
             TimeInForce::Gtc,
             post_only,
@@ -9358,7 +9403,15 @@ mod tests {
     ) {
         let response = serde_json::json!({"success": false, "error_response": error});
 
-        assert_submit_rejected(response, TimeInForce::Gtc, false, reason, false).await;
+        assert_submit_rejected(
+            StatusCode::OK,
+            response,
+            TimeInForce::Gtc,
+            false,
+            reason,
+            false,
+        )
+        .await;
     }
 
     #[rstest]
@@ -9378,7 +9431,15 @@ mod tests {
             "error_response": error,
         });
 
-        assert_submit_rejected(response, TimeInForce::Gtc, true, reason, false).await;
+        assert_submit_rejected(
+            StatusCode::OK,
+            response,
+            TimeInForce::Gtc,
+            true,
+            reason,
+            false,
+        )
+        .await;
     }
 
     #[rstest]
@@ -9394,6 +9455,7 @@ mod tests {
         let due_post_only = post_only && is_post_only_code;
 
         assert_submit_rejected(
+            StatusCode::OK,
             response,
             TimeInForce::Gtc,
             post_only,
@@ -9445,6 +9507,7 @@ mod tests {
         include_str!("../test_data/http_create_order_post_only_cross.json");
 
     async fn assert_submit_rejected(
+        status: StatusCode,
         response: serde_json::Value,
         time_in_force: TimeInForce,
         post_only: bool,
@@ -9452,6 +9515,7 @@ mod tests {
         due_post_only: bool,
     ) {
         let mut spec = RecoverySpec::new().await;
+        spec.state.lock().submit_status = status;
         let started = get_atomic_clock_realtime().get_time_ns();
 
         let (order, _node) =
@@ -9485,7 +9549,7 @@ mod tests {
         assert!(started <= event.ts_event);
         assert!(event.ts_event <= event.ts_init);
         assert!(spec.rx.try_recv().is_err());
-        assert_eq!(spec.state.lock().requests, ["/api/v3/brokerage/orders"]);
+        assert_submit_request(&spec);
         assert!(spec.recovery.order_contexts.lock().is_empty());
     }
 

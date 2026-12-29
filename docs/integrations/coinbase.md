@@ -675,7 +675,8 @@ Use a unique `client_order_id` for each order. If you reuse one,
 [Create Order](https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/rest-api/orders/create-order)
 returns the existing order instead of creating a new one.
 
-For a `success=true` response, the execution client emits `OrderAccepted` only when all three checks pass.
+The execution client does not retry Create Order. It decodes the order response only for HTTP 2xx.
+For a `success=true` response, it emits `OrderAccepted` only when all three checks pass.
 
 - `success_response` matches the submitted `client_order_id`, REST `product_id`, and `side` exactly.
 - `success_response.order_id` supplies a nonempty venue order ID that works as a single literal path
@@ -683,10 +684,16 @@ For a `success=true` response, the execution client emits `OrderAccepted` only w
   The client also excludes `batch` and `fills`, which select List Orders and List Fills.
 - Any nonempty top-level `order_id` matches `success_response.order_id`.
 
-The client **leaves the order in flight without retrying** if any check fails or if it encounters a
-transport error, timeout, rate-limit response, decode failure, or HTTP 5xx. Coinbase may have received
-the order, so the client retains the submit metadata until the user channel or reconciliation resolves
-the outcome.
+**HTTP refusal.** For HTTP 400, 401, or 403, the client removes the submit metadata and emits `OrderRejected`.
+
+**Unknown outcome.** The client leaves the order in flight if any identity check fails or it encounters
+a transport error, timeout, or response decode failure. This also applies to all other non-2xx responses,
+including HTTP 408, 409, 429 (rate limit), and 5xx.
+
+Coinbase may have received the order. A user channel update or reconciliation can resolve the outcome.
+The client retains the submit metadata for later user channel updates.
+Live recovery removes it after successfully processing a closed REST order report with the same `client_order_id`.
+Otherwise, the metadata can remain in memory for the lifetime of the client.
 
 For a `success=false` response, the client emits `OrderRejected` with the formatted venue failure
 reason. `OrderRejected.due_post_only` is `true` only if both conditions hold:
