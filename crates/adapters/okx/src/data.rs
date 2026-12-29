@@ -3106,7 +3106,7 @@ impl DataClient for OKXDataClient {
 
                 let fetch = http.fetch_instrument(
                     instrument_id,
-                    inst_type,
+                    Some(inst_type),
                     instrument_families.as_deref(),
                     |ts_init, row| {
                         if publish {
@@ -5657,6 +5657,18 @@ mod tests {
         }
     }
 
+    fn margin_refresh_state() -> RefreshServerState {
+        let mut payload = instrument_payload(OKXInstrumentType::Margin);
+        let row = &mut payload["data"][0];
+        row["instIdCode"] = json!(3);
+        row["tradeQuoteCcyList"] = json!(["USDT"]);
+
+        RefreshServerState {
+            instruments_payload: Arc::new(tokio::sync::Mutex::new(payload)),
+            ..Default::default()
+        }
+    }
+
     #[rstest]
     #[case::public("BTC-USDT.OKX", OKXWsChannel::BboTbt)]
     #[case::business("BTC-USDT_BTC-USDT-SWAP.OKX", OKXWsChannel::SprdBboTbt)]
@@ -7453,6 +7465,136 @@ mod tests {
             Some(20459)
         );
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case::default(vec![], false)]
+    #[case::spot(vec![OKXInstrumentType::Spot], true)]
+    #[case::mixed(vec![OKXInstrumentType::Margin, OKXInstrumentType::Spot], true)]
+    #[tokio::test]
+    async fn single_instrument_request_rejects_margin_for_spot(
+        #[case] instrument_types: Vec<OKXInstrumentType>,
+        #[case] preloaded: bool,
+        #[values(false, true)] bounded: bool,
+    ) {
+        let state = margin_refresh_state();
+        let addr = start_refresh_server(state.clone()).await;
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        replace_data_event_sender(sender);
+
+        let mut client = OKXDataClient::new(
+            *OKX_CLIENT_ID,
+            OKXDataClientConfig {
+                instrument_types,
+                base_url_http: Some(format!("http://{addr}")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let id = InstrumentId::from("BTC-USDT.OKX");
+        let symbol = id.symbol.inner();
+        let spot = test_payload("http_get_instruments_spot_group_id.json");
+        let mut initial: OKXInstrument = serde_json::from_value(spot["data"][0].clone()).unwrap();
+        initial.tick_sz = "0.5".to_string();
+        initial.trade_quote_ccy_list = vec![Ustr::from("USD")];
+        let ts_init = UnixNanos::from(1);
+        let metadata = InstrumentMetadata::new(&initial, ts_init);
+        // Seed definitions without duplicating metadata so the HTTP lookups read the side caches
+        initial.inst_id_code = None;
+        initial.trade_quote_ccy_list.clear();
+        let mut cached = parse_instrument_any(&initial, None, None, ts_init)
+            .unwrap()
+            .unwrap();
+
+        if preloaded {
+            apply_instrument_response(
+                std::slice::from_mut(&mut cached),
+                metadata,
+                &client.instruments_by_symbol,
+                &client.http_client,
+                client.ws_public.as_ref(),
+                client.ws_business.as_ref(),
+                &client.data_sender,
+            );
+            assert!(matches!(
+                receiver.try_recv(),
+                Ok(DataEvent::Data(Data::Instrument(instrument))) if instrument.id() == id
+            ));
+        }
+
+        let request_id = UUID4::new();
+        let start = bounded.then(|| "2026-12-26T22:00:00Z".parse().unwrap());
+
+        let request = RequestInstrument::new(
+            id,
+            start,
+            None,
+            Some(*OKX_CLIENT_ID),
+            request_id,
+            UnixNanos::default(),
+            None,
+        );
+
+        client.request_instrument(request).unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+            .await
+            .unwrap();
+        client.disconnect().await.unwrap();
+
+        let Some(DataEvent::RequestFailed(failure)) = event else {
+            panic!("expected instrument request failure, was {event:?}");
+        };
+
+        let queries = state.instrument_queries.lock().await;
+        assert_instrument_family_queries(&queries, OKXInstrumentType::Spot, None, symbol.as_str());
+        assert_eq!(failure.request_id, request_id);
+        assert!(failure.response.is_none());
+        assert!(
+            failure
+                .reason
+                .contains("expected instrument type Spot for BTC-USDT.OKX, received Margin"),
+            "{}",
+            failure.reason
+        );
+        assert_eq!(
+            receiver.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty,
+        );
+        assert_instrument_request_caches(&client, id, preloaded.then_some(&cached));
+        assert_eq!(
+            client.http_client.inst_id_code(&symbol),
+            preloaded.then_some(1_000_000_000)
+        );
+        assert_eq!(
+            client.http_client.trade_quote_ccy_list(&symbol),
+            preloaded.then(|| vec![Ustr::from("USD")])
+        );
+    }
+
+    #[tokio::test]
+    async fn http_instrument_request_infers_spot_for_margin_row() {
+        let state = margin_refresh_state();
+        let addr = start_refresh_server(state.clone()).await;
+        let http = refresh_http_client(addr);
+        let id = InstrumentId::from("BTC-USDT.OKX");
+        let symbol = id.symbol.inner();
+
+        let returned = http.request_instrument(id).await.unwrap();
+        let cached = http.get_instrument(&symbol).unwrap();
+
+        let queries = state.instrument_queries.lock().await;
+        assert_instrument_family_queries(&queries, OKXInstrumentType::Spot, None, symbol.as_str());
+        assert_eq!(returned.id(), id);
+        assert_eq!(returned.price_increment(), Price::from("0.1"));
+        assert_eq!(returned.size_increment(), Quantity::from("0.00000001"));
+        assert!(cached.same_definition(&returned));
+        assert_eq!(cached.ts_init(), returned.ts_init());
+        assert_eq!(http.inst_id_code(&symbol), Some(3));
+        assert_eq!(
+            http.trade_quote_ccy_list(&symbol),
+            Some(vec![Ustr::from("USDT")])
+        );
     }
 
     #[rstest]

@@ -115,10 +115,12 @@ is unknown.
 `OKXDataClientConfig.instrument_types` determines the `instType` for single-instrument REST requests
 and individual definition and status subscriptions on the public `instruments` channel.
 
-- **Margin only** (`instrument_types=[OKXInstrumentType.MARGIN]`) selects `MARGIN`. If the REST row
-  for the requested ID reports a different `instType`, the request fails without updating the caches.
+- **Margin only** (`instrument_types=[OKXInstrumentType.MARGIN]`) selects `MARGIN`.
 - **All other configurations** select `SPOT`, including the default and mixed-product selections.
-  If the configuration excludes `SPOT`, the request fails without updating the caches.
+
+For either selection, the REST row for the requested symbol must report the selected `instType`.
+If the types differ or the configuration excludes the selected product, the data client emits one
+`DataRequestFailed` with the original request ID. It preserves cached definitions and metadata and publishes no definition.
 
 For a single-instrument request, the data client adds the `.OKX` suffix to the returned instrument or spread
 ID and checks it against the requested ID. For an event contract with non-empty `instrument_families`, the

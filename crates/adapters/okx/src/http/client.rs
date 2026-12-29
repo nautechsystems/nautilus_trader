@@ -2888,10 +2888,8 @@ impl OKXHttpClient {
         &self,
         instrument_id: InstrumentId,
     ) -> anyhow::Result<InstrumentAny> {
-        let instrument_type = okx_instrument_type_from_symbol(instrument_id.symbol.as_str());
-
         let instrument = self
-            .fetch_instrument(instrument_id, instrument_type, None, |_, row| {
+            .fetch_instrument(instrument_id, None, None, |_, row| {
                 self.cache_instrument_metadata(row);
             })
             .await?;
@@ -2928,7 +2926,7 @@ impl OKXHttpClient {
     pub(crate) async fn fetch_instrument(
         &self,
         instrument_id: InstrumentId,
-        instrument_type: OKXInstrumentType,
+        requested_type: Option<OKXInstrumentType>,
         instrument_families: Option<&[String]>,
         on_metadata: impl FnOnce(UnixNanos, &OKXInstrument),
     ) -> anyhow::Result<InstrumentAny> {
@@ -2937,6 +2935,8 @@ impl OKXHttpClient {
             return self.request_spread_instrument(instrument_id).await;
         }
 
+        let instrument_type =
+            requested_type.unwrap_or_else(|| okx_instrument_type_from_symbol(symbol));
         let ts_init = self.generate_ts_init();
 
         let raw_inst = if instrument_type == OKXInstrumentType::Events {
@@ -2968,7 +2968,11 @@ impl OKXHttpClient {
                 .ok_or_else(|| unmatched_instrument_error(instrument_id, first_symbol))?
         };
 
-        if instrument_type == OKXInstrumentType::Margin && raw_inst.inst_type != instrument_type {
+        if matches!(
+            requested_type,
+            Some(OKXInstrumentType::Spot | OKXInstrumentType::Margin)
+        ) && raw_inst.inst_type != instrument_type
+        {
             return Err(OKXInstrumentDefinitionError::new(
                 symbol,
                 anyhow::anyhow!(
