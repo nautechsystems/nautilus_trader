@@ -812,29 +812,28 @@ pub(super) fn should_project_fill(
 }
 
 /// Sorts reconciliation events by event time while keeping each venue order's lifecycle events
-/// ahead of the fills generated after them.
+/// ahead of later events generated for that same venue order.
 ///
 /// Fills sort by their own event time. A report's acceptance time can postdate its own
-/// fills when the venue reports a last update time or the adapter uses the reconciliation time,
-/// so any other event sorts no later than the earliest fill that follows it for the same client
-/// and venue order. Events of other venue orders, including a replaced order that shares the
-/// client order ID, keep their own times.
+/// trigger, fills, or terminal completion time when the venue reports a last update time or
+/// the adapter uses the reconciliation time, so any non-fill event sorts no later than the
+/// earliest event that follows it for the same client and venue order. Events of other venue
+/// orders, including a replaced order that shares the client order ID, keep their own times.
 pub(super) fn sort_reconciliation_events(events: &mut Vec<OrderEventAny>) {
-    let mut earliest_later_fill: IndexMap<(ClientOrderId, Option<VenueOrderId>), UnixNanos> =
+    let mut earliest_later: IndexMap<(ClientOrderId, Option<VenueOrderId>), UnixNanos> =
         IndexMap::new();
     let mut keys = vec![UnixNanos::default(); events.len()];
 
     for (index, event) in events.iter().enumerate().rev() {
         let venue_order = (event.client_order_id(), event.venue_order_id());
         let ts_event = event.ts_event();
+        let earliest = earliest_later.entry(venue_order).or_insert(ts_event);
+        *earliest = (*earliest).min(ts_event);
+
         keys[index] = if matches!(event, OrderEventAny::Filled(_)) {
-            let earliest = earliest_later_fill.entry(venue_order).or_insert(ts_event);
-            *earliest = (*earliest).min(ts_event);
             ts_event
         } else {
-            earliest_later_fill
-                .get(&venue_order)
-                .map_or(ts_event, |fill_ts| ts_event.min(*fill_ts))
+            *earliest
         };
     }
 
@@ -1189,6 +1188,7 @@ pub(super) mod tests {
     use nautilus_model::{
         accounts::AccountAny,
         enums::{OmsType, PositionSide},
+        events::OrderTriggered,
         identifiers::Venue,
         instruments::stubs::crypto_perpetual_ethusdt,
         orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
@@ -2524,6 +2524,45 @@ pub(super) mod tests {
         );
     }
 
+    #[rstest]
+    fn test_sort_reconciliation_events_accepts_before_earlier_triggered() {
+        let order = market_order("O-STOP", OrderSide::Buy);
+        let mut events = vec![
+            accepted_at(&order, "V-STOP", 1_000),
+            triggered_at(&order, "V-STOP", 500),
+            canceled_at(&order, "V-STOP", 1_000),
+        ];
+
+        sort_reconciliation_events(&mut events);
+
+        assert_eq!(
+            event_sequence(&events),
+            vec![
+                "O-STOP V-STOP accepted",
+                "O-STOP V-STOP triggered",
+                "O-STOP V-STOP canceled",
+            ]
+        );
+        assert_eq!(events[1].ts_event(), UnixNanos::from(500));
+    }
+
+    #[rstest]
+    fn test_sort_reconciliation_events_accepts_before_earlier_terminal() {
+        let order = market_order("O-TERM", OrderSide::Buy);
+        let mut events = vec![
+            accepted_at(&order, "V-TERM", 1_000),
+            canceled_at(&order, "V-TERM", 500),
+        ];
+
+        sort_reconciliation_events(&mut events);
+
+        assert_eq!(
+            event_sequence(&events),
+            vec!["O-TERM V-TERM accepted", "O-TERM V-TERM canceled"]
+        );
+        assert_eq!(events[1].ts_event(), UnixNanos::from(500));
+    }
+
     fn market_order(client_order_id: &str, side: OrderSide) -> OrderAny {
         OrderTestBuilder::new(OrderType::Market)
             .instrument_id(crypto_perpetual_ethusdt().id())
@@ -2569,6 +2608,21 @@ pub(super) mod tests {
         event
     }
 
+    fn triggered_at(order: &OrderAny, venue_order_id: &str, ts: u64) -> OrderEventAny {
+        OrderEventAny::Triggered(OrderTriggered::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            UUID4::new(),
+            UnixNanos::from(ts),
+            UnixNanos::from(ts),
+            true,
+            Some(VenueOrderId::from(venue_order_id)),
+            Some(AccountId::from("SIM-001")),
+        ))
+    }
+
     fn canceled_at(order: &OrderAny, venue_order_id: &str, ts: u64) -> OrderEventAny {
         let mut event = TestOrderEventStubs::canceled(
             order,
@@ -2589,6 +2643,7 @@ pub(super) mod tests {
             .map(|event| {
                 let kind = match event {
                     OrderEventAny::Accepted(_) => "accepted",
+                    OrderEventAny::Triggered(_) => "triggered",
                     OrderEventAny::Filled(_) => "filled",
                     OrderEventAny::Canceled(_) => "canceled",
                     _ => "other",

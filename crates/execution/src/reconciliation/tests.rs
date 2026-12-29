@@ -1871,7 +1871,7 @@ fn test_is_within_single_unit_tolerance_high_precision() {
 }
 
 #[rstest]
-fn test_create_reconciliation_accepted_no_account_id() {
+fn test_create_reconciliation_accepted_uses_report_account_id_when_missing() {
     let instrument = InstrumentAny::CurrencyPair(audusd_sim());
     let client_order_id = ClientOrderId::from("O-001");
     let venue_order_id = VenueOrderId::from("V-001");
@@ -1892,9 +1892,15 @@ fn test_create_reconciliation_accepted_no_account_id() {
         Quantity::from(0),
     );
 
-    let result = create_reconciliation_accepted(&order, &report, UnixNanos::from(1_000));
+    let event = create_reconciliation_accepted(&order, &report, UnixNanos::from(1_000));
 
-    assert!(result.is_none());
+    let OrderEventAny::Accepted(accepted) = event else {
+        panic!("Expected OrderAccepted, was {event:?}");
+    };
+
+    assert_eq!(accepted.account_id, report.account_id);
+    assert_eq!(accepted.venue_order_id, venue_order_id);
+    assert!(accepted.reconciliation);
 }
 
 #[rstest]

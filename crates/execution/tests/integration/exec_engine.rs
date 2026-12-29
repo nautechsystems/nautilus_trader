@@ -28154,6 +28154,65 @@ fn test_reconciliation_requires_authoritative_fills(
 }
 
 #[rstest]
+fn test_reconciliation_initialized_order_requires_authoritative_fills(
+    mut execution_engine: ExecutionEngine,
+) {
+    let client_id = ClientId::from("SYN");
+    let account_id = AccountId::from("SYN-001");
+    execution_engine
+        .register_client(Box::new(LifecycleExecutionClient {
+            client_id,
+            error_message: None,
+            calls: Rc::new(RefCell::new(Vec::new())),
+            connected: true,
+            requires_authoritative_fills: true,
+        }))
+        .unwrap();
+
+    let mut instrument = audusd_sim();
+    instrument.id = InstrumentId::from("AUD/USD.SYN");
+    execution_engine
+        .cache()
+        .borrow_mut()
+        .add_instrument(instrument.clone().into())
+        .unwrap();
+
+    let client_order_id = ClientOrderId::from("O-INIT-AUTH-FILLS");
+    let venue_order_id = VenueOrderId::from("V-INIT-AUTH-FILLS");
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .client_order_id(client_order_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(100_000))
+        .price(Price::from("1.00000"))
+        .build();
+    execution_engine
+        .cache()
+        .borrow_mut()
+        .add_order(order, None, Some(client_id), false)
+        .unwrap();
+
+    let mut report = create_order_status_report(
+        Some(client_order_id),
+        venue_order_id,
+        instrument.id(),
+        OrderStatus::Filled,
+        Quantity::from(100_000),
+        Quantity::from(100_000),
+    );
+    report.account_id = account_id;
+
+    execution_engine.reconcile_order_status_report(&report);
+
+    let cache = execution_engine.cache().borrow();
+    let order = cache.order(&client_order_id).unwrap();
+    assert_eq!(order.status(), OrderStatus::Accepted);
+    assert_eq!(order.account_id(), Some(account_id));
+    assert_eq!(order.venue_order_id(), Some(venue_order_id));
+    assert_eq!(order.filled_qty(), Quantity::from(0));
+}
+
+#[rstest]
 fn test_authoritative_external_partial_status_keeps_order_quantity(
     mut execution_engine: ExecutionEngine,
     #[values(false, true)] instrument_available: bool,

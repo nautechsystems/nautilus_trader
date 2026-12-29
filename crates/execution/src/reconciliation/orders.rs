@@ -321,14 +321,7 @@ fn prepare_reconciliation_order(
     let mut events: Vec<OrderEventAny> = Vec::new();
 
     if should_accept_before_reconciliation(&working, report) {
-        let Some(accepted) = create_reconciliation_accepted(&working, report, ts_now) else {
-            log::warn!(
-                "Cannot create reconciliation acceptance for {}: missing account_id",
-                order.client_order_id(),
-            );
-            return (working, events);
-        };
-
+        let accepted = create_reconciliation_accepted(&working, report, ts_now);
         if let Err(e) = working.apply(accepted.clone()) {
             log::warn!(
                 "Failed to pre-apply reconciliation acceptance for {}: {e}",
@@ -357,7 +350,36 @@ fn prepare_reconciliation_order(
         }
     }
 
+    if let Some(triggered) = create_reconciliation_pre_trigger(&working, report, ts_now)
+        && working.apply(triggered.clone()).is_ok()
+    {
+        events.push(triggered);
+    }
+
     (working, events)
+}
+
+fn create_reconciliation_pre_trigger(
+    order: &OrderAny,
+    report: &OrderStatusReport,
+    ts_now: UnixNanos,
+) -> Option<OrderEventAny> {
+    if order.status() == OrderStatus::Accepted
+        && matches!(
+            report.order_status,
+            OrderStatus::PartiallyFilled
+                | OrderStatus::Filled
+                | OrderStatus::Canceled
+                | OrderStatus::Expired
+        )
+        && report.ts_triggered.is_some()
+        && order.is_triggered() != Some(true)
+        && TRIGGERABLE_ORDER_TYPES.contains(&order.order_type())
+    {
+        Some(create_reconciliation_triggered(order, report, ts_now))
+    } else {
+        None
+    }
 }
 
 /// Reconciles an order with a venue status report, generating appropriate events.
@@ -404,6 +426,22 @@ pub fn reconcile_order_report_with_commission(
         return None;
     }
 
+    if matches!(
+        report.order_status,
+        OrderStatus::Initialized
+            | OrderStatus::Submitted
+            | OrderStatus::Denied
+            | OrderStatus::Emulated
+            | OrderStatus::Released
+    ) {
+        log::warn!(
+            "Unexpected order status in venue report for {}: {:?}",
+            order.client_order_id(),
+            report.order_status
+        );
+        return None;
+    }
+
     if is_unchanged_accepted_report_during_pending_command(order, report) {
         log::debug!(
             "Order {} remains inflight while venue reports an unchanged accepted snapshot",
@@ -442,9 +480,13 @@ pub fn reconcile_order_report_with_commission(
 
     match report.order_status {
         OrderStatus::Accepted => reconcile_accepted_report(order, report, ts_now),
-        OrderStatus::Rejected => {
-            create_reconciliation_rejected(order, report.cancel_reason.as_deref(), ts_now)
-        }
+        OrderStatus::Rejected => Some(create_rejected(
+            order,
+            order.account_id().unwrap_or(report.account_id),
+            report.cancel_reason.as_deref(),
+            ts_now,
+            ts_now,
+        )),
         OrderStatus::Triggered
             if order.status() == OrderStatus::PendingCancel
                 && order.is_triggered() == Some(true) =>
@@ -478,21 +520,13 @@ pub fn reconcile_order_report_with_commission(
             create_reconciliation_terminal_fill_void(order, report, instrument, ts_now)
         }
 
-        OrderStatus::PendingUpdate | OrderStatus::PendingCancel => None,
-
-        // Internal states - should not appear in venue reports
-        OrderStatus::Initialized
+        OrderStatus::PendingUpdate
+        | OrderStatus::PendingCancel
+        | OrderStatus::Initialized
         | OrderStatus::Submitted
         | OrderStatus::Denied
         | OrderStatus::Emulated
-        | OrderStatus::Released => {
-            log::warn!(
-                "Unexpected order status in venue report for {}: {:?}",
-                order.client_order_id(),
-                report.order_status
-            );
-            None
-        }
+        | OrderStatus::Released => None,
     }
 }
 
@@ -523,7 +557,7 @@ fn reconcile_accepted_report(
         return Some(create_reconciliation_updated(order, report, ts_now));
     }
 
-    create_reconciliation_accepted(order, report, ts_now)
+    Some(create_reconciliation_accepted(order, report, ts_now))
 }
 
 fn is_unchanged_accepted_report_during_pending_command(
@@ -1119,10 +1153,10 @@ pub(super) fn create_reconciliation_accepted(
     order: &OrderAny,
     report: &OrderStatusReport,
     ts_now: UnixNanos,
-) -> Option<OrderEventAny> {
-    let account_id = order.account_id()?;
+) -> OrderEventAny {
+    let account_id = order.account_id().unwrap_or(report.account_id);
 
-    Some(OrderEventAny::Accepted(OrderAccepted::new(
+    OrderEventAny::Accepted(OrderAccepted::new(
         order.trader_id(),
         order.strategy_id(),
         order.instrument_id(),
@@ -1133,7 +1167,7 @@ pub(super) fn create_reconciliation_accepted(
         report.ts_accepted,
         ts_now,
         true, // reconciliation
-    )))
+    ))
 }
 
 /// Creates an `OrderRejected` event for reconciliation.
@@ -1207,8 +1241,8 @@ pub fn create_reconciliation_triggered(
         report.ts_triggered.unwrap_or(ts_now),
         ts_now,
         true, // reconciliation
-        order.venue_order_id(),
-        order.account_id(),
+        order.venue_order_id().or(Some(report.venue_order_id)),
+        order.account_id().or(Some(report.account_id)),
     ))
 }
 
@@ -1900,7 +1934,28 @@ fn pending_terminal_quantity_update(order: &OrderAny, report: &OrderStatusReport
 }
 
 fn should_accept_before_reconciliation(order: &OrderAny, report: &OrderStatusReport) -> bool {
-    order.status() == OrderStatus::Submitted && report.order_status != OrderStatus::Rejected
+    match order.status() {
+        OrderStatus::Initialized => report_confirms_venue_acceptance(report.order_status),
+        OrderStatus::Submitted => report.order_status != OrderStatus::Rejected,
+        _ => false,
+    }
+}
+
+/// Returns whether a venue order report status confirms the venue accepted the order.
+#[must_use]
+pub fn report_confirms_venue_acceptance(status: OrderStatus) -> bool {
+    matches!(
+        status,
+        OrderStatus::Accepted
+            | OrderStatus::Triggered
+            | OrderStatus::PendingUpdate
+            | OrderStatus::PendingCancel
+            | OrderStatus::PartiallyFilled
+            | OrderStatus::Filled
+            | OrderStatus::Canceled
+            | OrderStatus::Expired
+            | OrderStatus::Voided
+    )
 }
 
 /// Handles fill quantity mismatch between cached order and venue report.

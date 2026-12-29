@@ -272,7 +272,10 @@ impl<'a> ReportReconciler<'a> {
         let ts_now = self.engine.clock.borrow().timestamp_ns();
 
         if requires_authoritative_fills && report.filled_qty > order.filled_qty() {
-            if order.status() == OrderStatus::Submitted || Self::is_quantity_increase(order, report)
+            if matches!(
+                order.status(),
+                OrderStatus::Initialized | OrderStatus::Submitted
+            ) || Self::is_quantity_increase(order, report)
             {
                 self.apply_pre_fill_events(order, report, ts_now);
             }

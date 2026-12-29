@@ -1349,7 +1349,7 @@ fn test_create_reconciliation_rejected_no_account_id() {
 }
 
 #[rstest]
-fn test_reconcile_order_report_accepted_no_account_id_returns_none() {
+fn test_reconcile_order_report_accepted_uses_report_account_id_when_missing() {
     let instrument = InstrumentAny::CurrencyPair(audusd_sim());
     let client_order_id = ClientOrderId::from("O-001");
     let venue_order_id = VenueOrderId::from("V-001");
@@ -1372,7 +1372,293 @@ fn test_reconcile_order_report_accepted_no_account_id_returns_none() {
 
     let result = reconcile_order_report(&order, &report, Some(&instrument), UnixNanos::from(1_000));
 
-    assert!(result.is_none());
+    let Some(OrderEventAny::Accepted(accepted)) = result else {
+        panic!("Expected OrderAccepted, was {result:?}");
+    };
+
+    assert_eq!(accepted.account_id, report.account_id);
+    assert_eq!(accepted.venue_order_id, venue_order_id);
+    assert!(accepted.reconciliation);
+}
+
+#[rstest]
+fn test_create_reconciliation_triggered_uses_report_ids_when_missing() {
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+    let client_order_id = ClientOrderId::from("O-TRIG-001");
+    let venue_order_id = VenueOrderId::from("V-TRIG-001");
+    let order = OrderTestBuilder::new(OrderType::StopLimit)
+        .instrument_id(instrument.id())
+        .client_order_id(client_order_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(100))
+        .price(Price::from("1.00000"))
+        .trigger_price(Price::from("0.99900"))
+        .build();
+    let report = create_test_order_report(
+        client_order_id,
+        venue_order_id,
+        instrument.id(),
+        OrderType::StopLimit,
+        OrderStatus::Triggered,
+        Quantity::from(100),
+        Quantity::from(0),
+    );
+
+    let event = create_reconciliation_triggered(&order, &report, UnixNanos::from(1_000));
+
+    let OrderEventAny::Triggered(triggered) = event else {
+        panic!("Expected OrderTriggered, was {event:?}");
+    };
+
+    assert_eq!(triggered.venue_order_id, Some(venue_order_id));
+    assert_eq!(triggered.account_id, Some(report.account_id));
+    assert!(triggered.reconciliation);
+}
+
+#[rstest]
+#[case::accepted(OrderType::Limit, OrderStatus::Accepted, "0", OrderStatus::Accepted)]
+#[case::triggered(
+    OrderType::StopLimit,
+    OrderStatus::Triggered,
+    "0",
+    OrderStatus::Triggered
+)]
+#[case::partially_filled(
+    OrderType::Limit,
+    OrderStatus::PartiallyFilled,
+    "40",
+    OrderStatus::PartiallyFilled
+)]
+#[case::filled(OrderType::Limit, OrderStatus::Filled, "100", OrderStatus::Filled)]
+#[case::canceled(OrderType::Limit, OrderStatus::Canceled, "0", OrderStatus::Canceled)]
+#[case::expired(OrderType::Limit, OrderStatus::Expired, "0", OrderStatus::Expired)]
+#[case::voided(OrderType::Limit, OrderStatus::Voided, "0", OrderStatus::Voided)]
+#[case::rejected(OrderType::Limit, OrderStatus::Rejected, "0", OrderStatus::Rejected)]
+fn test_generate_reconciliation_order_events_recovers_initialized_order(
+    #[case] order_type: OrderType,
+    #[case] report_status: OrderStatus,
+    #[case] filled_qty: &str,
+    #[case] expected_status: OrderStatus,
+) {
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+    let client_order_id = ClientOrderId::from("O-INIT-REC");
+    let venue_order_id = VenueOrderId::from("V-INIT-REC");
+    let mut builder = OrderTestBuilder::new(order_type);
+    builder
+        .instrument_id(instrument.id())
+        .client_order_id(client_order_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(100))
+        .price(Price::from("1.00000"));
+
+    if order_type == OrderType::StopLimit {
+        builder.trigger_price(Price::from("0.99900"));
+    }
+
+    let mut order = builder.build();
+    let mut report = create_test_order_report(
+        client_order_id,
+        venue_order_id,
+        instrument.id(),
+        order_type,
+        report_status,
+        Quantity::from(100),
+        Quantity::from(filled_qty),
+    );
+    report.price = order.price();
+    report.trigger_price = order.trigger_price();
+
+    if filled_qty != "0" {
+        report.avg_px = Some(dec!(1.00000));
+    }
+
+    let events = generate_reconciliation_order_events(
+        &order,
+        &report,
+        Some(&instrument),
+        UnixNanos::from(2_000),
+    );
+
+    assert!(!events.is_empty());
+
+    for event in events {
+        order.apply(event).unwrap();
+    }
+
+    assert_eq!(order.status(), expected_status);
+    assert_eq!(order.filled_qty(), Quantity::from(filled_qty));
+
+    if report_status != OrderStatus::Rejected {
+        assert_eq!(order.account_id(), Some(report.account_id));
+        assert_eq!(order.venue_order_id(), Some(venue_order_id));
+    }
+}
+
+#[rstest]
+#[case::initialized(OrderStatus::Initialized)]
+#[case::submitted(OrderStatus::Submitted)]
+fn test_generate_reconciliation_order_events_ignores_pre_acceptance_statuses_for_initialized_order(
+    #[case] report_status: OrderStatus,
+) {
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+    let client_order_id = ClientOrderId::from("O-INIT-PRE");
+    let venue_order_id = VenueOrderId::from("V-INIT-PRE");
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .client_order_id(client_order_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(100))
+        .price(Price::from("1.00000"))
+        .build();
+    let mut report = create_test_order_report(
+        client_order_id,
+        venue_order_id,
+        instrument.id(),
+        OrderType::Limit,
+        report_status,
+        Quantity::from(200),
+        Quantity::from(0),
+    );
+    report.price = Some(Price::from("1.05000"));
+
+    let events = generate_reconciliation_order_events(
+        &order,
+        &report,
+        Some(&instrument),
+        UnixNanos::from(2_000),
+    );
+
+    assert!(events.is_empty(), "expected no events, was {events:?}");
+}
+
+#[rstest]
+#[case::canceled(OrderStatus::Canceled, "0")]
+#[case::expired(OrderStatus::Expired, "0")]
+#[case::partially_filled(OrderStatus::PartiallyFilled, "40")]
+#[case::filled(OrderStatus::Filled, "100")]
+fn test_generate_reconciliation_order_events_preserves_trigger_history_for_initialized_stop_limit(
+    #[case] report_status: OrderStatus,
+    #[case] filled_qty: &str,
+) {
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+    let client_order_id = ClientOrderId::from("O-INIT-STOP-HIST");
+    let venue_order_id = VenueOrderId::from("V-INIT-STOP-HIST");
+    let mut order = OrderTestBuilder::new(OrderType::StopLimit)
+        .instrument_id(instrument.id())
+        .client_order_id(client_order_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(100))
+        .price(Price::from("1.00000"))
+        .trigger_price(Price::from("0.99900"))
+        .build();
+    let mut report = create_test_order_report(
+        client_order_id,
+        venue_order_id,
+        instrument.id(),
+        OrderType::StopLimit,
+        report_status,
+        Quantity::from(100),
+        Quantity::from(filled_qty),
+    );
+    report.price = order.price();
+    report.trigger_price = order.trigger_price();
+    report.ts_triggered = Some(UnixNanos::from(1_500));
+
+    if filled_qty != "0" {
+        report.avg_px = Some(dec!(1.00000));
+    }
+
+    let events = generate_reconciliation_order_events(
+        &order,
+        &report,
+        Some(&instrument),
+        UnixNanos::from(2_000),
+    );
+
+    assert_eq!(
+        events.len(),
+        3,
+        "expected Accepted, Triggered, final; was {events:?}"
+    );
+    assert!(matches!(events[0], OrderEventAny::Accepted(_)));
+    assert!(matches!(events[1], OrderEventAny::Triggered(_)));
+    assert_eq!(events[1].ts_event(), UnixNanos::from(1_500));
+
+    for event in events {
+        order.apply(event).unwrap();
+    }
+
+    assert_eq!(order.status(), report_status);
+    assert_eq!(order.is_triggered(), Some(true));
+    assert_eq!(order.account_id(), Some(report.account_id));
+    assert_eq!(order.venue_order_id(), Some(venue_order_id));
+    assert_eq!(order.filled_qty(), Quantity::from(filled_qty));
+}
+
+#[rstest]
+fn test_generate_reconciliation_order_events_preserves_pending_update_when_report_has_ts_triggered()
+{
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+    let client_order_id = ClientOrderId::from("O-STOP-PEND-UPD");
+    let venue_order_id = VenueOrderId::from("V-STOP-PEND-UPD");
+    let account_id = AccountId::from("SIM-001");
+    let mut order = OrderTestBuilder::new(OrderType::StopLimit)
+        .instrument_id(instrument.id())
+        .client_order_id(client_order_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(100))
+        .price(Price::from("1.00000"))
+        .trigger_price(Price::from("0.99900"))
+        .build();
+
+    submit_accept(&mut order, account_id, venue_order_id);
+    apply_fill(
+        &mut order,
+        &instrument,
+        TradeId::from("T-STOP-1"),
+        Quantity::from(40),
+        Price::from("1.00000"),
+    );
+    let pending_update = OrderEventAny::PendingUpdate(OrderPendingUpdate::new(
+        order.trader_id(),
+        order.strategy_id(),
+        instrument.id(),
+        client_order_id,
+        Some(account_id),
+        UUID4::new(),
+        UnixNanos::from(1_800),
+        UnixNanos::from(1_800),
+        false,
+        Some(venue_order_id),
+        None,
+    ));
+    order.apply(pending_update).unwrap();
+    assert_eq!(order.status(), OrderStatus::PendingUpdate);
+    assert!(order.has_pending_update_command());
+
+    let mut report = create_test_order_report(
+        client_order_id,
+        venue_order_id,
+        instrument.id(),
+        OrderType::StopLimit,
+        OrderStatus::PartiallyFilled,
+        Quantity::from(100),
+        Quantity::from(40),
+    );
+    report.price = Some(Price::from("1.00000"));
+    report.trigger_price = Some(Price::from("0.99900"));
+    report.ts_triggered = Some(UnixNanos::from(1_000));
+
+    let events = generate_reconciliation_order_events(
+        &order,
+        &report,
+        Some(&instrument),
+        UnixNanos::from(2_000),
+    );
+
+    assert!(events.is_empty(), "expected no events, was {events:?}");
+    assert_eq!(order.status(), OrderStatus::PendingUpdate);
+    assert!(order.has_pending_update_command());
 }
 
 #[rstest]
