@@ -23,6 +23,7 @@ use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use async_trait::async_trait;
 use nautilus_common::{
+    cache::fifo::FifoCacheMap,
     clients::ExecutionClient,
     config::{ConfigError, check_range},
     factories::OrderEventFactory,
@@ -1807,8 +1808,15 @@ impl UserOrderRecovery {
     }
 
     async fn handle_update(&self, carrier: UserOrderUpdate) {
-        let needs_fills =
-            carrier.report.filled_qty.is_positive() || carrier.update.status.is_terminal();
+        let terminal = carrier.update.status.is_terminal();
+        if terminal
+            && !carrier.update.cumulative_quantity.is_empty()
+            && self.handle_replay(&carrier.report).await
+        {
+            return;
+        }
+
+        let needs_fills = carrier.report.filled_qty.is_positive() || terminal;
         let is_snapshot = carrier.is_snapshot;
         let own_context = self
             .order_contexts
@@ -1855,10 +1863,78 @@ impl UserOrderRecovery {
         }
     }
 
+    async fn handle_replay(&self, report: &OrderStatusReport) -> bool {
+        let retry = {
+            let Ok(published) = self.published.try_lock() else {
+                return false;
+            };
+
+            let id = &report.venue_order_id;
+
+            let Some(prior) = published.get(id) else {
+                return false;
+            };
+
+            // Discovery cannot guarantee coverage of late trades before the first connection
+            if prior.ts_accepted < self.start
+                || prior.ts_accepted == prior.ts_init
+                || prior.order_status != report.order_status
+                || prior.filled_qty != report.filled_qty
+                || prior.avg_px != report.avg_px
+            {
+                return false;
+            }
+
+            let pending = self.pending.lock();
+            if pending.contains_key(id) {
+                return false;
+            }
+
+            let observed = self.observed.lock();
+            let lifecycle = self.lifecycle.lock();
+
+            let Some(applied) = lifecycle.applied_trades(id, prior.filled_qty) else {
+                return false;
+            };
+
+            if lifecycle
+                .recovered_trades
+                .get(id)
+                .is_none_or(|ids| !ids.is_subset(&applied))
+                || observed.get(id).is_some_and(|ids| !ids.is_subset(&applied))
+            {
+                return false;
+            }
+
+            !pending.is_empty() || !observed.is_empty() || lifecycle.ts_discovery_failed.is_some()
+        };
+
+        if retry {
+            self.retry().await;
+        }
+
+        true
+    }
+
     async fn retry(&self) {
+        let clock = get_atomic_clock_realtime();
+        let started = clock.get_time_ns();
+
         let skipped = match self.discover().await {
-            Ok(skipped) => skipped,
+            Ok(skipped) => {
+                // An older query scan cannot clear a newer poll failure, or vice versa
+                self.lifecycle
+                    .lock()
+                    .ts_discovery_failed
+                    .take_if(|ts| *ts < started);
+                skipped
+            }
             Err(e) => {
+                {
+                    let mut lifecycle = self.lifecycle.lock();
+                    lifecycle.ts_discovery_failed = Some(clock.get_time_ns());
+                }
+
                 log::warn!("Coinbase fill recovery scan remains pending: {e}");
                 return;
             }
@@ -2033,7 +2109,7 @@ impl UserOrderRecovery {
             "recovery target changed while reading REST"
         );
 
-        let trades: AHashMap<_, AHashSet<_>> = reports
+        let mut trades: AHashMap<_, AHashSet<_>> = reports
             .iter()
             .map(|(report, fills)| {
                 (
@@ -2071,7 +2147,12 @@ impl UserOrderRecovery {
                 self.external_order_contexts
                     .lock()
                     .remove(venue_order_id.as_str());
-                self.lifecycle.lock().closed.insert(venue_order_id);
+                let ids = trades
+                    .remove(&venue_order_id)
+                    .expect("trade set for each report");
+                let mut lifecycle = self.lifecycle.lock();
+                lifecycle.closed.insert(venue_order_id);
+                lifecycle.recovered_trades.insert(venue_order_id, ids);
             }
 
             published.insert(venue_order_id, report);
@@ -2133,6 +2214,8 @@ struct RecoveryLifecycle {
     pending: AHashMap<VenueOrderId, OrderStatusReport>,
     accepted: AHashSet<VenueOrderId>,
     closed: AHashSet<VenueOrderId>,
+    recovered_trades: FifoCacheMap<VenueOrderId, AHashSet<TradeId>, 10_000>,
+    ts_discovery_failed: Option<UnixNanos>,
 }
 
 impl RecoveryLifecycle {
@@ -2144,6 +2227,8 @@ impl RecoveryLifecycle {
             pending: AHashMap::new(),
             accepted: AHashSet::new(),
             closed: AHashSet::new(),
+            recovered_trades: FifoCacheMap::new(),
+            ts_discovery_failed: None,
         }
     }
 
@@ -3974,6 +4059,22 @@ mod tests {
 
             (order.expect("final order report emitted"), fills)
         }
+
+        fn assert_recovered_trades(&mut self) {
+            let trades: Vec<_> = self
+                .reports()
+                .into_iter()
+                .filter_map(|report| match report {
+                    ExecutionReport::Fill(fill) => Some(fill.trade_id),
+                    _ => None,
+                })
+                .collect();
+
+            assert_eq!(
+                trades,
+                [TradeId::from("trade-alpha"), TradeId::from("trade-beta")]
+            );
+        }
     }
 
     impl RecoveryResponses {
@@ -5191,7 +5292,9 @@ mod tests {
             (order, fill)
         };
 
-        for index in 2..=5 {
+        let mut replays = Vec::new();
+
+        for index in 2..=6 {
             let order_id = format!("venue-{index}");
             let client_order_id = format!("client-{index}");
             let trade_id = format!("trade-{index}");
@@ -5212,7 +5315,9 @@ mod tests {
             let mut update = make_user_order_update("1.0", "0", "112.00", "0.10", CbStatus::Filled);
             update.order_id = order_id.clone();
             update.client_order_id = client_order_id.clone();
-            spec.recovery.handle_update(make_carrier(update)).await;
+            let carrier = make_carrier(update);
+            replays.push(carrier.clone());
+            spec.recovery.handle_update(carrier).await;
             spec.apply(&node);
             let update_requests = std::mem::take(&mut spec.state.lock().requests);
 
@@ -5232,6 +5337,255 @@ mod tests {
             assert_eq!(poll_requests, [DISCOVERY, ORDERS]);
             assert!(spec.rx.try_recv().is_err());
         }
+
+        let gate = Arc::new(ReadGate::default());
+
+        {
+            let mut state = spec.state.lock();
+            state.order["order"]["status"] = "CANCELLED".into();
+            state.order["order"]["average_filled_price"] = "0".into();
+            state.discovery_gate = Some(Arc::clone(&gate));
+        }
+
+        let update = make_user_order_update("0", "0", "0", "0", CbStatus::Cancelled);
+        let cancel = with_frame_time(&make_carrier(update), "2024-01-15T11:00:00Z");
+        let ts_closed = cancel.ts_event;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let burst = async {
+            gate.started.notified().await;
+
+            for carrier in replays {
+                for _ in 0..3 {
+                    tx.send(NautilusWsMessage::UserOrder(Box::new(carrier.clone())))
+                        .unwrap();
+                }
+            }
+
+            tx.send(NautilusWsMessage::UserOrder(Box::new(cancel)))
+                .unwrap();
+            drop(tx);
+            gate.released.notify_one();
+        };
+
+        Box::pin(run_until_closed(&spec.recovery, rx, burst)).await;
+
+        let reports = spec.reports();
+
+        let [ExecutionReport::Order(first), ExecutionReport::Order(last)] = reports.as_slice()
+        else {
+            panic!("expected only acceptance and cancellation, was {reports:?}");
+        };
+
+        assert_eq!(first.venue_order_id, VenueOrderId::from("venue-1"));
+        assert_eq!(first.order_status, OrderStatus::Accepted);
+        assert_eq!(last.venue_order_id, first.venue_order_id);
+        assert_eq!(last.order_status, OrderStatus::Canceled);
+        assert_eq!(last.filled_qty, Quantity::zero(8));
+        assert_eq!(last.ts_last, ts_closed);
+        assert_eq!(
+            spec.state.lock().requests,
+            [
+                DISCOVERY,
+                ORDERS,
+                DISCOVERY,
+                ORDERS,
+                "/api/v3/brokerage/orders/historical/venue-1",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_terminal_replay_after_trade_id_eviction_preserves_poll_cost() {
+        let mut spec = RecoverySpec::new().await;
+        let node = recovery_node();
+        spec.attach(&node);
+        spec.recovery.retry().await;
+        spec.apply(&node);
+        spec.state.lock().requests.clear();
+
+        {
+            let mut lifecycle = spec.recovery.lifecycle.lock();
+            for index in 0..lifecycle.recovered_trades.capacity() {
+                let id = VenueOrderId::new(format!("other-{index}"));
+                lifecycle.recovered_trades.insert(id, AHashSet::new());
+            }
+        }
+
+        spec.recovery.retry().await;
+        assert_eq!(spec.state.lock().requests.len(), 2);
+        assert!(spec.rx.try_recv().is_err());
+
+        let update = make_user_order_update("1", "0", "112", "0.10", CbStatus::Filled);
+        let carrier = make_carrier(update);
+        spec.state.lock().requests.clear();
+        spec.receive(carrier.clone()).await;
+        spec.assert_recovered_trades();
+        assert_eq!(spec.state.lock().requests.len(), 4);
+
+        spec.state.lock().requests.clear();
+        spec.receive(carrier).await;
+        assert!(spec.state.lock().requests.is_empty());
+    }
+
+    #[rstest]
+    #[case::quantity("1", "100", CbStatus::Cancelled)]
+    #[case::price("0.4", "112", CbStatus::Cancelled)]
+    #[case::status("0.4", "100", CbStatus::Filled)]
+    #[tokio::test]
+    async fn test_terminal_update_recovers_changed_order_before_discovery(
+        #[case] quantity: &str,
+        #[case] price: &str,
+        #[case] status: CbStatus,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let node = recovery_node();
+        spec.attach(&node);
+        let complete = spec.state.lock().fills.clone();
+        spec.set_partial("CANCELLED");
+        spec.recovery.retry().await;
+        spec.apply(&node);
+        assert_applied(&node, "client-1", "0.4", &["trade-alpha"]);
+
+        {
+            let mut state = spec.state.lock();
+            state.discover_orders = false;
+            state.fills["fills"] = serde_json::json!([]);
+            state.fills_targeted = Some(complete);
+            state.order["order"]["filled_size"] = "1".into();
+            state.order["order"]["average_filled_price"] = "112".into();
+        }
+
+        let update = make_user_order_update(quantity, "0", price, "0.10", status);
+        spec.receive(make_carrier(update)).await;
+        spec.apply(&node);
+        assert_applied(&node, "client-1", "1", &["trade-alpha", "trade-beta"]);
+    }
+
+    #[rstest]
+    #[case::dropped(None)]
+    #[case::partly_voided(Some("0.10000000"))]
+    #[case::voided(Some("0.60000000"))]
+    #[tokio::test]
+    async fn test_terminal_replay_recovers_missing_fills(#[case] voided_qty: Option<&str>) {
+        let mut spec = RecoverySpec::new().await;
+        let node = recovery_node();
+        spec.attach(&node);
+        spec.recovery.retry().await;
+
+        if let Some(qty) = voided_qty {
+            spec.apply(&node);
+            void_fill(&node, qty);
+        } else {
+            assert_eq!(spec.bundle().1.len(), 2);
+        }
+
+        spec.state.lock().requests.clear();
+        let update = make_user_order_update("1", "0", "112", "0.10", CbStatus::Filled);
+        spec.receive(make_carrier(update)).await;
+
+        spec.assert_recovered_trades();
+        assert_eq!(spec.state.lock().requests.len(), 4);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_terminal_replay_retries_pending_close_after_overlapping_read() {
+        let mut spec = RecoverySpec::new().await;
+        let node = recovery_node();
+        let close = setup_canceled_order(&spec, &node);
+        spec.attach(&node);
+        spec.receive(close.clone()).await;
+        spec.apply(&node);
+
+        let published = spec.recovery.published.lock().await;
+        spec.state.lock().fail_order = true;
+        tokio::join!(biased; spec.receive(close.clone()), async { drop(published) });
+        assert!(spec.rx.try_recv().is_err());
+
+        {
+            let mut state = spec.state.lock();
+            state.requests.clear();
+            state.fail_order = false;
+        }
+
+        spec.receive(close).await;
+        assert_eq!(spec.state.lock().requests.len(), 3);
+        assert!(spec.recovery.pending.lock().is_empty());
+    }
+
+    #[rstest]
+    #[case::failed_order(false, false)]
+    #[case::failed_scan(true, false)]
+    #[case::failed_scan_during_query(true, true)]
+    #[tokio::test]
+    async fn test_terminal_replay_retries_failed_recovery(
+        #[case] failed_scan: bool,
+        #[case] query: bool,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let node = recovery_node();
+        spec.attach(&node);
+        spec.recovery.retry().await;
+        spec.apply(&node);
+        let update = make_user_order_update("1", "0", "112", "0.10", CbStatus::Filled);
+        let carrier = make_carrier(update);
+        let gate = Arc::new(ReadGate::default());
+
+        if query {
+            // The query has already read the trades and sees stale order history
+            let client = spec.client.as_ref().unwrap();
+            spec.state.lock().history_gate = Some(Arc::clone(&gate));
+            client.query_order(make_query(&carrier)).unwrap();
+            tokio::time::timeout(Duration::from_secs(30), gate.started.notified())
+                .await
+                .unwrap();
+        }
+
+        spec.add_canceled_order();
+
+        {
+            let mut state = spec.state.lock();
+            state.fail_fills = failed_scan;
+            state.fail_order = !failed_scan;
+        }
+
+        spec.recovery.retry().await;
+        assert!(spec.rx.try_recv().is_err());
+
+        if query {
+            spec.state.lock().discover_orders = false;
+            spec.state.lock().fail_fills = false;
+            gate.released.notify_one();
+            spec.client
+                .as_ref()
+                .unwrap()
+                .await_pending_tasks()
+                .await
+                .unwrap();
+            spec.assert_recovered_trades();
+        }
+
+        {
+            let mut state = spec.state.lock();
+            state.requests.clear();
+            state.fail_fills = false;
+            state.fail_order = false;
+            state.discover_orders = true;
+        }
+
+        spec.receive(carrier.clone()).await;
+        assert_eq!(spec.state.lock().requests.len(), 4);
+        let (order, fills) = spec.bundle();
+
+        assert_eq!(order.venue_order_id, VenueOrderId::from("venue-2"));
+        assert_eq!(order.order_status, OrderStatus::Canceled);
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].trade_id, TradeId::from("trade-gamma"));
+
+        spec.state.lock().requests.clear();
+        spec.receive(carrier).await;
+        assert!(spec.state.lock().requests.is_empty());
     }
 
     #[rstest]
@@ -5419,6 +5773,16 @@ mod tests {
             spec.apply(&node);
             assert_eq!(spec.state.lock().requests.len(), expected);
         }
+
+        {
+            let mut state = spec.state.lock();
+            state.requests.clear();
+            state.fills["fills"] = serde_json::json!([]);
+        }
+
+        let update = make_user_order_update("1", "0", "112", "0.10", CbStatus::Filled);
+        spec.receive(make_carrier(update)).await;
+        assert_eq!(spec.state.lock().requests.len(), 4);
     }
 
     #[tokio::test]
@@ -6038,9 +6402,16 @@ mod tests {
         assert!(spec.recovery.observed.lock()[&venue_order_id].contains(&trade_id));
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn test_scan_does_not_look_up_order_applied_before_start_moved() {
+    async fn test_scan_does_not_look_up_order_applied_before_start_moved(
+        #[values(false, true)] missing_created_time: bool,
+    ) {
         let mut spec = RecoverySpec::new().await;
+        if missing_created_time {
+            spec.state.lock().order["order"]["created_time"] = "".into();
+        }
+
         let node = recovery_node();
         spec.attach(&node);
         spec.recovery.start = UnixNanos::default();
@@ -6053,12 +6424,19 @@ mod tests {
 
         {
             let mut state = spec.state.lock();
+            state.fills_targeted = Some(state.fills.clone());
             state.fills["fills"] = serde_json::json!([]);
             state.requests.clear();
         }
 
         spec.recovery.retry().await;
         assert_eq!(spec.state.lock().requests.len(), 2);
+
+        spec.state.lock().requests.clear();
+        let update = make_user_order_update("1", "0", "112", "0.10", CbStatus::Filled);
+        spec.receive(make_carrier(update)).await;
+        spec.assert_recovered_trades();
+        assert_eq!(spec.state.lock().requests.len(), 4);
     }
 
     #[rstest]
@@ -7430,6 +7808,7 @@ mod tests {
         spec.receive(repeated).await;
         spec.apply(&node);
         assert_eq!(event_times(&node), expected);
+        assert_eq!(spec.state.lock().requests.len(), 2);
 
         set_rest_fills(
             &spec,
@@ -7830,9 +8209,11 @@ mod tests {
         client.query_order(make_query(&carrier)).unwrap();
         client.await_pending_tasks().await.unwrap();
         spec.apply(&node);
-        spec.receive(carrier).await;
+        spec.state.lock().requests.clear();
+        spec.receive(carrier.clone()).await;
         spec.apply(&node);
 
+        assert!(spec.state.lock().requests.is_empty());
         assert_eq!(
             event_times(&node),
             vec![
@@ -7840,6 +8221,12 @@ mod tests {
                 ("Canceled".to_string(), ts_created),
             ]
         );
+
+        let mut update = *carrier.update;
+        update.cumulative_quantity.clear();
+        let unknown = make_carrier_with_instrument(update, carrier.instrument, false);
+        spec.receive(unknown).await;
+        assert_eq!(spec.state.lock().requests.len(), 3);
     }
 
     // A quote-sized order takes its filled quantity as its base quantity, so it closes as filled

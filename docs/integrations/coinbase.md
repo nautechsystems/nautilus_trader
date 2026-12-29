@@ -753,8 +753,9 @@ stays pending until a venue update or reconciliation resolves it.
 ### User WebSocket channel
 
 `CoinbaseExecutionClient` subscribes to the `user` channel with no `product_ids` filter and a fresh JWT.
-For updates with nonzero cumulative filled quantity and for terminal updates, it fetches REST order details.
-For orders with reported or discovered fills, it also fetches the complete per-order fill history.
+Updates with a nonzero cumulative filled quantity or a terminal status queue the order for recovery,
+except for terminal updates that meet the [skip conditions](#applied-orders). Recovery fetches REST order
+details for each queued order and its complete fill history if it has reported or discovered fills.
 Recovery retains discovered trade IDs across failed reads and empty scans. It waits until REST reaches
 every pending user-channel target, includes every discovered trade, and each order's unique fill
 quantities sum exactly to its REST filled quantity. An [applied order](#applied-orders) that the current
@@ -857,8 +858,18 @@ Recovery reads a matching order again, with its complete fill history, when:
 - The engine did not apply the published reports, for example because it filtered them or the instrument
   was missing from its cache.
 
-`query_order` and user-channel updates with fills or a terminal status queue their order even when it is
-applied.
+After a successful lookup, `query_order` queues its target even for an applied order. A terminal
+user-channel update skips queueing only when all of these conditions hold.
+
+- **Order report.** The terminal status, explicit cumulative filled quantity, and average fill price
+  match the last published REST report for the same venue order ID.
+- **Creation time.** The REST report has a valid creation time at or after the discovery cutoff.
+- **Trade history.** Recovery still holds the published trade IDs for the order, even if the set is
+  empty. It keeps these sets for up to 10,000 closed orders, evicting the oldest entry first. After
+  eviction, a terminal update queues the order again. Eviction does not change polling.
+- **Engine state.** The cached order is closed and has at least the published filled quantity. It
+  contains every trade ID from that recovery and every trade ID that discovery has retained for the order.
+- **Pending work.** The order has no pending target, and no other recovery holds the publication lock.
 
 Connect the client before you call `query_order`. The first connection sets a later cutoff than an earlier
 query uses. After a recovery succeeds, scans can miss a fill that precedes the cutoff and reaches the trade
@@ -965,9 +976,18 @@ Recovery makes these requests when every listed product is cached, before pagina
 - **Order reads.** Recovery makes up to two requests, for order details and fills, for each queued order.
   Scans do not queue [applied orders](#applied-orders).
 
-Without venue ID lookups, a user-channel fill costs four requests when its order is the only one queued,
-and a poll with nothing queued costs two. `query_order` makes one order lookup before its scan. Applied
-orders that the scan selects add none. These closed orders add requests to every scan:
+A successful scan without venue ID lookups costs two requests with nothing queued. With one queued
+order, the total is four requests with fills or three without fills. `query_order` makes one order
+lookup before its scan. Each user update that queues an order triggers a scan.
+
+For terminal updates that meet the [skip conditions](#applied-orders), the cost depends on pending work.
+
+- **No requests.** Recovery has no outstanding work.
+- **Another scan.** Orders or discovered trades await recovery, or discovery failed. Only a successful
+  discovery that starts after the failure clears that retry. The scan can still look up the same order
+  or discover a new trade for it.
+
+Closed orders add requests to each scan in these cases.
 
 - Orders that the engine filters or drops add two order reads.
 - Orders with inferred fills add two order reads while the scan finds their venue trades, because the
@@ -978,8 +998,7 @@ orders that the scan selects add none. These closed orders add requests to every
 
 The default five-second interval corresponds to 720 polls per hour before delays. At that interval, six
 orders that each need both order reads on every poll yield at least 10,080 requests per hour, before
-delays or other traffic. This exceeds the general Coinbase App quota above. Targeted order queries and
-user updates with fills or a terminal status trigger additional scans.
+delays or other traffic. This exceeds the general Coinbase App quota above.
 
 Raise `retry_delay_max_ms` to reduce this REST usage. A longer interval also increases the maximum HTTP
 retry delay. It does not bound the fills and order history that each scan pages through, which can grow
