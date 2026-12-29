@@ -2404,6 +2404,15 @@ impl BacktestEngine {
 
             drop(exchange_ref);
 
+            // A physical option can trade on a different venue from its underlying
+            if let DataRef::InstrumentClose(close) = data {
+                for (other, exchange) in venues {
+                    if *other != venue {
+                        exchange.borrow_mut().process_futures_close(*close)?;
+                    }
+                }
+            }
+
             if processed_book_data {
                 has_book_processed.insert(data.instrument_id());
             }
@@ -6868,6 +6877,7 @@ mod tests {
             .support_gtd_orders(false)
             .bar_adaptive_high_low_ordering(true)
             .use_market_order_acks(true)
+            .use_futures_settlement_for_exercise(true)
             .queue_position(true)
             .price_protection_points(7)
             .order_priority_reset_policy(policy)
@@ -6888,6 +6898,7 @@ mod tests {
         let matching_engine = exchange.get_matching_engine(&instrument.id()).unwrap();
 
         assert_eq!(matching_engine.config.order_priority_reset_policy, policy);
+        assert!(matching_engine.config.use_futures_settlement_for_exercise);
         assert_eq!(
             (
                 matching_engine.config.reject_stop_orders,
@@ -6935,6 +6946,7 @@ mod tests {
             for key in [
                 "bar_adaptive_high_low_ordering",
                 "use_market_order_acks",
+                "use_futures_settlement_for_exercise",
                 "queue_position",
             ] {
                 kwargs.set_item(key, true).unwrap();
@@ -6965,6 +6977,7 @@ mod tests {
             let matching_engine = exchange.get_matching_engine(&instrument.id()).unwrap();
 
             assert_eq!(matching_engine.config.order_priority_reset_policy, policy);
+            assert!(matching_engine.config.use_futures_settlement_for_exercise);
             assert_eq!(
                 (
                     matching_engine.config.reject_stop_orders,

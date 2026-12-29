@@ -184,6 +184,7 @@ pub struct SimulatedExchange {
     pending_funding_rates: BTreeMap<(UnixNanos, InstrumentId), FundingRateUpdate>,
     funding_settlements: AHashSet<(UnixNanos, InstrumentId)>,
     option_variation_expirations: BTreeSet<(UnixNanos, InstrumentId)>,
+    exercise_settlements: BTreeMap<(InstrumentId, UnixNanos), InstrumentClose>,
     leverages: AHashMap<InstrumentId, Decimal>,
     modules: Vec<SimulationModuleHandle>,
     callback_error: Option<String>,
@@ -212,6 +213,7 @@ pub struct SimulatedExchange {
     order_priority_reset_policy: OrderPriorityResetPolicy,
     oto_full_trigger: bool,
     defer_option_settlement: bool,
+    use_futures_settlement_for_exercise: bool,
     price_protection_points: u32,
     liquidation_trigger_ratio: Option<LiquidationRatio>,
     liquidation_cancel_open_orders: bool,
@@ -278,6 +280,7 @@ impl SimulatedExchange {
             pending_funding_rates: BTreeMap::new(),
             funding_settlements: AHashSet::new(),
             option_variation_expirations: BTreeSet::new(),
+            exercise_settlements: BTreeMap::new(),
             leverages: config.leverages,
             modules: config.modules,
             callback_error: None,
@@ -306,6 +309,7 @@ impl SimulatedExchange {
             order_priority_reset_policy: config.order_priority_reset_policy,
             oto_full_trigger: config.oto_full_trigger,
             defer_option_settlement: config.defer_option_settlement,
+            use_futures_settlement_for_exercise: config.use_futures_settlement_for_exercise,
             price_protection_points: config.price_protection_points,
             liquidation_trigger_ratio: config
                 .liquidation_enabled
@@ -529,6 +533,7 @@ impl SimulatedExchange {
             .order_priority_reset_policy(self.order_priority_reset_policy)
             .oto_full_trigger(self.oto_full_trigger)
             .defer_option_settlement(self.defer_option_settlement)
+            .use_futures_settlement_for_exercise(self.use_futures_settlement_for_exercise)
             .maybe_price_protection_points(price_protection)
             .build();
         let instrument_id = instrument.id();
@@ -1203,10 +1208,27 @@ impl SimulatedExchange {
     /// variation settlement fails.
     pub fn process_instrument_close(&mut self, close: InstrumentClose) -> anyhow::Result<()> {
         self.pre_process_modules(|| Data::from(close))?;
+        let mut accepted = false;
         self.dispatch_market_data(close.instrument_id, |matching_engine| {
-            matching_engine.process_instrument_close(close);
+            accepted = matching_engine.process_instrument_close(close);
             Ok(())
         })?;
+
+        if !accepted {
+            return Ok(());
+        }
+
+        self.process_futures_close(close)?;
+
+        // An early expiry notice can follow a backfill in the same replay timestamp
+        if close.close_type == InstrumentCloseType::ContractExpired
+            && let Some(engine) = self.matching_engines.get_mut(&close.instrument_id)
+            && let Some(id) = engine.futures_exercise_underlying()
+            && let Some(mark) = self.exercise_settlements.get(&(id, close.ts_event))
+            && mark.ts_init == close.ts_init
+        {
+            engine.retry_option_exercise(*mark);
+        }
 
         if let Some(instrument) = self.instruments.get(&close.instrument_id)
             && instrument.premium_style() == Some(OptionPremiumStyle::FuturesStyle)
@@ -1236,6 +1258,88 @@ impl SimulatedExchange {
                         .insert((close.ts_init, close.instrument_id));
                 }
                 InstrumentCloseType::EndOfSession => (),
+            }
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn process_futures_close(&mut self, close: InstrumentClose) -> anyhow::Result<()> {
+        if !self.use_futures_settlement_for_exercise {
+            return Ok(());
+        }
+
+        let id = close.instrument_id;
+
+        if !matches!(
+            self.cache.borrow().instrument(&id),
+            Some(InstrumentAny::FuturesContract(_))
+        ) || !self
+            .matching_engines
+            .values()
+            .any(|engine| engine.futures_exercise_underlying() == Some(id))
+        {
+            return Ok(());
+        }
+
+        let mut cache = self.cache.borrow_mut();
+
+        if cache.instrument_expiry_close(&id).is_some() {
+            return Ok(());
+        }
+
+        if close.close_type == InstrumentCloseType::ContractExpired {
+            cache.cache_instrument_close(close);
+            return Ok(());
+        }
+
+        if close.close_type != InstrumentCloseType::Settlement {
+            return Ok(());
+        }
+
+        if close.ts_event > close.ts_init || close.close_price.is_sentinel() {
+            log::warn!("Ignoring invalid futures settlement {close}");
+            return Ok(());
+        }
+
+        // Retain all reports for one replay timestamp, including backfills older than the cache
+        if self
+            .exercise_settlements
+            .first_key_value()
+            .is_some_and(|(_, prior)| prior.ts_init != close.ts_init)
+        {
+            self.exercise_settlements.clear();
+        }
+
+        let key = (id, close.ts_event);
+        let latest = cache.instrument_close(&id);
+
+        if let Some(prior) = self.exercise_settlements.get(&key).or(latest)
+            && prior.close_type == InstrumentCloseType::Settlement
+            && prior.ts_event == close.ts_event
+        {
+            anyhow::ensure!(
+                prior.close_price == close.close_price,
+                "Conflicting futures settlement prices for {id} at {}",
+                close.ts_event
+            );
+        } else if latest.is_none_or(|prior| prior.ts_event <= close.ts_event) {
+            cache.cache_instrument_close(close);
+        }
+
+        self.exercise_settlements.insert(key, close);
+
+        // Only open positions can be waiting for exercise, even in a large option chain
+        let ids: BTreeSet<_> = cache
+            .positions_open_refs(Some(&self.id), None, None, None, None)
+            .iter()
+            .map(|position| position.instrument_id)
+            .collect();
+        drop(cache);
+
+        for id in ids {
+            if let Some(engine) = self.matching_engines.get_mut(&id) {
+                engine.retry_option_exercise(close);
             }
         }
 
@@ -1903,6 +2007,7 @@ impl SimulatedExchange {
 
         self.pending_funding_rates.clear();
         self.funding_settlements.clear();
+        self.exercise_settlements.clear();
         self.option_variation_expirations = self
             .instruments
             .values()

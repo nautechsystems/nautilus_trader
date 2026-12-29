@@ -2095,24 +2095,31 @@ impl OrderMatchingEngine {
         }
     }
 
-    /// Processes an instrument close event.
+    /// Processes an instrument close event and returns whether the close was accepted.
     ///
     /// For `ContractExpired` close types, stores the close and cancels open orders.
     /// Positions settle at the close price once generated fills appear in cached positions.
     /// Callers retry with `process_instrument_expiration` after deferred updates apply.
-    pub fn process_instrument_close(&mut self, close: InstrumentClose) {
+    pub fn process_instrument_close(&mut self, close: InstrumentClose) -> bool {
         if close.instrument_id != self.instrument.id() {
             log::warn!(
                 "Received instrument close for unknown instrument_id: {}",
                 close.instrument_id
             );
-            return;
+            return false;
         }
 
         if close.close_type == InstrumentCloseType::ContractExpired {
+            if self.invalid_exercise_close(close) {
+                log::warn!("Ignoring invalid option expiry update {close}");
+                return false;
+            }
+
             self.instrument_close = Some(close);
             self.iterate(close.ts_init, AggressorSide::NoAggressor);
         }
+
+        true
     }
 
     /// Processes instrument expiration at the given timestamp.
@@ -2120,7 +2127,7 @@ impl OrderMatchingEngine {
     /// Settlement waits until generated fills appear in cached positions. Callers retry
     /// after deferred order and position updates have been applied.
     pub fn process_instrument_expiration(&mut self, timestamp_ns: UnixNanos) {
-        self.check_instrument_expiration(timestamp_ns, false, &[]);
+        self.check_instrument_expiration(timestamp_ns, false, &[], None);
     }
 
     /// Returns whether instrument expiration has already been processed.
@@ -2191,6 +2198,7 @@ impl OrderMatchingEngine {
         timestamp_ns: UnixNanos,
         defer_settlement: bool,
         excluded: &[ClientOrderId],
+        settlement: Option<InstrumentClose>,
     ) {
         if self.expiration_processed || self.option_settlement_failed {
             return;
@@ -2233,7 +2241,7 @@ impl OrderMatchingEngine {
                 return;
             }
 
-            match self.process_option_expiry(timestamp_ns) {
+            match self.process_option_expiry(timestamp_ns, settlement) {
                 Ok(true) => {
                     self.expiration_processed = true;
                     self.pending_resolution = None;
@@ -2622,6 +2630,7 @@ impl OrderMatchingEngine {
             ts_now,
             self.config.defer_option_settlement,
             &[order.client_order_id()],
+            None,
         );
 
         if self.config.support_contingent_orders
@@ -4016,7 +4025,12 @@ impl OrderMatchingEngine {
 
         // Process instrument expiration last so orders at the expiration tick
         // get a chance to fill before positions are closed.
-        self.check_instrument_expiration(timestamp_ns, self.config.defer_option_settlement, &[]);
+        self.check_instrument_expiration(
+            timestamp_ns,
+            self.config.defer_option_settlement,
+            &[],
+            None,
+        );
         self.purge_applied_order_state();
     }
 

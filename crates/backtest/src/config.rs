@@ -347,6 +347,9 @@ pub struct SimulatedVenueConfig {
     /// If option settlement waits for expiry processing after same-timestamp market data.
     #[builder(default = true)]
     pub defer_option_settlement: bool,
+    /// Requires the underlying future's settlement at expiry for physical exercise.
+    #[builder(default)]
+    pub use_futures_settlement_for_exercise: bool,
     /// The market order price protection distance in ticks, or zero to disable protection.
     #[builder(default = 0)]
     pub price_protection_points: u32,
@@ -499,6 +502,9 @@ pub struct BacktestVenueConfig {
     /// If `OrderAccepted` events should be generated for market orders.
     #[builder(default)]
     use_market_order_acks: bool,
+    /// Requires the underlying future's settlement at expiry for physical exercise.
+    #[builder(default)]
+    use_futures_settlement_for_exercise: bool,
     /// If simulated fills should consume order book liquidity.
     #[builder(default)]
     liquidity_consumption: bool,
@@ -734,6 +740,11 @@ impl BacktestVenueConfig {
     }
 
     #[must_use]
+    pub fn use_futures_settlement_for_exercise(&self) -> bool {
+        self.use_futures_settlement_for_exercise
+    }
+
+    #[must_use]
     pub fn liquidity_consumption(&self) -> bool {
         self.liquidity_consumption
     }
@@ -897,6 +908,7 @@ fn build_simulated_venue(
         .use_reduce_only(config.use_reduce_only())
         .use_message_queue(use_message_queue)
         .use_market_order_acks(config.use_market_order_acks())
+        .use_futures_settlement_for_exercise(config.use_futures_settlement_for_exercise())
         .bar_execution(config.bar_execution())
         .bar_adaptive_high_low_ordering(config.bar_adaptive_high_low_ordering())
         .trade_execution(config.trade_execution())
@@ -1470,6 +1482,7 @@ mod tests {
             .use_random_ids(true)
             .use_reduce_only(false)
             .use_market_order_acks(true)
+            .use_futures_settlement_for_exercise(true)
             .bar_execution(false)
             .bar_adaptive_high_low_ordering(true)
             .trade_execution(false)
@@ -1528,6 +1541,7 @@ mod tests {
             (false, true, false, true, true, true, true, true, true),
         );
         assert_eq!(runtime.price_protection_points, 7);
+        assert!(runtime.use_futures_settlement_for_exercise);
         assert!(runtime.liquidation_enabled);
         assert_eq!(
             runtime.liquidation_trigger_ratio.to_bits(),
@@ -1928,6 +1942,7 @@ mod tests {
     fn test_minimal_sim_config_is_valid() {
         let config = minimal_sim_builder!().build().unwrap();
         assert!(config.defer_option_settlement);
+        assert!(!config.use_futures_settlement_for_exercise);
     }
 
     #[rstest]

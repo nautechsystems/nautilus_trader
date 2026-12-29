@@ -156,6 +156,7 @@ class BacktestEngine:
         liquidation_trigger_ratio: float | None = None,
         liquidation_cancel_open_orders: bool = True,
         order_priority_reset_policy: execution.OrderPriorityResetPolicy = execution.OrderPriorityResetPolicy.PRICE_CHANGE,
+        use_futures_settlement_for_exercise: bool = False,
     ) -> None: ...
     def change_fill_model(self, venue: model.Venue, fill_model: typing.Any) -> None: ...
     def add_data(
@@ -427,6 +428,8 @@ class BacktestVenueConfig:
     @property
     def use_market_order_acks(self) -> bool: ...
     @property
+    def use_futures_settlement_for_exercise(self) -> bool: ...
+    @property
     def liquidity_consumption(self) -> bool: ...
     @property
     def allow_cash_borrowing(self) -> bool: ...
@@ -496,6 +499,7 @@ class BacktestVenueConfig:
         liquidation_trigger_ratio: float | None = None,
         liquidation_cancel_open_orders: bool | None = None,
         order_priority_reset_policy: execution.OrderPriorityResetPolicy | None = None,
+        use_futures_settlement_for_exercise: bool | None = None,
     ) -> BacktestVenueConfig: ...
 
 @typing.final

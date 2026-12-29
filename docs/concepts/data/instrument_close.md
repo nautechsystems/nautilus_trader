@@ -18,7 +18,8 @@ end-of-session closes, contract expiry, and official clearing settlement prices.
 - End-of-session closes provide session-level close prices.
 - Contract-expiry closes mark expiration events for dated contracts.
 - Settlement closes provide the official clearing price for
-  [futures-style option variation](../options.md#simulated-premium-and-variation).
+  [futures-style option variation](../options.md#simulated-premium-and-variation)
+  and the underlying price for [exercise at the futures settlement price](../options.md#exercise-at-the-futures-settlement-price).
 - The close price is reference data. It does not imply a trade occurred at that price.
 
 ## Example

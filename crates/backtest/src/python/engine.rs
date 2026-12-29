@@ -121,6 +121,9 @@ impl PyBacktestEngine {
 
     /// Adds a simulated exchange with the given parameters to the engine.
     ///
+    /// With `use_futures_settlement_for_exercise=True`, physical options on futures require
+    /// an underlying `SETTLEMENT` close whose event time matches the option expiry.
+    ///
     /// # Liquidation parameters
     ///
     /// - `liquidation_enabled` (bool, default `False`): if margin liquidation should be
@@ -172,6 +175,7 @@ impl PyBacktestEngine {
             liquidation_trigger_ratio = None,
             liquidation_cancel_open_orders = true,
             order_priority_reset_policy = OrderPriorityResetPolicy::PriceChange,
+            use_futures_settlement_for_exercise = false,
         )
     )]
     #[expect(
@@ -216,6 +220,7 @@ impl PyBacktestEngine {
         liquidation_trigger_ratio: Option<f64>,
         liquidation_cancel_open_orders: bool,
         order_priority_reset_policy: OrderPriorityResetPolicy,
+        use_futures_settlement_for_exercise: bool,
     ) -> PyResult<()> {
         let leverages: AHashMap<InstrumentId, Decimal> =
             leverages.map_or_default(|m| m.into_iter().collect());
@@ -277,6 +282,7 @@ impl PyBacktestEngine {
             .use_random_ids(use_random_ids)
             .use_reduce_only(use_reduce_only)
             .use_market_order_acks(use_market_order_acks)
+            .use_futures_settlement_for_exercise(use_futures_settlement_for_exercise)
             .bar_execution(bar_execution)
             .bar_adaptive_high_low_ordering(bar_adaptive_high_low_ordering)
             .trade_execution(trade_execution)
@@ -1726,6 +1732,7 @@ mod model_tests {
                     None,
                     true,
                     OrderPriorityResetPolicy::PriceChange,
+                    false,
                 )
                 .unwrap();
 

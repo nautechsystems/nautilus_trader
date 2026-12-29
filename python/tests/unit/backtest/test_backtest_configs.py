@@ -524,6 +524,7 @@ def test_venue_config_optional_params() -> None:
         bar_adaptive_high_low_ordering=True,
         trade_execution=False,
         use_market_order_acks=True,
+        use_futures_settlement_for_exercise=True,
         liquidity_consumption=False,
         allow_cash_borrowing=True,
         queue_position=True,
@@ -551,6 +552,7 @@ def test_venue_config_optional_params() -> None:
     assert config.bar_adaptive_high_low_ordering is True
     assert config.trade_execution is False
     assert config.use_market_order_acks is True
+    assert config.use_futures_settlement_for_exercise is True
     assert config.liquidity_consumption is False
     assert config.allow_cash_borrowing is True
     assert config.queue_position is True

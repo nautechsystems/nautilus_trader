@@ -138,6 +138,7 @@ The simulator exercises options at expiry for every `exercise_style`.
 - Set `underlying_instrument_id` and `settlement_type` from the contract if the adapter leaves them unset.
 - Load the underlying under its exact ID, including its venue. Its quote currency must match the strike currency.
 - Supply trade ticks for a tradable underlying or index price updates for an `IndexInstrument`.
+  For physical options on futures, you can select the [futures settlement price](#exercise-at-the-futures-settlement-price).
 
 If an input is missing at expiry, the option market closes and positions stay open. Later option data,
 an `InstrumentClose`, or another expiry timer on the venue can trigger a retry.
@@ -171,6 +172,26 @@ For cross-venue netting delivery, an open position owned by another account bloc
 Strategy positions are keyed by instrument and strategy. Use distinct strategy IDs to keep separate
 strategy positions when trading the same underlying on different accounts. Unclaimed `EXTERNAL`
 positions use the delivery account and instrument.
+
+#### Exercise at the futures settlement price
+
+By default, the simulator uses the last trade to decide whether to exercise a physical option on a
+`FuturesContract`. If the contract uses the official futures settlement, set
+`use_futures_settlement_for_exercise=True` on the **option** venue in `BacktestEngine.add_venue` or
+`BacktestVenueConfig`. The setting leaves cash settlement and other underlying types unchanged.
+
+Supply a `SETTLEMENT` [InstrumentClose](data/instrument_close.md) for the underlying future.
+Set `ts_event` to the option expiry and `ts_init` to the time the price became available.
+An early `CONTRACT_EXPIRED` close on the option moves the required event time to that earlier expiry.
+The simulator leaves the option pending until it receives the matching settlement. A late report
+triggers a retry at receipt. The underlying must still be available for delivery.
+An end-of-session close or a settlement from another session cannot resolve exercise.
+Send one final price per future and expiry. Conflicting prices for the same event in a replay
+timestamp or against the latest cached settlement stop the backtest.
+
+For example, a call with a strike of 150 exercises when the future settles at 160 even if its last
+trade was 140. The option closes at zero and the future opens at 150. A settlement of 150 leaves
+the call unexercised.
 
 ## Simulated spread execution
 
