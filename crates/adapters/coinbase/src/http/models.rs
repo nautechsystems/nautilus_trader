@@ -484,6 +484,8 @@ pub struct Order {
     pub originating_order_id: String,
     #[serde(default)]
     pub attached_order_id: String,
+    #[serde(default)]
+    pub edit_history: Option<serde_json::Value>,
 }
 
 /// Response for `GET /api/v3/brokerage/cfm/balance_summary`.

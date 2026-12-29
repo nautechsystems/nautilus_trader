@@ -77,6 +77,7 @@ use crate::{
         error::Error as CoinbaseHttpError,
         models::CreateOrderResponse,
         parse::{is_supported_futures_asset, parse_ws_cfm_account_state},
+        query::OrderListQuery,
     },
     websocket::{
         client::CoinbaseWebSocketClient,
@@ -2066,7 +2067,11 @@ impl UserOrderRecovery {
 
         let mut reports: AHashMap<_, _> = self
             .http_client
-            .request_order_status_reports(self.emitter.account_id(), None, false, None, None, None)
+            .fetch_order_status_reports(
+                self.emitter.account_id(),
+                &OrderListQuery::default(),
+                Some(self.start),
+            )
             .await?
             .into_iter()
             .filter(|report| {
@@ -2074,7 +2079,6 @@ impl UserOrderRecovery {
                     .load()
                     .contains_key(report.instrument_id.symbol.as_str())
                     && report.filled_qty.is_positive()
-                    && report.ts_last >= self.start
             })
             .map(|report| (report.venue_order_id, report))
             .collect();
@@ -2743,7 +2747,7 @@ mod tests {
     use nautilus_common::{
         cache::Cache,
         enums::Environment,
-        messages::{ExecutionEvent, ExecutionReport},
+        messages::{ExecutionEvent, ExecutionReport, execution::GenerateOrderStatusReportsBuilder},
         msgbus::{publish_instrument, switchboard::get_instrument_topic},
         testing::wait_until_async,
     };
@@ -2770,6 +2774,7 @@ mod tests {
     use rstest::rstest;
     use ustr::Ustr;
 
+    use self::reports::{CASH_PRODUCT, ORDER_ID, ReportsVenue, active_order_pages, order};
     use super::*;
     use crate::{
         common::{
@@ -5229,6 +5234,40 @@ mod tests {
     }
 
     #[rstest]
+    #[case::before_cutoff("2024-01-15T10:29:59Z", "2024-01-15T10:30:00Z", false)]
+    #[case::at_cutoff("2024-01-15T10:30:00Z", "2024-01-15T10:30:00Z", true)]
+    #[case::missing_fill_time("", "2024-01-15T10:30:00Z", false)]
+    #[case::created_at_cutoff("", "2024-01-15T09:59:00Z", true)]
+    #[tokio::test]
+    async fn test_discovery_uses_fill_time_after_edit(
+        #[case] last_fill: &str,
+        #[case] cutoff: &str,
+        #[case] included: bool,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        spec.set_partial("OPEN");
+        spec.recovery.start = timestamp_ns(cutoff);
+        let edit = "2024-01-15T10:31:00Z";
+
+        {
+            let mut state = spec.state.lock();
+            state.fills["fills"] = serde_json::json!([]);
+            state.order["order"]["last_fill_time"] = last_fill.into();
+            state.order["order"]["edit_history"] =
+                serde_json::json!([{"replace_accept_timestamp": edit}]);
+        }
+
+        spec.recovery.discover().await.unwrap();
+
+        let pending = spec.recovery.pending.lock();
+        let report = pending.get(&VenueOrderId::from("venue-1"));
+        assert_eq!(
+            report.map(|r| r.ts_last),
+            included.then(|| timestamp_ns(edit))
+        );
+    }
+
+    #[rstest]
     #[case::closed_order(false)]
     #[case::query_pending(true)]
     #[tokio::test]
@@ -6787,20 +6826,25 @@ mod tests {
     #[tokio::test]
     async fn test_recovery_preserves_newer_cached_amendment() {
         let mut spec = RecoverySpec::new().await;
-
-        {
-            let mut state = spec.state.lock();
-            state.order["order"]["status"] = "OPEN".into();
-            state.order["order"]["filled_size"] = "0.4".into();
-            state.order["order"]["average_filled_price"] = "100.00".into();
-            state.fills["fills"].as_array_mut().unwrap().remove(0);
-        }
-
+        spec.set_partial("OPEN");
         let node = recovery_node();
         spec.attach(&node);
         spec.recovery.retry().await;
         apply_recovery_reports(&node, &spec.reports());
-        let mut amended = spec
+        let edit = "2024-01-15T10:31:00.000000001Z";
+
+        let original = {
+            let mut state = spec.state.lock();
+            let original = state.order.clone();
+            let order = &mut state.order["order"];
+            order["edit_history"] = serde_json::json!([{"replace_accept_timestamp": edit}]);
+            let limit = &mut order["order_configuration"]["limit_limit_gtc"];
+            limit["base_size"] = "2.00000000".into();
+            limit["limit_price"] = "10100.00".into();
+            original
+        };
+
+        let amended = spec
             .recovery
             .http_client
             .request_order_status_report(
@@ -6810,9 +6854,7 @@ mod tests {
             )
             .await
             .unwrap();
-        amended.quantity = Quantity::from("2.00000000");
-        amended.price = Some(Price::from("10100.00"));
-        amended.ts_last = UnixNanos::from(amended.ts_last.as_u64() + 1);
+        spec.state.lock().order = original;
         node.kernel()
             .exec_engine
             .borrow_mut()
@@ -6821,8 +6863,15 @@ mod tests {
         {
             let cache = node.kernel().cache.borrow();
             let order = cache.order(&ClientOrderId::from("client-1")).unwrap();
-            assert_eq!(order.quantity(), amended.quantity);
-            assert_eq!(order.price(), amended.price);
+
+            let OrderEventAny::Updated(event) = order.last_event() else {
+                panic!("expected a reconciled amendment");
+            };
+
+            assert!(event.reconciliation);
+            assert_eq!(event.ts_event, timestamp_ns(edit));
+            assert_eq!(order.quantity(), Quantity::from("2.00000000"));
+            assert_eq!(order.price(), Some(Price::from("10100.00")));
         }
 
         spec.recovery.retry().await;
@@ -9387,5 +9436,114 @@ mod tests {
             .add_account(AccountAny::Cash(CashAccount::new(state, true, false)))
             .unwrap();
         node
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_bulk_order_reports_prefer_latest_edit(#[values(true, false)] edited_first: bool) {
+        let mut original = order(CASH_PRODUCT, "SPOT", "OPEN", ORDER_ID);
+        original["filled_size"] = serde_json::json!("0.0002");
+        let mut edited = original.clone();
+        let edit = "2021-05-31T10:31:00Z";
+        edited["edit_history"] = serde_json::json!([{"replace_accept_timestamp": edit}]);
+        edited["order_configuration"]["limit_limit_gtc"]["limit_price"] =
+            serde_json::json!("10001.00");
+        let mut orders = [original, edited];
+        if edited_first {
+            orders.reverse();
+        }
+
+        let pages = active_order_pages(serde_json::json!({"orders": orders}));
+        let mut venue = ReportsVenue::new(AccountType::Cash, pages).await;
+        venue.load_spot();
+        let cmd = GenerateOrderStatusReportsBuilder::default()
+            .open_only(true)
+            .ts_init(UnixNanos::default())
+            .build()
+            .unwrap();
+
+        let reports = venue
+            .client
+            .generate_order_status_reports(&cmd)
+            .await
+            .unwrap();
+
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].ts_last, timestamp_ns(edit));
+        assert_eq!(reports[0].price, Some(Price::from("10001.00")));
+        assert_eq!(reports[0].filled_qty, Quantity::from("0.0002"));
+    }
+
+    #[rstest]
+    #[case::missing_fill(true, Some(31), Some(31), None, OrderStatus::PartiallyFilled, 31)]
+    #[case::equal_fill(true, Some(31), Some(31), Some(30), OrderStatus::PendingUpdate, 31)]
+    #[case::newer_edit(true, Some(31), Some(32), None, OrderStatus::PendingUpdate, 32)]
+    #[case::missing_creation(false, Some(32), Some(31), Some(30), OrderStatus::PartiallyFilled, 32)]
+    #[case::later_fill(false, Some(32), Some(31), Some(33), OrderStatus::PendingUpdate, 33)]
+    #[case::no_edit(false, None, None, Some(29), OrderStatus::PendingUpdate, 29)]
+    #[case::first_edit(false, Some(31), None, Some(30), OrderStatus::PartiallyFilled, 31)]
+    #[tokio::test]
+    async fn test_bulk_order_reports_prefer_latest_update(
+        #[case] has_creation: bool,
+        #[case] open_edit: Option<u8>,
+        #[case] queued_edit: Option<u8>,
+        #[case] queued_fill: Option<u8>,
+        #[case] expected: OrderStatus,
+        #[case] expected_minute: u8,
+        #[values(true, false)] queued_first: bool,
+    ) {
+        let timestamp = |minute: u8| format!("2021-05-31T10:{minute:02}:00Z");
+        let mut open = order(CASH_PRODUCT, "SPOT", "OPEN", ORDER_ID);
+        open["filled_size"] = serde_json::json!("0.0002");
+
+        if !has_creation {
+            open.as_object_mut().unwrap().remove("created_time");
+        }
+
+        let mut queued = open.clone();
+        queued["status"] = serde_json::json!("EDIT_QUEUED");
+        queued["last_fill_time"] = serde_json::json!(queued_fill.map(timestamp));
+
+        for (row, edit) in [(&mut open, open_edit), (&mut queued, queued_edit)] {
+            if let Some(edit) = edit {
+                row["edit_history"] =
+                    serde_json::json!([{"replace_accept_timestamp": timestamp(edit)}]);
+            }
+        }
+
+        let mut pages = active_order_pages(serde_json::json!({"orders": [open]}));
+        pages[4].1 = serde_json::json!({"orders": [queued]});
+
+        let history = if queued_first { queued } else { open };
+
+        let history = [(
+            "/orders/historical/batch?start_date=2021-01-01T00%3A00%3A00%2B00%3A00",
+            serde_json::json!({"orders": [history]}),
+        )];
+
+        let mut venue =
+            ReportsVenue::new(AccountType::Cash, pages.into_iter().chain(history)).await;
+        venue.load_spot();
+        let start = timestamp_ns("2021-01-01T00:00:00Z");
+        let cmd = GenerateOrderStatusReportsBuilder::default()
+            .open_only(false)
+            .start(Some(start))
+            .ts_init(UnixNanos::default())
+            .build()
+            .unwrap();
+
+        let reports = venue
+            .client
+            .generate_order_status_reports(&cmd)
+            .await
+            .unwrap();
+
+        assert_eq!(reports.len(), 1);
+        assert_eq!(
+            reports[0].ts_last,
+            timestamp_ns(&timestamp(expected_minute))
+        );
+        assert_eq!(reports[0].filled_qty, Quantity::from("0.0002"));
+        assert_eq!(reports[0].order_status, expected);
     }
 }

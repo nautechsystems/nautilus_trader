@@ -772,9 +772,18 @@ Fills retain Coinbase's `trade_id`, per-trade price, commission, liquidity side,
 Quote-sized fills are converted to base quantity using the fill price. Terminal reports use the original
 REST order quantity even when the user channel zeroes `leaves_quantity`.
 
-Coinbase REST orders do not say when a cancellation or expiry occurred. Their REST time is the last fill
-time, or the order creation time when REST gives no fill time. `OrderCanceled`, `OrderExpired`, and the
-final report of a canceled or expired external order take their event time as follows:
+**REST report time.** The client sets the last update time (`ts_last`) to the latest valid timestamp
+from `last_fill_time` and the accepted edits (`replace_accept_timestamp` in `edit_history`). It ignores
+edit times at the Unix epoch or before a known creation time. If neither source provides a valid time,
+the client uses the acceptance time (`ts_accepted`). This is the order creation time or, if missing or
+invalid, the report initialization time (`ts_init`).
+
+**Reconciled amendments.** The execution engine uses this REST time for `OrderUpdated` when it
+reconciles an amendment.
+
+**Cancellation and expiry.** Coinbase REST orders do not say when a cancellation or expiry occurred.
+`OrderCanceled`, `OrderExpired`, and the final report of a canceled or expired external order take
+their event time as follows:
 
 - **User-channel update.** The client uses the first valid `timestamp` from a non-snapshot message that
   reports the status, or the REST time when that is later. This includes a close that polling or
