@@ -757,13 +757,15 @@ For updates with nonzero cumulative filled quantity and for terminal updates, it
 For orders with reported or discovered fills, it also fetches the complete per-order fill history.
 Recovery retains discovered trade IDs across failed reads and empty scans. It waits until REST reaches
 every pending user-channel target, includes every discovered trade, and each order's unique fill
-quantities sum exactly to its REST filled quantity. For an order not yet tracked from the Nautilus
-cache, recovery publishes an accepted (or rejected) order status with zero filled quantity before
-the real fill reports, then its final REST status after those fills. The preceding status establishes
-order context without inferring fills. Recovery publishes individual fills across orders in trade-time order. Known orders use native
-cancellation, expiry, and rejection events once the cache contains the recovered filled quantity.
-Known submitted orders receive native acceptance from user-channel or REST order evidence without
-waiting for fill history.
+quantities sum exactly to its REST filled quantity. An [applied order](#applied-orders) that the current
+scan skips does not hold recovery pending, unless another scan then records a new trade for it. For an
+order not yet tracked from the Nautilus cache, recovery publishes an accepted (or rejected) order status
+with zero filled quantity before the real fill reports, then its final REST status after those fills. The
+preceding status establishes order context without
+inferring fills. Within one batch, recovery publishes individual fills across orders in trade-time order.
+Known orders use native cancellation, expiry, and rejection events once the cache contains the recovered
+filled quantity. Known submitted orders receive native acceptance from user-channel or REST order evidence
+without waiting for fill history.
 
 Fills retain Coinbase's `trade_id`, per-trade price, commission, liquidity side, and trade timestamp.
 Quote-sized fills are converted to base quantity using the fill price. Terminal reports use the original
@@ -834,10 +836,33 @@ lookback window. Each scan checks two sources for instruments in the execution c
 - **Fills.** The client reads fills since the cutoff. If an observed fill's order is absent from
   the selected reports, the client requests that order by venue ID.
 
-A closed order can hold recovery pending until its fills appear in the trade history. Each poll
-reprocesses matching orders, including already reconciled orders and orders that fill and close
-while disconnected. Pending targets and published recovery state survive disconnects of the
-same client instance. See [Rate limiting](#rate-limiting) for the cost of these reads.
+A closed order can hold recovery pending until its fills appear in the trade history. Each scan
+queues matching orders for recovery, including orders that fill and close while disconnected.
+
+Pending targets and published recovery state survive disconnects of the same client instance.
+See [Rate limiting](#rate-limiting) for the cost of these reads.
+
+#### Applied orders
+
+A scan does not queue an applied order that has no pending target. An order is applied when recovery has
+published its closed state and the cached order is closed, contains every discovered trade, and has at
+least the scanned filled quantity.
+
+Recovery reads a matching order again, with its complete fill history, when:
+
+- The cached order is open, or recovery has not yet published its closed state. An order that startup
+  reconciliation closed is thus read until one recovery succeeds.
+- The cached order lacks a discovered trade or has less than the scanned filled quantity. This
+  includes orders with inferred fills and orders with a fill that the engine voided.
+- The engine did not apply the published reports, for example because it filtered them or the instrument
+  was missing from its cache.
+
+`query_order` and user-channel updates with fills or a terminal status queue their order even when it is
+applied.
+
+Connect the client before you call `query_order`. The first connection sets a later cutoff than an earlier
+query uses. After a recovery succeeds, scans can miss a fill that precedes the cutoff and reaches the trade
+history late. `LiveNode` connects clients before strategies start.
 
 ### Fill deduplication
 
@@ -931,17 +956,34 @@ When the REST limit is exceeded, Coinbase returns HTTP `429` with this body:
 }
 ```
 
-Each recovery poll reads fills since the first connection and pages through
-[order history](#order-querying). It also reads each matching filled order
-and its complete fill history. This costs at least two discovery requests plus two requests per
-filled order, before pagination and HTTP retries.
-The default five-second interval corresponds to 720 polls per hour before delays. Raise `retry_delay_max_ms`
-to reduce this REST usage; targeted order queries and user updates can trigger additional scans.
+Recovery makes these requests when every listed product is cached, before pagination and HTTP retries:
 
-Against the general Coinbase App quota above, six filled orders yield at least 10,080 requests per
-hour at the default interval, before delays or other traffic. The set of scanned orders grows for
-the lifetime of the client instance. A longer interval reduces the rate but does not bound that
-history, and it also increases the maximum HTTP retry delay.
+- **Discovery.** Each scan makes two requests, one for fills since the first connection and one for
+  [order history](#order-querying).
+- **Venue ID lookups.** Each scan makes one request for every order that has discovered fills but no
+  selected order history report. This includes applied orders.
+- **Order reads.** Recovery makes up to two requests, for order details and fills, for each queued order.
+  Scans do not queue [applied orders](#applied-orders).
+
+Without venue ID lookups, a user-channel fill costs four requests when its order is the only one queued,
+and a poll with nothing queued costs two. `query_order` makes one order lookup before its scan. Applied
+orders that the scan selects add none. These closed orders add requests to every scan:
+
+- Orders that the engine filters or drops add two order reads.
+- Orders with inferred fills add two order reads while the scan finds their venue trades, because the
+  trade IDs do not match.
+- Orders with a fill that the engine voided add two order reads while the cached filled quantity is below
+  the scanned total.
+- Orders with discovered fills that the order history omits add one venue ID lookup, even when applied.
+
+The default five-second interval corresponds to 720 polls per hour before delays. At that interval, six
+orders that each need both order reads on every poll yield at least 10,080 requests per hour, before
+delays or other traffic. This exceeds the general Coinbase App quota above. Targeted order queries and
+user updates with fills or a terminal status trigger additional scans.
+
+Raise `retry_delay_max_ms` to reduce this REST usage. A longer interval also increases the maximum HTTP
+retry delay. It does not bound the fills and order history that each scan pages through, which can grow
+for the lifetime of the client instance.
 
 The adapter also throttles all REST traffic client-side at 30 requests per second. It limits subscribe and
 unsubscribe messages to 8 per second. Thus, it shapes bursts before they reach the venue.
