@@ -10276,6 +10276,7 @@ impl MutationPeer {
             serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
 
         let (status, body) = match mode.as_str() {
+            "rate-limited" => (429, r#"{"error":{"code":"too_many_requests"}}"#.into()),
             "unknown" | "lost" => (503, fixtures["reject_temporary"].to_string()),
             "not-found" => (404, fixtures["reject_missing_order"].to_string()),
             "reject" | "late-reject" => (400, fixtures["reject_parameters"].to_string()),
@@ -11395,6 +11396,564 @@ async fn native_change_ambiguity_reconciles_without_replay(
     })
     .await
     .unwrap();
+}
+
+#[rstest]
+#[case::base("base")]
+#[case::before("before")]
+#[case::during("during")]
+#[case::after("after")]
+#[case::full("full")]
+#[tokio::test]
+async fn native_single_mutation_429_preserves_fills_and_recovers(
+    #[values("amend", "decrease", "cancel")] change: &str,
+    #[case] schedule: &str,
+) {
+    tokio::time::timeout(Duration::from_secs(45), async {
+        let peer = Peer::with_scope(None, 30, 0).await;
+        peer.submissions.ack_gate.add_permits(1);
+        let (harness, mut output, _data) = native_consumer(&peer).await;
+        let order = native_order(&harness, "native-change", OrderSide::Buy, false);
+        let id = order.client_order_id();
+        let cached = || harness.cache().borrow().order(&id).unwrap().clone();
+        let connected = || {
+            harness
+                .exec_engine()
+                .borrow()
+                .get_client(&harness.client_id())
+                .unwrap()
+                .is_connected()
+        };
+        native_submit(&harness, &order, None);
+        let mut bootstrap = native_wait(&mut output, || {
+            native_status(&harness, id) == OrderStatus::Accepted && connected()
+        })
+        .await;
+        let accepted = cached();
+        assert_eq!(
+            accepted.venue_order_id(),
+            Some(VenueOrderId::from("native-1"))
+        );
+        assert_change_429_balance(&harness, dec("1.0001"), dec("0.75"));
+
+        let cutoff = peer.cutoff_read.notified();
+        peer.cutoff_gate
+            .forget_permits(peer.cutoff_gate.available_permits());
+        native_refresh(&harness);
+        cutoff.await;
+        bootstrap.extend(native_dispatch(std::iter::from_fn(|| {
+            output.try_recv().ok()
+        })));
+        assert_eq!(
+            bootstrap
+                .iter()
+                .filter(|event| matches!(event, OrderEventAny::Accepted(_)))
+                .count(),
+            1
+        );
+        assert_eq!(peer.submissions.writes.lock().unwrap().len(), 1);
+
+        let mode = match (change, schedule) {
+            ("amend", "before") => "increase",
+            ("amend", _) => "price",
+            _ => change,
+        };
+        *peer.changes.mode.lock().unwrap() = "rate-limited".into();
+        let command_id = UUID4::new();
+        let started = tokio::time::Instant::now();
+        let pending_status = dispatch_pending_change(&harness, &accepted, mode, command_id);
+        peer.changes.written.notified().await;
+        {
+            let writes = peer.changes.writes.lock().unwrap();
+            assert_eq!(writes.len(), 1);
+            assert_change_wire(&writes[0], mode, &accepted, 0);
+        }
+        assert_eq!(
+            cached().pending_command_ids(Some(pending_status)),
+            [command_id]
+        );
+        assert!(!connected());
+
+        let mut events = Vec::new();
+
+        if matches!(schedule, "before" | "during") {
+            stage_change_429_fill(&peer, &accepted, "0.25", false);
+            if schedule == "before" {
+                complete_change_429_pass(&peer, &mut output, &mut events).await;
+                let [OrderEventAny::Filled(fill)] = events.as_slice() else {
+                    panic!("expected one fill before the 429, received {events:?}");
+                };
+                assert_eq!(fill.last_qty, Quantity::from("0.25"));
+                let working = cached();
+                assert_eq!(
+                    working.pending_command_ids(Some(pending_status)),
+                    [command_id]
+                );
+                assert_change_429_terms(&working, &accepted, "1.25", "0.25", "1.00", "0.600000");
+                assert_change_429_balance(&harness, dec("0.85"), dec("0.60"));
+                assert!(!connected());
+            } else {
+                peer.balance_gate
+                    .forget_permits(peer.balance_gate.available_permits());
+                let reads = peer.balance_reads.load(Ordering::SeqCst);
+                peer.cutoff_gate.add_permits(1);
+                loop {
+                    let read = peer.balance_read.notified();
+                    if peer.balance_reads.load(Ordering::SeqCst) > reads {
+                        break;
+                    }
+                    read.await;
+                }
+                assert_eq!(peer.balance_reads.load(Ordering::SeqCst), reads + 1);
+                assert_eq!(cached().filled_qty(), Quantity::from("0.00"));
+            }
+        }
+
+        let expected_ts = if schedule == "before" {
+            events[0].ts_event()
+        } else {
+            accepted.ts_last()
+        };
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "429 response gate exceeded the HTTP deadline"
+        );
+        peer.changes.ack_gate.add_permits(1);
+        let rejection = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = output.recv().await.unwrap();
+                let order_events = native_dispatch(std::iter::once(event));
+                if let Some(event) = order_events.into_iter().next() {
+                    break event;
+                }
+            }
+        })
+        .await
+        .expect("missing 429 rejection while recovery was gated");
+        assert!(
+            matches!(
+                (&rejection, change),
+                (OrderEventAny::ModifyRejected(_), "amend" | "decrease")
+                    | (OrderEventAny::CancelRejected(_), "cancel")
+            ),
+            "unexpected event at the 429: {rejection:?}"
+        );
+        assert_change_429_rejection(
+            &rejection,
+            &accepted,
+            harness.account_id(),
+            command_id,
+            expected_ts,
+        );
+        events.push(rejection);
+        events.extend(native_dispatch(std::iter::from_fn(|| {
+            output.try_recv().ok()
+        })));
+        assert_eq!(events.len(), if schedule == "before" { 2 } else { 1 });
+        let refused = cached();
+        assert!(refused.pending_command_ids(None).is_empty());
+        if schedule == "before" {
+            assert_eq!(refused.status(), OrderStatus::PartiallyFilled);
+            assert_change_429_terms(&refused, &accepted, "1.25", "0.25", "1.00", "0.600000");
+            assert_change_429_balance(&harness, dec("0.85"), dec("0.60"));
+        } else {
+            assert_eq!(refused.status(), OrderStatus::Accepted);
+            assert_change_429_terms(&refused, &accepted, "1.25", "0.00", "1.25", "0.600000");
+            assert_change_429_balance(&harness, dec("1.0001"), dec("0.75"));
+        }
+        assert!(!connected());
+
+        let full = schedule == "full";
+        if matches!(schedule, "after" | "full") {
+            stage_change_429_fill(&peer, &accepted, if full { "1.25" } else { "0.25" }, full);
+        }
+
+        if schedule == "during" {
+            let next_cutoff = peer.cutoff_read.notified();
+            peer.balance_gate
+                .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+            next_cutoff.await;
+            drain_change_429_pass(&mut output, &mut events);
+        } else {
+            complete_change_429_pass(&peer, &mut output, &mut events).await;
+        }
+
+        let (status, filled, leaves, cash, lock) = match schedule {
+            "base" => (
+                OrderStatus::Accepted,
+                "0.00",
+                "1.25",
+                dec("1.0001"),
+                dec("0.75"),
+            ),
+            "full" => (
+                OrderStatus::Filled,
+                "1.25",
+                "0.00",
+                dec("0.25"),
+                Decimal::ZERO,
+            ),
+            _ => (
+                OrderStatus::PartiallyFilled,
+                "0.25",
+                "1.00",
+                dec("0.85"),
+                dec("0.60"),
+            ),
+        };
+        let working = cached();
+        assert_eq!(working.status(), status);
+        assert_change_429_terms(&working, &accepted, "1.25", filled, leaves, "0.600000");
+        assert_change_429_balance(&harness, cash, lock);
+        assert_change_429_position(&harness, &accepted, dec(filled));
+        assert!(connected());
+        let outcomes = events.len();
+        assert_eq!(outcomes, if schedule == "base" { 1 } else { 2 });
+
+        if schedule != "base" {
+            let fill_index = usize::from(schedule != "before");
+            let OrderEventAny::Filled(fill) = &events[fill_index] else {
+                panic!("expected the fill at index {fill_index}: {events:?}");
+            };
+            assert_eq!(fill.client_order_id, id);
+            assert_eq!(Some(fill.venue_order_id), accepted.venue_order_id());
+            assert_eq!(fill.instrument_id, accepted.instrument_id());
+            assert_eq!(fill.account_id, harness.account_id());
+            assert_eq!(fill.trade_id, TradeId::from("fill-a"));
+            assert_eq!(fill.order_side, OrderSide::Buy);
+            assert_eq!(fill.last_qty, Quantity::from(filled));
+            assert_eq!(fill.last_px, Price::from("0.600000"));
+            assert_eq!(fill.commission.unwrap().as_decimal(), dec("0.0001"));
+            assert!(fill.ts_event > accepted.ts_last());
+        }
+        complete_change_429_pass(&peer, &mut output, &mut events).await;
+        assert_eq!(
+            events.len(),
+            outcomes,
+            "the repeated snapshot emitted another order event"
+        );
+        assert_change_429_balance(&harness, cash, lock);
+        assert!(connected());
+
+        if full {
+            peer.cutoff_gate.add_permits(100);
+        } else {
+            *peer.changes.mode.lock().unwrap() = "success".into();
+            let current = cached();
+            let next_id = match change {
+                "amend" => native_modify(&harness, &current, None, Some(Price::from("0.400000"))),
+                "decrease" => native_modify(&harness, &current, Some(Quantity::from("0.75")), None),
+                "cancel" => native_cancel(&harness, &current),
+                _ => unreachable!(),
+            };
+            assert_ne!(next_id, command_id);
+            peer.changes.written.notified().await;
+            {
+                let writes = peer.changes.writes.lock().unwrap();
+                assert_eq!(writes.len(), 2);
+                assert_change_429_follow_on_wire(&writes[1], change, &current);
+            }
+            assert!(!connected());
+
+            peer.changes.ack_gate.add_permits(1);
+            peer.cutoff_gate.add_permits(100);
+            let (status, quantity, price, leaves) = match change {
+                "amend" => (status, "1.25", "0.400000", leaves),
+                "decrease" => (
+                    status,
+                    "0.75",
+                    "0.600000",
+                    if schedule == "base" { "0.75" } else { "0.50" },
+                ),
+                "cancel" => (OrderStatus::Canceled, "1.25", "0.600000", leaves),
+                _ => unreachable!(),
+            };
+            events.extend(
+                native_wait(&mut output, || {
+                    let current = cached();
+                    current.status() == status
+                        && current.quantity() == Quantity::from(quantity)
+                        && current.price() == Some(Price::from(price))
+                        && connected()
+                })
+                .await,
+            );
+            let final_order = cached();
+            assert_change_429_terms(&final_order, &accepted, quantity, filled, leaves, price);
+            let lock = if change == "cancel" {
+                Decimal::ZERO
+            } else {
+                dec(leaves) * dec(price)
+            };
+            assert_change_429_balance(&harness, cash, lock);
+            assert_change_429_position(&harness, &accepted, dec(filled));
+        }
+
+        native_disconnect(&harness).await;
+        events.extend(native_dispatch(std::iter::from_fn(|| {
+            output.try_recv().ok()
+        })));
+        let additional = &events[outcomes..];
+        match (full, change, additional) {
+            (true, _, []) => {}
+            (false, "amend" | "decrease", [OrderEventAny::Updated(event)]) => {
+                assert_eq!(event.client_order_id, id);
+                assert_eq!(event.venue_order_id, accepted.venue_order_id());
+            }
+            (false, "cancel", [OrderEventAny::Canceled(event)]) => {
+                assert_eq!(event.client_order_id, id);
+                assert_eq!(event.venue_order_id, accepted.venue_order_id());
+            }
+            _ => panic!("unexpected events after the first recovery: {additional:?}"),
+        }
+        assert_eq!(
+            peer.changes.writes.lock().unwrap().len(),
+            if full { 1 } else { 2 }
+        );
+        assert_eq!(peer.submissions.writes.lock().unwrap().len(), 1);
+    })
+    .await
+    .expect("mutation recovery schedule exceeded its watchdog");
+}
+
+fn dispatch_pending_change(
+    harness: &ExecutionHarness,
+    order: &OrderAny,
+    mode: &str,
+    command_id: UUID4,
+) -> OrderStatus {
+    let now = get_atomic_clock_realtime().get_time_ns();
+    let (trader, strategy, instrument, id, venue) = (
+        order.trader_id(),
+        order.strategy_id(),
+        order.instrument_id(),
+        order.client_order_id(),
+        order.venue_order_id(),
+    );
+
+    if mode == "cancel" {
+        let pending = OrderPendingCancel::new(
+            trader,
+            strategy,
+            instrument,
+            id,
+            Some(harness.account_id()),
+            UUID4::new(),
+            now,
+            now,
+            false,
+            venue,
+            Some(command_id),
+        );
+        AsyncRunner::handle_exec_event(ExecutionEvent::Order(OrderEventAny::PendingCancel(
+            pending,
+        )));
+        let command = CancelOrder::new(
+            trader,
+            Some(harness.client_id()),
+            strategy,
+            instrument,
+            id,
+            venue,
+            command_id,
+            now,
+            None,
+            None,
+            None,
+        );
+        harness
+            .exec_engine()
+            .borrow()
+            .get_client(&harness.client_id())
+            .unwrap()
+            .cancel_order(command)
+            .unwrap();
+        OrderStatus::PendingCancel
+    } else {
+        let qty = match mode {
+            "decrease" => Some(Quantity::from("0.50")),
+            "increase" => Some(Quantity::from("1.50")),
+            "price" => None,
+            _ => unreachable!(),
+        };
+        let price = (mode == "price").then(|| Price::from("0.500000"));
+        let pending = OrderPendingUpdate::new(
+            trader,
+            strategy,
+            instrument,
+            id,
+            Some(harness.account_id()),
+            UUID4::new(),
+            now,
+            now,
+            false,
+            venue,
+            order.pending_update_quantity(qty),
+            Some(command_id),
+        );
+        AsyncRunner::handle_exec_event(ExecutionEvent::Order(OrderEventAny::PendingUpdate(
+            pending,
+        )));
+        let command = ModifyOrder::new(
+            trader,
+            Some(harness.client_id()),
+            strategy,
+            instrument,
+            id,
+            venue,
+            qty,
+            price,
+            None,
+            command_id,
+            now,
+            None,
+            None,
+            None,
+        );
+        harness
+            .exec_engine()
+            .borrow()
+            .get_client(&harness.client_id())
+            .unwrap()
+            .modify_order(command)
+            .unwrap();
+        OrderStatus::PendingUpdate
+    }
+}
+
+async fn complete_change_429_pass(
+    peer: &Peer,
+    output: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    events: &mut Vec<OrderEventAny>,
+) {
+    let next_cutoff = peer.cutoff_read.notified();
+    peer.cutoff_gate.add_permits(1);
+    next_cutoff.await;
+    drain_change_429_pass(output, events);
+}
+
+fn drain_change_429_pass(
+    output: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    events: &mut Vec<OrderEventAny>,
+) {
+    let mut account = false;
+    events.extend(native_dispatch(std::iter::from_fn(|| {
+        let event = output.try_recv().ok()?;
+        account |= matches!(event, ExecutionEvent::Account(_));
+        Some(event)
+    })));
+    assert!(
+        account,
+        "the completed recovery pass must publish the account"
+    );
+}
+
+fn stage_change_429_fill(peer: &Peer, accepted: &OrderAny, quantity: &str, terminal: bool) {
+    native_fill(peer, quantity, terminal);
+    let mut fills = peer.fills.lock().unwrap();
+    let fill = &mut fills["fills"][0];
+    let timestamp: jiff::Timestamp = fill["created_time"].as_str().unwrap().parse().unwrap();
+    if timestamp.as_nanosecond() <= i128::from(accepted.ts_last().as_u64()) {
+        let later = jiff::Timestamp::from_nanosecond(i128::from(accepted.ts_last().as_u64()) + 1)
+            .unwrap()
+            .to_string();
+        fill["created_time"] = later.clone().into();
+        peer.orders.lock().unwrap()["orders"][0]["last_update_time"] = later.clone().into();
+        peer.positions.lock().unwrap()["market_positions"][0]["last_updated_ts"] = later.into();
+    }
+}
+
+fn assert_change_429_rejection(
+    event: &OrderEventAny,
+    accepted: &OrderAny,
+    account: AccountId,
+    command_id: UUID4,
+    timestamp: UnixNanos,
+) {
+    let event = event.clone().into_boxed();
+    assert_eq!(event.trader_id(), accepted.trader_id());
+    assert_eq!(event.strategy_id(), accepted.strategy_id());
+    assert_eq!(event.instrument_id(), accepted.instrument_id());
+    assert_eq!(event.client_order_id(), accepted.client_order_id());
+    assert_eq!(event.venue_order_id(), accepted.venue_order_id());
+    assert_eq!(event.account_id(), Some(account));
+    assert_eq!(event.causation_id(), Some(command_id));
+    assert_eq!(event.reason().unwrap().as_str(), "rate limited (HTTP 429)");
+    assert!(!event.reconciliation());
+    assert_eq!(event.ts_event(), timestamp);
+    assert!(event.ts_init() >= timestamp);
+}
+
+fn assert_change_429_terms(
+    current: &OrderAny,
+    original: &OrderAny,
+    quantity: &str,
+    filled: &str,
+    leaves: &str,
+    price: &str,
+) {
+    assert_eq!(current.client_order_id(), original.client_order_id());
+    assert_eq!(current.venue_order_id(), original.venue_order_id());
+    assert_eq!(current.quantity(), Quantity::from(quantity));
+    assert_eq!(current.filled_qty(), Quantity::from(filled));
+    assert_eq!(current.leaves_qty(), Quantity::from(leaves));
+    assert_eq!(current.price(), Some(Price::from(price)));
+}
+
+fn assert_change_429_balance(harness: &ExecutionHarness, cash: Decimal, locked: Decimal) {
+    let balance = native_balance(harness);
+    assert_eq!(balance.total.as_decimal(), cash);
+    assert_eq!(balance.locked.as_decimal(), locked);
+    assert_eq!(balance.free.as_decimal(), cash - locked);
+}
+
+fn assert_change_429_position(harness: &ExecutionHarness, order: &OrderAny, quantity: Decimal) {
+    let cache = harness.cache().borrow();
+    let positions = cache.positions_open_refs(
+        None,
+        Some(&order.instrument_id()),
+        None,
+        Some(&harness.account_id()),
+        None,
+    );
+
+    if quantity.is_zero() {
+        assert!(positions.is_empty());
+    } else {
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].strategy_id, order.strategy_id());
+        assert_eq!(positions[0].signed_decimal_qty(), quantity);
+    }
+}
+
+fn assert_change_429_follow_on_wire(wire: &(String, String), change: &str, order: &OrderAny) {
+    if change == "cancel" {
+        assert_change_wire(wire, "cancel", order, 0);
+        return;
+    }
+    let fixtures: Value =
+        serde_json::from_str(include_str!("../../test_data/rest_requests.json")).unwrap();
+    let instrument = order.instrument_id();
+    let ticker = instrument.symbol.as_str();
+    let venue = order.venue_order_id().unwrap();
+    let body = if change == "amend" {
+        let mut body = fixtures["native_amend"].clone();
+        body["ticker"] = ticker.into();
+        body["price"] = "0.4000".into();
+        body
+    } else {
+        let mut body = fixtures["native_decrease"].clone();
+        body["market_ticker"] = ticker.into();
+        body["reduce_by"] = "0.50".into();
+        body
+    };
+    assert_eq!(
+        *wire,
+        (
+            format!("POST /portfolio/events/orders/{venue}/{change}?subaccount=0 HTTP/1.1"),
+            body.to_string()
+        )
+    );
 }
 
 #[rstest]
