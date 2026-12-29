@@ -534,6 +534,10 @@ impl SpotFeedHandler {
             }
         }
 
+        if value.get("error").is_some() {
+            return self.handle_control_message(value);
+        }
+
         log::debug!("Unhandled message structure: {text}");
         None
     }
@@ -541,17 +545,19 @@ impl SpotFeedHandler {
     /// Logs a control response and yields every `subscribe` answer to the stream, so a consumer
     /// holding a subscription can see the venue reject it rather than infer it from silence.
     fn handle_control_message(&self, value: Value) -> Option<KrakenSpotWsMessage> {
-        // The rate limit refusal names neither a method nor a request
-        let refusal = (value.get("success").and_then(Value::as_bool) == Some(false))
-            .then(|| {
-                value
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
-            .flatten();
+        // The rate limit refusal names no request, and its method is empty or missing
+        let refusal = value
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
 
-        match serde_json::from_value::<KrakenWsResponse>(value) {
+        let response = serde_json::from_value::<KrakenWsResponse>(value);
+        if let (Some(error), Ok(KrakenWsResponse::Other) | Err(_)) = (&refusal, &response) {
+            log::warn!("Kraken refused an unnamed request: {error}");
+            return None;
+        }
+
+        match response {
             Ok(response) => match response {
                 KrakenWsResponse::Subscribe(sub) => {
                     if sub.success {
@@ -599,12 +605,7 @@ impl SpotFeedHandler {
                     None
                 }
                 KrakenWsResponse::Other => {
-                    if let Some(error) = refusal {
-                        log::warn!("Kraken refused an unnamed request: {error}");
-                    } else {
-                        log::debug!("Received unknown control response");
-                    }
-
+                    log::debug!("Received unknown control response");
                     None
                 }
             },

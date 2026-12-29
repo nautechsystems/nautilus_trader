@@ -23,7 +23,6 @@ use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use dashmap::DashMap;
 use futures_util::StreamExt;
-use jiff::Timestamp;
 use nautilus_common::{
     live::{dst::time::Instant, sender::EventSender},
     messages::DataEvent,
@@ -126,11 +125,10 @@ impl FuturesFeed {
         }
 
         // The v1 endpoint accepts the connection and then sends no data
+        let ws_url = config.ws_public_url();
+        let ws_path = ws_url.split(['?', '#']).next().unwrap_or_default();
         anyhow::ensure!(
-            !config
-                .ws_public_url()
-                .trim_end_matches('/')
-                .ends_with("/ws/v1"),
+            !ws_path.trim_end_matches('/').ends_with("/ws/v1"),
             "`ws_public_url` is a Kraken Futures v1 endpoint, but live market data needs a Unified \
              WebSocket endpoint such as {KRAKEN_FUTURES_WS_PUBLIC_URL}"
         );
@@ -718,14 +716,16 @@ pub(super) async fn match_trades_to_feed(
     trades: &mut [TradeTick],
     requested_at: UnixNanos,
 ) {
-    let Some(first) = trades.first() else {
+    let (Some(first), Some(last)) = (trades.first(), trades.last()) else {
         return;
     };
 
-    let from = first
-        .ts_event
-        .max(requested_at.saturating_sub(LIVE_TRADE_DELAY));
+    let overlap_start = requested_at.saturating_sub(LIVE_TRADE_DELAY);
+    if last.ts_event < overlap_start {
+        return;
+    }
 
+    let from = first.ts_event.max(overlap_start);
     if let Err(e) = read_feed_ids(http, instrument_id.symbol.as_str(), trades, from).await {
         log::warn!(
             "Requested trades for {instrument_id} may repeat live ones, since their feed IDs could \
@@ -741,7 +741,7 @@ async fn read_feed_ids(
     trades: &mut [TradeTick],
     from: UnixNanos,
 ) -> anyhow::Result<()> {
-    let mut last_time = None;
+    let mut last_time: Option<UnixNanos> = None;
 
     loop {
         let page = http
@@ -761,14 +761,23 @@ async fn read_feed_ids(
             return Ok(());
         };
 
+        anyhow::ensure!(
+            last_time.is_none_or(|last_time| oldest < last_time),
+            "the history does not lead further back"
+        );
+
         // Kraken returns the trades before `lastTime`, and the next page can hold others of the
         // same instant
-        let next = Timestamp::from_millisecond((oldest.as_u64() / 1_000_000) as i64 + 1)?;
-        anyhow::ensure!(
-            last_time != Some(next),
-            "more than {TRADE_HISTORY_PAGE} trades in one millisecond"
-        );
-        last_time = Some(next);
+        let next = oldest + DurationNanos::new(1);
+        if last_time == Some(next) {
+            log::warn!(
+                "Requested trades for {symbol} may repeat live ones, since Kraken lists at most \
+                 {TRADE_HISTORY_PAGE} trades of one instant"
+            );
+            last_time = Some(oldest);
+        } else {
+            last_time = Some(next);
+        }
     }
 }
 
@@ -834,7 +843,10 @@ fn spawn_resyncs(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::{
+        ops::Range,
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
 
     use axum::{
         Json, Router,
@@ -846,6 +858,7 @@ mod tests {
         response::{IntoResponse, Response},
         routing::get,
     };
+    use jiff::Timestamp;
     use nautilus_common::{
         clients::DataClient,
         live::runner::replace_data_event_sender,
@@ -880,6 +893,7 @@ mod tests {
     const XBT: &str = "PF_XBTUSD";
     const WAIT: Duration = Duration::from_secs(5);
     const START: UnixNanos = UnixNanos::new(1_798_462_000_000_000_000);
+    const CAPTURED_TRADE_TIME: &str = "2026-12-28T12:29:14.978Z";
 
     fn xbt() -> InstrumentId {
         InstrumentId::from("PF_XBTUSD.KRAKEN")
@@ -1485,6 +1499,8 @@ mod tests {
         Refused,
         /// Never answers the first request.
         HangingOnce,
+        /// Answers every request with the newest trades.
+        Unpaged,
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -1596,14 +1612,17 @@ mod tests {
     ) -> Response {
         let previous = state.history_requests.fetch_add(1, Ordering::SeqCst);
         let recent = state.recent_trades.lock().clone();
+        let history = *state.history.lock();
+
         if !recent.is_empty() {
-            return Json(history_page(&recent, query.get("lastTime"))).into_response();
+            let last_time = query.get("lastTime");
+            let last_time = last_time.filter(|_| !matches!(history, History::Unpaged));
+            return Json(history_page(&recent, last_time)).into_response();
         }
 
-        let history = *state.history.lock();
         match history {
             History::HangingOnce if previous == 0 => std::future::pending().await,
-            History::Served | History::HangingOnce => {
+            History::Served | History::HangingOnce | History::Unpaged => {
                 include_str!("../../../test_data/http_futures_trade_history.json").into_response()
             }
             History::Refused => StatusCode::FORBIDDEN.into_response(),
@@ -1813,6 +1832,12 @@ mod tests {
         }
     }
 
+    /// Sets the client's clock to when the captured trades are `age` old.
+    fn age_captured_trades(client: &mut KrakenFuturesDataClient, age: DurationNanos) {
+        let now = UnixNanos::from(CAPTURED_TRADE_TIME) + age;
+        client.clock = Box::leak(Box::new(AtomicTime::new(false, now)));
+    }
+
     fn queued_data(receiver: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>) -> Vec<Data> {
         std::iter::from_fn(|| receiver.try_recv().ok())
             .map(event_data)
@@ -1910,14 +1935,19 @@ mod tests {
         client.disconnect().await.unwrap();
     }
 
-    /// Kraken sends no heartbeat until something is subscribed, so silence must not cost the
-    /// connection, whatever timeout is set for Spot.
     /// The v1 endpoint accepts the connection and answers no Unified request, so an override kept
     /// from v1 would leave the client connected without data.
     #[rstest]
     #[case::kraken(KrakenEnvironment::Live, KRAKEN_FUTURES_WS_URL, false)]
     #[case::proxied(KrakenEnvironment::Live, "ws://localhost:9000/kraken/ws/v1/", false)]
+    #[case::with_query(
+        KrakenEnvironment::Live,
+        "wss://futures.kraken.com/ws/v1?region=eu",
+        false
+    )]
+    #[case::slash_and_query(KrakenEnvironment::Live, "wss://futures.kraken.com/ws/v1/?a=b", false)]
     #[case::unified(KrakenEnvironment::Live, KRAKEN_FUTURES_WS_PUBLIC_URL, true)]
+    #[case::unified_with_query(KrakenEnvironment::Live, "ws://localhost:9000/v2?from=/ws/v1", true)]
     #[case::demo(KrakenEnvironment::Demo, KRAKEN_FUTURES_WS_URL, true)]
     fn test_live_client_refuses_a_v1_override(
         #[case] environment: KrakenEnvironment,
@@ -1944,6 +1974,8 @@ mod tests {
         }
     }
 
+    /// Kraken sends no heartbeat until something is subscribed, so silence must not cost the
+    /// connection, whatever timeout is set for Spot.
     #[rstest]
     #[tokio::test]
     async fn test_silent_feed_keeps_its_connection() {
@@ -2683,9 +2715,13 @@ mod tests {
             .subscribe_index_prices(command!(SubscribeIndexPrices, xbt()))
             .unwrap();
 
-        while venue.ticker_requests() == 0 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        tokio::time::timeout(WAIT, async {
+            while venue.ticker_requests() == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("no ticker request in time");
 
         assert!(queued_data(&mut receiver).is_empty());
 
@@ -2703,8 +2739,6 @@ mod tests {
         client.disconnect().await.unwrap();
     }
 
-    /// The data engine drops a live trade that a warm-up request also returns by its ID and event
-    /// time, so a requested trade must carry both as the feed does.
     async fn next_trades(
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
     ) -> Vec<TradeTick> {
@@ -2720,6 +2754,8 @@ mod tests {
         }
     }
 
+    /// The data engine drops a live trade that a warm-up request also returns by its ID and event
+    /// time, so a requested trade must carry both as the feed does.
     #[rstest]
     #[case::live(KrakenEnvironment::Live, History::Served, true)]
     #[case::history_refused(KrakenEnvironment::Live, History::Refused, false)]
@@ -2735,6 +2771,7 @@ mod tests {
         let (mut client, mut receiver) = venue.client(environment);
         *venue.state.history.lock() = history;
         client.connect().await.unwrap();
+        age_captured_trades(&mut client, LIVE_TRADE_DELAY);
 
         client
             .request_trades(RequestTrades::new(
@@ -2755,7 +2792,7 @@ mod tests {
             .iter()
             .map(|trade| (trade.trade_id.to_string(), trade.ts_event))
             .collect();
-        let requested = UnixNanos::from("2026-12-28T12:29:14.978Z");
+        let requested = UnixNanos::from(CAPTURED_TRADE_TIME);
 
         let mut expected = [
             ("4869708f-57ec-41ee-8afe-8227a457af86", requested),
@@ -2794,6 +2831,7 @@ mod tests {
 
         let mut client = KrakenFuturesDataClient::new(*KRAKEN_CLIENT_ID, config).unwrap();
         client.connect().await.unwrap();
+        age_captured_trades(&mut client, LIVE_TRADE_DELAY);
         venue.state.hold_executions.store(true, Ordering::SeqCst);
 
         for _ in 0..REQUESTS {
@@ -2830,37 +2868,53 @@ mod tests {
         client.disconnect().await.unwrap();
     }
 
-    /// Every trade a live copy can still follow needs the feed's ID, also when one history page is
-    /// too short and when trades of one instant fall on two pages.
     #[rstest]
-    #[case::several_pages(600, 3, 4, 203)]
-    #[case::part_of_a_page(50, 3, 1, 0)]
-    #[case::more_than_a_page_at_once(150, 150, 2, 50)]
+    #[case::newest_can_be_live(0, 1)]
+    #[case::newest_is_too_old(1, 0)]
     #[tokio::test]
-    async fn test_requested_trades_match_recent_history(
-        #[case] count: u64,
-        #[case] trades_an_instant: u64,
-        #[case] pages: usize,
-        #[case] unmatched: usize,
+    async fn test_history_is_read_only_for_trades_that_can_be_live(
+        #[case] nanos_past_the_overlap: u64,
+        #[case] requests: usize,
     ) {
         let venue = Venue::start().await;
         let (mut client, mut receiver) = venue.client(KrakenEnvironment::Live);
         client.connect().await.unwrap();
-        let now = Timestamp::now();
+        let past = DurationNanos::new(nanos_past_the_overlap);
+        age_captured_trades(&mut client, LIVE_TRADE_DELAY + past);
 
-        let sent: Vec<_> = (0..count)
-            .map(|index| RecentTrade {
-                sequence_id: index,
-                time: now - Duration::from_millis((count - 1 - index) / trades_an_instant * 300),
-            })
-            .collect();
+        let start = "2026-12-28T00:00:00Z".parse().unwrap();
+        let trades = requested_trades(&client, &mut receiver, start).await;
 
-        venue.state.recent_trades.lock().clone_from(&sent);
+        let requested = UnixNanos::from(CAPTURED_TRADE_TIME);
+        let matched = trades.iter().filter(|trade| trade.ts_event != requested);
+        assert_eq!(matched.count(), requests * 2);
+        assert_eq!(
+            venue.state.history_requests.load(Ordering::SeqCst),
+            requests
+        );
+        client.disconnect().await.unwrap();
+    }
 
+    #[rstest]
+    #[tokio::test]
+    async fn test_history_is_not_read_without_trades() {
+        let venue = Venue::start().await;
+        let (client, _receiver) = venue.client(KrakenEnvironment::Live);
+
+        match_trades_to_feed(&client.http, xbt(), &mut [], START).await;
+
+        assert_eq!(venue.state.history_requests.load(Ordering::SeqCst), 0);
+    }
+
+    async fn requested_trades(
+        client: &KrakenFuturesDataClient,
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+        start: Timestamp,
+    ) -> Vec<TradeTick> {
         client
             .request_trades(RequestTrades::new(
                 xbt(),
-                Some(now - Duration::from_secs(120)),
+                Some(start),
                 None,
                 None,
                 Some(*KRAKEN_CLIENT_ID),
@@ -2869,13 +2923,31 @@ mod tests {
                 None,
             ))
             .unwrap();
-        let trades = next_trades(&mut receiver).await;
+        next_trades(receiver).await
+    }
+
+    /// Requests the trades in `sent`, and checks that all but the `unmatched` ones carry the ID and
+    /// time of the feed.
+    async fn assert_requested_trades_match(
+        history: History,
+        sent: &[RecentTrade],
+        unmatched: Range<usize>,
+        requests: usize,
+    ) {
+        let venue = Venue::start().await;
+        let (mut client, mut receiver) = venue.client(KrakenEnvironment::Live);
+        client.connect().await.unwrap();
+        *venue.state.history.lock() = history;
+        venue.state.recent_trades.lock().extend_from_slice(sent);
+
+        let start = Timestamp::now() - Duration::from_secs(120);
+        let trades = requested_trades(&client, &mut receiver, start).await;
         assert_eq!(trades.len(), sent.len());
 
-        for (index, (trade, sent)) in trades.iter().zip(&sent).enumerate() {
+        for (index, (trade, sent)) in trades.iter().zip(sent).enumerate() {
             let received = (trade.trade_id.to_string(), trade.ts_event);
 
-            let expected = if index < unmatched {
+            let expected = if unmatched.contains(&index) {
                 let time = sent.time.as_millisecond() as u64;
                 (sent.uid(), UnixNanos::from_millis(time))
             } else {
@@ -2886,8 +2958,84 @@ mod tests {
             assert_eq!(received, expected, "trade {index}");
         }
 
-        assert_eq!(venue.state.history_requests.load(Ordering::SeqCst), pages);
+        assert_eq!(
+            venue.state.history_requests.load(Ordering::SeqCst),
+            requests
+        );
         client.disconnect().await.unwrap();
+    }
+
+    /// Every trade a live copy can still follow needs the feed's ID, also when one history page is
+    /// too short and when trades of one instant fall on two pages.
+    #[rstest]
+    #[case::several_pages(600, 3, 4, 203)]
+    #[case::part_of_a_page(50, 3, 1, 0)]
+    #[tokio::test]
+    async fn test_requested_trades_match_recent_history(
+        #[case] count: u64,
+        #[case] trades_an_instant: u64,
+        #[case] pages: usize,
+        #[case] unmatched: usize,
+    ) {
+        let now = Timestamp::now();
+
+        let sent: Vec<_> = (0..count)
+            .map(|index| RecentTrade {
+                sequence_id: index,
+                time: now - Duration::from_millis((count - 1 - index) / trades_an_instant * 300),
+            })
+            .collect();
+
+        assert_requested_trades_match(History::Served, &sent, 0..unmatched, pages).await;
+    }
+
+    /// Kraken lists at most a page of trades for one instant. Only what is beyond that keeps its
+    /// UUID, not the trades before it.
+    #[rstest]
+    #[case::one_instant(&[150], Duration::ZERO, 5..55, 3)]
+    #[case::exactly_a_page(&[100], Duration::ZERO, 0..0, 3)]
+    #[case::two_instants(&[100, 150], Duration::ZERO, 105..155, 4)]
+    #[case::one_millisecond(&[150], Duration::from_micros(5), 0..0, 2)]
+    #[tokio::test]
+    async fn test_requested_trades_match_around_a_burst(
+        #[case] bursts: &[u32],
+        #[case] spacing: Duration,
+        #[case] unmatched: Range<usize>,
+        #[case] pages: usize,
+    ) {
+        let whole_millisecond = Timestamp::now().as_millisecond() - 1_000;
+        let burst = Timestamp::from_millisecond(whole_millisecond).unwrap();
+        let mut times = vec![burst - Duration::from_secs(1); 5];
+
+        for (index, count) in (0..).zip(bursts) {
+            let start = burst + Duration::from_nanos(index);
+            times.extend((0..*count).map(|trade| start + spacing * trade));
+        }
+
+        times.extend([burst + Duration::from_millis(500); 5]);
+
+        let sent: Vec<_> = (0..)
+            .zip(times)
+            .map(|(sequence_id, time)| RecentTrade { sequence_id, time })
+            .collect();
+
+        assert_requested_trades_match(History::Served, &sent, unmatched, pages).await;
+    }
+
+    /// The lookup must end when a page does not lead further back.
+    #[rstest]
+    #[tokio::test]
+    async fn test_unpaged_history_ends_the_lookup() {
+        let now = Timestamp::now();
+
+        let sent: Vec<_> = (0..150)
+            .map(|index| RecentTrade {
+                sequence_id: index,
+                time: now - Duration::from_millis(150 - index),
+            })
+            .collect();
+
+        assert_requested_trades_match(History::Unpaged, &sent, 0..50, 3).await;
     }
 
     #[rstest]

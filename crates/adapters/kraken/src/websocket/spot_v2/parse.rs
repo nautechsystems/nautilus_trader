@@ -330,7 +330,6 @@ pub fn parse_ws_bar(
     Bar::new_checked(bar_type, open, high, low, close, volume, ts_event, ts_init)
 }
 
-/// Converts a Kraken OHLC interval (minutes) to a Nautilus bar specification.
 pub(crate) fn parse_derivatives_mark_price(
     ticker: &KrakenWsDerivativesTickerData,
     instrument: &InstrumentAny,
@@ -377,6 +376,7 @@ pub(crate) fn parse_derivatives_funding_rate(
     )))
 }
 
+/// Converts a Kraken OHLC interval (minutes) to a Nautilus bar specification.
 fn interval_to_bar_spec(interval: u32) -> anyhow::Result<BarSpecification> {
     let (step, aggregation) = match interval {
         1 => (1, BarAggregation::Minute),

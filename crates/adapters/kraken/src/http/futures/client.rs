@@ -785,12 +785,12 @@ impl KrakenFuturesRawHttpClient {
     pub(crate) async fn get_trade_history(
         &self,
         symbol: &str,
-        last_time: Option<Timestamp>,
+        last_time: Option<UnixNanos>,
         timeout_secs: Option<u64>,
     ) -> anyhow::Result<FuturesTradeHistoryResponse, KrakenHttpError> {
         let mut endpoint = format!("/derivatives/api/v3/history?symbol={symbol}");
         if let Some(last_time) = last_time {
-            endpoint.push_str(&format!("&lastTime={last_time}"));
+            endpoint.push_str(&format!("&lastTime={}", last_time.to_datetime_utc()));
         }
 
         let url = format!("{}{endpoint}", self.base_url.expose());

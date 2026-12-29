@@ -280,10 +280,10 @@ On the live feed:
 - `TradeTick.trade_id` is Kraken's numeric trade ID. The endpoint behind `request_trades()` returns a UUID
   instead, so the adapter also reads the contract's trade history and gives at least the trades of the last
   30 seconds the ID and timestamp of the live feed. Older trades can keep the UUID and a millisecond
-  timestamp, so they do not match the same trades received live. If the lookup fails, the adapter logs a
-  warning and the trades it did not reach keep the UUID.
-  Each `request_trades()` call takes at least one extra HTTP request, which counts toward
-  `max_requests_per_second`.
+  timestamp, so they do not match the same trades received live. If the lookup fails, or more than 100
+  trades share one timestamp, the adapter logs a warning and the trades it did not reach keep the UUID.
+  A `request_trades()` call that returns trades of the last 30 seconds takes at least one extra HTTP
+  request, which counts toward `max_requests_per_second`.
 - Kraken refuses clients that send more than about 25 requests a second, so the adapter sends 15. A
   contract takes one request for its book, one for trades, and one for mark prices and funding rates.
   Subscribing to 200 contracts, or restoring them after a reconnect, takes about 40 seconds. If Kraken

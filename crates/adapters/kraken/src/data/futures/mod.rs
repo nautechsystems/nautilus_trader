@@ -1499,7 +1499,7 @@ impl DataClient for KrakenFuturesDataClient {
 }
 
 #[cfg(test)]
-#[path = "../../benches"]
+#[path = "../../../benches"]
 pub(crate) mod tests {
     // These routines are exercised by Criterion, not the unit-test harness
     #[allow(dead_code)]
@@ -1726,7 +1726,7 @@ pub(crate) mod tests {
 
                 socket
                     .send(Message::text(include_str!(
-                        "../../test_data/ws_futures_book_snapshot.json"
+                        "../../../test_data/ws_futures_book_snapshot.json"
                     )))
                     .await
                     .unwrap();
@@ -1754,7 +1754,7 @@ pub(crate) mod tests {
         let timestamp = Instant::now();
         tracker.track(id, 1, timestamp);
         let snapshot: KrakenFuturesBookSnapshot = serde_json::from_str(include_str!(
-            "../../test_data/ws_futures_book_snapshot.json"
+            "../../../test_data/ws_futures_book_snapshot.json"
         ))
         .unwrap();
         let message = KrakenFuturesWsMessage::BookSnapshot(snapshot);
@@ -1804,12 +1804,13 @@ pub(crate) mod tests {
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let sender = sender.into();
         let mut snapshot: KrakenFuturesBookSnapshot = serde_json::from_str(include_str!(
-            "../../test_data/ws_futures_book_snapshot.json"
+            "../../../test_data/ws_futures_book_snapshot.json"
         ))
         .unwrap();
-        let mut delta: KrakenFuturesBookDelta =
-            serde_json::from_str(include_str!("../../test_data/ws_futures_book_delta.json"))
-                .unwrap();
+        let mut delta: KrakenFuturesBookDelta = serde_json::from_str(include_str!(
+            "../../../test_data/ws_futures_book_delta.json"
+        ))
+        .unwrap();
 
         let original = BookStream::new(0);
 
@@ -1953,7 +1954,7 @@ pub(crate) mod tests {
         let clock: &'static AtomicTime = Box::leak(Box::new(AtomicTime::new(false, ts1)));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let sender: EventSender<DataEvent> = tx.into();
-        let json = include_str!("../../test_data/ws_futures_book_snapshot.json");
+        let json = include_str!("../../../test_data/ws_futures_book_snapshot.json");
         let snapshot: KrakenFuturesBookSnapshot = serde_json::from_str(json).unwrap();
 
         let delta = |side, price, qty, seq, timestamp| {
@@ -2099,7 +2100,7 @@ pub(crate) mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let sender = tx.into();
         let mut initial: KrakenFuturesBookSnapshot = serde_json::from_str(include_str!(
-            "../../test_data/ws_futures_book_snapshot.json"
+            "../../../test_data/ws_futures_book_snapshot.json"
         ))
         .unwrap();
         initial.bids[0].price = dec!(100.0);
@@ -2219,7 +2220,7 @@ pub(crate) mod tests {
         let clock = Box::leak(Box::new(AtomicTime::new(false, ts1)));
         let mut order_books = AHashMap::new();
         let snapshot: KrakenFuturesBookSnapshot = serde_json::from_str(include_str!(
-            "../../test_data/ws_futures_book_snapshot.json"
+            "../../../test_data/ws_futures_book_snapshot.json"
         ))
         .unwrap();
 
@@ -2349,7 +2350,7 @@ pub(crate) mod tests {
         let clock = Box::leak(Box::new(AtomicTime::new(false, ts1)));
         let mut order_books = AHashMap::new();
         let snapshot: KrakenFuturesBookSnapshot = serde_json::from_str(include_str!(
-            "../../test_data/ws_futures_book_snapshot.json"
+            "../../../test_data/ws_futures_book_snapshot.json"
         ))
         .unwrap();
 
@@ -2491,7 +2492,7 @@ pub(crate) mod tests {
 
     fn futures_instrument() -> InstrumentAny {
         let response: FuturesInstrumentsResponse = serde_json::from_str(include_str!(
-            "../../test_data/http_futures_instruments.json"
+            "../../../test_data/http_futures_instruments.json"
         ))
         .unwrap();
         parse_futures_instrument(

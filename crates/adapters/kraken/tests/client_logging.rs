@@ -129,7 +129,7 @@ async fn test_spot_connection_logging(#[case] backend: TransportBackend) {
 
 /// Kraken's rate limit refusal names no request, so the log is the only trace of a lost subscribe.
 #[tokio::test]
-async fn test_unnamed_refusal_logs_a_warning() {
+async fn test_unnamed_refusals_log_a_warning() {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
 
@@ -140,8 +140,12 @@ async fn test_unnamed_refusal_logs_a_warning() {
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-        let refusal = r#"{"error":"Rate limit exceeded","method":"","success":false}"#;
-        socket.send(Message::text(refusal)).await.unwrap();
+        for refusal in [
+            r#"{"error":"Rate limit exceeded","method":"","success":false}"#,
+            r#"{"error":"Refused without a method","success":false}"#,
+        ] {
+            socket.send(Message::text(refusal)).await.unwrap();
+        }
 
         while socket.next().await.is_some() {}
     });
@@ -159,10 +163,13 @@ async fn test_unnamed_refusal_logs_a_warning() {
     client.connect().await.unwrap();
 
     let warned = tokio::time::timeout(Duration::from_secs(5), async {
-        while !messages().iter().any(|(level, message)| {
-            *level == log::Level::Warn && message.contains("Rate limit exceeded")
-        }) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        for refusal in ["Rate limit exceeded", "Refused without a method"] {
+            while !messages()
+                .iter()
+                .any(|(level, message)| *level == log::Level::Warn && message.contains(refusal))
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         }
     })
     .await;
