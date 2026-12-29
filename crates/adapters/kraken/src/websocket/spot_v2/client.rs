@@ -114,13 +114,20 @@ pub struct KrakenSpotWebSocketClient {
     /// Every `book` subscribe sent and not yet answered, by request id, so the data client can
     /// match the venue's answer to the subscription behind it.
     book_requests: BookRequests,
-    /// Latest `instrument` subscribe request id awaiting the venue's answer.
-    instrument_request: Arc<parking_lot::Mutex<Option<u64>>>,
+    /// Latest `instrument` subscribe request awaiting the venue's answer, bound to its epoch.
+    instrument_request: Arc<parking_lot::Mutex<Option<PendingInstrumentRequest>>>,
     l3_subscriptions: L2Depths,
     l3_depths: Arc<parking_lot::Mutex<ahash::AHashMap<String, u32>>>,
     transport_backend: TransportBackend,
     proxy_url: Option<SecretString>,
     socket_control: Option<SocketControl>,
+}
+
+/// An in-flight public `instrument` subscribe request bound to its connection epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PendingInstrumentRequest {
+    pub(crate) epoch: u64,
+    pub(crate) req_id: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -133,10 +140,18 @@ struct SpotBookWriter {
 impl SpotBookWriter {
     fn queue(&self, operation: SpotBookOperation) -> Result<u64, KrakenWsError> {
         let epoch = self.epoch.load(Ordering::Acquire);
+        self.queue_for_epoch(epoch, operation)?;
+        Ok(epoch)
+    }
+
+    fn queue_for_epoch(
+        &self,
+        epoch: u64,
+        operation: SpotBookOperation,
+    ) -> Result<(), KrakenWsError> {
         self.tx
             .send(SpotBookWrite { epoch, operation })
-            .map_err(|e| KrakenWsError::ConnectionError(e.to_string()))?;
-        Ok(epoch)
+            .map_err(|e| KrakenWsError::ConnectionError(e.to_string()))
     }
 }
 
@@ -1729,8 +1744,10 @@ impl KrakenSpotWebSocketClient {
         Arc::clone(&self.book_requests)
     }
 
-    /// Returns a shared handle to the active `instrument` subscribe request id.
-    pub(crate) fn instrument_request_handle(&self) -> Arc<parking_lot::Mutex<Option<u64>>> {
+    /// Returns a shared handle to the active `instrument` subscribe request.
+    pub(crate) fn instrument_request_handle(
+        &self,
+    ) -> Arc<parking_lot::Mutex<Option<PendingInstrumentRequest>>> {
         Arc::clone(&self.instrument_request)
     }
 
@@ -1876,31 +1893,46 @@ impl KrakenSpotWebSocketClient {
         &self,
         include_tokenized_assets: bool,
     ) -> Result<(), KrakenWsError> {
+        let _book_commands = self.book_commands.lock().await;
+        let writer =
+            self.book_writer.read().clone().ok_or_else(|| {
+                KrakenWsError::ConnectionError("No active Spot book writer".into())
+            })?;
         let key = KrakenWsChannel::Instrument.as_ref();
+
         if !self.subscriptions.add_reference(key) {
             return Ok(());
         }
 
-        self.subscriptions.mark_subscribe(key);
+        let epoch = writer.epoch.load(Ordering::Acquire);
         let req_id = self.get_next_req_id();
-        *self.instrument_request.lock() = Some(req_id);
-
         let request = Self::build_instrument_subscribe_request(include_tokenized_assets, req_id);
-
-        let payload = match self.send_command(&request).await {
-            Ok(payload) => payload,
+        let payload = match serde_json::to_string(&request) {
+            Ok(serialized) => SecretString::from(serialized),
             Err(e) => {
-                let mut current = self.instrument_request.lock();
-                if *current == Some(req_id) {
-                    *current = None;
-                }
-                drop(current);
                 self.subscriptions.remove_reference(key);
-                self.subscriptions.mark_unsubscribe(key);
-                self.subscriptions.confirm_unsubscribe(key);
-                return Err(e);
+                return Err(KrakenWsError::from(e));
             }
         };
+
+        let pending = PendingInstrumentRequest { epoch, req_id };
+        self.subscriptions.mark_subscribe(key);
+        *self.instrument_request.lock() = Some(pending);
+
+        if let Err(e) =
+            writer.queue_for_epoch(epoch, SpotBookOperation::Send(payload.clone(), None))
+        {
+            let mut current = self.instrument_request.lock();
+
+            if *current == Some(pending) {
+                *current = None;
+            }
+            drop(current);
+            self.subscriptions.remove_reference(key);
+            self.subscriptions.mark_unsubscribe(key);
+            self.subscriptions.confirm_unsubscribe(key);
+            return Err(e);
+        }
 
         self.subscriptions.confirm_subscribe(key);
         self.subscription_payloads
@@ -1911,28 +1943,60 @@ impl KrakenSpotWebSocketClient {
         Ok(())
     }
 
-    /// Re-sends the public `instrument` channel subscription with a fresh `req_id`,
-    /// used to recover after Kraken rejects an earlier `instrument` subscribe request.
+    /// Re-sends the public `instrument` channel subscription with a fresh `req_id` when the
+    /// connection is still on `expected_epoch` and no other `instrument` request is in flight.
+    ///
+    /// Returns `Ok(true)` if the retry was queued, or `Ok(false)` if a reconnect or in-flight
+    /// replay superseded `expected_epoch`.
     pub(crate) async fn resubscribe_instruments(
         &self,
         include_tokenized_assets: bool,
-    ) -> Result<(), KrakenWsError> {
-        let key = KrakenWsChannel::Instrument.as_ref();
-        self.subscriptions.mark_subscribe(key);
-        let req_id = self.get_next_req_id();
-        *self.instrument_request.lock() = Some(req_id);
-
-        let request = Self::build_instrument_subscribe_request(include_tokenized_assets, req_id);
-        let payload = match self.send_command(&request).await {
-            Ok(payload) => payload,
-            Err(e) => {
-                let mut current = self.instrument_request.lock();
-                if *current == Some(req_id) {
-                    *current = None;
-                }
-                return Err(e);
-            }
+        expected_epoch: u64,
+    ) -> Result<bool, KrakenWsError> {
+        let _book_commands = self.book_commands.lock().await;
+        let Some(writer) = self.book_writer.read().clone() else {
+            return Ok(false);
         };
+
+        if writer.epoch.load(Ordering::Acquire) != expected_epoch
+            || writer.transport_epoch.load(Ordering::Acquire) != expected_epoch
+        {
+            log::debug!(
+                "Skipping Kraken Spot instrument retry for superseded epoch {expected_epoch}"
+            );
+            return Ok(false);
+        }
+
+        if self.instrument_request.lock().is_some() {
+            log::debug!(
+                "Skipping Kraken Spot instrument retry while another instrument request is in flight"
+            );
+            return Ok(false);
+        }
+
+        let key = KrakenWsChannel::Instrument.as_ref();
+        let req_id = self.get_next_req_id();
+        let request = Self::build_instrument_subscribe_request(include_tokenized_assets, req_id);
+        let payload = SecretString::from(serde_json::to_string(&request)?);
+        let pending = PendingInstrumentRequest {
+            epoch: expected_epoch,
+            req_id,
+        };
+
+        self.subscriptions.mark_subscribe(key);
+        *self.instrument_request.lock() = Some(pending);
+
+        if let Err(e) = writer.queue_for_epoch(
+            expected_epoch,
+            SpotBookOperation::Send(payload.clone(), None),
+        ) {
+            let mut current = self.instrument_request.lock();
+
+            if *current == Some(pending) {
+                *current = None;
+            }
+            return Err(e);
+        }
 
         self.subscriptions.confirm_subscribe(key);
         self.subscription_payloads
@@ -1940,7 +2004,7 @@ impl KrakenSpotWebSocketClient {
             .await
             .insert(key.to_string(), payload);
 
-        Ok(())
+        Ok(true)
     }
 
     fn build_instrument_subscribe_request(
@@ -2093,7 +2157,7 @@ struct SpotReplay {
     book_commands: Arc<tokio::sync::Mutex<()>>,
     book_writer: SpotBookWriter,
     book_requests: BookRequests,
-    instrument_request: Arc<parking_lot::Mutex<Option<u64>>>,
+    instrument_request: Arc<parking_lot::Mutex<Option<PendingInstrumentRequest>>>,
     req_ids: Arc<AtomicU64>,
 }
 
@@ -2208,13 +2272,13 @@ impl SpotReplay {
         // replays so wire-precision metadata is sent first and tied to this connection epoch.
         if let Some(payload) = payloads.get(instrument_topic)
             && let Some((payload, _)) =
-                self.replay_payload(instrument_topic, payload, token.as_ref())
+                self.replay_payload(instrument_topic, payload, token.as_ref(), epoch)
         {
             self.subscriptions.mark_subscribe(instrument_topic);
 
             if let Err(e) = self
                 .book_writer
-                .queue(SpotBookOperation::Send(payload, None))
+                .queue_for_epoch(epoch, SpotBookOperation::Send(payload, None))
             {
                 log::error!("Failed to replay instrument subscription: {e}");
             }
@@ -2225,7 +2289,7 @@ impl SpotReplay {
                 continue;
             }
 
-            let payload = self.replay_payload(topic, payload, token.as_ref());
+            let payload = self.replay_payload(topic, payload, token.as_ref(), epoch);
 
             let Some((payload, cancel)) = payload else {
                 continue;
@@ -2292,10 +2356,11 @@ impl SpotReplay {
 
         let token = self.auth_token.read().await.clone();
         let payloads = self.payloads.read().await;
+        let epoch = self.book_writer.epoch.load(Ordering::Acquire);
 
         let Some((payload, cancel)) = payloads
             .get("executions")
-            .and_then(|payload| self.replay_payload("executions", payload, token.as_ref()))
+            .and_then(|payload| self.replay_payload("executions", payload, token.as_ref(), epoch))
         else {
             return;
         };
@@ -2334,6 +2399,7 @@ impl SpotReplay {
         topic: &str,
         payload: &SecretString,
         token: Option<&SecretString>,
+        epoch: u64,
     ) -> Option<(SecretString, Option<CancellationToken>)> {
         let payload = if requires_token(topic) {
             let Some(token) = token else {
@@ -2367,7 +2433,7 @@ impl SpotReplay {
             )
             .map(|(payload, cancel)| (payload, Some(cancel)))
         } else if topic == KrakenWsChannel::Instrument.as_ref() {
-            record_instrument_replay(&payload, &self.instrument_request, &self.req_ids)
+            record_instrument_replay(&payload, &self.instrument_request, &self.req_ids, epoch)
                 .map(|payload| (payload, None))
         } else {
             Some((payload, None))
@@ -2383,8 +2449,9 @@ fn begin_resubscribe(subscriptions: &SubscriptionState, book_requests: &BookRequ
 
 fn record_instrument_replay(
     payload: &SecretString,
-    instrument_request: &parking_lot::Mutex<Option<u64>>,
+    instrument_request: &parking_lot::Mutex<Option<PendingInstrumentRequest>>,
     req_ids: &AtomicU64,
+    epoch: u64,
 ) -> Option<SecretString> {
     let mut request: KrakenWsRequest = serde_json::from_str(payload.expose_secret())
         .inspect_err(|e| log::error!("Failed to parse stored instrument subscription: {e}"))
@@ -2394,7 +2461,7 @@ fn record_instrument_replay(
     let payload = serde_json::to_string(&request)
         .inspect_err(|e| log::error!("Failed to serialize instrument replay: {e}"))
         .ok()?;
-    *instrument_request.lock() = Some(req_id);
+    *instrument_request.lock() = Some(PendingInstrumentRequest { epoch, req_id });
 
     Some(SecretString::from(payload))
 }
@@ -4106,6 +4173,73 @@ mod tests {
 
         assert_book_unsubscribe_payload(payload.expose_secret(), "BTC/USD", 10);
         assert!(book_rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_resubscribe_instruments_coordinates_with_replay_and_epoch() {
+        let client = test_client_without_credentials();
+        let mut book_rx = book_queue(&client);
+        let writer = client.book_writer.read().as_ref().unwrap().clone();
+
+        // Simulate a reconnect replay holding `book_commands` while advancing the connection
+        // from epoch 0 to epoch 1 and recording its replayed `instrument` request id.
+        let guard = client.book_commands.lock().await;
+        let retry_client = client.clone();
+        let stale_retry =
+            tokio::spawn(async move { retry_client.resubscribe_instruments(true, 0).await });
+        tokio::task::yield_now().await;
+        assert!(
+            book_rx.try_recv().is_err(),
+            "instrument retry must wait while book_commands is held"
+        );
+
+        let replayed = PendingInstrumentRequest {
+            epoch: 1,
+            req_id: 77,
+        };
+        writer.epoch.store(1, Ordering::Release);
+        writer.transport_epoch.store(1, Ordering::Release);
+        *client.instrument_request.lock() = Some(replayed);
+        drop(guard);
+
+        let sent = stale_retry.await.unwrap().unwrap();
+        assert!(!sent, "stale epoch-0 retry must not send after reconnect");
+        assert_eq!(*client.instrument_request.lock(), Some(replayed));
+        assert!(book_rx.try_recv().is_err());
+
+        // Even on the current epoch, a retry must not overwrite an in-flight replay request
+        let skipped = client.resubscribe_instruments(true, 1).await.unwrap();
+        assert!(!skipped);
+        assert_eq!(*client.instrument_request.lock(), Some(replayed));
+        assert!(book_rx.try_recv().is_err());
+
+        // Once the replayed request is rejected (cleared), a current-epoch retry queues cleanly
+        *client.instrument_request.lock() = None;
+        let retried = client.resubscribe_instruments(true, 1).await.unwrap();
+        assert!(retried);
+
+        let active = client
+            .instrument_request
+            .lock()
+            .expect("retry should record PendingInstrumentRequest");
+        assert_eq!(active.epoch, 1);
+
+        let queued = book_rx.try_recv().expect("queued instrument retry");
+        assert_eq!(queued.epoch, 1);
+
+        let SpotBookOperation::Send(payload, _) = queued.operation else {
+            panic!("expected SpotBookOperation::Send");
+        };
+        let value: serde_json::Value =
+            serde_json::from_str(payload.expose_secret()).expect("valid JSON");
+        assert_eq!(value["method"], serde_json::json!("subscribe"));
+        assert_eq!(value["params"]["channel"], serde_json::json!("instrument"));
+        assert_eq!(
+            value["params"]["include_tokenized_assets"],
+            serde_json::json!(true)
+        );
+        assert_eq!(value["req_id"], serde_json::json!(active.req_id));
     }
 
     fn assert_book_subscribe_payload(payload: &str, symbol: &str, depth: u32) {

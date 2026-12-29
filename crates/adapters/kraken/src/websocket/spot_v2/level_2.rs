@@ -381,6 +381,24 @@ impl L2BookState {
         self.sync.defer_deadline(instrument_id, now);
     }
 
+    /// Invalidates an active shadow book after a mid-session instrument definition update so
+    /// consumers receive a fresh snapshot instead of incremental deltas against a cleared book.
+    pub(crate) fn resync_if_active(
+        &mut self,
+        instrument_id: InstrumentId,
+        subscription: L2Subscription,
+        now: Instant,
+        reason: &str,
+    ) -> Option<L2ResyncRequest> {
+        if !self.books.contains_key(&instrument_id)
+            || self.live_request.get(&instrument_id) != Some(&subscription.latest_request)
+        {
+            return None;
+        }
+
+        self.invalidate(instrument_id, subscription, now, reason)
+    }
+
     pub(crate) fn reject_subscription(
         &mut self,
         instrument_id: InstrumentId,

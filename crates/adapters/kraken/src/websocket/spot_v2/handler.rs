@@ -51,7 +51,10 @@ use crate::{
     common::consts::{KRAKEN_RATE_LIMIT_KEY_ORDER, KRAKEN_RATE_LIMIT_KEY_SUBSCRIPTION},
     websocket::{
         error::KrakenWsError,
-        spot_v2::level_3::messages::{KrakenL3Snapshot, KrakenL3UpdateData},
+        spot_v2::{
+            client::PendingInstrumentRequest,
+            level_3::messages::{KrakenL3Snapshot, KrakenL3UpdateData},
+        },
     },
 };
 
@@ -93,7 +96,7 @@ pub(super) struct SpotFeedHandler {
     pending_messages: VecDeque<KrakenSpotWsMessage>,
     book_rx: Option<tokio::sync::mpsc::UnboundedReceiver<SpotBookWrite>>,
     book_requests: BookRequests,
-    instrument_request: Arc<Mutex<Option<u64>>>,
+    instrument_request: Arc<Mutex<Option<PendingInstrumentRequest>>>,
     book_write: Option<BoxFuture<'static, ()>>,
     /// Restores the executions subscription beside the feed; a new connection retires it.
     executions_recovery: Option<BoxFuture<'static, ()>>,
@@ -133,7 +136,10 @@ impl SpotFeedHandler {
         self.book_requests = book_requests;
     }
 
-    pub(super) fn track_instrument_request(&mut self, instrument_request: Arc<Mutex<Option<u64>>>) {
+    pub(super) fn track_instrument_request(
+        &mut self,
+        instrument_request: Arc<Mutex<Option<PendingInstrumentRequest>>>,
+    ) {
         self.instrument_request = instrument_request;
     }
 
@@ -317,7 +323,10 @@ impl SpotFeedHandler {
                 ..
             } => {
                 self.book_requests.lock().contains_key(req_id)
-                    || *self.instrument_request.lock() == Some(*req_id)
+                    || self
+                        .instrument_request
+                        .lock()
+                        .is_some_and(|pending| pending.req_id == *req_id)
             }
             _ => false,
         }
@@ -1583,7 +1592,10 @@ mod tests {
         subscriptions.mark_subscribe("instrument");
         subscriptions.confirm_subscribe("instrument");
 
-        let instrument_request = Arc::new(Mutex::new(Some(42)));
+        let instrument_request = Arc::new(Mutex::new(Some(PendingInstrumentRequest {
+            epoch: 0,
+            req_id: 42,
+        })));
         let mut handler = SpotFeedHandler::new(signal, cmd_rx, raw_rx, subscriptions);
         handler.track_instrument_request(Arc::clone(&instrument_request));
 
