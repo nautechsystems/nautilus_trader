@@ -741,6 +741,24 @@ See [Spot](#spot) for additional restrictions on routed pairs.
 | `TRAILING_STOP_LIMIT`  | N/A                | -         | *Not supported by Deribit*.             |
 | `MARKET_TO_LIMIT`      | `market_limit`     | -         | *Not currently implemented*.            |
 
+### Option premium tick sizes
+
+For plain options, the adapter sets `price_increment` to the contract's base `tick_size`.
+It does not store Deribit's price-dependent `tick_size_steps` on the option or apply them to order prices.
+
+Check the premium before you submit or amend a limit order.
+
+1. Look up the contract by `instrument_name` and read the raw response from
+   [Deribit's `public/get_instrument`](https://docs.deribit.com/api-reference/market-data/public-get_instrument).
+1. Compare the premium with the `above_price` thresholds in `tick_size_steps`. Below the first threshold
+   or if there are no steps, use the base `tick_size`. Between thresholds or above the last one,
+   use the `tick_size` of the step with the highest threshold below the premium.
+1. Check that the premium is an exact multiple of that tick size.
+
+For example, if the base tick is `0.0001` BTC and the tick above `0.005` BTC is `0.0005` BTC,
+`0.0061` BTC fails the tick size check despite being a multiple of the base tick.
+The premium `0.0065` BTC passes because it equals 13 ticks of `0.0005` BTC.
+
 ### Execution instructions
 
 | Instruction      | Supported | Notes                                                                                   |
