@@ -150,6 +150,7 @@ struct TestServerState {
     transient_upgrade_failures: Arc<AtomicUsize>,
     reject_upgrade: Arc<AtomicBool>,
     subscribes: Arc<tokio::sync::Mutex<Vec<Value>>>,
+    subscribe_answers: Arc<tokio::sync::Mutex<AHashMap<String, Value>>>,
     unsubscribes: Arc<tokio::sync::Mutex<Vec<Value>>>,
     unsubscribe_answers: Arc<tokio::sync::Mutex<AHashMap<String, Vec<Value>>>>,
     send_txs: Arc<tokio::sync::Mutex<Vec<Value>>>,
@@ -265,6 +266,14 @@ async fn handle_socket(socket: WebSocket, state: Arc<TestServerState>) {
                             }
                             _ => json!({"type":"subscribed", "channel": channel}),
                         };
+
+                        let ack = state
+                            .subscribe_answers
+                            .lock()
+                            .await
+                            .get(&channel)
+                            .cloned()
+                            .unwrap_or(ack);
 
                         if mode != 1
                             && sink
@@ -2962,6 +2971,248 @@ async fn test_new_session_reconnect_replays_only_current_subscriptions() {
             json!({"type": "subscribe", "channel": "ticker/1"}),
         ]
     );
+}
+
+// Closes the socket after one quotes subscribe and holds the reconnect until the test allows it
+async fn hold_reconnect(state: &TestServerState, harness: &ClientHarness) {
+    state
+        .transient_upgrade_failures
+        .store(usize::MAX, Ordering::SeqCst);
+    state
+        .drop_after_next_subscribe
+        .store(true, Ordering::SeqCst);
+    let id = harness.instrument(SPOT_MARKET_INDEX);
+    harness.client.subscribe_quotes(id).await.unwrap();
+    wait_until_async(
+        || async { !harness.client.is_active() },
+        Duration::from_secs(10),
+    )
+    .await;
+}
+
+#[rstest]
+#[case::limit(
+    json!({"error": {"code": 23001, "message": "Too Many Subscriptions!"}}),
+    "code 23001: too many subscriptions"
+)]
+#[case::invalid_channel(
+    json!({"error": {"code": 30005, "message": "Invalid Channel:  (marketId)"}}),
+    "code 30005: invalid channel"
+)]
+#[tokio::test]
+async fn subscribes_during_reconnect_are_sent_once_and_fail_only_the_rejected(
+    #[case] rejection: Value,
+    #[case] reason: &str,
+) {
+    let state = Arc::new(TestServerState::default());
+    state
+        .subscribe_answers
+        .lock()
+        .await
+        .insert("trade:1".to_string(), rejection);
+    let addr = start_ws_server(state.clone()).await;
+    let mut harness = ClientHarness::build(addr).await;
+    let id = harness.instrument(PERP_MARKET_INDEX);
+    let rejected_id = harness.instrument(SECOND_MARKET_INDEX);
+    hold_reconnect(&state, &harness).await;
+
+    let client = harness.client.clone();
+    let mut rejected = Box::pin(client.subscribe_trades(rejected_id));
+    let mut book = Box::pin(client.subscribe_book(id));
+    let mut trades = Box::pin(client.subscribe_trades(id));
+
+    // The first poll queues each subscribe before the reconnect
+    assert!(futures_util::poll!(rejected.as_mut()).is_pending());
+    assert!(futures_util::poll!(book.as_mut()).is_pending());
+    assert!(futures_util::poll!(trades.as_mut()).is_pending());
+    state.transient_upgrade_failures.store(0, Ordering::SeqCst);
+
+    let (rejected, book, trades) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(rejected, book, trades)
+    })
+    .await
+    .expect("every subscribe must answer");
+
+    let mut channels: Vec<_> = state
+        .subscribes()
+        .await
+        .into_iter()
+        .map(|frame| frame["channel"].as_str().unwrap().to_string())
+        .collect();
+    channels[1..].sort_unstable();
+
+    book.unwrap();
+    trades.unwrap();
+    assert_eq!(
+        rejected.unwrap_err().to_string(),
+        format!(
+            "client error: subscription trade:1 failed after 1 attempts: venue rejected the \
+             WebSocket subscribe with {reason}"
+        )
+    );
+    assert_eq!(
+        channels,
+        [
+            "ticker/2048",
+            "order_book/0",
+            "ticker/2048",
+            "trade/0",
+            "trade/1"
+        ]
+    );
+    harness.client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::limit(
+    json!({"error": {"code": 23001, "message": "Too Many Subscriptions!"}}),
+    "code 23001: too many subscriptions"
+)]
+#[case::invalid_channel(
+    json!({"error": {"code": 30005, "message": "Invalid Channel:  (marketId)"}}),
+    "code 30005: invalid channel"
+)]
+#[tokio::test]
+async fn subscribes_pending_at_a_drop_are_replayed_and_fail_only_the_rejected(
+    #[case] rejection: Value,
+    #[case] reason: &str,
+) {
+    let state = Arc::new(TestServerState::default());
+    state
+        .subscribe_answers
+        .lock()
+        .await
+        .insert("trade:1".to_string(), rejection);
+    let addr = start_ws_server(state.clone()).await;
+    let mut harness = ClientHarness::build(addr).await;
+    let id = harness.instrument(PERP_MARKET_INDEX);
+    let rejected_id = harness.instrument(SECOND_MARKET_INDEX);
+    state.nonbook_acks_silent.store(1, Ordering::SeqCst);
+    state.book_ack_mode.store(1, Ordering::SeqCst);
+
+    // The first connection answers only the rejected subscribe, then closes
+    let client = harness.client.clone();
+    let mut trades = Box::pin(client.subscribe_trades(id));
+    let mut book = Box::pin(client.subscribe_book(id));
+    let mut rejected = Box::pin(client.subscribe_trades(rejected_id));
+    assert!(futures_util::poll!(trades.as_mut()).is_pending());
+    assert!(futures_util::poll!(book.as_mut()).is_pending());
+    wait_until_async(
+        || async { state.subscribes().await.len() == 2 },
+        Duration::from_secs(10),
+    )
+    .await;
+    state
+        .transient_upgrade_failures
+        .store(usize::MAX, Ordering::SeqCst);
+    state
+        .drop_after_next_subscribe
+        .store(true, Ordering::SeqCst);
+    assert!(futures_util::poll!(rejected.as_mut()).is_pending());
+    wait_until_async(
+        || async { !harness.client.is_active() },
+        Duration::from_secs(10),
+    )
+    .await;
+
+    state.subscribe_answers.lock().await.insert(
+        "order_book:0".to_string(),
+        load_json("ws_order_book_subscribed.json"),
+    );
+    state.book_ack_mode.store(0, Ordering::SeqCst);
+    state.transient_upgrade_failures.store(0, Ordering::SeqCst);
+
+    let (trades, book, rejected) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(trades, book, rejected)
+    })
+    .await
+    .expect("every subscribe must answer");
+
+    let event = next_event_matching(&mut harness.client, Duration::from_secs(10), |event| {
+        matches!(event, NautilusWsMessage::Deltas(_))
+    })
+    .await;
+
+    let mut channels: Vec<_> = state
+        .subscribes()
+        .await
+        .into_iter()
+        .map(|frame| frame["channel"].as_str().unwrap().to_string())
+        .collect();
+    channels[..3].sort_unstable();
+    channels[3..].sort_unstable();
+
+    trades.unwrap();
+    book.unwrap();
+    assert_eq!(
+        rejected.unwrap_err().to_string(),
+        format!(
+            "client error: subscription trade:1 failed after 1 attempts: venue rejected the \
+             WebSocket subscribe with {reason}"
+        )
+    );
+
+    let Some(NautilusWsMessage::Deltas(deltas)) = event else {
+        panic!("expected the order book snapshot, was {event:?}");
+    };
+
+    let actions: Vec<_> = deltas.deltas.iter().map(|delta| delta.action).collect();
+    assert_eq!(deltas.instrument_id, id);
+    assert_eq!(
+        actions,
+        [
+            BookAction::Clear,
+            BookAction::Add,
+            BookAction::Add,
+            BookAction::Add
+        ]
+    );
+    assert_eq!(
+        channels,
+        [
+            "order_book/0",
+            "trade/0",
+            "trade/1",
+            "order_book/0",
+            "trade/0",
+            "trade/1"
+        ]
+    );
+    harness.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn unsubscribe_during_reconnect_is_not_sent_or_replayed() {
+    let state = Arc::new(TestServerState::default());
+    let addr = start_ws_server(state.clone()).await;
+    let mut harness = ClientHarness::build(addr).await;
+    let id = harness.instrument(PERP_MARKET_INDEX);
+    let dropped_id = harness.instrument(SPOT_MARKET_INDEX);
+    hold_reconnect(&state, &harness).await;
+
+    harness.client.unsubscribe_quotes(dropped_id).await.unwrap();
+    let client = harness.client.clone();
+    let mut trades = Box::pin(client.subscribe_trades(id));
+    assert!(futures_util::poll!(trades.as_mut()).is_pending());
+    state.transient_upgrade_failures.store(0, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(30), trades)
+        .await
+        .expect("subscribe must answer")
+        .unwrap();
+
+    // A new subscribe to the same channel must reach the replacement connection
+    harness.client.subscribe_quotes(dropped_id).await.unwrap();
+
+    assert_eq!(
+        state.subscribes().await,
+        [
+            json!({"type": "subscribe", "channel": "ticker/2048"}),
+            json!({"type": "subscribe", "channel": "trade/0"}),
+            json!({"type": "subscribe", "channel": "ticker/2048"}),
+        ]
+    );
+    assert!(state.unsubscribes().await.is_empty());
+    harness.client.disconnect().await.unwrap();
 }
 
 #[tokio::test]

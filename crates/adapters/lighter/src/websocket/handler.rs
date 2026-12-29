@@ -30,6 +30,7 @@ use std::{
 use ahash::AHashMap;
 use dashmap::DashMap;
 use futures_util::{StreamExt, stream::FuturesUnordered};
+use nautilus_common::live::dst::time;
 use nautilus_core::{
     AtomicTime,
     nanos::UnixNanos,
@@ -48,7 +49,6 @@ use nautilus_model::{
 use nautilus_network::{
     RECONNECTED,
     error::SendError,
-    retry::{RetryManager, create_websocket_retry_manager},
     websocket::{SubscriptionState, WebSocketClient},
 };
 use rust_decimal::Decimal;
@@ -105,6 +105,8 @@ const CTRL_TYPE_PING: &str = "ping";
 const CTRL_TYPE_PONG: &str = "pong";
 const CTRL_TYPE_ERROR: &str = "error";
 const CTRL_TYPE_SEND_TX: &str = "jsonapi/sendtx";
+
+const CONNECTION_CHECK_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(serde::Deserialize)]
 struct LighterWsFrameHeader<'a> {
@@ -262,12 +264,12 @@ pub(super) struct FeedHandler {
     clock: &'static AtomicTime,
     signal: Arc<AtomicBool>,
     inner: Option<Arc<WebSocketClient>>,
+    observed_epoch: u64,
     cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
     cmd_tx: Option<tokio::sync::mpsc::UnboundedSender<HandlerCommand>>,
     raw_rx: tokio::sync::mpsc::UnboundedReceiver<(u64, Message)>,
     out_tx: tokio::sync::mpsc::UnboundedSender<NautilusWsMessage>,
     subscriptions: SubscriptionState,
-    retry_manager: RetryManager<LighterWsError>,
     pending_messages: VecDeque<NautilusWsMessage>,
     pending_subs: VecDeque<(Ustr, u64)>,
     inflight_subs: AHashMap<Ustr, u64>,
@@ -374,12 +376,12 @@ impl FeedHandler {
             clock: get_atomic_clock_realtime(),
             signal,
             inner: None,
+            observed_epoch: 0,
             cmd_rx,
             cmd_tx: None,
             raw_rx,
             out_tx,
             subscriptions,
-            retry_manager: create_websocket_retry_manager(),
             pending_messages: VecDeque::new(),
             pending_subs: VecDeque::new(),
             inflight_subs: AHashMap::new(),
@@ -426,34 +428,12 @@ impl FeedHandler {
         self.signal.load(Ordering::Relaxed)
     }
 
-    async fn send_with_retry(&self, payload: String) -> Result<(), LighterWsError> {
-        self.send_secret_with_retry(SecretString::from(payload))
-            .await
-    }
-
-    async fn send_secret_with_retry(&self, payload: SecretString) -> Result<(), LighterWsError> {
+    async fn send_on_observed_connection(
+        &self,
+        payload: SecretString,
+    ) -> Result<(), LighterWsError> {
         if let Some(client) = &self.inner {
-            self.retry_manager
-                .invocation(
-                    "websocket_send",
-                    || {
-                        let payload = payload.clone();
-
-                        async move {
-                            client
-                                .send_text(
-                                    payload.expose_secret().to_owned(),
-                                    Some(LIGHTER_WS_MESSAGE_RATE_LIMIT_KEY.as_slice()),
-                                )
-                                .await
-                                .map_err(LighterWsError::Transport)
-                        }
-                    },
-                    should_retry_lighter_ws_error,
-                    |e| create_lighter_ws_timeout_error(e.to_string()),
-                )
-                .execute()
-                .await
+            send_on_connection(client, payload, self.observed_epoch).await
         } else {
             Err(LighterWsError::Client(
                 "no active WebSocket client".to_string(),
@@ -511,18 +491,19 @@ impl FeedHandler {
                 // it embeds a live Lighter L2 bearer token.
                 log::debug!("Sending Lighter subscribe: topic={topic} authed={authed}");
 
-                let result = if authed {
-                    self.send_secret_with_retry(SecretString::from(payload))
-                        .await
-                } else {
-                    self.send_with_retry(payload).await
-                };
-
-                if let Err(e) = result {
-                    log::error!("Error subscribing to {topic}: {e}");
-                    Err(e.to_string())
-                } else {
-                    Ok(())
+                match self
+                    .send_on_observed_connection(SecretString::from(payload))
+                    .await
+                {
+                    Ok(()) => Ok(()),
+                    Err(e) if is_socket_drop_error(&e) => {
+                        log::debug!("Subscribe to {topic} waits for the reconnect: {e}");
+                        Ok(())
+                    }
+                    Err(e) => {
+                        log::error!("Error subscribing to {topic}: {e}");
+                        Err(e.to_string())
+                    }
                 }
             }
             Err(e) => {
@@ -580,12 +561,22 @@ impl FeedHandler {
             Ok(payload) => {
                 log::debug!("Sending Lighter unsubscribe ({} bytes)", payload.len());
 
-                if let Err(e) = self.send_with_retry(payload).await {
-                    log::error!("Error unsubscribing from {topic}: {e}");
-                    return false;
+                match self
+                    .send_on_observed_connection(SecretString::from(payload))
+                    .await
+                {
+                    Ok(()) => true,
+                    Err(e) if is_socket_drop_error(&e) => {
+                        log::debug!("Reconnect ends the subscription to {topic}: {e}");
+                        // The slot and any counted rejection stay until the reconnect clears both
+                        self.subscriptions.confirm_unsubscribe(&topic);
+                        true
+                    }
+                    Err(e) => {
+                        log::error!("Error unsubscribing from {topic}: {e}");
+                        false
+                    }
                 }
-
-                true
             }
             Err(e) => {
                 log::error!("Error serializing unsubscription for {topic}: {e}");
@@ -736,6 +727,7 @@ impl FeedHandler {
                         Message::Text(text) => {
                             if text == RECONNECTED {
                                 log::debug!("Received Lighter WebSocket RECONNECTED sentinel");
+                                self.observed_epoch = connection_epoch;
                                 self.book.reset_on_reconnect();
                                 // Resubscribe replays a fresh `subscribed/candle`; pre-disconnect cache is stale.
                                 self.last_candles.clear();
@@ -815,7 +807,12 @@ impl FeedHandler {
                                     self.complete_typed_subscription(topic, connection_epoch);
                                 }
 
-                                let (matched, msg) = self.handle_control_value(&value);
+                                let (matched, msg) = if connection_epoch < self.observed_epoch {
+                                    parse_replaced_connection_value(&value)
+                                } else {
+                                    self.handle_control_value(&value)
+                                };
+
                                 if let Some(first) = msg {
                                     return Some(first.with_connection_epoch(connection_epoch));
                                 }
@@ -894,7 +891,9 @@ impl FeedHandler {
     // Non-blocking count check, not a permit await: this task also drains the
     // acks that free slots, so awaiting a permit here would deadlock.
     async fn pump_pending_subscribes(&mut self) {
-        while self.inflight_subs.len() < SUBSCRIBE_INFLIGHT_MAX {
+        while self.inflight_subs.len() < SUBSCRIBE_INFLIGHT_MAX
+            && self.is_observed_connection_current()
+        {
             // An unsubscribed predecessor holds its slot until the venue answers it
             let next = self
                 .pending_subs
@@ -924,6 +923,14 @@ impl FeedHandler {
                 self.schedule_subscription_retry(topic, generation, &message);
             }
         }
+    }
+
+    // A replaced connection makes the handler queue every subscribe again. Until then it must not
+    // send one, which the venue would answer twice, or fail one for a rejection on the old connection.
+    fn is_observed_connection_current(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_none_or(|client| !is_connection_dropped(client, self.observed_epoch))
     }
 
     fn queue_subscribe(
@@ -1137,7 +1144,10 @@ impl FeedHandler {
         self.rejection_candidates
             .retain(|topic, generation| self.inflight_subs.get(topic) == Some(generation));
 
-        if self.rejection_candidates.len() > rejections || self.book_write_is_pending() {
+        if self.rejection_candidates.len() > rejections
+            || self.book_write_is_pending()
+            || !self.is_observed_connection_current()
+        {
             return;
         }
 
@@ -1216,7 +1226,9 @@ impl FeedHandler {
     }
 
     fn schedule_subscription_retry(&mut self, topic: Ustr, generation: u64, message: &str) {
-        if self.inflight_subs.get(&topic) != Some(&generation) || self.slot_is_unsubscribed(&topic)
+        if self.inflight_subs.get(&topic) != Some(&generation)
+            || self.slot_is_unsubscribed(&topic)
+            || !self.is_observed_connection_current()
         {
             return;
         }
@@ -1362,44 +1374,8 @@ impl FeedHandler {
         &mut self,
         value: &serde_json::Value,
     ) -> (bool, Option<NautilusWsMessage>) {
-        let kind = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        let id = value.get("id").and_then(|v| v.as_str());
-        if kind == "jsonapi/sendtxbatch" || id.is_some_and(|id| id.starts_with(TX_BATCH_ID_PREFIX))
-        {
-            return (true, parse_send_tx_batch_response(value, id));
-        }
-
-        // A rejection that echoes a sendTx request ID names the signed transaction.
-        // A nested error must carry a failure code: successful ACKs can include `error: null`.
-        // Resolve either error shape before applying the subscription and bare-error filters.
-        let is_failure = |body: &serde_json::Value| {
-            body.get("code")
-                .and_then(serde_json::Value::as_i64)
-                .is_some_and(|code| code != 200)
-        };
-
-        let named_error = value
-            .get("error")
-            .filter(|body| is_failure(body))
-            .or_else(|| (kind == CTRL_TYPE_ERROR && is_failure(value)).then_some(value));
-
-        if let Some(error) = named_error
-            && let Some(tx_hash) = request_tx_hash(value)
-        {
-            if error.get("code").and_then(|v| v.as_u64())
-                == Some(LIGHTER_ERROR_CODE_INTEGRATOR_NOT_APPROVED)
-            {
-                log_integrator_not_approved();
-            }
-
-            return (
-                true,
-                Some(send_tx_rejected_from_error_body(
-                    error,
-                    SendTxRejectionSource::Ack,
-                    Some(tx_hash),
-                )),
-            );
+        if let Some(answer) = parse_transaction_answer(value) {
+            return answer;
         }
 
         if let Some(error) = already_subscribed_error(value) {
@@ -1407,6 +1383,7 @@ impl FeedHandler {
             return (true, None);
         }
 
+        let kind = control_type(value);
         match (kind, subscription_error_code(value)) {
             (CTRL_TYPE_SEND_TX, Some(LIGHTER_ERROR_CODE_WS_TOO_MANY_INFLIGHT)) => {
                 return (true, parse_send_tx_response(value));
@@ -1448,12 +1425,6 @@ impl FeedHandler {
         }
 
         match kind {
-            CTRL_TYPE_CONNECTED => {
-                log::debug!("Lighter WebSocket handshake complete");
-                (true, None)
-            }
-            CTRL_TYPE_PING | CTRL_TYPE_PONG => (true, None),
-            CTRL_TYPE_SEND_TX => (true, parse_send_tx_response(value)),
             CTRL_TYPE_SUBSCRIBED => {
                 if let Some(topic) = value.get("channel").and_then(|v| v.as_str()) {
                     self.complete_subscription(topic, CompletionKind::ControlAck);
@@ -1468,7 +1439,7 @@ impl FeedHandler {
 
                 (true, None)
             }
-            _ => handle_bare_control_error(kind, value),
+            _ => parse_control_value(value),
         }
     }
 
@@ -1982,6 +1953,10 @@ impl FeedHandler {
     }
 
     fn complete_typed_subscription(&mut self, topic: &str, epoch: u64) -> bool {
+        if epoch < self.observed_epoch {
+            return false;
+        }
+
         if let Some(market_index) = order_book_market_index_from_topic(topic)
             && self
                 .book
@@ -2042,6 +2017,7 @@ impl FeedHandler {
         }
 
         let client = self.inner.clone();
+        let connection_epoch = self.observed_epoch;
         let subscriptions = self.subscriptions.clone();
         let book_snapshot_timeout = self.book_snapshot_timeout;
         self.book.work.push(recovery::subscribe(
@@ -2050,6 +2026,7 @@ impl FeedHandler {
             cancel,
             write,
             client,
+            connection_epoch,
             subscriptions,
             book_snapshot_timeout,
         ));
@@ -2095,6 +2072,14 @@ impl FeedHandler {
                         cancel,
                         self.book_snapshot_timeout,
                     ));
+                }
+            }
+            Err(e) if is_socket_drop_error(&e) => {
+                log::debug!("Subscribe to {topic} waits for the reconnect: {e}");
+
+                // Failing the attempt now would let its recovery spend another before the reconnect
+                if let Some(write) = write {
+                    self.book.writes.insert(market_index, write);
                 }
             }
             Err(e) => {
@@ -2860,6 +2845,89 @@ fn subscription_error_code(value: &serde_json::Value) -> Option<u64> {
         })
 }
 
+// Takes no handler, so that a late answer cannot change a subscription on the current connection
+fn parse_replaced_connection_value(value: &serde_json::Value) -> (bool, Option<NautilusWsMessage>) {
+    if let Some(answer) = parse_transaction_answer(value) {
+        return answer;
+    }
+
+    // Logs the code alone, because an answer to an authenticated subscribe can echo its token
+    if control_type(value) != CTRL_TYPE_SEND_TX
+        && let Some(code) = subscription_error_code(value)
+        && !is_sendtx_error_code(Some(code))
+    {
+        log::warn!("Ignoring Lighter error from a replaced connection (code={code})");
+        return (true, None);
+    }
+
+    parse_control_value(value)
+}
+
+fn control_type(value: &serde_json::Value) -> &str {
+    value.get("type").and_then(|v| v.as_str()).unwrap_or("")
+}
+
+// Returns `None` unless the frame names a transaction or batch that this client sent
+fn parse_transaction_answer(
+    value: &serde_json::Value,
+) -> Option<(bool, Option<NautilusWsMessage>)> {
+    let kind = control_type(value);
+    let id = value.get("id").and_then(|v| v.as_str());
+    if kind == "jsonapi/sendtxbatch" || id.is_some_and(|id| id.starts_with(TX_BATCH_ID_PREFIX)) {
+        return Some((true, parse_send_tx_batch_response(value, id)));
+    }
+
+    // A rejection that echoes a sendTx request ID names the signed transaction.
+    // A nested error must carry a failure code: successful ACKs can include `error: null`.
+    // Resolve either error shape before applying the subscription and bare-error filters.
+    let is_failure = |body: &serde_json::Value| {
+        body.get("code")
+            .and_then(serde_json::Value::as_i64)
+            .is_some_and(|code| code != 200)
+    };
+
+    let named_error = value
+        .get("error")
+        .filter(|body| is_failure(body))
+        .or_else(|| (kind == CTRL_TYPE_ERROR && is_failure(value)).then_some(value));
+
+    if let Some(error) = named_error
+        && let Some(tx_hash) = request_tx_hash(value)
+    {
+        if error.get("code").and_then(|v| v.as_u64())
+            == Some(LIGHTER_ERROR_CODE_INTEGRATOR_NOT_APPROVED)
+        {
+            log_integrator_not_approved();
+        }
+
+        return Some((
+            true,
+            Some(send_tx_rejected_from_error_body(
+                error,
+                SendTxRejectionSource::Ack,
+                Some(tx_hash),
+            )),
+        ));
+    }
+
+    None
+}
+
+fn parse_control_value(value: &serde_json::Value) -> (bool, Option<NautilusWsMessage>) {
+    let kind = control_type(value);
+    match kind {
+        CTRL_TYPE_CONNECTED => {
+            log::debug!("Lighter WebSocket handshake complete");
+            (true, None)
+        }
+        CTRL_TYPE_PING | CTRL_TYPE_PONG | CTRL_TYPE_SUBSCRIBED | CTRL_TYPE_UNSUBSCRIBED => {
+            (true, None)
+        }
+        CTRL_TYPE_SEND_TX => (true, parse_send_tx_response(value)),
+        _ => handle_bare_control_error(kind, value),
+    }
+}
+
 fn parse_send_tx_batch_response(
     value: &serde_json::Value,
     id: Option<&str>,
@@ -3040,41 +3108,56 @@ fn binary_option_market_stats_id_from_topic(topic: &str) -> Option<i64> {
     rest.parse::<i64>().ok()
 }
 
-pub(crate) fn should_retry_lighter_ws_error(error: &LighterWsError) -> bool {
-    match error {
-        LighterWsError::Network(_) => true,
-        // Closed and BrokenPipe are terminal on this client; only Timeout
-        // (wait_for_active) can recover if the connection comes up. WriteTimeout
-        // is not retryable: the write was cancelled after it began, so the peer
-        // may already have the message and a retry could duplicate it.
-        LighterWsError::Transport(send_error) => match send_error {
-            SendError::Timeout => true,
-            SendError::InvalidInput(_)
-            | SendError::BufferFull
-            | SendError::Closed
-            | SendError::ConnectionChanged
-            | SendError::BrokenPipe(_)
-            | SendError::WriteTimeout => false,
-        },
-        LighterWsError::Authentication(_)
-        | LighterWsError::Parse(_)
-        | LighterWsError::Client(_)
-        | LighterWsError::SendTxOutcomeUnknown(_) => false,
+// Sends once, because the writer can still send a payload after the caller stops waiting for it
+pub(crate) async fn send_on_connection(
+    client: &WebSocketClient,
+    payload: SecretString,
+    observed_epoch: u64,
+) -> Result<(), LighterWsError> {
+    let dropped = async {
+        while !is_connection_dropped(client, observed_epoch) {
+            time::sleep(CONNECTION_CHECK_INTERVAL).await;
+        }
+    };
+
+    let send = async {
+        client
+            .send_text_on_connection(
+                payload.expose_secret().to_owned(),
+                Some(LIGHTER_WS_MESSAGE_RATE_LIMIT_KEY.as_slice()),
+                observed_epoch,
+            )
+            .await
+    };
+
+    tokio::select! {
+        biased;
+        () = dropped => Err(LighterWsError::Transport(SendError::ConnectionChanged)),
+        result = send => result.map_err(LighterWsError::Transport),
     }
 }
 
-pub(crate) fn create_lighter_ws_timeout_error(_msg: String) -> LighterWsError {
-    // Structured variant so the classifier retries; the retry manager
-    // already logs the textual timeout context.
-    LighterWsError::Transport(SendError::Timeout)
+fn is_connection_dropped(client: &WebSocketClient, observed_epoch: u64) -> bool {
+    client.is_reconnecting() || client.connection_epoch() != observed_epoch
+}
+
+// A reconnect follows each of these and sends every current subscribe again
+fn is_socket_drop_error(error: &LighterWsError) -> bool {
+    matches!(
+        error,
+        LighterWsError::Transport(
+            SendError::ConnectionChanged | SendError::BrokenPipe(_) | SendError::WriteTimeout
+        )
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
-    use futures_util::FutureExt;
+    use futures_util::{FutureExt, SinkExt};
     use log::{Level, LevelFilter, Log, Metadata, Record};
+    use nautilus_common::testing::wait_until_async;
     use nautilus_live::book::DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS;
     use nautilus_model::{
         enums::{AccountType, AssetClass, BookAction, RecordFlag},
@@ -3082,7 +3165,10 @@ mod tests {
         instruments::{BinaryOption, CryptoPerpetual, CurrencyPair},
         types::{Currency, Money, Price, Quantity},
     };
-    use nautilus_network::websocket::{WebSocketConfig, channel_epoch_message_handler};
+    use nautilus_network::{
+        ratelimiter::quota::Quota,
+        websocket::{WebSocketConfig, channel_epoch_message_handler},
+    };
     use parking_lot::Mutex;
     use rstest::rstest;
     use rust_decimal::Decimal;
@@ -3148,7 +3234,8 @@ mod tests {
                     || (record.level() == Level::Warn
                         && (message.starts_with("Lighter subscribe error")
                             || message.starts_with("Lighter WebSocket error frame")
-                            || message.starts_with("Lighter WebSocket in-flight limit")))
+                            || message.starts_with("Lighter WebSocket in-flight limit")
+                            || message.starts_with("Ignoring Lighter error")))
                 {
                     self.messages.lock().push(message);
                 }
@@ -3973,6 +4060,15 @@ mod tests {
             .retries = SUBSCRIBE_RETRY_MAX;
         handler.handle_control_value(&json!({"error": {"code": 30010, "message": SECRET_MARKER}}));
 
+        for late in [
+            json!({"code": 30012, "auth": SECRET_MARKER}),
+            json!({"type": "error", "code": 30012, "auth": SECRET_MARKER}),
+            json!({"error": {"code": 30010, "message": SECRET_MARKER}}),
+        ] {
+            let (matched, message) = parse_replaced_connection_value(&late);
+            assert!(matched && message.is_none(), "{message:?}");
+        }
+
         let messages = OUTBOUND_LOG_CAPTURE.messages();
 
         assert!(
@@ -3989,6 +4085,9 @@ mod tests {
         );
         assert!(messages.iter().any(|message| {
             message == "Lighter subscribe error code=30012 channel=none: retrying inflight subscriptions"
+        }));
+        assert!(messages.iter().any(|message| {
+            message == "Ignoring Lighter error from a replaced connection (code=30012)"
         }));
         assert!(messages.iter().any(|message| {
             message == "Lighter subscribe error code=30012 channel=trade/999: no matching inflight subscription"
@@ -5929,36 +6028,6 @@ mod tests {
         #[case] expected: Option<(i64, LighterCandleResolution)>,
     ) {
         assert_eq!(candle_market_and_resolution_from_topic(topic), expected);
-    }
-
-    #[rstest]
-    #[case::network_retries(LighterWsError::Network("disconnected".into()), true)]
-    #[case::auth_does_not_retry(LighterWsError::Authentication("bad token".into()), false)]
-    #[case::parse_does_not_retry(LighterWsError::Parse("bad json".into()), false)]
-    #[case::client_does_not_retry(LighterWsError::Client("no active WebSocket client".into()), false)]
-    #[case::transport_closed_does_not_retry(LighterWsError::Transport(SendError::Closed), false)]
-    #[case::transport_invalid_input_does_not_retry(
-        LighterWsError::Transport(SendError::InvalidInput("pong payload too large".into())),
-        false
-    )]
-    #[case::transport_connection_changed_does_not_retry(
-        LighterWsError::Transport(SendError::ConnectionChanged),
-        false
-    )]
-    #[case::transport_timeout_retries(LighterWsError::Transport(SendError::Timeout), true)]
-    #[case::transport_write_timeout_does_not_retry(
-        LighterWsError::Transport(SendError::WriteTimeout),
-        false
-    )]
-    #[case::transport_broken_pipe_does_not_retry(
-        LighterWsError::Transport(SendError::BrokenPipe(
-            "writer closed".into(),
-        )),
-        false,
-    )]
-    #[case::buffer_full(LighterWsError::Transport(SendError::BufferFull), false)]
-    fn test_should_retry_lighter_ws_error(#[case] error: LighterWsError, #[case] expected: bool) {
-        assert_eq!(should_retry_lighter_ws_error(&error), expected);
     }
 
     // Pins the `#[from] SendError` derive that `.map_err(LighterWsError::Transport)` relies on.
@@ -7933,6 +8002,509 @@ mod tests {
         .unwrap();
         assert_eq!(request["type"], "unsubscribe");
         assert!(handler.inflight_subs.contains_key(&topic));
+    }
+
+    #[rstest]
+    #[case::connection_changed(SendError::ConnectionChanged)]
+    #[case::broken_pipe(SendError::BrokenPipe("closed".to_string()))]
+    #[case::write_timeout(SendError::WriteTimeout)]
+    #[tokio::test]
+    async fn dropped_book_subscribe_waits_for_the_reconnect(
+        #[case] error: SendError,
+        #[values(false, true)] replacement: bool,
+    ) {
+        let mut handler = make_handler_with_account();
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        handler.set_command_sender(cmd_tx);
+        let channel = LighterWsChannel::OrderBook(8);
+        handler.subscriptions.add_reference(&channel.topic_key());
+        handler.book.delta_subs.insert(8);
+        let (response_tx, mut response_rx) = tokio::sync::oneshot::channel();
+        let (topic, generation) =
+            mark_subscription_inflight(&mut handler, channel, Some(response_tx));
+        handler.book.expected.clear();
+        let cancel = CancellationToken::new();
+        let (completion, mut completion_rx) = tokio::sync::oneshot::channel();
+
+        let write = replacement.then(|| BookWrite {
+            cancel: cancel.clone(),
+            gate: SnapshotGate::default(),
+            completion,
+        });
+
+        handler.complete_book_send(
+            8,
+            generation,
+            cancel,
+            write,
+            Err(LighterWsError::Transport(error)),
+        );
+
+        assert_eq!(
+            response_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        );
+        assert_eq!(
+            matches!(
+                completion_rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ),
+            replacement
+        );
+        assert_eq!(handler.inflight_subs.get(&topic), Some(&generation));
+        assert!(handler.book.recovery.is_empty());
+        assert!(handler.book.expected.is_empty());
+    }
+
+    async fn connect_to(
+        addr: std::net::SocketAddr,
+        quotas: Vec<(String, Quota)>,
+    ) -> (
+        WebSocketClient,
+        tokio::sync::mpsc::UnboundedReceiver<(u64, Message)>,
+    ) {
+        let config = WebSocketConfig::builder()
+            .url(format!("ws://{addr}"))
+            .reconnect_delay_initial_ms(1)
+            .build()
+            .unwrap();
+        let (message_handler, raw_rx) = channel_epoch_message_handler();
+        let ws_client = WebSocketClient::epoch_builder()
+            .config(config)
+            .epoch_handler(message_handler)
+            .keyed_quotas(quotas)
+            .connect()
+            .await
+            .unwrap();
+        (ws_client, raw_rx)
+    }
+
+    // The handler has not read the reconnect, which is still in progress unless `replaced`
+    async fn make_reconnecting_handler(replaced: bool) -> FeedHandler {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let first = tokio_tungstenite::accept_async(socket).await.unwrap();
+            if replaced {
+                drop(first);
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut second = tokio_tungstenite::accept_async(socket).await.unwrap();
+                while second.next().await.is_some() {}
+            } else {
+                drop(listener);
+            }
+        });
+
+        let (ws_client, _raw_rx) = connect_to(addr, Vec::new()).await;
+        wait_until_async(
+            || async {
+                if replaced {
+                    ws_client.is_active() && ws_client.connection_epoch() == 1
+                } else {
+                    ws_client.is_reconnecting()
+                }
+            },
+            Duration::from_secs(10),
+        )
+        .await;
+
+        let mut handler = make_handler_with_account();
+        handler.inner = Some(Arc::new(ws_client));
+        handler
+    }
+
+    #[rstest]
+    #[case::snapshot(serde_json::from_str(include_str!("../../test_data/ws_trade_subscribed.json")).unwrap())]
+    #[case::subscribed(serde_json::json!({"type": "subscribed", "channel": "trade:0"}))]
+    #[case::unsubscribed(serde_json::json!({"type": "unsubscribed", "channel": "trade:8"}))]
+    #[case::already_subscribed(serde_json::json!({"error": {"code": 30003, "message": "Already Subscribed to : trade:0"}}))]
+    #[case::not_subscribed(serde_json::json!({"error": {"code": 30002, "message": "Not Subscribed to : trade:8"}}))]
+    #[case::rate_limit(serde_json::json!({"error": {"code": 30009}}))]
+    #[case::inflight_limit(serde_json::json!({"error": {"code": 30010}}))]
+    #[case::subscription_limit(serde_json::json!({"error": {"code": 23001}}))]
+    #[case::invalid_channel(invalid_channel_error())]
+    #[case::subscribe_failed(serde_json::json!({"error": {"code": 30012, "channel": "trade:0"}}))]
+    #[case::null_id(serde_json::json!({"id": null, "error": {"code": 30009}}))]
+    #[case::foreign_id(serde_json::json!({"id": "client-request-1", "error": {"code": 23001}}))]
+    #[tokio::test]
+    async fn late_answer_from_a_replaced_connection_is_ignored(#[case] answer: serde_json::Value) {
+        let mut handler = make_handler_with_account();
+        let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        handler.raw_rx = raw_rx;
+        handler.observed_epoch = 2;
+        let (response_tx, mut response_rx) = tokio::sync::oneshot::channel();
+        let (topic, generation) =
+            mark_subscription_inflight(&mut handler, LighterWsChannel::Trade(0), Some(response_tx));
+        let unsubscribed = mark_unsubscribed_inflight(&mut handler, LighterWsChannel::Trade(8));
+        let send_tx = serde_json::json!({"type": "jsonapi/sendtx", "code": 30010, "message": "x"});
+        for value in [answer, send_tx] {
+            raw_tx
+                .send((1, Message::Text(value.to_string().into())))
+                .unwrap();
+        }
+
+        drop(raw_tx);
+        let message = handler.next().await;
+
+        // A transaction answer from the replaced connection still counts
+        assert!(
+            matches!(
+                message,
+                Some(NautilusWsMessage::SendTxRejected {
+                    code: Some(30010),
+                    ..
+                })
+            ),
+            "{message:?}"
+        );
+        assert_eq!(
+            response_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        );
+        assert_eq!(handler.inflight_subs.get(&topic), Some(&generation));
+        assert!(handler.inflight_subs.contains_key(&unsubscribed));
+        assert!(handler.subscription_retries.is_empty());
+        assert_eq!((handler.rejected_subs, handler.invalid_subs), (0, 0));
+    }
+
+    #[rstest]
+    #[case::untagged(serde_json::json!({"type": "jsonapi/sendtx", "code": 30009}), 30009)]
+    #[case::tagged(serde_json::json!({"type": "jsonapi/sendtx", "id": "tx:0a", "code": 30009}), 30009)]
+    #[case::tagged_error(serde_json::json!({"id": "tx:0a", "error": {"code": 30010}}), 30010)]
+    #[case::batch(serde_json::json!({"id": "tx-batch:7", "error": {"code": 23001}}), 23001)]
+    #[tokio::test]
+    async fn late_transaction_answer_leaves_subscriptions_unchanged(
+        #[case] answer: serde_json::Value,
+        #[case] expected: i64,
+    ) {
+        let mut handler = make_handler_with_account();
+        let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        handler.raw_rx = raw_rx;
+        handler.observed_epoch = 2;
+        let (topic, generation) =
+            mark_subscription_inflight(&mut handler, LighterWsChannel::Trade(0), None);
+        raw_tx
+            .send((1, Message::Text(answer.to_string().into())))
+            .unwrap();
+        drop(raw_tx);
+
+        let message = handler.next().await;
+        let (epoch, code) = match message {
+            Some(
+                NautilusWsMessage::SendTxRejected {
+                    connection_epoch,
+                    code: Some(code),
+                    ..
+                }
+                | NautilusWsMessage::SendTxBatchResult {
+                    connection_epoch,
+                    code,
+                    ..
+                },
+            ) => (connection_epoch, code),
+            other => panic!("expected a transaction answer, was {other:?}"),
+        };
+
+        assert_eq!((epoch, code), (1, expected));
+        assert_eq!(handler.inflight_subs.get(&topic), Some(&generation));
+        assert!(handler.subscription_retries.is_empty());
+        assert_eq!((handler.rejected_subs, handler.invalid_subs), (0, 0));
+    }
+
+    #[rstest]
+    #[case::reconnecting(false)]
+    #[case::replaced(true)]
+    #[tokio::test]
+    async fn unread_reconnect_holds_queued_subscribes(#[case] replaced: bool) {
+        let mut handler = make_reconnecting_handler(replaced).await;
+        handler.queue_subscribe(LighterWsChannel::Trade(8), None, None);
+        handler.queue_subscribe(LighterWsChannel::OrderBook(8), None, None);
+        let queued = handler.pending_subs.clone();
+
+        handler.pump_pending_subscribes().await;
+
+        assert_eq!(queued.len(), 2);
+        assert_eq!(handler.pending_subs, queued);
+        assert!(handler.inflight_subs.is_empty());
+        assert!(handler.book.work.is_empty());
+    }
+
+    #[tokio::test]
+    async fn subscribe_send_ended_by_a_drop_is_not_an_error() {
+        let handler = make_reconnecting_handler(false).await;
+
+        let result = handler
+            .dispatch_subscribe(LighterWsChannel::Trade(8), None)
+            .await;
+
+        assert_eq!(result, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn pending_send_ends_when_the_connection_drops() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (drop_tx, drop_rx) = tokio::sync::oneshot::channel::<()>();
+
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let _socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            drop_rx.await.unwrap();
+        });
+
+        // One message an hour, so the second send waits for the rate limit
+        let quota = Quota::with_period(Duration::from_hours(1)).unwrap();
+        let key = LIGHTER_WS_MESSAGE_RATE_LIMIT_KEY[0].to_string();
+        let (ws_client, _raw_rx) = connect_to(addr, vec![(key, quota)]).await;
+        send_on_connection(&ws_client, SecretString::from("first".to_owned()), 0)
+            .await
+            .unwrap();
+        let mut second = Box::pin(send_on_connection(
+            &ws_client,
+            SecretString::from("second".to_owned()),
+            0,
+        ));
+        assert!(second.as_mut().now_or_never().is_none());
+
+        drop_tx.send(()).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(10), second)
+            .await
+            .expect("the send still waits after the drop");
+
+        assert!(
+            matches!(
+                result,
+                Err(LighterWsError::Transport(SendError::ConnectionChanged))
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[rstest]
+    #[case::counted_before(true)]
+    #[case::counted_after(false)]
+    #[tokio::test]
+    async fn unsubscribe_while_reconnecting_leaves_a_rejection_to_the_reconnect(
+        #[case] counted_before: bool,
+        #[values(false, true)] replaced: bool,
+    ) {
+        let mut handler = make_reconnecting_handler(replaced).await;
+        let channel = LighterWsChannel::Trade(8);
+        let (valid_tx, mut valid_rx) = tokio::sync::oneshot::channel();
+        mark_subscription_inflight(&mut handler, channel.clone(), None);
+        mark_subscription_inflight(&mut handler, LighterWsChannel::Trade(7), Some(valid_tx));
+
+        if counted_before {
+            handler.handle_control_value(&invalid_channel_error());
+        }
+
+        handler.unsubscribe(channel).await;
+
+        if !counted_before {
+            handler.handle_control_value(&invalid_channel_error());
+        }
+
+        handler.fail_rejected_subscriptions();
+
+        assert_eq!(
+            valid_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        );
+        assert!(handler.subscription_retries.is_empty());
+        assert!(
+            handler
+                .subscriptions
+                .pending_unsubscribe_topics()
+                .is_empty()
+        );
+
+        handler.reset_subscription_attempts_after_reconnect();
+
+        assert!(handler.inflight_subs.is_empty());
+        assert_eq!(handler.invalid_subs, 0);
+        assert_eq!(
+            handler
+                .pending_subs
+                .iter()
+                .map(|(topic, _)| topic.as_str())
+                .collect::<Vec<_>>(),
+            ["trade:7"]
+        );
+    }
+
+    #[rstest]
+    #[case::counted_before(true)]
+    #[case::counted_after(false)]
+    #[tokio::test]
+    async fn book_replacement_while_reconnecting_leaves_a_rejection_to_the_reconnect(
+        #[case] counted_before: bool,
+    ) {
+        let mut handler = make_reconnecting_handler(false).await;
+        let channel = LighterWsChannel::OrderBook(8);
+        handler.subscriptions.add_reference(&channel.topic_key());
+        handler.book.delta_subs.insert(8);
+        let (valid_tx, mut valid_rx) = tokio::sync::oneshot::channel();
+        mark_subscription_inflight(&mut handler, channel, None);
+        let (valid_topic, valid_generation) =
+            mark_subscription_inflight(&mut handler, LighterWsChannel::Trade(7), Some(valid_tx));
+        handler
+            .subscription_attempts
+            .get_mut(&valid_topic)
+            .unwrap()
+            .retries = SUBSCRIBE_RETRY_MAX;
+        let (completion, _completion_rx) = tokio::sync::oneshot::channel();
+
+        if counted_before {
+            handler.handle_control_value(&invalid_channel_error());
+        }
+
+        let write = BookWrite {
+            cancel: CancellationToken::new(),
+            gate: SnapshotGate::default(),
+            completion,
+        };
+
+        handler.queue_book_replacement(8, write);
+
+        if !counted_before {
+            handler.handle_control_value(&invalid_channel_error());
+        }
+
+        handler.fail_rejected_subscriptions();
+
+        assert_eq!(
+            valid_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        );
+        assert_eq!(
+            handler.inflight_subs.get(&valid_topic),
+            Some(&valid_generation)
+        );
+        assert!(handler.subscription_retries.is_empty());
+    }
+
+    #[rstest]
+    #[case::initial(false, &["subscribe"])]
+    #[case::replacement(true, &["unsubscribe", "subscribe"])]
+    #[tokio::test]
+    async fn queued_book_write_is_sent_only_after_the_reconnect(
+        #[case] replacement: bool,
+        #[case] expected: &[&str],
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (drop_tx, drop_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut first = tokio_tungstenite::accept_async(socket).await.unwrap();
+            drop_rx.await.unwrap();
+            let on_first = first.next().now_or_never();
+            drop(first);
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut second = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let mut requests = Vec::new();
+
+            while let Some(Ok(message)) = second.next().await {
+                let Message::Text(text) = message else {
+                    continue;
+                };
+
+                let request: serde_json::Value = serde_json::from_str(&text).unwrap();
+                if request["type"] == "subscribe" {
+                    let snapshot = include_str!("../../test_data/ws_order_book_subscribed.json");
+                    second.send(Message::Text(snapshot.into())).await.unwrap();
+                }
+
+                requests.push(request);
+            }
+
+            (on_first.is_none(), requests)
+        });
+
+        let (ws_client, raw_rx) = connect_to(addr, Vec::new()).await;
+        let ws_client = Arc::new(ws_client);
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut handler = make_handler_with_account();
+        handler.inner = Some(ws_client.clone());
+        handler.raw_rx = raw_rx;
+        handler.cmd_rx = cmd_rx;
+        handler.set_command_sender(cmd_tx.clone());
+        handler.subscriptions.add_reference("order_book:0");
+        handler.book.delta_subs.insert(0);
+
+        if replacement {
+            handler.start_book_recovery(0);
+            assert!(handler.book.work.next().now_or_never().is_none());
+
+            let Some(HandlerCommand::RecoverBook {
+                market_index,
+                cancel,
+                gate,
+                completion,
+            }) = handler.cmd_rx.recv().await
+            else {
+                panic!("expected a book replacement command");
+            };
+
+            let write = BookWrite {
+                cancel,
+                gate,
+                completion,
+            };
+
+            handler.queue_book_replacement(market_index, write);
+        } else {
+            handler.queue_subscribe(LighterWsChannel::OrderBook(0), None, None);
+        }
+
+        // Queues the write for the first connection; it starts only when polled after the swap
+        handler.pump_pending_subscribes().await;
+        assert!(
+            handler
+                .inflight_subs
+                .contains_key(&Ustr::from("order_book:0"))
+        );
+        drop_tx.send(()).unwrap();
+        wait_until_async(
+            || async { ws_client.is_active() && ws_client.connection_epoch() == 1 },
+            Duration::from_secs(10),
+        )
+        .await;
+
+        let deltas = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match handler.next().await.unwrap() {
+                    NautilusWsMessage::Reconnected { .. } => cmd_tx
+                        .send(HandlerCommand::Subscribe {
+                            channel: LighterWsChannel::OrderBook(0),
+                            auth: None,
+                            response_tx: None,
+                        })
+                        .unwrap(),
+                    NautilusWsMessage::Deltas(deltas) => return deltas,
+                    message => panic!("unexpected message: {message:?}"),
+                }
+            }
+        })
+        .await
+        .expect("the replacement connection must deliver a snapshot");
+
+        ws_client.disconnect().await;
+        let (first_is_silent, requests) = server.await.unwrap();
+
+        assert_eq!(deltas.deltas[0].action, BookAction::Clear);
+        assert!(handler.book.snapshots_seen.contains(&0));
+        assert!(first_is_silent);
+        assert_eq!(
+            requests,
+            expected
+                .iter()
+                .map(|kind| json!({"type": kind, "channel": "order_book/0"}))
+                .collect::<Vec<_>>()
+        );
     }
 
     #[tokio::test]

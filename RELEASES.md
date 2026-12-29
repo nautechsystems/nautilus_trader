@@ -66,6 +66,7 @@ Released on TBD (UTC).
 - Fixed Hyperliquid weekly and monthly bar requests looking back only 1,000 minutes by default
 - Fixed Interactive Brokers sending a display size when `display_qty` is not below the order quantity
 - Fixed Kraken Spot sending `displayvol` when `display_qty` is not below the order quantity
+- Fixed Lighter sending duplicate WebSocket subscribe requests on reconnect
 - Fixed OKX clients accepting blank credentials before authentication
 - Fixed OKX data and execution clients accepting `ANY` in `instrument_types` for discovery
 - Fixed OKX single instrument requests bypassing family and event series filters
