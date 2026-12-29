@@ -22,6 +22,7 @@
 
 use std::{borrow::Cow, collections::VecDeque, sync::Arc};
 
+use ahash::AHashSet;
 use nautilus_common::messages::ExecutionReport;
 use nautilus_core::{AtomicMap, UUID4, UnixNanos};
 use nautilus_live::ExecutionEventEmitter;
@@ -30,7 +31,7 @@ use nautilus_model::{
     events::{
         OrderAccepted, OrderCanceled, OrderEventAny, OrderExpired, OrderTriggered, OrderUpdated,
     },
-    identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     reports::{FillReport, OrderStatusReport},
     types::{Price, Quantity},
@@ -39,13 +40,13 @@ use rust_decimal::Decimal;
 use ustr::Ustr;
 
 use super::{
-    DeferredSpotExecution, DeferredSpotExecutions, OrderIdentity, StartupReadFill, WsDispatchState,
-    ensure_accepted_emitted, fill_report_to_order_filled, resolve_client_order_id,
+    DeferredSpotExecution, DeferredSpotExecutions, OrderIdentity, SpotOrderOwner, StartupReadFill,
+    WsDispatchState, ensure_accepted_emitted, fill_report_to_order_filled, resolve_client_order_id,
 };
 use crate::{
-    common::{lookup_instrument_in_snapshot, parse::parse_venue_order_id},
+    common::{enums::KrakenOrderType, lookup_instrument_in_snapshot, parse::parse_venue_order_id},
     websocket::spot_v2::{
-        enums::KrakenExecType,
+        enums::{KrakenExecType, KrakenWsOrderStatus},
         messages::{KrakenWsExecutionData, KrakenWsExecutionTriggers},
         parse::{RetainedOrderFields, parse_ws_fill_report, parse_ws_retained_order_status_report},
     },
@@ -57,6 +58,38 @@ use crate::{
 pub(crate) struct SpotOrderShape {
     retained: RetainedOrderFields,
     triggered: bool,
+}
+
+impl SpotOrderShape {
+    fn from_report(report: &OrderStatusReport, kraken_order_type: Option<KrakenOrderType>) -> Self {
+        Self {
+            retained: RetainedOrderFields::from_order_status_report(report, kraken_order_type),
+            triggered: report.order_status == OrderStatus::Triggered,
+        }
+    }
+
+    fn from_report_terms(
+        report: &OrderStatusReport,
+        kraken_order_type: Option<KrakenOrderType>,
+    ) -> Self {
+        Self {
+            retained: RetainedOrderFields::from_order_status_report_terms(
+                report,
+                kraken_order_type,
+            ),
+            triggered: report.order_status == OrderStatus::Triggered,
+        }
+    }
+
+    fn merge_report(
+        &mut self,
+        report: &OrderStatusReport,
+        kraken_order_type: Option<KrakenOrderType>,
+    ) {
+        self.retained
+            .merge_order_status_report(report, kraken_order_type);
+        self.triggered |= report.order_status == OrderStatus::Triggered;
+    }
 }
 
 const DEFERRED_EXECUTIONS_PER_ORDER: usize = 64;
@@ -181,22 +214,399 @@ pub(crate) fn link_submitted_order(
     ts_init: UnixNanos,
 ) {
     let mut deferred_spot_executions = state.deferred_spot_executions.lock();
-    let venue_id = venue_order_id.as_str();
     let key = venue_order_id.to_string();
 
-    // A definitive acknowledgment can identify a close that initially had no local order.
-    if deferred_spot_executions.contains_key(&key) && state.is_pending_submission(&client_order_id)
-    {
-        state.forget_external_close(venue_id);
-    }
-
-    if !state.bind_pending_submission(venue_id, client_order_id)
-        && state.lookup_order_client_id(venue_id) != Some(client_order_id)
-    {
+    if !bind_submitted_order(&key, client_order_id, state, &deferred_spot_executions) {
         return;
     }
 
-    let Some(deferred) = deferred_spot_executions.remove(&key) else {
+    replay_deferred_spot_executions(
+        &key,
+        None,
+        state,
+        &mut deferred_spot_executions,
+        emitter,
+        instruments,
+        truncated_id_map,
+        order_qty_cache,
+        account_id,
+        ts_init,
+    );
+}
+
+/// Emits a `query_order` report (with any fetched fills) for an open Spot order, binds its venue
+/// order ID in dispatch state when it names a local order, and replays any deferred executions for
+/// that venue order.
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn emit_and_link_queried_open_order(
+    report: OrderStatusReport,
+    fills: Vec<FillReport>,
+    known_trade_ids: &AHashSet<TradeId>,
+    state: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+    instruments: &Arc<AtomicMap<InstrumentId, InstrumentAny>>,
+    truncated_id_map: &Arc<AtomicMap<String, ClientOrderId>>,
+    order_qty_cache: &Arc<AtomicMap<String, Decimal>>,
+    account_id: AccountId,
+    ts_init: UnixNanos,
+) -> anyhow::Result<()> {
+    let mut deferred_spot_executions = state.deferred_spot_executions.lock();
+    let venue_order_id = report.venue_order_id;
+    let venue_id = venue_order_id.as_str();
+    let key = venue_order_id.to_string();
+    let owner = report.client_order_id;
+    let open_owner = state.lookup_open_order(venue_id);
+    let closed_owner = state.lookup_closed_order(venue_id);
+
+    match owner {
+        Some(cid) => {
+            let other_open_owner = matches!(
+                open_owner,
+                Some(SpotOrderOwner::Local(existing)) if existing != cid
+            );
+            let reclaimable_external_close = closed_owner == Some(SpotOrderOwner::External)
+                && deferred_spot_executions.contains_key(&key)
+                && state.is_pending_submission(&cid);
+
+            if other_open_owner || (closed_owner.is_some() && !reclaimable_external_close) {
+                return Ok(());
+            }
+        }
+        None => {
+            if matches!(open_owner, Some(SpotOrderOwner::Local(_))) || closed_owner.is_some() {
+                return Ok(());
+            }
+        }
+    }
+
+    let symbol = report.instrument_id.symbol;
+    let report_status = report.order_status;
+    let report_qty = report.quantity;
+    let report_filled_qty = report.filled_qty;
+    let report_price = report.price;
+    let report_trigger_price = report.trigger_price;
+    let is_tracked = owner.is_some_and(|cid| state.lookup_identity(&cid).is_some());
+    let kraken_order_type = state.venue_order_type(venue_id);
+    let mut updated_shape = if is_tracked {
+        None
+    } else if let Some(existing) = state.spot_order_shape(venue_id) {
+        Some((existing, true))
+    } else if owner.is_some() {
+        Some((
+            SpotOrderShape::from_report(&report, kraken_order_type),
+            false,
+        ))
+    } else {
+        None
+    };
+    let merged_report_for_shape = updated_shape
+        .as_ref()
+        .is_some_and(|(_, is_existing)| *is_existing)
+        .then(|| report.clone());
+
+    let unseen_fills_qty = if fills.is_empty() {
+        emitter.try_send_execution_report(ExecutionReport::Order(Box::new(report)))?;
+        Decimal::ZERO
+    } else {
+        let mut emitted_trades = state.emitted_trades.lock();
+        let mut unseen_qty = Decimal::ZERO;
+        let mut new_trade_ids = Vec::with_capacity(fills.len());
+
+        for fill in &fills {
+            if !emitted_trades.contains(&fill.trade_id) {
+                new_trade_ids.push(fill.trade_id);
+
+                if !known_trade_ids.contains(&fill.trade_id) {
+                    unseen_qty += fill.last_qty.as_decimal();
+
+                    if let Some((shape, true)) = &mut updated_shape {
+                        shape.retained.record_fill(fill);
+                    }
+                }
+            }
+        }
+
+        emitter
+            .try_send_execution_report(ExecutionReport::OrderWithFills(Box::new(report), fills))?;
+
+        for trade_id in new_trade_ids {
+            if !emitted_trades.contains(&trade_id) {
+                WsDispatchState::remember_trade(&mut emitted_trades, trade_id);
+            }
+        }
+
+        unseen_qty
+    };
+
+    if let (Some((shape, true)), Some(snapshot)) = (&mut updated_shape, &merged_report_for_shape) {
+        shape.merge_report(snapshot, kraken_order_type);
+    }
+
+    let Some(cid) = owner else {
+        if let Some((shape, true)) = updated_shape {
+            state.store_spot_order_shape(venue_id, shape);
+        }
+
+        return Ok(());
+    };
+
+    if !bind_submitted_order(&key, cid, state, &deferred_spot_executions) {
+        if let Some((shape, true)) = updated_shape {
+            state.store_spot_order_shape(venue_id, shape);
+        }
+
+        return Ok(());
+    }
+
+    state.cache_order_symbol(venue_id, symbol.as_str());
+
+    if let Some(identity) = state.lookup_identity(&cid) {
+        let prior_shape_filled = state
+            .spot_order_shape(venue_id)
+            .map_or(Decimal::ZERO, |shape| shape.retained.filled_qty());
+        state.forget_spot_order_shape(venue_id);
+        state.insert_accepted(cid);
+
+        let prev = state
+            .previous_filled_qty(&cid)
+            .map_or(Decimal::ZERO, |qty| qty.as_decimal());
+        let updated_filled = (prev + unseen_fills_qty)
+            .max(prior_shape_filled)
+            .max(report_filled_qty.as_decimal());
+
+        if updated_filled > prev
+            && let Ok(qty) = Quantity::from_decimal_dp(updated_filled, report_filled_qty.precision)
+        {
+            state.record_filled_qty(cid, qty);
+        }
+
+        if report_status == OrderStatus::Accepted {
+            if report_qty.is_positive() {
+                state.update_identity_quantity(&cid, report_qty);
+            }
+
+            let (price, trigger_price) =
+                restatable_prices(identity.order_type, report_price, report_trigger_price);
+
+            if price.is_some() || trigger_price.is_some() {
+                state.record_sent_prices(cid, price, trigger_price);
+            }
+        }
+    } else {
+        if report_qty.is_positive()
+            && (report_status == OrderStatus::Accepted || !order_qty_cache.contains_key(&key))
+        {
+            order_qty_cache.insert(key.clone(), report_qty.as_decimal());
+        }
+
+        if let Some((shape, _)) = updated_shape {
+            state.store_spot_order_shape(venue_id, shape);
+        }
+    }
+
+    replay_deferred_spot_executions(
+        &key,
+        Some(report_status),
+        state,
+        &mut deferred_spot_executions,
+        emitter,
+        instruments,
+        truncated_id_map,
+        order_qty_cache,
+        account_id,
+        ts_init,
+    );
+
+    Ok(())
+}
+
+/// Binds restored pending submissions that startup mass status matched to open venue orders, and
+/// replays any deferred executions parked for them while startup was running.
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn bind_restored_open_orders(
+    reports: &[OrderStatusReport],
+    fill_reports: &[FillReport],
+    state: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+    instruments: &Arc<AtomicMap<InstrumentId, InstrumentAny>>,
+    truncated_id_map: &Arc<AtomicMap<String, ClientOrderId>>,
+    order_qty_cache: &Arc<AtomicMap<String, Decimal>>,
+    account_id: AccountId,
+    ts_init: UnixNanos,
+) {
+    let mut deferred_spot_executions = state.deferred_spot_executions.lock();
+
+    for report in reports.iter().filter(|r| !r.order_status.is_closed()) {
+        let Some(cid) = report.client_order_id else {
+            continue;
+        };
+
+        if !state.is_restored(&cid) || !state.is_pending_submission(&cid) {
+            continue;
+        }
+
+        let venue_id = report.venue_order_id.as_str();
+        let key = report.venue_order_id.to_string();
+        let open_owner = state.lookup_open_order(venue_id);
+        let closed_owner = state.lookup_closed_order(venue_id);
+        let other_open_owner = matches!(
+            open_owner,
+            Some(SpotOrderOwner::Local(existing)) if existing != cid
+        );
+        let reclaimable_external_close = closed_owner == Some(SpotOrderOwner::External)
+            && deferred_spot_executions.contains_key(&key);
+
+        if other_open_owner || (closed_owner.is_some() && !reclaimable_external_close) {
+            continue;
+        }
+
+        if !bind_submitted_order(&key, cid, state, &deferred_spot_executions) {
+            continue;
+        }
+
+        state.cache_order_symbol(venue_id, report.instrument_id.symbol.as_str());
+
+        let (mass_fills_qty, unseen_mass_fills_qty, unique_fills, unseen_fills) = {
+            let mut emitted_trades = state.emitted_trades.lock();
+            let mut seen = AHashSet::new();
+            let mut mass_qty = Decimal::ZERO;
+            let mut unseen_qty = Decimal::ZERO;
+            let mut unique = Vec::new();
+            let mut unseen = Vec::new();
+
+            for fill in fill_reports
+                .iter()
+                .filter(|fill| fill.venue_order_id == report.venue_order_id)
+            {
+                if !seen.insert(fill.trade_id) {
+                    continue;
+                }
+
+                let qty = fill.last_qty.as_decimal();
+                mass_qty += qty;
+                unique.push(fill);
+
+                if !emitted_trades.contains(&fill.trade_id) {
+                    unseen_qty += qty;
+                    unseen.push(fill);
+                    WsDispatchState::remember_trade(&mut emitted_trades, fill.trade_id);
+                }
+            }
+
+            (mass_qty, unseen_qty, unique, unseen)
+        };
+
+        if let Some(identity) = state.lookup_identity(&cid) {
+            let prior_shape_filled = state
+                .spot_order_shape(venue_id)
+                .map_or(Decimal::ZERO, |shape| shape.retained.filled_qty());
+            state.forget_spot_order_shape(venue_id);
+            state.insert_accepted(cid);
+
+            let prev = state
+                .previous_filled_qty(&cid)
+                .map_or(Decimal::ZERO, |qty| qty.as_decimal());
+            let updated_filled =
+                (prev.max(prior_shape_filled) + unseen_mass_fills_qty).max(mass_fills_qty);
+
+            if updated_filled > prev
+                && let Ok(qty) =
+                    Quantity::from_decimal_dp(updated_filled, report.filled_qty.precision)
+            {
+                state.record_filled_qty(cid, qty);
+            }
+
+            if report.order_status == OrderStatus::Accepted {
+                if report.quantity.is_positive() {
+                    state.update_identity_quantity(&cid, report.quantity);
+                }
+
+                let (price, trigger_price) =
+                    restatable_prices(identity.order_type, report.price, report.trigger_price);
+
+                if price.is_some() || trigger_price.is_some() {
+                    state.record_sent_prices(cid, price, trigger_price);
+                }
+            }
+        } else {
+            if report.quantity.is_positive()
+                && (report.order_status == OrderStatus::Accepted
+                    || !order_qty_cache.contains_key(&key))
+            {
+                order_qty_cache.insert(key.clone(), report.quantity.as_decimal());
+            }
+
+            let kraken_order_type = state.venue_order_type(venue_id);
+            let shape = if let Some(mut existing) = state.spot_order_shape(venue_id) {
+                for fill in &unseen_fills {
+                    existing.retained.record_fill(fill);
+                }
+
+                existing.merge_report(report, kraken_order_type);
+                existing
+            } else if unique_fills.is_empty() {
+                SpotOrderShape::from_report(report, kraken_order_type)
+            } else {
+                let mut seeded = SpotOrderShape::from_report_terms(report, kraken_order_type);
+
+                for fill in &unique_fills {
+                    seeded.retained.record_fill(fill);
+                }
+
+                seeded
+                    .retained
+                    .raise_filled(report.filled_qty.as_decimal(), report.avg_px);
+                seeded
+            };
+            state.store_spot_order_shape(venue_id, shape);
+        }
+
+        replay_deferred_spot_executions(
+            &key,
+            Some(report.order_status),
+            state,
+            &mut deferred_spot_executions,
+            emitter,
+            instruments,
+            truncated_id_map,
+            order_qty_cache,
+            account_id,
+            ts_init,
+        );
+    }
+}
+
+fn bind_submitted_order(
+    key: &String,
+    client_order_id: ClientOrderId,
+    state: &WsDispatchState,
+    deferred_spot_executions: &DeferredSpotExecutions,
+) -> bool {
+    let venue_id = key.as_str();
+
+    // A definitive acknowledgment can identify a close that initially had no local order
+    if deferred_spot_executions.contains_key(key) && state.is_pending_submission(&client_order_id) {
+        state.forget_external_close(venue_id);
+    }
+
+    state.bind_pending_submission(venue_id, client_order_id)
+        || state.lookup_order_client_id(venue_id) == Some(client_order_id)
+}
+
+#[expect(clippy::too_many_arguments)]
+fn replay_deferred_spot_executions(
+    key: &String,
+    rest_binding_status: Option<OrderStatus>,
+    state: &WsDispatchState,
+    deferred_spot_executions: &mut DeferredSpotExecutions,
+    emitter: &ExecutionEventEmitter,
+    instruments: &Arc<AtomicMap<InstrumentId, InstrumentAny>>,
+    truncated_id_map: &Arc<AtomicMap<String, ClientOrderId>>,
+    order_qty_cache: &Arc<AtomicMap<String, Decimal>>,
+    account_id: AccountId,
+    ts_init: UnixNanos,
+) {
+    let Some(deferred) = deferred_spot_executions.remove(key) else {
         return;
     };
 
@@ -206,10 +616,22 @@ pub(crate) fn link_submitted_order(
     };
 
     for exec in frames {
+        // Deferred placement frames (`pending_new`, and non-triggered `new` once REST already
+        // confirmed `Accepted`) must not restate pre-amend terms on top of the REST report.
+        if let Some(binding_status) = rest_binding_status
+            && exec.exec_id.is_none()
+            && (exec.exec_type == KrakenExecType::PendingNew
+                || (binding_status == OrderStatus::Accepted
+                    && exec.exec_type == KrakenExecType::New
+                    && exec.order_status != Some(KrakenWsOrderStatus::Triggered)))
+        {
+            continue;
+        }
+
         execution_locked(
             &exec,
             state,
-            &mut deferred_spot_executions,
+            deferred_spot_executions,
             emitter,
             instruments,
             truncated_id_map,
@@ -1453,11 +1875,11 @@ mod tests {
     use nautilus_common::messages::ExecutionEvent;
     use nautilus_core::time::get_atomic_clock_realtime;
     use nautilus_model::{
-        enums::{AccountType, TriggerType},
+        enums::{AccountType, LiquiditySide, TriggerType},
         identifiers::{InstrumentId, StrategyId, Symbol, TradeId, TraderId, VenueOrderId},
         instruments::CurrencyPair,
         orders::{Order, OrderTestBuilder, stubs::TestOrderEventStubs},
-        types::{Currency, Price},
+        types::{Currency, Money, Price},
     };
     use rstest::rstest;
     use rust_decimal_macros::dec;
@@ -4049,6 +4471,988 @@ mod tests {
 
         assert!(state.lookup_identity(&cid).is_none());
         assert!(state.order_client_id_cache.is_empty());
+    }
+
+    fn queried_open_report(
+        order_id: &str,
+        cid: ClientOrderId,
+        status: OrderStatus,
+    ) -> OrderStatusReport {
+        OrderStatusReport::new(
+            AccountId::from("KRAKEN-001"),
+            InstrumentId::from("BTC/USDT.KRAKEN"),
+            Some(cid),
+            VenueOrderId::new(order_id),
+            Some(OrderSide::Sell),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            status,
+            Quantity::from("1.0"),
+            Quantity::from("0.0"),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        )
+        .with_price(Price::from("26599.9"))
+    }
+
+    #[rstest]
+    #[case::accepted_zero_fill(OrderStatus::Accepted, 0.0, (OrderStatus::Canceled, None))]
+    #[case::pending_zero_fill(OrderStatus::Initialized, 0.0, (OrderStatus::Canceled, None))]
+    #[case::accepted_fill_gap(OrderStatus::Accepted, 0.4, (OrderStatus::Canceled, Some(Quantity::from("0.4"))))]
+    fn test_queried_open_order_binds_and_handles_sparse_cancel_in_either_order(
+        #[case] report_status: OrderStatus,
+        #[case] cum_qty: f64,
+        #[case] expected_close: (OrderStatus, Option<Quantity>),
+        #[values(false, true)] query_first: bool,
+    ) {
+        let (emitter, mut rx) = emitter(true);
+        let cid = ClientOrderId::new("O-SUBMITTED");
+        let state = submitted_state(cid);
+        let close = sparse_frame(VENUE_ORDER_ID, "canceled", cum_qty);
+        let report = queried_open_report(VENUE_ORDER_ID, cid, report_status);
+        let instruments = instruments();
+        let truncated_id_map = Arc::new(AtomicMap::new());
+        let order_qty_cache = Arc::new(AtomicMap::new());
+
+        if query_first {
+            emit_and_link_queried_open_order(
+                report,
+                Vec::new(),
+                &AHashSet::new(),
+                &state,
+                &emitter,
+                &instruments,
+                &truncated_id_map,
+                &order_qty_cache,
+                AccountId::from("KRAKEN-001"),
+                UnixNanos::default(),
+            )
+            .unwrap();
+            assert_eq!(state.lookup_order_client_id(VENUE_ORDER_ID), Some(cid));
+            assert_eq!(
+                state.lookup_order_symbol(VENUE_ORDER_ID).as_deref(),
+                Some("BTC/USDT")
+            );
+            assert!(!state.is_pending_submission(&cid));
+            dispatch(&close, &state, &emitter);
+        } else {
+            dispatch(&close, &state, &emitter);
+            assert!(drain(&mut rx).is_empty());
+            emit_and_link_queried_open_order(
+                report,
+                Vec::new(),
+                &AHashSet::new(),
+                &state,
+                &emitter,
+                &instruments,
+                &truncated_id_map,
+                &order_qty_cache,
+                AccountId::from("KRAKEN-001"),
+                UnixNanos::default(),
+            )
+            .unwrap();
+        }
+
+        let outcomes: Vec<_> = drain(&mut rx)
+            .iter()
+            .map(|event| outcome(event, cid, VENUE_ORDER_ID))
+            .collect();
+        assert_eq!(
+            outcomes,
+            vec![(report_status, Some(Quantity::from("0.0"))), expected_close,]
+        );
+        assert_eq!(state.lookup_order_client_id(VENUE_ORDER_ID), None);
+        assert_eq!(state.lookup_order_symbol(VENUE_ORDER_ID), None);
+        assert!(state.lookup_identity(&cid).is_none());
+        assert!(!state.is_pending_submission(&cid));
+        assert!(state.deferred_spot_executions.lock().is_empty());
+    }
+
+    #[rstest]
+    #[case::other_open(false)]
+    #[case::other_closed(true)]
+    fn test_queried_open_and_closed_orders_skip_emit_when_owned_by_another_local_order(
+        #[case] other_closed: bool,
+    ) {
+        let (emitter, mut rx) = emitter(true);
+        let stale_cid = ClientOrderId::new("O-STALE");
+        let real_owner = ClientOrderId::new("O-REAL-OWNER");
+        let state = WsDispatchState::new();
+        register_submitted(&state, stale_cid);
+        register_submitted(&state, real_owner);
+        assert!(state.bind_pending_submission(VENUE_ORDER_ID, real_owner));
+
+        if other_closed {
+            state.record_closed_order(VENUE_ORDER_ID);
+            state.cleanup_terminal(&real_owner);
+        }
+
+        emit_and_link_queried_open_order(
+            queried_open_report(VENUE_ORDER_ID, stale_cid, OrderStatus::Accepted),
+            Vec::new(),
+            &AHashSet::new(),
+            &state,
+            &emitter,
+            &instruments(),
+            &Arc::new(AtomicMap::new()),
+            &Arc::new(AtomicMap::new()),
+            AccountId::from("KRAKEN-001"),
+            UnixNanos::default(),
+        )
+        .unwrap();
+
+        let closed_emitted = state
+            .emit_and_retire_queried_closed_order(
+                VENUE_ORDER_ID,
+                Some(stale_cid),
+                false,
+                &[],
+                || {
+                    emitter.try_send_execution_report(ExecutionReport::Order(Box::new(
+                        queried_open_report(VENUE_ORDER_ID, stale_cid, OrderStatus::Canceled),
+                    )))
+                },
+            )
+            .unwrap();
+
+        assert!(!closed_emitted);
+        assert!(drain(&mut rx).is_empty());
+        assert!(state.is_pending_submission(&stale_cid));
+
+        if other_closed {
+            assert_eq!(
+                state.lookup_closed_order(VENUE_ORDER_ID),
+                Some(SpotOrderOwner::Local(real_owner))
+            );
+        } else {
+            assert_eq!(
+                state.lookup_order_client_id(VENUE_ORDER_ID),
+                Some(real_owner)
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::newly_bound(false)]
+    #[case::already_bound(true)]
+    fn test_queried_open_order_updates_identity_quantity_before_partial_fill_and_sparse_cancel(
+        #[case] already_bound: bool,
+    ) {
+        let (emitter, mut rx) = emitter(true);
+        let cid = ClientOrderId::new("O-AMENDED-OPEN");
+        let state = submitted_state(cid);
+
+        if already_bound {
+            assert!(state.bind_pending_submission(VENUE_ORDER_ID, cid));
+            state.insert_accepted(cid);
+        }
+
+        let mut report = queried_open_report(VENUE_ORDER_ID, cid, OrderStatus::Accepted);
+        report.quantity = Quantity::from("2.0");
+        report.price = Some(Price::from("26650.0"));
+
+        emit_and_link_queried_open_order(
+            report,
+            Vec::new(),
+            &AHashSet::new(),
+            &state,
+            &emitter,
+            &instruments(),
+            &Arc::new(AtomicMap::new()),
+            &Arc::new(AtomicMap::new()),
+            AccountId::from("KRAKEN-001"),
+            UnixNanos::default(),
+        )
+        .unwrap();
+        let _ = drain(&mut rx);
+
+        assert_eq!(
+            state.lookup_identity(&cid).map(|id| id.quantity),
+            Some(Quantity::from("2.0"))
+        );
+        assert_eq!(
+            state.sent_prices(&cid).and_then(|prices| prices.price),
+            Some(Price::from("26650.0"))
+        );
+
+        let partial_fill: KrakenWsExecutionData = serde_json::from_value(json!({
+            "order_id": VENUE_ORDER_ID,
+            "exec_type": "trade",
+            "exec_id": "T-AMEND-1",
+            "order_status": "partially_filled",
+            "symbol": "BTC/USDT",
+            "side": "sell",
+            "order_type": "limit",
+            "order_qty": 2.0,
+            "last_qty": 1.0,
+            "last_price": 26599.9,
+            "cum_qty": 1.0,
+            "cum_cost": 26599.9,
+            "avg_price": 26599.9,
+            "liquidity_ind": "m",
+            "fees": [{"asset": "USDT", "qty": 1.0}],
+            "timestamp": "2026-01-01T00:00:02.000000Z",
+        }))
+        .unwrap();
+        dispatch(&partial_fill, &state, &emitter);
+
+        // At 1.0 of 2.0 filled, dispatch must keep the order open for the follow-up sparse cancel
+        assert_eq!(state.lookup_order_client_id(VENUE_ORDER_ID), Some(cid));
+
+        dispatch(
+            &sparse_frame(VENUE_ORDER_ID, "canceled", 1.0),
+            &state,
+            &emitter,
+        );
+
+        let events = drain(&mut rx);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    ExecutionEvent::Order(OrderEventAny::Filled(_)),
+                    ExecutionEvent::Order(OrderEventAny::Canceled(_)),
+                ]
+            ),
+            "{events:?}"
+        );
+        assert_eq!(state.lookup_order_client_id(VENUE_ORDER_ID), None);
+        assert!(state.lookup_identity(&cid).is_none());
+    }
+
+    #[rstest]
+    fn test_queried_open_order_replays_ambiguous_deferred_queue() {
+        let (emitter, mut rx) = emitter(true);
+        let first_cid = ClientOrderId::new("O2026022700232100400");
+        let second_cid = ClientOrderId::new("O26022700232100400");
+        let state = WsDispatchState::new();
+        register_submitted(&state, first_cid);
+        register_submitted(&state, second_cid);
+
+        // Both orders share shortened echo, so frames for VENUE_ORDER_ID park as Ambiguous
+        dispatch(
+            &echoed_frame(VENUE_ORDER_ID, second_cid.as_str(), "new"),
+            &state,
+            &emitter,
+        );
+        dispatch(
+            &sparse_frame(VENUE_ORDER_ID, "canceled", 0.0),
+            &state,
+            &emitter,
+        );
+        assert!(drain(&mut rx).is_empty());
+
+        emit_and_link_queried_open_order(
+            queried_open_report(VENUE_ORDER_ID, first_cid, OrderStatus::Accepted),
+            Vec::new(),
+            &AHashSet::new(),
+            &state,
+            &emitter,
+            &instruments(),
+            &Arc::new(AtomicMap::new()),
+            &Arc::new(AtomicMap::new()),
+            AccountId::from("KRAKEN-001"),
+            UnixNanos::default(),
+        )
+        .unwrap();
+
+        let outcomes: Vec<_> = drain(&mut rx)
+            .iter()
+            .map(|event| outcome(event, first_cid, VENUE_ORDER_ID))
+            .collect();
+        assert_eq!(
+            outcomes,
+            vec![
+                (OrderStatus::Accepted, Some(Quantity::from("0.0"))),
+                (OrderStatus::Canceled, None),
+            ]
+        );
+        assert!(!state.is_pending_submission(&first_cid));
+        assert!(state.is_pending_submission(&second_cid));
+        assert!(state.deferred_spot_executions.lock().is_empty());
+    }
+
+    #[rstest]
+    fn test_queried_open_order_skips_stale_deferred_ambiguous_new_frame() {
+        let (emitter, mut rx) = emitter(true);
+        let first_cid = ClientOrderId::new("O2026022700232100400");
+        let second_cid = ClientOrderId::new("O26022700232100400");
+        let state = WsDispatchState::new();
+        register_submitted(&state, first_cid);
+        register_submitted(&state, second_cid);
+
+        // Stale pre-amend `pending_new` and `new` (ts=2026-01-01T00:00:02Z) park as Ambiguous
+        dispatch(
+            &echoed_frame(VENUE_ORDER_ID, second_cid.as_str(), "pending_new"),
+            &state,
+            &emitter,
+        );
+        dispatch(
+            &echoed_frame(VENUE_ORDER_ID, second_cid.as_str(), "new"),
+            &state,
+            &emitter,
+        );
+
+        // Real Kraken OpenOrders carries opentm (earlier than the WS `new` timestamp) as ts_last
+        let mut report = queried_open_report(VENUE_ORDER_ID, first_cid, OrderStatus::Accepted);
+        report.quantity = Quantity::from("2.0");
+        report.price = Some(Price::from("26700.0"));
+        report.ts_last = UnixNanos::from(1_767_225_601_000_000_000_u64);
+
+        emit_and_link_queried_open_order(
+            report,
+            Vec::new(),
+            &AHashSet::new(),
+            &state,
+            &emitter,
+            &instruments(),
+            &Arc::new(AtomicMap::new()),
+            &Arc::new(AtomicMap::new()),
+            AccountId::from("KRAKEN-001"),
+            UnixNanos::default(),
+        )
+        .unwrap();
+
+        let events = drain(&mut rx);
+        assert_eq!(
+            events.len(),
+            1,
+            "stale deferred new/pending_new must not emit OrderUpdated: {events:?}"
+        );
+        assert_eq!(
+            state.lookup_identity(&first_cid).map(|id| id.quantity),
+            Some(Quantity::from("2.0"))
+        );
+        assert_eq!(
+            state.sent_prices(&first_cid).and_then(|p| p.price),
+            Some(Price::from("26700.0"))
+        );
+    }
+
+    #[rstest]
+    fn test_queried_open_order_guards_none_owner_against_local_and_non_reclaimable_external_close()
+    {
+        let (emitter, mut rx) = emitter(true);
+        let local_cid = ClientOrderId::new("O-LOCAL-BOUND");
+        let pending_cid = ClientOrderId::new("O-PENDING");
+        let state = WsDispatchState::new();
+        register_submitted(&state, local_cid);
+        register_submitted(&state, pending_cid);
+        assert!(state.bind_pending_submission(VENUE_ORDER_ID, local_cid));
+
+        let mut unowned = queried_open_report(VENUE_ORDER_ID, local_cid, OrderStatus::Accepted);
+        unowned.client_order_id = None;
+        emit_and_link_queried_open_order(
+            unowned,
+            Vec::new(),
+            &AHashSet::new(),
+            &state,
+            &emitter,
+            &instruments(),
+            &Arc::new(AtomicMap::new()),
+            &Arc::new(AtomicMap::new()),
+            AccountId::from("KRAKEN-001"),
+            UnixNanos::default(),
+        )
+        .unwrap();
+        assert!(drain(&mut rx).is_empty());
+
+        // An external close without a deferred frame must block stale open emission
+        state.cache_external_order("O-EXT-CLOSED");
+        state.record_closed_order("O-EXT-CLOSED");
+        emit_and_link_queried_open_order(
+            queried_open_report("O-EXT-CLOSED", pending_cid, OrderStatus::Accepted),
+            Vec::new(),
+            &AHashSet::new(),
+            &state,
+            &emitter,
+            &instruments(),
+            &Arc::new(AtomicMap::new()),
+            &Arc::new(AtomicMap::new()),
+            AccountId::from("KRAKEN-001"),
+            UnixNanos::default(),
+        )
+        .unwrap();
+        assert!(drain(&mut rx).is_empty());
+        assert!(state.is_pending_submission(&pending_cid));
+    }
+
+    #[rstest]
+    fn test_queried_open_order_skips_stale_emit_when_stream_already_closed() {
+        let (emitter, mut rx) = emitter(true);
+        let cid = ClientOrderId::new("O-SUBMITTED");
+        let state = submitted_state(cid);
+        let close = echoed_frame(VENUE_ORDER_ID, cid.as_str(), "canceled");
+        dispatch(&close, &state, &emitter);
+        let _ = drain(&mut rx);
+
+        emit_and_link_queried_open_order(
+            queried_open_report(VENUE_ORDER_ID, cid, OrderStatus::Accepted),
+            Vec::new(),
+            &AHashSet::new(),
+            &state,
+            &emitter,
+            &instruments(),
+            &Arc::new(AtomicMap::new()),
+            &Arc::new(AtomicMap::new()),
+            AccountId::from("KRAKEN-001"),
+            UnixNanos::default(),
+        )
+        .unwrap();
+
+        assert!(drain(&mut rx).is_empty());
+        assert_eq!(state.lookup_order_client_id(VENUE_ORDER_ID), None);
+    }
+
+    #[rstest]
+    fn test_queried_open_order_clears_pending_submission_for_shared_shortened_id() {
+        let (emitter, mut rx) = emitter(true);
+        let first_cid = ClientOrderId::new("O2026022700232100400");
+        let second_cid = ClientOrderId::new("O26022700232100400");
+        let state = WsDispatchState::new();
+        register_submitted(&state, first_cid);
+        register_submitted(&state, second_cid);
+
+        emit_and_link_queried_open_order(
+            queried_open_report(VENUE_ORDER_ID, first_cid, OrderStatus::Accepted),
+            Vec::new(),
+            &AHashSet::new(),
+            &state,
+            &emitter,
+            &instruments(),
+            &Arc::new(AtomicMap::new()),
+            &Arc::new(AtomicMap::new()),
+            AccountId::from("KRAKEN-001"),
+            UnixNanos::default(),
+        )
+        .unwrap();
+        let _ = drain(&mut rx);
+
+        assert!(!state.is_pending_submission(&first_cid));
+        assert!(state.is_pending_submission(&second_cid));
+
+        let second_frame = echoed_frame("O-SECOND", second_cid.as_str(), "new");
+        dispatch(&second_frame, &state, &emitter);
+
+        let outcomes: Vec<_> = drain(&mut rx)
+            .iter()
+            .map(|event| outcome(event, second_cid, "O-SECOND"))
+            .collect();
+        assert_eq!(outcomes, vec![(OrderStatus::Accepted, None)]);
+        assert_eq!(state.lookup_order_client_id("O-SECOND"), Some(second_cid));
+    }
+
+    #[rstest]
+    fn test_queried_open_order_quote_quantity_seeds_shape_for_trade_and_sparse_cancel() {
+        let (emitter, mut rx) = emitter(true);
+        let cid = ClientOrderId::new("O-QUOTE-QTY");
+        let state = WsDispatchState::new();
+        state.record_pending_submission(cid);
+        let instruments = instruments();
+        let truncated_id_map = Arc::new(AtomicMap::new());
+        let order_qty_cache = Arc::new(AtomicMap::new());
+
+        emit_and_link_queried_open_order(
+            queried_open_report(VENUE_ORDER_ID, cid, OrderStatus::Accepted),
+            Vec::new(),
+            &AHashSet::new(),
+            &state,
+            &emitter,
+            &instruments,
+            &truncated_id_map,
+            &order_qty_cache,
+            AccountId::from("KRAKEN-001"),
+            UnixNanos::default(),
+        )
+        .unwrap();
+        let _ = drain(&mut rx);
+
+        assert_eq!(state.lookup_order_client_id(VENUE_ORDER_ID), Some(cid));
+        assert_eq!(
+            state.lookup_order_symbol(VENUE_ORDER_ID).as_deref(),
+            Some("BTC/USDT")
+        );
+        assert_eq!(
+            order_qty_cache.load().get(VENUE_ORDER_ID).copied(),
+            Some(dec!(1.0))
+        );
+
+        let partial_fill: KrakenWsExecutionData = serde_json::from_value(json!({
+            "order_id": VENUE_ORDER_ID,
+            "exec_type": "trade",
+            "exec_id": "T-QUOTE-1",
+            "order_status": "partially_filled",
+            "symbol": "BTC/USDT",
+            "side": "sell",
+            "order_type": "limit",
+            "order_qty": 1.0,
+            "last_qty": 0.4,
+            "last_price": 26599.9,
+            "cum_qty": 0.4,
+            "cum_cost": 10639.96,
+            "avg_price": 26599.9,
+            "liquidity_ind": "m",
+            "fees": [{"asset": "USDT", "qty": 1.0}],
+            "timestamp": "2026-01-01T00:00:02.000000Z",
+        }))
+        .unwrap();
+        execution(
+            &partial_fill,
+            &state,
+            &emitter,
+            &instruments,
+            &truncated_id_map,
+            &order_qty_cache,
+            AccountId::from("KRAKEN-001"),
+            UnixNanos::default(),
+        );
+
+        let trade_events = drain(&mut rx);
+        assert_eq!(trade_events.len(), 1);
+        let ExecutionEvent::Report(ExecutionReport::OrderWithFills(trade_report, trade_fills)) =
+            &trade_events[0]
+        else {
+            panic!("expected OrderWithFills, received {:?}", trade_events[0]);
+        };
+        assert_eq!(trade_report.client_order_id, Some(cid));
+        assert_eq!(trade_report.order_status, OrderStatus::PartiallyFilled);
+        assert_eq!(trade_report.filled_qty, Quantity::from("0.4"));
+        assert_eq!(trade_fills.len(), 1);
+        assert_eq!(trade_fills[0].trade_id, TradeId::new("T-QUOTE-1"));
+
+        let close = sparse_frame(VENUE_ORDER_ID, "canceled", 0.4);
+        execution(
+            &close,
+            &state,
+            &emitter,
+            &instruments,
+            &truncated_id_map,
+            &order_qty_cache,
+            AccountId::from("KRAKEN-001"),
+            UnixNanos::default(),
+        );
+
+        let events = drain(&mut rx);
+        assert_eq!(events.len(), 1);
+        let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) = &events[0]
+        else {
+            panic!("expected OrderWithFills, received {:?}", events[0]);
+        };
+        assert!(fills.is_empty());
+        assert_eq!(report.client_order_id, Some(cid));
+        assert_eq!(report.venue_order_id, VenueOrderId::new(VENUE_ORDER_ID));
+        assert_eq!(report.order_status, OrderStatus::Canceled);
+        assert_eq!(report.quantity, Quantity::from("1.0"));
+        assert_eq!(report.filled_qty, Quantity::from("0.4"));
+        assert!(!order_qty_cache.load().contains_key(VENUE_ORDER_ID));
+    }
+
+    #[rstest]
+    fn test_queried_open_order_with_fills_records_trades_and_closes_on_remaining_ws_fill() {
+        let (emitter, mut rx) = emitter(true);
+        let cid = ClientOrderId::new("O-OPEN-PARTIAL");
+        let state = submitted_state(cid);
+        let mut report = queried_open_report(VENUE_ORDER_ID, cid, OrderStatus::Accepted);
+        report.filled_qty = Quantity::from("0.4");
+        let fill = FillReport::new(
+            AccountId::from("KRAKEN-001"),
+            InstrumentId::from("BTC/USDT.KRAKEN"),
+            VenueOrderId::new(VENUE_ORDER_ID),
+            TradeId::new("T-PARTIAL-1"),
+            OrderSide::Sell,
+            Quantity::from("0.4"),
+            Price::from("26599.9"),
+            Money::from("1.0 USDT"),
+            LiquiditySide::Maker,
+            Some(cid),
+            None,
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        );
+
+        emit_and_link_queried_open_order(
+            report,
+            vec![fill],
+            &AHashSet::new(),
+            &state,
+            &emitter,
+            &instruments(),
+            &Arc::new(AtomicMap::new()),
+            &Arc::new(AtomicMap::new()),
+            AccountId::from("KRAKEN-001"),
+            UnixNanos::default(),
+        )
+        .unwrap();
+
+        let emitted = drain(&mut rx);
+        assert_eq!(emitted.len(), 1);
+        assert!(matches!(
+            &emitted[0],
+            ExecutionEvent::Report(ExecutionReport::OrderWithFills(_, fills)) if fills.len() == 1
+        ));
+        assert_eq!(state.previous_filled_qty(&cid), Some(Quantity::from("0.4")));
+        assert!(
+            state
+                .emitted_trades
+                .lock()
+                .contains(&TradeId::new("T-PARTIAL-1"))
+        );
+
+        // Delayed replay of T-PARTIAL-1 is deduplicated, and T-PARTIAL-2 (0.6) completes the order
+        let dup_fill: KrakenWsExecutionData = serde_json::from_value(json!({
+            "order_id": VENUE_ORDER_ID,
+            "exec_type": "trade",
+            "exec_id": "T-PARTIAL-1",
+            "order_status": "partially_filled",
+            "symbol": "BTC/USDT",
+            "side": "sell",
+            "order_type": "limit",
+            "order_qty": 1.0,
+            "last_qty": 0.4,
+            "last_price": 26599.9,
+            "cum_qty": 0.4,
+            "cum_cost": 10639.96,
+            "avg_price": 26599.9,
+            "liquidity_ind": "m",
+            "fees": [{"asset": "USDT", "qty": 1.0}],
+            "timestamp": "2026-01-01T00:00:02.000000Z",
+        }))
+        .unwrap();
+        dispatch(&dup_fill, &state, &emitter);
+        assert!(drain(&mut rx).is_empty());
+
+        let final_fill: KrakenWsExecutionData = serde_json::from_value(json!({
+            "order_id": VENUE_ORDER_ID,
+            "exec_type": "trade",
+            "exec_id": "T-PARTIAL-2",
+            "order_status": "filled",
+            "symbol": "BTC/USDT",
+            "side": "sell",
+            "order_type": "limit",
+            "order_qty": 1.0,
+            "last_qty": 0.6,
+            "last_price": 26600.0,
+            "cum_qty": 1.0,
+            "cum_cost": 26599.96,
+            "avg_price": 26599.96,
+            "liquidity_ind": "m",
+            "fees": [{"asset": "USDT", "qty": 1.0}],
+            "timestamp": "2026-01-01T00:00:03.000000Z",
+        }))
+        .unwrap();
+        dispatch(&final_fill, &state, &emitter);
+
+        let final_events = drain(&mut rx);
+        assert!(
+            matches!(
+                final_events.as_slice(),
+                [ExecutionEvent::Order(OrderEventAny::Filled(f))] if f.trade_id == TradeId::new("T-PARTIAL-2")
+            ),
+            "{final_events:?}"
+        );
+        assert_eq!(state.lookup_order_client_id(VENUE_ORDER_ID), None);
+        assert!(state.lookup_identity(&cid).is_none());
+    }
+
+    #[rstest]
+    fn test_queried_open_order_with_known_pre_restart_trade_does_not_double_count_filled_qty() {
+        let (emitter, mut rx) = emitter(true);
+        let cid = ClientOrderId::new("O-RESTART-PARTIAL");
+        let state = submitted_state(cid);
+        assert!(state.bind_pending_submission(VENUE_ORDER_ID, cid));
+        state.insert_accepted(cid);
+        // Simulate restart: restore_order seeded order_filled_qty=0.4 while emitted_trades is empty
+        state.record_filled_qty(cid, Quantity::from("0.4"));
+
+        let mut report = queried_open_report(VENUE_ORDER_ID, cid, OrderStatus::Accepted);
+        report.filled_qty = Quantity::from("0.7");
+        let make_fill = |id: &str, qty: &str| {
+            FillReport::new(
+                AccountId::from("KRAKEN-001"),
+                InstrumentId::from("BTC/USDT.KRAKEN"),
+                VenueOrderId::new(VENUE_ORDER_ID),
+                TradeId::new(id),
+                OrderSide::Sell,
+                Quantity::from(qty),
+                Price::from("26599.9"),
+                Money::from("1.0 USDT"),
+                LiquiditySide::Maker,
+                Some(cid),
+                None,
+                UnixNanos::default(),
+                UnixNanos::default(),
+                None,
+            )
+        };
+        let known_trades = AHashSet::from([TradeId::new("T-PRE-RESTART")]);
+
+        emit_and_link_queried_open_order(
+            report,
+            vec![make_fill("T-PRE-RESTART", "0.4"), make_fill("T-NEW", "0.3")],
+            &known_trades,
+            &state,
+            &emitter,
+            &instruments(),
+            &Arc::new(AtomicMap::new()),
+            &Arc::new(AtomicMap::new()),
+            AccountId::from("KRAKEN-001"),
+            UnixNanos::default(),
+        )
+        .unwrap();
+        let _ = drain(&mut rx);
+
+        assert_eq!(state.previous_filled_qty(&cid), Some(Quantity::from("0.7")));
+        assert!(
+            state
+                .emitted_trades
+                .lock()
+                .contains(&TradeId::new("T-PRE-RESTART"))
+        );
+
+        let small_fill: KrakenWsExecutionData = serde_json::from_value(json!({
+            "order_id": VENUE_ORDER_ID,
+            "exec_type": "trade",
+            "exec_id": "T-SMALL-3",
+            "order_status": "partially_filled",
+            "symbol": "BTC/USDT",
+            "side": "sell",
+            "order_type": "limit",
+            "order_qty": 1.0,
+            "last_qty": 0.1,
+            "last_price": 26599.9,
+            "cum_qty": 0.8,
+            "cum_cost": 21279.92,
+            "avg_price": 26599.9,
+            "liquidity_ind": "m",
+            "fees": [{"asset": "USDT", "qty": 1.0}],
+            "timestamp": "2026-01-01T00:00:04.000000Z",
+        }))
+        .unwrap();
+        dispatch(&small_fill, &state, &emitter);
+
+        // At 0.8 of 1.0 filled, order must remain open and accept the follow-up sparse cancel
+        assert_eq!(state.lookup_order_client_id(VENUE_ORDER_ID), Some(cid));
+        dispatch(
+            &sparse_frame(VENUE_ORDER_ID, "canceled", 0.8),
+            &state,
+            &emitter,
+        );
+
+        let events = drain(&mut rx);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    ExecutionEvent::Order(OrderEventAny::Filled(_)),
+                    ExecutionEvent::Order(OrderEventAny::Canceled(_)),
+                ]
+            ),
+            "{events:?}"
+        );
+    }
+
+    #[rstest]
+    fn test_queried_open_order_updates_existing_shape_so_final_ws_fill_closes_cleanly() {
+        let (emitter, mut rx) = emitter(true);
+        let cid = ClientOrderId::new("O-QUOTE-EXISTING");
+        let state = WsDispatchState::new();
+        state.record_pending_submission(cid);
+        let instruments = instruments();
+        let truncated_id_map = Arc::new(AtomicMap::new());
+        let order_qty_cache = Arc::new(AtomicMap::new());
+
+        // Pre-seed an existing shape with filled_qty=0 (as pending_new or connect snapshot does)
+        let pending_new = echoed_frame(VENUE_ORDER_ID, cid.as_str(), "pending_new");
+        execution(
+            &pending_new,
+            &state,
+            &emitter,
+            &instruments,
+            &truncated_id_map,
+            &order_qty_cache,
+            AccountId::from("KRAKEN-001"),
+            UnixNanos::default(),
+        );
+        let _ = drain(&mut rx);
+        assert!(state.spot_order_shape(VENUE_ORDER_ID).is_some());
+
+        let mut report = queried_open_report(VENUE_ORDER_ID, cid, OrderStatus::Accepted);
+        report.filled_qty = Quantity::from("0.4");
+        report.avg_px = Some(dec!(26599.9));
+        let fill = FillReport::new(
+            AccountId::from("KRAKEN-001"),
+            InstrumentId::from("BTC/USDT.KRAKEN"),
+            VenueOrderId::new(VENUE_ORDER_ID),
+            TradeId::new("T-SHAPE-1"),
+            OrderSide::Sell,
+            Quantity::from("0.4"),
+            Price::from("26599.9"),
+            Money::from("1.0 USDT"),
+            LiquiditySide::Maker,
+            Some(cid),
+            None,
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        );
+        emit_and_link_queried_open_order(
+            report,
+            vec![fill],
+            &AHashSet::new(),
+            &state,
+            &emitter,
+            &instruments,
+            &truncated_id_map,
+            &order_qty_cache,
+            AccountId::from("KRAKEN-001"),
+            UnixNanos::default(),
+        )
+        .unwrap();
+        let _ = drain(&mut rx);
+
+        let final_fill: KrakenWsExecutionData = serde_json::from_value(json!({
+            "order_id": VENUE_ORDER_ID,
+            "exec_type": "trade",
+            "exec_id": "T-SHAPE-2",
+            "order_status": "filled",
+            "symbol": "BTC/USDT",
+            "side": "sell",
+            "order_type": "limit",
+            "order_qty": 1.0,
+            "last_qty": 0.6,
+            "last_price": 26600.0,
+            "cum_qty": 1.0,
+            "cum_cost": 26599.96,
+            "avg_price": 26599.96,
+            "liquidity_ind": "m",
+            "fees": [{"asset": "USDT", "qty": 1.0}],
+            "timestamp": "2026-01-01T00:00:03.000000Z",
+        }))
+        .unwrap();
+        execution(
+            &final_fill,
+            &state,
+            &emitter,
+            &instruments,
+            &truncated_id_map,
+            &order_qty_cache,
+            AccountId::from("KRAKEN-001"),
+            UnixNanos::default(),
+        );
+
+        let events = drain(&mut rx);
+        assert_eq!(events.len(), 1);
+        let ExecutionEvent::Report(ExecutionReport::OrderWithFills(final_report, final_fills)) =
+            &events[0]
+        else {
+            panic!("expected OrderWithFills, received {:?}", events[0]);
+        };
+        assert_eq!(final_report.order_status, OrderStatus::Filled);
+        assert_eq!(final_report.filled_qty, Quantity::from("1.0"));
+        assert_eq!(final_fills.len(), 1);
+        assert_eq!(final_fills[0].trade_id, TradeId::new("T-SHAPE-2"));
+    }
+
+    #[rstest]
+    #[case::tracked(true)]
+    #[case::quote_quantity(false)]
+    fn test_bind_restored_open_orders_binds_pending_restored_order_for_sparse_cancel(
+        #[case] tracked: bool,
+    ) {
+        let (emitter, mut rx) = emitter(true);
+        let cid = ClientOrderId::new("O-RESTORED-OPEN");
+        let state = WsDispatchState::new();
+
+        if tracked {
+            register_submitted(&state, cid);
+        } else {
+            state.record_pending_submission(cid);
+        }
+
+        state.mark_restored_order(cid);
+        let instruments = instruments();
+        let truncated_id_map = Arc::new(AtomicMap::new());
+        let order_qty_cache = Arc::new(AtomicMap::new());
+        let mut report = queried_open_report(VENUE_ORDER_ID, cid, OrderStatus::Accepted);
+        report.quantity = Quantity::from("2.0");
+        report.filled_qty = Quantity::from("0.4");
+        report.price = Some(Price::from("26700.0"));
+        let fill = FillReport::new(
+            AccountId::from("KRAKEN-001"),
+            InstrumentId::from("BTC/USDT.KRAKEN"),
+            VenueOrderId::new(VENUE_ORDER_ID),
+            TradeId::new("T-RESTORED-1"),
+            OrderSide::Sell,
+            Quantity::from("0.4"),
+            Price::from("26700.0"),
+            Money::from("1.0 USDT"),
+            LiquiditySide::Maker,
+            Some(cid),
+            None,
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        );
+
+        bind_restored_open_orders(
+            &[report],
+            &[fill.clone(), fill],
+            &state,
+            &emitter,
+            &instruments,
+            &truncated_id_map,
+            &order_qty_cache,
+            AccountId::from("KRAKEN-001"),
+            UnixNanos::default(),
+        );
+
+        assert_eq!(state.lookup_order_client_id(VENUE_ORDER_ID), Some(cid));
+        assert!(!state.is_pending_submission(&cid));
+        assert_eq!(
+            state.lookup_order_symbol(VENUE_ORDER_ID).as_deref(),
+            Some("BTC/USDT")
+        );
+        assert!(
+            state
+                .emitted_trades
+                .lock()
+                .contains(&TradeId::new("T-RESTORED-1"))
+        );
+
+        if tracked {
+            assert_eq!(
+                state.lookup_identity(&cid).map(|id| id.quantity),
+                Some(Quantity::from("2.0"))
+            );
+            assert_eq!(
+                state.sent_prices(&cid).and_then(|p| p.price),
+                Some(Price::from("26700.0"))
+            );
+            assert_eq!(state.previous_filled_qty(&cid), Some(Quantity::from("0.4")));
+        } else {
+            assert_eq!(
+                order_qty_cache.load().get(VENUE_ORDER_ID).copied(),
+                Some(dec!(2.0))
+            );
+        }
+
+        execution(
+            &sparse_frame(VENUE_ORDER_ID, "canceled", 0.4),
+            &state,
+            &emitter,
+            &instruments,
+            &truncated_id_map,
+            &order_qty_cache,
+            AccountId::from("KRAKEN-001"),
+            UnixNanos::default(),
+        );
+
+        let events = drain(&mut rx);
+        assert_eq!(events.len(), 1);
+        assert_eq!(state.lookup_order_client_id(VENUE_ORDER_ID), None);
     }
 
     #[rstest]

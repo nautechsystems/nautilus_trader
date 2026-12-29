@@ -1511,6 +1511,7 @@ impl ClosedOrdersScope {
 #[derive(Default)]
 pub(crate) struct SpotOrderReports {
     pub(crate) reports: Vec<OrderStatusReport>,
+    report_indices: AHashMap<VenueOrderId, usize>,
     /// A `cl_ord_id` is only a hint until the execution client checks the order cache.
     pub(crate) echoes: AHashMap<VenueOrderId, ClientOrderId>,
     /// Trade IDs carried on each order row (`trades=true`), keyed by venue order ID.
@@ -1526,25 +1527,51 @@ pub(crate) struct SpotOrderReports {
 
 impl SpotOrderReports {
     fn push(&mut self, report: OrderStatusReport, order: SpotOrder) {
+        let txid = report.venue_order_id;
+
         if let Some(echoed) = echoed_client_order_id(order.cl_ord_id.as_deref()) {
-            self.echoes.insert(report.venue_order_id, echoed);
+            self.echoes.insert(txid, echoed);
         }
 
         if let Some(trades) = order.trades
             && !trades.is_empty()
         {
-            self.order_trades.insert(report.venue_order_id, trades);
+            self.order_trades.insert(txid, trades);
         } else if report.order_status.is_closed() {
-            self.order_trades.remove(&report.venue_order_id);
+            self.order_trades.remove(&txid);
         }
 
         if order.closetm.is_some_and(|t| t > 0.0) {
-            self.order_has_close_time.insert(report.venue_order_id);
+            self.order_has_close_time.insert(txid);
         } else if report.order_status.is_closed() {
-            self.order_has_close_time.remove(&report.venue_order_id);
+            self.order_has_close_time.remove(&txid);
         }
 
-        self.reports.push(report);
+        if let Some(&idx) = self.report_indices.get(&txid) {
+            self.reports[idx] = report;
+        } else {
+            self.report_indices.insert(txid, self.reports.len());
+            self.reports.push(report);
+        }
+    }
+
+    fn skip(&mut self, order_id: &str) {
+        self.coverage.skip(order_id);
+
+        if let Ok(txid) = VenueOrderId::new_checked(order_id)
+            && let Some(idx) = self.report_indices.remove(&txid)
+        {
+            self.reports.swap_remove(idx);
+
+            if let Some(moved) = self.reports.get(idx) {
+                self.report_indices.insert(moved.venue_order_id, idx);
+            }
+
+            self.echoes.remove(&txid);
+            self.order_trades.remove(&txid);
+            self.order_has_close_time.remove(&txid);
+            self.open_order_types.retain(|(id, _)| *id != txid);
+        }
     }
 }
 
@@ -2642,7 +2669,7 @@ impl KrakenSpotHttpClient {
                         Some(inst) if inst.id() != *target_id => continue,
                         // Unresolved, the row may be the scoped instrument's own
                         None => {
-                            read.coverage.skip(&order_id);
+                            read.skip(&order_id);
                             continue;
                         }
                         Some(_) => {}
@@ -2656,7 +2683,7 @@ impl KrakenSpotHttpClient {
                         "ClosedOrders: instrument not in cache for pair {}, skipping order {order_id}",
                         order.descr.pair
                     );
-                    read.coverage.skip(&order_id);
+                    read.skip(&order_id);
                     continue;
                 };
 
@@ -2665,7 +2692,7 @@ impl KrakenSpotHttpClient {
                     Ok(report) => read.push(report, order),
                     Err(e) => {
                         log::warn!("Failed to parse order {order_id}: {e}");
-                        read.coverage.skip(&order_id);
+                        read.skip(&order_id);
                     }
                 }
             }
@@ -2919,7 +2946,7 @@ impl KrakenSpotHttpClient {
         let fills_qty: Decimal = fills.iter().map(|fill| fill.last_qty.as_decimal()).sum();
         anyhow::ensure!(
             complete || fills_qty >= report.filled_qty.as_decimal(),
-            "Incomplete TradesHistory read for closed order {}",
+            "Incomplete TradesHistory read for order {}",
             report.venue_order_id,
         );
 
@@ -5618,5 +5645,136 @@ mod tests {
             err.to_string().contains("Incomplete TradesHistory"),
             "{err:#}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_request_order_status_reports_deduplicates_and_drops_skipped_open_row() {
+        let open_row = |vol_exec: &str, trades: serde_json::Value| {
+            serde_json::json!({
+                "status": "open",
+                "opentm": 1_700_000_000.0,
+                "descr": {
+                    "pair": "XBTUSD",
+                    "type": "buy",
+                    "ordertype": "limit",
+                    "price": "50000.0",
+                    "price2": "0",
+                    "leverage": "none",
+                    "order": "buy 1.0 XBTUSD @ limit 50000.0"
+                },
+                "vol": "1.00000000",
+                "vol_exec": vol_exec,
+                "cost": "0.00000",
+                "fee": "0.00000",
+                "price": "0.00000",
+                "misc": "",
+                "oflags": "",
+                "trades": trades
+            })
+        };
+        let closed_ok = serde_json::json!({
+            "status": "closed",
+            "opentm": 1_700_000_000.0,
+            "closetm": 1_700_000_005.0,
+            "descr": {
+                "pair": "XBTUSD",
+                "type": "buy",
+                "ordertype": "limit",
+                "price": "50000.0",
+                "price2": "0",
+                "leverage": "none",
+                "order": "buy 1.0 XBTUSD @ limit 50000.0"
+            },
+            "vol": "1.00000000",
+            "vol_exec": "1.00000000",
+            "cost": "50000.00000",
+            "fee": "10.00000",
+            "price": "50000.00000",
+            "misc": "",
+            "oflags": ""
+        });
+        let closed_unparsable = serde_json::json!({
+            "status": "closed",
+            "opentm": 1_700_000_000.0,
+            "closetm": 1_700_000_006.0,
+            "descr": {
+                "pair": "XBTUSD",
+                "type": "buy",
+                "ordertype": "limit",
+                "price": "50000.0",
+                "price2": "0",
+                "leverage": "none",
+                "order": "buy 1.0 XBTUSD @ limit 50000.0"
+            },
+            "vol": "not-a-number",
+            "vol_exec": "1.00000000",
+            "cost": "50000.00000",
+            "fee": "10.00000",
+            "price": "50000.00000",
+            "misc": "",
+            "oflags": ""
+        });
+        let app = Router::new()
+            .route(
+                "/0/private/OpenOrders",
+                post({
+                    let open = serde_json::json!({
+                        "O-DEDUP": open_row("0.40000000", serde_json::json!(["T-OPEN-ONLY"])),
+                        "O-SKIP": open_row("0.00000000", serde_json::json!([])),
+                    });
+                    move || {
+                        let open = open.clone();
+                        async move {
+                            axum::Json(serde_json::json!({"error": [], "result": {"open": open}}))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/0/private/ClosedOrders",
+                post({
+                    let closed = serde_json::json!({
+                        "O-DEDUP": closed_ok,
+                        "O-SKIP": closed_unparsable,
+                    });
+                    move |body: String| {
+                        let closed = closed.clone();
+                        async move {
+                            let result = if body.contains("ofs=0") {
+                                serde_json::json!({"closed": closed, "count": 2})
+                            } else {
+                                serde_json::json!({"closed": {}, "count": 0})
+                            };
+                            axum::Json(serde_json::json!({"error": [], "result": result}))
+                        }
+                    }
+                }),
+            );
+
+        let (client, instrument_id) = spawn_spot_http_client(app).await;
+        let read = client
+            .request_order_status_reports_checked(
+                AccountId::from("KRAKEN-001"),
+                Some(instrument_id),
+                None,
+                None,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(read.reports.len(), 1);
+        assert_eq!(
+            read.reports[0].venue_order_id,
+            VenueOrderId::from("O-DEDUP")
+        );
+        assert_eq!(read.reports[0].order_status, OrderStatus::Filled);
+        assert!(
+            !read
+                .order_trades
+                .contains_key(&VenueOrderId::from("O-DEDUP"))
+        );
+        assert!(!read.coverage.is_complete());
     }
 }

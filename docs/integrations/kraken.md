@@ -785,22 +785,24 @@ resolves those orders. When the response reports a batch failure without a resul
 array or any per-order results, each order is rejected with Kraken's error.
 
 Kraken's later executions frames for an order can omit its symbol and `cl_ord_id`. The adapter
-binds the venue order ID from the REST or WebSocket acknowledgment, or from a frame that echoes
-the `cl_ord_id` of a pending submission. Once the adapter identifies an order by its venue order
-ID, later frames use that ID through close, regardless of their `cl_ord_id` or account order volume.
+binds the venue order ID from the REST or WebSocket acknowledgment, from a frame that echoes
+the `cl_ord_id` of a pending submission, or when `query_order` or startup mass status recovers
+an open order. Once the adapter identifies an order by its venue order ID, later frames use that
+ID through close, regardless of their `cl_ord_id` or account order volume.
 
-An echo shared by multiple pending submissions defers those executions until an acknowledgment
-identifies the venue order. If the first open-orders snapshot cannot distinguish restored
-submissions, later executions report by venue order ID for reconciliation. Kraken requires a
+An echo shared by multiple pending submissions defers those executions until an acknowledgment,
+`query_order`, or startup mass status identifies the venue order. If the first open-orders snapshot
+cannot distinguish restored submissions, later executions report by venue order ID for reconciliation. Kraken requires a
 `cl_ord_id` to be unique only among open orders, so another venue order can reuse the ID of an order
 that has closed or was rejected. Frames from orders submitted elsewhere report under their own venue
 order IDs so they leave earlier orders alone.
 
 The client keeps the venue order IDs of the latest 10,000 orders closed through the WebSocket
-stream or confirmed closed in the engine cache after reconciliation. A late status frame, such as
-a replayed cancel, dispatches nothing, and a late trade
-reaches the engine as a fill report identified by its venue order ID. Once a close leaves that
-history, a late frame that echoes the `cl_ord_id` of a pending submission can match that submission.
+stream, retired by `query_order` or startup alignment, or confirmed closed in the engine cache
+after reconciliation. A late status frame, such as a replayed cancel, dispatches nothing, and a
+late trade reaches the engine as a fill report identified by its venue order ID. Once a close
+leaves that history, a late frame that echoes the `cl_ord_id` of a pending submission can match
+that submission.
 
 The per-call `params={"use_ws_trade": False}` override forces a single
 command through REST regardless of the configured default. Set it on
@@ -890,10 +892,14 @@ a venue order ID, so if a submitted order's stream frames are lost too and no op
 reads it before the in-flight retries run out, `SubmissionRecoveryPolicy::ResolveLocally` closes it locally, even while
 the venue holds it; the default `SubmissionRecoveryPolicy::RetainUnresolved` instead leaves it unresolved for later
 venue evidence. On Spot, `query_order` and single-order status lookups without a venue order ID read
-`OpenOrders` and `ClosedOrders` filtered by the `cl_ord_id` sent to Kraken. When `query_order` finds a closed
-order with unrecorded fills, it fetches the trades via `QueryTrades` (falling back to `TradesHistory` when
-the order row omits trade IDs) and sends them with the status report, deferring if the fills are incomplete so
-the engine does not infer a fill that a delayed stream trade would later duplicate.
+`OpenOrders` and `ClosedOrders` filtered by the `cl_ord_id` sent to Kraken. When `query_order` finds an
+order with unrecorded fills (open or closed), it fetches the trades via `QueryTrades` (falling back to
+`TradesHistory` when the order row omits trade IDs), records those trade IDs in WebSocket dispatch, and
+sends them with the status report, deferring if the fills are incomplete so the engine does not infer a
+fill that a delayed stream trade would later duplicate. For an open order naming a local order,
+`query_order` also binds the venue order ID in WebSocket dispatch, clears the pending submission, caches
+the order symbol and accepted terms, and replays any deferred frames; for a closed order, it retires
+dispatch state atomically.
 
 A trade or fill ID that is empty, blank, not ASCII, or longer than 36 characters is handled like an unrepresentable
 venue order ID: a report row carrying one counts as unparsable, and a stream fill or public trade carrying one is
@@ -952,7 +958,7 @@ page, with a cap of 500 pages per read. Reaching the cap logs a warning:
 The Spot execution client identifies an order by its cached venue order ID (`txid`) first. Kraken can
 reuse a `cl_ord_id` after an order closes. Whether the ID is full or shortened, it must match one
 non-closed submitted order on the account that has no venue order ID. The instrument and side must
-match, and Kraken's placement time must be no earlier than five seconds before the order's creation.
+match, and Kraken's placement time must be no earlier than five seconds before the order's submission.
 
 If the row matches no cached order, more than one match is possible in either direction, or the read
 could have missed another match (an open-only read, a lookback or start bound that can exclude the match

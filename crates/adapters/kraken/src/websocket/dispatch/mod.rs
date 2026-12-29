@@ -52,7 +52,7 @@ use nautilus_common::cache::fifo::FifoCacheMap;
 use nautilus_core::{AtomicMap, UUID4, UnixNanos};
 use nautilus_live::ExecutionEventEmitter;
 use nautilus_model::{
-    enums::{OrderSide, OrderType},
+    enums::{OrderSide, OrderStatus, OrderType},
     events::{OrderAccepted, OrderEventAny, OrderFilled},
     identifiers::{
         AccountId, ClientOrderId, InstrumentId, StrategyId, TradeId, TraderId, VenueOrderId,
@@ -294,16 +294,18 @@ pub struct WsDispatchState {
     /// issue #4051.
     ///
     /// Populated when a Spot frame's `cl_ord_id` names a pending submission,
-    /// by the REST reply to a submission, and for a restored order whose venue
+    /// by the REST reply to a submission, by `query_order` or startup mass
+    /// status recovering an open order, and for a restored order whose venue
     /// order id the cache holds (keyed by venue `order_id`). Consulted before a
     /// frame's `cl_ord_id`, so a venue order keeps the client order ID it is
     /// bound to. Mirrors the `venue_client_map` used by the futures dispatch
     /// path.
     ///
     /// Moved to the record of closed orders when the stream reports the order
-    /// closed or the startup read reports a restored order closed. Not bounded,
-    /// since an open order's frames that omit `cl_ord_id` resolve only through
-    /// it. An external order has an entry with no local client order ID.
+    /// closed, `query_order` retires a closed order, or the startup read
+    /// reports a restored order closed. Not bounded, since an open order's
+    /// frames that omit `cl_ord_id` resolve only through it. An external order
+    /// has an entry with no local client order ID.
     pub order_client_id_cache: DashMap<String, SpotOrderOwner>,
     /// Client order IDs of the orders this client submitted or restored whose venue order ID is not
     /// yet known, the only orders a Spot frame's `cl_ord_id` can name. Removed when a venue order is
@@ -354,11 +356,11 @@ pub struct WsDispatchState {
     /// frames are reported from what they state.
     spot_order_shapes: Mutex<FifoCacheMap<String, SpotOrderShape, DEDUP_CAPACITY>>,
     /// Spot close frames without a symbol and executions of orders with ambiguous echoes, kept
-    /// until an acknowledgment binds the venue order ID.
+    /// until an acknowledgment or `query_order` binds the venue order ID.
     ///
-    /// Spot dispatch holds this lock through each frame, and a REST reply while it links its order
-    /// and dispatches the order's close, so such a frame either resolves through the link or is
-    /// kept for it.
+    /// Spot dispatch holds this lock through each frame, and REST replies or `query_order` hold it
+    /// while linking or retiring an order and replaying deferred frames, so each frame either
+    /// resolves through the link or is kept for it.
     deferred_spot_executions: Mutex<DeferredSpotExecutions>,
     /// The client's startup read, open from connect until the client's startup mass status takes
     /// it, or a failed mass status or a trading command, which the trader sends only after startup
@@ -508,17 +510,38 @@ impl WsDispatchState {
     /// An open order keeps the terms the stream states: the open-orders snapshot asked for at
     /// connect restates them in stream order, which a read racing the stream cannot.
     pub(crate) fn align_restored_orders(&self, reports: &[OrderStatusReport]) {
+        let mut deferred = self.deferred_spot_executions.lock();
+
         for report in reports.iter().filter(|r| r.order_status.is_closed()) {
-            let Some(cid) = self
-                .lookup_order_client_id(report.venue_order_id.as_str())
+            let venue_id = report.venue_order_id.as_str();
+            let open_owner = self.lookup_open_order(venue_id);
+            let Some(cid) = open_owner
+                .and_then(SpotOrderOwner::client_order_id)
+                .or_else(|| {
+                    report
+                        .client_order_id
+                        .filter(|cid| self.is_pending_submission(cid))
+                })
                 .filter(|cid| self.restored_orders.contains(cid))
             else {
                 continue;
             };
 
+            let key = venue_id.to_string();
+            deferred.remove(&key);
+            self.closed_orders
+                .lock()
+                .insert(key, SpotOrderOwner::Local(cid));
+            self.order_client_id_cache.remove(venue_id);
+
+            if report.order_status == OrderStatus::Filled {
+                self.insert_filled(cid);
+            }
+
             self.cleanup_terminal(&cid);
-            self.forget_order_symbol(report.venue_order_id.as_str());
-            self.record_closed_order(report.venue_order_id.as_str());
+            self.forget_order_symbol(venue_id);
+            self.forget_spot_order_shape(venue_id);
+            self.forget_venue_order_type(venue_id);
         }
     }
 
@@ -526,24 +549,48 @@ impl WsDispatchState {
         &self,
         closed_orders: impl Iterator<Item = (VenueOrderId, ClientOrderId)>,
     ) {
-        let _executions = self.deferred_spot_executions.lock();
+        let mut deferred = self.deferred_spot_executions.lock();
 
         for (venue_order_id, client_order_id) in closed_orders {
             let venue_id = venue_order_id.as_str();
-            if self.lookup_order_client_id(venue_id) == Some(client_order_id)
-                && !self.is_pending_submission(&client_order_id)
-            {
-                self.cleanup_terminal(&client_order_id);
-            }
+            let bound_here = self.lookup_order_client_id(venue_id) == Some(client_order_id)
+                && !self.is_pending_submission(&client_order_id);
+            let pending_unbound = self.is_pending_submission(&client_order_id)
+                && matches!(
+                    self.lookup_open_order(venue_id),
+                    None | Some(SpotOrderOwner::External)
+                )
+                && matches!(
+                    self.lookup_closed_order(venue_id),
+                    None | Some(SpotOrderOwner::External)
+                );
 
-            self.record_closed_order(venue_id);
+            if bound_here {
+                self.cleanup_terminal(&client_order_id);
+                self.record_closed_order(venue_id);
+            } else if pending_unbound {
+                let key = venue_id.to_string();
+                deferred.remove(&key);
+                self.closed_orders
+                    .lock()
+                    .insert(key, SpotOrderOwner::Local(client_order_id));
+                self.order_client_id_cache.remove(venue_id);
+                self.cleanup_terminal(&client_order_id);
+                self.forget_order_symbol(venue_id);
+                self.forget_spot_order_shape(venue_id);
+                self.forget_venue_order_type(venue_id);
+            } else {
+                self.record_closed_order(venue_id);
+            }
         }
     }
 
     /// Emits a `query_order` report for a closed Spot order and retires its dispatch state
     /// atomically so stream frames cannot race with the emission or replay its trades.
     ///
-    /// Returns `Ok(false)` without emitting if the stream already closed this local order.
+    /// Returns `Ok(false)` without emitting if the venue order is already closed locally or owned
+    /// by another local order (including when `client_order_id` is absent for a locally owned
+    /// venue order).
     pub(crate) fn emit_and_retire_queried_closed_order(
         &self,
         order_id: &str,
@@ -554,11 +601,23 @@ impl WsDispatchState {
     ) -> anyhow::Result<bool> {
         let mut deferred = self.deferred_spot_executions.lock();
         let closed_owner = self.lookup_closed_order(order_id);
+        let open_owner = self.lookup_open_order(order_id);
 
-        if let Some(cid) = client_order_id
-            && closed_owner == Some(SpotOrderOwner::Local(cid))
-        {
-            return Ok(false);
+        match client_order_id {
+            Some(cid) => {
+                if matches!(closed_owner, Some(SpotOrderOwner::Local(_)))
+                    || matches!(open_owner, Some(SpotOrderOwner::Local(existing)) if existing != cid)
+                {
+                    return Ok(false);
+                }
+            }
+            None => {
+                if matches!(closed_owner, Some(SpotOrderOwner::Local(_)))
+                    || matches!(open_owner, Some(SpotOrderOwner::Local(_)))
+                {
+                    return Ok(false);
+                }
+            }
         }
 
         if trade_ids.is_empty() {
@@ -574,14 +633,8 @@ impl WsDispatchState {
             }
         }
 
-        let open_owner = self.lookup_open_order(order_id);
-
-        if matches!(
-            open_owner,
-            Some(SpotOrderOwner::Local(existing)) if client_order_id != Some(existing)
-        ) {
-            return Ok(true);
-        }
+        let key = order_id.to_string();
+        deferred.remove(&key);
 
         if let Some(cid) = client_order_id {
             let owns_open = open_owner == Some(SpotOrderOwner::Local(cid));
@@ -589,7 +642,7 @@ impl WsDispatchState {
             if owns_open || self.is_pending_submission(&cid) {
                 self.closed_orders
                     .lock()
-                    .insert(order_id.to_string(), SpotOrderOwner::Local(cid));
+                    .insert(key, SpotOrderOwner::Local(cid));
                 self.order_client_id_cache.remove(order_id);
 
                 if is_filled {
@@ -597,21 +650,30 @@ impl WsDispatchState {
                 }
 
                 self.cleanup_terminal(&cid);
+            } else if open_owner == Some(SpotOrderOwner::External) {
+                self.closed_orders
+                    .lock()
+                    .insert(key, SpotOrderOwner::External);
+                self.order_client_id_cache.remove(order_id);
             } else if open_owner.is_none() && closed_owner.is_none() {
                 self.closed_orders
                     .lock()
-                    .insert(order_id.to_string(), SpotOrderOwner::Local(cid));
+                    .insert(key, SpotOrderOwner::Local(cid));
             }
+        } else if open_owner == Some(SpotOrderOwner::External) {
+            self.closed_orders
+                .lock()
+                .insert(key, SpotOrderOwner::External);
+            self.order_client_id_cache.remove(order_id);
         } else if open_owner.is_none() && closed_owner.is_none() {
             self.closed_orders
                 .lock()
-                .insert(order_id.to_string(), SpotOrderOwner::External);
+                .insert(key, SpotOrderOwner::External);
         }
 
         self.forget_order_symbol(order_id);
         self.forget_spot_order_shape(order_id);
         self.forget_venue_order_type(order_id);
-        deferred.remove(&order_id.to_string());
 
         Ok(true)
     }
@@ -902,7 +964,7 @@ impl WsDispatchState {
         Ok(true)
     }
 
-    fn remember_trade(set: &mut IndexSet<TradeId>, trade_id: TradeId) {
+    pub(crate) fn remember_trade(set: &mut IndexSet<TradeId>, trade_id: TradeId) {
         if set.len() >= DEDUP_CAPACITY {
             set.shift_remove_index(0);
         }
@@ -1936,5 +1998,156 @@ mod tests {
     fn test_resolve_client_order_id_returns_none_for_invalid_echo(#[case] echoed: &str) {
         let map: Arc<AtomicMap<String, ClientOrderId>> = Arc::new(AtomicMap::new());
         assert_eq!(resolve_client_order_id(echoed, &map), None);
+    }
+
+    #[rstest]
+    #[case::tracked_canceled(true, OrderStatus::Canceled)]
+    #[case::tracked_filled(true, OrderStatus::Filled)]
+    #[case::quote_quantity_canceled(false, OrderStatus::Canceled)]
+    fn test_align_restored_orders_retires_restored_pending_order_without_venue_order_id(
+        #[case] tracked: bool,
+        #[case] status: OrderStatus,
+    ) {
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-RESTORED-PENDING");
+
+        if tracked {
+            state.register_identity(
+                cid,
+                OrderIdentity {
+                    strategy_id: StrategyId::new("S-001"),
+                    instrument_id: InstrumentId::from("BTC/USDT.KRAKEN"),
+                    order_side: OrderSide::Buy,
+                    order_type: OrderType::Limit,
+                    quantity: Quantity::from("1.0"),
+                },
+            );
+        } else {
+            state.record_pending_submission(cid);
+        }
+
+        state.mark_restored_order(cid);
+        state.deferred_spot_executions.lock().insert(
+            "O-CLOSED-WHILE-DOWN".to_string(),
+            DeferredSpotExecution::Ambiguous(VecDeque::new()),
+        );
+
+        let mut report = venue_report(status, "1.0");
+        report.venue_order_id = VenueOrderId::from("O-CLOSED-WHILE-DOWN");
+        report.client_order_id = Some(cid);
+        state.align_restored_orders(&[report]);
+
+        assert!(!state.is_pending_submission(&cid));
+        assert!(state.lookup_identity(&cid).is_none());
+        assert!(!state.is_restored(&cid));
+        assert_eq!(
+            state.filled_orders.contains(&cid),
+            status == OrderStatus::Filled
+        );
+        assert!(state.deferred_spot_executions.lock().is_empty());
+        assert_eq!(
+            state.lookup_closed_order("O-CLOSED-WHILE-DOWN"),
+            Some(SpotOrderOwner::Local(cid))
+        );
+    }
+
+    #[rstest]
+    fn test_align_restored_orders_keeps_live_edited_order_when_previous_venue_id_is_closed() {
+        let state = WsDispatchState::new();
+        let order = cached_order(true, None);
+        let cid = order.client_order_id();
+        state.restore_order(&order);
+
+        let mut previous = venue_report(OrderStatus::Canceled, "1.0");
+        previous.venue_order_id = VenueOrderId::from("O-PREVIOUS-EDITED-ID");
+        previous.client_order_id = Some(cid);
+        state.align_restored_orders(&[previous]);
+
+        assert!(state.lookup_identity(&cid).is_some());
+        assert_eq!(
+            state.lookup_order_client_id(RESTORED_VENUE_ORDER_ID),
+            Some(cid)
+        );
+        assert!(state.is_restored(&cid));
+    }
+
+    #[rstest]
+    fn test_retire_spot_order_owners_retires_unbound_pending_submission() {
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-UNBOUND-CLOSED");
+        state.register_identity(
+            cid,
+            OrderIdentity {
+                strategy_id: StrategyId::new("S-001"),
+                instrument_id: InstrumentId::from("BTC/USDT.KRAKEN"),
+                order_side: OrderSide::Buy,
+                order_type: OrderType::Limit,
+                quantity: Quantity::from("1.0"),
+            },
+        );
+        state
+            .retire_spot_order_owners(std::iter::once((VenueOrderId::from("O-VENUE-CLOSED"), cid)));
+
+        assert!(!state.is_pending_submission(&cid));
+        assert!(state.lookup_identity(&cid).is_none());
+        assert_eq!(
+            state.lookup_closed_order("O-VENUE-CLOSED"),
+            Some(SpotOrderOwner::Local(cid))
+        );
+    }
+
+    #[rstest]
+    #[case::local_open(false)]
+    #[case::local_closed(true)]
+    fn test_emit_and_retire_queried_closed_order_skips_none_owner_for_local_venue_order(
+        #[case] local_closed: bool,
+    ) {
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-LOCAL");
+        state.cache_order_client_id("O-LOCAL-VENUE", cid);
+
+        if local_closed {
+            state.record_closed_order("O-LOCAL-VENUE");
+        }
+
+        let mut emitted = false;
+        let result = state
+            .emit_and_retire_queried_closed_order(
+                "O-LOCAL-VENUE",
+                None,
+                true,
+                &[TradeId::new("T-LOCAL-1")],
+                || {
+                    emitted = true;
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        assert!(!result);
+        assert!(!emitted);
+        assert!(
+            !state
+                .emitted_trades
+                .lock()
+                .contains(&TradeId::new("T-LOCAL-1"))
+        );
+    }
+
+    #[rstest]
+    fn test_emit_and_retire_queried_closed_order_retires_external_open_entry() {
+        let state = WsDispatchState::new();
+        state.cache_external_order("O-EXT-OPEN");
+
+        let emitted = state
+            .emit_and_retire_queried_closed_order("O-EXT-OPEN", None, false, &[], || Ok(()))
+            .unwrap();
+
+        assert!(emitted);
+        assert_eq!(state.lookup_open_order("O-EXT-OPEN"), None);
+        assert_eq!(
+            state.lookup_closed_order("O-EXT-OPEN"),
+            Some(SpotOrderOwner::External)
+        );
     }
 }
