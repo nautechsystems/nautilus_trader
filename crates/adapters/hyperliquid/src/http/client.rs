@@ -92,8 +92,8 @@ use crate::{
             outcome_token_from_nautilus_symbol, parse_combined_account_balances_and_margins,
             parse_outcome_nautilus_symbol, parse_outcome_symbol, parse_spot_account_balances,
             parse_trigger_order_type, parse_trigger_order_type_label,
-            time_in_force_to_hyperliquid_tif, validate_derived_price,
-            validate_direct_order_instructions, validate_order_time_in_force,
+            time_in_force_to_hyperliquid_tif, validate_derived_price, validate_order_display_qty,
+            validate_order_instructions, validate_order_type_instructions,
         },
     },
     data::{candle_to_bar, funding_entry_to_update},
@@ -2798,7 +2798,7 @@ impl HyperliquidHttpClient {
         time_in_force: TimeInForce,
         client_order_id: Option<ClientOrderId>,
     ) -> Result<()> {
-        validate_direct_order_instructions(order_type, time_in_force, post_only)
+        validate_order_type_instructions(order_type, time_in_force, post_only)
             .map_err(|e| Error::bad_request(e.to_string()))?;
         let symbol = instrument_id.symbol.inner();
         let asset_id = self.get_asset_index_for_symbol(symbol).ok_or_else(|| {
@@ -4488,7 +4488,7 @@ impl HyperliquidHttpClient {
         post_only: bool,
         reduce_only: bool,
     ) -> Result<OrderStatusReport> {
-        validate_direct_order_instructions(order_type, time_in_force, post_only)
+        validate_order_type_instructions(order_type, time_in_force, post_only)
             .map_err(|e| Error::bad_request(e.to_string()))?;
         let symbol = instrument_id.symbol.inner();
         let asset = self.get_asset_index_for_symbol(symbol).ok_or_else(|| {
@@ -4643,15 +4643,13 @@ impl HyperliquidHttpClient {
         Self::with_submitted_prices(report, &orders[0], price_precision)
     }
 
-    /// Submit an order using an `OrderAny` object.
-    ///
-    /// This is a convenience method that wraps `submit_order`.
+    /// Submit an `OrderAny` through [`submit_order`](Self::submit_order).
     ///
     /// # Errors
     ///
-    /// Returns an error if the quantity is quote-denominated: this raw path has no cached market
-    /// data for a quote-to-base conversion, so the order must be submitted through the execution
-    /// client instead.
+    /// Returns an error if the order specifies a display quantity or a quote-denominated quantity.
+    /// These checks run before sending. Only the execution client has the market data for
+    /// quote-to-base conversion. Also returns errors from [`submit_order`](Self::submit_order).
     pub async fn submit_order_from_order_any(&self, order: &OrderAny) -> Result<OrderStatusReport> {
         if order.is_quote_quantity() {
             return Err(Error::bad_request(
@@ -4659,6 +4657,9 @@ impl HyperliquidHttpClient {
                  for quote-to-base conversion",
             ));
         }
+
+        validate_order_display_qty(order.display_qty())
+            .map_err(|e| Error::bad_request(e.to_string()))?;
 
         self.submit_order(
             order.instrument_id(),
@@ -4731,10 +4732,10 @@ impl HyperliquidHttpClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if credentials are missing, order validation fails, serialization fails,
-    /// or the API returns an error. Also returns an error for any quote-denominated quantity:
-    /// this raw path has no cached market data for a quote-to-base conversion, so such orders
-    /// must be submitted through the execution client instead.
+    /// Returns an error if any order cannot be validated or converted before sending, including
+    /// orders with a display quantity, a post-only trigger limit, or a quote-denominated quantity.
+    /// Only the execution client has the market data for quote-to-base conversion.
+    /// Missing credentials, serialization failures, and API failures also return errors.
     pub async fn submit_orders(&self, orders: &[&OrderAny]) -> Result<Vec<OrderStatusReport>> {
         // Convert orders using asset indices from the cached map
         let mut hyperliquid_orders = Vec::with_capacity(orders.len());
@@ -4749,12 +4750,7 @@ impl HyperliquidHttpClient {
                 )));
             }
 
-            validate_order_time_in_force(
-                order.order_type(),
-                order.time_in_force(),
-                order.is_post_only(),
-            )
-            .map_err(|e| Error::bad_request(e.to_string()))?;
+            validate_order_instructions(order).map_err(|e| Error::bad_request(e.to_string()))?;
             let instrument_id = order.instrument_id();
             let symbol = instrument_id.symbol.inner();
             let asset = self.get_asset_index_for_symbol(symbol).ok_or_else(|| {

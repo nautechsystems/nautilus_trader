@@ -1409,8 +1409,17 @@ When the cache contains an order list and all its orders, the adapter restores t
 connect. It looks up each held child by CLOID. If unsent children remain and the cache holds no fill
 for the entry, it looks up the entry too. If a lookup fails, the connection fails.
 
-- **Child unknown to the venue**: The adapter submits it once the entry has a fill, including a fill
-  that happened while the adapter was disconnected.
+- **Child unknown to the venue**: The adapter submits eligible children once the entry has a fill,
+  including a fill that happened while the adapter was disconnected. If a child has another
+  [unsupported time in force](#time-in-force), an unsupported
+  [execution instruction](#execution-instructions), or no positive
+  [derived limit price](#market-order-pricing), the adapter emits `OrderDenied` without sending it.
+  If you cancel the child first, or the bracket no longer needs it, the adapter emits `OrderCanceled`
+  instead.
+
+  If the entry filled before the node started, the node processes the denial before the strategy runs.
+  Check cached exit statuses for `DENIED` in `on_start`, since the strategy won't receive
+  `on_order_denied` for these orders. A denied stop loss leaves the position without that protection.
 - **Child already at the venue**: The child becomes `SUBMITTED` and is not sent again.
   [Startup reconciliation](#startup-mass-status) resolves it if it is open or has a fill. A child
   that closed without a fill can stay `SUBMITTED`.
@@ -1440,16 +1449,6 @@ The adapter does not restore:
 - **Lists with a `LIMIT` order that the adapter cannot convert**: For example, a `LIMIT` take profit
   without `post_only` that has `GTD`. The adapter logs the same `Cannot restore staged bracket` warning
   and neither sends nor cancels the held children.
-- **Unsent children that would be denied**: If a child unknown to the venue has another
-  [unsupported time in force](#time-in-force) or no positive
-  [derived limit price](#market-order-pricing), the adapter holds it but never sends it. When the entry
-  has a fill, the adapter emits `OrderDenied` for that child and submits the other children, so a denied
-  stop loss leaves the position without that protection. If you cancel the child first, or the bracket no
-  longer needs it, the adapter emits `OrderCanceled` instead.
-
-  If the entry filled before the node started, the node processes this `OrderDenied` before the strategy
-  runs, so it does not call `on_order_denied`. When the denied child is the stop loss, the strategy starts
-  with a position that has no stop. In `on_start`, check the cached status of the exits for `DENIED`.
 
 ### Denied order lists
 
@@ -1599,14 +1598,26 @@ Unique fills received after closure still reconcile with their venue quantities 
 
 | Instruction      | Perpetuals | Spot | Notes                                                        |
 | ---------------- | ---------- | ---- | ------------------------------------------------------------ |
-| `post_only`      | ✓          | ✓    | `LIMIT` with `GTC` only; sent as ALO.                        |
+| `post_only`      | ✓          | ✓    | `LIMIT` with `GTC` only.                                     |
 | `reduce_only`    | ✓          | ✓    | [Close-only orders](#reduce-only-fill-quantity).             |
 | `quote_quantity` | ✓          | ✓    | Quote amount converted to a base size from the cached quote. |
+| `display_qty`    | -          | -    | *No display quantity field*.                                 |
 
-During instruction validation, direct HTTP and WebSocket `submit_order` and `modify_order` return a
-bad-request error before sending a post-only `MARKET`, `STOP_MARKET`, or `MARKET_IF_TOUCHED` order or
-replacement. The reason is `UNSUPPORTED_POST_ONLY` for `GTC` or `IOC` and `UNSUPPORTED_TIME_IN_FORCE` for
-other time-in-force values.
+An order with `display_qty` fails instruction validation with `VALIDATION_FAILED` on any product.
+Post-only `STOP_LIMIT` and `LIMIT_IF_TOUCHED` orders with `GTC` fail with `UNSUPPORTED_POST_ONLY`
+because trigger requests have no post-only instruction. An unsupported [time in force](#time-in-force)
+takes precedence over the post-only error.
+
+- **Execution client submission** emits `OrderDenied` for either instruction without sending
+  the order. [Denied order list rules](#denied-order-lists) apply.
+- **Execution client modification** can still modify a working order with either instruction.
+  The replacement request omits the display quantity or trigger post-only instruction.
+- **Direct HTTP `submit_order_from_order_any`** returns a bad-request error for either instruction
+  before sending. **Direct HTTP and WebSocket `submit_orders`** reject the whole batch when any
+  member fails instruction validation, including in a batch of independent orders.
+- **Direct HTTP and WebSocket `submit_order` and `modify_order`** reject post-only trigger limits.
+  They also return `UNSUPPORTED_POST_ONLY` for post-only `MARKET`, `STOP_MARKET`, and
+  `MARKET_IF_TOUCHED` with `GTC` or `IOC`. Both checks run before sending.
 
 :::info
 Post-only `LIMIT` orders use Hyperliquid's ALO (Add-Liquidity-Only) lane. Orders that would match immediately

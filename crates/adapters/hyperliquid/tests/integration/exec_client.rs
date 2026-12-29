@@ -93,8 +93,9 @@ use nautilus_model::{
         OrderType, PositionSide, TimeInForce, TriggerType,
     },
     events::{
-        AccountState, OrderAccepted, OrderEventAny, OrderEventType, OrderFilled, OrderInitialized,
-        OrderPendingCancel, OrderPendingUpdate, OrderSubmitted, OrderUpdated, PositionEvent,
+        AccountState, OrderAccepted, OrderDeniedReason, OrderEventAny, OrderEventType, OrderFilled,
+        OrderInitialized, OrderPendingCancel, OrderPendingUpdate, OrderSubmitted, OrderUpdated,
+        PositionEvent,
         order::spec::{OrderCanceledSpec, OrderFilledSpec},
     },
     identifiers::{
@@ -11596,6 +11597,77 @@ fn unsupported_time_in_force_reason(order: &OrderAny) -> String {
     format!("UNSUPPORTED_TIME_IN_FORCE: {}", order.time_in_force())
 }
 
+const UNSUPPORTED_DISPLAY_QTY_REASON: &str =
+    "VALIDATION_FAILED: Hyperliquid does not support display_qty iceberg instructions";
+
+fn orders_with_unsupported_instructions(
+    linked_order_id: Option<ClientOrderId>,
+) -> Vec<(OrderAny, &'static str)> {
+    [
+        (
+            OrderType::Limit,
+            "O-DISPLAY-QTY",
+            Some("0.0001"),
+            UNSUPPORTED_DISPLAY_QTY_REASON,
+        ),
+        (
+            OrderType::Limit,
+            "O-ZERO-DISPLAY-QTY",
+            Some("0.0000"),
+            UNSUPPORTED_DISPLAY_QTY_REASON,
+        ),
+        (
+            OrderType::Limit,
+            "O-FULL-DISPLAY-QTY",
+            Some("0.0002"),
+            UNSUPPORTED_DISPLAY_QTY_REASON,
+        ),
+        (
+            OrderType::StopMarket,
+            "O-STOP-DISPLAY-QTY",
+            Some("0.0001"),
+            UNSUPPORTED_DISPLAY_QTY_REASON,
+        ),
+        (
+            OrderType::StopLimit,
+            "O-POST-SL",
+            None,
+            "UNSUPPORTED_POST_ONLY",
+        ),
+        (
+            OrderType::LimitIfTouched,
+            "O-POST-TP",
+            None,
+            "UNSUPPORTED_POST_ONLY",
+        ),
+    ]
+    .into_iter()
+    .map(|(order_type, id, display_qty, reason)| {
+        let mut builder = OrderTestBuilder::new(order_type);
+        builder
+            .instrument_id(InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT))
+            .client_order_id(ClientOrderId::from(id))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("0.0002"))
+            .price(Price::from("57500.0"))
+            .trigger_price(Price::from("57000.0"))
+            .trigger_type(TriggerType::LastPrice)
+            .time_in_force(TimeInForce::Gtc)
+            .post_only(display_qty.is_none());
+
+        if let Some(qty) = display_qty {
+            builder.display_qty(Quantity::from(qty));
+        }
+
+        if let Some(linked_id) = linked_order_id {
+            builder.linked_order_ids(vec![linked_id]);
+        }
+
+        (builder.build(), reason)
+    })
+    .collect()
+}
+
 fn add_test_quote_to_cache(cache: &Rc<RefCell<Cache>>, bid: &str, ask: &str) {
     let quote = QuoteTick::new(
         InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT),
@@ -12477,6 +12549,142 @@ async fn test_submit_unsupported_time_in_force_emits_denied(#[values(false, true
 }
 
 #[rstest]
+#[case::single(None, false)]
+#[case::linked(Some("OL-INSTRUCTIONS-LINKED"), true)]
+#[case::unlinked(Some("OL-INSTRUCTIONS-UNLINKED"), false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_submit_unsupported_instructions_emits_denied(
+    #[case] list_id: Option<&str>,
+    #[case] linked: bool,
+) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+
+    let config = HyperliquidExecutionClientConfig {
+        include_builder_attribution: false,
+        ..create_test_exec_config(addr)
+    };
+
+    let (mut client, mut rx, cache) = create_test_execution_client_from_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    let supported =
+        make_order_with_time_in_force(OrderType::Limit, OrderSide::Buy, TimeInForce::Gtc, true);
+    let supported_id = supported.client_order_id();
+    let instructions = orders_with_unsupported_instructions(linked.then_some(supported_id));
+    let mut orders = Vec::new();
+    orders.extend(list_id.map(|_| supported));
+    orders.extend(instructions.iter().map(|(order, _)| order.clone()));
+    add_orders_to_cache(&cache, &orders);
+
+    if let Some(list_id) = list_id {
+        client
+            .submit_order_list(make_submit_list_cmd(list_id, &orders, None))
+            .unwrap();
+    } else {
+        for order in &orders {
+            client.submit_order(make_submit_cmd(order)).unwrap();
+        }
+    }
+
+    let events = collect_order_events_after_tasks(&client, &mut rx).await;
+    client.disconnect().await.unwrap();
+    let request_count = *state.exchange_request_count.lock().await;
+    let action = state.last_exchange_action.lock().await.clone();
+    let mut expected = instructions
+        .iter()
+        .map(|(order, reason)| (order.client_order_id().to_string(), (*reason).to_string()))
+        .collect::<Vec<_>>();
+
+    if let Some(list_id) = list_id
+        && linked
+    {
+        expected.push((
+            supported_id.to_string(),
+            format!("ORDER_LIST_DENIED: {list_id}"),
+        ));
+    }
+
+    if list_id.is_some() && !linked {
+        assert_eq!(request_count, 1);
+        assert_eq!(
+            action,
+            Some(json!({
+                "type": "order",
+                "orders": [{
+                    "a": 0,
+                    "b": true,
+                    "p": "56730",
+                    "s": "0.0001",
+                    "r": false,
+                    "t": {"limit": {"tif": "Alo"}},
+                    "c": Cloid::from_client_order_id(supported_id).to_hex(),
+                }],
+                "grouping": "na",
+            }))
+        );
+        let (denied, supported_events) = events.split_at(expected.len());
+        assert_eq!(denied_reasons(denied), expected);
+        assert!(
+            matches!(
+                supported_events,
+                [OrderEventAny::Submitted(submitted)]
+                    if submitted.client_order_id == supported_id
+            ),
+            "{supported_events:?}"
+        );
+    } else {
+        assert_eq!(request_count, 0);
+        assert_eq!(action, None);
+        assert_eq!(denied_reasons(&events), expected);
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_raw_order_any_unsupported_instructions_sends_no_request() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let signer = create_test_trade_signer(addr).await;
+    let mut ws = connect_direct_submit_ws(addr, true).await.unwrap();
+    let supported =
+        make_order_with_time_in_force(OrderType::Limit, OrderSide::Buy, TimeInForce::Gtc, true);
+
+    for (order, reason) in orders_with_unsupported_instructions(None) {
+        let id = order.client_order_id();
+        let orders = [&supported, &order];
+        let http_single = signer.submit_order_from_order_any(&order).await;
+        let http_list = signer.submit_orders(&orders).await;
+        let ws_list = ws.submit_orders(&signer, &orders).await;
+        let converted = order_to_hyperliquid_request_with_asset(&order, 0, 1, true, 50);
+        let client_reason = format!("bad request: {reason}");
+
+        assert_eq!(http_single.unwrap_err().to_string(), client_reason, "{id}");
+        assert_eq!(http_list.unwrap_err().to_string(), client_reason, "{id}");
+        assert_eq!(ws_list.unwrap_err().to_string(), client_reason, "{id}");
+        assert_eq!(
+            converted
+                .unwrap_err()
+                .downcast::<OrderDeniedReason>()
+                .unwrap()
+                .to_string(),
+            reason,
+            "{id}"
+        );
+        assert_eq!(signer.cached_client_order_id_cloid(&id), None);
+    }
+
+    ws.disconnect().await.unwrap();
+
+    assert_eq!(*state.exchange_request_count.lock().await, 0);
+    assert_eq!(
+        signer.cached_client_order_id_cloid(&supported.client_order_id()),
+        None
+    );
+}
+
+#[rstest]
 #[tokio::test]
 async fn test_raw_submit_unsupported_time_in_force_sends_no_request() {
     let state = TestServerState::default();
@@ -12598,6 +12806,8 @@ async fn test_raw_replace_unsupported_time_in_force_sends_no_request() {
 #[case::stop_market(OrderType::StopMarket, Some("57000"), trigger_kind(true, "sl"))]
 #[case::market_if_touched(OrderType::MarketIfTouched, Some("57000"), trigger_kind(true, "tp"))]
 #[case::alo_limit(OrderType::Limit, None, json!({"limit": {"tif": "Alo"}}))]
+#[case::stop_limit(OrderType::StopLimit, Some("57000"), trigger_kind(false, "sl"))]
+#[case::limit_if_touched(OrderType::LimitIfTouched, Some("57000"), trigger_kind(false, "tp"))]
 #[tokio::test]
 async fn test_raw_order_post_only(
     #[case] order_type: OrderType,
@@ -12630,7 +12840,10 @@ async fn test_raw_order_post_only(
         (
             TimeInForce::Ioc,
             true,
-            if is_limit {
+            if matches!(
+                order_type,
+                OrderType::Limit | OrderType::StopLimit | OrderType::LimitIfTouched
+            ) {
                 Some("bad request: UNSUPPORTED_TIME_IN_FORCE: IOC")
             } else {
                 unsupported_post_only
@@ -13417,18 +13630,34 @@ async fn test_modify_stop_market_slippage_payload(
 }
 
 #[rstest]
-#[case::post_only_gtd(OrderType::Limit, TimeInForce::Gtd, true, json!({"limit": {"tif": "Alo"}}))]
+#[case::post_only_gtd(OrderType::Limit, TimeInForce::Gtd, true, None, json!({"limit": {"tif": "Alo"}}))]
 #[case::stop_limit_gtd(
     OrderType::StopLimit,
     TimeInForce::Gtd,
     false,
+    None,
     trigger_kind(false, "sl")
 )]
+#[case::post_only_stop_limit(
+    OrderType::StopLimit,
+    TimeInForce::Gtc,
+    true,
+    None,
+    trigger_kind(false, "sl")
+)]
+#[case::display_qty_limit(
+    OrderType::Limit,
+    TimeInForce::Gtc,
+    false,
+    Some("0.00005"),
+    json!({"limit": {"tif": "Gtc"}})
+)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_modify_working_order_with_unsupported_time_in_force_dispatches(
+async fn test_modify_working_order_with_unsupported_instructions_dispatches(
     #[case] order_type: OrderType,
     #[case] time_in_force: TimeInForce,
     #[case] post_only: bool,
+    #[case] display_qty: Option<&str>,
     #[case] kind: Value,
 ) {
     let state = TestServerState::default();
@@ -13439,6 +13668,9 @@ async fn test_modify_working_order_with_unsupported_time_in_force_dispatches(
     client.connect().await.unwrap();
 
     let order = make_order_with_time_in_force(order_type, OrderSide::Buy, time_in_force, post_only);
+    let mut init = OrderInitialized::from(&order);
+    init.display_qty = display_qty.map(Quantity::from);
+    let order = OrderAny::try_from(init).unwrap();
     add_orders_to_cache(&cache, std::slice::from_ref(&order));
     client
         .modify_order(make_modify_cmd(&order, Some(VenueOrderId::from("700"))))
@@ -13449,13 +13681,27 @@ async fn test_modify_working_order_with_unsupported_time_in_force_dispatches(
         Duration::from_secs(5),
     )
     .await;
-    let action = state.last_exchange_action.lock().await.clone().unwrap();
+    let action = state.last_exchange_action.lock().await.clone();
+    let request_count = *state.exchange_request_count.lock().await;
     client.disconnect().await.unwrap();
 
-    assert_eq!(action["type"], "modify");
-    assert_eq!(action["order"]["t"], kind);
-    assert_eq!(action["order"]["p"], "56800");
-    assert_eq!(action["order"]["s"], "0.0002");
+    assert_eq!(request_count, 1);
+    assert_eq!(
+        action,
+        Some(json!({
+            "type": "modify",
+            "oid": 700,
+            "order": {
+                "a": 0,
+                "b": true,
+                "p": "56800",
+                "s": "0.0002",
+                "r": false,
+                "t": kind,
+                "c": Cloid::from_client_order_id(order.client_order_id()).to_hex(),
+            }
+        }))
+    );
 }
 
 #[rstest]
@@ -14943,11 +15189,21 @@ async fn test_connect_sends_only_held_children_unknown_to_venue(
 }
 
 #[rstest]
-#[case::expiring_stop(TimeInForce::Gtd, 50, "UNSUPPORTED_TIME_IN_FORCE: GTD")]
-#[case::unpriced_stop(TimeInForce::Gtc, 10_000, SLIPPAGE_PRICE_REASON)]
+#[case::expiring_stop(TimeInForce::Gtd, false, None, 50, "UNSUPPORTED_TIME_IN_FORCE: GTD")]
+#[case::unpriced_stop(TimeInForce::Gtc, false, None, 10_000, SLIPPAGE_PRICE_REASON)]
+#[case::post_only_stop_limit(TimeInForce::Gtc, true, None, 50, "UNSUPPORTED_POST_ONLY")]
+#[case::display_qty_stop_limit(
+    TimeInForce::Gtc,
+    false,
+    Some(Quantity::from("0.00005")),
+    50,
+    UNSUPPORTED_DISPLAY_QTY_REASON
+)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_connect_restores_bracket_with_unsupported_stop(
     #[case] stop_loss_time_in_force: TimeInForce,
+    #[case] stop_loss_post_only: bool,
+    #[case] stop_loss_display_qty: Option<Quantity>,
     #[case] market_order_slippage_bps: u32,
     #[case] stop_reason: &str,
     #[values(false, true)] at_venue: bool,
@@ -14966,6 +15222,8 @@ async fn test_connect_restores_bracket_with_unsupported_stop(
 
     let bracket = HeldBracket {
         stop_loss_time_in_force,
+        stop_loss_post_only,
+        stop_loss_display_qty,
         ..Default::default()
     };
 
@@ -16339,6 +16597,8 @@ struct HeldBracket<'a> {
     exec_algorithm_id: Option<&'a str>,
     stop_loss_emulation_trigger: Option<TriggerType>,
     stop_loss_time_in_force: TimeInForce,
+    stop_loss_post_only: bool,
+    stop_loss_display_qty: Option<Quantity>,
     is_take_profit_purged: bool,
 }
 
@@ -16352,6 +16612,8 @@ impl Default for HeldBracket<'_> {
             exec_algorithm_id: None,
             stop_loss_emulation_trigger: None,
             stop_loss_time_in_force: TimeInForce::Gtc,
+            stop_loss_post_only: false,
+            stop_loss_display_qty: None,
             is_take_profit_purged: false,
         }
     }
@@ -16366,6 +16628,8 @@ fn add_bracket_to_cache(cache: &Rc<RefCell<Cache>>, bracket: &HeldBracket) {
         exec_algorithm_id,
         stop_loss_emulation_trigger,
         stop_loss_time_in_force,
+        stop_loss_post_only,
+        stop_loss_display_qty,
         is_take_profit_purged,
     } = *bracket;
     let instrument_id = InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT);
@@ -16471,14 +16735,22 @@ fn add_bracket_to_cache(cache: &Rc<RefCell<Cache>>, bracket: &HeldBracket) {
         .linked_order_ids(vec![stop_loss_id])
         .parent_order_id(parent_id)
         .build();
-    let mut stop_loss_builder = OrderTestBuilder::new(OrderType::StopMarket);
+
+    let order_type = match (stop_loss_post_only, stop_loss_display_qty) {
+        (false, None) => OrderType::StopMarket,
+        _ => OrderType::StopLimit,
+    };
+
+    let mut stop_loss_builder = OrderTestBuilder::new(order_type);
     stop_loss_builder
         .instrument_id(instrument_id)
         .client_order_id(stop_loss_id)
         .side(OrderSide::Sell)
         .quantity(quantity)
+        .price(Price::from("89900.0"))
         .trigger_price(Price::from("90000.0"))
         .trigger_type(TriggerType::LastPrice)
+        .post_only(stop_loss_post_only)
         .reduce_only(true)
         .contingency_type(ContingencyType::Ouo)
         .linked_order_ids(vec![take_profit_id])
@@ -16492,6 +16764,10 @@ fn add_bracket_to_cache(cache: &Rc<RefCell<Cache>>, bracket: &HeldBracket) {
 
     if let Some(emulation_trigger) = stop_loss_emulation_trigger {
         stop_loss_builder.emulation_trigger(emulation_trigger);
+    }
+
+    if let Some(qty) = stop_loss_display_qty {
+        stop_loss_builder.display_qty(qty);
     }
 
     let stop_loss = stop_loss_builder.build();

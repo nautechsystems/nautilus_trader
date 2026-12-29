@@ -78,7 +78,7 @@ use crate::{
             extract_inner_error, extract_inner_errors, normalize_or_validate_wire_price,
             order_to_hyperliquid_request_with_optional_decimals,
             parse_combined_account_balances_and_margins, validate_derived_price,
-            validate_market_order_time_in_force, validate_order_time_in_force,
+            validate_market_order_time_in_force, validate_order_instructions,
         },
     },
     config::HyperliquidExecutionClientConfig,
@@ -206,11 +206,7 @@ impl HyperliquidExecutionClient {
 
     fn validate_order_submission(&self, order: &OrderAny) -> anyhow::Result<()> {
         self.validate_order(order)?;
-        validate_order_time_in_force(
-            order.order_type(),
-            order.time_in_force(),
-            order.is_post_only(),
-        )?;
+        validate_order_instructions(order)?;
         Ok(())
     }
 
@@ -4678,13 +4674,8 @@ struct StagedBracketChild {
 
 impl StagedBracketChild {
     fn validate_submission(&self) -> Result<(), OrderDeniedReason> {
-        let order_type = self.order.order_type();
-        validate_order_time_in_force(
-            order_type,
-            self.order.time_in_force(),
-            self.order.is_post_only(),
-        )?;
-        validate_derived_price(order_type, self.request.price)
+        validate_order_instructions(&self.order)?;
+        validate_derived_price(self.order.order_type(), self.request.price)
     }
 }
 
