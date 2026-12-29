@@ -746,9 +746,15 @@ It queries [order history](#order-querying) without a strategy or `OPEN` filter.
 For batch cancel and cancel-all, each request contains at most 100 IDs. The client sends
 repeated venue order IDs in separate requests to correlate each response with its command UUID.
 
-An explicit per-order failure emits `OrderCancelRejected` when the client can match it to a client
-order ID. If an HTTP failure leaves the venue outcome unknown, an order in `PENDING_CANCEL`
-stays pending until a venue update or reconciliation resolves it.
+**Responses.** For all three commands, the client matches results by venue order ID within each
+HTTP request.
+
+- **Refusal.** If one or more results match and all report `success: false`, the client emits one
+  `OrderCancelRejected` for that order when it knows the client order ID. If Coinbase explicitly
+  rejects the entire request, the client emits one rejection for each order with a known client order ID.
+- **Unknown outcome.** If no result matches, matching results disagree on `success`, or an HTTP
+  failure leaves the outcome unknown, an order in `PENDING_CANCEL` stays pending until a venue
+  update or reconciliation resolves it.
 
 ### User WebSocket channel
 

@@ -48,3 +48,12 @@ API sent on 2026-12-28 for two rejected limit orders on `BTC-USDC`:
 | `http_create_order_post_only_cross.json` | `GTC`, post-only, crossing the market |
 
 All fields hold the values that Coinbase sent. Both responses contain the same `error_response`.
+
+## Cancel Orders captures
+
+On 2026-12-29, the Coinbase Advanced Trade production API returned these responses to
+`POST /api/v3/brokerage/orders/batch_cancel` for the same `BTC-USDC` limit order.
+Both files replace only `order_id`.
+
+- `http_cancel_order.json` reports `success: true` with `failure_reason: UNKNOWN_CANCEL_FAILURE_REASON`.
+- `http_cancel_order_rejected.json` records the refusal after the order was canceled.

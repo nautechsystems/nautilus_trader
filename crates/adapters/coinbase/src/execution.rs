@@ -75,7 +75,7 @@ use crate::{
     http::{
         client::{CoinbaseHttpClient, order_configuration_kind, supports_quote_quantity},
         error::Error as CoinbaseHttpError,
-        models::CreateOrderResponse,
+        models::{CancelResult, CreateOrderResponse},
         parse::{is_supported_futures_asset, parse_ws_cfm_account_state},
         query::OrderListQuery,
     },
@@ -1240,21 +1240,16 @@ impl ExecutionClient for CoinbaseExecutionClient {
 
         self.spawn_task("cancel_order", async move {
             match http_client.cancel_orders(&[venue_order_id]).await {
-                Ok(resp) => {
-                    if let Some(result) = resp.results.first()
-                        && !result.success
-                    {
-                        let ts_event = clock.get_time_ns();
-                        emitter.emit_order_cancel_rejected_event(
-                            strategy_id,
-                            instrument_id,
-                            client_order_id,
-                            Some(venue_order_id),
-                            &format!("cancel-order-rejected: {}", result.failure_reason),
-                            ts_event,
-                            Some(cmd.command_id),
-                        );
-                    }
+                Ok(response) => {
+                    let request = CancelRequest {
+                        strategy_id,
+                        instrument_id,
+                        client_order_id: Some(client_order_id),
+                        venue_order_id,
+                        command_id: cmd.command_id,
+                    };
+
+                    emit_cancel_rejections(&emitter, clock, &[request], &response.results, "cancel-order");
                 }
                 Err(e) => {
                     if is_coinbase_local_command_failure(&e) {
@@ -1425,32 +1420,7 @@ async fn cancel_order_batches(
         let venue_ids: Vec<_> = chunk.iter().map(|request| request.venue_order_id).collect();
         match http.cancel_orders(&venue_ids).await {
             Ok(response) => {
-                for result in response.results {
-                    if result.success {
-                        continue;
-                    }
-
-                    let Some(request) = chunk
-                        .iter()
-                        .find(|request| request.venue_order_id.as_str() == result.order_id)
-                    else {
-                        continue;
-                    };
-
-                    let Some(client_order_id) = request.client_order_id else {
-                        continue;
-                    };
-
-                    emitter.emit_order_cancel_rejected_event(
-                        request.strategy_id,
-                        request.instrument_id,
-                        client_order_id,
-                        Some(request.venue_order_id),
-                        &format!("{task_name}-rejected: {}", result.failure_reason),
-                        clock.get_time_ns(),
-                        Some(request.command_id),
-                    );
-                }
+                emit_cancel_rejections(emitter, clock, chunk, &response.results, task_name);
             }
             Err(e) => emit_batch_cancel_failure(emitter, clock, chunk, task_name, &e),
         }
@@ -1464,6 +1434,56 @@ fn cancel_batch_len(requests: &[CancelRequest]) -> usize {
         .take(BATCH_CANCEL_CHUNK)
         .take_while(|request| targets.insert(request.venue_order_id))
         .count()
+}
+
+fn emit_cancel_rejections(
+    emitter: &ExecutionEventEmitter,
+    clock: &AtomicTime,
+    requests: &[CancelRequest],
+    results: &[CancelResult],
+    task_name: &str,
+) {
+    if results.iter().all(|result| result.success) {
+        return;
+    }
+
+    let mut rejections: AHashMap<_, _> = requests
+        .iter()
+        .map(|request| (request.venue_order_id.as_str(), (request, "")))
+        .collect();
+
+    for result in results {
+        if result.success {
+            rejections.remove(result.order_id.as_str());
+            continue;
+        }
+
+        if let Some((_, reason)) = rejections.get_mut(result.order_id.as_str())
+            && reason.is_empty()
+        {
+            *reason = &result.failure_reason;
+        }
+    }
+
+    for result in results {
+        let Some((request, reason)) = rejections.remove(result.order_id.as_str()) else {
+            continue;
+        };
+
+        let Some(client_order_id) = request.client_order_id else {
+            continue;
+        };
+
+        emitter.emit_order_cancel_rejected_event(
+            request.strategy_id,
+            request.instrument_id,
+            client_order_id,
+            Some(request.venue_order_id),
+            &format!("{task_name}-rejected: {reason}"),
+            clock.get_time_ns(),
+            Some(request.command_id),
+        );
+    }
 }
 
 fn emit_batch_cancel_failure(
@@ -2730,6 +2750,7 @@ mod tests {
 
     use std::{
         cell::RefCell,
+        collections::VecDeque,
         rc::Rc,
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
@@ -2742,7 +2763,7 @@ mod tests {
         },
         http::StatusCode,
         response::{IntoResponse, Response},
-        routing::get,
+        routing::{get, post},
     };
     use nautilus_common::{
         cache::Cache,
@@ -2772,6 +2793,7 @@ mod tests {
     };
     use nautilus_network::websocket::TransportBackend;
     use rstest::rstest;
+    use serde_json::{Value, json};
     use ustr::Ustr;
 
     use self::reports::{CASH_PRODUCT, ORDER_ID, ReportsVenue, active_order_pages, order};
@@ -2788,6 +2810,8 @@ mod tests {
         },
         websocket::messages::{CoinbaseWsMessage, WsOrderUpdate},
     };
+
+    const CANCEL_ORDERS: &str = "/api/v3/brokerage/orders/batch_cancel";
 
     fn execution_core(config: &CoinbaseExecutionClientConfig) -> ExecutionClientCore {
         let cache = Rc::new(RefCell::new(Cache::default()));
@@ -3337,6 +3361,246 @@ mod tests {
             .collect();
 
         assert_eq!(cancel_batch_len(&requests), expected);
+    }
+
+    #[rstest]
+    #[case::empty(vec![], None)]
+    #[case::missing(vec![cancel_failure("VENUE-1")], None)]
+    #[case::success(vec![cancel_failure("other"), cancel_success("venue-1")], None)]
+    #[case::reordered(
+        vec![cancel_success("other"), cancel_failure("venue-1")],
+        Some("cancel-order-rejected: UNKNOWN_CANCEL_ORDER")
+    )]
+    #[case::duplicate(
+        vec![cancel_failure("venue-1"), cancel_failure("venue-1")],
+        Some("cancel-order-rejected: UNKNOWN_CANCEL_ORDER")
+    )]
+    #[case::failure_first(vec![cancel_failure("venue-1"), cancel_success("venue-1")], None)]
+    #[case::success_first(vec![cancel_success("venue-1"), cancel_failure("venue-1")], None)]
+    #[case::no_reason(
+        vec![json!({"order_id": "venue-1", "success": false})],
+        Some("cancel-order-rejected: ")
+    )]
+    #[case::later_reason(
+        vec![json!({"order_id": "venue-1", "success": false}), cancel_failure("venue-1")],
+        Some("cancel-order-rejected: UNKNOWN_CANCEL_ORDER")
+    )]
+    #[case::different_reasons(
+        vec![cancel_failure("venue-1"), json!({
+            "order_id": "venue-1", "success": false, "failure_reason": "UNKNOWN_CANCEL_FAILURE_REASON"
+        })],
+        Some("cancel-order-rejected: UNKNOWN_CANCEL_ORDER")
+    )]
+    #[tokio::test]
+    async fn test_cancel_order_correlates_results(
+        #[case] results: Vec<Value>,
+        #[case] expected: Option<&str>,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let node = recovery_node();
+        spec.attach(&node);
+        spec.state
+            .lock()
+            .cancel_responses
+            .push_back(json!({"results": results}));
+        let cmd = cancel_command("venue-1", "client-1", "S-CANCEL");
+        let client = spec.client.as_ref().unwrap();
+        client.cancel_order(cmd.clone()).unwrap();
+        wait_for_commands(client).await;
+
+        if let Some(reason) = expected {
+            assert_cancel_rejected(&mut spec.rx, &cmd, reason);
+        }
+
+        assert!(spec.rx.try_recv().is_err());
+        let state = spec.state.lock();
+        assert_eq!(state.requests, [CANCEL_ORDERS]);
+        assert_eq!(state.cancel_requests, [json!({"order_ids": ["venue-1"]})]);
+    }
+
+    #[tokio::test]
+    async fn test_batch_cancel_correlates_results_per_request() {
+        let mut spec = RecoverySpec::new().await;
+        let node = recovery_node();
+        spec.attach(&node);
+        spec.state.lock().cancel_responses = VecDeque::from([
+            json!({"results": [
+                cancel_failure("other"),
+                {"order_id": "venue-5", "success": false, "failure_reason": "UNKNOWN_CANCEL_FAILURE_REASON"},
+                cancel_failure("venue-3"),
+                cancel_failure("venue-1"),
+                cancel_success("venue-2"),
+                cancel_failure("venue-3"),
+                cancel_success("venue-1"),
+                cancel_failure("venue-1")
+            ]}),
+            json!({"results": [cancel_failure("venue-1")]}),
+        ]);
+        let rejected = cancel_command("venue-3", "client-3", "S-THIRD");
+        let sibling = cancel_command("venue-5", "client-5", "S-FIFTH");
+        let repeated = cancel_command("venue-1", "client-1", "S-FIRST");
+        let cancels = vec![
+            cancel_command("venue-1", "client-1", "S-FIRST"),
+            cancel_command("venue-2", "client-2", "S-SECOND"),
+            rejected.clone(),
+            cancel_command("venue-4", "client-4", "S-MISSING"),
+            sibling.clone(),
+            repeated.clone(),
+        ];
+
+        let cmd = BatchCancelOrders::new(
+            rejected.trader_id,
+            rejected.client_id,
+            StrategyId::from("S-BATCH"),
+            rejected.instrument_id,
+            cancels,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        let client = spec.client.as_ref().unwrap();
+        client.batch_cancel_orders(cmd).unwrap();
+        wait_for_commands(client).await;
+
+        let reason = "batch-cancel-rejected: UNKNOWN_CANCEL_ORDER";
+        assert_cancel_rejected(
+            &mut spec.rx,
+            &sibling,
+            "batch-cancel-rejected: UNKNOWN_CANCEL_FAILURE_REASON",
+        );
+        assert_cancel_rejected(&mut spec.rx, &rejected, reason);
+        assert_cancel_rejected(&mut spec.rx, &repeated, reason);
+        assert!(spec.rx.try_recv().is_err());
+        let state = spec.state.lock();
+        assert_eq!(state.requests, [CANCEL_ORDERS; 2]);
+        assert_eq!(
+            state.cancel_requests,
+            [
+                json!({"order_ids": ["venue-1", "venue-2", "venue-3", "venue-4", "venue-5"]}),
+                json!({"order_ids": ["venue-1"]}),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cancel_all_correlates_results_with_known_client_ids() {
+        let mut spec = RecoverySpec::new().await;
+        let node = recovery_node();
+        spec.attach(&node);
+
+        {
+            let mut state = spec.state.lock();
+            state.order["order"] = order(CASH_PRODUCT, "SPOT", "OPEN", "venue-1");
+            let mut external = order(CASH_PRODUCT, "SPOT", "OPEN", "venue-2");
+            external["client_order_id"] = "".into();
+            state
+                .orders
+                .insert("venue-2".into(), json!({"order": external}));
+            state.cancel_responses.push_back(json!({"results": [
+                cancel_failure("venue-2"), cancel_failure("venue-1"), cancel_failure("venue-1")
+            ]}));
+        }
+
+        let expected = cancel_command("venue-1", "client-order-1", "S-CANCEL-ALL");
+
+        let cmd = CancelAllOrders::new(
+            expected.trader_id,
+            expected.client_id,
+            expected.strategy_id,
+            expected.instrument_id,
+            None,
+            expected.command_id,
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        let client = spec.client.as_ref().unwrap();
+        client.cancel_all_orders(cmd).unwrap();
+        wait_for_commands(client).await;
+
+        assert_cancel_rejected(
+            &mut spec.rx,
+            &expected,
+            "cancel-all-rejected: UNKNOWN_CANCEL_ORDER",
+        );
+        assert!(spec.rx.try_recv().is_err());
+        let state = spec.state.lock();
+        assert_eq!(
+            state.requests,
+            [
+                "/api/v3/brokerage/orders/historical/batch?product_ids=BTC-USD",
+                CANCEL_ORDERS,
+            ]
+        );
+        assert_eq!(
+            state.cancel_requests,
+            [json!({"order_ids": ["venue-1", "venue-2"]})]
+        );
+    }
+
+    fn cancel_success(venue_order_id: &str) -> Value {
+        cancel_result(
+            include_str!("../test_data/http_cancel_order.json"),
+            venue_order_id,
+        )
+    }
+
+    fn cancel_failure(venue_order_id: &str) -> Value {
+        cancel_result(
+            include_str!("../test_data/http_cancel_order_rejected.json"),
+            venue_order_id,
+        )
+    }
+
+    fn cancel_result(fixture: &str, venue_order_id: &str) -> Value {
+        let mut response: Value = serde_json::from_str(fixture).unwrap();
+        let mut row = response["results"][0].take();
+        row["order_id"] = venue_order_id.into();
+        row
+    }
+
+    fn cancel_command(
+        venue_order_id: &str,
+        client_order_id: &str,
+        strategy_id: &str,
+    ) -> CancelOrder {
+        CancelOrder::new(
+            TraderId::from("TRADER-001"),
+            Some(*COINBASE_CLIENT_ID),
+            StrategyId::from(strategy_id),
+            InstrumentId::from("BTC-USD.COINBASE"),
+            ClientOrderId::from(client_order_id),
+            Some(VenueOrderId::from(venue_order_id)),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        )
+    }
+
+    fn assert_cancel_rejected(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+        cmd: &CancelOrder,
+        reason: &str,
+    ) {
+        let event = rx.try_recv().unwrap();
+
+        let ExecutionEvent::Order(OrderEventAny::CancelRejected(event)) = event else {
+            panic!("expected cancel rejection, was {event:?}");
+        };
+
+        assert_eq!(event.trader_id, cmd.trader_id);
+        assert_eq!(event.strategy_id, cmd.strategy_id);
+        assert_eq!(event.instrument_id, cmd.instrument_id);
+        assert_eq!(event.client_order_id, cmd.client_order_id);
+        assert_eq!(event.account_id, Some(AccountId::from("COINBASE-001")));
+        assert_eq!(event.venue_order_id, cmd.venue_order_id);
+        assert_eq!(event.causation_id, Some(cmd.command_id));
+        assert_eq!(event.reason.as_str(), reason);
+        assert!(!event.reconciliation);
     }
 
     #[rstest]
@@ -3893,6 +4157,8 @@ mod tests {
 
     struct RecoveryResponses {
         order: serde_json::Value,
+        cancel_requests: Vec<Value>,
+        cancel_responses: VecDeque<Value>,
         fills: serde_json::Value,
         fills_targeted: Option<serde_json::Value>,
         fail_fills: bool,
@@ -3942,6 +4208,8 @@ mod tests {
 
             let state = Arc::new(Mutex::new(RecoveryResponses {
                 order,
+                cancel_requests: Vec::new(),
+                cancel_responses: VecDeque::new(),
                 fills: serde_json::json!({"fills": [second, first], "cursor": ""}),
                 fills_targeted: None,
                 fail_fills: false,
@@ -3982,6 +4250,19 @@ mod tests {
                     }
                 }
             }));
+
+            let cancel = post({
+                let state = Arc::clone(&state);
+                move |Json(body): Json<Value>| async move {
+                    let mut state = state.lock();
+                    state.requests.push(CANCEL_ORDERS.to_string());
+                    state.cancel_requests.push(body);
+                    let response = state.cancel_responses.pop_front().unwrap();
+                    Json(response)
+                }
+            });
+
+            let router = router.route(CANCEL_ORDERS, cancel);
 
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
@@ -9052,6 +9333,11 @@ mod tests {
                 UnixNanos::default(),
             ))
             .unwrap();
+        wait_for_commands(client).await;
+        (order, node)
+    }
+
+    async fn wait_for_commands(client: &CoinbaseExecutionClient) {
         wait_until_async(
             || {
                 let finished = client.pending_tasks.all_finished();
@@ -9062,7 +9348,6 @@ mod tests {
         .await;
 
         client.await_pending_tasks().await.unwrap();
-        (order, node)
     }
 
     const CANCELED: (&str, &str) = (
