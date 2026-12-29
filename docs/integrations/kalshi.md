@@ -1035,8 +1035,10 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
 
   Private accounting uses the recorded terms of a matching effective execution already present on
   the private order. Report queries preserve the venue's received terms. A query can fail fill
-  coverage. Private recovery stops when the recorded filled quantity exceeds the current venue
-  cumulative quantity and retries while readiness remains unavailable.
+  coverage. For a current order row, private recovery stops when the recorded filled quantity
+  exceeds the venue cumulative quantity and retries while readiness remains unavailable. The pass
+  can still complete after logging a repeated-fill mismatch if `order_is_stale` skips a stale row
+  before the cumulative-quantity check.
 
   A pass also fails when report generation, such as a reconciliation query, admits new order or
   fill reports after the pass starts its REST reads. This keeps the pass from settling a market or
@@ -1161,7 +1163,8 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
   or all retained fills for that market already recorded on their cached orders.
 - **Report completeness**: Bulk reports and mass status warn about omissions. Mass status sets
   `reports_complete=false` while preserving independent cash holds.
-- **Deduplication**: Stable fill IDs deduplicate REST, stream, query, and explicit reconnect evidence.
+- **Deduplication**: Stable fill IDs prevent duplicate application across REST, stream, query, and
+  explicit reconnect evidence. Fill report queries can still return already-applied fills.
   Returning a fill report does not confirm that the engine has applied it. Position snapshots do not
   create fills.
 - **Flat reports**: An explicit flat report is required when a tracked market becomes flat; a
