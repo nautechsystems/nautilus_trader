@@ -435,24 +435,37 @@ When a capped perp sweep covers builder dexes with `perp_dexes` unset, a tempora
 reads each builder dex's open orders and one clearinghouse snapshot for all perp positions.
 The client requests closure before returning the mass status and keeps the shared
 [WebSocket reservations](#websocket-limits) through transport teardown. REST supplies default-dex
-open orders and, for products in scope, spot and outcome orders and holdings. This sweep fails
-if the WebSocket snapshots lack complete coverage or if an open order or perp position cannot be
-converted to a report.
+open orders and, for products in scope, spot and outcome orders and holdings. This sweep fails if
+the WebSocket snapshots lack complete coverage or the client cannot report a perp position.
+
+**Startup fails** if the client cannot decode an in-scope history row or meet both requirements below.
+
+- The client must resolve the instrument and build a report for each **active order** in scope,
+  regardless of lookback or history limits. This applies to REST and WebSocket snapshots and to
+  active orders in `historicalOrders`. Only the latest working status for each order counts as
+  active. A terminal status at the same time or later supersedes it.
+- **Fill commissions** must be valid for trades that match active, historical, or cached orders,
+  including canceled reduce-only orders. Venue settlement fills require valid commissions even
+  without a matching order. If you set a lookback, this requirement applies only within that window.
+
+The lookback limits fills. Active orders and positions remain in scope. The client adds a historical
+order report only for a retained trade and only if the open-order snapshot omits that order.
 
 The returned mass status records its coverage under the
-[mass-status history contract](../concepts/execution/reconciliation.md#mass-status-history-contract). With a
-configured lookback, `lookback_start` carries its lower bound. Complete snapshots without one remain unbounded.
-If either history response reaches its record limit, an unbounded request instead declares the oldest
-raw fill timestamp as its lower bound when raw fills are available. This declaration preserves all valid
-fills and marks the history incomplete. Without raw fills, no lower bound is declared.
-Unusable rows without a capped response do not add a time bound.
-When startup returns a mass status, `reports_complete` is `false` for either of these conditions:
+[mass-status history contract](../concepts/execution/reconciliation.md#mass-status-history-contract).
+With a configured lookback, `lookback_start` carries its lower bound. Without one, if either history
+response reaches its record limit, the client uses the oldest raw fill timestamp or leaves the
+window unbounded if no raw fills exist. Unusable rows alone do not add a time bound.
+
+**Incomplete mass status** retains valid reports and sets `reports_complete` to `false` if either
+condition applies.
 
 - A history response reached its record limit and may be truncated.
-- A required venue row could not be decoded, resolved to an instrument, or converted into a report.
+- The client could not resolve or convert a decoded historical row or position. This includes
+  commission errors on fills before the lookback.
 
-Valid rows remain in the report set. Responses that decode cleanly within the record limits form an
-authoritative snapshot, including when empty.
+Complete snapshots are authoritative within their declared window, even when empty. Without a
+configured lookback, complete snapshots remain unbounded.
 
 For a declared window, fills without an explicit position report update orders only. This prevents
 truncated history from creating positions, but can leave a cached position open after an offline close
@@ -505,8 +518,7 @@ Otherwise the adapter keeps the venue's quantity, and the order remains unresolv
   The commands also read fill history for [eligible ordinary filled orders](#order-fill-recovery).
 - **Startup reconciliation.** Historical cancellations appear in mass status only when the retained
   window contains a trade for that order. For reported working and canceled reduce-only orders,
-  reconciliation preserves cached fills when the history omits them. A trade in the retained window
-  with an invalid commission blocks startup reconciliation for its matching reduce-only cancellation.
+  reconciliation preserves cached fills when the history omits them.
 
 #### Command and direct requests
 

@@ -17518,7 +17518,9 @@ async fn test_generate_mass_status_reconciles_fill_cloid(
         fill["cloid"] = json!(cloid);
     }
 
-    *state.user_fills_response.lock().await = Some(fills);
+    let mut invalid = fills.clone();
+    invalid[1]["fee"] = json!("100000000000000");
+    *state.user_fills_response.lock().await = Some(invalid);
     let mut historical = historical_order("BTC", 900_029);
     historical["order"]["cloid"] = json!(cloid);
     historical["order"]["limitPx"] = json!("92000");
@@ -17534,7 +17536,7 @@ async fn test_generate_mass_status_reconciles_fill_cloid(
         json!([])
     });
 
-    let addr = start_mock_server(state).await;
+    let addr = start_mock_server(state.clone()).await;
     let (mut client, _rx, cache) = create_test_execution_client(addr);
     add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
     add_test_perp_instrument_to_cache(&cache);
@@ -17551,6 +17553,32 @@ async fn test_generate_mass_status_reconciles_fill_cloid(
 
     client.connect().await.unwrap();
 
+    let reconciles = cached || with_order_report;
+    let failed = client.generate_mass_status(None).await;
+
+    if reconciles {
+        let error = format!("{:#}", failed.unwrap_err());
+        assert!(error.contains("venue order 900029"));
+        assert!(error.contains("Failed to create commission from fee"));
+    } else {
+        let incomplete = failed.unwrap().unwrap();
+        assert!(!incomplete.reports_complete());
+        assert_eq!(
+            incomplete.fill_reports()[&VenueOrderId::from("900029")].len(),
+            1
+        );
+    }
+
+    if cached {
+        let cache = cache.borrow();
+        let order = cache.order_ref(&native_id).unwrap();
+        assert_eq!(order.status(), OrderStatus::Accepted);
+        assert_eq!(order.filled_qty(), Quantity::from("0.00000"));
+        assert!(order.trade_ids().is_empty());
+        assert!(order.commissions().is_empty());
+    }
+
+    *state.user_fills_response.lock().await = Some(fills);
     let mass = client.generate_mass_status(None).await.unwrap().unwrap();
     client.disconnect().await.unwrap();
     let clock = Rc::new(RefCell::new(VirtualClock::new()));
@@ -17561,8 +17589,15 @@ async fn test_generate_mass_status_reconciles_fill_cloid(
         ExecutionManager::new(clock, cache.clone(), ExecutionManagerConfig::default()).unwrap();
     let result = manager.reconcile_execution_mass_status(&mass, &engine);
 
+    let replay = manager.reconcile_execution_mass_status(&mass, &engine);
+    assert!(
+        replay
+            .events
+            .iter()
+            .all(|event| !matches!(event, OrderEventAny::Filled(_)))
+    );
+
     let expected_id = if cached { native_id } else { raw_id };
-    let reconciles = cached || with_order_report;
     let fill_reports = mass.fill_reports();
     let reports = fill_reports.get(&VenueOrderId::from("900029")).unwrap();
     let order_reports = mass.order_reports();
@@ -17585,13 +17620,8 @@ async fn test_generate_mass_status_reconciles_fill_cloid(
     let fill_ids: Vec<_> = result
         .events
         .iter()
-        .filter_map(|event| {
-            if let OrderEventAny::Filled(fill) = event {
-                Some(fill.client_order_id)
-            } else {
-                None
-            }
-        })
+        .filter(|event| matches!(event, OrderEventAny::Filled(_)))
+        .map(OrderEventAny::client_order_id)
         .collect();
 
     assert_eq!(
@@ -18806,6 +18836,110 @@ async fn test_generate_mass_status_filled_qty_by_status(
 }
 
 #[rstest]
+#[case::active(user_fill("BTC", 200_004))]
+#[case::settlement(settlement_fill("#200", 200_005, "7", "1"))]
+#[tokio::test]
+async fn test_generate_mass_status_requires_retained_commission(#[case] mut fill: Value) {
+    let state = TestServerState::default();
+    let mut active = frontend_order("BTC", 200_004);
+    active["origSz"] = json!("0.2");
+    *state.frontend_open_orders_response.lock().await = Some(json!([active]));
+    fill["feeToken"] = json!("UNKNOWN_FEE_TOKEN");
+    let oid = fill["oid"].as_u64().unwrap();
+    *state.user_fills_response.lock().await = Some(json!([fill]));
+    let addr = start_mock_server(state).await;
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.connect().await.unwrap();
+
+    let excluded = client.generate_mass_status(Some(1)).await.unwrap().unwrap();
+    let retained = client.generate_mass_status(None).await;
+    client.disconnect().await.unwrap();
+
+    assert!(!excluded.reports_complete());
+    assert!(excluded.lookback_start().is_some());
+    assert!(excluded.fill_reports().is_empty());
+    assert!(excluded.position_settlements().is_empty());
+    assert_eq!(excluded.order_reports().len(), 1);
+    let report = &excluded.order_reports()[&VenueOrderId::from("200004")];
+    assert_eq!(report.quantity, Quantity::from("0.20000"));
+    assert_eq!(report.filled_qty, Quantity::from("0.10000"));
+    let error = format!("{:#}", retained.unwrap_err());
+    assert!(error.contains(&format!("venue order {oid}")));
+    assert!(error.contains("Unknown fee token"));
+}
+
+#[rstest]
+#[case::direct(1, false)]
+#[case::sibling(0, false)]
+#[case::malformed_before_sibling(0, true)]
+#[tokio::test]
+async fn test_generate_mass_status_requires_submitted_order_commission(
+    #[case] cloid_index: usize,
+    #[case] malformed_first: bool,
+) {
+    let state = query_recovery_state().await;
+    let order = query_recovery_submitted_order();
+    let cloid = Cloid::from_client_order_id(order.client_order_id()).to_hex();
+    let mut fills = query_recovery_fills();
+    fills[cloid_index]["cloid"] = json!(cloid);
+    let mut invalid = fills.clone();
+    invalid[1]["fee"] = json!("100000000000000");
+
+    if malformed_first {
+        let mut malformed = user_fill("BTC", 900_029);
+        malformed["cloid"] = json!("");
+        invalid.as_array_mut().unwrap().insert(0, malformed);
+    }
+
+    *state.user_fills_response.lock().await = Some(invalid);
+    let (mut client, _rx, _cache, _engine) = query_recovery_client(state.clone(), order).await;
+    let cmd = GenerateFillReportsBuilder::default()
+        .ts_init(UnixNanos::default())
+        .build()
+        .unwrap();
+
+    let result = client.generate_mass_status(None).await;
+    let direct = client.generate_fill_reports(cmd.clone()).await;
+    *state.user_fills_response.lock().await = Some(fills);
+    let recovered = client.generate_fill_reports(cmd).await.unwrap();
+    client.disconnect().await.unwrap();
+
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(error.contains("venue order 900029"));
+    assert!(error.contains("Failed to create commission from fee"));
+    assert!(format!("{:#}", direct.unwrap_err()).contains("Fill snapshot incomplete"));
+    assert_eq!(recovered.len(), 2);
+    assert_eq!(recovered[0].commission, Money::from("0.010 USDC"));
+    assert_eq!(recovered[1].commission, Money::from("-0.002 USDC"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_generate_mass_status_requires_commission_at_history_cap(
+    #[values(false, true)] conflicting_cloid: bool,
+) {
+    let mut history = json!([historical_order("BTC", 900_029)]);
+    pad_to_venue_cap(&mut history, &historical_order("BTC", 0), &["order", "oid"]);
+    let mut fills = query_recovery_fills();
+
+    if conflicting_cloid {
+        history[0]["order"]["cloid"] = json!("0x00000000000000000000000000000004");
+        fills[1]["cloid"] = json!("0x00000000000000000000000000000005");
+    }
+
+    fills[1]["fee"] = json!("100000000000000");
+
+    let error = capped_stop_mass_status(history, fills, None)
+        .await
+        .unwrap_err();
+
+    let error = format!("{error:#}");
+    assert!(error.contains("venue order 900029"));
+    assert!(error.contains("Failed to create commission from fee"));
+}
+
+#[rstest]
 #[case::required(
     200_004,
     "100000000000000",
@@ -18970,8 +19104,7 @@ async fn test_generate_mass_status_marks_unusable_fill_row_incomplete() {
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_generate_mass_status_ignores_historical_rows_without_retained_fills() {
-    // Historical rows feed the snapshot only through retained fills; with none,
-    // an unusable historical row is not snapshot coverage and must not flag it
+    // Terminal history contributes order reports only for retained fills
     let state = TestServerState::default();
     *state.historical_orders_response.lock().await =
         Some(json!([historical_order("NOCOIN", 230_002),]));
@@ -18998,47 +19131,183 @@ async fn test_generate_mass_status_ignores_historical_rows_without_retained_fill
 }
 
 #[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_generate_mass_status_preserves_valid_rows_when_rows_unusable() {
-    let state = TestServerState::default();
-    *state.frontend_open_orders_response.lock().await = Some(json!([
-        frontend_order("BTC", 200_001),
-        frontend_order("NOCOIN", 200_002),
-    ]));
+#[case::unresolved(frontend_order("NOCOIN", 200_002))]
+#[case::undecodable(json!({"coin": "BTC", "oid": 200_002}))]
+#[case::unidentified(json!({"oid": 200_002}))]
+#[case::unmappable({
+    let mut order = frontend_order("BTC", 200_002);
+    order["sz"] = json!("0.2");
+    order
+})]
+#[tokio::test]
+async fn test_generate_mass_status_rejects_unusable_rest_order(
+    #[case] invalid: Value,
+    #[values(false, true)] capped: bool,
+) {
+    let state = if capped {
+        capped_builder_snapshot_state().await
+    } else {
+        TestServerState::default()
+    };
+
+    *state.frontend_open_orders_response.lock().await =
+        Some(json!([frontend_order("BTC", 200_001), invalid]));
     let addr = start_mock_server(state).await;
-    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    let mut config = create_test_exec_config(addr);
+    config.perp_dexes = Some(Vec::new());
+    let (mut client, _rx, cache) = create_test_execution_client_from_config(config);
     add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
     client.connect().await.unwrap();
 
-    let mass = client
-        .generate_mass_status(None)
-        .await
-        .unwrap()
-        .expect("mass status payload");
-
-    assert!(
-        mass.order_reports()
-            .contains_key(&VenueOrderId::from("200001")),
-        "the decodable row is preserved",
-    );
-    assert!(
-        !mass.reports_complete(),
-        "an unresolvable row must mark the snapshot incomplete",
-    );
-    assert_eq!(mass.lookback_start(), None);
-
+    let result = client.generate_mass_status(Some(1)).await;
     client.disconnect().await.unwrap();
+
+    let error = result.unwrap_err();
+    assert_eq!(error.to_string(), "failed to generate order status reports");
+    assert!(format!("{error:#}").contains("Open-order snapshot incomplete"));
 }
 
 #[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_generate_mass_status_marks_unusable_historical_row_incomplete() {
+#[tokio::test]
+async fn test_generate_mass_status_skips_excluded_open_order_before_decoding() {
     let state = TestServerState::default();
+    let mut excluded = frontend_order("#200", 200_002);
+    excluded["sz"] = json!("not-a-decimal");
+    *state.frontend_open_orders_response.lock().await =
+        Some(json!([frontend_order("BTC", 200_001), excluded]));
+    let mut history = historical_order("#200", 200_002);
+    history["status"] = json!("open");
+    history["order"]["sz"] = json!("0.2");
+    *state.historical_orders_response.lock().await =
+        Some(json!([history, historical_order("", 200_003)]));
+    let addr = start_mock_server(state).await;
+    let mut config = create_test_exec_config(addr);
+    config.product_types = vec![HyperliquidProductType::Perp];
+    let (mut client, _rx, cache) = create_test_execution_client_from_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.connect().await.unwrap();
+
+    let cmd = GenerateOrderStatusReports::new(
+        UUID4::new(),
+        UnixNanos::default(),
+        true,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let periodic = client.generate_order_status_reports(&cmd).await;
+    let startup = client.generate_mass_status(None).await;
+    client.disconnect().await.unwrap();
+
+    assert!(format!("{:#}", periodic.unwrap_err()).contains("Open-order snapshot incomplete"));
+    let mass = startup.unwrap().unwrap();
+    assert!(mass.reports_complete());
+    assert_eq!(mass.order_reports().len(), 1);
+    let report = &mass.order_reports()[&VenueOrderId::from("200001")];
+    assert_eq!(report.order_status, OrderStatus::Accepted);
+    assert_eq!(report.quantity, Quantity::from("0.10000"));
+}
+
+#[rstest]
+#[case::snapshot(false, "Open-order snapshot incomplete: unidentified coin")]
+#[case::history(true, "unusable active order 200002: unidentified coin")]
+#[tokio::test]
+async fn test_generate_mass_status_rejects_unidentified_product(
+    #[case] history: bool,
+    #[case] message: &str,
+) {
+    let state = TestServerState::default();
+
+    if history {
+        let mut row = historical_order("", 200_002);
+        row["status"] = json!("open");
+        row["order"]["sz"] = json!("0.1");
+        *state.historical_orders_response.lock().await = Some(json!([row]));
+    } else {
+        *state.frontend_open_orders_response.lock().await =
+            Some(json!([frontend_order("", 200_002)]));
+    }
+
+    let addr = start_mock_server(state).await;
+    let mut config = create_test_exec_config(addr);
+    config.product_types = vec![HyperliquidProductType::Outcome];
+    let (mut client, _rx, cache) = create_test_execution_client_from_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.connect().await.unwrap();
+
+    let result = client.generate_mass_status(None).await;
+    client.disconnect().await.unwrap();
+
+    assert!(format!("{:#}", result.unwrap_err()).contains(message));
+}
+
+#[rstest]
+#[case::active_only(historical_order("NOCOIN", 230_002), "open", false)]
+#[case::with_retained_fill(historical_order("NOCOIN", 230_002), "triggered", true)]
+#[case::invalid_size({
+    let mut row = historical_order("BTC", 230_002);
+    row["order"]["origSz"] = json!("0.05");
+    row
+}, "open", false)]
+#[case::invalid_time({
+    let mut row = historical_order("BTC", 230_002);
+    row["statusTimestamp"] = json!(u64::MAX);
+    row
+}, "open", false)]
+#[tokio::test]
+async fn test_generate_mass_status_rejects_unusable_active_history(
+    #[case] mut active: Value,
+    #[case] status: &str,
+    #[case] retained: bool,
+) {
+    active["status"] = json!(status);
+    active["order"]["sz"] = json!("0.1");
+    let history = json!([active, historical_order("BTC", 230_001)]);
+
+    let fills = if retained {
+        json!([user_fill("BTC", 230_001)])
+    } else {
+        json!([])
+    };
+
+    let error = capped_stop_mass_status(history, fills, None)
+        .await
+        .unwrap_err();
+
+    assert!(format!("{error:#}").contains("unusable active order 230002"));
+}
+
+#[rstest]
+#[case::terminal({
+    let mut earlier = historical_order("NOCOIN", 210_002);
+    earlier["status"] = json!("open");
+    json!([historical_order("NOCOIN", 210_002), earlier])
+})]
+#[case::triggered({
+    let mut history = capped_stop_history("triggered", "0.002", true);
+    history[1]["order"]["origSz"] = json!("0.001");
+    history
+})]
+#[case::triggered_at_open({
+    let mut history = capped_stop_history("triggered", "0.002", true);
+    history[1]["order"]["origSz"] = json!("0.001");
+    history[1]["statusTimestamp"] = history[0]["statusTimestamp"].clone();
+    history
+})]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_generate_mass_status_marks_unusable_historical_row_incomplete(
+    #[case] mut history: Value,
+) {
+    let state = TestServerState::default();
+    history
+        .as_array_mut()
+        .unwrap()
+        .push(historical_order("BTC", 210_001));
     *state.user_fills_response.lock().await = Some(json!([user_fill("BTC", 210_001)]));
-    *state.historical_orders_response.lock().await = Some(json!([
-        historical_order("BTC", 210_001),
-        historical_order("NOCOIN", 210_002),
-    ]));
+    *state.historical_orders_response.lock().await = Some(history);
     let addr = start_mock_server(state).await;
     let (mut client, _rx, cache) = create_test_execution_client(addr);
     add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
@@ -19050,14 +19319,19 @@ async fn test_generate_mass_status_marks_unusable_historical_row_incomplete() {
         .unwrap()
         .expect("mass status payload");
 
-    assert!(
-        mass.fill_reports()
-            .contains_key(&VenueOrderId::from("210001")),
-        "the decodable fill and its historical order are preserved",
-    );
+    let oid = VenueOrderId::from("210001");
+    let orders = mass.order_reports();
+    let fills = mass.fill_reports();
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[&oid].order_status, OrderStatus::Filled);
+    assert_eq!(orders[&oid].filled_qty, Quantity::from("0.10000"));
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[&oid].len(), 1);
+    assert_eq!(fills[&oid][0].last_qty, Quantity::from("0.10000"));
+    assert_eq!(fills[&oid][0].commission, Money::from("0.01 USDC"));
     assert!(
         !mass.reports_complete(),
-        "an unresolvable historical row must mark the snapshot incomplete",
+        "an unusable historical row must mark the snapshot incomplete",
     );
     assert_eq!(mass.lookback_start(), None);
 
@@ -21763,7 +22037,7 @@ async fn test_execution_product_scope_does_not_resolve_perp_as_spot() {
     *state.perp_clearinghouse_response.lock().await = Some(clearinghouse_position("BTC"));
     *state.frontend_open_orders_response.lock().await = Some(json!([frontend_order("BTC", 101)]));
     *state.user_fills_response.lock().await = Some(json!([user_fill("BTC", 101)]));
-    let addr = start_mock_server(state).await;
+    let addr = start_mock_server(state.clone()).await;
     let mut config = create_test_exec_config(addr);
     config.product_types = vec![HyperliquidProductType::Perp];
     let (mut client, _rx, cache) = create_test_execution_client_from_config(config);
@@ -21784,6 +22058,10 @@ async fn test_execution_product_scope_does_not_resolve_perp_as_spot() {
     );
     client.on_instrument(spot);
 
+    let error = client.generate_mass_status(None).await.unwrap_err();
+    assert!(format!("{error:#}").contains("unresolved instrument BTC for order 101"));
+
+    *state.frontend_open_orders_response.lock().await = Some(json!([]));
     let mass = client.generate_mass_status(None).await.unwrap().unwrap();
 
     assert!(
@@ -21805,6 +22083,7 @@ async fn test_execution_product_scope_does_not_resolve_perp_as_spot() {
     add_test_perp_instrument_to_cache(&cache);
     let perp_id = InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT);
     client.on_instrument(cache.borrow().instrument(&perp_id).unwrap().clone());
+    *state.frontend_open_orders_response.lock().await = Some(json!([frontend_order("BTC", 101)]));
     let restored = client.generate_mass_status(None).await.unwrap().unwrap();
     let oid = VenueOrderId::from("101");
 

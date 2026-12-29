@@ -83,16 +83,14 @@ use crate::{
     },
     config::HyperliquidExecutionClientConfig,
     http::{
-        client::{
-            HYPERLIQUID_RECENT_HISTORY_LIMIT, HyperliquidHttpClient, OrderStatusLookup, ReportSweep,
-        },
+        client::{HYPERLIQUID_RECENT_HISTORY_LIMIT, HyperliquidHttpClient, OrderStatusLookup},
         models::{
             ClearinghouseState, Cloid, HyperliquidExchangeAction,
             HyperliquidExchangeCancelByCloidRequest, HyperliquidExchangeCancelOrderRequest,
             HyperliquidExchangeGrouping, HyperliquidExchangeModifyOrderRequest,
             HyperliquidExchangeModifyTarget, HyperliquidExchangeOrderKind,
-            HyperliquidExchangePlaceOrderRequest, HyperliquidExchangeTpSl, HyperliquidFills,
-            HyperliquidOrderStatusEntry, SpotClearinghouseState,
+            HyperliquidExchangePlaceOrderRequest, HyperliquidExchangeTpSl, HyperliquidFill,
+            HyperliquidFills, HyperliquidOrderStatusEntry, SpotClearinghouseState,
         },
         parse::{FillCommissionError, derive_outcome_settlements},
     },
@@ -1002,10 +1000,7 @@ impl HyperliquidExecutionClient {
         account_address: &str,
         dexes: &[Option<Ustr>],
         history_capped: bool,
-    ) -> anyhow::Result<(
-        ReportSweep<OrderStatusReport>,
-        Option<Vec<serde_json::Value>>,
-    )> {
+    ) -> anyhow::Result<(Vec<OrderStatusReport>, Option<Vec<serde_json::Value>>)> {
         let snapshot = if history_capped && self.config.perp_dexes.is_none() && dexes.len() > 1 {
             Some(
                 self.ws_client
@@ -1023,22 +1018,22 @@ impl HyperliquidExecutionClient {
             dexes
         };
 
-        let mut order_sweep = self
+        let mut order_reports = self
             .http_client
-            .request_order_status_reports_for_dexes(account_address, None, order_dexes)
+            .request_order_status_reports_for_dexes(account_address, None, order_dexes, true)
             .await
             .context("failed to generate order status reports")?;
 
         let snapshot_positions = if let Some(snapshot) = snapshot {
             self.http_client
-                .add_snapshot_open_order_status_reports(snapshot.orders, &mut order_sweep)
+                .add_snapshot_open_order_status_reports(snapshot.orders, &mut order_reports)
                 .context("failed to generate snapshot order status reports")?;
             Some(snapshot.positions)
         } else {
             None
         };
 
-        Ok((order_sweep, snapshot_positions))
+        Ok((order_reports, snapshot_positions))
     }
 
     // Reports carry the CLOID, and an order sent or restored during connect may have no venue order ID
@@ -1080,6 +1075,39 @@ impl HyperliquidExecutionClient {
                 .or_insert((client_order_id, None));
             *venue_order_id = venue_order_id.or(known);
         }
+    }
+
+    fn has_active_or_cached_order(
+        &self,
+        fill: &HyperliquidFill,
+        instrument_id: InstrumentId,
+        active: &[OrderStatusReport],
+        unindexed: &UnindexedOrders,
+    ) -> bool {
+        let venue_order_id = VenueOrderId::new(fill.oid.to_string());
+
+        if active.iter().any(|report| {
+            report.venue_order_id == venue_order_id && report.instrument_id == instrument_id
+        }) {
+            return true;
+        }
+
+        let cache = self.core.cache();
+
+        let client_order_id = cache.client_order_id(&venue_order_id).copied().or_else(|| {
+            let cloid = ClientOrderId::new_checked(fill.cloid.as_deref()?).ok()?;
+            resolve_report_cloid(unindexed, Some(cloid), venue_order_id).filter(|id| {
+                cache
+                    .venue_order_id(id)
+                    .is_none_or(|known| *known == venue_order_id)
+            })
+        });
+
+        client_order_id
+            .and_then(|id| cache.order_ref(&id))
+            .is_some_and(|order| {
+                order.instrument_id() == instrument_id && self.is_own_order(&order)
+            })
     }
 
     // An order saved without its client is matched on the account
@@ -3046,18 +3074,9 @@ impl ExecutionClient for HyperliquidExecutionClient {
             None
         };
 
-        let (order_sweep, snapshot_positions) = self
+        let (mut order_reports, snapshot_positions) = self
             .request_mass_status_orders(&account_address, &dexes, history_capped)
             .await?;
-
-        let fill_sweep = self
-            .http_client
-            .mass_status_fill_reports_from_response(
-                fills_response.rows,
-                &historical_orders.rows,
-                lookback_start,
-            )
-            .context("failed to generate fill reports")?;
 
         let position_sweep = match snapshot_positions {
             Some(positions) => {
@@ -3073,24 +3092,44 @@ impl ExecutionClient for HyperliquidExecutionClient {
         }
         .context("failed to generate position status reports")?;
 
+        self.collect_unindexed_orders(&mut unindexed_orders);
+
+        let fill_sweep = self
+            .http_client
+            .mass_status_fill_reports_from_response(
+                &fills_response.rows,
+                &historical_orders.rows,
+                lookback_start,
+                |fill, id| {
+                    self.has_active_or_cached_order(fill, id, &order_reports, &unindexed_orders)
+                },
+            )
+            .context("failed to generate fill reports")?;
+
         // Per-order fill totals from the whole fill history, before any lookback trim, and only
         // when that history is complete
         let fill_totals = (fill_sweep.complete && !fills_capped)
             .then(|| fill_totals_by_order(&fill_sweep.reports));
 
-        let mut order_reports = order_sweep.reports;
         let mut fill_reports = fill_sweep.reports;
         let position_reports = position_sweep.reports;
-        let mut reports_complete = order_sweep.complete
-            && fill_sweep.complete
-            && position_sweep.complete
-            && !history_capped;
+        let mut reports_complete =
+            fill_sweep.complete && position_sweep.complete && !history_capped;
 
         // Apply lookback filter to fills only (positions are current state,
         // and open orders must always be included for correct reconciliation)
         if let Some(start) = lookback_start {
             fill_reports.retain(|r| r.ts_event >= start);
         }
+
+        let historical_sweep = self
+            .http_client
+            .mass_status_order_reports_from_response(
+                historical_orders.rows,
+                !fill_reports.is_empty(),
+            )
+            .context("failed to generate historical order status reports")?;
+        reports_complete &= historical_sweep.complete;
 
         if !fill_reports.is_empty() {
             let filled_order_ids: ahash::AHashSet<_> = fill_reports
@@ -3102,11 +3141,6 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 .iter()
                 .map(|report| report.venue_order_id)
                 .collect();
-            let historical_sweep = self
-                .http_client
-                .historical_order_status_reports_from_response(historical_orders.rows, None)
-                .context("failed to generate historical order status reports")?;
-            reports_complete &= historical_sweep.complete;
             let mut historical_reports = historical_sweep.reports;
             historical_reports.retain(|report| {
                 filled_order_ids.contains(&report.venue_order_id)
@@ -3120,8 +3154,6 @@ impl ExecutionClient for HyperliquidExecutionClient {
         }
 
         set_reduce_only_snapshot_filled_qty(&self.core.cache(), &mut order_reports, &fill_reports);
-
-        self.collect_unindexed_orders(&mut unindexed_orders);
 
         for report in &mut order_reports {
             report.client_order_id = resolve_report_cloid(
