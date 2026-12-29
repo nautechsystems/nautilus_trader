@@ -46,6 +46,7 @@ use crate::{
             BookSide, CreateOrderResponse, Field, FixedPoint, PriceRange, SelfTradePrevention,
             TimeInForce as VenueTimeInForce, VenueError,
         },
+        parse::decode_response,
         query::CreateOrderRequest,
     },
     websocket::client::KalshiWebSocketClient,
@@ -106,16 +107,15 @@ impl Submission {
             Some(self.epoch),
             session,
         );
-        let (result, evidence) = match self
-            .http
-            .submit_order(&self.request, create_response_evidence)
-            .await
-        {
-            Ok((ack, evidence)) => (Ok(ack), evidence),
-            Err(e) => (Err(e), Vec::new()),
+        let (result, body) = match self.http.submit_order(&self.request).await {
+            Ok(response) => {
+                let body = response.body.clone();
+                (decode_response(response), Some(body))
+            }
+            Err(e) => (Err(e), None),
         };
 
-        self.resolve_outcome(result, Some(evidence));
+        self.resolve_outcome(result, Some(SingleCreateBody(body.as_deref())));
     }
 
     pub(super) fn admit(&mut self, state: &mut PrivateState, hold: Decimal) -> anyhow::Result<()> {
@@ -160,20 +160,20 @@ impl Submission {
     pub(super) fn resolve_outcome(
         &self,
         result: Result<CreateOrderResponse, KalshiHttpError>,
-        single_evidence: Option<Vec<CreateResponseEvidence>>,
+        single_body: Option<SingleCreateBody<'_>>,
     ) -> bool {
         if result.as_ref().is_err_and(is_rate_limited) {
             self.reject(RATE_LIMITED_REASON, false);
             return true;
         }
 
-        self.apply_outcome(result, single_evidence)
+        self.apply_outcome(result, single_body)
     }
 
     fn apply_outcome(
         &self,
         result: Result<CreateOrderResponse, KalshiHttpError>,
-        single_evidence: Option<Vec<CreateResponseEvidence>>,
+        single_body: Option<SingleCreateBody<'_>>,
     ) -> bool {
         let reason = result.as_ref().err().map(rejection_reason);
 
@@ -197,33 +197,44 @@ impl Submission {
                     self.reject(reason.as_deref().unwrap_or("Order rejected"), due_post_only);
                 }
                 CommandFailure::Ambiguous(reason) => {
-                    if let Some(evidence) = single_evidence {
-                        let evidence = match result {
-                            Ok(ack) if evidence.is_empty() => vec![CreateResponseEvidence {
-                                client: match ack.client_order_id {
-                                    Field::Value(client) => Some(client),
-                                    Field::Missing | Field::Null => None,
-                                },
-                                venue: valid_create_venue_id(&ack.order_id).then_some(ack.order_id),
-                            }],
-                            Ok(_) => evidence,
-                            Err(e) => malformed_acknowledgment(&e),
+                    if let Some(SingleCreateBody(body)) = single_body {
+                        let bytes = match &result {
+                            Ok(_) => body,
+                            Err(e) => {
+                                retained_success_body(e).map(|retained| body.unwrap_or(retained))
+                            }
                         };
+                        let evidence = bytes.map(create_response_evidence).transpose();
+                        let disqualified = result.is_ok()
+                            || match &evidence {
+                                Err(_) => true,
+                                Ok(evidence) => evidence
+                                    .as_ref()
+                                    .is_some_and(CreateResponseEvidence::is_affirmative),
+                            };
+
                         let mut state = self
                             .state
                             .lock()
                             .expect("private state lock is not poisoned");
                         self.ready.store(false, Ordering::Release);
+                        state.resolve_single_create(&self.order, disqualified);
 
-                        if evidence.is_empty() {
-                            state.record_ambiguous_create(&self.order);
-                        } else {
-                            for ack in evidence {
-                                state.record_conflicting_create(
-                                    &self.order,
-                                    ack.client.as_deref(),
-                                    ack.venue.as_deref(),
-                                );
+                        if let Ok(ack) = result {
+                            let client = match ack.client_order_id {
+                                Field::Value(client) => Some(client),
+                                Field::Missing | Field::Null => None,
+                            };
+                            state.observe_affirmative_order(client.as_deref(), Some(&ack.order_id));
+                        }
+
+                        if let Ok(Some(evidence)) = evidence {
+                            for client in evidence.clients {
+                                state.observe_affirmative_order(Some(&client), None);
+                            }
+
+                            for venue in evidence.venues {
+                                state.observe_affirmative_order(None, Some(&venue));
                             }
                         }
                         state.invalidate_coverage();
@@ -565,13 +576,11 @@ pub(super) fn classify_failure(error: &KalshiHttpError) -> CommandFailure {
     }
 }
 
-pub(super) struct CreateResponseEvidence {
-    client: Option<String>,
-    venue: Option<String>,
-}
+#[derive(Clone, Copy)]
+pub(super) struct SingleCreateBody<'a>(pub(super) Option<&'a [u8]>);
 
-fn malformed_acknowledgment(error: &KalshiHttpError) -> Vec<CreateResponseEvidence> {
-    let evidence = match error {
+fn retained_success_body(error: &KalshiHttpError) -> Option<&[u8]> {
+    match error {
         KalshiHttpError::Decode {
             status: 200..=299,
             evidence,
@@ -581,58 +590,51 @@ fn malformed_acknowledgment(error: &KalshiHttpError) -> Vec<CreateResponseEviden
             status: 200..=299,
             evidence,
             ..
-        } => evidence,
-        KalshiHttpError::AfterSend(source) => return malformed_acknowledgment(source),
-        _ => return Vec::new(),
-    };
-
-    create_response_evidence(evidence.body.expose_secret().as_bytes())
+        } => Some(evidence.body.expose_secret().as_bytes()),
+        KalshiHttpError::AfterSend(source) => retained_success_body(source),
+        _ => None,
+    }
 }
 
-fn create_response_evidence(body: &[u8]) -> Vec<CreateResponseEvidence> {
-    let Ok(root) = serde_json::from_slice::<&RawValue>(body) else {
-        return Vec::new();
+#[derive(Default)]
+struct CreateResponseEvidence {
+    clients: Vec<String>,
+    venues: Vec<String>,
+    affirmative_amount: bool,
+}
+
+impl CreateResponseEvidence {
+    fn is_affirmative(&self) -> bool {
+        self.affirmative_amount || !self.clients.is_empty() || !self.venues.is_empty()
+    }
+}
+
+struct CreateResponseVisitor<'de> {
+    evidence: CreateResponseEvidence,
+    pending: Vec<&'de RawValue>,
+}
+
+fn create_response_evidence(body: &[u8]) -> anyhow::Result<CreateResponseEvidence> {
+    let root = serde_json::from_str::<&RawValue>(std::str::from_utf8(body)?)?;
+    let mut visitor = CreateResponseVisitor {
+        evidence: CreateResponseEvidence::default(),
+        pending: vec![root],
     };
 
-    let mut evidence = Vec::new();
-    let mut affirmative_amount = false;
-    let mut pending = vec![root];
-
-    while let Some(value) = pending.pop() {
+    while let Some(value) = visitor.pending.pop() {
         let raw = value.get();
         let mut body = serde_json::Deserializer::from_str(raw);
-        let visitor = CreateResponseEvidenceVisitor {
-            evidence: &mut evidence,
-            affirmative_amount: &mut affirmative_amount,
-            pending: &mut pending,
-        };
-        let result = match raw.as_bytes().first() {
-            Some(b'{') => body.deserialize_map(visitor),
-            Some(b'[') => body.deserialize_seq(visitor),
-            _ => continue,
-        };
-
-        if result.is_err() {
-            return Vec::new();
+        match raw.as_bytes().first() {
+            Some(b'{') => body.deserialize_map(&mut visitor)?,
+            Some(b'[') => body.deserialize_seq(&mut visitor)?,
+            _ => (),
         }
     }
 
-    if affirmative_amount {
-        evidence.push(CreateResponseEvidence {
-            client: None,
-            venue: None,
-        });
-    }
-    evidence
+    Ok(visitor.evidence)
 }
 
-struct CreateResponseEvidenceVisitor<'a, 'de> {
-    evidence: &'a mut Vec<CreateResponseEvidence>,
-    affirmative_amount: &'a mut bool,
-    pending: &'a mut Vec<&'de RawValue>,
-}
-
-impl<'de> Visitor<'de> for CreateResponseEvidenceVisitor<'_, 'de> {
+impl<'de> Visitor<'de> for &mut CreateResponseVisitor<'de> {
     type Value = ();
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -650,24 +652,18 @@ impl<'de> Visitor<'de> for CreateResponseEvidenceVisitor<'_, 'de> {
             match field.as_str() {
                 "client_order_id" => {
                     if let Ok(client) = serde_json::from_str::<String>(value.get()) {
-                        self.evidence.push(CreateResponseEvidence {
-                            client: Some(client),
-                            venue: None,
-                        });
+                        self.evidence.clients.push(client);
                     }
                 }
                 "order_id" => {
                     if let Ok(venue) = serde_json::from_str::<String>(value.get())
                         && valid_create_venue_id(&venue)
                     {
-                        self.evidence.push(CreateResponseEvidence {
-                            client: None,
-                            venue: Some(venue),
-                        });
+                        self.evidence.venues.push(venue);
                     }
                 }
                 "fill_count" | "remaining_count" | "average_fill_price" | "average_fee_paid" => {
-                    *self.affirmative_amount |= is_positive_create_amount(value.get());
+                    self.evidence.affirmative_amount |= is_positive_create_amount(value.get());
                 }
                 _ => (),
             }

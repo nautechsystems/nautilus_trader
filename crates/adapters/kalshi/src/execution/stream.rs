@@ -17,10 +17,9 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     future::Future,
     sync::{
-        Arc, Mutex, PoisonError, Weak,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    task::{Context as TaskContext, Wake, Waker},
     time::Duration,
 };
 
@@ -29,7 +28,7 @@ use nautilus_common::{
     live::{dst::time, sender::EventSender},
     messages::DataEvent,
 };
-use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
+use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::ExecutionEventEmitter;
 use nautilus_model::{
     enums::OrderSide,
@@ -47,7 +46,7 @@ use super::{
     collect_recovery_snapshot,
     context::{
         IncompleteFillCoverage, OrderPlan, PrivateState, RecoveryContextError, RecoveryNotices,
-        RecoveryRegistration, Settlement,
+        RecoverySources, Settlement,
     },
     load_definition, reports,
     snapshot::RecoverySource,
@@ -137,20 +136,6 @@ impl Drop for PrivateReceiverGuard {
     }
 }
 
-struct RetireRecovery {
-    state: Weak<Mutex<PrivateState>>,
-    token: CancellationToken,
-}
-
-impl Wake for RetireRecovery {
-    fn wake(self: Arc<Self>) {
-        if let Some(state) = self.state.upgrade() {
-            let state = state.lock().unwrap_or_else(PoisonError::into_inner);
-            PrivateState::retire_recovery(state, &self.token);
-        }
-    }
-}
-
 impl PrivateStream {
     pub(super) fn run(
         self,
@@ -160,13 +145,8 @@ impl PrivateStream {
         startup: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
     ) -> impl Future<Output = ()> + Send + 'static {
         let ownership = self.own_receiver(receiver);
-        let registration = if ownership.is_ok() {
-            self.arm_recovery(&cancellation)
-        } else {
-            Ok(())
-        };
         async move {
-            match ownership.and_then(|owner| registration.map(|()| owner)) {
+            match ownership {
                 Ok(owner) => self.run_owned(owner, requests, cancellation, startup).await,
                 Err(e) => {
                     let _ = startup.send(Err(e));
@@ -195,41 +175,6 @@ impl PrivateStream {
             return_to: Some(return_to),
             ready: Arc::clone(&self.ready),
         })
-    }
-
-    fn arm_recovery(&self, token: &CancellationToken) -> anyhow::Result<()> {
-        let waker = Waker::from(Arc::new(RetireRecovery {
-            state: Arc::downgrade(&self.state),
-            token: token.clone(),
-        }));
-        let mut waiter = Box::pin(token.clone().cancelled_owned());
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| anyhow::anyhow!("private state lock is poisoned"))?;
-        anyhow::ensure!(
-            state.recovery_registration.is_none(),
-            "private recovery generation is still registered"
-        );
-
-        // The pinned Tokio cancellation implementation releases its locks before synchronously
-        // waking this waiter. Retirement can then wait for an admitted operation to install its effects.
-        anyhow::ensure!(
-            waiter
-                .as_mut()
-                .poll(&mut TaskContext::from_waker(&waker))
-                .is_pending()
-                && !token.is_cancelled(),
-            "private recovery generation was canceled before startup"
-        );
-        state.recovery_registration = Some(RecoveryRegistration {
-            token: token.clone(),
-            ready: Arc::clone(&self.ready),
-            owner_invalidated: false,
-            _waiter: waiter,
-            retirement_session: UUID4::new().to_string(),
-        });
-        Ok(())
     }
 
     async fn run_owned(
@@ -549,57 +494,59 @@ impl PrivateStream {
         }
 
         state.external_leaves = external_leaves;
-        if !crosses.is_empty() {
-            let barrier = Arc::clone(&state.barrier);
-            let mut barrier = barrier.lock().expect("settlement barrier lock");
-            let account = self.emitter.account_id();
+        let has_crosses = !crosses.is_empty();
+        let mut committed = false;
+        let routing = (|| {
+            if has_crosses {
+                let barrier = Arc::clone(&state.barrier);
+                let mut barrier = barrier.lock().expect("settlement barrier lock");
+                let mut staged = Vec::with_capacity(crosses.len());
+                for candidate in crosses {
+                    if !state.cross_is_current(
+                        candidate,
+                        reject_through,
+                        self.emitter.account_id(),
+                        &barrier,
+                    ) {
+                        return Ok(RecoveryOutcome::Incomplete(anyhow::anyhow!(
+                            "post-only cross recovery evidence changed"
+                        )));
+                    }
+                    let rejection = state.stage_rejection(
+                        candidate.client,
+                        POST_ONLY_CROSS_REASON,
+                        true,
+                        &self.emitter,
+                    )?;
+                    staged.push((candidate, rejection));
+                }
 
-            if !crosses.iter().all(|&candidate| {
-                state.cross_is_current(candidate, reject_through, account, &barrier)
-            }) {
-                return Ok(RecoveryOutcome::Incomplete(anyhow::anyhow!(
-                    "post-only cross recovery evidence changed"
-                )));
+                for (candidate, rejection) in staged {
+                    if let Some(outcome) =
+                        self.check_publication(&state, token, receiver, epoch, true)?
+                    {
+                        return Ok(outcome);
+                    }
+                    let order =
+                        state.route_rejection(candidate.client, rejection, &self.emitter)?;
+                    barrier.receipt(order);
+                    state.clear_cross_notice(candidate.venue);
+                    committed = true;
+                }
             }
 
-            for candidate in crosses {
-                if !state.cross_is_current(candidate, reject_through, account, &barrier) {
-                    return Ok(RecoveryOutcome::Incomplete(anyhow::anyhow!(
-                        "post-only cross recovery evidence changed"
-                    )));
-                }
-                let staged = state.stage_rejection(
-                    candidate.client,
-                    POST_ONLY_CROSS_REASON,
-                    true,
-                    &self.emitter,
-                )?;
+            Ok(self
+                .check_publication(&state, token, receiver, epoch, has_crosses)?
+                .unwrap_or(RecoveryOutcome::Complete))
+        })();
 
-                if !self.cross_routing_boundary(receiver, epoch) {
-                    anyhow::ensure!(
-                        self.ws_client.connection_epoch() == Some(epoch) && !receiver.is_closed(),
-                        "private connection changed before post-only cross routing"
-                    );
-                    return Ok(RecoveryOutcome::Incomplete(anyhow::anyhow!(
-                        "private execution input changed before post-only cross routing"
-                    )));
-                }
-
-                if !state.generation_allows_recovery(token) {
-                    return Ok(RecoveryOutcome::Incomplete(anyhow::anyhow!(
-                        "private recovery generation retired"
-                    )));
-                }
-                let order = state.route_rejection(candidate.client, staged, &self.emitter)?;
-                barrier.receipt(order);
-                state.clear_cross_notice(candidate.venue);
+        if !matches!(routing, Ok(RecoveryOutcome::Complete)) {
+            // A successful order send commits its release even if the pass loses authority
+            if committed {
+                let balance = state.publish_balance(&self.emitter, ts_event);
+                return routing.and_then(|outcome| balance.map(|()| outcome));
             }
-        }
-
-        if !state.generation_allows_recovery(token) {
-            return Ok(RecoveryOutcome::Incomplete(anyhow::anyhow!(
-                "private recovery generation retired"
-            )));
+            return routing;
         }
 
         if let Err(e) = coverage {
@@ -607,7 +554,7 @@ impl PrivateStream {
             return Ok(RecoveryOutcome::Incomplete(e));
         }
 
-        if mapped {
+        if mapped && !has_crosses {
             state.advance_recovery(started_at);
         }
 
@@ -623,6 +570,10 @@ impl PrivateStream {
             return Err(e);
         }
 
+        if has_crosses {
+            state.advance_recovery(started_at);
+        }
+
         if let Err(e) = &amendments {
             log::debug!("Kalshi command admission remains blocked: {e}");
         }
@@ -634,6 +585,28 @@ impl PrivateStream {
             let _ = startup.send(Ok(()));
         }
         Ok(RecoveryOutcome::Complete)
+    }
+
+    fn check_publication(
+        &self,
+        state: &PrivateState,
+        token: &CancellationToken,
+        receiver: &PrivateReceiver,
+        epoch: (u64, u64),
+        check_cross_input: bool,
+    ) -> anyhow::Result<Option<RecoveryOutcome>> {
+        if check_cross_input && !self.cross_routing_boundary(receiver, epoch) {
+            anyhow::ensure!(
+                self.ws_client.connection_epoch() == Some(epoch) && !receiver.is_closed(),
+                "private connection changed before post-only cross publication"
+            );
+            return Ok(Some(RecoveryOutcome::Incomplete(anyhow::anyhow!(
+                "private execution input changed before post-only cross publication"
+            ))));
+        }
+        Ok((!state.generation_allows_recovery(token)).then(|| {
+            RecoveryOutcome::Incomplete(anyhow::anyhow!("private recovery generation retired"))
+        }))
     }
 
     fn cross_routing_boundary(&self, receiver: &PrivateReceiver, epoch: (u64, u64)) -> bool {
@@ -864,6 +837,17 @@ impl PrivateStream {
         state.invalidate_coverage();
     }
 
+    fn observe_source(&self, sources: &Mutex<RecoverySources>, source: RecoverySource<'_>) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("private state lock is not poisoned");
+        if state.has_single_creates() {
+            let mut sources = sources.lock().expect("recovery source lock");
+            state.observe_recovery_source(&mut sources, source);
+        }
+    }
+
     async fn collect(
         &self,
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
@@ -872,14 +856,7 @@ impl PrivateStream {
     ) -> anyhow::Result<CollectedRecovery> {
         let http = self.http.clone();
         let sources = Arc::clone(&notices.sources);
-        let observe = |source: RecoverySource<'_>| {
-            let mut state = self
-                .state
-                .lock()
-                .expect("private state lock is not poisoned");
-            let mut sources = sources.lock().expect("recovery source lock");
-            state.observe_recovery_source(&mut sources, source);
-        };
+        let observe = |source: RecoverySource<'_>| self.observe_source(&sources, source);
         let collection = async {
             let before = http.get_account_balance(query).await?;
             let started_at = get_atomic_clock_realtime().get_time_ns();
@@ -1595,7 +1572,12 @@ mod tests {
 
     #[cfg(not(all(feature = "simulation", madsim)))]
     mod cross_recovery {
-        use std::{cell::RefCell, rc::Rc, sync::atomic::AtomicUsize, task::Poll};
+        use std::{
+            cell::RefCell,
+            rc::Rc,
+            sync::atomic::AtomicUsize,
+            task::{Context as TaskContext, Poll, Wake, Waker},
+        };
 
         use futures_util::{SinkExt, StreamExt};
         use nautilus_common::{
@@ -1603,10 +1585,7 @@ mod tests {
             messages::{ExecutionEvent, ExecutionReport, execution::QueryOrder},
         };
         use nautilus_live::{
-            ExecutionClientCore,
-            runner::AsyncRunner,
-            task::{TaskGroup, TaskGroupGuard},
-            testing::ExecutionHarness,
+            ExecutionClientCore, runner::AsyncRunner, task::TaskGroup, testing::ExecutionHarness,
         };
         use nautilus_model::{
             enums::{LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType},
@@ -1624,10 +1603,7 @@ mod tests {
             common::consts::{KALSHI_CLIENT_ID, KALSHI_VENUE},
             execution::{
                 KalshiExecutionClient,
-                context::{
-                    RecoverySources,
-                    tests::{cross_submission, cross_wire, empty_cross_snapshot},
-                },
+                context::tests::{cross_submission, cross_wire, empty_cross_snapshot},
                 submit::Submission,
             },
             websocket::messages::{KalshiChannel, KalshiSubscription},
@@ -1917,7 +1893,20 @@ mod tests {
                 if let Some(venue) = accounted_fill {
                     restore_accounted_fill(&fixture, venue);
                 }
-                Box::pin(fixture.admit(first)).await;
+
+                if count == 0 {
+                    let id = first.order.client_order_id();
+                    drop(first);
+                    let ExecutionEvent::Order(OrderEventAny::Denied(denied)) =
+                        fixture.output.try_recv().unwrap()
+                    else {
+                        panic!("expected seed order denial");
+                    };
+                    assert_eq!(denied.client_order_id, id);
+                    assert!(fixture.output.is_empty());
+                } else {
+                    Box::pin(fixture.admit(first)).await;
+                }
 
                 if count == 2 {
                     let (second, _output, _refresh) =
@@ -2439,7 +2428,7 @@ mod tests {
             let mut fixture = Box::pin(CrossFixture::new(count)).await;
             let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
             let token = CancellationToken::new();
-            fixture.private.arm_recovery(&token).unwrap();
+            activate(&fixture.private, &token);
             let later_notice = matches!(
                 case,
                 "scoping"
@@ -2910,13 +2899,44 @@ mod tests {
             .unwrap();
         }
 
+        #[tokio::test]
+        async fn post_only_cross_shutdown_signal_does_not_wait_for_private_state() {
+            let fixture = Box::pin(CrossFixture::new(1)).await;
+            let mut client = fixture.client();
+            let token = client.session_tasks.cancellation_token();
+            activate(&fixture.private, &token);
+            let (signaled, wait) = std::sync::mpsc::sync_channel(1);
+            let state = fixture.private.state.lock().unwrap();
+            std::thread::scope(|scope| {
+                let group = &client.session_tasks;
+                scope.spawn(move || {
+                    group.begin_shutdown();
+                    signaled.send(()).unwrap();
+                });
+                let result = wait.recv_timeout(Duration::from_secs(5));
+                assert!(!state.generation_allows_recovery(&token));
+                drop(state);
+                result.expect("cancellation did not return while private state was held");
+            });
+            client.stop_session();
+            assert!(
+                fixture
+                    .private
+                    .state
+                    .lock()
+                    .unwrap()
+                    .recovery_registration
+                    .is_none()
+            );
+        }
+
         async fn stop_after_preparation(stop: &str) {
             let mut fixture = Box::pin(CrossFixture::new(1)).await;
             let mut client = fixture.client();
             let token = client.session_tasks.cancellation_token();
             let (_sender, receiver) = tokio::sync::mpsc::unbounded_channel();
             let mut owner = fixture.private.own_receiver(receiver).unwrap();
-            fixture.private.arm_recovery(&token).unwrap();
+            activate(&fixture.private, &token);
             let receiver = owner.receivers.back_mut().unwrap();
             assert!(matches!(
                 fixture
@@ -2945,22 +2965,32 @@ mod tests {
 
             match stop {
                 "interval" => {
-                    let mut state = client.private.lock().unwrap();
-                    state.startup_cash = None;
-                    state.invalidate();
+                    client
+                        .private
+                        .lock()
+                        .unwrap()
+                        .retire_recovery(Some(&token), &client.ready);
                     assert!(!token.is_cancelled());
                 }
                 "rollback" => {
-                    let ready = Arc::clone(&client.ready);
-                    drop(TaskGroupGuard::new(
-                        &[&client.session_tasks, &client.command_tasks],
-                        move || ready.store(false, Ordering::Release),
-                    ));
+                    drop(client.recovery_guard(token.clone()));
                     assert!(token.is_cancelled());
                 }
                 "group_drop" => {
                     drop(std::mem::take(&mut client.session_tasks));
                     assert!(token.is_cancelled());
+                    assert!(
+                        !client
+                            .private
+                            .lock()
+                            .unwrap()
+                            .generation_allows_recovery(&token)
+                    );
+                    client
+                        .private
+                        .lock()
+                        .unwrap()
+                        .retire_recovery(Some(&token), &client.ready);
                 }
                 "owner_drop" => {
                     drop(client);
@@ -3000,9 +3030,6 @@ mod tests {
             entered: std::sync::mpsc::SyncSender<()>,
             release: AtomicBool,
             timed_out: AtomicBool,
-            original_count: AtomicUsize,
-            private: Weak<Mutex<PrivateState>>,
-            token: CancellationToken,
         }
 
         impl Wake for HeldSend {
@@ -3011,11 +3038,7 @@ mod tests {
                 let deadline = std::time::Instant::now() + Duration::from_secs(5);
 
                 loop {
-                    if self.release.load(Ordering::Acquire)
-                        || self.token.is_cancelled()
-                            && self.private.strong_count()
-                                > self.original_count.load(Ordering::Acquire)
-                    {
+                    if self.release.load(Ordering::Acquire) {
                         break;
                     }
 
@@ -3030,16 +3053,12 @@ mod tests {
 
         fn hold_next_send(
             fixture: &mut CrossFixture,
-            token: &CancellationToken,
         ) -> (Arc<HeldSend>, std::sync::mpsc::Receiver<()>) {
             let (entered, waiting) = std::sync::mpsc::sync_channel(1);
             let hold = Arc::new(HeldSend {
                 entered,
                 release: AtomicBool::new(false),
                 timed_out: AtomicBool::new(false),
-                original_count: AtomicUsize::new(usize::MAX),
-                private: Arc::downgrade(&fixture.private.state),
-                token: token.clone(),
             });
             let waker = Waker::from(Arc::clone(&hold));
             assert!(matches!(
@@ -3053,10 +3072,10 @@ mod tests {
 
         async fn cancel_during_route(count: usize) {
             let mut fixture = Box::pin(CrossFixture::new(count.max(1))).await;
-            let client = fixture.client();
+            let mut client = fixture.client();
             let token = client.session_tasks.cancellation_token();
             let (_sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-            fixture.private.arm_recovery(&token).unwrap();
+            activate(&fixture.private, &token);
             if count > 0 {
                 fixture.notice();
             }
@@ -3066,7 +3085,7 @@ mod tests {
                 .await
                 .unwrap();
             let start = fixture.private.state.lock().unwrap().start;
-            let (hold, entered) = hold_next_send(&mut fixture, &token);
+            let (hold, entered) = hold_next_send(&mut fixture);
             let (startup, mut started) = tokio::sync::oneshot::channel();
             let mut startup = Some(startup);
             let (result, shutdown_hold, shutdown_receipt) = std::thread::scope(|scope| {
@@ -3081,10 +3100,16 @@ mod tests {
                     fixture.private.state.try_lock(),
                     Err(std::sync::TryLockError::WouldBlock)
                 ));
-                hold.original_count
-                    .store(hold.private.strong_count(), Ordering::Release);
-
-                client.session_tasks.begin_shutdown();
+                // A worker can observe cancellation even while the owner waits for this send
+                scope.spawn(|| {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    while !token.is_cancelled() && std::time::Instant::now() < deadline {
+                        std::thread::yield_now();
+                    }
+                    hold.release.store(true, Ordering::Release);
+                    assert!(token.is_cancelled());
+                });
+                client.stop_session();
 
                 let observation = fixture.private.state.try_lock().ok().map(|state| {
                     let hold = state.ledger.client_reservation(fixture.id());
@@ -3095,7 +3120,6 @@ mod tests {
                         .cross_conflicts(fixture.id(), fixture.venue());
                     (hold, receipt)
                 });
-                hold.release.store(true, Ordering::Release);
                 let result = worker.join().unwrap();
                 assert!(!hold.timed_out.load(Ordering::Acquire));
                 let (reservation, receipt) = observation
@@ -3112,7 +3136,7 @@ mod tests {
                 assert!(startup.is_none());
                 started.try_recv().unwrap().unwrap();
             } else {
-                assert_eq!(fixture.drain(1, 0), 0);
+                assert_eq!(fixture.drain(1, 0), 1);
                 assert!(matches!(
                     started.try_recv(),
                     Err(tokio::sync::oneshot::error::TryRecvError::Empty)
@@ -3128,13 +3152,221 @@ mod tests {
             assert_eq!(fixture.private.state.lock().unwrap().epoch, None);
         }
 
+        #[rstest]
+        #[case::between_orders(2, false)]
+        #[case::after_last_order(1, false)]
+        #[case::account_channel_closed(1, true)]
+        #[tokio::test]
+        async fn post_only_cross_interrupted_publication(
+            #[case] count: usize,
+            #[case] close_output: bool,
+        ) {
+            let mut fixture = Box::pin(CrossFixture::new(count)).await;
+            let token = CancellationToken::new();
+            activate(&fixture.private, &token);
+            fixture.notice();
+            let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+            let prepared = fixture
+                .private
+                .prepare_recovery(&mut receiver)
+                .await
+                .unwrap();
+            let start = fixture.private.state.lock().unwrap().start;
+            let (hold, entered) = hold_next_send(&mut fixture);
+            let result = std::thread::scope(|scope| {
+                let private = &fixture.private;
+                let worker = scope
+                    .spawn(|| private.complete_recovery(prepared, &receiver, &token, &mut None));
+                entered.recv_timeout(Duration::from_secs(5)).unwrap();
+
+                if close_output {
+                    fixture.output.close();
+                } else {
+                    let message = fixture.wire[count - 1].clone();
+                    sender.send(private_message(message)).unwrap();
+                }
+                hold.release.store(true, Ordering::Release);
+                worker.join().unwrap()
+            });
+            assert!(!hold.timed_out.load(Ordering::Acquire));
+
+            if close_output {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("Failed to send account state")
+                );
+            } else {
+                assert!(matches!(result.unwrap(), RecoveryOutcome::Incomplete(_)));
+            }
+            assert_eq!(fixture.drain(1, 0), usize::from(!close_output));
+            fixture.held(if count == 2 { &[false, true] } else { &[false] });
+            {
+                let state = fixture.private.state.lock().unwrap();
+                assert_eq!(state.start, start);
+                assert_eq!(state.epoch, None);
+            }
+            assert!(!fixture.private.ready.load(Ordering::Acquire));
+
+            if close_output {
+                let (output, recovered_events) = tokio::sync::mpsc::unbounded_channel();
+                fixture.private.emitter.set_sender(output);
+                fixture.output = recovered_events;
+            } else {
+                let KalshiWsEvent::Message { message, .. } = receiver.try_recv().unwrap() else {
+                    panic!("queued private input was lost");
+                };
+                fixture.private.notice(&message, None).unwrap();
+            }
+            assert!(matches!(
+                fixture
+                    .private
+                    .recover(&mut receiver, &token, &mut None)
+                    .await
+                    .unwrap(),
+                RecoveryOutcome::Complete
+            ));
+            assert_eq!(fixture.drain(count - 1, 1), 1);
+        }
+
+        #[rstest]
+        #[case::small_history(1)]
+        #[case::large_history(2_000)]
+        #[tokio::test]
+        async fn post_only_cross_empty_observer_skips_scratch(#[case] history: usize) {
+            let mut fixture = Box::pin(CrossFixture::new(1)).await;
+            let row = serde_json::from_value(fixture.row("canceled")).unwrap();
+            let fill = serde_json::from_value(fixture.fill(fixture.venue())).unwrap();
+            fixture.notice();
+            let sources = Mutex::new(RecoverySources::default());
+            fixture
+                .private
+                .observe_source(&sources, RecoverySource::Order(&row));
+            {
+                let mut state = fixture.private.state.lock().unwrap();
+                let account = fixture.private.emitter.account_id();
+                let snapshot = empty_cross_snapshot();
+                assert!(
+                    state
+                        .cross_candidates(
+                            u64::MAX,
+                            account,
+                            &sources.lock().unwrap(),
+                            &snapshot,
+                            &[]
+                        )
+                        .is_empty()
+                );
+                assert_eq!(
+                    state
+                        .cross_candidates(
+                            u64::MAX,
+                            account,
+                            &RecoverySources::default(),
+                            &snapshot,
+                            &[]
+                        )
+                        .len(),
+                    1
+                );
+
+                state.resolve_single_create(&fixture.submitted[0], true);
+
+                for index in 0..history {
+                    let mut order = OrderTestBuilder::new(OrderType::Limit)
+                        .instrument_id(fixture.submitted[0].instrument_id())
+                        .client_order_id(ClientOrderId::new(format!("closed-{index}")))
+                        .quantity(Quantity::from("1.25"))
+                        .price(Price::from("0.60"))
+                        .build();
+                    state
+                        .deny_submission(&mut order, "fixture", &fixture.private.emitter)
+                        .unwrap();
+                    assert!(order.is_closed());
+                }
+                assert!(!state.has_single_creates());
+            }
+
+            let sources = Mutex::new(RecoverySources::default());
+            let scratch = sources.lock().unwrap();
+            let (finished, completion) = std::sync::mpsc::sync_channel(1);
+            let private = &fixture.private;
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    private.observe_source(&sources, RecoverySource::Order(&row));
+                    private.observe_source(&sources, RecoverySource::Fill(&fill));
+                    finished.send(()).unwrap();
+                });
+                let result = completion.recv_timeout(Duration::from_secs(5));
+                drop(scratch);
+                result.expect("the empty observer attempted to lock pass evidence");
+            });
+
+            while fixture.output.try_recv().is_ok() {}
+        }
+
+        #[rstest]
+        #[case::matching(true)]
+        #[case::unrelated(false)]
+        #[tokio::test]
+        async fn post_only_cross_observes_admission_during_read(#[case] matching: bool) {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                let mut fixture = Box::pin(CrossFixture::new(0)).await;
+                let private = fixture.stream_clone();
+                let token = CancellationToken::new();
+                activate(&private, &token);
+                let (_sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+                let (entered, release) = fixture.gate("/historical/cutoff");
+                let mut prepare = Box::pin(private.prepare_recovery(&mut receiver));
+                tokio::select! {
+                    biased;
+                    () = entered.notified() => (),
+                    result = &mut prepare => panic!("recovery skipped the read gate: {:?}", result.err()),
+                }
+                assert!(!private.state.lock().unwrap().has_single_creates());
+                let (submission, _, _) = cross_submission("admitted-during-read", false, false, true);
+                {
+                    let mut admit = Box::pin(fixture.admit(submission));
+                    assert!(futures_util::poll!(&mut admit).is_pending());
+                    assert!(private.state.lock().unwrap().has_single_creates());
+
+                    // The serial fixture server must finish the cutoff request before serving the POST
+                    release.add_permits(1);
+                    admit.await;
+                }
+                {
+                    let mut replies = fixture.replies.lock().unwrap();
+                    let mut row = fixture.row("resting");
+                    row["client_order_id"] = "".into();
+                    if !matching {
+                        row["order_id"] = "unrelated-recovery-source".into();
+                    }
+                    replies.order = Some(row);
+                    replies.fail_positions = true;
+                    replies.gate = None;
+                }
+                assert!(prepare.await.err().unwrap().to_string().contains("403"));
+                {
+                    let mut replies = fixture.replies.lock().unwrap();
+                    replies.order = None;
+                    replies.fail_positions = false;
+                }
+                fixture.notice();
+                let result = private.recover(&mut receiver, &token, &mut None).await.unwrap();
+                assert_eq!(matches!(result, RecoveryOutcome::Complete), !matching);
+                fixture.drain(usize::from(!matching), usize::from(!matching));
+                fixture.held(&[matching]);
+            }).await.unwrap();
+        }
+
         async fn send_failure(
             fixture: &mut CrossFixture,
             prepared: PreparedRecovery,
             receiver: &mut PrivateReceiver,
             token: &CancellationToken,
         ) {
-            let (hold, entered) = hold_next_send(fixture, token);
+            let (hold, entered) = hold_next_send(fixture);
             let result = std::thread::scope(|scope| {
                 let private = &fixture.private;
                 let receiver = &*receiver;
@@ -3177,7 +3409,7 @@ mod tests {
             let token = client.session_tasks.cancellation_token();
             let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
             let mut owner = fixture.private.own_receiver(receiver).unwrap();
-            fixture.private.arm_recovery(&token).unwrap();
+            activate(&fixture.private, &token);
             fixture.notice();
             let receiver = owner.receivers.back_mut().unwrap();
             let prepared = fixture.private.prepare_recovery(receiver).await.unwrap();
@@ -3234,7 +3466,16 @@ mod tests {
             fixture.reconnect_transport().await;
             let (_sender, receiver) = tokio::sync::mpsc::unbounded_channel();
             let mut owner = fixture.private.own_receiver(receiver).unwrap();
-            fixture.private.arm_recovery(&replacement).unwrap();
+            activate(&fixture.private, &replacement);
+            client.recovery_guard(replacement.clone()).disarm();
+            let sibling = client.session_tasks.cancellation_token();
+            {
+                let mut state = fixture.private.state.lock().unwrap();
+                state.retire_recovery(Some(&token), &fixture.private.ready);
+                assert!(state.generation_allows_recovery(&replacement));
+                assert!(!state.generation_allows_recovery(&sibling));
+                assert!(!state.generation_allows_recovery(&token));
+            }
             let before = fixture.private.state.lock().unwrap().session.clone();
             fixture.assert_retained_crosses(&[0]);
             assert_eq!(owner.receivers.len(), 2);
@@ -3289,7 +3530,7 @@ mod tests {
             let mut fixture = Box::pin(CrossFixture::new(1)).await;
             let mut client = fixture.client();
             let token = client.session_tasks.cancellation_token();
-            fixture.private.arm_recovery(&token).unwrap();
+            activate(&fixture.private, &token);
             let (refresh, mut requests) = tokio::sync::mpsc::unbounded_channel();
             client.refresh = Some(refresh);
             client.restore_cache().unwrap();
@@ -3485,6 +3726,7 @@ mod tests {
             let token = group.cancellation_token();
             let (requests, pending) = tokio::sync::mpsc::unbounded_channel();
             let (startup, started) = tokio::sync::oneshot::channel();
+            activate(&fixture.private, &token);
             let mut retiring = Box::pin(fixture.stream_clone().run(
                 receiver,
                 pending,
@@ -3550,6 +3792,12 @@ mod tests {
                 }
             }
             assert!(token.is_cancelled());
+            fixture
+                .private
+                .state
+                .lock()
+                .unwrap()
+                .retire_recovery(Some(&token), &fixture.private.ready);
 
             if let Some(release) = read {
                 fixture.replies.lock().unwrap().gate = None;
@@ -3803,6 +4051,15 @@ mod tests {
         );
     }
 
+    fn activate(private: &PrivateStream, token: &CancellationToken) {
+        private
+            .state
+            .lock()
+            .unwrap()
+            .activate_recovery(token.clone(), None)
+            .unwrap();
+    }
+
     async fn recover_fixture(
         private: &PrivateStream,
         receiver: &mut PrivateReceiver,
@@ -3818,7 +4075,7 @@ mod tests {
             Some(token) => token,
             None => {
                 let token = CancellationToken::new();
-                private.arm_recovery(&token).unwrap();
+                activate(private, &token);
                 token
             }
         };
@@ -4931,7 +5188,7 @@ mod tests {
             assert!(!state.reports_admitted);
             assert_eq!(received.commission.as_decimal(), Decimal::new(2, 6));
             assert_fill_mismatch_errors(&trade_id, 1);
-            state.invalidate();
+            state.invalidate_coverage();
         }
 
         if field == "stale" {

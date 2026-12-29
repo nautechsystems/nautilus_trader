@@ -610,17 +610,12 @@ impl KalshiHttpClient {
         decode_response(self.send_create_order(request, Operation::Write).await?)
     }
 
-    pub(crate) async fn submit_order<T>(
+    pub(crate) async fn submit_order(
         &self,
         request: &CreateOrderRequest,
-        extract_evidence: impl FnOnce(&[u8]) -> T,
-    ) -> Result<(CreateOrderResponse, T), KalshiHttpError> {
-        let response = self
-            .send_create_order(request, Operation::SubmitOrder)
-            .await?;
-        let body = response.body.clone();
-        let acknowledgment = decode_response(response)?;
-        Ok((acknowledgment, extract_evidence(&body)))
+    ) -> Result<HttpResponse, KalshiHttpError> {
+        self.send_create_order(request, Operation::SubmitOrder)
+            .await
     }
 
     async fn send_create_order(

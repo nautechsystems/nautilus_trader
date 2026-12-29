@@ -16,9 +16,8 @@
 use std::{
     cmp::Ordering,
     collections::{HashMap, HashSet},
-    pin::Pin,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering as AtomicOrdering},
     },
 };
@@ -45,7 +44,7 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;
-use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
+use tokio_util::sync::CancellationToken;
 
 use super::{
     KalshiExecutionSnapshot,
@@ -88,6 +87,7 @@ pub struct PrivateState {
     pub(super) mutations: HashMap<ClientOrderId, PendingMutation>,
     pub(super) mutations_dispatched: HashSet<UUID4>,
     bindings: HashMap<VenueOrderId, ClientOrderId>,
+    single_creates: HashMap<ClientOrderId, SingleCreateEvidence>,
     fills: FifoCache<TradeId, 100_000>,
     logged_fill_mismatches: Option<FifoCache<TradeId, 1_000>>,
     pub(super) positions: HashMap<InstrumentId, Decimal>,
@@ -108,9 +108,6 @@ pub struct PrivateState {
 #[derive(Debug)]
 pub(super) struct RecoveryRegistration {
     pub(super) token: CancellationToken,
-    pub(super) ready: Arc<AtomicBool>,
-    pub(super) owner_invalidated: bool,
-    pub(super) _waiter: Pin<Box<WaitForCancellationFutureOwned>>,
     pub(super) retirement_session: String,
 }
 
@@ -118,14 +115,8 @@ pub(super) struct RecoveryRegistration {
 struct SingleCreateEvidence {
     self_trade_prevention_type: SelfTradePrevention,
     expiration_time: Option<i64>,
-    outcome: Option<UnboundCreateEvidence>,
+    ambiguous: bool,
     observed_venue_ids: HashSet<Arc<str>>,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum UnboundCreateEvidence {
-    Ambiguous,
-    Reported,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +131,10 @@ const EXECUTION_AMOUNTS: [&str; 4] = [
     "maker_fees_dollars",
     "taker_fees_dollars",
 ];
+
+fn existing_client_id(raw: &str) -> Option<ClientOrderId> {
+    ustr::Ustr::from_existing(raw).and_then(|id| ClientOrderId::new_checked(id.as_str()).ok())
+}
 
 fn same_unbound_submission(prior: &OrderAny, next: &OrderAny) -> bool {
     next.status() == OrderStatus::Submitted
@@ -248,6 +243,7 @@ impl PrivateState {
             mutations: HashMap::new(),
             mutations_dispatched: HashSet::new(),
             bindings: HashMap::new(),
+            single_creates: HashMap::new(),
             fills: FifoCache::new(),
             logged_fill_mismatches: None,
             positions: HashMap::new(),
@@ -290,13 +286,6 @@ impl PrivateState {
         &mut self,
         positions: impl IntoIterator<Item = (InstrumentId, Decimal, UnixNanos)>,
     ) -> anyhow::Result<()> {
-        if let Some(registration) = &mut self.recovery_registration
-            && registration.owner_invalidated
-            && !registration.token.is_cancelled()
-        {
-            registration.owner_invalidated = false;
-        }
-
         if self.positions_initialized {
             return Ok(());
         }
@@ -379,19 +368,16 @@ impl PrivateState {
             self.start = self.start.min(order.ts_init());
         }
 
+        if prior.is_none_or(|prior| !same_unbound_submission(&prior.order, &order)) {
+            self.single_creates.remove(&id);
+        }
         self.invalidate_coverage();
-        let single_create = self.orders.remove(&id).and_then(|prior| {
-            (same_unbound_submission(&prior.order, &order))
-                .then_some(prior.single_create)
-                .flatten()
-        });
         let venue_id = order.venue_order_id();
 
         let context = PrivateOrder {
             order,
             accounted,
             source_ts,
-            single_create,
         };
 
         if let Some(venue_id) = venue_id {
@@ -457,7 +443,6 @@ impl PrivateState {
                 source_ts: next.ts_last(),
                 order: next.clone(),
                 accounted: HashSet::new(),
-                single_create: None,
             },
         );
 
@@ -585,6 +570,7 @@ impl PrivateState {
 
         let event = OrderEventAny::Denied(denied);
         order.apply(event.clone())?;
+        self.single_creates.remove(&id);
 
         self.orders.insert(
             id,
@@ -592,7 +578,6 @@ impl PrivateState {
                 source_ts: order.ts_last(),
                 order: order.clone(),
                 accounted: HashSet::new(),
-                single_create: None,
             },
         );
 
@@ -654,7 +639,7 @@ impl PrivateState {
             next.apply(event.clone())?;
             emitter.try_send_order_event(event)?;
             context.order = next;
-            context.single_create = None;
+            self.single_creates.remove(&id);
             self.bindings.insert(venue_id, id);
         }
 
@@ -781,7 +766,7 @@ impl PrivateState {
             .context("Kalshi submission context missing")?;
         emitter.try_send_order_event(event)?;
         context.order = next;
-        context.single_create = None;
+        self.single_creates.remove(&id);
         self.ledger.release(id);
         Ok(&context.order)
     }
@@ -828,45 +813,58 @@ impl PrivateState {
         emitter.try_send_account_state(account)
     }
 
-    pub(super) fn invalidate(&mut self) {
-        if let Some(registration) = &mut self.recovery_registration {
-            registration.owner_invalidated = true;
-            registration.ready.store(false, AtomicOrdering::Release);
-        }
-        self.invalidate_coverage();
+    pub(super) fn activate_recovery(
+        &mut self,
+        token: CancellationToken,
+        cash: Option<StartupCash>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.recovery_registration.is_none(),
+            "private recovery generation is still registered"
+        );
+        anyhow::ensure!(
+            !token.is_cancelled(),
+            "private recovery generation was canceled before startup"
+        );
+        self.recovery_registration = Some(RecoveryRegistration {
+            token,
+            retirement_session: UUID4::new().to_string(),
+        });
+        self.startup_cash = cash;
+        Ok(())
     }
 
     pub(super) fn generation_allows_recovery(&self, token: &CancellationToken) -> bool {
-        self.recovery_registration
-            .as_ref()
-            .is_some_and(|registration| {
-                registration.token == *token
-                    && !registration.owner_invalidated
-                    && !token.is_cancelled()
-            })
+        !token.is_cancelled()
+            && self
+                .recovery_registration
+                .as_ref()
+                .is_some_and(|active| active.token == *token)
     }
 
-    pub(super) fn retire_recovery(mut state: MutexGuard<'_, Self>, token: &CancellationToken) {
-        if state
-            .recovery_registration
-            .as_ref()
-            .is_none_or(|registration| registration.token != *token)
-        {
+    pub(super) fn retire_recovery(
+        &mut self,
+        token: Option<&CancellationToken>,
+        ready: &AtomicBool,
+    ) {
+        if token.is_some_and(|token| {
+            self.recovery_registration
+                .as_ref()
+                .is_none_or(|active| active.token != *token)
+        }) {
             return;
         }
 
-        if let Some(mut registration) = state.recovery_registration.take() {
-            registration.ready.store(false, AtomicOrdering::Release);
-            state.startup_cash = None;
-            state.epoch = None;
-            state.session = std::mem::take(&mut registration.retirement_session);
-            state
-                .barrier
+        ready.store(false, AtomicOrdering::Release);
+        self.startup_cash = None;
+        self.epoch = None;
+
+        if let Some(active) = self.recovery_registration.take() {
+            self.session = active.retirement_session;
+            self.barrier
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .invalidate(&state.session);
-            drop(state);
-            drop(registration);
+                .invalidate(&self.session);
         }
     }
 
@@ -1059,12 +1057,11 @@ impl PrivateState {
         if complete_cross
             && let Some(client) = cross_client
             && self
-                .orders
+                .single_creates
                 .get(&client)
-                .and_then(|order| order.single_create.as_ref())
                 .is_some_and(|evidence| evidence.observed_venue_ids.contains(id.as_str()))
         {
-            self.mark_reported(client);
+            self.single_creates.remove(&client);
         }
         let sequence = self.next_notice();
         let notice = self
@@ -1132,55 +1129,37 @@ impl PrivateState {
             && order.is_post_only()
             && order.order_list_id().is_none()
             && !order.strategy_id().is_external()
-            && let Some(context) = self.orders.get_mut(&order.client_order_id())
         {
-            context.single_create = Some(SingleCreateEvidence {
-                self_trade_prevention_type: request.self_trade_prevention_type,
-                expiration_time: request.expiration_time,
-                outcome: None,
-                observed_venue_ids: HashSet::new(),
-            });
+            self.single_creates.insert(
+                order.client_order_id(),
+                SingleCreateEvidence {
+                    self_trade_prevention_type: request.self_trade_prevention_type,
+                    expiration_time: request.expiration_time,
+                    ambiguous: false,
+                    observed_venue_ids: HashSet::new(),
+                },
+            );
         }
     }
 
-    pub(super) fn record_ambiguous_create(&mut self, order: &OrderAny) {
-        if let Some(context) = self.orders.get_mut(&order.client_order_id())
-            && same_unbound_submission(order, &context.order)
-            && let Some(evidence) = &mut context.single_create
-            && evidence.outcome.is_none()
-        {
-            evidence.outcome = Some(UnboundCreateEvidence::Ambiguous);
-        }
-    }
+    pub(super) fn resolve_single_create(&mut self, order: &OrderAny, disqualified: bool) {
+        let id = order.client_order_id();
 
-    pub(super) fn record_conflicting_create(
-        &mut self,
-        order: &OrderAny,
-        client: Option<&str>,
-        venue: Option<&str>,
-    ) {
         if self
             .orders
-            .get(&order.client_order_id())
+            .get(&id)
             .is_some_and(|context| same_unbound_submission(order, &context.order))
         {
-            self.mark_reported(order.client_order_id());
+            if disqualified {
+                self.single_creates.remove(&id);
+            } else if let Some(evidence) = self.single_creates.get_mut(&id) {
+                evidence.ambiguous = true;
+            }
         }
-
-        // A response can contradict a different unresolved create by either returned ID.
-        self.observe_affirmative_order(client, venue);
     }
 
-    fn mark_reported(&mut self, client: ClientOrderId) {
-        if let Some(evidence) = self
-            .orders
-            .get_mut(&client)
-            .and_then(|context| context.single_create.as_mut())
-            && !matches!(evidence.outcome, Some(UnboundCreateEvidence::Reported))
-        {
-            evidence.outcome = Some(UnboundCreateEvidence::Reported);
-            evidence.observed_venue_ids = HashSet::new();
-        }
+    pub(super) fn has_single_creates(&self) -> bool {
+        !self.single_creates.is_empty()
     }
 
     fn conflicting_notice_identity(&self, client: &str, venue: &str) -> bool {
@@ -1191,47 +1170,42 @@ impl PrivateState {
         })
     }
 
-    fn observe_affirmative_order(&mut self, client: Option<&str>, venue: Option<&str>) {
-        let mut creates = self
-            .orders
-            .iter_mut()
-            .filter_map(|(&id, context)| {
-                let evidence = context.single_create.as_mut()?;
-                (!matches!(evidence.outcome, Some(UnboundCreateEvidence::Reported)))
-                    .then_some((id, evidence))
-            })
-            .peekable();
-
-        if creates.peek().is_none() {
+    pub(super) fn observe_affirmative_order(&mut self, client: Option<&str>, venue: Option<&str>) {
+        if !self.has_single_creates() {
             return;
         }
 
-        let venue = venue.filter(|raw| {
+        if let Some(client) = client.and_then(existing_client_id) {
+            self.single_creates.remove(&client);
+        }
+
+        let Some(raw) = venue.filter(|raw| {
             nautilus_core::correctness::check_valid_string_ascii(raw, "venue_order_id").is_ok()
-        });
-        let notice_client = venue.and_then(|raw| {
-            self.notices_orders
-                .iter()
-                .find(|(id, _)| id.as_str() == raw)
-                .and_then(|(_, notice)| notice.client)
-        });
-        let binding = venue.and_then(|raw| {
-            self.bindings
-                .iter()
-                .find(|(id, _)| id.as_str() == raw)
-                .map(|(_, &client)| client)
-        });
+        }) else {
+            return;
+        };
+
+        if let Some(venue) = ustr::Ustr::from_existing(raw)
+            .and_then(|id| VenueOrderId::new_checked(id.as_str()).ok())
+        {
+            if let Some(client) = self
+                .notices_orders
+                .get(&venue)
+                .and_then(|notice| notice.client)
+            {
+                self.single_creates.remove(&client);
+            }
+
+            if let Some(client) = self.bindings.get(&venue) {
+                self.single_creates.remove(client);
+                return;
+            }
+        }
 
         let mut key = None;
 
-        for (id, evidence) in creates {
-            if client == Some(id.as_str()) || notice_client == Some(id) || binding == Some(id) {
-                evidence.outcome = Some(UnboundCreateEvidence::Reported);
-                evidence.observed_venue_ids = HashSet::new();
-            } else if let Some(raw) = venue
-                && binding.is_none()
-                && !evidence.observed_venue_ids.contains(raw)
-            {
+        for evidence in self.single_creates.values_mut() {
+            if !evidence.observed_venue_ids.contains(raw) {
                 evidence
                     .observed_venue_ids
                     .insert(Arc::clone(key.get_or_insert_with(|| Arc::<str>::from(raw))));
@@ -1260,11 +1234,7 @@ impl PrivateState {
         sources: &mut RecoverySources,
         source: RecoverySource<'_>,
     ) {
-        if !self.orders.values().any(|order| {
-            order.single_create.as_ref().is_some_and(|evidence| {
-                !matches!(evidence.outcome, Some(UnboundCreateEvidence::Reported))
-            })
-        }) {
+        if !self.has_single_creates() {
             return;
         }
 
@@ -1273,11 +1243,9 @@ impl PrivateState {
                 let client =
                     (!order.client_order_id.is_empty()).then_some(order.client_order_id.as_str());
                 let venue = order.order_id.as_str();
-                let linked = client.and_then(|client| {
-                    self.orders.iter().find_map(|(&id, context)| {
-                        (id.as_str() == client && context.single_create.is_some()).then_some(id)
-                    })
-                });
+                let linked = client
+                    .and_then(existing_client_id)
+                    .filter(|id| self.single_creates.contains_key(id));
                 let conflicts = client.is_some_and(|client| {
                     self.conflicting_notice_identity(client, venue)
                         || sources.conflicting_order_identity(client, venue)
@@ -1299,12 +1267,12 @@ impl PrivateState {
 
                 if let Some(client) = linked {
                     sources.clients.insert(client);
-                    if self.orders[&client]
-                        .single_create
-                        .as_ref()
+                    if self
+                        .single_creates
+                        .get(&client)
                         .is_some_and(|evidence| evidence.observed_venue_ids.contains(venue))
                     {
-                        self.mark_reported(client);
+                        self.single_creates.remove(&client);
                     }
                 }
 
@@ -1344,7 +1312,7 @@ impl PrivateState {
     ) -> bool {
         let context = &self.orders[&client];
         let order = &context.order;
-        let Some(evidence) = &context.single_create else {
+        let Some(evidence) = self.single_creates.get(&client) else {
             return false;
         };
         let aliases = ["subaccount", "subaccount_number"];
@@ -1357,27 +1325,36 @@ impl PrivateState {
 
         let expected_expiry = evidence.expiration_time;
         let expiry_matches = match order.time_in_force() {
-            TimeInForce::Gtc => expected_expiry.is_none() && order.expire_time().is_none(),
-            TimeInForce::Gtd => expected_expiry
-                .and_then(|seconds| u64::try_from(seconds).ok())
-                .and_then(|seconds| seconds.checked_mul(1_000_000_000))
-                .map(UnixNanos::from)
-                .is_some_and(|expiry| Some(expiry) == order.expire_time()),
+            TimeInForce::Gtc => {
+                expected_expiry.is_none()
+                    && order.expire_time().is_none()
+                    && ["expiration_time", "expiration_ts_ms"]
+                        .into_iter()
+                        .all(|key| value.get(key).is_none_or(Value::is_null))
+            }
+            TimeInForce::Gtd => expected_expiry.is_some_and(|seconds| {
+                u64::try_from(seconds)
+                    .ok()
+                    .and_then(|seconds| seconds.checked_mul(1_000_000_000))
+                    .map(UnixNanos::from)
+                    .is_some_and(|expiry| Some(expiry) == order.expire_time())
+                    && value.get("expiration_ts_ms").is_none_or(|expiry| {
+                        seconds
+                            .checked_mul(1_000)
+                            .is_some_and(|expected| expiry.as_i64() == Some(expected))
+                    })
+                    && value.get("expiration_time").is_none_or(|expiry| {
+                        expiry
+                            .as_str()
+                            .and_then(|timestamp| timestamp.parse::<jiff::Timestamp>().ok())
+                            .is_some_and(|actual| {
+                                jiff::Timestamp::from_second(seconds)
+                                    .is_ok_and(|expected| expected == actual)
+                            })
+                    })
+            }),
             _ => false,
-        } && value.get("expiration_ts_ms").is_none_or(|expiry| {
-            expected_expiry
-                .and_then(|seconds| seconds.checked_mul(1_000))
-                .is_some_and(|expected| expiry.as_i64() == Some(expected))
-        }) && value.get("expiration_time").is_none_or(|expiry| {
-            expected_expiry
-                .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
-                .is_some_and(|expected| {
-                    expiry
-                        .as_str()
-                        .and_then(|timestamp| timestamp.parse::<jiff::Timestamp>().ok())
-                        == Some(expected)
-                })
-        });
+        };
 
         accounts_match
             && value["exchange_index"].as_u64() == Some(u64::from(scope.exchange_index))
@@ -1452,7 +1429,7 @@ impl PrivateState {
             return false;
         };
         let order = &context.order;
-        let Some(evidence) = &context.single_create else {
+        let Some(evidence) = self.single_creates.get(&client) else {
             return false;
         };
         let Some(notice) = self.notices_orders.get(&venue) else {
@@ -1462,7 +1439,7 @@ impl PrivateState {
             return false;
         };
 
-        matches!(evidence.outcome, Some(UnboundCreateEvidence::Ambiguous))
+        evidence.ambiguous
             && !evidence.observed_venue_ids.contains(venue.as_str())
             && order.status() == OrderStatus::Submitted
             && order.account_id() == Some(account)
@@ -3192,6 +3169,7 @@ impl PrivateState {
         }
 
         self.bindings.insert(plan.venue_id, id);
+        self.single_creates.remove(&id);
         let accounted = self
             .orders
             .get(&id)
@@ -3206,7 +3184,6 @@ impl PrivateState {
                 order: plan.original.clone(),
                 accounted,
                 source_ts,
-                single_create: None,
             },
         );
 
@@ -3729,7 +3706,6 @@ pub(super) struct PrivateOrder {
     pub(super) order: OrderAny,
     accounted: HashSet<TradeId>,
     source_ts: UnixNanos,
-    single_create: Option<SingleCreateEvidence>,
 }
 
 /// Planned order events for one venue order, before they are emitted.
@@ -4229,7 +4205,7 @@ pub(super) mod tests {
             ));
             assert!(!submission.resolve_outcome(
                 Err(crate::http::error::KalshiHttpError::Status(503)),
-                Some(Vec::new()),
+                Some(submit::SingleCreateBody(None)),
             ));
 
             let mut wire = cross_wire(&submission.order, "cross-recovery");
@@ -4311,6 +4287,157 @@ pub(super) mod tests {
                 false,
             );
         }
+    }
+
+    #[rstest]
+    #[case::gtc_null_time(false, Some(Value::Null), None, true)]
+    #[case::gtc_null_millis(false, None, Some(Value::Null), true)]
+    #[case::gtc_both_null(false, Some(Value::Null), Some(Value::Null), true)]
+    #[case::gtc_null_and_zero(false, Some(Value::Null), Some(0.into()), false)]
+    #[case::gtc_string_null(false, Some("null".into()), Some(Value::Null), false)]
+    #[case::gtd_null_time(true, Some(Value::Null), None, false)]
+    #[case::gtd_null_millis(true, None, Some(Value::Null), false)]
+    #[case::gtd_both_null(true, Some(Value::Null), Some(Value::Null), false)]
+    #[case::gtd_exact_time_null_millis(true, Some("exact".into()), Some(Value::Null), false)]
+    #[case::gtd_exact_millis_null_time(true, Some(Value::Null), Some("exact".into()), false)]
+    #[case::gtd_both_exact(true, Some("exact".into()), Some("exact".into()), true)]
+    fn post_only_cross_literal_expiration(
+        #[case] gtd: bool,
+        #[case] time: Option<Value>,
+        #[case] millis: Option<Value>,
+        #[case] qualifies: bool,
+    ) {
+        let (mut submission, mut output, _refresh) = cross_submission("expiry", gtd, false, true);
+        admit_cross(&mut submission);
+
+        while output.try_recv().is_ok() {}
+        assert!(!submission.resolve_outcome(
+            Err(crate::http::error::KalshiHttpError::Status(503)),
+            Some(submit::SingleCreateBody(None)),
+        ));
+
+        let omitted = cross_wire(&submission.order, "cross-recovery");
+        let mut wire = omitted.clone();
+        if let Some(value) = time {
+            wire["msg"]["expiration_time"] = if value == "exact" {
+                jiff::Timestamp::from_second(submission.request.expiration_time.unwrap())
+                    .unwrap()
+                    .to_string()
+                    .into()
+            } else {
+                value
+            };
+        }
+
+        if let Some(value) = millis {
+            wire["msg"]["expiration_ts_ms"] = if value == "exact" {
+                (submission.request.expiration_time.unwrap() * 1_000).into()
+            } else {
+                value
+            };
+        }
+        {
+            let mut state = submission.state.lock().unwrap();
+            cross_notice(&mut state, wire);
+            if !qualifies {
+                cross_notice(&mut state, omitted);
+            }
+        }
+        cross_oracle(
+            &submission,
+            &mut output,
+            &RecoverySources::default(),
+            &empty_cross_snapshot(),
+            qualifies,
+            false,
+        );
+    }
+
+    #[rstest]
+    #[case::decode(false, false, "{", None, false)]
+    #[case::response(true, false, "{}", None, true)]
+    #[case::wrapped_decode(false, true, "{}", Some(b"{".as_slice()), false)]
+    #[case::wrapped_response(true, true, "{", None, false)]
+    #[case::original_utf8(true, false, "{}", Some(b"{\"detail\":\"\xff\"}".as_slice()), false)]
+    fn post_only_cross_retained_success_errors(
+        #[case] response: bool,
+        #[case] wrapped: bool,
+        #[case] retained: &str,
+        #[case] original: Option<&[u8]>,
+        #[case] qualifies: bool,
+    ) {
+        use crate::http::error::{KalshiHttpError, ResponseEvidence};
+
+        let (mut submission, mut output, _refresh) =
+            cross_submission("retained", false, false, true);
+        let (mut other, mut other_output, _refresh) =
+            cross_submission("retained-other", false, false, true);
+        other.state = Arc::clone(&submission.state);
+        admit_cross(&mut submission);
+        admit_cross(&mut other);
+
+        while output.try_recv().is_ok() {}
+        while other_output.try_recv().is_ok() {}
+        let evidence = Box::new(ResponseEvidence {
+            body: retained.to_owned().into(),
+            venue: None,
+            retry_after: None,
+            request_id: None,
+        });
+        let retained_error = if response {
+            KalshiHttpError::Response {
+                status: 201,
+                reason: "invalid acknowledgment",
+                evidence,
+            }
+        } else {
+            KalshiHttpError::Decode {
+                status: 201,
+                line: 1,
+                column: 1,
+                evidence,
+            }
+        };
+        let retained_error = if wrapped {
+            KalshiHttpError::AfterSend(Box::new(retained_error))
+        } else {
+            retained_error
+        };
+        assert!(!submission.resolve_outcome(
+            Err(retained_error),
+            Some(submit::SingleCreateBody(original))
+        ));
+
+        let mut state = submission.state.lock().unwrap();
+        state.restore(submission.order.clone());
+        state.resolve_single_create(&submission.order, false);
+        state.resolve_single_create(&other.order, false);
+        cross_notice(&mut state, cross_wire(&submission.order, "cross-recovery"));
+        cross_notice(&mut state, cross_wire(&other.order, "cross-other"));
+        let candidates = state.cross_candidates(
+            u64::MAX,
+            submission.emitter.account_id(),
+            &RecoverySources::default(),
+            &empty_cross_snapshot(),
+            &[],
+        );
+        assert_eq!(candidates.len(), 1 + usize::from(qualifies));
+        assert_eq!(
+            candidates
+                .iter()
+                .any(|candidate| candidate.client == submission.order.client_order_id()),
+            qualifies
+        );
+        assert!(
+            candidates
+                .iter()
+                .any(|candidate| candidate.client == other.order.client_order_id())
+        );
+        assert_eq!(
+            state.ledger.balance().unwrap().locked.as_decimal(),
+            Decimal::new(150, 2)
+        );
+        assert!(output.try_recv().is_err());
     }
 
     #[rstest]
@@ -4406,14 +4533,16 @@ pub(super) mod tests {
                 serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
             let mut ack = fixtures["create"].clone();
             ack["client_order_id"] = "different-client".into();
-            assert!(
-                !submission
-                    .resolve_outcome(Ok(serde_json::from_value(ack).unwrap()), Some(Vec::new()))
-            );
+            let bytes = serde_json::to_vec(&ack).unwrap();
+            assert!(!submission.resolve_outcome(
+                Ok(serde_json::from_value(ack).unwrap()),
+                Some(submit::SingleCreateBody(Some(&bytes))),
+            ));
         } else {
-            assert!(
-                !submission.resolve_outcome(Err(KalshiHttpError::Status(503)), Some(Vec::new()))
-            );
+            assert!(!submission.resolve_outcome(
+                Err(KalshiHttpError::Status(503)),
+                Some(submit::SingleCreateBody(None))
+            ));
         }
 
         match case {
@@ -4658,12 +4787,17 @@ pub(super) mod tests {
         let mut response = fixtures["create"].clone();
         response["client_order_id"] = returned_client.into();
         response["order_id"] = "returned-venue".into();
+        let bytes = serde_json::to_vec(&response).unwrap();
         assert!(!requester.resolve_outcome(
             Ok(serde_json::from_value(response).unwrap()),
-            Some(Vec::new())
+            Some(submit::SingleCreateBody(Some(&bytes))),
         ));
         // A late ambiguity result must preserve earlier affirmative evidence.
-        assert!(!target.resolve_outcome(Err(KalshiHttpError::Status(503)), Some(Vec::new())));
+        assert!(!target.resolve_outcome(
+            Err(KalshiHttpError::Status(503)),
+            Some(submit::SingleCreateBody(None))
+        ));
+
         if !notice_first {
             cross_notice(&mut target.state.lock().unwrap(), wire);
         }
@@ -5278,7 +5412,7 @@ pub(super) mod tests {
             state.fills.add(TradeId::new(format!("other-{i}")));
         }
 
-        state.invalidate();
+        state.invalidate_coverage();
         let plan = state
             .plan_order(
                 &source,
@@ -5928,7 +6062,7 @@ pub(super) mod tests {
             state.fills.add(TradeId::new(format!("other-{i}")));
         }
 
-        state.invalidate();
+        state.invalidate_coverage();
         assert!(!state.fills.contains(&retained));
         assert_eq!(
             state
@@ -7741,7 +7875,7 @@ pub(super) mod tests {
             "REST order does not yet cover notified order terms",
         );
 
-        state.invalidate();
+        state.invalidate_coverage();
         let mut retry = RecoveryNotices::default();
         let unrelated = notice(&unrelated);
         state.notice(&unrelated, true, None).unwrap();
@@ -7853,7 +7987,7 @@ pub(super) mod tests {
                 .unwrap();
         }
 
-        state.invalidate();
+        state.invalidate_coverage();
 
         snapshot.orders[0].yes_price_dollars = FixedPoint(Decimal::new(70, 2));
         assert_eq!(
@@ -7872,7 +8006,7 @@ pub(super) mod tests {
         state
             .check_notices(&snapshot, &[], &notices, u64::MAX, &[])
             .unwrap();
-        state.invalidate();
+        state.invalidate_coverage();
 
         let newer = std::mem::replace(&mut snapshot.orders[0], order);
         assert_eq!(
@@ -7963,7 +8097,7 @@ pub(super) mod tests {
             },
         );
 
-        state.invalidate();
+        state.invalidate_coverage();
 
         let next_version = if same_millisecond { 1 } else { 1_000_000 };
         original.last_update_time = Field::Value(
@@ -8024,7 +8158,7 @@ pub(super) mod tests {
             covered.unwrap();
         }
 
-        state.invalidate();
+        state.invalidate_coverage();
 
         let stale_version = i128::from(stale_version.as_u64());
         let mut intermediate = latest.clone();
@@ -8092,7 +8226,7 @@ pub(super) mod tests {
             "REST order does not yet cover notified fills",
         );
 
-        state.invalidate();
+        state.invalidate_coverage();
         let version = timestamp(&amended.last_update_time).unwrap();
         amended.last_update_time = Field::Value(
             jiff::Timestamp::from_nanosecond(i128::from(version.as_u64()) + 1_000_000).unwrap(),
@@ -8609,7 +8743,7 @@ pub(super) mod tests {
             vec![&TradeId::from("sell")]
         );
 
-        state.invalidate();
+        state.invalidate_coverage();
         assert!(!publish_close(&sender, close).unwrap());
         assert!(state.barrier.lock().unwrap().sealed(instrument.id));
         assert!(
@@ -9313,7 +9447,7 @@ pub(super) mod tests {
         let notice = serde_json::from_value(notice).unwrap();
         state.advance_recovery(UnixNanos::from(u64::MAX - 1000));
         state.notice(&notice, false, None).unwrap();
-        state.invalidate();
+        state.invalidate_coverage();
         assert_eq!(state.start, UnixNanos::from(0));
 
         match evidence {
@@ -9500,7 +9634,7 @@ pub(super) mod tests {
                 )
                 .is_err()
         );
-        state.invalidate();
+        state.invalidate_coverage();
 
         let mut snapshot = super::super::KalshiExecutionSnapshot {
             orders: Vec::new(),
@@ -9600,7 +9734,7 @@ pub(super) mod tests {
             None,
         );
         assert_eq!(result.is_err(), malformed);
-        state.invalidate();
+        state.invalidate_coverage();
         message["msg"]["volume_fp"] = "1.50".into();
         message["msg"]["fees_paid_dollars"] = "0.000000".into();
         state
