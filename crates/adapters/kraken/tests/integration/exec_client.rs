@@ -14826,6 +14826,7 @@ async fn test_spot_modify_moves_a_reconciled_trailing_stop_limit_over_rest(
         ))
         .unwrap();
 
+    wait_for_count(&state.modify_request_count, 1).await;
     assert_no_order_event_matching(&mut rx, |_| true).await;
     assert!(state.ws_amend_requests.lock().unwrap().is_empty());
 
