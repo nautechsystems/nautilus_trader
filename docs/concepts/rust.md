@@ -123,7 +123,7 @@ nautilus-model = { git = "https://github.com/nautechsystems/nautilus_trader.git"
 nautilus-trading = { git = "https://github.com/nautechsystems/nautilus_trader.git", branch = "develop", features = ["examples"] }
 ```
 
-The minimum supported Rust version (MSRV) is **1.100.1**.
+The minimum supported Rust version (MSRV) is **1.101.0**.
 
 ### Feature flags
 
