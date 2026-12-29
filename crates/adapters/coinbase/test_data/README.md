@@ -37,6 +37,13 @@ The IDs in `order_id`, `client_order_id`, `user_id` (REST only), and `retail_por
 values. All other fields hold the values that Coinbase sent, and the channel files keep its key spelling,
 `reject_Reason`.
 
+## Successful Create Order capture
+
+`http_create_order_success.json` holds the response that the Coinbase Advanced Trade production API sent
+on 2026-12-29 to `POST /api/v3/brokerage/orders` for a `BTC-USDC` limit buy. The response has no
+top-level `order_id`. The fixture replaces `success_response.order_id` and `success_response.client_order_id`
+and sets `base_size`, `limit_price`, and `post_only` to match the test order.
+
 ## Rejected Create Order captures
 
 These files hold the `POST /api/v3/brokerage/orders` responses that the Coinbase Advanced Trade production

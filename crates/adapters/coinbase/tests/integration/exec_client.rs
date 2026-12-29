@@ -2320,10 +2320,9 @@ async fn test_exec_submit_order_market_buy_with_quote_qty(
 
 async fn assert_exec_submit_order_configuration(order: &OrderAny, expected_configuration: &Value) {
     let state = TestState::default();
-    state.enqueue(
-        "/orders",
-        create_order_success_response("venue-accepted", "O-SUPPORTED-TIF"),
-    );
+    let mut response = create_order_success_response("venue-accepted", "O-SUPPORTED-TIF");
+    response["success_response"]["side"] = order.order_side().to_string().into();
+    state.enqueue("/orders", response);
     let addr = start_mock_server(state.clone()).await;
     let (mut client, mut rx, cache) =
         make_exec_client_with_events_and_cache(addr, AccountType::Cash);

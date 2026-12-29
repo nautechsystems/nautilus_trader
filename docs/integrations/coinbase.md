@@ -671,15 +671,25 @@ Nautilus order fields:
   variants, the adapter emits `OrderDenied` with `UNSUPPORTED_ORDER_TYPE` and stops submission
   before an `OrderSubmitted` event or HTTP request.
 
-On a successful HTTP create, an `OrderAccepted` is emitted carrying the
-venue order ID returned in `success_response.order_id`. On a `success=false`
-response, `OrderRejected` is emitted with the formatted venue failure reason.
-Because any submit attempt may have reached Coinbase, a transport error,
-timeout, rate-limit response, decode failure, or HTTP 5xx does not prove
-rejection. The adapter leaves the order in flight and retains its submit
-metadata until the user channel or reconciliation resolves it.
+Use a unique `client_order_id` for each order. If you reuse one,
+[Create Order](https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/rest-api/orders/create-order)
+returns the existing order instead of creating a new one.
 
-For a `success=false` response, `OrderRejected.due_post_only` is `true` only if both conditions hold:
+For a `success=true` response, the execution client emits `OrderAccepted` only when all three checks pass.
+
+- `success_response` matches the submitted `client_order_id`, REST `product_id`, and `side` exactly.
+- `success_response.order_id` supplies a nonempty venue order ID that works as a single literal path
+  segment in Get Order. This excludes `.`, `..`, and IDs that contain `%` or need URL encoding.
+  The client also excludes `batch` and `fills`, which select List Orders and List Fills.
+- Any nonempty top-level `order_id` matches `success_response.order_id`.
+
+The client **leaves the order in flight without retrying** if any check fails or if it encounters a
+transport error, timeout, rate-limit response, decode failure, or HTTP 5xx. Coinbase may have received
+the order, so the client retains the submit metadata until the user channel or reconciliation resolves
+the outcome.
+
+For a `success=false` response, the client emits `OrderRejected` with the formatted venue failure
+reason. `OrderRejected.due_post_only` is `true` only if both conditions hold:
 
 - The order was submitted as post-only.
 - The response carries `INVALID_LIMIT_PRICE_POST_ONLY` or `PREVIEW_INVALID_LIMIT_PRICE_POST_ONLY`.

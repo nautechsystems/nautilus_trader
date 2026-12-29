@@ -73,7 +73,9 @@ use crate::{
     },
     config::CoinbaseExecutionClientConfig,
     http::{
-        client::{CoinbaseHttpClient, order_configuration_kind, supports_quote_quantity},
+        client::{
+            CoinbaseHttpClient, map_order_side, order_configuration_kind, supports_quote_quantity,
+        },
         error::Error as CoinbaseHttpError,
         models::{CancelResult, CreateOrderResponse},
         parse::{is_supported_futures_asset, parse_ws_cfm_account_state},
@@ -1006,21 +1008,16 @@ impl ExecutionClient for CoinbaseExecutionClient {
             match result {
                 Ok(response) => {
                     if response.success {
-                        let venue_id = response
-                            .success_response
-                            .as_ref()
-                            .map(|s| s.order_id.clone())
-                            .unwrap_or(response.order_id);
-
-                        if venue_id.is_empty() {
+                        let Some(venue_order_id) = submit_venue_order_id(&response, &order) else {
                             log::warn!(
-                                "Submit succeeded but no order_id returned for {client_order_id}"
+                                "Ambiguous order identity in submit response for {client_order_id}, \
+                                 awaiting reconciliation"
                             );
-                        } else {
-                            let venue_order_id = VenueOrderId::new(&venue_id);
-                            let ts_event = clock.get_time_ns();
-                            emitter.emit_order_accepted(&order, venue_order_id, ts_event);
-                        }
+                            return Ok(());
+                        };
+
+                        let ts_event = clock.get_time_ns();
+                        emitter.emit_order_accepted(&order, venue_order_id, ts_event);
                     } else {
                         let reason = submit_rejection_reason(&response);
 
@@ -1599,6 +1596,34 @@ fn validate_order(
     }
 
     Ok(())
+}
+
+fn submit_venue_order_id(
+    response: &CreateOrderResponse,
+    order: &impl Order,
+) -> Option<VenueOrderId> {
+    let success = response.success_response.as_ref()?;
+    let id = success.order_id.as_str();
+
+    if success.client_order_id != order.client_order_id().as_str()
+        || success.product_id != order.instrument_id().symbol.inner()
+        || success.side != map_order_side(order.order_side())
+        || (!response.order_id.is_empty() && response.order_id != id)
+    {
+        return None;
+    }
+
+    // Get Order signs and sends the ID as a literal path segment (RFC 3986 section 3.3)
+    // "batch" and "fills" address the list endpoints under /orders/historical/
+    if matches!(id, "." | ".." | "batch" | "fills")
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@".contains(&b))
+    {
+        return None;
+    }
+
+    VenueOrderId::new_checked(id).ok()
 }
 
 fn submit_rejection_reason(response: &CreateOrderResponse) -> String {
@@ -2780,8 +2805,8 @@ mod tests {
         accounts::CashAccount,
         enums::{AccountType, OrderSide, TimeInForce},
         events::{
-            AccountState, OrderEventAny, OrderPendingCancel, OrderPendingUpdate, OrderRejected,
-            order::spec::OrderFillVoidedSpec,
+            AccountState, OrderAccepted, OrderEventAny, OrderPendingCancel, OrderPendingUpdate,
+            OrderRejected, order::spec::OrderFillVoidedSpec,
         },
         identifiers::{Symbol, TraderId, Venue},
         instruments::{
@@ -2811,6 +2836,7 @@ mod tests {
         websocket::messages::{CoinbaseWsMessage, WsOrderUpdate},
     };
 
+    const CREATE_ORDER: &str = "/api/v3/brokerage/orders";
     const CANCEL_ORDERS: &str = "/api/v3/brokerage/orders/batch_cancel";
 
     fn execution_core(config: &CoinbaseExecutionClientConfig) -> ExecutionClientCore {
@@ -4157,6 +4183,7 @@ mod tests {
 
     struct RecoveryResponses {
         order: serde_json::Value,
+        submit_requests: Vec<Value>,
         cancel_requests: Vec<Value>,
         cancel_responses: VecDeque<Value>,
         fills: serde_json::Value,
@@ -4208,6 +4235,7 @@ mod tests {
 
             let state = Arc::new(Mutex::new(RecoveryResponses {
                 order,
+                submit_requests: Vec::new(),
                 cancel_requests: Vec::new(),
                 cancel_responses: VecDeque::new(),
                 fills: serde_json::json!({"fills": [second, first], "cursor": ""}),
@@ -4251,6 +4279,16 @@ mod tests {
                 }
             }));
 
+            let submit = post({
+                let state = Arc::clone(&state);
+                move |uri: axum::http::Uri, Json(body): Json<Value>| async move {
+                    let mut state = state.lock();
+                    state.submit_requests.push(body);
+                    let (status, value) = state.response(&uri);
+                    (status, Json(value))
+                }
+            });
+
             let cancel = post({
                 let state = Arc::clone(&state);
                 move |Json(body): Json<Value>| async move {
@@ -4262,7 +4300,9 @@ mod tests {
                 }
             });
 
-            let router = router.route(CANCEL_ORDERS, cancel);
+            let router = router
+                .route(CREATE_ORDER, submit)
+                .route(CANCEL_ORDERS, cancel);
 
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
@@ -4321,6 +4361,23 @@ mod tests {
                 server,
                 client: None,
             }
+        }
+
+        fn cache_usdc_instrument(&self) -> InstrumentAny {
+            let InstrumentAny::CurrencyPair(mut pair) = test_instrument() else {
+                unreachable!()
+            };
+
+            pair.id = InstrumentId::from("BTC-USDC.COINBASE");
+            pair.raw_symbol = Symbol::from("BTC-USDC");
+            pair.quote_currency = Currency::USDC();
+            let instrument = InstrumentAny::CurrencyPair(pair);
+            self.recovery.http_client.cache_instrument(&instrument);
+            self.recovery
+                .instruments
+                .store(AHashMap::from([("BTC-USDC".into(), instrument.clone())]));
+
+            instrument
         }
 
         fn set_partial(&self, status: &str) {
@@ -4992,18 +5049,7 @@ mod tests {
     async fn test_recovery_uses_rest_alias_and_fee_currency_after_context_removal() {
         let mut spec = RecoverySpec::new().await;
 
-        let InstrumentAny::CurrencyPair(mut pair) = test_instrument() else {
-            unreachable!()
-        };
-
-        pair.id = InstrumentId::from("BTC-USDC.COINBASE");
-        pair.raw_symbol = Symbol::from("BTC-USDC");
-        pair.quote_currency = Currency::USDC();
-        let instrument = InstrumentAny::CurrencyPair(pair);
-        spec.recovery.http_client.cache_instrument(&instrument);
-        spec.recovery
-            .instruments
-            .store(AHashMap::from([("BTC-USDC".into(), instrument)]));
+        spec.cache_usdc_instrument();
 
         {
             let mut state = spec.state.lock();
@@ -8977,6 +9023,154 @@ mod tests {
     }
 
     #[rstest]
+    #[case::absent(None)]
+    #[case::empty(Some(""))]
+    #[case::matching(Some("venue:A_1.2-3"))]
+    #[tokio::test]
+    async fn test_submit_success_accepts_matching_identity(#[case] order_id: Option<&str>) {
+        let mut spec = RecoverySpec::new().await;
+        let mut response: Value = serde_json::from_str(CREATE_SUCCESS).unwrap();
+        if let Some(id) = order_id {
+            response["order_id"] = id.into();
+        }
+
+        let (order, _node) = submit_limit_order(&mut spec, response, TimeInForce::Gtc, true).await;
+        let submitted = spec.rx.try_recv().unwrap();
+        let accepted = spec.rx.try_recv().unwrap();
+
+        let ExecutionEvent::Order(OrderEventAny::Submitted(submitted)) = submitted else {
+            panic!("expected OrderSubmitted, was {submitted:?}");
+        };
+
+        let ExecutionEvent::Order(OrderEventAny::Accepted(event)) = accepted else {
+            panic!("expected OrderAccepted, was {accepted:?}");
+        };
+
+        let expected = OrderAccepted::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            VenueOrderId::from("venue:A_1.2-3"),
+            AccountId::from("COINBASE-001"),
+            event.event_id,
+            event.ts_event,
+            event.ts_init,
+            false,
+        );
+
+        assert_eq!(submitted.client_order_id, order.client_order_id());
+        assert_eq!(event, expected);
+        assert!(submitted.ts_event <= event.ts_event);
+        assert!(event.ts_event <= event.ts_init);
+        assert!(spec.rx.try_recv().is_err());
+        assert_submit_request(&spec);
+    }
+
+    #[rstest]
+    #[case::client_order_id("client_order_id", "client-2")]
+    #[case::empty_client_order_id("client_order_id", "")]
+    #[case::product_id("product_id", "ETH-USDC")]
+    #[case::websocket_alias("product_id", "BTC-USD")]
+    #[case::empty_product_id("product_id", "")]
+    #[case::side("side", "SELL")]
+    #[case::unknown_side("side", "UNKNOWN_ORDER_SIDE")]
+    #[case::empty("order_id", "")]
+    #[case::blank("order_id", "   ")]
+    #[case::non_ascii("order_id", "vénue")]
+    #[case::space("order_id", "venue 1")]
+    #[case::control("order_id", "venue\0")]
+    #[case::path_separator("order_id", "venue/1")]
+    #[case::query("order_id", "venue?1")]
+    #[case::fragment("order_id", "venue#1")]
+    #[case::encoded("order_id", "venue%2F1")]
+    #[case::current_segment("order_id", ".")]
+    #[case::parent_segment("order_id", "..")]
+    #[case::list_orders("order_id", "batch")]
+    #[case::list_fills("order_id", "fills")]
+    #[tokio::test]
+    async fn test_submit_success_with_invalid_identity(#[case] field: &str, #[case] value: &str) {
+        let mut response: Value = serde_json::from_str(CREATE_SUCCESS).unwrap();
+        response["success_response"][field] = value.into();
+
+        Box::pin(assert_submit_pending(response)).await;
+    }
+
+    #[rstest]
+    #[case::missing_details(false, "")]
+    #[case::top_level_only(false, "venue-2")]
+    #[case::conflicting_ids(true, "venue-2")]
+    #[case::blank_top_level_id(true, " ")]
+    #[tokio::test]
+    async fn test_submit_success_without_definitive_order_id(
+        #[case] details: bool,
+        #[case] order_id: &str,
+    ) {
+        let mut response: Value = serde_json::from_str(CREATE_SUCCESS).unwrap();
+        response["order_id"] = order_id.into();
+
+        if !details {
+            response.as_object_mut().unwrap().remove("success_response");
+        }
+
+        Box::pin(assert_submit_pending(response)).await;
+    }
+
+    fn assert_submit_request(spec: &RecoverySpec) {
+        let state = spec.state.lock();
+        assert_eq!(state.requests, [CREATE_ORDER]);
+        assert_eq!(state.submit_requests.len(), 1);
+        assert_eq!(state.submit_requests[0]["product_id"], "BTC-USDC");
+        assert_eq!(state.submit_requests[0]["client_order_id"], "client-1");
+        assert_eq!(state.submit_requests[0]["side"], "BUY");
+    }
+
+    async fn assert_submit_pending(response: Value) {
+        let mut spec = RecoverySpec::new().await;
+        let (order, node) = submit_limit_order(&mut spec, response, TimeInForce::Gtc, true).await;
+        let submitted = spec.rx.try_recv().unwrap();
+        assert!(matches!(
+            submitted,
+            ExecutionEvent::Order(OrderEventAny::Submitted(_))
+        ));
+        process_event(&node, submitted);
+        assert!(spec.rx.try_recv().is_err());
+
+        let id = order.client_order_id();
+
+        {
+            let contexts = spec.recovery.order_contexts.lock();
+            let context = &contexts[id.as_str()];
+            assert_eq!(context.price, order.price());
+            assert_eq!(
+                context.submitted_product_id,
+                Some(order.instrument_id().symbol.inner())
+            );
+            assert!(context.post_only);
+        }
+
+        let update = make_user_order_update("0", "1.0", "0", "0", CbStatus::Open);
+        spec.receive(make_carrier(update)).await;
+        spec.apply(&node);
+
+        let cache = node.kernel().cache.borrow();
+        let recovered = cache.order(&id).unwrap();
+        assert!(matches!(
+            recovered.events().as_slice(),
+            [
+                OrderEventAny::Initialized(_),
+                OrderEventAny::Submitted(_),
+                OrderEventAny::Accepted(_),
+            ]
+        ));
+        assert_eq!(
+            recovered.venue_order_id(),
+            Some(VenueOrderId::from("venue-1"))
+        );
+        assert_submit_request(&spec);
+    }
+
+    #[rstest]
     #[case::fok_unfilled(CREATE_FOK_UNFILLED, TimeInForce::Fok, false)]
     #[case::post_only_cross(CREATE_POST_ONLY_CROSS, TimeInForce::Gtc, true)]
     #[tokio::test]
@@ -9242,6 +9436,8 @@ mod tests {
         );
     }
 
+    const CREATE_SUCCESS: &str = include_str!("../test_data/http_create_order_success.json");
+
     const CREATE_FOK_UNFILLED: &str =
         include_str!("../test_data/http_create_order_fok_unfilled.json");
 
@@ -9300,10 +9496,14 @@ mod tests {
         post_only: bool,
     ) -> (OrderAny, LiveNode) {
         spec.state.lock().orders.insert("orders".into(), response);
+        let instrument = spec.cache_usdc_instrument();
+        spec.recovery
+            .http_client
+            .cache_product_aliases([("BTC-USDC".into(), "BTC-USD".into())].into_iter());
         let order = OrderTestBuilder::new(OrderType::Limit)
             .trader_id(TraderId::from("TRADER-001"))
             .strategy_id(StrategyId::from("STRATEGY-007"))
-            .instrument_id(InstrumentId::from("BTC-USD.COINBASE"))
+            .instrument_id(instrument.id())
             .client_order_id(ClientOrderId::from("client-1"))
             .side(OrderSide::Buy)
             .quantity(Quantity::from("1.00000000"))
@@ -9311,7 +9511,12 @@ mod tests {
             .time_in_force(time_in_force)
             .post_only(post_only)
             .build();
-        let node = recovery_node();
+        let node = recovery_node_without_instrument();
+        node.kernel()
+            .cache
+            .borrow_mut()
+            .add_instrument(instrument)
+            .unwrap();
         node.kernel()
             .cache
             .borrow_mut()
