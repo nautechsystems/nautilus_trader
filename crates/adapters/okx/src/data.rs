@@ -22,7 +22,7 @@ use std::sync::{
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
-use futures_util::{StreamExt, pin_mut};
+use futures_util::{StreamExt, future::BoxFuture, pin_mut};
 use nautilus_common::{
     cache::quote::QuoteCache,
     clients::{DataClient, execute_bar_subscriptions, execute_instrument_subscriptions},
@@ -60,7 +60,7 @@ use nautilus_live::{
     task::{TaskGroup, TaskGroupGuard, TaskSpawner},
 };
 use nautilus_model::{
-    data::{Data, FundingRateUpdate, InstrumentStatus},
+    data::{self, Data, FundingRateUpdate, InstrumentStatus},
     enums::{BookType, GreeksConvention, MarketStatusAction},
     identifiers::{ClientId, InstrumentId, Venue},
     instruments::{Instrument, InstrumentAny},
@@ -96,8 +96,8 @@ use crate::{
     config::OKXDataClientConfig,
     http::{
         client::{
-            InstrumentMetadata, OKXHistoryCoverage, OKXHttpClient, OKXInstrumentDefinitionError,
-            parse_instrument_batch,
+            History, InstrumentMetadata, OKXHistoryCoverage, OKXHttpClient,
+            OKXInstrumentDefinitionError, parse_instrument_batch,
         },
         query::GetSpreadsParams,
     },
@@ -570,9 +570,7 @@ impl OKXDataClient {
         &self,
         request_id: UUID4,
         description: &'static str,
-        request: impl Future<Output = anyhow::Result<(DataResponse, Option<OKXHistoryCoverage>)>>
-        + Send
-        + 'static,
+        request: impl Future<Output = anyhow::Result<DataResponse>> + Send + 'static,
     ) -> anyhow::Result<()> {
         let tasks = self.command_tasks.spawner()?;
         let update_lock = self.instrument_update_lock.clone();
@@ -589,28 +587,12 @@ impl OKXDataClient {
                     result = request => Some(result),
                 };
 
-                let guard = update_lock.lock();
+                let _guard = update_lock.lock();
 
                 let event = match result {
                     None => completion.cancelled(None, &[]),
-                    Some(result) if cancel.is_cancelled() => {
-                        drop(guard);
-
-                        let response = result.ok().and_then(|(mut response, coverage)| {
-                            coverage?;
-                            response.trim_to_bounds();
-                            response
-                                .record_count()
-                                .is_some_and(|count| count > 0)
-                                .then_some(response)
-                        });
-
-                        completion.cancelled(response, &[])
-                    }
-                    Some(Ok((response, Some(coverage)))) => {
-                        history_event(request_id, response, coverage)
-                    }
-                    Some(Ok((response, None))) => DataEvent::Response(response),
+                    Some(_) if cancel.is_cancelled() => completion.cancelled(None, &[]),
+                    Some(Ok(response)) => DataEvent::Response(response),
                     Some(Err(e)) => {
                         log::error!("OKX {description} failed: {e:?}");
                         completion.failure(format!("{e:#}"), None)
@@ -618,6 +600,59 @@ impl OKXDataClient {
                 };
 
                 completion.complete(event);
+            },
+        )
+    }
+
+    fn spawn_history_request<T, F>(
+        &self,
+        request_id: UUID4,
+        description: &'static str,
+        limit: Option<u32>,
+        collect: impl FnOnce(&mut History<T>) -> BoxFuture<'_, anyhow::Result<OKXHistoryCoverage>>
+        + Send
+        + 'static,
+        respond: F,
+    ) -> anyhow::Result<()>
+    where
+        T: data::HasTsInit + Send + 'static,
+        F: FnOnce(Vec<T>) -> DataResponse + Send + 'static,
+    {
+        let tasks = self.command_tasks.spawner()?;
+        let update_lock = self.instrument_update_lock.clone();
+
+        RequestCompletion::spawn(
+            &tasks,
+            self.data_sender.clone(),
+            request_id,
+            description,
+            |cancel, completion| async move {
+                let mut request = RequestCollection {
+                    history: History::for_request(),
+                    completion,
+                    limit,
+                    respond: Some(respond),
+                };
+
+                let result = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return,
+                    result = collect(&mut request.history) => result,
+                };
+                let response = request.response();
+                let _guard = update_lock.lock();
+
+                let event = match result {
+                    _ if cancel.is_cancelled() => {
+                        request.completion.cancelled(partial_history(response), &[])
+                    }
+                    Ok(coverage) => history_event(request_id, response, coverage),
+                    Err(e) => request
+                        .completion
+                        .failure(format!("{e:#}"), partial_history(response)),
+                };
+
+                request.completion.complete(event);
             },
         )
     }
@@ -1857,6 +1892,39 @@ impl Drop for RequestCompletion {
             self.complete(self.cancelled(None, &[]));
         }
     }
+}
+
+struct RequestCollection<T: data::HasTsInit, F: FnOnce(Vec<T>) -> DataResponse> {
+    history: History<T>,
+    completion: Arc<RequestCompletion>,
+    limit: Option<u32>,
+    respond: Option<F>,
+}
+
+impl<T: data::HasTsInit, F: FnOnce(Vec<T>) -> DataResponse> RequestCollection<T, F> {
+    fn response(&mut self) -> DataResponse {
+        let respond = self.respond.take().expect("history request completes once");
+        let rows = self.history.finish(self.limit);
+        respond(rows)
+    }
+}
+
+impl<T: data::HasTsInit, F: FnOnce(Vec<T>) -> DataResponse> Drop for RequestCollection<T, F> {
+    fn drop(&mut self) {
+        if self.respond.is_some() {
+            let response = partial_history(self.response());
+            let event = self.completion.cancelled(response, &[]);
+            self.completion.complete(event);
+        }
+    }
+}
+
+fn partial_history(mut response: DataResponse) -> Option<DataResponse> {
+    response.trim_to_bounds();
+    response
+        .record_count()
+        .is_some_and(|count| count > 0)
+        .then_some(response)
 }
 
 fn dispatch_parsed_data(
@@ -3143,7 +3211,7 @@ impl DataClient for OKXDataClient {
                 clock.get_time_ns(),
                 params,
             ));
-            Ok((response, None))
+            Ok(response)
         })
     }
 
@@ -3161,24 +3229,30 @@ impl DataClient for OKXDataClient {
         let start_nanos = datetime_to_unix_nanos(start);
         let end_nanos = datetime_to_unix_nanos(end);
 
-        self.spawn_request(request_id, "trades request", async move {
-            let (trades, coverage) = http
-                .request_trades_with_coverage(instrument_id, start, end, limit)
-                .await
-                .context("failed to request trades from OKX")?;
-
-            let response = DataResponse::Trades(TradesResponse::new(
-                request_id,
-                client_id,
-                instrument_id,
-                trades,
-                start_nanos,
-                end_nanos,
-                clock.get_time_ns(),
-                params,
-            ));
-            Ok((response, Some(coverage)))
-        })
+        self.spawn_history_request(
+            request_id,
+            "trades request",
+            limit,
+            move |history| {
+                Box::pin(async move {
+                    http.collect_trades(instrument_id, start, end, limit, history)
+                        .await
+                        .context("failed to request trades from OKX")
+                })
+            },
+            move |trades| {
+                DataResponse::Trades(TradesResponse::new(
+                    request_id,
+                    client_id,
+                    instrument_id,
+                    trades,
+                    start_nanos,
+                    end_nanos,
+                    clock.get_time_ns(),
+                    params,
+                ))
+            },
+        )
     }
 
     fn request_bars(&self, request: RequestBars) -> anyhow::Result<()> {
@@ -3195,24 +3269,30 @@ impl DataClient for OKXDataClient {
         let start_nanos = datetime_to_unix_nanos(start);
         let end_nanos = datetime_to_unix_nanos(end);
 
-        self.spawn_request(request_id, "bars request", async move {
-            let (bars, coverage) = http
-                .request_bars_with_coverage(bar_type, start, end, limit)
-                .await
-                .context("failed to request bars from OKX")?;
-
-            let response = DataResponse::Bars(BarsResponse::new(
-                request_id,
-                client_id,
-                bar_type,
-                bars,
-                start_nanos,
-                end_nanos,
-                clock.get_time_ns(),
-                params,
-            ));
-            Ok((response, Some(coverage)))
-        })
+        self.spawn_history_request(
+            request_id,
+            "bars request",
+            limit,
+            move |history| {
+                Box::pin(async move {
+                    http.collect_bars(bar_type, start, end, limit, history)
+                        .await
+                        .context("failed to request bars from OKX")
+                })
+            },
+            move |bars| {
+                DataResponse::Bars(BarsResponse::new(
+                    request_id,
+                    client_id,
+                    bar_type,
+                    bars,
+                    start_nanos,
+                    end_nanos,
+                    clock.get_time_ns(),
+                    params,
+                ))
+            },
+        )
     }
 
     fn request_funding_rates(&self, request: RequestFundingRates) -> anyhow::Result<()> {
@@ -3229,24 +3309,30 @@ impl DataClient for OKXDataClient {
         let start_nanos = datetime_to_unix_nanos(start);
         let end_nanos = datetime_to_unix_nanos(end);
 
-        self.spawn_request(request_id, "funding rates request", async move {
-            let (funding_rates, coverage) = http
-                .request_funding_rates_with_coverage(instrument_id, start, end, limit)
-                .await
-                .context("failed to request funding rates from OKX")?;
-
-            let response = DataResponse::FundingRates(FundingRatesResponse::new(
-                request_id,
-                client_id,
-                instrument_id,
-                funding_rates,
-                start_nanos,
-                end_nanos,
-                clock.get_time_ns(),
-                params,
-            ));
-            Ok((response, Some(coverage)))
-        })
+        self.spawn_history_request(
+            request_id,
+            "funding rates request",
+            limit,
+            move |history| {
+                Box::pin(async move {
+                    http.collect_funding_rates(instrument_id, start, end, limit, history)
+                        .await
+                        .context("failed to request funding rates from OKX")
+                })
+            },
+            move |funding_rates| {
+                DataResponse::FundingRates(FundingRatesResponse::new(
+                    request_id,
+                    client_id,
+                    instrument_id,
+                    funding_rates,
+                    start_nanos,
+                    end_nanos,
+                    clock.get_time_ns(),
+                    params,
+                ))
+            },
+        )
     }
 
     fn request_option_chain_reference_price(
@@ -3285,7 +3371,7 @@ impl DataClient for OKXDataClient {
                     ),
                 );
 
-                Ok((response, None))
+                Ok(response)
             },
         )
     }
@@ -7990,13 +8076,21 @@ mod tests {
         let shutdown = client.clone();
 
         client
-            .spawn_request(request_id, "funding rates request", async move {
-                if cancel {
-                    shutdown.begin_generation_shutdown();
-                }
+            .spawn_history_request(
+                request_id,
+                "funding rates request",
+                None,
+                move |_| {
+                    Box::pin(async move {
+                        if cancel {
+                            shutdown.begin_generation_shutdown();
+                        }
 
-                Ok((response, Some(OKXHistoryCoverage::Truncated)))
-            })
+                        Ok(OKXHistoryCoverage::Truncated)
+                    })
+                },
+                move |_: Vec<FundingRateUpdate>| response,
+            )
             .unwrap();
 
         let event = tokio::time::timeout(Duration::from_secs(3), receiver.recv())

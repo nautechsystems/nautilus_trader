@@ -1698,7 +1698,7 @@ covers the requested window.
 | ---------- | ---------------------------------------------------- | ------------------------------------------ |
 | Complete   | The source meets the checks for the data type below. | Completed `DataResponseEnvelope`.          |
 | Truncated  | A page cap cut the request short.                    | `DataRequestFailed` with the rows fetched. |
-| Unverified | Any other result.                                    | Plain `DataResponse`.                      |
+| Unverified | Any other successful fetch.                          | Plain `DataResponse`.                      |
 
 Without `start`, coverage stays unverified unless the page cap truncates the request.
 
@@ -1706,9 +1706,19 @@ Only a complete window is written back to a catalog when the request sets `param
 The data engine rejects a request that sets both `update_catalog` and `limit` before it reaches OKX, so set
 `start` and leave `limit` unset. See [catalog write-back](../concepts/data/catalog.md#reading-data).
 
-A truncated request fails with the reason `OKX page limit reached before the start of the window`. For bars
-and funding rates, split the window within the available history and set both `start` and `end`. An HTTP error,
-or a bar or funding rate that fails to parse, fails the request with the error as the reason and without rows.
+The data client emits one `DataRequestFailed` with the original request ID and cause for each failed
+history request. A failure never certifies source coverage or writes rows to the catalog.
+
+- **Truncation** fails the request with the reason `OKX page limit reached before the start of the window`.
+  The failure includes a response even if no rows match. For bars and funding rates, split the window
+  within the available history and set both `start` and `end`.
+- **HTTP, OKX, and parsing errors** fail the request. The client parses bars and funding rates before
+  it applies the time bounds. See [Trade history](#trade-history) for out-of-window trades.
+- **Partial results** include usable rows from earlier pages and valid rows from a malformed page
+  if OKX reported success for that page. The client keeps the most recent `limit` rows within the
+  requested bounds and returns them oldest first. On an error or cancellation, `response` is absent
+  if no usable rows remain.
+- **Empty results** are successful when the client fetches the data and no rows match the request.
 
 The data client emits a completed `DataResponseEnvelope` for successful instrument requests. The `update_catalog`
 option writes definitions the catalog does not hold yet. A failed fetch of an instrument type, family, or the
@@ -1727,8 +1737,8 @@ request ID and cancellation reason. The client returns an error for new requests
 reconnects, and the data engine completes them as failed.
 
 A canceled `request_instruments` call can include definitions it already fetched when a valid `start` or
-`end` sets a response time bound. A canceled history request can include in-window rows if the fetch
-returns data before the client handles cancellation.
+`end` sets a response time bound. If shutdown cancels a history request, the failure includes any
+usable rows the client already collected, even if a later page is still pending.
 
 ### Trade history
 
@@ -1748,9 +1758,14 @@ a future `end` at the current time.
 **Coverage** requires a trade strictly earlier than `start`. If the adapter reaches `limit` before
 it finds such a trade, it stops and leaves coverage unverified.
 
-If the adapter cannot decode a page, the request fails without returning rows. After decoding a page,
-the adapter skips trades it cannot convert to `TradeTick`. A skipped trade makes an otherwise complete
-window unverified.
+Both clients fail the request on a page decoding error. After decoding a page, they handle conversion
+errors differently.
+
+- The **data client** fails the request on a blank or zero timestamp or an in-window trade that fails
+  conversion to `TradeTick`. It skips a trade that fails conversion if its nonzero timestamp falls
+  outside the window. A skipped trade prevents the client from certifying coverage.
+- The **standalone HTTP client** skips trades that fail conversion even inside the window. If the call
+  fails, it returns an error without rows.
 
 ### Bar history
 
@@ -1770,8 +1785,8 @@ non-empty replies, including repeats. Empty replies can raise the HTTP request c
 Pagination stops after three consecutive attempts that add no bars. Adding bars resets the count.
 
 **Latest bars** use neither time bound. The adapter starts without a cursor. After each page that adds
-bars, it sets `after` to the oldest candle's open time in milliseconds and keeps only earlier opens on
-the next page.
+bars, it sets `after` to the oldest candle's open time in milliseconds. If pages overlap, the data
+client keeps distinct opens. The standalone HTTP client keeps only earlier opens on the next page.
 
 - An **empty first page** triggers a request for up to 100 historical bars without a cursor.
   If both replies are empty, the adapter stops immediately.
@@ -1814,7 +1829,7 @@ The adapter still filters by close time and applies `limit`.
 
 **Coverage** requires the oldest returned bar to close in `[start, start + bar duration)`.
 The adapter never certifies coverage for monthly bars or for results that include an unconfirmed
-bar or reach `limit`.
+bar or reach `limit`. The data client also leaves coverage unverified if it has to reorder bars.
 
 ### Funding rate history
 
@@ -1822,6 +1837,12 @@ OKX documents up to three months of history for
 [`GET /api/v5/public/funding-rate-history`](https://www.okx.com/docs-v5/en/#public-data-rest-api-get-funding-rate-history).
 The endpoint can return older records, but do not rely on their availability. The adapter requests
 one page of up to 400 records, the OKX maximum and default. Any explicit `limit` leaves coverage unverified.
+
+The adapter reads `fundingRate` for each settlement. If a row fails to decode or settlement times
+are invalid or out of order, the data client returns usable rates in the failure with `interval`
+unset. With valid, ordered timestamps, it keeps the intervals it can calculate even if a rate fails
+to parse. If an interval exceeds the range of `u16` minutes, the request fails and the client keeps
+that settlement with `interval` unset.
 
 The adapter checks **coverage** when you set `start` and omit `limit`. A full page whose oldest record
 falls after `start` indicates truncation. Otherwise, coverage requires at least two source records and an
