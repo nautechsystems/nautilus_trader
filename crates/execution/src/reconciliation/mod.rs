@@ -53,6 +53,10 @@ mod positions;
 mod types;
 
 #[cfg(test)]
+#[path = "../../tests/common/reconciliation.rs"]
+mod fixtures;
+
+#[cfg(test)]
 mod proptests;
 
 #[cfg(test)]

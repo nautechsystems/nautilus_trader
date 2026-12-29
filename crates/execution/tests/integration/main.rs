@@ -15,7 +15,26 @@
 
 #[path = "matching_engine/cache_database.rs"]
 mod cache_database;
+mod client;
 mod exec_engine;
 mod manager;
+mod matching;
 mod matching_engine;
+mod models;
 mod order_emulator;
+mod protection;
+mod reconciliation;
+mod trailing;
+
+#[cfg(feature = "python")]
+mod python;
+
+use nautilus_model::orders::OrderAny;
+
+fn trailing_stop_is_activated(order: &OrderAny) -> bool {
+    match order {
+        OrderAny::TrailingStopMarket(inner) => inner.is_activated,
+        OrderAny::TrailingStopLimit(inner) => inner.is_activated,
+        other => panic!("Expected trailing stop, was {other:?}"),
+    }
+}
