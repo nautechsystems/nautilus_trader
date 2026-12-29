@@ -58,5 +58,9 @@
 mod batch;
 mod iterator;
 
+#[cfg(test)]
+#[path = "../../tests/common/replay.rs"]
+mod fixtures;
+
 pub use batch::ReplayBatch;
 pub use iterator::{DataIterator, ReplayKey, ReplayPoll, ReplaySource};

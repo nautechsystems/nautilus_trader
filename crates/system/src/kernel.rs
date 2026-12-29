@@ -378,6 +378,9 @@ impl NautilusKernel {
         config: T,
         dependencies: NautilusKernelDependencies,
     ) -> anyhow::Result<Self> {
+        let risk_config = config.risk_engine().unwrap_or_default();
+        risk_config.validate_initial_trading_state()?;
+
         let NautilusKernelDependencies {
             clock_factory,
             cache_database,
@@ -427,7 +430,7 @@ impl NautilusKernel {
         )));
 
         let risk_engine = RiskEngine::new(
-            config.risk_engine().unwrap_or_default(),
+            risk_config,
             portfolio.borrow().clone_shallow(),
             clock.clone(),
             cache.clone(),
@@ -917,7 +920,7 @@ impl NautilusKernel {
             self.order_emulator.stop();
             let save_result = self.save_trader_state();
 
-            let mut errors = vec![format!("Failed to start trader: {start_err}")];
+            let mut errors = vec![format!("Failed to start trader: {start_err:#}")];
             if let Err(e) = stop_result {
                 errors.push(format!("failed to stop partial trader start: {e}"));
             }
@@ -2522,5 +2525,68 @@ mod lifecycle_tests {
 
         assert_eq!(ts_started, Some(restart_ns));
         assert_eq!(trader_state, ComponentState::Running);
+    }
+}
+
+#[cfg(test)]
+mod risk_config_validation_tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use nautilus_common::msgbus::{MessageBus, get_message_bus, set_message_bus};
+    use nautilus_core::UUID4;
+    use nautilus_model::{enums::TradingState, identifiers::TraderId};
+    use nautilus_risk::engine::config::RiskEngineConfig;
+    use rstest::rstest;
+
+    use crate::builder::NautilusKernelBuilder;
+
+    #[rstest]
+    #[case(TradingState::Reducing)]
+    #[case(TradingState::Halted)]
+    fn test_kernel_rejects_bypass_with_non_active_initial_trading_state(
+        #[case] state: TradingState,
+    ) {
+        let existing_trader_id = TraderId::from("EXISTING-001");
+        set_message_bus(Rc::new(RefCell::new(MessageBus::new(
+            existing_trader_id,
+            UUID4::new(),
+            None,
+            None,
+        ))));
+
+        let risk_config = RiskEngineConfig {
+            bypass: true,
+            initial_trading_state: state,
+            ..RiskEngineConfig::default()
+        };
+
+        let result = NautilusKernelBuilder::default()
+            .with_risk_engine_config(risk_config)
+            .build();
+
+        assert!(result.is_err());
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("initial_trading_state"));
+        assert_eq!(get_message_bus().borrow().trader_id, existing_trader_id);
+    }
+
+    #[rstest]
+    fn test_kernel_preserves_zero_max_notional_per_order_compatibility() {
+        use ahash::AHashMap;
+        use nautilus_model::identifiers::InstrumentId;
+
+        let risk_config = RiskEngineConfig {
+            max_notional_per_order: AHashMap::from([(
+                InstrumentId::from("ETHUSDT-PERP.BINANCE"),
+                "0".parse().unwrap(),
+            )]),
+            ..RiskEngineConfig::default()
+        };
+
+        let result = NautilusKernelBuilder::default()
+            .with_risk_engine_config(risk_config)
+            .build();
+
+        assert!(result.is_ok());
     }
 }

@@ -13,9 +13,14 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+mod book;
 mod cancellation;
 mod expiration;
 mod fill_models;
+#[path = "../common/matching_engine.rs"]
+mod fixtures;
+mod ids_generator;
+mod inflight;
 mod order_submission;
 mod position_sync;
 mod spread;
@@ -106,7 +111,8 @@ use rust_decimal_macros::dec;
 use ustr::Ustr;
 use uuid::Uuid;
 
-use crate::cache_database::FailNthAddOrderDatabase;
+use self::fixtures::*;
+use crate::{cache_database::FailNthAddOrderDatabase, trailing_stop_is_activated};
 
 fn utc_timestamp(year: i16, month: i8, day: i8, hour: i8, minute: i8, second: i8) -> Timestamp {
     Offset::UTC
@@ -281,6 +287,21 @@ fn cache_order(cache: &Rc<RefCell<Cache>>, order: &OrderAny) {
             .add_order(order.clone(), None, None, false)
             .unwrap();
     }
+}
+
+fn custom_book_engine(
+    book_type: BookType,
+    liquidity_consumption: bool,
+    use_market_order_acks: bool,
+) -> (CachingEngine, Rc<RefCell<Vec<OrderEventAny>>>) {
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let (engine, events) = build_book_engine(
+        cache.clone(),
+        book_type,
+        liquidity_consumption,
+        use_market_order_acks,
+    );
+    (CachingEngine { engine, cache }, events)
 }
 
 fn get_order_matching_engine(
@@ -5902,14 +5923,6 @@ fn add_l2_best_bid_ask(
         .build();
     engine.process_order_book_delta(&bid_delta).unwrap();
     engine.process_order_book_delta(&ask_delta).unwrap();
-}
-
-fn trailing_stop_is_activated(order: &OrderAny) -> bool {
-    match order {
-        OrderAny::TrailingStopMarket(inner) => inner.is_activated,
-        OrderAny::TrailingStopLimit(inner) => inner.is_activated,
-        other => panic!("Expected trailing stop, was {other:?}"),
-    }
 }
 
 fn build_trailing_stop_for_in_market_policy(

@@ -42,6 +42,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "docs" / "tutorials
 
 from orderbook_data import deltas_from_frame
 
+from nautilus_trader.trading import OrderBookImbalance
 from nautilus_trader.trading import OrderBookImbalanceConfig
 
 
@@ -76,15 +77,16 @@ if __name__ == "__main__":
     deltas.sort(key=lambda delta: delta.ts_init)
     engine.add_data(deltas)
 
-    engine.add_builtin_strategy(
-        "OrderBookImbalance",
-        OrderBookImbalanceConfig(
-            instrument_id=BTCUSDT_BINANCE.id,
-            max_trade_size=Quantity.from_str("1.000"),
-            trigger_min_size=Decimal("20.0"),
-            trigger_imbalance_ratio=Decimal("0.20"),
-            min_seconds_between_triggers=1.0,
-            book_type=BookType.L2_MBP,
+    engine.add_strategy(
+        OrderBookImbalance(
+            OrderBookImbalanceConfig(
+                instrument_id=BTCUSDT_BINANCE.id,
+                max_trade_size=Quantity.from_str("1.000"),
+                trigger_min_size=Decimal("20.0"),
+                trigger_imbalance_ratio=Decimal("0.20"),
+                min_seconds_between_triggers=1.0,
+                book_type=BookType.L2_MBP,
+            ),
         ),
     )
     engine.run()

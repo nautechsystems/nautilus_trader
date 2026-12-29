@@ -16,4 +16,5 @@
 pub(crate) mod mocks;
 
 #[cfg(feature = "defi")]
+#[path = "../../common/defi.rs"]
 pub(crate) mod defi;

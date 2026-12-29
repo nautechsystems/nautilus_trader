@@ -112,6 +112,7 @@ impl FaultProxy {
             dst::task::spawn(async move {
                 loop {
                     let (adapter, _) = listener.accept().await.expect("proxy accepts");
+
                     dst::task::spawn(relay_lines(adapter, Arc::clone(&state), 0));
                 }
             })
@@ -448,6 +449,7 @@ async fn relay(mut socket: WebSocket, state: Arc<ProxyState>, index: usize, head
     let mut wire = state.codec.open(route, number);
     let mut held = VecDeque::<(String, Message)>::new();
     let mut release = state.release.subscribe();
+
     'relay: loop {
         state.thaw().await;
 
@@ -907,6 +909,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let app = Router::new().route("/venue", get(handler));
+
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         TestVenue {
@@ -1220,6 +1223,7 @@ mod tests {
         let venue = start_venue().await;
         let proxy = start_proxy(&venue.url).await;
         let mut client = connect(&proxy).await;
+
         if queued {
             proxy.fault("A").hold = true;
             send(&venue, &[frame("A", "update", 1)]);

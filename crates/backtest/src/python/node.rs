@@ -17,20 +17,10 @@
 
 use std::collections::HashMap;
 
-#[cfg(feature = "examples")]
-use nautilus_common::python::config_error_to_pyvalue_err;
 use nautilus_common::{actor::data_actor::ImportableActorConfig, python::cache::PyCache};
-#[cfg(feature = "examples")]
-use nautilus_core::python::to_pytype_err;
 use nautilus_core::python::{to_pyruntime_err, to_pyvalue_err};
 use nautilus_model::identifiers::{AccountId, ActorId, StrategyId, Venue};
 use nautilus_portfolio::python::PyPortfolio;
-#[cfg(feature = "examples")]
-use nautilus_trading::examples::strategies::{
-    CompositeMarketMaker, CompositeMarketMakerConfig, DeltaNeutralVol, DeltaNeutralVolConfig,
-    EmaCross, EmaCrossConfig, GridMarketMaker, GridMarketMakerConfig, HurstVpinDirectional,
-    HurstVpinDirectionalConfig,
-};
 use nautilus_trading::{ImportableExecutionAlgorithmConfig, ImportableStrategyConfig};
 use pyo3::{prelude::*, types::PyDict};
 
@@ -240,7 +230,7 @@ impl BacktestNode {
         PyBacktestEngine::add_python_actor(engine, &actor)
     }
 
-    /// Adds a constructed Python strategy to the engine for the given run config.
+    /// Adds a constructed strategy to the engine for the given run config.
     #[pyo3(name = "add_strategy")]
     fn py_add_strategy(
         &mut self,
@@ -272,7 +262,7 @@ impl BacktestNode {
         PyBacktestEngine::add_python_strategy(engine, &strategy)
     }
 
-    /// Adds a constructed Python execution algorithm to the engine for the given run config.
+    /// Adds a constructed execution algorithm to the engine for the given run config.
     #[pyo3(name = "add_exec_algorithm")]
     fn py_add_exec_algorithm(
         &mut self,
@@ -303,44 +293,6 @@ impl BacktestNode {
             "exec algorithm",
         )?;
         PyBacktestEngine::add_python_exec_algorithm(engine, &exec_algorithm)
-    }
-
-    /// Adds a built-in example strategy to the engine for the given run config.
-    ///
-    /// This method exists only to single-source bundled example strategy code across
-    /// Rust and Python tests/examples. It is not a first-class extension path for
-    /// adding native strategies.
-    #[pyo3(name = "add_builtin_strategy")]
-    #[cfg_attr(
-        not(feature = "examples"),
-        expect(
-            clippy::unused_self,
-            reason = "PyO3 method keeps the instance API when examples are disabled"
-        )
-    )]
-    fn py_add_builtin_strategy(
-        &mut self,
-        run_config_id: &str,
-        type_name: &str,
-        config: &Bound<'_, PyAny>,
-    ) -> PyResult<()> {
-        #[cfg(feature = "examples")]
-        {
-            let engine = self.require_engine_mut(run_config_id)?;
-
-            let register = builtin_strategy_register(type_name).ok_or_else(|| {
-                to_pytype_err(format!("Unsupported built-in strategy type: {type_name}"))
-            })?;
-            register(engine, config)
-        }
-
-        #[cfg(not(feature = "examples"))]
-        {
-            let _ = (run_config_id, type_name, config);
-            Err(to_pyruntime_err(
-                "add_builtin_strategy requires the `examples` feature",
-            ))
-        }
     }
 
     fn __repr__(&self) -> String {
@@ -378,112 +330,6 @@ impl BacktestNode {
         to_pyruntime_err(format!(
             "No engine for run config '{run_config_id}': {reason}"
         ))
-    }
-}
-
-#[cfg(feature = "examples")]
-type BuiltinStrategyRegister = for<'py> fn(&mut BacktestEngine, &Bound<'py, PyAny>) -> PyResult<()>;
-
-#[cfg(feature = "examples")]
-fn builtin_strategy_register(type_name: &str) -> Option<BuiltinStrategyRegister> {
-    match type_name {
-        "CompositeMarketMaker" => Some(register_composite_market_maker),
-        "DeltaNeutralVol" => Some(register_delta_neutral_vol),
-        "EmaCross" => Some(register_ema_cross),
-        "GridMarketMaker" => Some(register_grid_market_maker),
-        "HurstVpinDirectional" => Some(register_hurst_vpin_directional),
-        "OrderBookImbalance" => Some(super::engine::register_orderbook_imbalance),
-        _ => None,
-    }
-}
-
-#[cfg(feature = "examples")]
-fn register_composite_market_maker(
-    engine: &mut BacktestEngine,
-    config: &Bound<'_, PyAny>,
-) -> PyResult<()> {
-    let config = config.extract::<CompositeMarketMakerConfig>()?;
-    engine
-        .add_strategy(CompositeMarketMaker::new(config))
-        .map_err(to_pyruntime_err)
-}
-
-#[cfg(feature = "examples")]
-fn register_delta_neutral_vol(
-    engine: &mut BacktestEngine,
-    config: &Bound<'_, PyAny>,
-) -> PyResult<()> {
-    let config = config.extract::<DeltaNeutralVolConfig>()?;
-    engine
-        .add_strategy(DeltaNeutralVol::new(config))
-        .map_err(to_pyruntime_err)
-}
-
-#[cfg(feature = "examples")]
-fn register_ema_cross(engine: &mut BacktestEngine, config: &Bound<'_, PyAny>) -> PyResult<()> {
-    let config = config.extract::<EmaCrossConfig>()?;
-    engine
-        .add_strategy(EmaCross::from_config(config))
-        .map_err(to_pyruntime_err)
-}
-
-#[cfg(feature = "examples")]
-fn register_grid_market_maker(
-    engine: &mut BacktestEngine,
-    config: &Bound<'_, PyAny>,
-) -> PyResult<()> {
-    let config = config.extract::<GridMarketMakerConfig>()?;
-    engine
-        .add_strategy(GridMarketMaker::new(config))
-        .map_err(to_pyruntime_err)
-}
-
-#[cfg(feature = "examples")]
-fn register_hurst_vpin_directional(
-    engine: &mut BacktestEngine,
-    config: &Bound<'_, PyAny>,
-) -> PyResult<()> {
-    let config = config.extract::<HurstVpinDirectionalConfig>()?;
-    let strategy =
-        HurstVpinDirectional::new_checked(config).map_err(config_error_to_pyvalue_err)?;
-    engine.add_strategy(strategy).map_err(to_pyruntime_err)
-}
-
-#[cfg(all(test, feature = "examples"))]
-mod tests {
-    use pyo3::{Python, types::PyDict};
-    use rstest::rstest;
-
-    use crate::{config::BacktestEngineConfig, engine::BacktestEngine};
-
-    #[rstest]
-    #[case("CompositeMarketMaker")]
-    #[case("DeltaNeutralVol")]
-    #[case("EmaCross")]
-    #[case("GridMarketMaker")]
-    #[case("HurstVpinDirectional")]
-    #[case("OrderBookImbalance")]
-    fn test_builtin_strategy_register_accepts_supported_names(#[case] type_name: &str) {
-        assert!(super::builtin_strategy_register(type_name).is_some());
-    }
-
-    #[rstest]
-    fn test_builtin_strategy_register_rejects_unknown_name() {
-        assert!(super::builtin_strategy_register("UnknownStrategy").is_none());
-    }
-
-    #[rstest]
-    fn test_builtin_strategy_register_rejects_mismatched_config() {
-        Python::initialize();
-
-        let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
-        Python::attach(|py| {
-            let register = super::builtin_strategy_register("EmaCross").unwrap();
-            let config = PyDict::new(py);
-            let error = register(&mut engine, config.as_any()).unwrap_err();
-
-            assert!(error.is_instance_of::<pyo3::exceptions::PyTypeError>(py));
-        });
     }
 }
 

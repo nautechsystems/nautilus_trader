@@ -34,6 +34,7 @@ pub mod urls;
 pub(crate) mod failure;
 pub(crate) mod http;
 pub(crate) mod http_weights;
+pub(crate) mod requests;
 
 pub(crate) mod websocket;
 

@@ -30,6 +30,8 @@ from strategies.backtest_surface import QuoteCountActor
 from strategies.backtest_surface import QuoteCountActorConfig
 from strategies.backtest_surface import RoutedOrderExecutionAlgorithm
 from strategies.backtest_surface import RoutedOrderExecutionAlgorithmConfig
+from strategies.backtest_surface import RoutedOrderProbe
+from strategies.backtest_surface import RoutedOrderProbeConfig
 from strategies.backtest_surface import StreamingWhipsaw
 from strategies.backtest_surface import StreamingWhipsawConfig
 
@@ -56,6 +58,7 @@ from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import Money
 from nautilus_trader.model import NautilusDataType
 from nautilus_trader.model import OmsType
+from nautilus_trader.model import OrderStatus
 from nautilus_trader.model import Price
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import StandardMarginModel
@@ -64,9 +67,13 @@ from nautilus_trader.persistence import DataCatalogConfig
 from nautilus_trader.persistence import ParquetDataCatalog
 from nautilus_trader.persistence import RotationConfig
 from nautilus_trader.persistence import StreamingConfig
+from nautilus_trader.trading import EmaCross
 from nautilus_trader.trading import EmaCrossConfig
+from nautilus_trader.trading import ExecutionAlgorithmConfig
 from nautilus_trader.trading import ImportableExecutionAlgorithmConfig
 from nautilus_trader.trading import ImportableStrategyConfig
+from nautilus_trader.trading import SplitAlgorithm
+from nautilus_trader.trading import TwapAlgorithm
 from tests.providers import TestInstrumentProvider
 from tests.stubs import TestDataProviderPyo3
 
@@ -484,6 +491,60 @@ def test_node_registers_execution_algorithm_forms(tmp_path: Path, from_config: b
         node.dispose()
 
 
+@pytest.mark.parametrize(
+    ("algorithm_type", "params", "expected_quantities"),
+    [
+        (SplitAlgorithm, {"max_child_qty": "0.04"}, ["0.02", "0.04", "0.04"]),
+        (TwapAlgorithm, {"horizon_secs": "4", "interval_secs": "1"}, ["0.025"] * 4),
+    ],
+)
+def test_node_routes_orders_through_native_algorithm(
+    tmp_path: Path,
+    algorithm_type: type,
+    params: dict[str, str],
+    expected_quantities: list[str],
+) -> None:
+    """
+    Test node registration of a native algorithm slices and fills a routed order.
+    """
+    node, config, instrument, _ = _build_component_node(tmp_path, quote_count=8)
+    algorithm_id = ExecAlgorithmId("NODE-NATIVE")
+    algorithm_config = ExecutionAlgorithmConfig(exec_algorithm_id=algorithm_id)
+
+    try:
+        with pytest.raises(RuntimeError, match="unknown-run"):
+            node.add_exec_algorithm("unknown-run", algorithm_type(algorithm_config))
+
+        node.add_exec_algorithm(config.id, algorithm_type(algorithm_config))
+        with pytest.raises(RuntimeError, match="'NODE-NATIVE' is already registered"):
+            node.add_exec_algorithm(config.id, algorithm_type(algorithm_config))
+
+        node.add_strategy(
+            config.id,
+            RoutedOrderProbe(
+                RoutedOrderProbeConfig(
+                    instrument_id=str(instrument.id),
+                    trade_size="0.10000",
+                    exec_algorithm_id=str(algorithm_id),
+                    exec_algorithm_params=params,
+                ),
+            ),
+        )
+
+        node.run()
+        orders = node.get_engine_cache(config.id).orders()
+
+        assert sorted(order.quantity.as_decimal() for order in orders) == [
+            Decimal(quantity) for quantity in expected_quantities
+        ]
+        assert {order.status for order in orders} == {OrderStatus.FILLED}
+        assert {order.exec_algorithm_id for order in orders} == {algorithm_id}
+        assert len({order.exec_spawn_id for order in orders}) == 1
+        assert [order.is_primary for order in orders].count(True) == 1
+    finally:
+        node.dispose()
+
+
 def test_node_rejects_disposed_execution_algorithm_before_construction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -797,13 +858,6 @@ def test_node_run_fails_when_fill_cost_exceeds_cash_balance(
             assert node.run() == []
     finally:
         node.dispose()
-
-
-def test_node_exposes_builtin_strategy_registration() -> None:
-    """
-    Test node exposes builtin strategy registration.
-    """
-    assert hasattr(BacktestNode, "add_builtin_strategy")
 
 
 def test_node_empty_configs_raises() -> None:
@@ -1218,14 +1272,15 @@ def _build_ema_cross_node(
 
     node = BacktestNode([config])
     node.build()
-    node.add_builtin_strategy(
+    node.add_strategy(
         config.id,
-        "EmaCross",
-        EmaCrossConfig(
-            instrument_id=instrument.id,
-            trade_size=Quantity.from_str("0.10000"),
-            fast_period=3,
-            slow_period=6,
+        EmaCross(
+            EmaCrossConfig(
+                instrument_id=instrument.id,
+                trade_size=Quantity.from_str("0.10000"),
+                fast_period=3,
+                slow_period=6,
+            ),
         ),
     )
     return node, config

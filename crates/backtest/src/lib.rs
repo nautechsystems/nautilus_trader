@@ -59,7 +59,6 @@
 //!   to use 128-bit value types.
 //! - `mimalloc`: Uses [mimalloc](https://crates.io/crates/mimalloc) as the global allocator for
 //!   bundled Rust examples.
-//! - `plugin`: Provides a compatibility flag without enabling additional code.
 //! - `python`: Enables Python bindings from [PyO3](https://pyo3.rs).
 //! - `streaming`: Enables the `nautilus-persistence` dependency for streaming configuration.
 

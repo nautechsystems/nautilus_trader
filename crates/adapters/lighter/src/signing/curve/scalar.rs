@@ -575,6 +575,7 @@ mod tests {
             let shifted = (d as i128) << bit_off;
             let lo_mask: i128 = (1_i128 << 64) - 1;
             limbs[limb_idx] += shifted & lo_mask;
+
             if limb_idx + 1 < limbs.len() {
                 limbs[limb_idx + 1] += shifted >> 64;
             }

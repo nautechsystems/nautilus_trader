@@ -1,0 +1,37 @@
+[
+  {
+    "symbol": "BTCUSD_PERP",
+    "fundingTime": 1781596800000,
+    "fundingRate": "-0.00017203",
+    "markPrice": "0.00000000",
+    "rateType": "Regular"
+  },
+  {
+    "symbol": "BTCUSD_PERP",
+    "fundingTime": 1781625600000,
+    "fundingRate": "-0.00104930",
+    "markPrice": "0.00000000",
+    "rateType": "Regular"
+  },
+  {
+    "symbol": "BTCUSD_PERP",
+    "fundingTime": 1781654400001,
+    "fundingRate": "0.00033053",
+    "markPrice": "0.00000000",
+    "rateType": "Regular"
+  },
+  {
+    "symbol": "BTCUSD_PERP",
+    "fundingTime": 1781683200001,
+    "fundingRate": "0.00010000",
+    "markPrice": "0.00000000",
+    "rateType": "Regular"
+  },
+  {
+    "symbol": "BTCUSD_PERP",
+    "fundingTime": 1781712000000,
+    "fundingRate": "0.00010000",
+    "markPrice": "0.00000000",
+    "rateType": "Regular"
+  }
+]

@@ -1,5 +1,31 @@
 # Bybit Test Fixtures
 
+## Recent public trades
+
+The [recent linear trades fixture](http_get_trades_recent_linear_ordering.json) preserves four rows
+from a public Bybit Testnet `GET /v5/market/recent-trade?category=linear&symbol=BTCUSDT&limit=50`
+response captured on 2026-12-27. The first two rows share a trade timestamp.
+
+## API key compliance permissions
+
+The [query response](http_get_user_query_api.json) and
+[master update response](http_post_user_update_master_api.json) follow Bybit's
+[API key information](https://bybit-exchange.github.io/docs/v5/user/apikey-info) and
+[master update](https://bybit-exchange.github.io/docs/v5/user/modify-master-apikey) examples.
+The query fixture changes `readOnly` from `1` to `0` to match the documented grant requirements.
+The [permission denial response](http_post_user_update_master_api_permission_denied.json)
+is synthetic and uses Bybit's generic [permission error `10005`](https://bybit-exchange.github.io/docs/v5/error#uta).
+
+## Subaccount Bybit Pay Orders permissions
+
+- The [granted key list fixture](http_get_user_sub_apikeys_bybit_pay.json) pairs `readOnly: true`
+  with `FiatBitPay: ["FaitPayOrder"]` from the [Bybit key list response example](https://bybit-exchange.github.io/docs/v5/user/list-sub-apikeys#response-example).
+- The [revoked key update fixture](http_post_user_update_sub_api_bybit_pay.json) pairs `readOnly: 1`
+  with `FiatBitPay: []` from the [Bybit key update response example](https://bybit-exchange.github.io/docs/v5/user/modify-sub-apikey#response-example).
+
+The [key list](http_get_user_sub_apikeys.json) and [key update](http_post_user_update_sub_api.json)
+fixtures without Bybit Pay Orders omit `FiatBitPay`.
+
 ## Canceled IV-priced option order
 
 [`http_get_order_iv_canceled.json`](http_get_order_iv_canceled.json) contains a Bybit mainnet order
@@ -26,6 +52,13 @@ on 2026-12-05 with an open ETHUSDT linear position and an open ETH option positi
 fixtures come from `GET /v5/position/list` with a symbol filter and clear the pagination cursor.
 The private `position` updates replace their envelope IDs. The REST rows and the option update
 preserve empty `positionIM` and `positionMM` values. The linear update preserves `"0"` for both.
+
+## Spot order without a trigger price
+
+[`ws_account_order_spot.json`](ws_account_order_spot.json) is a private `order` update from Bybit
+mainnet, captured on 2026-12-28 after an XRPUSDC limit order was accepted. The fixture replaces the
+envelope `id`, `orderId`, and `orderLinkId` and preserves the remaining venue values, including
+the `"0.0000"` in `triggerPrice`, `takeProfit`, and `stopLoss`.
 
 ## Unified account transaction log
 

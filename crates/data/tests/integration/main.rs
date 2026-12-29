@@ -15,9 +15,12 @@
 
 #![warn(clippy::clone_on_ref_ptr)]
 
+mod aggregation;
 mod client;
 mod common;
 mod engine;
+mod option_chains;
+mod replay;
 mod subscription;
 
 #[cfg(feature = "defi")]

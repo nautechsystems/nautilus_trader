@@ -16,7 +16,7 @@
 use std::fmt::Display;
 
 use enum_dispatch::enum_dispatch;
-use nautilus_core::UnixNanos;
+use nautilus_core::{UUID4, UnixNanos};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -29,7 +29,7 @@ use super::{
     trailing_stop_limit::TrailingStopLimitOrder, trailing_stop_market::TrailingStopMarketOrder,
 };
 use crate::{
-    enums::LiquiditySide,
+    enums::{LiquiditySide, OrderStatus},
     events::OrderEventAny,
     identifiers::OrderListId,
     types::{Price, Quantity},
@@ -199,6 +199,51 @@ impl OrderAny {
 
         order.order_list_id = Some(id);
         init.order_list_id = Some(id);
+    }
+
+    /// Returns the maximum fill quantity permitted by the confirmed quantity and any pending
+    /// modification requests.
+    #[must_use]
+    pub fn pending_fill_quantity_limit(&self) -> Quantity {
+        self.core().pending_fill_quantity_limit()
+    }
+
+    /// Normalizes a requested modification quantity for [`crate::events::OrderPendingUpdate`],
+    /// keeping it when it differs from the confirmed quantity or when another update command is
+    /// already pending.
+    #[must_use]
+    pub fn pending_update_quantity(&self, quantity: Option<Quantity>) -> Option<Quantity> {
+        quantity.filter(|&qty| qty != self.quantity() || self.has_pending_update_command())
+    }
+
+    /// Returns the pending update command IDs resolved by an uncorrelated update to `quantity`,
+    /// preserving `None` entries for pending updates recorded without a causation ID.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn resolved_pending_update_command_ids(&self, quantity: Quantity) -> Vec<Option<UUID4>> {
+        self.core().resolved_pending_update_command_ids(quantity)
+    }
+
+    /// Returns the causation ID of the oldest pending update command, if recorded.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn oldest_pending_update_command_id(&self) -> Option<UUID4> {
+        self.core().oldest_pending_update_command_id()
+    }
+
+    /// Returns the causation IDs of pending commands currently tracked on the order,
+    /// optionally filtered by command status.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn pending_command_ids(&self, status: Option<OrderStatus>) -> Vec<UUID4> {
+        self.core().pending_command_ids(status)
+    }
+
+    /// Returns whether any timed-out or superseded quantity upsizes remain awaiting a venue outcome.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_pending_quantity_upsizes(&self) -> bool {
+        self.core().has_pending_quantity_upsizes()
     }
 
     fn core(&self) -> &OrderCore {

@@ -5,8 +5,8 @@ perpetual futures, with Ethereum zero-knowledge rollup settlement and off-chain 
 sequencing. The adapter supports both Lighter and its Robinhood Chain deployment.
 
 The `nautilus-lighter` crate provides Rust data and execution clients, typed REST and WebSocket
-models, and native L2 signing. Lighter Core (the `Lighter` deployment) accepts ECDSA and Schnorr API
-keys. Robinhood Chain accepts Schnorr keys.
+models, and native L2 signing. The adapter accepts ECDSA and Schnorr API keys on Lighter Core
+(the `Lighter` deployment) and Robinhood Chain.
 
 :::warning[Signing safety]
 Do not create NautilusTrader instances with Python `os.fork()` or the `multiprocessing` `fork` start
@@ -39,6 +39,7 @@ integrator revocation. Live nodes consume the data and execution clients through
 
 Review each tester's module-level constants, such as `LIGHTER_ENVIRONMENT`, before running it. Rust and
 Python testers connect immediately; these constants do not read environment variables.
+For a fresh testnet account, follow [Testnet setup](#testnet-setup).
 
 :::warning
 Every execution tester submits orders by default. The Rust `lighter-exec-tester` targets Lighter Mainnet;
@@ -110,10 +111,13 @@ live market data, full market lifecycle tracking, and limit/market order executi
 
 Validation coverage differs by market and payout:
 
-- **Mainnet, live**: Native Up/Down discovery, rollover, market data across reconnects, order execution,
+- **Native Up/Down, live on Mainnet**: Discovery, rollover, market data across reconnects, order execution,
   YES and NO positions, payouts, and recovery after restarts.
-- **Testnet, live**: Verdict discovery and market data, but not order execution.
-- **Automated tests only**: Void and continuous payouts.
+- **Verdict, live on Mainnet**: Discovery, market data, order placement, amendment, cancellation (including
+  during the taker delay), batches, and open-order recovery after a restart, but not fills or payouts.
+- **Verdict, live on Testnet**: Discovery, market data across reconnects, and settlement closes, including one
+  at a continuous price, but not order execution.
+- **Automated tests only**: Balance updates for void and continuous payouts.
 
 #### Select markets
 
@@ -124,12 +128,14 @@ one book per outcome; their prices need not sum to 1, and each book settles sepa
 | Markets                    | Environment | Filter                              |
 | -------------------------- | ----------- | ----------------------------------- |
 | Native Up/Down series      | Mainnet     | `tag`, for example `eth-updown-15m` |
+| Verdict prediction markets | Mainnet     | `creator_account_index = 777784`    |
 | Verdict prediction markets | Testnet     | `creator_account_index = 11`        |
 | Known events or books      | Either      | `event_ids` or `market_ids`         |
 
 - **Creator**: Discovery returns events from every creator unless you filter it. Verdict publishes its
   [creator account](https://docs.verdict.exchange/developers/) per environment, so confirm the Mainnet
-  value there before trading. The operator, which can be a separate account, runs the event's books.
+  value in the `creators` field of its market list before trading. The operator, which can be a separate
+  account, runs the event's books.
 - **Up/Down windows**: The symbol ends with the window's start time in Unix seconds, for example
   `ETH-UPDOWN-15M-1797489900`. Trading opens earlier, at `activation_ns`, and books can be empty or one-sided
   until the window starts. To find the current window, compare the time with `info["event_start_at"]` and
@@ -216,7 +222,8 @@ rather than on the expiration time.
   valid tick and size increments, limit prices strictly inside `(0, 1)` (`[1, settlement_cap - 1]`
   venue ticks), minimums, and any positive `order_quote_limit`.
 - **Cancellation**: Cancellations remain enabled during freezes, after the trading window ends,
-  and even if `binary_options` is unset while orders stay open.
+  and even if `binary_options` is unset while orders stay open. They also work
+  [before acceptance](#cancel-before-acceptance), including during a taker delay.
 - **Taker delays**: Applies to binary option transactions and any higher-nonce transaction sharing
   the same API key while a delayed predecessor is in flight (pure perpetual and spot traffic is
   unaffected). `ActiveDelay` selects a nonnegative integer millisecond value from event
@@ -355,6 +362,7 @@ the adapter never infers deployment behavior from that ID.
 
 URL overrides for private gateways or local test fixtures affect only transport, preserving deployment
 signing, settlement currency, and attribution. They also preserve the selected credential namespace.
+Use REST and WebSocket URLs for the same deployment and environment as the credentials.
 Both configs default to mainnet; set `environment` explicitly for testnet.
 
 The data client appends `readonly=true` to its WebSocket URL. This query parameter does not prevent
@@ -395,15 +403,50 @@ and private key from the same deployment and environment:
 
 Do not mix accounts or keys across rows, even between testnets with signing chain ID 300.
 
+### Testnet setup
+
+Fund the account on the deployment you plan to use before registering an API key.
+
+- **Lighter Core Testnet.** Replace the example address with your wallet's public address. Call
+  the faucet once per address to create the trading account and credit test USDC.
+
+  ```bash
+  LIGHTER_SETUP_L1_ADDRESS="0xYOUR_ETHEREUM_ADDRESS"
+
+  curl -fsS --get "https://api.testnet.lighter.xyz/api/v1/faucet" \
+    --data-urlencode "l1_address=${LIGHTER_SETUP_L1_ADDRESS}"
+  ```
+
+  After a successful request, allow about a minute for the account to appear in the
+  [account lookup](#find-the-account-index). If the request fails, check the lookup before retrying.
+  Once the account appears, [create an ECDSA key](#create-an-ecdsa-key). See
+  [Lighter's faucet instructions](https://docs.lighter.xyz/developers/binary-options/deploy-tutorial#id-1.-install-and-configure).
+- **Robinhood Testnet.** Connect your wallet in the [Robinhood Testnet app](https://rhctestnet.lighter.xyz).
+  If you need a funded test account, ask Lighter for the Robinhood Testnet funding steps through the
+  channels in its [developer guide](https://docs.lighter.xyz/developers/readme). Once the account shows
+  available test USDG, use the Robinhood Testnet REST URL for the [account lookup](#find-the-account-index)
+  and [create an ECDSA key](#create-an-ecdsa-key) for that account.
+
+A Core Testnet hard reset clears accounts, balances, and keys. After a reset, repeat funding, account
+lookup, and key registration. See
+[Lighter's testnet environments guide](https://docs.lighter.xyz/developers/getting-started/environments#ethereum-contracts-testnet-sepolia).
+
+Both clients default to Mainnet. Set `environment` to Testnet and select the same deployment on both
+clients as shown in the [configuration example](#configuration-example). In Python, use
+`LighterEnvironment.TESTNET` with `LighterDeployment.LIGHTER` or `LighterDeployment.ROBINHOOD`.
+Use the matching [testnet credential variables](#api-credentials) for private streams and execution.
+Check the [tester defaults](#examples) before running an example.
+
+### Find the account index
+
 1. Sign in to the target deployment. Select or create the trading account and intended sub-account
    before generating its API key.
-1. Follow Lighter's
-   [account-index lookup](https://docs.lighter.xyz/api/account/accountsbyl1address)
-   against the deployment's REST URL. Replace the Lighter Mainnet URL below for
-   [other deployments](#deployments-and-environments):
+1. Follow Lighter's [account-index lookup](https://docs.lighter.xyz/api/account/accountsbyl1address)
+   using the REST URL for your [deployment and environment](#deployments-and-environments).
+   This example uses Lighter Core Testnet.
 
    ```bash
-   LIGHTER_SETUP_API_URL="https://mainnet.zklighter.elliot.ai"
+   LIGHTER_SETUP_API_URL="https://api.testnet.lighter.xyz"
    LIGHTER_SETUP_L1_ADDRESS="0xYOUR_ETHEREUM_ADDRESS"
 
    curl -sS --get \
@@ -414,8 +457,24 @@ Do not mix accounts or keys across rows, even between testnets with signing chai
    Read the selected `sub_accounts` entry's `index`. A wallet can own a main account and sub-accounts,
    each with separate indexes and keys.
 
-Use ECDSA or Schnorr on Lighter Core mainnet and testnet. Use Schnorr on Robinhood Chain.
-If you already have a supported key on your selected account, skip to
+### Choose an API key type
+
+Use ECDSA for new keys on Lighter Core and Robinhood Chain. The adapter also accepts legacy Schnorr
+keys on both deployments.
+
+:::warning
+Migrate Schnorr keys before January 15, 2027, the deprecation date for both deployments. Lighter
+leaves the cutoff time and time zone unspecified, along with how it will handle in-flight Schnorr
+transactions and whether it will accept existing Schnorr-signed API auth tokens after the cutoff.
+See [Lighter's deprecation announcement](https://t.me/lighter_api_updates/220).
+:::
+
+Existing read-only tokens remain valid until their own expiry. A read-only token grants only `read.*`
+scopes for either one account or the master account and its subaccounts. Lighter leaves creation of
+new read-only tokens with Schnorr-signed auth after the cutoff unspecified. See
+[read-only authentication](https://docs.lighter.xyz/developers/integration-guides/api-keys#read-only-authentication).
+
+If your selected account already has a registered ECDSA key, skip to
 [configuration](#configure-and-verify-the-key).
 
 Use an unused API key index in `[4, 254]` when registering a key. Lighter reserves `[0, 3]` for its
@@ -424,31 +483,39 @@ apps, and Robinhood also reserves `157`. To list occupied slots, use `api_key_in
 the previous key. See
 [Lighter API keys](https://docs.lighter.xyz/developers/integration-guides/api-keys).
 
-### Create an ECDSA key on Lighter Core
+### Create an ECDSA key
 
-On the selected account's API key page, choose **Generate API Key**. The Core app generates an ECDSA
-key by default. Approve registration with the account's L1 wallet. Save the generated L2 API private
-key and its slot index before closing the dialog. Lighter does not display the private key again.
+- **Web app**. Open the selected account's API key page and choose **Generate API Key**. The Core app
+  defaults to ECDSA. If the app offers a key type choice, select ECDSA. Approve registration with the
+  account's L1 wallet. Save the generated L2 API private key and its slot before closing the dialog.
+  Lighter does not display the private key again. Use the SDK if the app offers no ECDSA registration.
+- **Python SDK**. Use `lighter-sdk` 1.3.3 or later and follow the
+  [Python SDK example](https://docs.lighter.xyz/developers/integration-guides/ecdsa-api-keys#python-and-go).
+  Generate a key with `lighter.create_api_key()` and initialize `SignerClient` with that private key at
+  the chosen slot. Call `change_api_key()` with the new public key, the slot, and the account owner's L1
+  key. Use the REST URL and L2 signing chain ID for the selected
+  [deployment and environment](#deployments-and-environments).
+- **Smart-contract wallet or multisig**. Follow Lighter's
+  [on-chain registration procedure](https://docs.lighter.xyz/developers/integration-guides/ecdsa-api-keys#on-chain-smart-contract-wallets-multi-sig).
 
-For programmatic registration, follow Lighter's
-[Python SDK example](https://docs.lighter.xyz/developers/integration-guides/ecdsa-api-keys#python-and-go).
-Use `lighter-sdk` 1.3.2 or later. Generate a fresh key with `lighter.create_api_key()`, initialize
-`SignerClient` with that private key at the chosen slot, and call `change_api_key()` with the new
-public key, the slot, and the account owner's L1 key. Use the REST URL and L2 signing chain ID
-for the selected [deployment and environment](#deployments-and-environments).
-For a smart-contract wallet or multisig, use Lighter's
-[on-chain registration procedure](https://docs.lighter.xyz/developers/integration-guides/ecdsa-api-keys#on-chain-smart-contract-wallets-multi-sig).
+### Migrate a Schnorr key
+
+1. List the keys on each deployment and environment you use with `api_key_index=255` in the
+   [key lookup](#configure-and-verify-the-key). A `key_type` of `0` indicates Schnorr and `1` indicates
+   ECDSA. If a record omits `key_type`, verify the key locally before replacing it.
+1. Register a new ECDSA key at an unused index. Reapply any key restrictions to the new slot.
+   Lighter does not carry restrictions over from the old slot.
+1. Wait for `/apikeys` to return the new ECDSA address at that slot. Change the private key and API key
+   index together, then restart the client. The client fetches the nonce for the new slot at startup.
+1. Revoke the old key after all clients using it have switched. Follow
+   [Lighter's migration procedure](https://docs.lighter.xyz/developers/integration-guides/ecdsa-api-keys#switching-key-types).
 
 ### Create a Schnorr key
 
-On Robinhood Chain, choose **Generate API Key** on the selected account's API key page to generate
-a Schnorr key. Approve registration with the account's L1 wallet. Save the L2 API private key and its
-slot index before closing the dialog. See
-[Robinhood API keys](https://docs.lighter.xyz/developers/robinhood-chain/overview#api-keys).
-
-To generate a Schnorr key on Lighter Core, use the same SDK registration steps with
-`lighter.create_schnorr_api_key()` as the generator. The SDK selects the registration transaction
-type from the generated public key. See
+Before January 15, 2027, you can generate a legacy key where the web app offers the **ECDSA** toggle.
+Turn it off, approve registration with the account's L1 wallet, and save the API private key with 80 hex
+digits (40 bytes) and its slot. To generate a legacy key programmatically, use `lighter.create_schnorr_api_key()`.
+The SDK selects the registration transaction type from the generated public key. See
 [Lighter's key-type guidance](https://docs.lighter.xyz/developers/integration-guides/ecdsa-api-keys#using-the-sdks).
 
 ### Configure and verify the key
@@ -471,21 +538,22 @@ type from the generated public key. See
      --data-urlencode "api_key_index=${LIGHTER_SETUP_API_KEY_INDEX}"
    ```
 
-Success returns `"code": 200` and a row with the selected indexes. On Lighter Core, check that
-`key_type` is `1` for ECDSA or `0` for Schnorr. For ECDSA, `public_key` contains a
-[Lighter-derived address](https://docs.lighter.xyz/developers/integration-guides/ecdsa-api-keys#how-the-api-shows-ecdsa-keys).
-The lookup returns only public metadata. See [API credentials](#api-credentials) for the ECDSA
-startup check.
+The unauthenticated lookup returns public metadata. Success returns `"code": 200` and a row with the
+selected indexes.
 
-For Schnorr on Core or Robinhood Chain, initialize Lighter's Python SDK `SignerClient` with the
-selected REST URL, L2 signing chain ID, account index, and `api_private_keys={api_key_index: private_key}`
-using the same L2 API private key configured in Nautilus. Call `check_client()` locally. A return
-value of `None` confirms that the derived Schnorr public key matches `public_key` at the selected slot.
+- **ECDSA**. Check for `key_type: 1` and the expected `0x` address in `public_key`, ignoring the case of
+  its hex digits. Core uses `LIGHTER_L2_ECDSA_V1` and Robinhood Chain uses `LIGHTER_RH_ECDSA_V1` in both
+  environments. See [Lighter's address derivation](https://docs.lighter.xyz/developers/integration-guides/ecdsa-api-keys#how-the-api-shows-ecdsa-keys)
+  or use the [adapter's verification](#ecdsa-verification).
+- **Schnorr**. Check for `key_type: 0` when the field is present. In the Python SDK, initialize
+  `SignerClient` with the selected REST URL, L2 signing chain ID, account index, and
+  `api_private_keys={api_key_index: private_key}` using your configured L2 API key. Call `check_client()`
+  locally. A return value of `None` means the derived Schnorr public key matches `public_key` at that slot.
 
 :::warning
 Lighter API keys authorize trading, private account access, and some withdrawal operations. Store
-the private key in a secret manager or protected environment configuration. Do not commit it to a
-repository or share it in logs.
+the private key in a secret manager or protected environment configuration. Keep both your L1 wallet
+key and L2 API private key out of repositories, logs, and support messages.
 :::
 
 ## Integrator attribution
@@ -519,7 +587,8 @@ Before trading, approve the integrator with a non-maker-only key on the same acc
 
 To revoke approval on either mainnet when leaving the adapter, send `ApproveIntegrator` with
 `approval_expiry = 0` and zero maximum fees. The next execution-client startup with a non-maker-only
-key renews zero-fee approval on every tier of either mainnet. The commands below support Lighter Mainnet only.
+key renews zero-fee approval on every tier of either mainnet. The commands below support Lighter only,
+not Robinhood, and select Mainnet by default.
 
 ```bash
 export LIGHTER_API_KEY_INDEX=5
@@ -528,6 +597,9 @@ export LIGHTER_ACCOUNT_INDEX=123456
 cargo run -p nautilus-lighter --bin lighter-integrator-revoke           # Lighter Mainnet
 ```
 
+The command accepts at most one argument, `mainnet` (default) or `testnet`, and rejects unknown or extra
+arguments.
+
 Script source:
 [`crates/adapters/lighter/bin/integrator_revoke.rs`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/lighter/bin/integrator_revoke.rs).
 
@@ -535,11 +607,33 @@ Script source:
 # Python (PyO3 binding) - reads the same env vars as the Rust bin
 from nautilus_trader.adapters.lighter import revoke_lighter_integrator
 
-await revoke_lighter_integrator()  # Lighter Mainnet (default)
+print(await revoke_lighter_integrator())  # Lighter Mainnet (default)
 ```
 
-The Rust command displays the action and waits for Enter before signing or sending. Abort with `Ctrl+C`
-if it is wrong. The Python binding does not prompt; review the active environment variables before calling it.
+- **Rust command**: Displays the action and waits for confirmation before it contacts the venue. Only Enter
+  on an empty line confirms. On any other text or at the end of input, it sends nothing and exits with an
+  error. Abort with `Ctrl+C` if the action is wrong.
+- **Python binding**: Does not prompt. Review the active environment variables before calling it.
+
+#### Checking the result
+
+Both return once the venue accepts the transaction. A submitted revocation is
+[not proof that the venue executed it](https://docs.lighter.xyz/developers/getting-started/core-concepts#transaction-lifecycle).
+Look up the transaction hash from the output on the selected network's
+[REST URL](#deployments-and-environments):
+
+```bash
+curl "https://mainnet.zklighter.elliot.ai/api/v1/tx?by=hash&value=TX_HASH"
+```
+
+The [`status`](https://docs.lighter.xyz/developers/reference/data-structures-constants-and-errors#transaction-status-mapping)
+is `2` when the venue executed the transaction, `0` when it failed, and `1` or `3` while it is pending.
+With status `2`, an error in the `ae` field of `event_info` also means that the revocation failed.
+
+If the submission fails, the outcome can be unknown. The error of the Rust command names the transaction
+hash and nonce. Follow
+[Retrying safely](https://docs.lighter.xyz/developers/getting-started/core-concepts#retrying-safely) before
+you retry.
 
 ## Data subscriptions
 
@@ -581,8 +675,10 @@ REST and WebSocket support `1m`, `5m`, `15m`, `30m`, `1h`, `4h`, `12h`, and `1d`
 shorter periods: subscriptions reject `1w` locally. REST requests accept it, but Lighter Mainnet returns
 `20001 invalid param`, and the [REST schema](https://docs.lighter.xyz/api/candlesticks/candles) omits it.
 
-REST history skips gap rows with missing, null, or nonpositive OHLC values: they cannot form valid
-Nautilus bars. Later valid rows still load.
+REST history includes completed bars whose close falls within the inclusive request bounds.
+Each bar stores the candle open in `ts_event` and the exact close in `ts_init`.
+
+REST history skips gap rows with missing, null, or nonpositive OHLC values. Later valid rows still load.
 
 Set `LighterCandlesQuery.merge_mark_price` to `true` to merge mark-price samples into REST trade candles.
 `LighterCandle` keeps optional uppercase `O`, `H`, `L`, and `C` fields for unadjusted prices that differ
@@ -608,12 +704,39 @@ from lowercase OHLC. Nautilus bar history uses lowercase OHLC and leaves the opt
   terminal orders and native fills, verify settlement receipts against its exposure, and authorize
   the same final YES price before the close can publish.
 - **Trades**: Trade subscriptions use the public WebSocket stream and exclude `market-settlement` rows.
-  Perpetual and spot trade history uses public `/api/v1/recentTrades` without credentials, filtering at
-  most 100 trades to the requested time range without pagination. Binary option trade history always
-  paginates public `/api/v1/trades` with `type=trade` (also filtering `market-settlement` locally) so
-  open and closed books remain queryable even when `recentTrades` is empty.
+  Perpetual and spot trade history fetches up to 100 recent trades from public `/api/v1/recentTrades`
+  without credentials or pagination. Binary option trade history always paginates public `/api/v1/trades`
+  with `type=trade` (also filtering `market-settlement` locally) so open and closed books remain queryable
+  even when `recentTrades` is empty. Both history paths filter the fetched trades to the inclusive request
+  bounds and use venue trade time for both `ts_event` and `ts_init`.
 
 See [Funding rates](#funding-rates) for live and historical funding semantics.
+
+### Data request results
+
+While the data event receiver is open, the data client completes each accepted request for instruments, book
+snapshots, trades, bars, or funding rates exactly once, with its original request ID:
+
+- **Success**: The client emits a response. An empty bars or funding rates response means that no rows matched. For
+  perpetual and spot trades, it means that no recent trade matched, because the request covers recent trades only.
+- **Failure**: The client emits `DataRequestFailed` with the reason. This includes a venue error, and a
+  `request_instrument` call for an unlisted instrument or for a binary option while `binary_options` is unset.
+- **Shutdown**: Stopping, disconnecting, resetting, or disposing of the client cancels pending requests. Each
+  one completes with `DataRequestFailed` and without data. If the result of a request is already complete at that
+  moment, the client can still deliver the response instead.
+
+The client refuses a request it cannot start, such as a bar request for an instrument it has not loaded, or any
+new request between shutdown and reconnection. The data engine completes a refused request as failed.
+
+A failure other than a cancellation can carry data:
+
+- **Bars and funding rates**: The failure includes any rows from completed pages, oldest first and within the
+  request `limit`. No page is missing between these rows, only the end of the range. To continue a request that
+  set `start`, move `start` to just after the `ts_init` of the last row, and subtract the received rows from any
+  `limit`. A repeat of the whole range delivers the same rows again.
+- **Trades, instruments, and book snapshots**: The failure includes no data. Binary option trade pages arrive
+  newest first, so a partial result would lack the older trades. When binary option discovery fails,
+  `request_instruments` publishes no definitions.
 
 ### Unsupported data requests
 
@@ -664,9 +787,9 @@ Deltas and depth share a recovery episode for each market:
 Recovery never ends in a failed state. Rejected replacements and subscriptions replayed after reconnect keep
 retrying at the growing interval. A late snapshot still restores the book.
 
-A venue rejection attributed to the book (`30012`) fails a waiting initial subscribe call, even
-during recovery. Recovery continues only if another consumer remains. Later subscriptions start
-afresh, and other markets recover independently.
+A venue rejection attributed to the book (`30012`, `23001`, or `30005`) fails a waiting initial
+subscribe call, even during recovery. The adapter keeps subscribing only if another consumer remains. Later
+subscriptions start afresh, and other markets recover independently.
 
 See [Order book recovery ownership](../developer_guide/adapters.md#order-book-recovery-ownership)
 for the shared recovery machinery and adapter responsibilities.
@@ -835,8 +958,9 @@ Event ordering can delay cancellation delivery. See
 `cancel_order` on a live Nautilus OCO leg also requests cancellation of its live peer. These are two independent
 transactions that can succeed or fail separately: Lighter's single-order cancellation leaves the peer open.
 
-Await `OrderAccepted` for the target leg. Its peer needs a known venue binding or retained grouped submission
-index. `batch_cancel_orders` also includes live OCO peers, submitting each selected order once.
+The target leg can be canceled [before acceptance](#cancel-before-acceptance) once its group is sent. Its peer
+needs a known venue binding or retained grouped submission index. `batch_cancel_orders` also includes live OCO
+peers, submitting each selected order once.
 
 :::warning
 Keep `StrategyConfig.manage_contingent_orders = false` (the default) for native groups. Enabling
@@ -1155,14 +1279,38 @@ On ambiguous delivery, the adapter retains pending state for reconciliation and 
 A later cancellation replaces an earlier recovery probe after transport accepts its frame or delivery
 becomes ambiguous. A local refusal preserves the earlier probe.
 
+#### Cancel before acceptance
+
+You can request cancellation before `OrderAccepted`, including during a taker delay. Until the venue order ID
+is known, the adapter targets the order's client order index. The cancel uses the same API key as the create
+and normally takes a higher nonce, so the create executes first. The outcome depends on the order:
+
+- **Resting order**: Emits `OrderAccepted`, then `OrderCanceled`. `OrderAccepted` moves the order from
+  `PENDING_CANCEL` to `ACCEPTED` even though the cancel is still pending. If the WebSocket update that
+  confirms acceptance also shows a reduced quantity or a triggered conditional limit, the adapter next emits
+  `OrderUpdated`, `OrderTriggered`, or both in that order.
+- **Resting order, status query first**: If an order status query reports the cancellation before the
+  WebSocket reports the order, `OrderCanceled` can arrive without an earlier `OrderAccepted`.
+- **Refused cancel**: Emits `OrderCancelRejected`, which can arrive before `OrderAccepted`.
+  The refusal does not close the order.
+- **Child of a native group**: Emits only `OrderCanceled`, without a venue order ID, when the venue creates and
+  cancels the child before reporting it open.
+- **Create ends first**: Emits the order's own outcome, such as `OrderRejected` or an IOC `OrderCanceled`. If
+  the venue then refuses the late cancel, the strategy receives no `OrderCancelRejected`, because the order is
+  already closed.
+- **Unsent or untracked order**: Receives `OrderCancelDenied` if the client has neither a venue order ID nor a
+  client order index for it, or if the order is an OCO leg whose group is not yet sent. Before
+  `OrderSubmitted`, cancel-all omits an order without a client order index and emits no denial for it.
+
 #### Modification confirmation
 
 Wait for `OrderUpdated`, `OrderModifyDenied`, or `OrderModifyRejected` before modifying an order again.
 Only one modification per order can remain unresolved; a second receives `OrderModifyDenied` without
 resolving the first.
 
-Pending cancellation denies modification. During pending modification, cancellation remains available
-but its outcome waits for modification resolution.
+A modification receives `OrderModifyDenied` until the venue order ID is known. Pending cancellation denies
+modification. During pending modification, cancellation remains available but its outcome waits for
+modification resolution.
 
 Matching `account_tx` failures emit `OrderModifyRejected`. Executed results emit `OrderUpdated` once the
 current WebSocket order shape matches. A `sendTx` or `sendTxBatch` acknowledgement alone does not confirm
@@ -1457,7 +1605,8 @@ native trades account for that quantity.
 Startup mass status can include queued WebSocket trades when matching order reports and the venue
 position confirm their effect. Other queued trades stay on the live stream, and mass status marks
 the reports incomplete. It retains unrelated REST orders and fills. It can also reuse an earlier
-snapshot when the venue evidence establishes the position before the queued trades.
+snapshot when the venue evidence establishes the position before the queued trades. For a perpetual, this
+reuse also needs current [coverage](#position-snapshots-and-updates).
 
 The adapter waits briefly when a new REST-only fill lacks matching order or position evidence.
 It also waits for missing trades when a REST `Filled` report describes an external order accepted
@@ -1525,8 +1674,32 @@ Perpetuals use one net position per market. Spot balances use account asset stat
   cache without affecting cached binary option positions.
 - Retains cached positions for unmapped or unparsable rows to prevent false flat reports.
 
-Reconnect invalidates snapshot market coverage. Bounded reconciliation reports an absent touched market
-as flat only with current coverage. Unmapped or malformed rows leave mass status incomplete instead of proving flat.
+Reconnect invalidates snapshot market coverage, and only a new `subscribed/account_all_positions`
+snapshot restores it. A market with an unmapped or malformed row also lacks coverage until a later
+snapshot covers it or an update brings a valid row. Bounded reconciliation reports an absent touched
+market as flat only with current coverage. While a market lacks coverage:
+
+- **Position queries** fail when their scope includes the market.
+- **Mass status** omits a cached perpetual position, logs a warning, and remains incomplete. Markets with
+  coverage are still reported.
+- **Historical fills** in a startup lookback follow the
+  [order-only projection](../concepts/execution/reconciliation.md#order-only-fill-projection) rules.
+
+Missing coverage alone does not delay startup. If a snapshot arrives during the startup queries and shows
+a changed position, startup fails unless [trade evidence](#startup-position-checks) explains the change
+or the node's cached position already matches. Restart the node to connect with a new snapshot.
+
+:::warning
+When startup omits a perpetual position, the node can start with a missing or incorrect position. A later
+fill that reduces the venue position can then open a position on the opposite side in the node. The node
+keeps it until a position check corrects it, because a later venue snapshot only logs the difference.
+
+To correct the position, set `position_check_interval_secs` on `LiveExecutionEngineConfig`.
+[Position checks](../concepts/execution/reconciliation_runtime.md#position-checks) are disabled by default
+and need complete account coverage. A correction without matching fills also needs
+`generate_missing_orders`, which is enabled by default. A recent fill that cannot be applied delays it
+until `position_check_threshold_ms` has passed.
+:::
 
 Incremental `update/account_all_positions` frames replace nonzero positions, flatten explicit zeros,
 and retain omitted markets. Empty updates retain all positions.
@@ -1597,6 +1770,8 @@ Historical funding requests use public `/api/v1/fundings`, not account-specific 
 
 - `1h` resolution sets `interval=60`.
 - `direction=long` stays positive. `short` becomes negative.
+- `request_funding_rates` applies inclusive request bounds to settlement times. Each row uses its settlement
+  time for both `ts_event` and `ts_init`.
 - Pagination covers the requested range up to the adapter's [page cap](#historical-request-limits),
   subject to an explicit `limit`.
 
@@ -1844,16 +2019,39 @@ across all sockets on the IP. A message-rate (`30009`) or in-flight (`30010`) re
 to five times before the current attempt fails. A failed replay keeps its subscription intent for
 the next reconnect.
 
+- **Subscription count**: Each client opens one WebSocket connection, and each channel for each market is one
+  subscription. A binary option market with book, quote, trade, and status subscriptions uses four.
+- **Testnet cap**: Lighter publishes no Testnet limit. In live validation, Testnet accepted 100 subscriptions
+  per connection.
+- **Subscription-limit rejection (`23001`)**: Fails the rejected subscribe calls, and the data client logs each
+  error. Accepted subscriptions keep running. Unsubscribe from other channels before subscribing again, or
+  split the markets across clients within the limits for your IP.
+- **Invalid-channel rejection (`30005`)**: Fails subscribe calls for channels that Lighter does not serve, such
+  as those of a delisted market, and the data client logs each error. Accepted subscriptions keep running.
+  Lighter still accepts subscriptions for some inactive markets, so the outcome depends on its answer and not
+  on the market status.
+- **Rejection attribution**: Lighter does not name the channel in a `23001` or `30005` rejection. The adapter
+  waits for the answers to the other subscribes in flight before it fails the rejected one. If both codes
+  arrive during that wait, the error can name both. If a rejection arrives after its subscribe was retried,
+  canceled, or timed out, the adapter can fail a different pending subscribe with that code, even when its
+  channel is valid. Subscribe to that channel again. The adapter retries pending subscribes itself when Lighter
+  reports a rate limit, or when a canceled subscribe leaves it unclear which one was rejected.
+- **Unanswered subscribes**: A subscribe that Lighter never answers can leave a subscribe rejected with `23001`
+  or `30005` waiting until the connection resets. For books, that wait applies only with
+  `book_snapshot_timeout_secs = 0`. If Lighter accepted the unanswered subscribe, unsubscribing from its
+  channel also ends the wait.
+
 ### Historical request limits
 
 Bar, funding, and binary option trade history cap at 500 REST pages: up to 250,000 bars, 49,500 hourly
 funding intervals, or 50,000 binary option trades. Completion on the final page succeeds, as does an
 explicit-`start` bar or funding request satisfying its explicit `limit`.
 
-Uncovered bar or funding ranges return `LighterHttpError::HistoryIncomplete` without partial history or
-retry, and the data client logs the error without emitting a response. Exhausted or stalled binary
-option trade pagination returns `LighterHttpError::Parse`; the data client logs the error and emits
-`DataEvent::RequestFailed`. Narrow the range to continue.
+Uncovered bar or funding ranges return `LighterHttpError::HistoryIncomplete` without retry. Exhausted or
+stalled binary option trade pagination returns `LighterHttpError::Parse`. The data client completes either
+request as failed; see [Data request results](#data-request-results) for the rows that a failure includes.
+Narrow the range to continue. For binary option trades, use a later `start`: an earlier `end` does not reduce
+the number of pages.
 
 ## Volume quota and no-fill quoting
 
@@ -1930,8 +2128,9 @@ subscription does not require an initial transaction update.
 Only `subscribed/account_all_positions` satisfies position readiness; live updates do not.
 REST account payloads are never a fallback.
 
-Transparent reconnects and auth rotations do not re-enter `connect()`. Positions persist until the next
-`subscribed/account_all_positions` applies snapshot replacement rules. Live updates merge without evicting
+Transparent reconnects and auth rotations do not re-enter `connect()`. Cached positions persist until
+the next `subscribed/account_all_positions` applies snapshot replacement rules, but a reconnect
+invalidates their [coverage](#position-snapshots-and-updates). Live updates merge without evicting
 omitted markets.
 
 ## API credentials
@@ -1941,15 +2140,9 @@ Signing requires three credentials:
 - Account index: numeric Lighter account identifier.
 - API key index: numeric API key slot. Use an unreserved index in `[4, 254]`. Robinhood also reserves `157`.
   Do not use `[0, 3]` or `255`. `255` is an `apikeys` query sentinel, not a signing key.
-- API private key: registered L2 API private key in hex, with or without a `0x` prefix. Lighter Core
-  mainnet and testnet accept secp256k1 ECDSA keys with 64 hex digits (32 bytes) and ECgFp5 Schnorr keys
-  with 80 hex digits (40 bytes). Robinhood Chain accepts only Schnorr keys.
-
-For ECDSA credentials, the execution client checks that `/apikeys` identifies the configured slot
-as ECDSA and returns the address derived from the local key. The check runs at startup, before
-authenticated reports requested while disconnected, and before standalone tools use the key.
-A missing or mismatched slot stops the operation before authentication. See the
-[Lighter ECDSA key guide](https://docs.lighter.xyz/developers/integration-guides/ecdsa-api-keys).
+- API private key: registered L2 API private key in hex, with or without a `0x` prefix. The adapter
+  accepts secp256k1 ECDSA keys with 64 hex digits (32 bytes) and ECgFp5 Schnorr keys with 80 hex
+  digits (40 bytes) on mainnet and testnet for both deployments.
 
 Config values take precedence. Missing fields or empty or whitespace-only private keys fall back to the
 environment variable for the selected `deployment` and `environment`.
@@ -1968,6 +2161,28 @@ books, trades, bars, and funding use public endpoints without credentials.
 The data config accepts credential fields for compatibility, but the client does not parse or use them.
 Malformed credentials do not prevent public data startup. The Rust `has_credentials()` methods on both configs
 and the data client check field presence, including environment fallback; they do not validate credentials.
+
+### ECDSA verification
+
+The execution client verifies that `/apikeys` lists the configured account and slot with `key_type: 1`
+and the address derived for the selected deployment. It checks at startup and before authenticated
+reports requested while disconnected. A missing or mismatched slot stops the operation before
+authentication. [Emergency account cleanup](#emergency-account-cleanup) and the Core-only integrator
+revocation and trade probe tools also verify the key before use.
+
+For direct Rust HTTP calls, use `Credential::resolve_for_deployment` to select the deployment and
+environment. Pass the corresponding REST URL to `LighterHttpClient::new`. The HTTP client defaults to
+a Core URL when you omit the URL. `Credential::new` and `Credential::resolve` use the Core address domain.
+Call `client.verify_ecdsa_api_key(Some(&credential)).await?` before creating an auth token or signing a
+transaction.
+
+### ECDSA signing format
+
+Transactions use EIP-191 over the raw 40-byte transaction hash, which includes the L2 signing chain
+ID. Auth tokens use EIP-191 over the ASCII `deadline:account_index:api_key_index` message.
+Both use compact 64-byte low-S `r || s` signatures without a recovery byte. Auth tokens encode the
+signature as hex without `0x`. See
+[Lighter's signing specification](https://docs.lighter.xyz/developers/integration-guides/ecdsa-api-keys#signing-without-the-sdk).
 
 ## Configuration
 
@@ -2046,6 +2261,9 @@ during `connect` before execution queries and live dispatch.
 
 ### Configuration example
 
+This example configures spot and perpetual markets on both testnets. For mainnet, set `Mainnet` on
+both clients for that deployment and use the corresponding mainnet credentials.
+
 ```rust
 use nautilus_lighter::{
     common::enums::{LighterDeployment, LighterEnvironment},
@@ -2065,18 +2283,21 @@ let exec_config = LighterExecutionClientConfig::builder()
     .build();
 
 let robinhood_data_config = LighterDataClientConfig::builder()
-    .environment(LighterEnvironment::Mainnet)
+    .environment(LighterEnvironment::Testnet)
     .deployment(LighterDeployment::Robinhood)
     .build();
 
 let robinhood_exec_config = LighterExecutionClientConfig::builder()
-    .environment(LighterEnvironment::Mainnet)
+    .environment(LighterEnvironment::Testnet)
     .deployment(LighterDeployment::Robinhood)
     .account_id(AccountId::from("LIGHTER_ROBINHOOD-001"))
     .build();
 ```
 
-Pass the same `binary_options` filter to the data and execution clients so that both discover the same markets:
+For binary options, pass the same `binary_options` filter to both clients. This example discovers
+Verdict markets on Lighter Core Testnet. To use it for Verdict on Mainnet, set both clients to
+`Mainnet`, use Core Mainnet credentials, and use the Mainnet creator account index from
+[market selection](#select-markets).
 
 ```rust
 use nautilus_lighter::{
@@ -2125,6 +2346,57 @@ inactive-order and fill replay in startup mass status.
 - [Data structures, constants, and errors](https://docs.lighter.xyz/developers/reference/data-structures-constants-and-errors)
 - [REST OpenAPI](https://raw.githubusercontent.com/elliottech/lighter-python/main/openapi.json)
 - [WebSocket reference](https://docs.lighter.xyz/api/websocket)
+
+## Deterministic simulation testing
+
+Run the Rust tests for the [adapter DST contract](../concepts/dst.md#adapter-dst-contract) from
+the repository root. The tests start local peers and supply synthetic credentials.
+
+```bash
+RUSTFLAGS="--cfg madsim -Dwarnings" MADSIM_TEST_SEED=42 cargo nextest run --locked \
+  -p nautilus-lighter --lib --test integration --no-default-features --features simulation \
+  --cargo-profile nextest -E 'test(dst::)' --retries 0
+```
+
+To compare runs in fresh processes, add `--no-capture` and run the command twice with the same
+seed. Compare the `DST_TRACE` and `DST_DOMAIN` lines for each integration test.
+
+### Custom simulations
+
+- Point `base_url_http` and `base_url_ws` at local `http://` and `ws://` peers.
+  Select `TransportBackend::Tungstenite`. The default client configurations select Sockudo.
+- With `simulation` and `cfg(madsim)`, the adapter ignores credential environment
+  variables. It accepts only account index `1234`, API key index `5`, and a key with every byte set
+  to `0x01` (40 bytes for Schnorr or 32 for ECDSA). Never fund these keys.
+- Run Schnorr signing inside Madsim so the signer can draw seeded nonces.
+
+### Tested scope
+
+The `check-dst-conventions` hook covers the adapter's Rust source except Python bindings and signing
+test fixtures. The tests use a simulated clock and scripted peers.
+
+- Market data tests check quotes, trades, book snapshots and deltas, gap recovery, resubscription,
+  instrument refresh, and shutdown.
+- Instrument requests retry after a transient error and report a correlated failure when the peer
+  closes every HTTP connection before responding.
+- History tests check the default time windows for candles and funding rates.
+- Private account tests check replay and balance ordering. Authenticated HTTP retries reuse the
+  original authorization header.
+- Perpetual order tests check startup, limit order rejection, acceptance, fills, duplicate trades,
+  stale updates, and repeated shutdown. The modify test submits three orders with consecutive
+  nonces, then modifies and cancels the first order using the next two nonces. While the modify
+  is pending, the client holds cancellations for the other two orders. It publishes the order
+  update first, then the cancellations in client order ID order.
+- If the peer disconnects before acknowledging a submission, the client looks up the original
+  transaction hash after reconnecting. A missing receipt leaves the order unresolved without
+  resubmission or rejection.
+- Binary option tests check market statistics ordering and the settlement refresh cooldown.
+
+### Limits
+
+These tests do not establish deterministic market or conditional orders, resolution of late
+receipts, engine reconciliation, or end-to-end binary option settlement. The comparison excludes
+live venue state, TCP, TLS, WebSocket handshake keys, and operating system scheduling.
 
 ## Contributing
 

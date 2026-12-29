@@ -12,11 +12,29 @@ This directory contains API response samples and documented error messages for t
 - `http_l2_book_btc.json` - BTC order book snapshot (5 levels each side)
 - `http_l2_book_snapshot.json` - Existing order book test data
 
+#### BTC candle snapshots
+
+The `http_candle_snapshot_btc_*.json` fixtures contain public BTC `candleSnapshot` rows
+captured on 2026-12-26 from the Hyperliquid testnet endpoint
+`POST https://api.hyperliquid-testnet.xyz/info`. The `1m` fixture keeps the complete one-row
+response for the request bounds `[1798286700000, 1798286759999]` in Unix milliseconds. The `3d`,
+`1w`, and `1M` fixtures keep the last three completed rows per interval within
+`[1690000000000, 1735689600000]`. Each retained row keeps all fields, including prices and
+volumes as captured decimal strings.
+
 ### WebSocket Public Data (No Account Required)
 
 - `ws_trades_sample.json` - Real-time trade message sample
 - `ws_l2_book_sample.json` - Order book update message sample
 - `ws_book_data.json` - Existing book data test sample
+
+#### All mids captures
+
+Both fixtures retain the original envelope fields and price strings for selected instruments.
+The public WebSocket frames were captured on 2026-12-28.
+
+- `ws_allmids.json` captures the mainnet default feed. It omits `data.dex` and includes perps, a spot pair, and an outcome.
+- `ws_allmids_xyz.json` captures the testnet builder feed. It sets `data.dex` to `"xyz"` and includes builder perps.
 
 ### Position average precision
 

@@ -52,6 +52,7 @@ use nautilus_common::{
     clients::{ExecutionClient, ExecutionReportTask},
     enums::{LogColor, LogLevel},
     live::{
+        dst::time,
         runner::{get_exec_event_sender, try_get_data_event_sender, try_get_exec_event_sender},
         timer::LiveTimer,
     },
@@ -528,8 +529,8 @@ impl LighterExecutionClient {
             Duration::from_secs(((timeout_secs - SCHEDULED_CANCEL_MIN_DELAY_SECS) / 3).min(60));
 
         self.scheduled_cancel_handle.spawn(async move {
-            let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + refresh_interval, refresh_interval);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut interval = time::interval_at(time::Instant::now() + refresh_interval, refresh_interval);
+            interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
 
             loop {
                 tokio::select! {
@@ -872,6 +873,7 @@ impl LighterExecutionClient {
                 .map(|cached| cached.value().clone())
                 .unwrap_or(instrument);
             Self::apply_instrument(&self.registry, &self.ws_client, current.clone());
+
             if is_binary_option && let Some(sender) = &data_sender {
                 let data = current.into();
                 let _ = sender.send(DataEvent::Data(data));
@@ -900,7 +902,7 @@ impl LighterExecutionClient {
 
         let account_index = credential.account_index();
 
-        match tokio::time::timeout(
+        match time::timeout(
             ACCOUNT_SNAPSHOT_TIMEOUT,
             self.http_client.get_account_detail(account_index),
         )
@@ -1175,7 +1177,7 @@ impl LighterExecutionClient {
                             "Refreshing Lighter auth token immediately after reconnect: account_index={account_index}",
                         );
                     }
-                    () = tokio::time::sleep(next_refresh_delay) => {}
+                    () = time::sleep(next_refresh_delay) => {}
                 }
 
                 let outcome = refresh_auth_token_until_rotated(
@@ -1374,7 +1376,7 @@ where
     Subscribe: FnMut(LighterWsChannel, SecretString) -> SubscribeFuture,
     SubscribeFuture: Future<Output = Result<(), crate::websocket::error::LighterWsError>>,
 {
-    let retry_started = tokio::time::Instant::now();
+    let retry_started = time::Instant::now();
     let mut retry_delay = backoff.initial_delay.min(backoff.max_delay);
     let mut attempt = 1_u32;
 
@@ -1458,8 +1460,9 @@ async fn sleep_or_auth_token_refresh_cancelled(
     cancellation_token: &CancellationToken,
 ) -> bool {
     tokio::select! {
+        biased;
         () = cancellation_token.cancelled() => false,
-        () = tokio::time::sleep(duration) => true,
+        () = time::sleep(duration) => true,
     }
 }
 
@@ -1795,7 +1798,7 @@ impl ExecutionClient for LighterExecutionClient {
         if let Some(detail) = &account_detail {
             self.log_account_tier(detail);
 
-            let _ = tokio::time::timeout(
+            let _ = time::timeout(
                 REFERRAL_ATTRIBUTION_TIMEOUT,
                 self.apply_referral_attribution(detail),
             )
@@ -2116,6 +2119,9 @@ impl ExecutionClient for LighterExecutionClient {
             })
             .inspect_err(|e| self.deny_cancel_commands(std::slice::from_ref(&cmd), e))?;
 
+        // Planning first keeps a group sent between these calls from losing one leg
+        let plan = self.prepare_cancel_order_plan(&cmd);
+
         if let Some(plans) = self.prepare_oco_cancel_plans(&cmd) {
             let context = self.fanout_dispatch_context(credential).inspect_err(|e| {
                 self.deny_cancel_commands(std::slice::from_ref(&cmd), e);
@@ -2146,27 +2152,40 @@ impl ExecutionClient for LighterExecutionClient {
             return Ok(());
         }
 
-        self.dispatch_signed_cancel_order(&cmd, credential);
+        self.dispatch_signed_cancel_order(&cmd, plan, credential);
         Ok(())
     }
 
     fn cancel_all_orders(&self, cmd: CancelAllOrders) -> anyhow::Result<()> {
-        // Keep cancel-all scoped to the orders selected from the strategy cache
-        let cancels: Vec<_> = self
-            .core
-            .cache()
-            .orders_open(
-                None,
-                Some(&cmd.instrument_id),
-                None,
-                Some(&self.core.account_id),
-                cmd.order_side,
-            )
+        let cache = self.core.cache();
+        let account_id = Some(&self.core.account_id);
+        let instrument_id = Some(&cmd.instrument_id);
+
+        let submitted_local = cache
+            .orders_active_local(None, instrument_id, None, None, cmd.order_side)
             .into_iter()
+            .filter(|order| {
+                self.dispatch
+                    .order_identities
+                    .contains_key(&order.client_order_id())
+            });
+
+        let mut seen = AHashSet::new();
+
+        // Keep cancel-all scoped to the orders selected from the strategy cache.
+        // The venue can receive an order before the cache applies `OrderSubmitted` or `OrderAccepted`.
+        let cancels: Vec<_> = cache
+            .orders_open(None, instrument_id, None, account_id, cmd.order_side)
+            .into_iter()
+            .chain(cache.orders_inflight(None, instrument_id, None, account_id, cmd.order_side))
+            .chain(submitted_local)
+            .filter(|order| seen.insert(order.client_order_id()))
             .map(|order| {
                 cancel_order_from_cancel_all(&cmd, order.client_order_id(), order.strategy_id())
             })
             .collect();
+
+        drop(cache);
 
         if cancels.is_empty() {
             return Ok(());
@@ -2926,7 +2945,7 @@ mod tests {
 
     use nautilus_common::{
         clients::ExecutionClient,
-        live::{get_runtime, runner::replace_exec_event_sender},
+        live::runner::replace_exec_event_sender,
         messages::ExecutionEvent,
         msgbus::{publish_instrument, switchboard::get_instrument_topic},
         testing::wait_until_async,
@@ -3603,6 +3622,7 @@ mod tests {
         impl Drop for SpawnOnDrop {
             fn drop(&mut self) {
                 let polled = Arc::clone(&self.polled);
+
                 let result = self.pending_tasks.spawn(async move {
                     polled.store(true, Ordering::Release);
                 });
@@ -3695,7 +3715,8 @@ mod tests {
 
         client
             .ws_stream_handle
-            .insert(get_runtime().spawn(std::future::pending()));
+            .spawn(std::future::pending())
+            .expect("stream task spawn");
 
         client.begin_session_shutdown();
         client
@@ -4500,6 +4521,7 @@ mod fixtures {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -4624,24 +4646,17 @@ mod fixtures {
         expire_time: Option<UnixNanos>,
         reduce_only: bool,
     ) -> OrderAny {
-        factory.limit(
-            instrument_id,
-            side,
-            Quantity::from("0.1000"),
-            Price::from("2361.31"),
-            Some(tif),
-            expire_time,
-            Some(false),
-            Some(reduce_only),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(ClientOrderId::from(client_order_id)),
-        )
+        factory
+            .limit()
+            .instrument_id(instrument_id)
+            .order_side(side)
+            .quantity(Quantity::from("0.1000"))
+            .price(Price::from("2361.31"))
+            .time_in_force(tif)
+            .maybe_expire_time(expire_time)
+            .reduce_only(reduce_only)
+            .client_order_id(ClientOrderId::from(client_order_id))
+            .call()
     }
 
     pub(super) fn cache_order(cache: &Rc<RefCell<Cache>>, order: OrderAny) {
@@ -4760,10 +4775,29 @@ mod fixtures {
         )
     }
 
+    pub(super) async fn wait_for_unacknowledged_sends(
+        client: &LighterExecutionClient,
+        count: usize,
+    ) {
+        wait_until_async(
+            || async { client.dispatch.pending_sendtx_len() == count },
+            Duration::from_secs(15),
+        )
+        .await;
+
+        // Each send holds the gate until the client has handled its result
+        let _gate = tokio::time::timeout(
+            Duration::from_secs(15),
+            client.nonce_submission_gate.write(),
+        )
+        .await
+        .expect("timed out waiting for sends to release their nonces");
+    }
+
     pub(super) async fn recv_order_event(
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
     ) -> OrderEventAny {
-        let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        let event = tokio::time::timeout(Duration::from_secs(15), rx.recv())
             .await
             .expect("timed out waiting for execution event")
             .expect("execution event channel closed");
@@ -5409,6 +5443,7 @@ mod fixtures {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -5441,6 +5476,7 @@ mod fixtures {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -5470,6 +5506,7 @@ mod fixtures {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -5786,6 +5823,7 @@ mod fixtures {
         client.registry = rig.registry.clone();
         client.emitter = rig.emitter.clone();
         client.dispatch.note_active_market(frame.market_index);
+
         if restored {
             client
                 .dispatch

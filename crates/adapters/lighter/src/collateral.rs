@@ -152,6 +152,7 @@ impl BinaryOptionCollateralLedger {
 
         let mut affected = AHashSet::new();
         clear_snapshot_positions(&mut inner, &[], &mut affected);
+
         for market_id in affected {
             let _ = recompute_market(&mut inner, market_id);
         }
@@ -785,6 +786,7 @@ fn peek_prior_order_for_update(
         .copied()
         .and_then(|mid| inner.markets.get(&mid))
         .and_then(|m| m.orders.get(&update.key).copied());
+
     let external = if matches!(update.key, CollateralOrderKey::Local(_)) {
         update.venue_order_id.and_then(|voi| {
             let ext_key = CollateralOrderKey::External(voi);
@@ -863,6 +865,7 @@ fn prepare_modify_target(
 
     if let Some((_, ext_market, existing)) = promoted_external {
         insert_order_raw(inner, local_key, existing);
+
         if ext_market != request.market_id {
             let _ = recompute_market(inner, ext_market);
         }
@@ -889,6 +892,7 @@ fn prepare_modify_target(
         };
 
         insert_order_raw(inner, local_key, seeded);
+
         if let Err(e) = recompute_market(inner, request.market_id) {
             remove_order_locked(inner, local_key, request.market_id);
             return Err(e);
@@ -963,6 +967,7 @@ fn restore_order_raw(
     previous: Option<(i64, CollateralOrder)>,
 ) {
     inner.order_markets.remove(&key);
+
     if let Some(removed) = inner
         .markets
         .get_mut(&inserted_market_id)
@@ -975,6 +980,7 @@ fn restore_order_raw(
 
     if let Some((old_mid, old_order)) = previous {
         inner.order_markets.insert(key, old_mid);
+
         if let Some(voi) = order_venue_id(key, old_order) {
             inner.venue_keys.insert(voi, key);
         }
@@ -994,6 +1000,7 @@ fn restore_order_raw(
 
 fn detach_order_locked(inner: &mut CollateralInner, key: CollateralOrderKey, market_id: i64) {
     inner.order_markets.remove(&key);
+
     if let Some(removed) = inner
         .markets
         .get_mut(&market_id)
@@ -1016,6 +1023,7 @@ fn record_terminal_order_locked(
     external_to_remove: Option<(CollateralOrderKey, i64)>,
 ) {
     inner.terminal_orders.insert(update.key, ());
+
     if let Some(voi) = update.venue_order_id {
         inner
             .terminal_orders
@@ -1168,6 +1176,7 @@ fn accumulate_order_exposure(
 ) -> anyhow::Result<()> {
     let base_cost =
         binary_option_order_cost(order.side, order.quantity, order.price, order.full_payout)?;
+
     if exposure.full_payout.is_zero() {
         exposure.full_payout = order.full_payout;
     }
@@ -1755,6 +1764,7 @@ mod tests {
         for idx in 0..8 {
             let ledger = Arc::clone(&ledger);
             let barrier = Arc::clone(&barrier);
+
             handles.push(std::thread::spawn(move || {
                 barrier.wait();
                 ledger.reserve_create(create_reservation(

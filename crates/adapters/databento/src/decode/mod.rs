@@ -49,6 +49,7 @@ mod expiration;
 mod instruments;
 mod market_data;
 mod primitives;
+mod priority;
 
 pub use custom::{decode_imbalance_msg, decode_statistics_msg, is_supported_stat_type};
 pub use expiration::{DatabentoDecodeConfig, OptionExpirationRule, corrected_option_expiration};
@@ -70,6 +71,7 @@ pub use primitives::{
     parse_option_kind, parse_optional_bool, parse_order_side, parse_status_reason,
     parse_status_trading_event, precision_from_raw,
 };
+pub(crate) use priority::{QueuePriorityTracker, split_update};
 
 #[cfg(test)]
 mod tests;

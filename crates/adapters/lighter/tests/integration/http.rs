@@ -125,6 +125,7 @@ struct LatestFundingsState {
 #[derive(Clone)]
 struct CappedHistoryState {
     calls: Arc<AtomicUsize>,
+    page_count: usize,
     row_page: Option<usize>,
 }
 
@@ -1291,6 +1292,8 @@ async fn domain_client_registers_markets_and_parses_recent_trades() {
     assert_eq!(ticks[0].instrument_id, instrument.id());
     assert_eq!(ticks[0].price, Price::from("2361.31"));
     assert_eq!(ticks[0].size, Quantity::from("0.0005"));
+    assert_eq!(ticks[0].ts_event, millis_to_unix_nanos(1_777_945_103_092));
+    assert_eq!(ticks[0].ts_init, ticks[0].ts_event);
     assert_eq!(deltas.instrument_id, instrument.id());
     assert_eq!(deltas.deltas.len(), 3);
     assert_eq!(deltas.deltas[0].action, BookAction::Clear);
@@ -1364,7 +1367,7 @@ async fn domain_client_request_bars_fills_market_id_and_parses_bars() {
         AggregationSource::External,
     );
 
-    let start = Timestamp::from_millisecond(1_700_000_000_000).unwrap();
+    let start = Timestamp::from_millisecond(1_700_000_060_000).unwrap();
     let end = Timestamp::from_millisecond(1_700_000_120_000).unwrap();
 
     client
@@ -1383,7 +1386,65 @@ async fn domain_client_request_bars_fills_market_id_and_parses_bars() {
     assert_eq!(bars[0].low, Price::from("2360.00"));
     assert_eq!(bars[0].close, Price::from("2361.31"));
     assert_eq!(bars[0].volume, Quantity::from("1.2345"));
-    assert_eq!(bars[0].ts_event, UnixNanos::from(1_700_000_000_000_000_000));
+    assert_eq!(bars[0].ts_event, millis_to_unix_nanos(1_700_000_000_000));
+    assert_eq!(bars[0].ts_init, millis_to_unix_nanos(1_700_000_060_000));
+    assert_eq!(bars[1].ts_event, millis_to_unix_nanos(1_700_000_060_000));
+    assert_eq!(bars[1].ts_init, millis_to_unix_nanos(1_700_000_120_000));
+}
+
+#[rstest]
+#[case::just_before(-1_000_000_000, -1, (-1_000, 0), false)]
+#[case::ends_at_close(-1, 0, (0, 1_000), true)]
+#[case::single_instant(0, 0, (0, 1_000), true)]
+#[case::starts_at_close(0, 1, (0, 1_000), true)]
+#[case::just_after(1, 1_000_000_000, (1, 2_000), false)]
+#[tokio::test]
+async fn domain_client_request_bars_uses_exact_close_bounds(
+    #[case] start_offset_ns: i128,
+    #[case] end_offset_ns: i128,
+    #[case] query_offsets_ms: (i64, i64),
+    #[case] includes_candle: bool,
+) {
+    let open_ms = 1_700_000_000_000;
+
+    let base_url = spawn_server(
+        Router::new()
+            .route("/api/v1/orderBookDetails", get(handle_order_book_details))
+            .route(
+                "/api/v1/candles",
+                get(move |Query(query): Query<LighterCandlesQuery>| async move {
+                    assert_candles_query_common(&query);
+                    assert_eq!(query.start_timestamp, open_ms + query_offsets_ms.0);
+                    assert_eq!(query.end_timestamp, open_ms + query_offsets_ms.1);
+                    HTTP_CANDLES
+                }),
+            ),
+    )
+    .await;
+
+    let client = history_http_client(base_url);
+    let instrument = create_test_instrument();
+    let bar_type = one_minute_bar_type(instrument.id());
+    let close_ns = 1_700_000_060_000_000_000;
+    let start = Timestamp::from_nanosecond(close_ns + start_offset_ns).unwrap();
+    let end = Timestamp::from_nanosecond(close_ns + end_offset_ns).unwrap();
+
+    client
+        .get_order_book_details(&LighterOrderBookDetailsQuery::default())
+        .await
+        .unwrap();
+    let bars = client
+        .request_bars(&instrument, bar_type, Some(start), Some(end), Some(1))
+        .await
+        .unwrap();
+
+    assert_eq!(bars.len(), usize::from(includes_candle));
+
+    if let [bar] = bars.as_slice() {
+        assert_eq!(bar.ts_event, millis_to_unix_nanos(open_ms));
+        assert_eq!(bar.ts_init, millis_to_unix_nanos(open_ms + MINUTE_MS));
+        assert_eq!(bar.close, Price::from("2361.31"));
+    }
 }
 
 #[tokio::test]
@@ -1398,7 +1459,7 @@ async fn domain_client_request_bars_skips_gap_candle_and_keeps_valid_rows() {
         LighterHttpClient::new(LighterEnvironment::Mainnet, Some(base_url), 10, None).unwrap();
     let instrument = create_test_instrument();
     let bar_type = one_minute_bar_type(instrument.id());
-    let start = Timestamp::from_millisecond(1_700_000_000_000).unwrap();
+    let start = Timestamp::from_millisecond(1_700_000_060_000).unwrap();
     let end = Timestamp::from_millisecond(1_700_000_120_000).unwrap();
 
     client
@@ -1446,6 +1507,12 @@ async fn domain_client_request_funding_rates_parses_signed_rates() {
         UnixNanos::from(1_778_702_400_000_000_000),
     );
     assert_eq!(funding_rates[1].rate, Decimal::new(-2, 6));
+    assert_eq!(funding_rates[0].ts_init, funding_rates[0].ts_event);
+    assert_eq!(
+        funding_rates[1].ts_event,
+        millis_to_unix_nanos(1_778_706_000_000)
+    );
+    assert_eq!(funding_rates[1].ts_init, funding_rates[1].ts_event);
 }
 
 #[tokio::test]
@@ -1495,6 +1562,60 @@ async fn domain_client_request_funding_rates_paginates_range() {
     assert_eq!(funding_rates[1].rate, Decimal::new(-2, 6));
     assert_eq!(funding_rates[2].ts_event, millis_to_unix_nanos(end_ms));
     assert_eq!(funding_rates[2].rate, Decimal::new(1, 6));
+}
+
+#[tokio::test]
+async fn domain_client_request_funding_rates_uses_the_full_wire_page() {
+    let start_ms = 1_778_702_400_000;
+    let interval_ms = LighterFundingResolution::OneHour.interval_millis();
+    let boundary_ms = start_ms + i64::from(LIGHTER_FUNDINGS_MAX_LIMIT - 1) * interval_ms;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_server = Arc::clone(&calls);
+    let base_url = spawn_server(
+        Router::new()
+            .route("/api/v1/orderBookDetails", get(handle_order_book_details))
+            .route(
+                "/api/v1/fundings",
+                get(move |Query(query): Query<LighterFundingsQuery>| {
+                    let calls_server = Arc::clone(&calls_server);
+                    async move {
+                        calls_server.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(query.start_timestamp, start_ms + 1);
+                        assert_eq!(query.end_timestamp, boundary_ms + 1_000);
+                        (
+                            StatusCode::OK,
+                            fundings_response(&[
+                                ((boundary_ms + 1_000) / 1_000, "0.0099", "short"),
+                                (boundary_ms / 1_000, "0.0002", "short"),
+                                (start_ms / 1_000, "0.0099", "long"),
+                            ]),
+                        )
+                            .into_response()
+                    }
+                }),
+            ),
+    )
+    .await;
+
+    let client = history_http_client(base_url);
+    let instrument = create_test_instrument();
+    let start = Timestamp::from_nanosecond(i128::from(start_ms) * 1_000_000 + 1).unwrap();
+    let end = Timestamp::from_millisecond(boundary_ms + 500).unwrap();
+
+    client
+        .get_order_book_details(&LighterOrderBookDetailsQuery::default())
+        .await
+        .unwrap();
+    let rates = client
+        .request_funding_rates(&instrument, Some(start), Some(end), None)
+        .await
+        .unwrap();
+
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(rates.len(), 1);
+    assert_eq!(rates[0].rate, Decimal::new(-2, 6));
+    assert_eq!(rates[0].ts_event, millis_to_unix_nanos(boundary_ms));
+    assert_eq!(rates[0].ts_init, rates[0].ts_event);
 }
 
 #[tokio::test]
@@ -1610,9 +1731,15 @@ async fn domain_client_request_funding_rates_reports_incomplete_after_page_cap()
 async fn domain_client_request_funding_rates_completes_exactly_at_page_cap() {
     let (result, calls) = request_funding_history_pages(HISTORY_REQUEST_PAGE_CAP, None, None).await;
     let funding_rates = result.unwrap();
+    let end_ms = i64::try_from(HISTORY_REQUEST_PAGE_CAP).unwrap()
+        * i64::from(LIGHTER_FUNDINGS_MAX_LIMIT - 1)
+        * LighterFundingResolution::OneHour.interval_millis();
 
     assert_eq!(calls, HISTORY_REQUEST_PAGE_CAP);
-    assert_eq!(funding_rates.len(), 0);
+    assert_eq!(funding_rates.len(), 1);
+    assert_eq!(funding_rates[0].rate, Decimal::new(-2, 6));
+    assert_eq!(funding_rates[0].ts_event, millis_to_unix_nanos(end_ms));
+    assert_eq!(funding_rates[0].ts_init, funding_rates[0].ts_event);
 }
 
 #[tokio::test]
@@ -1740,7 +1867,7 @@ async fn domain_client_request_bars_paginates_range() {
         LighterHttpClient::new(LighterEnvironment::Mainnet, Some(base_url), 10, None).unwrap();
     let instrument = create_test_instrument();
     let bar_type = one_minute_bar_type(instrument.id());
-    let start = Timestamp::from_millisecond(state.start_ms).unwrap();
+    let start = Timestamp::from_millisecond(state.start_ms + MINUTE_MS).unwrap();
     let end = Timestamp::from_millisecond(end_ms).unwrap();
 
     client
@@ -1759,6 +1886,8 @@ async fn domain_client_request_bars_paginates_range() {
         bars[1].ts_event,
         millis_to_unix_nanos(state.start_ms + i64::from(LIGHTER_CANDLES_MAX_LIMIT) * MINUTE_MS),
     );
+    assert_eq!(bars[0].close, Price::from("10.25"));
+    assert_eq!(bars[1].close, Price::from("11.25"));
 }
 
 #[tokio::test]
@@ -1782,6 +1911,114 @@ async fn domain_client_request_bars_completes_exactly_at_page_cap() {
 
     assert_eq!(calls, HISTORY_REQUEST_PAGE_CAP);
     assert_eq!(bars.len(), 0);
+}
+
+#[rstest]
+#[case::sparse_offset(1_000, true, 1, Some(2))]
+#[case::sparse_aligned(0, false, 1, Some(1))]
+#[case::empty_aligned(0, false, 0, Some(0))]
+#[case::empty_offset(1_000, false, 0, Some(0))]
+#[case::saturated_aligned(0, false, usize::from(LIGHTER_CANDLES_MAX_LIMIT), None)]
+#[case::saturated_offset(
+    1_000,
+    false,
+    usize::from(LIGHTER_CANDLES_MAX_LIMIT),
+    Some(usize::from(LIGHTER_CANDLES_MAX_LIMIT))
+)]
+#[tokio::test]
+async fn domain_client_request_bars_covers_the_inclusive_final_page(
+    #[case] start_offset_ms: i64,
+    #[case] first_page_row: bool,
+    #[case] last_page_rows: usize,
+    #[case] expected_rows: Option<usize>,
+) {
+    let open_ms = 1_700_000_040_000;
+    let page_span_ms = i64::from(LIGHTER_CANDLES_MAX_LIMIT) * MINUTE_MS;
+    let start_ms = open_ms + start_offset_ms;
+    let end_ms = start_ms + i64::try_from(HISTORY_REQUEST_PAGE_CAP).unwrap() * page_span_ms;
+    let last_open_ms = end_ms - MINUTE_MS - start_offset_ms;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_server = Arc::clone(&calls);
+    let base_url = spawn_server(
+        Router::new()
+            .route("/api/v1/orderBookDetails", get(handle_order_book_details))
+            .route(
+                "/api/v1/candles",
+                get(move |Query(query): Query<LighterCandlesQuery>| {
+                    let calls_server = Arc::clone(&calls_server);
+
+                    async move {
+                        assert_candles_query_common(&query);
+                        let page = calls_server.fetch_add(1, Ordering::SeqCst);
+                        let body = if page == 0 && first_page_row {
+                            assert_eq!(query.start_timestamp, start_ms - MINUTE_MS);
+                            candles_response(&[(open_ms, "10.25")])
+                        } else if page == HISTORY_REQUEST_PAGE_CAP - 1 {
+                            assert_eq!(query.end_timestamp, end_ms - MINUTE_MS + 1_000);
+
+                            let rows: Vec<_> = (0..last_page_rows)
+                                .map(|offset| {
+                                    (
+                                        last_open_ms - i64::try_from(offset).unwrap() * MINUTE_MS,
+                                        "11.25",
+                                    )
+                                })
+                                .collect();
+
+                            candles_response(&rows)
+                        } else {
+                            candles_response(&[])
+                        };
+
+                        (StatusCode::OK, body).into_response()
+                    }
+                }),
+            ),
+    )
+    .await;
+
+    let client = history_http_client(base_url);
+    let instrument = create_test_instrument();
+    let bar_type = one_minute_bar_type(instrument.id());
+    let start = Timestamp::from_millisecond(start_ms).unwrap();
+    let end = Timestamp::from_millisecond(end_ms).unwrap();
+
+    client
+        .get_order_book_details(&LighterOrderBookDetailsQuery::default())
+        .await
+        .unwrap();
+    let result = client
+        .request_bars(&instrument, bar_type, Some(start), Some(end), None)
+        .await;
+
+    assert_eq!(calls.load(Ordering::SeqCst), HISTORY_REQUEST_PAGE_CAP);
+
+    if let Some(expected_rows) = expected_rows {
+        let bars = result.unwrap();
+        assert_eq!(bars.len(), expected_rows);
+        assert!(
+            bars.windows(2)
+                .all(|pair| pair[0].ts_init < pair[1].ts_init)
+        );
+
+        if let Some(last) = bars.last() {
+            assert_eq!(last.ts_init, millis_to_unix_nanos(end_ms - start_offset_ms));
+            assert_eq!(last.close, Price::from("11.25"));
+        }
+
+        if first_page_row {
+            assert_eq!(bars[0].ts_init, millis_to_unix_nanos(open_ms + MINUTE_MS));
+            assert_eq!(bars[0].close, Price::from("10.25"));
+        }
+    } else {
+        assert!(matches!(
+            result,
+            Err(LighterHttpError::HistoryIncomplete {
+                data_type: "bar",
+                pages: HISTORY_REQUEST_PAGE_CAP,
+            })
+        ));
+    }
 }
 
 #[tokio::test]
@@ -1949,6 +2186,7 @@ async fn request_funding_history_pages(
 
     let state = CappedHistoryState {
         calls: Arc::clone(&calls),
+        page_count,
         row_page,
     };
 
@@ -1987,6 +2225,7 @@ async fn request_bar_history_pages(
 
     let state = CappedHistoryState {
         calls: Arc::clone(&calls),
+        page_count,
         row_page,
     };
 
@@ -2002,7 +2241,7 @@ async fn request_bar_history_pages(
     let bar_type = one_minute_bar_type(instrument.id());
     let start = Timestamp::from_millisecond(0).unwrap();
     let page_span_ms = i64::from(LIGHTER_CANDLES_MAX_LIMIT) * MINUTE_MS;
-    let end_ms = i64::try_from(page_count).unwrap() * page_span_ms;
+    let end_ms = i64::try_from(page_count).unwrap() * page_span_ms + MINUTE_MS - 1;
     let end = Timestamp::from_millisecond(end_ms).unwrap();
 
     client
@@ -2230,7 +2469,7 @@ async fn handle_domain_fundings(Query(query): Query<LighterFundingsQuery>) -> Re
     assert_eq!(query.market_id, 0);
     assert_eq!(query.resolution, LighterFundingResolution::OneHour);
     assert_eq!(query.start_timestamp, 1_778_702_400_000);
-    assert_eq!(query.end_timestamp, 1_778_706_000_000);
+    assert_eq!(query.end_timestamp, 1_778_706_001_000);
     assert_eq!(query.count_back, i64::from(LIGHTER_FUNDINGS_MAX_LIMIT));
     (StatusCode::OK, HTTP_FUNDINGS).into_response()
 }
@@ -2257,13 +2496,13 @@ async fn handle_paginated_fundings(
             assert_eq!(query.end_timestamp, boundary_ms);
             let body = fundings_response(&[
                 (state.start_ms / 1000, "0.0012", "long"),
-                (boundary_ms / 1000, "0.0002", "short"),
+                (boundary_ms / 1000, "0.0099", "short"),
             ]);
             (StatusCode::OK, body).into_response()
         }
         1 => {
             assert_eq!(query.start_timestamp, boundary_ms);
-            assert_eq!(query.end_timestamp, end_ms);
+            assert_eq!(query.end_timestamp, end_ms + 1_000);
             let body = fundings_response(&[
                 (boundary_ms / 1000, "0.0002", "short"),
                 (end_ms / 1000, "0.0001", "long"),
@@ -2292,15 +2531,15 @@ async fn handle_limit_paginated_fundings(
             assert_eq!(query.start_timestamp, state.start_ms);
             assert_eq!(query.end_timestamp, boundary_ms);
             let body = fundings_response(&[
-                (state.start_ms / 1000, "0.0012", "long"),
                 ((state.start_ms + interval_ms) / 1000, "0.0003", "long"),
+                (state.start_ms / 1000, "0.0012", "long"),
                 (boundary_ms / 1000, "0.0002", "short"),
             ]);
             (StatusCode::OK, body).into_response()
         }
         1 => {
             assert_eq!(query.start_timestamp, boundary_ms);
-            assert_eq!(query.end_timestamp, end_ms);
+            assert_eq!(query.end_timestamp, end_ms + 1_000);
             let body = fundings_response(&[
                 (boundary_ms / 1000, "0.0002", "short"),
                 (end_ms / 1000, "0.0001", "long"),
@@ -2321,7 +2560,7 @@ async fn handle_latest_fundings(
     let interval_ms = LighterFundingResolution::OneHour.interval_millis();
     // No start: the lookback spans `limit + 1` intervals (limit is 2 in this test).
     assert_eq!(query.start_timestamp, state.end_ms - 3 * interval_ms);
-    assert_eq!(query.end_timestamp, state.end_ms);
+    assert_eq!(query.end_timestamp, state.end_ms + 1_000);
     let body = fundings_response(&[
         ((state.end_ms - 3 * interval_ms) / 1000, "0.0005", "long"),
         ((state.end_ms - 2 * interval_ms) / 1000, "0.0006", "long"),
@@ -2339,15 +2578,19 @@ async fn handle_capped_fundings(
     let interval_ms = LighterFundingResolution::OneHour.interval_millis();
     let page_span_ms = i64::from(LIGHTER_FUNDINGS_MAX_LIMIT - 1) * interval_ms;
     let expected_start_ms = i64::try_from(page).unwrap() * page_span_ms;
+    let end_ms = expected_start_ms + page_span_ms;
+    let last_page = page + 1 == state.page_count;
 
     assert_eq!(query.market_id, 0);
     assert_eq!(query.resolution, LighterFundingResolution::OneHour);
     assert_eq!(query.start_timestamp, expected_start_ms);
-    assert_eq!(query.end_timestamp, expected_start_ms + page_span_ms);
+    assert_eq!(query.end_timestamp, end_ms + 1_000 * i64::from(last_page));
     assert_eq!(query.count_back, i64::from(LIGHTER_FUNDINGS_MAX_LIMIT));
 
     let body = if state.row_page == Some(page) {
         fundings_response(&[(expected_start_ms / 1000, "0.0012", "long")])
+    } else if last_page {
+        fundings_response(&[(end_ms / 1000, "0.0002", "short")])
     } else {
         fundings_response(&[])
     };
@@ -2359,10 +2602,12 @@ async fn handle_domain_candles(Query(query): Query<LighterCandlesQuery>) -> Resp
     assert_eq!(query.market_id, 0);
     assert_eq!(query.resolution, LighterCandleResolution::OneMinute);
     assert_eq!(query.start_timestamp, 1_700_000_000_000);
-    assert_eq!(query.end_timestamp, 1_700_000_120_000);
+    assert_eq!(query.end_timestamp, 1_700_000_061_000);
     assert_eq!(query.count_back, i64::from(LIGHTER_CANDLES_MAX_LIMIT));
     assert_eq!(query.set_timestamp_to_end, Some(false));
-    (StatusCode::OK, HTTP_CANDLES).into_response()
+    let mut response: serde_json::Value = serde_json::from_str(HTTP_CANDLES).unwrap();
+    response["c"].as_array_mut().unwrap().reverse();
+    (StatusCode::OK, response.to_string()).into_response()
 }
 
 async fn handle_capped_candles(
@@ -2393,7 +2638,7 @@ async fn handle_domain_candles_with_gap(Query(query): Query<LighterCandlesQuery>
     assert_eq!(query.market_id, 0);
     assert_eq!(query.resolution, LighterCandleResolution::OneMinute);
     assert_eq!(query.start_timestamp, 1_700_000_000_000);
-    assert_eq!(query.end_timestamp, 1_700_000_120_000);
+    assert_eq!(query.end_timestamp, 1_700_000_061_000);
     assert_eq!(query.count_back, i64::from(LIGHTER_CANDLES_MAX_LIMIT));
     assert_eq!(query.set_timestamp_to_end, Some(false));
 
@@ -2411,8 +2656,7 @@ async fn handle_incomplete_candles(
     Query(query): Query<LighterCandlesQuery>,
 ) -> Response {
     assert_candles_query_common(&query);
-    assert_eq!(query.start_timestamp, state.completed_start_ms);
-    assert!(query.end_timestamp > state.incomplete_start_ms);
+    assert_eq!(query.start_timestamp, state.completed_start_ms - MINUTE_MS);
     let body = candles_response(&[
         (state.completed_start_ms, "10.25"),
         (state.incomplete_start_ms, "99.99"),
@@ -2426,7 +2670,7 @@ async fn handle_latest_candles(
 ) -> Response {
     assert_candles_query_common(&query);
     assert_eq!(query.start_timestamp, state.end_ms - 3 * MINUTE_MS);
-    assert_eq!(query.end_timestamp, state.end_ms);
+    assert_eq!(query.end_timestamp, state.end_ms - MINUTE_MS + 1_000);
     let body = candles_response(&[
         (state.end_ms - 3 * MINUTE_MS, "10.25"),
         (state.end_ms - 2 * MINUTE_MS, "11.25"),
@@ -2447,15 +2691,15 @@ async fn handle_paginated_candles(
         0 => {
             assert_eq!(query.start_timestamp, state.start_ms);
             assert_eq!(query.end_timestamp, state.start_ms + page_span_ms);
-            let body = candles_response(&[(state.start_ms, "10.25")]);
+            let body = candles_response(&[
+                (state.start_ms, "10.25"),
+                (state.start_ms + page_span_ms, "99.99"),
+            ]);
             (StatusCode::OK, body).into_response()
         }
         1 => {
             assert_eq!(query.start_timestamp, state.start_ms + page_span_ms);
-            assert_eq!(
-                query.end_timestamp,
-                state.start_ms + page_span_ms + MINUTE_MS
-            );
+            assert_eq!(query.end_timestamp, state.start_ms + page_span_ms + 1_000);
             let body = candles_response(&[
                 (state.start_ms, "99.99"),
                 (state.start_ms + page_span_ms, "11.25"),
@@ -2731,6 +2975,7 @@ fn millis_to_unix_nanos(timestamp_ms: i64) -> UnixNanos {
 async fn spawn_server(router: Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+
     tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });

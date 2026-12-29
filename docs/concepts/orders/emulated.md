@@ -133,6 +133,9 @@ in order.
 A `MARKET` release keeps the original time in force, except that `GTD` becomes `GTC` because market
 orders do not support `GTD`.
 
+A `LIMIT` release caps `display_qty` at the order quantity, which a modification or a contingent order
+update can reduce before release.
+
 :::warning
 An emulated `TRAILING_STOP_LIMIT` submitted without a limit price gets one from the trailing
 calculation. If the order triggers before that calculation succeeds, the emulator logs a warning

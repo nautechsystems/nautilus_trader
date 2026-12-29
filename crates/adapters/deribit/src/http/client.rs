@@ -29,7 +29,7 @@ use std::{
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use futures_util::{Stream, StreamExt, stream};
-use indexmap::IndexMap;
+use indexmap::{IndexMap, map::Entry};
 use jiff::Timestamp;
 use nautilus_common::cache::InstrumentLookupError;
 use nautilus_core::{
@@ -1438,6 +1438,20 @@ impl DeribitHttpClient {
         end: Option<Timestamp>,
         limit: Option<u32>,
     ) -> anyhow::Result<Vec<TradeTick>> {
+        let mut trades = Vec::new();
+        self.collect_trades(instrument_id, start, end, limit, &mut trades)
+            .await?;
+        Ok(trades)
+    }
+
+    pub(crate) async fn collect_trades(
+        &self,
+        instrument_id: InstrumentId,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        limit: Option<u32>,
+        trades: &mut Vec<TradeTick>,
+    ) -> anyhow::Result<()> {
         // Get instrument from cache to determine precisions
         let (price_precision, size_precision) =
             if let Some(instrument) = self.get_instrument(&instrument_id.symbol.inner()) {
@@ -1461,7 +1475,6 @@ impl DeribitHttpClient {
         let end_ms = end_dt.as_millisecond();
         let start_ns = datetime_to_unix_nanos(start);
         let end_ns = datetime_to_unix_nanos(end);
-        let mut all_trades = Vec::new();
         let mut paginator = TradePaginator::new(start_ms, end_ms);
 
         loop {
@@ -1507,11 +1520,12 @@ impl DeribitHttpClient {
                 ) {
                     Ok(mut trade) if timestamp_in_window(trade.ts_event, start_ns, end_ns) => {
                         trade.ts_init = trade.ts_event;
-                        all_trades.push(trade);
+                        trades.push(trade);
+
                         if let Some(max) = limit
-                            && all_trades.len() >= max as usize
+                            && trades.len() >= max as usize
                         {
-                            return Ok(all_trades);
+                            return Ok(());
                         }
                     }
                     Ok(_) => {}
@@ -1533,13 +1547,13 @@ impl DeribitHttpClient {
 
         log::debug!(
             "Fetched {} historical trades for {} from {} to {}",
-            all_trades.len(),
+            trades.len(),
             instrument_id,
             start_dt,
             end_dt
         );
 
-        Ok(all_trades)
+        Ok(())
     }
 
     pub(crate) async fn request_funding_rates(
@@ -2016,7 +2030,7 @@ impl DeribitHttpClient {
             historical_parse_error: None,
         };
 
-        let mut seen_order_ids = AHashSet::new();
+        let mut reports = IndexMap::new();
 
         let mut parse_and_add = |order: &DeribitOrderMsg, from_history| {
             if client_order_id.is_some_and(|id| order.label.as_deref() != Some(id.as_str())) {
@@ -2032,7 +2046,7 @@ impl DeribitHttpClient {
                 end,
                 ts_init,
                 &scope,
-                &mut seen_order_ids,
+                &mut reports,
                 &mut read,
             )
         };
@@ -2045,6 +2059,7 @@ impl DeribitHttpClient {
                 .await?;
         }
 
+        read.reports = reports.into_values().collect();
         log::debug!("Generated {} order status reports", read.reports.len());
         Ok(read)
     }
@@ -2060,7 +2075,7 @@ impl DeribitHttpClient {
         end: Option<UnixNanos>,
         ts_init: UnixNanos,
         scope: &ReconciliationScope,
-        seen_order_ids: &mut AHashSet<String>,
+        reports: &mut IndexMap<VenueOrderId, OrderStatusReport>,
         read: &mut ReportRead<OrderStatusReport>,
     ) -> anyhow::Result<()> {
         let record_id = instrument_id_from_name(order.instrument_name);
@@ -2097,12 +2112,32 @@ impl DeribitHttpClient {
                 )
             });
 
+        let supersedes = |prior: &OrderStatusReport, ts_last| {
+            prior.instrument_id == record_id
+                && ts_last > prior.ts_last
+                && !timestamp_in_window(prior.ts_last, start, end)
+        };
+
         let report = match report {
             Ok(report) => report,
             Err(e) if from_history && is_historical_order_state(order.order_state.as_str()) => {
-                if millis_in_window(order.last_update_timestamp, start, end) {
-                    log::warn!("{e:#}");
-                    read.historical_parse_error.get_or_insert(e);
+                if !millis_in_window(order.last_update_timestamp, start, end) {
+                    return Ok(());
+                }
+
+                log::warn!("{e:#}");
+                read.historical_parse_error.get_or_insert(e);
+
+                if let Some(ts_last) = order
+                    .last_update_timestamp
+                    .checked_mul(NANOSECONDS_IN_MILLISECOND)
+                    .map(UnixNanos::from)
+                    && let Ok(order_id) = VenueOrderId::new_checked(&order.order_id)
+                    && reports
+                        .get(&order_id)
+                        .is_some_and(|prior| supersedes(prior, ts_last))
+                {
+                    reports.shift_remove(&order_id);
                 }
 
                 return Ok(());
@@ -2110,10 +2145,19 @@ impl DeribitHttpClient {
             Err(e) => return Err(e),
         };
 
-        if timestamp_in_window(report.ts_last, start, end)
-            && seen_order_ids.insert(order.order_id.clone())
-        {
-            read.reports.push(report);
+        if report.order_status.is_closed() && !timestamp_in_window(report.ts_last, start, end) {
+            return Ok(());
+        }
+
+        match reports.entry(report.venue_order_id) {
+            Entry::Vacant(entry) => {
+                entry.insert(report);
+            }
+            // A later report can supersede an active row retained outside the window
+            Entry::Occupied(mut entry) if supersedes(entry.get(), report.ts_last) => {
+                entry.insert(report);
+            }
+            Entry::Occupied(_) => {}
         }
 
         Ok(())
@@ -2379,11 +2423,12 @@ impl DeribitHttpClient {
             return Ok(());
         }
 
-        let Some(instrument) = self.get_instrument(&trade.instrument_name) else {
-            if millis_in_window(trade.timestamp, start, end) {
-                record_historical_miss(historical_misses, record_id);
-            }
+        if !millis_in_window(trade.timestamp, start, end) {
+            return Ok(());
+        }
 
+        let Some(instrument) = self.get_instrument(&trade.instrument_name) else {
+            record_historical_miss(historical_misses, record_id);
             return Ok(());
         };
 

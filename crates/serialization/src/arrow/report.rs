@@ -13,9 +13,9 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::collections::HashMap;
+use std::{borrow::Borrow, collections::HashMap, sync::Arc};
 
-use arrow::{datatypes::Schema, error::ArrowError, record_batch::RecordBatch};
+use arrow::{array::BooleanArray, datatypes::Schema, error::ArrowError, record_batch::RecordBatch};
 use nautilus_model::reports::{
     ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport,
 };
@@ -79,6 +79,8 @@ const FILL_REPORT_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::timestamp("ts_init", false),
     JsonFieldSpec::utf8("client_order_id", true),
     JsonFieldSpec::utf8("venue_position_id", true),
+    JsonFieldSpec::utf8("avg_px", true),
+    JsonFieldSpec::boolean("is_settlement", true),
 ];
 
 const POSITION_STATUS_REPORT_FIELDS: &[JsonFieldSpec] = &[
@@ -106,6 +108,10 @@ const EXECUTION_MASS_STATUS_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::utf8_json("order_reports", false),
     JsonFieldSpec::utf8_json("fill_reports", false),
     JsonFieldSpec::utf8_json("position_reports", false),
+    JsonFieldSpec::timestamp("lookback_start", true),
+    JsonFieldSpec::boolean("reports_complete", true),
+    JsonFieldSpec::utf8_json("option_deliveries", true),
+    JsonFieldSpec::utf8_json("position_settlements", true),
 ];
 
 macro_rules! impl_report_arrow {
@@ -113,6 +119,11 @@ macro_rules! impl_report_arrow {
         impl_report_arrow!($type, $type_name, $fields, |_: &RecordBatch| $fields);
     };
     ($type:ty, $type_name:expr, $fields:expr, $decode_fields:expr) => {
+        impl_report_arrow!($type, $type_name, $fields, $decode_fields, |batch, _| Ok(
+            batch
+        ));
+    };
+    ($type:ty, $type_name:expr, $fields:expr, $decode_fields:expr, $complete_batch:expr) => {
         impl ArrowSchemaProvider for $type {
             fn get_schema(metadata: Option<HashMap<String, String>>) -> Schema {
                 schema_for_type($type_name, metadata, $fields)
@@ -127,12 +138,13 @@ macro_rules! impl_report_arrow {
             where
                 T: std::borrow::Borrow<Self>,
             {
-                encode_batch(
+                let batch = encode_batch(
                     $type_name,
                     metadata,
                     data.iter().map(std::borrow::Borrow::borrow),
                     $fields,
-                )
+                )?;
+                ($complete_batch)(batch, data)
             }
 
             fn metadata(&self) -> HashMap<String, String> {
@@ -157,13 +169,43 @@ impl_report_arrow!(
     "OrderStatusReport",
     ORDER_STATUS_REPORT_FIELDS
 );
-impl_report_arrow!(FillReport, "FillReport", FILL_REPORT_FIELDS);
+impl_report_arrow!(
+    FillReport,
+    "FillReport",
+    FILL_REPORT_FIELDS,
+    fill_report_decode_fields,
+    with_settlement_flags
+);
 impl_report_arrow!(
     PositionStatusReport,
     "PositionStatusReport",
     POSITION_STATUS_REPORT_FIELDS,
     position_status_report_decode_fields
 );
+
+// Serde omits a false settlement flag, which would leave a null that SQL filters skip
+fn with_settlement_flags<T: Borrow<FillReport>>(
+    batch: RecordBatch,
+    reports: &[T],
+) -> Result<RecordBatch, ArrowError> {
+    let (schema, mut columns, _) = batch.into_parts();
+    let flags: Vec<_> = reports
+        .iter()
+        .map(|report| report.borrow().is_settlement)
+        .collect();
+    columns[schema.index_of("is_settlement")?] = Arc::new(BooleanArray::from(flags));
+    RecordBatch::try_new(schema, columns)
+}
+
+// Older files omit average price and the settlement flag
+fn fill_report_decode_fields(record_batch: &RecordBatch) -> &'static [JsonFieldSpec] {
+    let schema = record_batch.schema();
+    if schema.index_of("avg_px").is_err() && schema.index_of("is_settlement").is_err() {
+        &FILL_REPORT_FIELDS[..FILL_REPORT_FIELDS.len() - 2]
+    } else {
+        FILL_REPORT_FIELDS
+    }
+}
 
 // Older files omit liquidation price and, before that, average reconciliation metadata
 fn position_status_report_decode_fields(record_batch: &RecordBatch) -> &'static [JsonFieldSpec] {
@@ -214,12 +256,34 @@ impl DecodeTypedFromRecordBatch for ExecutionMassStatus {
         metadata: &HashMap<String, String>,
         record_batch: RecordBatch,
     ) -> Result<Vec<Self>, EncodingError> {
-        decode_batch(
-            metadata,
-            &record_batch,
-            EXECUTION_MASS_STATUS_FIELDS,
-            Some("ExecutionMassStatus"),
-        )
+        let fields = execution_mass_status_decode_fields(&record_batch);
+        let mut reports: Vec<Self> =
+            decode_batch(metadata, &record_batch, fields, Some("ExecutionMassStatus"))?;
+
+        if fields.len() < EXECUTION_MASS_STATUS_FIELDS.len() {
+            // Serde defaults a missing completeness flag to true, which the file does not support
+            for report in &mut reports {
+                report.set_report_window(None, false);
+            }
+        }
+
+        Ok(reports)
+    }
+}
+
+// Older files omit the report window, completeness, option deliveries, and position settlements
+fn execution_mass_status_decode_fields(record_batch: &RecordBatch) -> &'static [JsonFieldSpec] {
+    let schema = record_batch.schema();
+    let (original, added) =
+        EXECUTION_MASS_STATUS_FIELDS.split_at(EXECUTION_MASS_STATUS_FIELDS.len() - 4);
+
+    if added
+        .iter()
+        .all(|field| schema.index_of(field.name).is_err())
+    {
+        original
+    } else {
+        EXECUTION_MASS_STATUS_FIELDS
     }
 }
 
@@ -227,14 +291,20 @@ impl DecodeTypedFromRecordBatch for ExecutionMassStatus {
 mod tests {
     use std::str::FromStr;
 
+    use arrow::array::AsArray;
     use nautilus_core::{UUID4, UnixNanos};
     use nautilus_model::{
+        data::InstrumentClose,
         enums::{
-            AvgPxReconciliation, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce,
+            AvgPxReconciliation, InstrumentCloseType, LiquiditySide, OrderSide, OrderStatus,
+            OrderType, PositionSide, TimeInForce,
         },
-        identifiers::{AccountId, ClientOrderId, InstrumentId, PositionId, VenueOrderId},
-        reports::{OrderStatusReport, PositionStatusReport},
-        types::{Price, Quantity},
+        identifiers::{
+            AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, TradeId, Venue,
+            VenueOrderId,
+        },
+        reports::{OrderStatusReport, PositionStatusReport, mass_status::OptionDelivery},
+        types::{Money, Price, Quantity},
     };
     use rstest::rstest;
     use rust_decimal::Decimal;
@@ -276,6 +346,83 @@ mod tests {
                 .unwrap();
 
         assert_eq!(decoded, vec![report]);
+    }
+
+    fn make_fill_report() -> FillReport {
+        FillReport::new(
+            AccountId::from("SIM-001"),
+            InstrumentId::from("AUDUSD.SIM"),
+            VenueOrderId::from("V-1"),
+            TradeId::from("T-1"),
+            OrderSide::Sell,
+            Quantity::from("100"),
+            Price::from("1.05000"),
+            Money::from("1.25 USD"),
+            LiquiditySide::Taker,
+            Some(ClientOrderId::from("O-19700101-000000-001-001-1")),
+            Some(PositionId::from("P-001")),
+            UnixNanos::from(1_000_000_000),
+            UnixNanos::from(2_000_000_000),
+            None,
+        )
+    }
+
+    #[rstest]
+    #[case::ordinary(None, false)]
+    #[case::settlement(Some(Decimal::from_str("1.23456789123456789").unwrap()), true)]
+    fn test_fill_report_round_trip(#[case] avg_px: Option<Decimal>, #[case] is_settlement: bool) {
+        let report = FillReport {
+            avg_px,
+            is_settlement,
+            ..make_fill_report()
+        };
+
+        let metadata = report.metadata();
+        let batch = FillReport::encode_batch(&metadata, std::slice::from_ref(&report)).unwrap();
+        let settlement_flags = batch
+            .column_by_name("is_settlement")
+            .unwrap()
+            .as_boolean()
+            .clone();
+        let decoded =
+            FillReport::decode_typed_batch(&batch.schema().metadata().into(), batch).unwrap();
+
+        assert_eq!(settlement_flags, BooleanArray::from(vec![is_settlement]));
+        assert_eq!(decoded, vec![report]);
+    }
+
+    #[rstest]
+    fn test_fill_report_legacy_decode_without_optional_columns() {
+        let report = make_fill_report();
+        let metadata = report.metadata();
+        let batch = encode_batch(
+            "FillReport",
+            &metadata,
+            [&report],
+            &FILL_REPORT_FIELDS[..FILL_REPORT_FIELDS.len() - 2],
+        )
+        .unwrap();
+        let decoded =
+            FillReport::decode_typed_batch(&batch.schema().metadata().into(), batch).unwrap();
+
+        assert_eq!(decoded, vec![report]);
+    }
+
+    #[rstest]
+    #[case("avg_px")]
+    #[case("is_settlement")]
+    fn test_fill_report_decode_rejects_one_missing_optional_column(#[case] missing: &str) {
+        let report = make_fill_report();
+        let batch = FillReport::encode_batch(&report.metadata(), &[report]).unwrap();
+        let columns: Vec<_> = (0..batch.num_columns())
+            .filter(|&index| batch.schema().field(index).name() != missing)
+            .collect();
+        let batch = batch.project(&columns).unwrap();
+
+        let error =
+            FillReport::decode_typed_batch(&batch.schema().metadata().into(), batch).unwrap_err();
+
+        assert!(matches!(error, EncodingError::MissingColumn(name, _) if name == missing));
     }
 
     #[rstest]
@@ -371,5 +518,105 @@ mod tests {
                 .unwrap();
 
         assert_eq!(decoded, vec![report]);
+    }
+
+    fn make_mass_status() -> ExecutionMassStatus {
+        let mut status = ExecutionMassStatus::new(
+            ClientId::from("CLIENT-001"),
+            AccountId::from("SIM-001"),
+            Venue::from("SIM"),
+            UnixNanos::from(5_000_000_000),
+            None,
+        );
+
+        status.add_fill_reports(vec![make_fill_report()]);
+        status
+    }
+
+    fn make_mass_status_with_evidence() -> ExecutionMassStatus {
+        let mut status = make_mass_status();
+        // Shares its venue order ID with the ordinary fill
+        status.add_fill_reports(vec![FillReport {
+            trade_id: TradeId::from("T-SETTLEMENT"),
+            last_qty: Quantity::from("75"),
+            last_px: Price::from("0.25000"),
+            commission: Money::from("0.50 USD"),
+            report_id: UUID4::new(),
+            is_settlement: true,
+            ..make_fill_report()
+        }]);
+        status.set_option_deliveries(vec![OptionDelivery {
+            close: InstrumentClose::new(
+                InstrumentId::from("AUDUSD-C.SIM"),
+                Price::from("0.0215"),
+                InstrumentCloseType::ContractExpired,
+                UnixNanos::from(3_000_000_000),
+                UnixNanos::from(4_000_000_000),
+            ),
+            signed_qty: Decimal::from_str("-0.123456789123456789").unwrap(),
+        }]);
+        status.set_report_window(Some(UnixNanos::from(500_000_000)), false);
+        status
+    }
+
+    #[rstest]
+    #[case::ordinary_only(make_mass_status())]
+    #[case::with_evidence(make_mass_status_with_evidence())]
+    fn test_execution_mass_status_round_trip(#[case] report: ExecutionMassStatus) {
+        let metadata = report.metadata();
+        let batch =
+            ExecutionMassStatus::encode_batch(&metadata, std::slice::from_ref(&report)).unwrap();
+        let decoded =
+            ExecutionMassStatus::decode_typed_batch(&batch.schema().metadata().into(), batch)
+                .unwrap();
+
+        assert_eq!(decoded, vec![report]);
+    }
+
+    #[rstest]
+    fn test_execution_mass_status_legacy_decode_reports_no_evidence() {
+        let report = make_mass_status_with_evidence();
+        let batch = encode_batch(
+            "ExecutionMassStatus",
+            &report.metadata(),
+            [&report],
+            &EXECUTION_MASS_STATUS_FIELDS[..EXECUTION_MASS_STATUS_FIELDS.len() - 4],
+        )
+        .unwrap();
+        let decoded =
+            ExecutionMassStatus::decode_typed_batch(&batch.schema().metadata().into(), batch)
+                .unwrap();
+
+        let mut expected = ExecutionMassStatus::new(
+            report.client_id,
+            report.account_id,
+            report.venue,
+            report.ts_init,
+            Some(report.report_id),
+        );
+
+        expected.add_fill_reports(report.fill_reports().into_values().flatten().collect());
+        expected.set_report_window(None, false);
+        assert_eq!(decoded, vec![expected]);
+    }
+
+    #[rstest]
+    #[case("lookback_start")]
+    #[case("reports_complete")]
+    #[case("option_deliveries")]
+    #[case("position_settlements")]
+    fn test_execution_mass_status_decode_rejects_one_missing_added_column(#[case] missing: &str) {
+        let report = make_mass_status_with_evidence();
+        let batch = ExecutionMassStatus::encode_batch(&report.metadata(), &[report]).unwrap();
+        let columns: Vec<_> = (0..batch.num_columns())
+            .filter(|&index| batch.schema().field(index).name() != missing)
+            .collect();
+        let batch = batch.project(&columns).unwrap();
+
+        let error =
+            ExecutionMassStatus::decode_typed_batch(&batch.schema().metadata().into(), batch)
+                .unwrap_err();
+
+        assert!(matches!(error, EncodingError::MissingColumn(name, _) if name == missing));
     }
 }

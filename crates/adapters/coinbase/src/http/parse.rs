@@ -15,12 +15,12 @@
 
 //! Parsing functions for converting Coinbase API responses to Nautilus domain types.
 
-use std::str::FromStr;
+use std::{ops::RangeInclusive, str::FromStr};
 
 use anyhow::Context;
 use jiff::Timestamp;
 use nautilus_core::{
-    UUID4, UnixNanos,
+    DurationNanos, UUID4, UnixNanos,
     correctness::{CorrectnessError, check_valid_string_utf8},
     datetime::NANOSECONDS_IN_SECOND,
 };
@@ -63,9 +63,9 @@ use crate::{
 pub fn parse_rfc3339_timestamp(timestamp: &str) -> anyhow::Result<UnixNanos> {
     let dt = timestamp
         .parse::<Timestamp>()
-        .context(format!("Failed to parse timestamp '{timestamp}'"))?;
+        .with_context(|| format!("Failed to parse timestamp '{timestamp}'"))?;
     let nanos = u64::try_from(dt.as_nanosecond())
-        .context(format!("Timestamp out of range: '{timestamp}'"))?;
+        .with_context(|| format!("Timestamp out of range: '{timestamp}'"))?;
     Ok(UnixNanos::from(nanos))
 }
 
@@ -495,7 +495,8 @@ pub(crate) fn parse_bars_response(
     price_precision: u8,
     size_precision: u8,
     limit: Option<usize>,
-    ts_init: UnixNanos,
+    interval: DurationNanos,
+    bounds: RangeInclusive<UnixNanos>,
 ) -> anyhow::Result<(Vec<Bar>, Option<anyhow::Error>)> {
     let mut newest_failure = None;
 
@@ -505,6 +506,13 @@ pub(crate) fn parse_bars_response(
             .and_then(Value::as_str)
             .with_context(|| format!("missing or invalid candles[{index}].start"))?;
         let ts_event = parse_epoch_secs_timestamp(start)?;
+
+        let Some(ts_init) = ts_event
+            .checked_add(interval)
+            .filter(|ts_init| bounds.contains(ts_init))
+        else {
+            return Ok(None);
+        };
 
         let parsed = serde_json::from_value::<Candle>(row)
             .with_context(|| format!("failed to decode candles[{index}]"))
@@ -525,9 +533,9 @@ pub(crate) fn parse_bars_response(
             Err(e) => {
                 if newest_failure
                     .as_ref()
-                    .is_none_or(|(time, _)| ts_event > *time)
+                    .is_none_or(|(time, _)| ts_init > *time)
                 {
-                    newest_failure = Some((ts_event, e));
+                    newest_failure = Some((ts_init, e));
                 }
 
                 Ok(None)
@@ -537,7 +545,7 @@ pub(crate) fn parse_bars_response(
     .context("failed to decode candles response")?;
 
     let (mut bars, error) = collect_response_rows(rows);
-    bars.sort_by_key(|bar| bar.ts_event);
+    bars.sort_by_key(|bar| bar.ts_init);
     if let Some(limit) = limit
         && bars.len() > limit
     {
@@ -548,7 +556,7 @@ pub(crate) fn parse_bars_response(
         let (time, e) = newest_failure?;
 
         // A full result excludes failures strictly older than its first retained bar
-        if limit == Some(bars.len()) && bars.first().is_some_and(|bar| time < bar.ts_event) {
+        if limit == Some(bars.len()) && bars.first().is_some_and(|bar| time < bar.ts_init) {
             return None;
         }
 
@@ -690,6 +698,26 @@ pub fn parse_order_status(status: CoinbaseOrderStatus) -> OrderStatus {
     }
 }
 
+// Returns the venue reason for a canceled, expired, or rejected order, taking the first usable
+// value in `reject_reasons` for a rejection. Blank and unspecified values are not usable.
+pub(crate) fn parse_cancel_reason(
+    order_status: OrderStatus,
+    cancel_reason: &str,
+    reject_reasons: &[&str],
+) -> Option<String> {
+    let reasons = match order_status {
+        OrderStatus::Canceled | OrderStatus::Expired => &[cancel_reason],
+        OrderStatus::Rejected => reject_reasons,
+        _ => return None,
+    };
+
+    reasons
+        .iter()
+        .map(|reason| reason.trim())
+        .find(|reason| !reason.is_empty() && *reason != "REJECT_REASON_UNSPECIFIED")
+        .map(str::to_string)
+}
+
 /// Converts a Coinbase time-in-force to the Nautilus [`TimeInForce`].
 pub fn parse_time_in_force(tif: Option<CoinbaseTimeInForce>) -> TimeInForce {
     match tif {
@@ -734,7 +762,10 @@ pub fn parse_order_type(order_type: CoinbaseOrderType) -> OrderType {
 ///
 /// Uses the given instrument's price and size precision to build quantities
 /// and prices, and derives the limit price from the order configuration when
-/// present. Timestamps default to `ts_init` when Coinbase omits them.
+/// present. Sets `ts_accepted` from `created_time` or, if missing or invalid, `ts_init`.
+/// Sets `ts_last` to the latest valid `last_fill_time` or `replace_accept_timestamp`
+/// in `edit_history`, falling back to `ts_accepted`. Ignores edit times at the Unix
+/// epoch or before a known creation time.
 ///
 /// # Errors
 ///
@@ -745,6 +776,17 @@ pub fn parse_order_status_report(
     account_id: AccountId,
     ts_init: UnixNanos,
 ) -> anyhow::Result<OrderStatusReport> {
+    let (report, _, _) =
+        parse_order_status_report_with_times(order, instrument, account_id, ts_init)?;
+    Ok(report)
+}
+
+pub(crate) fn parse_order_status_report_with_times(
+    order: &Order,
+    instrument: &InstrumentAny,
+    account_id: AccountId,
+    ts_init: UnixNanos,
+) -> anyhow::Result<(OrderStatusReport, UnixNanos, bool)> {
     let instrument_id = instrument.id();
     let price_precision = instrument.price_precision();
     let size_precision = instrument.size_precision();
@@ -786,17 +828,14 @@ pub fn parse_order_status_report(
         order_status = OrderStatus::PartiallyFilled;
     }
 
-    let ts_accepted = if order.created_time.is_empty() {
-        ts_init
-    } else {
-        parse_rfc3339_timestamp(&order.created_time).unwrap_or(ts_init)
-    };
-    let ts_last = order
+    let ts_created = parse_optional_timestamp(&order.created_time);
+    let ts_accepted = ts_created.unwrap_or(ts_init);
+    let ts_fill = order
         .last_fill_time
         .as_deref()
-        .filter(|s| !s.is_empty())
-        .and_then(|s| parse_rfc3339_timestamp(s).ok())
-        .unwrap_or(ts_accepted);
+        .and_then(parse_optional_timestamp);
+    let ts_edit = last_edit_time(order, ts_created);
+    let ts_last = ts_fill.max(ts_edit).unwrap_or(ts_accepted);
 
     let mut report = OrderStatusReport::new(
         account_id,
@@ -841,7 +880,13 @@ pub fn parse_order_status_report(
         report = report.with_expire_time(expire_time);
     }
 
-    Ok(report)
+    report.cancel_reason = parse_cancel_reason(
+        order_status,
+        &order.cancel_message,
+        &[&order.reject_message, &order.reject_reason],
+    );
+
+    Ok((report, ts_fill.unwrap_or(ts_accepted), ts_edit.is_some()))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -911,16 +956,19 @@ pub fn parse_fill_report(
 
 /// Parses a list of Coinbase [`Account`] entries into a Nautilus [`AccountState`].
 ///
-/// Builds one [`AccountBalance`] per currency where
-/// `total = available_balance + hold`, `free = available_balance`, and
-/// `locked = hold`. Accounts with invalid balances are skipped with a debug
-/// log. Always emits at least one balance so the resulting
-/// [`AccountState`] is valid.
+/// Sums available balances and holds by currency. Builds one [`AccountBalance`]
+/// per currency from the combined total and the summed hold using
+/// [`AccountBalance::from_total_and_locked`]. A missing hold counts as zero.
+///
+/// Logs a debug message and skips wallets with a blank currency code or amounts
+/// that cannot be represented as [`Money`]. An empty wallet list produces one
+/// zero USD balance.
 ///
 /// # Errors
 ///
-/// Returns an error if building a balance fails after all accounts have been exhausted (i.e. every
-/// entry was malformed).
+/// Returns an error if:
+/// - A non-empty wallet list contains no usable wallets.
+/// - An aggregated balance cannot be built.
 pub fn parse_account_state(
     accounts: &[Account],
     account_id: AccountId,
@@ -956,10 +1004,12 @@ pub fn parse_account_state(
         };
 
         let locked = match account.hold.as_ref() {
-            Some(hold) => {
-                parse_money_field(hold.value, "hold", currency).unwrap_or(Money::zero(currency))
-            }
-            None => Money::zero(currency),
+            Some(hold) => parse_money_field(hold.value, "hold", currency),
+            None => Some(Money::zero(currency)),
+        };
+
+        let Some(locked) = locked else {
+            continue;
         };
 
         aggregated
@@ -981,6 +1031,10 @@ pub fn parse_account_state(
         .collect::<anyhow::Result<Vec<_>>>()?;
 
     if balances.is_empty() {
+        anyhow::ensure!(
+            accounts.is_empty(),
+            "Coinbase Cash wallet response contains no usable balances"
+        );
         let fallback_currency = Currency::USD();
         let zero = Money::zero(fallback_currency);
         balances.push(AccountBalance::new(zero, zero, zero));
@@ -1230,6 +1284,26 @@ pub fn parse_cfm_position_status_report(
     ))
 }
 
+fn last_edit_time(order: &Order, ts_created: Option<UnixNanos>) -> Option<UnixNanos> {
+    order
+        .edit_history
+        .as_ref()?
+        .as_array()?
+        .iter()
+        .filter_map(|edit| edit.get("replace_accept_timestamp")?.as_str())
+        .filter_map(parse_optional_timestamp)
+        .filter(|ts| !ts.is_zero() && ts_created.is_none_or(|created| *ts >= created))
+        .max()
+}
+
+fn parse_optional_timestamp(timestamp: &str) -> Option<UnixNanos> {
+    if timestamp.is_empty() {
+        return None;
+    }
+
+    parse_rfc3339_timestamp(timestamp).ok()
+}
+
 // Coinbase history endpoints return a wider set of configuration shapes than
 // `OrderConfiguration` covers (bracket, TWAP, trigger variants). History
 // `Order.order_configuration` is kept as a raw `serde_json::Value`; these
@@ -1400,6 +1474,8 @@ mod tests {
         instruments::Instrument,
     };
     use rstest::rstest;
+    use rust_decimal_macros::dec;
+    use serde_json::json;
     use ustr::Ustr;
 
     use super::*;
@@ -1898,6 +1974,98 @@ mod tests {
         assert_eq!(report.filled_qty, Quantity::from("0.001"));
         assert_eq!(report.price, Some(Price::from("10000.00")));
         assert_eq!(report.avg_px, Some(Decimal::from(50)));
+        assert_eq!(
+            report.ts_last,
+            parse_rfc3339_timestamp("2021-05-31T10:30:00Z").unwrap()
+        );
+    }
+
+    #[rstest]
+    #[case::no_edits(json!([]), None, "2026-12-29T05:19:50.016280Z")]
+    #[case::accepted_edit(
+        json!([{"price": "43590.22", "size": "0.000026", "replace_accept_timestamp": "2026-12-29T05:19:51.942065204Z"}]),
+        None,
+        "2026-12-29T05:19:51.942065204Z",
+    )]
+    #[case::latest_edit_after_fill(
+        json!([
+            {"replace_accept_timestamp": "2026-12-29T05:19:51Z"},
+            {"replace_accept_timestamp": "2026-12-29T05:19:54Z"},
+            {"replace_accept_timestamp": "2026-12-29T05:19:52Z"},
+            {"replace_accept_timestamp": "invalid"},
+        ]),
+        Some("2026-12-29T05:19:53Z"),
+        "2026-12-29T05:19:54Z",
+    )]
+    #[case::fill_after_edit(
+        json!([{"replace_accept_timestamp": "2026-12-29T05:19:51Z"}]),
+        Some("2026-12-29T05:19:52Z"),
+        "2026-12-29T05:19:52Z",
+    )]
+    #[case::unusable_edits(
+        json!([{}, {"replace_accept_timestamp": null}, {"replace_accept_timestamp": "2026-12-29T05:19:49Z"}]),
+        Some("invalid"),
+        "2026-12-29T05:19:50.016280Z",
+    )]
+    #[case::malformed_history(
+        json!({"replace_accept_timestamp": "2026-12-29T05:19:51Z"}),
+        Some("0001-01-01T00:00:00Z"),
+        "2026-12-29T05:19:50.016280Z",
+    )]
+    fn test_parse_order_status_report_last_update(
+        #[case] edits: Value,
+        #[case] last_fill: Option<&str>,
+        #[case] expected: &str,
+    ) {
+        let mut response: Value =
+            serde_json::from_str(&load_test_fixture("http_order.json")).unwrap();
+        let order = &mut response["order"];
+        order["created_time"] = json!("2026-12-29T05:19:50.016280Z");
+        order["last_update_time"] = order["created_time"].clone();
+        order["last_fill_time"] = json!(last_fill);
+        order["edit_history"] = edits;
+        let order: Order = serde_json::from_value(order.take()).unwrap();
+        let ts_init = parse_rfc3339_timestamp("2026-12-29T05:20:00Z").unwrap();
+
+        let report = parse_order_status_report(
+            &order,
+            &btc_usd_instrument(),
+            AccountId::new("COINBASE-001"),
+            ts_init,
+        )
+        .unwrap();
+
+        assert_eq!(
+            report.ts_accepted,
+            UnixNanos::from(1_798_521_590_016_280_000)
+        );
+        assert_eq!(report.ts_last, parse_rfc3339_timestamp(expected).unwrap());
+        assert_eq!(report.ts_init, ts_init);
+    }
+
+    #[rstest]
+    #[case::valid_edit("2024-01-15T10:00:02Z", "2024-01-15T10:00:02Z")]
+    #[case::zero_edit("1970-01-01T00:00:00Z", "2024-01-15T10:00:03Z")]
+    fn test_parse_order_status_report_missing_creation_time(
+        #[case] edit: &str,
+        #[case] expected: &str,
+    ) {
+        let mut order = make_limit_gtc_order("1", "100", "0", CoinbaseOrderStatus::Open);
+        order.created_time.clear();
+        order.edit_history = Some(json!([{"replace_accept_timestamp": edit}]));
+        let ts_init = parse_rfc3339_timestamp("2024-01-15T10:00:03Z").unwrap();
+
+        let report = parse_order_status_report(
+            &order,
+            &btc_usd_instrument(),
+            AccountId::new("COINBASE-001"),
+            ts_init,
+        )
+        .unwrap();
+
+        assert_eq!(report.ts_accepted, ts_init);
+        assert_eq!(report.ts_last, parse_rfc3339_timestamp(expected).unwrap());
+        assert_eq!(report.ts_init, ts_init);
     }
 
     #[rstest]
@@ -2085,6 +2253,8 @@ mod tests {
         assert_eq!(state.balances.len(), 1);
         let balance = &state.balances[0];
         assert_eq!(balance.currency.code, "USD");
+        assert_eq!(balance.free.as_decimal(), Decimal::ZERO);
+        assert_eq!(balance.locked.as_decimal(), Decimal::ZERO);
         assert_eq!(balance.total.as_decimal(), Decimal::ZERO);
     }
 
@@ -2171,7 +2341,92 @@ mod tests {
             retail_portfolio_id: String::new(),
             originating_order_id: String::new(),
             attached_order_id: String::new(),
+            edit_history: None,
         }
+    }
+
+    #[rstest]
+    #[case::canceled("CANCELLED", json!({"cancel_message": "User requested cancel"}), Some("User requested cancel"))]
+    #[case::canceled_absent("CANCELLED", json!({}), None)]
+    #[case::canceled_blank("CANCELLED", json!({"cancel_message": "  "}), None)]
+    #[case::canceled_unspecified("CANCELLED", json!({"cancel_message": "REJECT_REASON_UNSPECIFIED"}), None)]
+    #[case::canceled_irrelevant("CANCELLED", json!({"cancel_message": "", "reject_message": "Hold failed", "reject_reason": "HOLD_FAILURE"}), None)]
+    #[case::expired("EXPIRED", json!({"cancel_message": "Order expired"}), Some("Order expired"))]
+    #[case::expired_absent("EXPIRED", json!({}), None)]
+    #[case::expired_blank("EXPIRED", json!({"cancel_message": ""}), None)]
+    #[case::expired_unspecified("EXPIRED", json!({"cancel_message": "REJECT_REASON_UNSPECIFIED"}), None)]
+    #[case::expired_irrelevant("EXPIRED", json!({"reject_message": "Hold failed", "reject_reason": "HOLD_FAILURE"}), None)]
+    #[case::rejected_message("FAILED", json!({"reject_message": "Hold failed", "reject_reason": "HOLD_FAILURE"}), Some("Hold failed"))]
+    #[case::rejected_code("FAILED", json!({"reject_message": " ", "reject_reason": "HOLD_FAILURE"}), Some("HOLD_FAILURE"))]
+    #[case::rejected_absent("FAILED", json!({}), None)]
+    #[case::rejected_blank("FAILED", json!({"reject_message": "", "reject_reason": " "}), None)]
+    #[case::rejected_unspecified("FAILED", json!({"reject_message": "", "reject_reason": "REJECT_REASON_UNSPECIFIED"}), None)]
+    #[case::rejected_irrelevant("FAILED", json!({"cancel_message": "User requested cancel"}), None)]
+    #[case::open("OPEN", json!({"cancel_message": "User requested cancel", "reject_message": "Hold failed", "reject_reason": "HOLD_FAILURE"}), None)]
+    #[case::cancel_queued("CANCEL_QUEUED", json!({"cancel_message": "User requested cancel"}), None)]
+    #[case::filled("FILLED", json!({"cancel_message": "User requested cancel"}), None)]
+    fn test_parse_order_status_report_sets_only_cancel_reason(
+        #[case] status: &str,
+        #[case] reasons: serde_json::Value,
+        #[case] expected: Option<&str>,
+    ) {
+        let json = load_test_fixture("http_order_canceled.json");
+        let mut payload: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let fields = payload["order"].as_object_mut().unwrap();
+        fields.insert("status".to_string(), status.into());
+        fields.retain(|key, _| {
+            !["cancel_message", "reject_message", "reject_reason"].contains(&key.as_str())
+        });
+        let parse = |payload: serde_json::Value| {
+            let response: crate::http::models::OrderResponse =
+                serde_json::from_value(payload).unwrap();
+            parse_order_status_report(
+                &response.order,
+                &btc_usd_instrument(),
+                AccountId::new("COINBASE-001"),
+                UnixNanos::from(1),
+            )
+            .unwrap()
+        };
+
+        let mut expected_report = parse(payload.clone());
+        payload["order"]
+            .as_object_mut()
+            .unwrap()
+            .extend(reasons.as_object().unwrap().clone());
+
+        let report = parse(payload);
+
+        expected_report.report_id = report.report_id;
+        expected_report.cancel_reason = expected.map(str::to_string);
+        assert_eq!(report, expected_report);
+    }
+
+    #[rstest]
+    #[case::canceled(
+        "http_order_canceled.json",
+        OrderStatus::Canceled,
+        "User requested cancel"
+    )]
+    #[case::expired("http_order_expired.json", OrderStatus::Expired, "Order expired")]
+    fn test_parse_order_status_report_carries_captured_reason(
+        #[case] fixture: &str,
+        #[case] expected_status: OrderStatus,
+        #[case] expected_reason: &str,
+    ) {
+        let json = load_test_fixture(fixture);
+        let response: crate::http::models::OrderResponse = serde_json::from_str(&json).unwrap();
+
+        let report = parse_order_status_report(
+            &response.order,
+            &btc_usd_instrument(),
+            AccountId::new("COINBASE-001"),
+            UnixNanos::from(1),
+        )
+        .unwrap();
+
+        assert_eq!(report.order_status, expected_status);
+        assert_eq!(report.cancel_reason.as_deref(), Some(expected_reason));
     }
 
     #[rstest]
@@ -2374,7 +2629,12 @@ mod tests {
     }
 
     #[rstest]
-    fn test_parse_account_state_skips_entry_with_out_of_range_money() {
+    #[case::available(dec!(9999999999999999999999999999), dec!(3.25))]
+    #[case::hold(dec!(25.75), dec!(9999999999999999999999999999))]
+    fn test_parse_account_state_skips_entry_with_out_of_range_money(
+        #[case] available: Decimal,
+        #[case] hold: Decimal,
+    ) {
         let valid = Account {
             uuid: "uuid-valid".to_string(),
             name: "USD Wallet".to_string(),
@@ -2390,29 +2650,25 @@ mod tests {
             deleted_at: None,
             account_type: crate::common::enums::CoinbaseAccountType::Fiat,
             ready: true,
-            hold: Some(Balance {
-                value: Decimal::from_str("50.00").unwrap(),
-                currency: Ustr::from("USD"),
-            }),
+            hold: None,
             retail_portfolio_id: String::new(),
         };
 
-        let over_precision = Account {
+        let out_of_range = Account {
             available_balance: Balance {
-                value: Decimal::from_str("9999999999999999999999999999").unwrap(),
-                currency: Ustr::from("USD"),
+                value: available,
+                currency: valid.currency,
             },
             hold: Some(Balance {
-                value: Decimal::ZERO,
-                currency: Ustr::from("USD"),
+                value: hold,
+                currency: valid.currency,
             }),
-            currency: Ustr::from("USD"),
-            uuid: "uuid-over-precision".to_string(),
+            uuid: "uuid-out-of-range".to_string(),
             ..valid.clone()
         };
 
         let state = parse_account_state(
-            &[over_precision, valid],
+            &[out_of_range, valid],
             AccountId::new("COINBASE-001"),
             true,
             UnixNanos::from(1),
@@ -2420,13 +2676,12 @@ mod tests {
         )
         .unwrap();
 
-        // Out-of-range entry was skipped; only the valid USD row survives.
         assert_eq!(state.balances.len(), 1);
-        assert_eq!(state.balances[0].currency.code, "USD");
-        assert_eq!(
-            state.balances[0].free.as_decimal(),
-            Decimal::from_str("1000.00").unwrap()
-        );
+        let balance = &state.balances[0];
+        assert_eq!(balance.currency.code, "USD");
+        assert_eq!(balance.free.as_decimal(), dec!(1000.00));
+        assert_eq!(balance.locked.as_decimal(), Decimal::ZERO);
+        assert_eq!(balance.total.as_decimal(), dec!(1000.00));
     }
 
     #[rstest]

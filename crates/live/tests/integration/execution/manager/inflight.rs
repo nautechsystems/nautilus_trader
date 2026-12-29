@@ -130,6 +130,7 @@ async fn test_inflight_order_generates_rejection_after_max_retries(
     // Order must be submitted (have account_id) to generate rejection
     let order = create_submitted_order("O-001", instrument_id, OrderSide::Buy, "1.0", "3000.00");
     ctx.add_order(order.clone());
+
     if submission {
         ctx.manager
             .register_submission(order.init_event(), Some(test_client_id()));

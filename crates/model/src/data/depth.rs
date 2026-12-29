@@ -171,16 +171,16 @@ impl OrderBookDepth {
         BC: IntoIterator<Item = u32>,
         AC: IntoIterator<Item = u32>,
     {
-        let bids = bids
+        let mut bids = bids
             .into_iter()
             .collect::<SmallVec<[BookOrder; DEPTH_INLINE_LEN]>>();
-        let asks = asks
+        let mut asks = asks
             .into_iter()
             .collect::<SmallVec<[BookOrder; DEPTH_INLINE_LEN]>>();
-        let bid_counts = bid_counts
+        let mut bid_counts = bid_counts
             .into_iter()
             .collect::<SmallVec<[u32; DEPTH_INLINE_LEN]>>();
-        let ask_counts = ask_counts
+        let mut ask_counts = ask_counts
             .into_iter()
             .collect::<SmallVec<[u32; DEPTH_INLINE_LEN]>>();
         anyhow::ensure!(
@@ -191,30 +191,40 @@ impl OrderBookDepth {
             asks.len() == ask_counts.len(),
             "ask order and count lengths must match"
         );
-        let (bids, bid_counts): (
-            SmallVec<[BookOrder; DEPTH_INLINE_LEN]>,
-            SmallVec<[u32; DEPTH_INLINE_LEN]>,
-        ) = bids
-            .into_iter()
-            .zip(bid_counts)
-            .filter(|(order, _)| is_depth_level_present(order))
-            .unzip();
-        let (asks, ask_counts): (
-            SmallVec<[BookOrder; DEPTH_INLINE_LEN]>,
-            SmallVec<[u32; DEPTH_INLINE_LEN]>,
-        ) = asks
-            .into_iter()
-            .zip(ask_counts)
-            .filter(|(order, _)| is_depth_level_present(order))
-            .unzip();
-        anyhow::ensure!(
-            bids.iter().all(|order| order.side == Some(OrderSide::Buy)),
-            "bid levels must have Buy side"
-        );
-        anyhow::ensure!(
-            asks.iter().all(|order| order.side == Some(OrderSide::Sell)),
-            "ask levels must have Sell side"
-        );
+
+        for (orders, counts, side, message) in [
+            (
+                &mut bids,
+                &mut bid_counts,
+                OrderSide::Buy,
+                "bid levels must have Buy side",
+            ),
+            (
+                &mut asks,
+                &mut ask_counts,
+                OrderSide::Sell,
+                "ask levels must have Sell side",
+            ),
+        ] {
+            let mut padded = false;
+
+            for order in orders.iter() {
+                if is_depth_level_present(order) {
+                    anyhow::ensure!(order.side == Some(side), message);
+                } else {
+                    padded = true;
+                }
+            }
+
+            if padded {
+                (*orders, *counts) = orders
+                    .iter()
+                    .copied()
+                    .zip(counts.iter().copied())
+                    .filter(|(order, _)| is_depth_level_present(order))
+                    .unzip();
+            }
+        }
 
         Ok(Self {
             instrument_id,
@@ -577,6 +587,33 @@ mod tests {
             result.unwrap_err().to_string(),
             "ask levels must have Sell side",
         );
+    }
+
+    #[rstest]
+    #[case::ask_length_first("1", vec![], "ask order and count lengths must match")]
+    #[case::bid_side_first("1", vec![2], "bid levels must have Buy side")]
+    #[case::skip_empty_bid("0", vec![2], "ask levels must have Sell side")]
+    fn test_order_book_depths_new_checked_error_order(
+        #[case] bid_size: &str,
+        #[case] ask_counts: Vec<u32>,
+        #[case] expected: &str,
+    ) {
+        let bid = create_test_book_order(OrderSide::Sell, "1.0500", bid_size, 1);
+        let ask = create_test_book_order(OrderSide::Buy, "1.0501", "10", 2);
+
+        let result = OrderBookDepth::new_checked(
+            InstrumentId::from("EURUSD.SIM"),
+            [bid],
+            [ask],
+            [1],
+            ask_counts,
+            0,
+            0,
+            UnixNanos::from(1),
+            UnixNanos::from(2),
+        );
+
+        assert_eq!(result.unwrap_err().to_string(), expected);
     }
 
     #[rstest]

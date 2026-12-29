@@ -1,7 +1,7 @@
 # Execution Testing Spec
 
 Use this test matrix to validate adapter execution functionality with the Rust `ExecTester` strategy. Python
-exposes it as a built-in strategy configured through `nautilus_trader.testkit.ExecTesterConfig`. Rust code
+exposes it as `nautilus_trader.testkit.ExecTester`, configured through `ExecTesterConfig`. Rust code
 imports it from `nautilus_testkit::testers`. Cases use prefixed IDs (for example, TC-E01) and are grouped by
 functionality.
 
@@ -58,6 +58,7 @@ from nautilus_trader.config import LiveExecutionEngineConfig
 from nautilus_trader.config import LiveRiskEngineConfig
 from nautilus_trader.live import LiveNode
 from nautilus_trader.model import TraderId
+from nautilus_trader.testkit import ExecTester
 from nautilus_trader.testkit import ExecTesterConfig
 
 node = (
@@ -75,7 +76,7 @@ tester_config = ExecTesterConfig(
     order_qty=order_qty,
     dry_run=True,
 )
-node.add_builtin_strategy("ExecTester", tester_config)
+node.add_strategy(ExecTester(tester_config))
 # Register remaining components, then call node.run() or await node.run_async()
 ```
 

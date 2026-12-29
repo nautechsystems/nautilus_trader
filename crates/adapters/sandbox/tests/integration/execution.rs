@@ -995,6 +995,7 @@ fn mark_pending_update(
         ts,
         false,
         order.venue_order_id(),
+        None,
     );
     event.causation_id = Some(UUID4::new());
     cache
@@ -7647,6 +7648,7 @@ fn test_unsent_commands_emit_correlated_denials(
                 ts,
                 false,
                 order.venue_order_id(),
+                None,
             );
             event.causation_id = Some(cause);
             OrderEventAny::PendingUpdate(event)

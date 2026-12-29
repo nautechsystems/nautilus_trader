@@ -50,7 +50,7 @@ use nautilus_model::{
     },
     instruments::{
         BinaryOption, CryptoFuture, CryptoFuturesSpread, CryptoOption, CryptoOptionSpread,
-        CryptoPerpetual, CurrencyPair, InstrumentAny,
+        CryptoPerpetual, CurrencyPair, Instrument, InstrumentAny,
     },
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
     types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
@@ -82,6 +82,7 @@ use crate::{
 };
 
 pub(crate) const INST_ID_CODE_INFO_KEY: &str = "inst_id_code";
+pub(crate) const SERIES_ID_INFO_KEY: &str = "series_id";
 pub(crate) const TRADE_QUOTE_CCY_LIST_INFO_KEY: &str = "okx_trade_quote_ccy_list";
 
 pub(crate) fn prefer_rpi_response_fields(value: &mut serde_json::Value) {
@@ -348,6 +349,7 @@ pub fn okx_status_to_market_action(status: OKXInstrumentStatus) -> MarketStatusA
         OKXInstrumentStatus::PostOnly => MarketStatusAction::Quoting,
         OKXInstrumentStatus::Rebase => MarketStatusAction::NotAvailableForTrading,
         OKXInstrumentStatus::Settling => MarketStatusAction::NotAvailableForTrading,
+        OKXInstrumentStatus::Expired => MarketStatusAction::NotAvailableForTrading,
         OKXInstrumentStatus::Unknown => MarketStatusAction::NotAvailableForTrading,
     }
 }
@@ -644,10 +646,12 @@ pub fn parse_funding_rate(
 
 /// Parses an OKX trade record into a Nautilus [`TradeTick`].
 ///
+/// The trade timestamp in milliseconds must fit in a `u64` after conversion to nanoseconds.
+///
 /// # Errors
 ///
-/// Returns an error if the price or quantity strings cannot be parsed, or if
-/// [`TradeTick::new_checked`] validation fails.
+/// Returns an error if the price or quantity cannot be parsed, the trade ID is invalid,
+/// or [`TradeTick::new_checked`] validation fails.
 pub fn parse_trade_tick(
     raw: &OKXTrade,
     instrument_id: InstrumentId,
@@ -659,7 +663,7 @@ pub fn parse_trade_tick(
     let price = parse_price(&raw.px, price_precision)?;
     let size = parse_quantity(&raw.sz, size_precision)?;
     let aggressor: AggressorSide = raw.side.into();
-    let trade_id = TradeId::new(raw.trade_id);
+    let trade_id = TradeId::new_checked(raw.trade_id)?;
 
     TradeTick::new_checked(
         instrument_id,
@@ -676,8 +680,8 @@ pub fn parse_trade_tick(
 ///
 /// # Errors
 ///
-/// Returns an error if any of the price or volume strings cannot be parsed or
-/// if [`Bar::new`] validation fails.
+/// Returns an error if the open timestamp cannot be parsed or represented as [`UnixNanos`],
+/// a price or volume cannot be parsed, or [`Bar::new_checked`] validation fails.
 pub fn parse_candlestick(
     raw: &OKXCandlestick,
     bar_type: BarType,
@@ -685,16 +689,15 @@ pub fn parse_candlestick(
     size_precision: u8,
     ts_init: UnixNanos,
 ) -> anyhow::Result<Bar> {
-    let ts_event = parse_millisecond_timestamp(raw.0.parse()?);
+    let ts_event =
+        UnixNanos::from_millis_checked(raw.0.parse()?).context("invalid candle timestamp")?;
     let open = parse_price(&raw.1, price_precision)?;
     let high = parse_price(&raw.2, price_precision)?;
     let low = parse_price(&raw.3, price_precision)?;
     let close = parse_price(&raw.4, price_precision)?;
     let volume = parse_quantity(&raw.5, size_precision)?;
 
-    Ok(Bar::new(
-        bar_type, open, high, low, close, volume, ts_event, ts_init,
-    ))
+    Bar::new_checked(bar_type, open, high, low, close, volume, ts_event, ts_init)
 }
 
 /// Parses an OKX order history record into a Nautilus [`OrderStatusReport`].
@@ -2732,7 +2735,7 @@ fn build_event_contract_info(definition: &OKXInstrument) -> anyhow::Result<Param
     let mut map = serde_json::Map::new();
     if let Some(series_id) = definition.series_id {
         map.insert(
-            "series_id".to_string(),
+            SERIES_ID_INFO_KEY.to_owned(),
             serde_json::Value::String(series_id.to_string()),
         );
     }
@@ -2815,6 +2818,92 @@ pub fn parse_event_contract_instrument(
         .build()?;
 
     Ok(InstrumentAny::BinaryOption(instrument))
+}
+
+pub(crate) fn merge_event_series(update: &mut OKXInstrument, cached: Option<&InstrumentAny>) {
+    if update.inst_type != OKXInstrumentType::Events
+        || (update.series_id.is_some() && update.inst_id_code.is_some())
+    {
+        return;
+    }
+
+    let Some(cached) = cached else {
+        return;
+    };
+
+    let Some((series, cached_code)) = cached_event_series(
+        cached,
+        parse_instrument_id(update.inst_id),
+        update.inst_id,
+        update.inst_id_code,
+    ) else {
+        return;
+    };
+
+    if update
+        .series_id
+        .is_some_and(|supplied| supplied.as_str() != series)
+    {
+        return;
+    }
+
+    update.series_id.get_or_insert_with(|| Ustr::from(series));
+    update.inst_id_code = update.inst_id_code.or(cached_code);
+}
+
+pub(crate) fn merge_event_series_definition(update: &mut InstrumentAny, cached: &InstrumentAny) {
+    let InstrumentAny::BinaryOption(update) = update else {
+        return;
+    };
+
+    if update.description.is_some()
+        || okx_instrument_type_from_symbol(update.id.symbol.as_str()) != OKXInstrumentType::Events
+    {
+        return;
+    }
+
+    let Some(info) = &update.info else {
+        return;
+    };
+
+    let code = info.get_u64(INST_ID_CODE_INFO_KEY);
+
+    let Some((series, _)) = cached_event_series(cached, update.id, update.raw_symbol.inner(), code)
+    else {
+        return;
+    };
+
+    let mut info = (**info).clone();
+    info.insert(SERIES_ID_INFO_KEY.to_owned(), series.into());
+    update.description = Some(Ustr::from(series));
+    update.info = Some(Params::new(info));
+}
+
+fn cached_event_series(
+    cached: &InstrumentAny,
+    id: InstrumentId,
+    symbol: Ustr,
+    code: Option<u64>,
+) -> Option<(&str, Option<u64>)> {
+    let InstrumentAny::BinaryOption(cached) = cached else {
+        return None;
+    };
+
+    if cached.id != id || cached.raw_symbol.inner() != symbol {
+        return None;
+    }
+
+    let info = cached.info()?;
+    let cached_code = info.get_u64(INST_ID_CODE_INFO_KEY);
+
+    if matches!(code.zip(cached_code), Some((new, old)) if new != old) {
+        return None;
+    }
+
+    let series = info
+        .get_str(SERIES_ID_INFO_KEY)
+        .filter(|series| !series.is_empty())?;
+    Some((series, cached_code))
 }
 
 /// Parses an OKX account into a Nautilus account state.
@@ -5978,6 +6067,10 @@ mod tests {
     )]
     #[case(
         OKXInstrumentStatus::Settling,
+        MarketStatusAction::NotAvailableForTrading
+    )]
+    #[case(
+        OKXInstrumentStatus::Expired,
         MarketStatusAction::NotAvailableForTrading
     )]
     #[case(

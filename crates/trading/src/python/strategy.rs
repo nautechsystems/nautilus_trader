@@ -42,8 +42,9 @@ use nautilus_common::{
     enums::ComponentState,
     messages::{
         data::{
-            DataResponseEnvelope, ensure_routable_bar_types, ensure_routable_instrument_ids,
-            ensure_subscription_routes, quote_routing,
+            DataResponseEnvelope, QuoteRouting, SpreadQuoteParams, ensure_routable_bar_types,
+            ensure_routable_instrument_ids, ensure_subscription_routes,
+            ensure_valid_quote_bar_params, quote_routing,
         },
         system::{QueueStateChanged, SocketStateChanged},
     },
@@ -121,9 +122,9 @@ use crate::{
     strategy::{
         BatchModifyOrder, ImportableStrategyConfig, ManagedTimer, StopStep, Strategy,
         StrategyConfig, StrategyCore, StrategyNative, begin_market_exit,
-        begin_market_exit_finalize, begin_stop, complete_market_exit, complete_stop,
-        maintain_order_event, maintain_position_event, managed_timer, market_exit_finished,
-        route_time_event,
+        begin_market_exit_finalize, begin_stop, cancel_algo_orders_on_start, complete_market_exit,
+        complete_stop, maintain_order_event, maintain_position_event, managed_timer,
+        market_exit_finished, route_time_event,
     },
 };
 
@@ -145,6 +146,7 @@ impl StrategyConfig {
         market_exit_max_attempts=100,
         market_exit_time_in_force=TimeInForce::Gtc,
         market_exit_reduce_only=true,
+        cancel_algo_orders_on_start=false,
         use_uuid_client_order_ids=false,
         use_hyphens_in_client_order_ids=true,
         log_events=true,
@@ -169,6 +171,7 @@ impl StrategyConfig {
         market_exit_max_attempts: u64,
         market_exit_time_in_force: TimeInForce,
         market_exit_reduce_only: bool,
+        cancel_algo_orders_on_start: bool,
         use_uuid_client_order_ids: bool,
         use_hyphens_in_client_order_ids: bool,
         log_events: bool,
@@ -190,6 +193,7 @@ impl StrategyConfig {
             market_exit_max_attempts,
             market_exit_time_in_force,
             market_exit_reduce_only,
+            cancel_algo_orders_on_start,
             log_events,
             log_commands,
             log_rejected_due_post_only_as_warning,
@@ -251,6 +255,11 @@ impl StrategyConfig {
     #[getter]
     fn market_exit_reduce_only(&self) -> bool {
         self.market_exit_reduce_only
+    }
+
+    #[getter]
+    fn cancel_algo_orders_on_start(&self) -> bool {
+        self.cancel_algo_orders_on_start
     }
 
     #[getter]
@@ -331,6 +340,18 @@ impl ImportableStrategyConfig {
         }
         Ok(py_dict.unbind())
     }
+}
+
+/// Checks that a strategy can be constructed from `config` without panicking.
+///
+/// # Errors
+///
+/// Returns an error if a field is invalid, or if the order ID tag and strategy ID do not form a
+/// valid [`StrategyId`].
+pub fn check_strategy_config(config: &StrategyConfig) -> PyResult<()> {
+    config.validate().map_err(config_error_to_pyvalue_err)?;
+    StrategyCore::new_checked(config.clone()).map_err(to_pyvalue_err)?;
+    Ok(())
 }
 
 /// Inner state of `PyStrategy`, shared between Python wrapper and Rust registries.
@@ -699,7 +720,10 @@ impl DataActor for PyStrategyInner {
 
     fn detached_hook(&mut self, operation: Lifecycle) -> Option<DetachedHook> {
         let result = match operation {
-            Lifecycle::Start => Strategy::on_start(self),
+            Lifecycle::Start => {
+                self.core.restore_order_id_counts();
+                cancel_algo_orders_on_start(self).and_then(|()| Strategy::on_start(self))
+            }
             _ => Ok(()),
         };
 
@@ -2562,13 +2586,18 @@ impl PyStrategy {
             }
         })?;
 
-        quote_routing(
+        let routing = quote_routing(
             &instrument_ids,
             client_id.as_ref(),
             params_map.as_ref(),
             &DataActorNative::cache_ref(&*self.inner()?),
         )
         .map_err(to_pyvalue_err)?;
+
+        if routing == QuoteRouting::Spread {
+            SpreadQuoteParams::from_params(params_map.as_ref()).map_err(to_pyvalue_err)?;
+        }
+
         DataActor::subscribe_quotes(
             &mut *self.inner_mut()?,
             instrument_ids,
@@ -2629,6 +2658,16 @@ impl PyStrategy {
                 None => Ok(None),
             }
         })?;
+
+        for bar_type in &bar_types {
+            ensure_valid_quote_bar_params(
+                *bar_type,
+                client_id.as_ref(),
+                params_map.as_ref(),
+                &DataActorNative::cache_ref(&*self.inner()?),
+            )
+            .map_err(to_pyvalue_err)?;
+        }
 
         DataActor::subscribe_bars(&mut *self.inner_mut()?, bar_types, client_id, params_map);
         Ok(())
@@ -4080,7 +4119,7 @@ mod tests {
             },
         },
         msgbus::{
-            self, MessagingSwitchboard, ShareableMessageHandler,
+            self, MessagingSwitchboard, ShareableMessageHandler, TypedIntoHandler,
             stubs::{TypedIntoMessageSavingHandler, get_typed_into_message_saving_handler},
         },
         python::{cache::PyCache, entry::direct_call_error, wrappers::get_python_wrapper},
@@ -4112,10 +4151,14 @@ mod tests {
             order::spec::{OrderFillVoidedSpec, OrderFilledSpec},
         },
         identifiers::{
-            AccountId, ClientId, ClientOrderId, ComponentId, InstrumentId, OptionSeriesId,
-            OrderListId, PositionId, StrategyId, TradeId, TraderId, Venue, VenueOrderId,
+            AccountId, ClientId, ClientOrderId, ComponentId, ExecAlgorithmId, InstrumentId,
+            OptionSeriesId, OrderListId, PositionId, StrategyId, TradeId, TraderId, Venue,
+            VenueOrderId,
         },
-        instruments::{CurrencyPair, InstrumentAny, stubs::audusd_sim},
+        instruments::{
+            CurrencyPair, InstrumentAny,
+            stubs::{audusd_sim, futures_spread_es},
+        },
         orderbook::OrderBook,
         orders::{Order, OrderTestBuilder, stubs::TestOrderEventStubs},
         position::Position,
@@ -4916,6 +4959,87 @@ class IndicatorEventStrategy:
                 .call_method(unsubscribe.as_str(), (&ids,), Some(&kwargs))
                 .unwrap();
             assert_eq!(saver.get_messages().len(), if external { 2 } else { 0 });
+        });
+    }
+
+    #[rstest::rstest]
+    #[case::max_quote_age(
+        "max_quote_age_ns",
+        5e8,
+        "`max_quote_age_ns` parameter must be an unsigned 64-bit integer number of nanoseconds"
+    )]
+    #[case::vega_pricing_timeout(
+        "vega_pricing_timeout_seconds",
+        30.0,
+        "`vega_pricing_timeout_seconds` parameter must be an unsigned 64-bit integer number of seconds"
+    )]
+    #[case::aggregate_spread_quotes(
+        "aggregate_spread_quotes",
+        1.0,
+        "`aggregate_spread_quotes` parameter must be a boolean"
+    )]
+    fn test_python_subscribe_rejects_invalid_spread_quote_param(
+        #[case] key: &str,
+        #[case] value: f64,
+        #[case] expected_error: &str,
+        #[values(("quotes", false), ("bars", false), ("bars", true))] subscription: (&str, bool),
+    ) {
+        let (family, continuous) = subscription;
+        Python::initialize();
+        Python::attach(|py| {
+            let spread = futures_spread_es();
+            let spread_id = spread.id;
+            let (_instance, strategy) = create_registered_tracking_strategy(py);
+            DataActorNative::cache_rc(&*strategy.inner().unwrap())
+                .borrow_mut()
+                .add_instrument(InstrumentAny::FuturesSpread(spread))
+                .unwrap();
+            let actor = Py::new(py, strategy).unwrap();
+            set_data_cmd_sender(Arc::new(SyncDataCommandSender));
+            let (handler, saver) = get_typed_into_message_saving_handler::<DataCommand>(None);
+            msgbus::register_data_command_endpoint(
+                MessagingSwitchboard::data_engine_queue_execute(),
+                handler,
+            );
+            let kwargs = PyDict::new(py);
+            let params = PyDict::new(py);
+            params.set_item("aggregate_spread_quotes", true).unwrap();
+            params.set_item(key, value).unwrap();
+
+            if continuous {
+                params
+                    .set_item("continuous_future_transitions", PyList::empty(py))
+                    .unwrap();
+            }
+            kwargs.set_item("params", params).unwrap();
+            let target = if continuous {
+                BarType::from("ES.GLBX-1-MINUTE-BID-INTERNAL")
+                    .into_py_any(py)
+                    .unwrap()
+            } else if family == "bars" {
+                BarType::from(format!("{spread_id}-1-MINUTE-BID-INTERNAL").as_str())
+                    .into_py_any(py)
+                    .unwrap()
+            } else {
+                spread_id.into_py_any(py).unwrap()
+            };
+
+            let error = actor
+                .bind(py)
+                .call_method(
+                    format!("subscribe_{family}").as_str(),
+                    (&target,),
+                    Some(&kwargs),
+                )
+                .unwrap_err();
+
+            assert!(error.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+            assert_eq!(error.value(py).to_string(), expected_error);
+            actor
+                .bind(py)
+                .call_method(format!("unsubscribe_{family}").as_str(), (&target,), None)
+                .unwrap();
+            assert!(saver.get_messages().is_empty());
         });
     }
 
@@ -6510,6 +6634,90 @@ class IndicatorEventStrategy:
                     .and_then(|params| params.get("routing_hint"))
                     == Some(&Value::String("close_all".to_string()))
             }));
+        });
+    }
+
+    #[rstest::rstest]
+    #[case::enabled(true)]
+    #[case::disabled(false)]
+    fn test_python_start_cancels_algorithm_orders_before_the_hook(#[case] enabled: bool) {
+        Python::initialize();
+        Python::attach(|py| {
+            clear_callbacks().unwrap();
+            let strategy_id = StrategyId::from("CancelAlgo-001");
+
+            let (py_strategy, rust_strategy) = create_registered_tracking_strategy_with_config(
+                py,
+                Some(StrategyConfig {
+                    strategy_id: Some(strategy_id),
+                    cancel_algo_orders_on_start: enabled,
+                    ..Default::default()
+                }),
+            );
+
+            rust_strategy.register_in_global_registries().unwrap();
+
+            let client_order_id = ClientOrderId::from("O-PYO3-ALGO-001");
+            let mut order = OrderTestBuilder::new(OrderType::Limit)
+                .trader_id(TraderId::from("TRADER-001"))
+                .strategy_id(strategy_id)
+                .instrument_id(sample_instrument().id)
+                .client_order_id(client_order_id)
+                .quantity(Quantity::from(100_000))
+                .price(Price::from("1.00000"))
+                .exec_algorithm_id(ExecAlgorithmId::from("TWAP"))
+                .exec_spawn_id(client_order_id)
+                .build();
+            let account_id = AccountId::from("SIM-001");
+            order
+                .apply(TestOrderEventStubs::submitted(&order, account_id))
+                .unwrap();
+            order
+                .apply(TestOrderEventStubs::accepted(
+                    &order,
+                    account_id,
+                    VenueOrderId::from("V-001"),
+                ))
+                .unwrap();
+
+            {
+                let cache = rust_strategy.inner().unwrap().core.cache_rc();
+                let mut cache = cache.borrow_mut();
+                cache.add_order(order, None, None, true).unwrap();
+                cache.build_index();
+            }
+
+            let cancels = Rc::new(RefCell::new(Vec::new()));
+            let cancels_received = cancels.clone();
+            let instance = py_strategy.clone_ref(py);
+
+            let handler = TypedIntoHandler::from(move |command: TradingCommand| {
+                let TradingCommand::CancelOrder(command) = command else {
+                    panic!("Expected CancelOrder, was {command:?}");
+                };
+
+                let hook_called =
+                    Python::attach(|py| python_method_was_called(&instance, py, "on_start"));
+                cancels_received
+                    .borrow_mut()
+                    .push((command.client_order_id, hook_called));
+            });
+
+            msgbus::register_trading_command_endpoint(
+                MessagingSwitchboard::exec_engine_queue_execute(),
+                handler,
+            );
+
+            PyStrategy::run(&rust_strategy.component(), Lifecycle::Start).unwrap();
+
+            let expected = if enabled {
+                vec![(client_order_id, false)]
+            } else {
+                vec![]
+            };
+
+            assert_eq!(*cancels.borrow(), expected);
+            assert_eq!(python_method_call_names(&py_strategy, py), ["on_start"]);
         });
     }
 

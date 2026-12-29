@@ -41,10 +41,11 @@ pip install -U nautilus_trader --pre
 The `--pre` flag is required: without it PyPI installs the stable 1.x line, whose Python API differs
 from the 2.x documentation.
 
-You can test branch development wheels by running:
+You can test a branch development wheel by replacing `<version>` with its complete version from the
+[package index](https://packages.nautechsystems.io/simple/nautilus-trader/index.html):
 
 ```bash
-pip install -U nautilus_trader --pre --index-url https://packages.nautechsystems.io/simple
+pip install -U "nautilus_trader==<version>" --index-url https://packages.nautechsystems.io/simple
 ```
 
 ## Expected behavior

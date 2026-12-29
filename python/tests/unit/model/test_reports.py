@@ -65,17 +65,23 @@ from nautilus_trader.model import Venue
 from nautilus_trader.model import VenueOrderId
 
 
-def test_fill_report_to_dict_and_from_dict_roundtrip(audusd_id: InstrumentId) -> None:
+@pytest.mark.parametrize("avg_px", [Decimal("0.80125000000000001230"), Decimal(0), None])
+def test_fill_report_to_dict_and_from_dict_roundtrip(
+    audusd_id: InstrumentId,
+    avg_px: Decimal | None,
+) -> None:
     """
     Test fill report to dict and from dict roundtrip.
     """
-    report = make_fill_report(audusd_id)
+    report = make_fill_report(audusd_id, avg_px=avg_px)
 
     data = report.to_dict()
     restored = FillReport.from_dict(data)
 
     assert data["type"] == "FillReport"
+    assert data["avg_px"] == (str(avg_px) if avg_px is not None else None)
     assert restored == report
+    assert restored.avg_px == avg_px
     assert restored.client_order_id == ClientOrderId("O-1")
     assert restored.venue_position_id == PositionId("P-1")
 
@@ -89,13 +95,20 @@ def test_order_status_report_to_dict_and_from_dict_roundtrip(audusd_id: Instrume
     data = report.to_dict()
     restored = OrderStatusReport.from_dict(data)
     report_with_optionals = make_order_status_report(audusd_id, include_optionals=True)
+    data_with_optionals = report_with_optionals.to_dict()
+    restored_with_optionals = OrderStatusReport.from_dict(data_with_optionals)
 
     assert data["type"] == "OrderStatusReport"
+    assert data["avg_px"] is None
+    assert restored.avg_px is None
     assert report.is_open
     assert restored.venue_order_id == VenueOrderId("1")
     assert restored.filled_qty == Quantity.from_int(25_000)
     assert report_with_optionals.linked_order_ids == [ClientOrderId("O-2")]
-    assert report_with_optionals.avg_px == Decimal("1.00005")
+    assert report_with_optionals.avg_px == Decimal("1.00005000000000001230")
+    assert data_with_optionals["avg_px"] == "1.00005000000000001230"
+    assert restored_with_optionals.avg_px == report_with_optionals.avg_px
+    assert restored_with_optionals == report_with_optionals
     assert report_with_optionals.post_only is True
     assert report_with_optionals.trigger_type == TriggerType.BID_ASK
 

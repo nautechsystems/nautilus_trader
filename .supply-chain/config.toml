@@ -2418,10 +2418,6 @@ criteria = "safe-to-deploy"
 version = "0.5.0"
 criteria = "safe-to-deploy"
 
-[[exemptions.wasmtimer]]
-version = "0.4.3"
-criteria = "safe-to-deploy"
-
 [[exemptions.web-sys]]
 version = "0.3.103"
 criteria = "safe-to-deploy"

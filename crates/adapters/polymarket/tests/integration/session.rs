@@ -39,6 +39,7 @@ struct Recorded {
     requests: Vec<(HeaderMap, Vec<u8>)>,
     key: Option<Value>,
     failed_transaction: bool,
+    nonces_consumed: u64,
     reject: bool,
     retry: bool,
     revoked: bool,
@@ -139,10 +140,7 @@ async fn start(state: Shared) -> (PolymarketSessionKeyClient, tokio::task::JoinH
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let router = Router::new()
-        .route(
-            "/v1/account/transactions/params",
-            get(|| async { Json(json!({"nonce":"7"})) }),
-        )
+        .route("/v1/account/transactions/params", get(nonce))
         .route("/v1/account/transactions/tx-1", get(transaction))
         .route("/v1/account/transactions/tx-2", get(revocation_transaction))
         .route("/v1/session-signers/authorizations", post(authorize))
@@ -168,6 +166,11 @@ async fn start(state: Shared) -> (PolymarketSessionKeyClient, tokio::task::JoinH
     .unwrap();
 
     (client, server)
+}
+
+async fn nonce(State(state): State<Shared>) -> Json<Value> {
+    let nonce = 7 + state.lock().await.nonces_consumed;
+    Json(json!({"nonce": nonce.to_string()}))
 }
 
 async fn authorize(
@@ -373,7 +376,7 @@ async fn cancellation_retains_the_submission_for_retry() {
 }
 
 #[tokio::test]
-async fn terminal_failure_allows_another_operation() {
+async fn terminal_failure_allows_revocation_at_same_nonce() {
     let state = Arc::new(tokio::sync::Mutex::new(Recorded {
         failed_transaction: true,
         ..Default::default()
@@ -383,16 +386,70 @@ async fn terminal_failure_allows_another_operation() {
     let error = client.authorize_session_key(SESSION).await.unwrap_err();
     client.revoke_session_key(SESSION).await.unwrap();
     let state = state.lock().await;
+    let authorization: Value = serde_json::from_slice(&state.requests[0].1).unwrap();
+    let revocation: Value = serde_json::from_slice(&state.requests[1].1).unwrap();
     assert_eq!(
         error.to_string(),
         "exchange error: Session transaction failed: tx-1"
     );
     assert_eq!(state.requests.len(), 2);
+    assert_eq!(authorization["nonce"], "7");
+    assert_eq!(revocation["nonce"], "7");
     assert_ne!(
         state.requests[0].0["idempotency-key"],
         state.requests[1].0["idempotency-key"]
     );
     assert_eq!(state.transaction_reads, 1);
+    server.abort();
+}
+
+#[rstest]
+#[case::transaction_failed(Recorded { failed_transaction: true, ..Default::default() }, true)]
+#[case::http_rejected(Recorded { reject: true, ..Default::default() }, true)]
+#[case::revocation_failed(
+    Recorded {
+        malformed_revocation: Some(
+            json!({"status":"FAILED","fenced":false,"transactionId":"tx-2"}),
+        ),
+        ..Default::default()
+    },
+    false
+)]
+#[tokio::test]
+async fn failed_operation_blocks_authorization_until_nonce_advances(
+    #[case] recorded: Recorded,
+    #[case] authorize_first: bool,
+) {
+    let state = Arc::new(tokio::sync::Mutex::new(recorded));
+    let (client, server) = start(state.clone()).await;
+    if authorize_first {
+        client.authorize_session_key(SESSION).await.unwrap_err();
+    } else {
+        client.revoke_session_key(SESSION).await.unwrap_err();
+    }
+
+    {
+        let mut state = state.lock().await;
+        state.failed_transaction = false;
+        state.reject = false;
+    }
+
+    let blocked = client.authorize_session_key(SESSION).await.unwrap_err();
+    let requests_blocked = state.lock().await.requests.len();
+    state.lock().await.nonces_consumed = 1;
+    let key = client.authorize_session_key(SESSION).await.unwrap();
+    let state = state.lock().await;
+    let failed: Value = serde_json::from_slice(&state.requests[0].1).unwrap();
+    let authorization: Value = serde_json::from_slice(&state.requests[1].1).unwrap();
+    assert_eq!(
+        blocked.to_string(),
+        "exchange error: Previous session operation failed, but its signed batch (nonce=7) may still execute; confirm that it cannot, then authorize from a new client"
+    );
+    assert_eq!(requests_blocked, 1);
+    assert_eq!(key.address, SESSION);
+    assert_eq!(state.requests.len(), 2);
+    assert_eq!(failed["nonce"], "7");
+    assert_eq!(authorization["nonce"], "8");
     server.abort();
 }
 

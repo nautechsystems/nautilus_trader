@@ -216,6 +216,8 @@ macro_rules! impl_instrument_common_pymethods {
 
             /// Returns prices up to `num_ticks` bid ticks away from value.
             ///
+            /// Omits out-of-range ticks and scheme ticks that the price precision cannot represent.
+            ///
             /// `num_ticks` must be in the range `[0, 100_000]`.
             ///
             /// # Errors
@@ -237,6 +239,8 @@ macro_rules! impl_instrument_common_pymethods {
             }
 
             /// Returns prices up to `num_ticks` ask ticks away from value.
+            ///
+            /// Omits out-of-range ticks and scheme ticks that the price precision cannot represent.
             ///
             /// `num_ticks` must be in the range `[0, 100_000]`.
             ///

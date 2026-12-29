@@ -40,7 +40,7 @@ use nautilus_model::{
 };
 use nautilus_serialization::arrow::{
     ArrowSchemaProvider, DecodeTypedFromRecordBatch, EncodeToRecordBatch,
-    catalog_display::catalog_display_schema, is_nautilus_legacy_schema,
+    catalog_display::catalog_display_schema, is_nautilus_legacy_schema, legacy::schema_fingerprint,
     schema_with_identifier_column, timestamp_data_type,
 };
 
@@ -328,6 +328,78 @@ pub(crate) fn catalog_record_schema(record_type: NautilusRecordType) -> anyhow::
 
 fn record_schema<T: ArrowSchemaProvider>() -> Schema {
     T::get_schema(None)
+}
+
+// Appends the current columns that an older file lacks, and leaves any other schema unchanged
+pub(crate) fn extend_catalog_record_schema(
+    record_type: NautilusRecordType,
+    schema: &Arc<Schema>,
+) -> Arc<Schema> {
+    match catalog_record_schema(record_type) {
+        Ok(current) if matches_record_schema(record_type, schema, &current) => {
+            let missing = &current.fields()[schema.fields().len()..];
+            let fields = schema
+                .fields()
+                .iter()
+                .chain(missing)
+                .cloned()
+                .collect::<Vec<_>>();
+            Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
+        }
+        _ => schema.clone(),
+    }
+}
+
+// Accepts an older file that lacks columns later appended to the schema. The decoder decides which
+// ones are optional, because it still requires most nullable columns.
+pub(crate) fn matches_record_schema(
+    record_type: NautilusRecordType,
+    actual: &Schema,
+    expected: &Schema,
+) -> bool {
+    let fingerprint = schema_fingerprint(actual);
+    if fingerprint == schema_fingerprint(expected) {
+        return true;
+    }
+
+    let Some(fields) = expected.fields().get(..actual.fields().len()) else {
+        return false;
+    };
+
+    fingerprint == schema_fingerprint(&Schema::new(fields))
+        && ensure_catalog_record_schema_decodes(record_type, actual).is_ok()
+}
+
+pub(crate) fn ensure_catalog_record_schema_decodes(
+    record_type: NautilusRecordType,
+    schema: &Schema,
+) -> anyhow::Result<()> {
+    dispatch_record_type!(record_type, ensure_record_schema_decodes(schema))
+}
+
+fn ensure_record_schema_decodes<T: DecodeTypedFromRecordBatch>(
+    schema: &Schema,
+) -> anyhow::Result<()> {
+    let batch = RecordBatch::new_empty(Arc::new(schema.clone()));
+    T::decode_typed_batch(&schema.metadata().into(), batch)?;
+    Ok(())
+}
+
+// Accepts a batch that mixes instruments, because each record row stores its own identity
+pub(crate) fn reencode_catalog_record_batch(
+    record_type: NautilusRecordType,
+    batch: RecordBatch,
+) -> anyhow::Result<RecordBatch> {
+    dispatch_record_type!(record_type, reencode_batch(batch))
+}
+
+fn reencode_batch<T>(batch: RecordBatch) -> anyhow::Result<RecordBatch>
+where
+    T: DecodeTypedFromRecordBatch + EncodeToRecordBatch,
+{
+    let metadata = batch.schema_ref().metadata().into();
+    let values = T::decode_typed_batch(&metadata, batch)?;
+    Ok(T::encode_batch(&metadata, &values)?)
 }
 
 pub(crate) fn round_trip_catalog_record_batches(

@@ -80,8 +80,8 @@ use nautilus_live::{
 };
 use nautilus_model::{
     data::{Bar, BarType, CustomData, Data, DataType, FundingRateUpdate, TradeTick},
-    enums::BookType,
-    identifiers::{ClientId, InstrumentId, OptionSeriesId, TraderId},
+    enums::{AggressorSide, BookType},
+    identifiers::{ClientId, InstrumentId, OptionSeriesId, TradeId, TraderId},
     instruments::{Instrument, InstrumentAny},
     types::{Price, Quantity},
 };
@@ -227,6 +227,7 @@ struct TestServerState {
     subscription_events: Arc<tokio::sync::Mutex<Vec<(String, bool)>>>,
     auth_request_count: Arc<AtomicUsize>,
     auth_response_gate: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+    heartbeat_refusal: Arc<Mutex<Option<HeartbeatRefusal>>>,
     disconnect_trigger: Arc<AtomicBool>,
     // When true, public/get_instrument responds with a JSON-RPC error,
     // exercising the lazy-load HTTP-failure path.
@@ -234,6 +235,8 @@ struct TestServerState {
     get_instrument_request_count: Arc<AtomicUsize>,
     chart_request: Arc<Mutex<Option<GetTradingViewChartDataParams>>>,
     chart_ticks: Arc<Mutex<Option<Vec<u64>>>>,
+    trade_history_requests: Arc<Mutex<Vec<Value>>>,
+    trade_history_responses: Arc<Mutex<VecDeque<TradeHistoryResponse>>>,
     funding_history_requests: Arc<Mutex<Vec<Value>>>,
     funding_history_responses: Arc<Mutex<VecDeque<FundingHistoryResponse>>>,
     response_overrides: Arc<Mutex<AHashMap<&'static str, Value>>>,
@@ -254,6 +257,17 @@ struct TestServerState {
     hold_ws_upgrades: Arc<AtomicBool>,
     ws_upgrade_attempts: Arc<AtomicUsize>,
     fail_auth: Arc<AtomicBool>,
+}
+
+struct HeartbeatRefusal {
+    request_tx: tokio::sync::oneshot::Sender<Value>,
+    response_rx: tokio::sync::oneshot::Receiver<Value>,
+}
+
+#[derive(Clone)]
+enum TradeHistoryResponse {
+    Ready(Value),
+    Held,
 }
 
 enum FundingHistoryResponse {
@@ -338,9 +352,7 @@ async fn handle_jsonrpc_request(
         "public/get_instruments" => handle_get_instruments(&state, id, params).await,
         "public/get_combos" => handle_get_combos(&state, id).await,
         "public/get_last_trades_by_instrument_and_time" => {
-            let mut data = load_json("http_get_last_trades_perpetual_with_combo_tags.json");
-            data["id"] = json!(id);
-            Json(data).into_response()
+            handle_get_last_trades(&state, id, params).await
         }
         "public/get_funding_rate_history" => {
             state.funding_history_requests.lock().push(params.unwrap());
@@ -451,6 +463,24 @@ async fn handle_jsonrpc_request(
         }))
         .into_response(),
     }
+}
+
+async fn handle_get_last_trades(
+    state: &TestServerState,
+    id: u64,
+    params: Option<Value>,
+) -> Response {
+    state.trade_history_requests.lock().push(params.unwrap());
+
+    let response = state.trade_history_responses.lock().pop_front();
+    let mut data = match response {
+        Some(TradeHistoryResponse::Ready(data)) => data,
+        Some(TradeHistoryResponse::Held) => std::future::pending().await,
+        None => load_json("http_get_last_trades_perpetual_with_combo_tags.json"),
+    };
+
+    data["id"] = json!(id);
+    Json(data).into_response()
 }
 
 fn handle_chart_data(state: &TestServerState, id: u64, params: Option<Value>) -> Response {
@@ -665,6 +695,7 @@ async fn handle_socket(mut socket: WebSocket, state: TestServerState) {
     let book_snapshot_payload = load_json("ws_book_snapshot.json");
     let quote_payload = load_json("ws_quote.json");
     let ticker_payload = load_json("ws_ticker.json");
+    let mut pending_heartbeat_reply: Option<tokio::sync::oneshot::Receiver<Value>> = None;
 
     loop {
         if state.disconnect_trigger.load(Ordering::Relaxed) {
@@ -672,7 +703,19 @@ async fn handle_socket(mut socket: WebSocket, state: TestServerState) {
             break;
         }
 
-        let message = match tokio::time::timeout(Duration::from_millis(50), socket.recv()).await {
+        let received = tokio::select! {
+            received = tokio::time::timeout(Duration::from_millis(50), socket.recv()) => received,
+            Some(response) = OptionFuture::from(pending_heartbeat_reply.as_mut()) => {
+                pending_heartbeat_reply = None;
+                let Ok(response) = response else { break };
+                if socket.send(Message::Text(response.to_string().into())).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let message = match received {
             Ok(Some(Ok(message))) => message,
             Ok(Some(Err(_)) | None) => break,
             Err(_) => continue,
@@ -807,17 +850,14 @@ async fn handle_socket(mut socket: WebSocket, state: TestServerState) {
                         }
                     }
                     Some("public/set_heartbeat") => {
-                        let response = json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": "ok",
-                            "testnet": true
-                        });
-
-                        if socket
-                            .send(Message::Text(response.to_string().into()))
-                            .await
-                            .is_err()
+                        if send_heartbeat_response(
+                            &state,
+                            &mut socket,
+                            payload,
+                            &mut pending_heartbeat_reply,
+                        )
+                        .await
+                        .is_err()
                         {
                             break;
                         }
@@ -914,6 +954,26 @@ async fn handle_socket(mut socket: WebSocket, state: TestServerState) {
     *count = count.saturating_sub(1);
 }
 
+async fn send_heartbeat_response(
+    state: &TestServerState,
+    socket: &mut WebSocket,
+    request: Value,
+    pending_reply: &mut Option<tokio::sync::oneshot::Receiver<Value>>,
+) -> Result<(), axum::Error> {
+    let refusal = state.heartbeat_refusal.lock().take();
+    if let Some(refusal) = refusal {
+        refusal.request_tx.send(request).unwrap();
+        *pending_reply = Some(refusal.response_rx);
+        return Ok(());
+    }
+
+    let id = request["id"].as_u64();
+    let response = json!({"jsonrpc": "2.0", "id": id, "result": "ok", "testnet": true});
+    socket
+        .send(Message::Text(response.to_string().into()))
+        .await
+}
+
 fn create_test_router(state: TestServerState) -> Router {
     Router::new()
         .route("/api/v2", post(handle_jsonrpc_request))
@@ -966,6 +1026,68 @@ fn create_test_config(addr: SocketAddr) -> DeribitDataClientConfig {
         transport_backend: TransportBackend::default(),
         ..Default::default()
     }
+}
+
+#[tokio::test]
+async fn test_heartbeat_refusal_is_logged_while_data_client_stays_ready() {
+    let _capture_guard = lock_log_capture().await;
+    let logger = install_capturing_debug_logger();
+    let (addr, state) = start_test_server().await.unwrap();
+    let (request_tx, request_rx) = tokio::sync::oneshot::channel();
+    let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+    *state.heartbeat_refusal.lock() = Some(HeartbeatRefusal {
+        request_tx,
+        response_rx,
+    });
+
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    set_data_event_sender(tx);
+    let mut config = create_test_config(addr);
+    config.api_key = Some("test-key".into());
+    config.api_secret = Some("test-secret".into());
+    config.heartbeat_interval_secs = 37;
+    let mut client = DeribitDataClient::new(*DERIBIT_CLIENT_ID, config).unwrap();
+
+    tokio::time::timeout(TEST_TIMEOUT, client.connect())
+        .await
+        .expect("data client must connect before the heartbeat reply")
+        .unwrap();
+    let request = tokio::time::timeout(TEST_TIMEOUT, request_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(client.is_connected());
+    assert_eq!(state.auth_request_count.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        request,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "public/set_heartbeat",
+            "params": {"interval": 37}
+        }),
+    );
+
+    response_tx
+        .send(json!({
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "error": {"code": -32602, "message": "invalid_params"},
+            "testnet": true
+        }))
+        .unwrap();
+    wait_until_async(
+        || async {
+            logger
+                .contains("Set heartbeat failed: code=-32602, message=invalid_params, request_id=1")
+        },
+        TEST_TIMEOUT,
+    )
+    .await;
+
+    assert!(client.is_connected());
+    client.disconnect().await.unwrap();
 }
 
 #[rstest]
@@ -3773,20 +3895,7 @@ async fn test_data_client_request_market_data_completion(
     }
 }
 
-const FUNDING_HISTORY: &str = include_str!("../../test_data/http_get_funding_rate_history.json");
-const FUNDING_TIMESTAMPS_MS: [u64; 5] = [
-    1_797_429_600_000,
-    1_797_433_200_000,
-    1_797_436_800_000,
-    1_797_440_400_000,
-    1_797_444_000_000,
-];
-
-fn funding_time(index: usize) -> jiff::Timestamp {
-    UnixNanos::from_millis(FUNDING_TIMESTAMPS_MS[index]).to_datetime_utc()
-}
-
-async fn start_funding_history_client(
+async fn start_history_client(
     instrument_id: InstrumentId,
 ) -> (
     DeribitDataClient,
@@ -3805,6 +3914,174 @@ async fn start_funding_history_client(
     client.http_client.cache_instruments(&[instrument]);
 
     (client, state, rx)
+}
+
+#[rstest]
+#[case::venue_error(
+    Some(TradeHistoryResponse::Ready(json!({
+        "jsonrpc": "2.0",
+        "error": {"code": 13020, "message": "Instrument is not available"},
+    }))),
+    Some("Deribit error 13020: Instrument is not available"),
+)]
+#[case::missing_result(
+    Some(TradeHistoryResponse::Ready(json!({"jsonrpc": "2.0"}))),
+    Some("JSON error: Response contains neither result nor error"),
+)]
+#[case::success(None, None)]
+#[case::cancelled(
+    Some(TradeHistoryResponse::Held),
+    Some("Deribit trade request cancelled")
+)]
+#[tokio::test]
+async fn test_data_client_request_trades_pagination(
+    #[case] second_page: Option<TradeHistoryResponse>,
+    #[case] expected_failure: Option<&str>,
+) {
+    let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+    let (mut client, state, mut rx) = start_history_client(instrument_id).await;
+    let fixture = load_json("http_get_last_trades_perpetual_with_combo_tags.json");
+    let rows = fixture["result"]["trades"].as_array().unwrap();
+    let cancelled = matches!(second_page, Some(TradeHistoryResponse::Held));
+
+    let pages = [
+        TradeHistoryResponse::Ready(
+            json!({"jsonrpc": "2.0", "result": {"trades": &rows[..2], "has_more": true}}),
+        ),
+        second_page.unwrap_or_else(|| {
+            TradeHistoryResponse::Ready(
+                json!({"jsonrpc": "2.0", "result": {"trades": &rows[1..3], "has_more": false}}),
+            )
+        }),
+    ];
+
+    state.trade_history_responses.lock().extend(pages.clone());
+
+    let first = UnixNanos::from_millis(1_779_107_382_051);
+    let boundary = UnixNanos::from_millis(1_779_107_382_435);
+    let last = UnixNanos::from_millis(1_779_107_383_084);
+    let start = first.to_datetime_utc();
+    let end = last.to_datetime_utc();
+    let request_id = UUID4::new();
+    let client_id = ClientId::new("HISTORICAL-TRADES");
+    let params = Params::new([("request_tag".to_string(), json!("trade-pages"))].into());
+    let before = client.clock.get_time_ns();
+
+    client
+        .request_trades(RequestTrades::new(
+            instrument_id,
+            Some(start),
+            Some(end),
+            None,
+            Some(client_id),
+            request_id,
+            UnixNanos::from(42),
+            Some(params.clone()),
+        ))
+        .unwrap();
+
+    if cancelled {
+        wait_until_async(
+            || async { state.trade_history_requests.lock().len() == 2 },
+            TEST_TIMEOUT,
+        )
+        .await;
+        client.stop().unwrap();
+    }
+
+    wait_until_async(
+        || async { client.command_tasks.all_finished() },
+        TEST_TIMEOUT,
+    )
+    .await;
+
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    let response = match (expected_failure, events.as_slice()) {
+        (None, [DataEvent::Response(DataResponse::Trades(response))]) => response,
+        (Some(reason), [DataEvent::RequestFailed(failure)]) => {
+            assert_eq!(failure.request_id, request_id);
+
+            let reason = if cancelled {
+                reason.to_string()
+            } else {
+                format!("failed to request Deribit trades for {instrument_id}: {reason}")
+            };
+
+            assert_eq!(failure.reason, reason);
+
+            let Some(DataResponse::Trades(response)) = &failure.response else {
+                panic!("expected partial trade history, was {failure:?}");
+            };
+
+            response
+        }
+        _ => panic!("expected one trade history completion, was {events:?}"),
+    };
+
+    let expected_rows = [
+        ("COMBO-244343036", "77315.5", "20", first),
+        ("COMBO-244343039", "77304.5", "10", boundary),
+        ("COMBO-244343041", "77304.5", "10", last),
+    ];
+
+    let expected_rows = &expected_rows[..if expected_failure.is_some() { 2 } else { 3 }];
+
+    assert_eq!(response.correlation_id, request_id);
+    assert_eq!(response.client_id, client_id);
+    assert_eq!(response.instrument_ids.as_slice(), [instrument_id]);
+    assert_eq!((response.start, response.end), (Some(first), Some(last)));
+    assert_eq!(response.params, Some(params));
+    assert!((before..=client.clock.get_time_ns()).contains(&response.ts_init));
+    assert_eq!(response.data.len(), expected_rows.len());
+
+    for (row, &(trade_id, price, size, time)) in response.data.iter().zip(expected_rows) {
+        assert_eq!(row.instrument_id, instrument_id);
+        assert_eq!(row.trade_id, TradeId::new(trade_id));
+        assert_eq!(row.price.to_string(), price);
+        assert_eq!(row.size.to_string(), size);
+        assert_eq!(row.aggressor_side, AggressorSide::Buy);
+        assert_eq!((row.ts_event, row.ts_init), (time, time));
+    }
+
+    let expected_requests = [start.as_millisecond(), 1_779_107_382_435].map(|cursor| {
+        json!({
+            "instrument_name": "BTC-PERPETUAL",
+            "start_timestamp": cursor,
+            "end_timestamp": end.as_millisecond(),
+            "count": 1000,
+            "sorting": "asc",
+        })
+    });
+
+    assert_eq!(
+        state.trade_history_requests.lock().as_slice(),
+        expected_requests
+    );
+
+    if let Some(reason) = expected_failure
+        && !cancelled
+    {
+        state.trade_history_responses.lock().extend(pages);
+        let e = client
+            .http_client
+            .request_trades(instrument_id, Some(start), Some(end), None)
+            .await
+            .unwrap_err();
+        assert_eq!(e.to_string(), reason);
+    }
+}
+
+const FUNDING_HISTORY: &str = include_str!("../../test_data/http_get_funding_rate_history.json");
+const FUNDING_TIMESTAMPS_MS: [u64; 5] = [
+    1_797_429_600_000,
+    1_797_433_200_000,
+    1_797_436_800_000,
+    1_797_440_400_000,
+    1_797_444_000_000,
+];
+
+fn funding_time(index: usize) -> jiff::Timestamp {
+    UnixNanos::from_millis(FUNDING_TIMESTAMPS_MS[index]).to_datetime_utc()
 }
 
 #[track_caller]
@@ -3868,7 +4145,7 @@ async fn test_data_client_request_funding_rates_bounds(
     #[case] expected: &[usize],
 ) {
     let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
-    let (client, state, mut rx) = start_funding_history_client(instrument_id).await;
+    let (client, state, mut rx) = start_history_client(instrument_id).await;
     state
         .funding_history_responses
         .lock()
@@ -3948,7 +4225,7 @@ async fn test_data_client_request_funding_rates_windows(
     #[case] expected: &[usize],
 ) {
     let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
-    let (client, state, mut rx) = start_funding_history_client(instrument_id).await;
+    let (client, state, mut rx) = start_history_client(instrument_id).await;
 
     if let Some(FundingListing::Created(creation_ms)) = listing {
         let mut definition = load_json("http_get_instrument.json");
@@ -4060,7 +4337,7 @@ async fn test_data_client_request_funding_rates_windows(
 #[tokio::test]
 async fn test_data_client_request_funding_rates_preserves_partial_on_stop() {
     let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
-    let (mut client, state, mut rx) = start_funding_history_client(instrument_id).await;
+    let (mut client, state, mut rx) = start_history_client(instrument_id).await;
     let (started, waiting) = tokio::sync::oneshot::channel();
     let (release, gate) = tokio::sync::oneshot::channel();
     state.funding_history_responses.lock().extend([
@@ -4147,7 +4424,7 @@ async fn test_data_client_request_funding_rates_rejects_invalid_input(
     #[case] reason: &str,
 ) {
     let instrument_id = InstrumentId::from(requested_id);
-    let (client, state, mut rx) = start_funding_history_client(InstrumentId::from(cached_id)).await;
+    let (client, state, mut rx) = start_history_client(InstrumentId::from(cached_id)).await;
     state
         .funding_history_responses
         .lock()

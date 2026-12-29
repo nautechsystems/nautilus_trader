@@ -451,8 +451,8 @@ pub extern "C" fn orderbook_get_all_crossed_levels(
             book.get_all_crossed_levels_checked(side, price, size_precision)
                 .ok()
         })
-        .map_or_else(
-            || CVec {
+        .map_or(
+            CVec {
                 ptr: std::ptr::null_mut(),
                 len: 0,
                 cap: 0,

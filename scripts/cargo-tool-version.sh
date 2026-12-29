@@ -19,10 +19,9 @@ else
   SHARED_TOOLS_TOML="${REPO_ROOT}/tools.toml"
 fi
 
-if [[ $# -ne 1 ]]; then
-  echo "Usage: $0 <tool-name>" >&2
-  echo "Example: $0 cargo-vet" >&2
-  exit 1
+if (($# != 1)); then
+  echo "Usage: cargo-tool-version.sh <tool-name>" >&2
+  exit 2
 fi
 
 TOOL_NAME="$1"

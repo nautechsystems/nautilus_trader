@@ -61,7 +61,7 @@ use crate::{
         },
         models::OKXInstrument,
         parse::{
-            decode_messages, determine_order_type_with_alt, is_market_price,
+            decode_messages, determine_order_type_with_alt, is_market_price, merge_event_series,
             okx_channel_to_bar_spec, okx_status_to_market_action, parse_decoded_messages,
             parse_fee, parse_fee_currency, parse_funding_rate_msg, parse_instrument_any,
             parse_instrument_id, parse_message_vec, parse_millisecond_timestamp,
@@ -2502,9 +2502,10 @@ pub fn parse_ws_message_data(
 ) -> anyhow::Result<Option<NautilusWsMessage>> {
     match channel {
         OKXWsChannel::Instruments => {
-            if let Ok(msg) = serde_json::from_value::<OKXInstrument>(data) {
+            if let Ok(mut msg) = serde_json::from_value::<OKXInstrument>(data) {
                 let inst_key = msg.inst_id;
                 let cached_instrument = instruments_cache.get(&inst_key);
+                merge_event_series(&mut msg, cached_instrument);
                 let (margin_init, margin_maint) =
                     cached_instrument.map_or((None, None), extract_fees_from_cached_instrument);
                 let instrument_id =
@@ -5278,6 +5279,68 @@ mod tests {
         } else {
             panic!("Expected Instrument message from WebSocket update");
         }
+    }
+
+    #[rstest]
+    #[case::matching(None, None, true, Some("BTC-UPDOWN-5MIN"))]
+    #[case::cached_without_code(None, None, false, Some("BTC-UPDOWN-5MIN"))]
+    #[case::different_id(Some("ETH-UPDOWN-5MIN-261226-2235-2240.OKX"), None, true, None)]
+    #[case::different_raw_symbol(None, Some("ETH-UPDOWN-5MIN-261226-2235-2240"), true, None)]
+    fn test_websocket_event_update_preserves_series_for_same_instrument(
+        #[case] cached_id: Option<&str>,
+        #[case] cached_raw_symbol: Option<&str>,
+        #[case] cached_has_code: bool,
+        #[case] expected_series: Option<&str>,
+    ) {
+        let initial: Value =
+            serde_json::from_str(&load_test_json("http_get_instruments_events.json")).unwrap();
+        let settlement: Value =
+            serde_json::from_str(&load_test_json("ws_instruments_events.json")).unwrap();
+        let mut raw: OKXInstrument = serde_json::from_value(initial["data"][0].clone()).unwrap();
+        if !cached_has_code {
+            raw.inst_id_code = None;
+        }
+
+        let instrument_id = parse_instrument_id(raw.inst_id);
+        let mut instrument = parse_instrument_any(&raw, None, None, UnixNanos::from(10))
+            .unwrap()
+            .unwrap();
+
+        let InstrumentAny::BinaryOption(cached) = &mut instrument else {
+            panic!("expected cached binary option");
+        };
+
+        if let Some(id) = cached_id {
+            cached.id = InstrumentId::from(id);
+        }
+
+        if let Some(symbol) = cached_raw_symbol {
+            cached.raw_symbol = Symbol::from(symbol);
+        }
+
+        let instruments_cache = AHashMap::from([(raw.inst_id, instrument)]);
+
+        let result = parse_ws_message_data(
+            &OKXWsChannel::Instruments,
+            settlement["data"][0].clone(),
+            &instrument_id,
+            3,
+            1,
+            UnixNanos::from(20),
+            &mut AHashMap::new(),
+            &instruments_cache,
+        )
+        .unwrap();
+
+        let Some(NautilusWsMessage::Instrument(instrument, _)) = result else {
+            panic!("expected event contract definition");
+        };
+
+        assert_eq!(instrument.id(), instrument_id);
+        assert_eq!(
+            instrument.info().unwrap().get_str("series_id"),
+            expected_series,
+        );
     }
 
     #[rstest]

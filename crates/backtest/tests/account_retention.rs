@@ -562,18 +562,13 @@ impl DataActor for RetentionOrders {
             OrderSide::Sell
         };
 
-        let order = self.order().market(
-            self.instrument_id,
-            side,
-            Quantity::from("1.000"),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+        let order = self
+            .order()
+            .market()
+            .instrument_id(self.instrument_id)
+            .order_side(side)
+            .quantity(Quantity::from("1.000"))
+            .call();
         self.submit_order(order, None, None, None)
     }
 }

@@ -141,11 +141,11 @@ node.add_strategy(strategy)?;
 
 ## Python usage (v2)
 
-Pass the config to `add_builtin_strategy` on a `LiveNode` or `BacktestEngine`.
+Construct the strategy and pass it to `add_strategy` on a `LiveNode` or `BacktestEngine`.
 Python provides the configuration; the strategy runs entirely in Rust.
 
 ```python
-from nautilus_trader.trading import CompositeMarketMakerConfig
+from nautilus_trader.trading import CompositeMarketMaker, CompositeMarketMakerConfig
 
 config = CompositeMarketMakerConfig(
     instrument_id=InstrumentId.from_str("OCPI-H100-PERP.AX"),
@@ -158,5 +158,5 @@ config = CompositeMarketMakerConfig(
     requote_threshold_bps=10,
 )
 
-node.add_builtin_strategy("CompositeMarketMaker", config)
+node.add_strategy(CompositeMarketMaker(config))
 ```

@@ -432,7 +432,7 @@ Construction fails when the funder equals the signing address. Before signing, t
 - Reads the signed nonce from the wallet's on-chain counter.
 
 Polygon RPC defaults to `https://polygon.drpc.org`. Pass `base_url_rpc` to the
-`PolymarketPositionClient` constructor to use another trusted Polygon endpoint.
+`PolymarketPositionClient` constructor to use another trusted Polygon endpoint. Rust callers use `with_rpc_url`.
 
 ## Session keys
 
@@ -450,6 +450,7 @@ administration process per wallet. Before authorizing a session:
   explicitly. The client does not read environment variables itself.
 - Generate and securely store the session keypair separately. Pass only its public address to the
   authorization method.
+- Confirm that no batch for the wallet from [any submitter](#submission-coordination) can still execute.
 
 The Python example reads credentials from the administration process's environment and passes them
 into the client:
@@ -517,10 +518,18 @@ request and idempotency key and rejects a different mutation until the pending o
 Keep the client alive until the operation resolves: pending requests are held in memory.
 Unresolved-outcome errors include the idempotency key and any known transaction ID for diagnosis.
 
+If a change is rejected or fails, its signed batch may still execute. The client refuses a new authorization
+until the wallet nonce advances past that batch. If the nonce does not advance,
+[reconcile outstanding batches](#reconcile-before-retrying), then authorize from a new client. A rejected or failed
+change does not block a revocation.
+
 :::warning
-Signed batches have a **600-second deadline**. If an unaccepted request expires, retrying cannot
+Signed session-key batches have a **600-second deadline**. If an unaccepted request expires, retrying cannot
 create a fresh batch, and the client remains blocked. Reconcile the registry and Relayer outcome
 before creating a new client. The same reconciliation is required after a process restart.
+In both cases, also [reconcile outstanding batches](#reconcile-before-retrying) from all submitters, including the
+interrupted change's own: a new change can sign the same nonce. Position client batches have a longer default
+deadline of 1,800 seconds. Do not wait to [revoke a key that may be exposed](#revoke-or-rotate-access).
 :::
 
 ### Configure session trading
@@ -577,6 +586,10 @@ Configure the node accordingly:
 Rotate keys from the administration environment. Coordinate outstanding orders and reconciliation
 before switching credentials: **a new session does not inherit visibility into an old session's orders**.
 
+If a key may be exposed, revoke it immediately, using a new administration client if the current one is blocked by an
+unresolved change. Repeat the revocation if it fails. For a routine revocation, first confirm that no
+batch for the wallet from [any submitter](#submission-coordination) can still execute.
+
 To revoke a key, use the administration client created above, from an async function:
 
 ```python
@@ -600,7 +613,8 @@ that authorization remains active.
 to pUSD, and redeems resolved CTF and V2 positions. It also exposes [V2 trading approval submissions](#setting-smart-wallet-allowances),
 which Relayer policy blocks for bounded Deposit Wallet limits.
 The client supports Deposit Wallet (`PolymarketSignatureType::Poly1271`) only. Safe, Proxy, and EOA paths are not available. The client does not deploy wallets, batch
-unrelated calls, size a merge to `"max"`, or redeem positions automatically. Combo products are unsupported.
+unrelated calls, size a merge to `"max"`, or redeem positions automatically. Combo products and directional
+bucket positions are unsupported.
 
 ### Inputs and approvals
 
@@ -608,7 +622,7 @@ Each split, merge, or redeem call verifies the public CLOB market's explicit pro
 and `neg_risk` value.
 CTF calls use the standard or negative-risk collateral adapter. V2 calls use
 [Router and PositionManager](https://docs.polymarket.com/migrate/polymarket-v2/contract-integrations)
-with verified binary or negative-risk position IDs. Callers do not supply contract addresses.
+with verified binary, negative-risk, or directional threshold position IDs. Callers do not supply contract addresses.
 
 - **Condition IDs**: Both protocols require a `0x` prefix. CTF requires a 32-byte value. V2 accepts native
   31-byte IDs or 32-byte IDs with a zero final byte. Nonzero padding is rejected before narrowing.
@@ -747,7 +761,7 @@ submitted ID.
 
 ### Submission coordination
 
-Clients in the same process share submission state for each wallet. A later operation requires a matching
+Position clients in the same process share submission state for each wallet. A later operation requires a matching
 terminal Relayer result and an advanced wallet nonce, or an automatic [expiry check](#expiry-checks)
 after the signed deadline passes on a finalized Polygon block. A failed or invalid operation that does not
 advance the nonce remains blocked until then.
@@ -761,7 +775,10 @@ execute.
 :::warning
 Do not restart and blindly retry an unknown submission. A process restart clears local submission state but
 does not cancel a signed transaction. Use a single submitting process per wallet. Coordination does not extend
-across processes or external wallet tools.
+across processes, external wallet tools, or `PolymarketSessionKeyClient`. Do not start a session-key change or a
+position operation while the other is in progress or its signed batch can still execute: both can sign the same
+nonce, and at most one of those batches can execute. Exception: do not wait to
+[revoke a session key that may be exposed](#revoke-or-rotate-access).
 :::
 
 ### Recover an unknown submission
@@ -787,15 +804,25 @@ retained record, preventing safe recovery without further evidence.
 #### Reconcile before retrying
 
 1. **Stop submissions.** Include other processes and external wallet tools using the wallet.
+1. **Reconcile outstanding batches for the wallet across all submitters before resuming operations.** Stopping a
+   submitter, such as a separate session-key process, does not cancel a batch it already signed. If that batch uses the
+   wallet's next nonce, a new position operation can sign a competing batch even after the original operation executed.
+   Resume only after confirming from finalized state that each batch executed or can no longer execute. The session-key
+   client does not log its batches. If a [session-key change](#recover-an-interrupted-operation) did not confirm, its
+   batch can no longer execute once a finalized block timestamp is more than 600 seconds after the latest time that
+   the signing host's clock showed before submissions stopped, provided the contract
+   [enforces the signed deadline](#expiry-checks).
 1. **Establish whether the operation executed.** Find the submission record and any Relayer
    transaction ID. Match the intended wallet, target, and calldata against finalized on-chain
    transaction receipts and effects. A successful HTTP response, a Relayer failure, or an advanced
    nonce alone does not establish whether the intended operation executed. If it executed, do not
-   repeat it.
+   repeat it; once the finalized nonce is also above the reserved nonce, the batch can no longer execute and a restart
+   unblocks the wallet. Before any restart, resolve any other submission or session-key change in the process, for any
+   wallet, because a restart clears their state.
 1. **Keep the wallet blocked while execution remains unknown.** To reconcile by expiry, perform all
    the [expiry checks](#expiry-checks) below. If the nonce advanced, inspect the transaction that
    consumed it instead of assuming failure.
-1. **Prove that retrying is safe before restarting.** Establish that the intended operation did not execute.
+1. **Prove that retrying is safe before restarting to retry.** Establish that the intended operation did not execute.
    Also establish that the original signed batch can no longer execute. If the record is missing, the RPC
    cannot provide consistent finalized state, or contract behavior is unverified, resolve the uncertainty with
    Polymarket before retrying.
@@ -821,8 +848,9 @@ When blocked by an unknown submission or by a terminal `STATE_FAILED` or `STATE_
 nonce has not advanced, the client automatically runs this check on the next operation using
 `eth_getBlockByNumber("finalized", false)`, a canonical `eth_call` pinned to that block's hash, and one at `latest`.
 It releases the expired reservation only when all three conditions hold and fails closed on RPC errors or a
-changed nonce, including one that changes during the check. Manual verification remains necessary across
-process restarts or for unverified contracts.
+changed nonce, including one that changes during the check. It does not run this check while the Relayer still
+reports a non-terminal state, such as after a `wait()` timeout. Manual verification remains necessary in that
+case, across process restarts, or for unverified contracts.
 Consult the [Polymarket contract registry](https://docs.polymarket.com/resources/contracts) when identifying
 the deployed contracts and the [JSON-RPC reference](https://ethereum.org/en/developers/docs/apis/json-rpc/)
 for block-specific calls.
@@ -2144,6 +2172,24 @@ Mass status caps REST matched quantity using fills already applied in core and a
 pending settlement from creating an inferred fill, with or without a lookback window. Applied fills
 outside the lookback window still contribute to the cap.
 
+#### Trade history scope
+
+The scope of a trade history request sets which wallets it covers:
+
+- **One trade or instrument**: Covers every wallet that shares the API key. A request for one order uses
+  the order's instrument when it is known.
+- **All instruments**, as in a mass status: Covers only the configured `funder` wallet, or the signing
+  address when `funder` is unset. It leaves out trades from other wallets that share the API key.
+
+Open orders cover every wallet on the API key, so reconciliation treats another wallet's orders as follows:
+
+- **Mass status**: Also requests trades for the markets of that wallet's partly filled open orders, over the
+  same window, so those orders keep their fills.
+- **Periodic open-order checks**: Do not detect a missed fill while that wallet's order stays open.
+
+That wallet's other trades and its positions stay out of the mass status. A trade that fills both an open
+and a closed order of that wallet includes both fills.
+
 #### Window bounds and match times
 
 - **Bounds**: Fill report time ranges include both bounds. Mass status with a lookback keeps trades
@@ -2265,6 +2311,12 @@ reconciliation does not apply that order's quantity or commission again.
 Runtime order checks fetch confirmed trade history when the venue's matched quantity exceeds the
 local order's applied fill quantity. Unpaired fill reports retain the normal fill-only path.
 
+If an initial trade history request for a mass status fails, startup stops with the error before applying
+that mass status. The adapter never treats the failure as an empty history. On an HTTP 5xx error, set
+`reconciliation_lookback_mins` on the node's `LiveExecutionEngineConfig`, or reduce it if already set, to
+request less history. The setting applies to every execution client on the node, and a bounded window has
+its own [completeness checks](#completeness-checks).
+
 A commission construction error fails the complete REST report request. Startup returns the error without
 applying a mass status. Periodic and targeted reconciliation defer the affected work. The adapter does not
 drop the failed fill because an order or position report could then recreate its quantity without the
@@ -2273,10 +2325,10 @@ Polymarket commission.
 ### Single-order recovery from trades
 
 `/data/order/{id}` can return live or terminal orders. When it returns no order for a known ID,
-`generate_order_status_report` falls back to `/data/trades` and filters the returned trades by the venue order
-ID. This recovers a cached order whose terminal WebSocket update was missed. In full-history mode, it
-prevents the engine from resolving a local `ACCEPTED` order as `REJECTED`. That false rejection would discard
-fills that already happened at the venue.
+`generate_order_status_report` falls back to `/data/trades` for the order's market and filters the returned
+trades by the venue order ID. This recovers a cached order whose terminal WebSocket update was missed. In
+full-history mode, it prevents the engine from resolving a local `ACCEPTED` order as `REJECTED`. That false
+rejection would discard fills that already happened at the venue.
 
 Only `CONFIRMED` trades contribute to recovered fills. Pending and failed settlement states do
 not. A fill or void still waiting for the engine does not contribute, even when REST reports that

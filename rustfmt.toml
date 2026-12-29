@@ -1,5 +1,5 @@
 # This project uses rustfmt to format source code. Run `cargo +nightly fmt [-- --check]`.
-# https://github.com/rust-lang/rustfmt/blob/master/Configurations.md
+# https://github.com/rust-lang/rustfmt/blob/main/Configurations.md
 
 edition = "2024"
 max_width = 100

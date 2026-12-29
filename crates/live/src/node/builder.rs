@@ -54,12 +54,7 @@ use super::{
     },
 };
 use crate::{
-    execution::{
-        client::LiveExecutionClient,
-        manager::{ExecutionManager, ExecutionManagerConfig},
-    },
-    runner::AsyncRunner,
-    socket::SocketReconnectRegistry,
+    execution::client::LiveExecutionClient, runner::AsyncRunner, socket::SocketReconnectRegistry,
 };
 
 #[derive(Debug)]
@@ -585,7 +580,8 @@ impl LiveNodeBuilder {
             );
         }
 
-        let handle = LiveNodeHandle::new();
+        let handle =
+            LiveNodeHandle::with_trading_state(self.config.risk_engine.initial_trading_state);
         let runner = AsyncRunner::new();
         runner.bind_senders_for_node(handle.clone());
 
@@ -612,15 +608,7 @@ impl LiveNodeBuilder {
         self.register_data_clients(&kernel, &socket_registry)?;
         let exec_clients = self.register_exec_clients(&kernel, &socket_registry)?;
 
-        let exec_manager_config = ExecutionManagerConfig::from(&self.config.exec_engine)
-            .with_trader_id(self.config.trader_id);
-
-        let mut exec_manager = ExecutionManager::new(
-            kernel.clock.clone(),
-            kernel.cache.clone(),
-            exec_manager_config,
-        )?;
-
+        let mut exec_manager = LiveNode::create_exec_manager(&kernel, &self.config)?;
         for client in &exec_clients {
             exec_manager.set_position_reconciliation_tolerance(
                 client.account_id(),
@@ -703,6 +691,7 @@ impl LiveNodeBuilder {
             {
                 let mut data_engine = kernel.data_engine.borrow_mut();
                 data_engine.register_client(adapter, venue);
+
                 if routing.default {
                     data_engine.set_default_client(client_id)?;
                 }
@@ -756,6 +745,7 @@ impl LiveNodeBuilder {
             {
                 let mut exec_engine = kernel.exec_engine.borrow_mut();
                 exec_engine.register_client(Box::new(client.clone()))?;
+
                 if routing.default {
                     exec_engine.set_default_client(client_id)?;
                     has_default_client = true;
@@ -766,6 +756,7 @@ impl LiveNodeBuilder {
                     exec_engine.register_venue_routing(client_id, route_venue)?;
                     venues_explicit.insert(route_venue);
                     instrument_venues.insert(route_venue);
+
                     if client.settles_contract_expirations() {
                         self_settling_venues.insert(route_venue);
                     }
@@ -774,6 +765,7 @@ impl LiveNodeBuilder {
 
             venue_candidates.entry(venue).or_default().push(client_id);
             instrument_venues.insert(venue);
+
             if client.settles_contract_expirations() {
                 self_settling_venues.insert(venue);
             }
@@ -986,5 +978,28 @@ mod tests {
         let expected = "LiveNodeConfig.controller for importable controller 'InvalidControllerPath' requires the python feature";
 
         assert_eq!(result.unwrap_err().to_string(), expected);
+    }
+
+    #[rstest]
+    #[case::direct(false)]
+    #[case::builder(true)]
+    fn test_build_passes_trader_id_to_exec_manager(#[case] use_builder: bool) {
+        let trader_id = TraderId::from("TRADER-042");
+
+        let config = LiveNodeConfig {
+            trader_id,
+            ..Default::default()
+        };
+
+        let node = if use_builder {
+            LiveNodeBuilder::from_config(config)
+                .unwrap()
+                .build()
+                .unwrap()
+        } else {
+            LiveNode::build("DirectNode".to_string(), Some(config)).unwrap()
+        };
+
+        assert_eq!(node.exec_manager.config().trader_id, trader_id);
     }
 }

@@ -732,6 +732,8 @@ pub enum KrakenSendStatus {
     ClientOrderIdTooLong,
     /// The venue does not accept the client order ID.
     ClientOrderIdInvalid,
+    /// The order to cancel was completely filled.
+    Filled,
 }
 
 /// Kraken futures trigger side for conditional orders.

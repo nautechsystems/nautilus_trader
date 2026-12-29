@@ -18,8 +18,10 @@ use std::{cmp, str::FromStr};
 use ahash::AHashSet;
 use anyhow::Context;
 use indexmap::IndexMap;
-use jiff::tz::TimeZone;
-use nautilus_common::messages::data::{DataResponse, RequestBars, RequestCommand, SubscribeBars};
+use jiff::{SignedDuration, Timestamp, tz::TimeZone};
+use nautilus_common::messages::data::{
+    PARAMS_CONTINUOUS_FUTURE_TRANSITIONS, RequestBars, RequestCommand, SubscribeBars,
+};
 use nautilus_core::{Params, UUID4, UnixNanos, datetime::get_timezone};
 use nautilus_model::{
     data::BarType,
@@ -36,7 +38,6 @@ use super::{
 
 pub(super) const CONTINUOUS_FUTURE_PARENT_REQUEST_ID: &str = "continuous_future_parent_request_id";
 
-const CONTINUOUS_FUTURE_TRANSITIONS: &str = "continuous_future_transitions";
 const CONTINUOUS_FUTURE_ADJUSTMENT_MODE: &str = "continuous_future_adjustment_mode";
 const LAST_POST_INSTRUMENT_ID: &str = "last_post_instrument_id";
 const FIRST_PRE_INSTRUMENT_ID: &str = "first_pre_instrument_id";
@@ -49,6 +50,12 @@ pub(super) struct RequestBarAggregation {
     pub(super) disable_build_with_no_updates: bool,
     pub(super) skip_first_non_full_bar: Option<bool>,
     pub(super) time_zone: Option<TimeZone>,
+    pub(super) time_bars_origin_offset: Option<SignedDuration>,
+    pub(super) requested_ns: UnixNanos,
+    /// The latest time the request history can reach, or `None` for the present.
+    pub(super) end_ns: Option<UnixNanos>,
+    /// Instruments with data missing at the end of the last window, which no client can fetch.
+    pub(super) unfetched: AHashSet<InstrumentId>,
 }
 
 impl RequestBarAggregation {
@@ -148,27 +155,25 @@ impl ContinuousFutureRequest {
             transition_start_index,
             cmp::min(segment_index, transition_stop_index),
         );
-        let range: Box<dyn Iterator<Item = usize>> = if is_backward {
-            Box::new(clamped_segment_index..transition_stop_index)
+
+        let range = if is_backward {
+            clamped_segment_index..transition_stop_index
         } else {
-            Box::new(transition_start_index..clamped_segment_index)
+            transition_start_index..clamped_segment_index
         };
 
         for index in range {
             let row = &self.transitions[index];
+            let (from, to) = if is_backward {
+                (row.pre_price, row.post_price)
+            } else {
+                (row.post_price, row.pre_price)
+            };
 
             if is_ratio {
-                cumulative *= if is_backward {
-                    row.post_price / row.pre_price
-                } else {
-                    row.pre_price / row.post_price
-                };
+                cumulative *= to / from;
             } else {
-                cumulative += if is_backward {
-                    row.post_price - row.pre_price
-                } else {
-                    row.pre_price - row.post_price
-                };
+                cumulative += to - from;
             }
         }
 
@@ -191,7 +196,7 @@ impl ContinuousFutureRequest {
 
     pub(super) fn child_params(&self, parent_params: Option<&Params>, parent_id: UUID4) -> Params {
         let mut child_params = parent_params.map_or_default(|params| IndexMap::clone(params));
-        child_params.shift_remove(CONTINUOUS_FUTURE_TRANSITIONS);
+        child_params.shift_remove(PARAMS_CONTINUOUS_FUTURE_TRANSITIONS);
         child_params.shift_remove(CONTINUOUS_FUTURE_ADJUSTMENT_MODE);
         child_params.shift_remove(LAST_POST_INSTRUMENT_ID);
         child_params.shift_remove(FIRST_PRE_INSTRUMENT_ID);
@@ -232,6 +237,23 @@ pub(super) struct ContinuousFutureSegment {
     pub(super) end_ns: u64,
 }
 
+pub(super) fn request_dates(req: &RequestCommand) -> (Option<Timestamp>, Option<Timestamp>) {
+    match req {
+        RequestCommand::Data(cmd) => (cmd.start, cmd.end),
+        RequestCommand::Instrument(cmd) => (cmd.start, cmd.end),
+        RequestCommand::Instruments(cmd) => (cmd.start, cmd.end),
+        RequestCommand::BookDeltas(cmd) => (cmd.start, cmd.end),
+        RequestCommand::BookDepth(cmd) => (cmd.start, cmd.end),
+        RequestCommand::Quotes(cmd) => (cmd.start, cmd.end),
+        RequestCommand::Trades(cmd) => (cmd.start, cmd.end),
+        RequestCommand::FundingRates(cmd) => (cmd.start, cmd.end),
+        RequestCommand::Bars(cmd) => (cmd.start, cmd.end),
+        RequestCommand::BookSnapshot(_)
+        | RequestCommand::OptionChainReferencePrice(_)
+        | RequestCommand::Join(_) => (None, None),
+    }
+}
+
 pub(super) fn request_params(req: &RequestCommand) -> Option<&Params> {
     match req {
         RequestCommand::Data(cmd) => cmd.params.as_ref(),
@@ -246,22 +268,6 @@ pub(super) fn request_params(req: &RequestCommand) -> Option<&Params> {
         RequestCommand::OptionChainReferencePrice(cmd) => cmd.params.as_ref(),
         RequestCommand::Bars(cmd) => cmd.params.as_ref(),
         RequestCommand::Join(cmd) => cmd.params.as_ref(),
-    }
-}
-
-pub(super) fn response_params(resp: &DataResponse) -> Option<&Params> {
-    match resp {
-        DataResponse::Data(resp) => resp.params.as_ref(),
-        DataResponse::Instrument(resp) => resp.params.as_ref(),
-        DataResponse::Instruments(resp) => resp.params.as_ref(),
-        DataResponse::Book(resp) => resp.params.as_ref(),
-        DataResponse::BookDeltas(resp) => resp.params.as_ref(),
-        DataResponse::BookDepth(resp) => resp.params.as_ref(),
-        DataResponse::Quotes(resp) => resp.params.as_ref(),
-        DataResponse::Trades(resp) => resp.params.as_ref(),
-        DataResponse::FundingRates(resp) => resp.params.as_ref(),
-        DataResponse::OptionChainReferencePrice(resp) => resp.params.as_ref(),
-        DataResponse::Bars(resp) => resp.params.as_ref(),
     }
 }
 
@@ -316,6 +322,10 @@ pub(super) fn request_bar_aggregation_from_params(
         disable_build_with_no_updates: false,
         skip_first_non_full_bar,
         time_zone: time_zone_from_params(Some(params))?,
+        time_bars_origin_offset: origin_offset_from_params(Some(params))?,
+        requested_ns: UnixNanos::default(),
+        end_ns: None,
+        unfetched: AHashSet::new(),
     }))
 }
 
@@ -330,6 +340,19 @@ pub(super) fn time_zone_from_params(params: Option<&Params>) -> anyhow::Result<O
     Ok(Some(get_timezone(name).with_context(|| {
         format!("invalid `time_zone` parameter {name:?}")
     })?))
+}
+
+pub(super) fn origin_offset_from_params(
+    params: Option<&Params>,
+) -> anyhow::Result<Option<SignedDuration>> {
+    let Some(value) = params.and_then(|params| params.get("origin_offset")) else {
+        return Ok(None);
+    };
+
+    let nanos = value.as_i64().context(
+        "`origin_offset` parameter must be a signed 64-bit integer number of nanoseconds",
+    )?;
+    Ok(Some(SignedDuration::from_nanos(nanos)))
 }
 
 pub(super) fn validate_reference_bar_sources(
@@ -383,12 +406,36 @@ fn source_reaches_target(source: BarType, mut target: BarType, targets: &[BarTyp
     false
 }
 
+pub(super) fn validate_bar_type_cycles(bar_types: &[BarType]) -> anyhow::Result<()> {
+    let composites = || bar_types.iter().filter(|bar_type| bar_type.is_composite());
+
+    for bar_type in composites() {
+        let mut sources = AHashSet::from([bar_type.composite().standard()]);
+
+        // Each pass follows the sources at least one bar type further
+        for _ in bar_types {
+            for candidate in composites() {
+                if sources.contains(&candidate.standard()) {
+                    sources.insert(candidate.composite().standard());
+                }
+            }
+        }
+
+        anyhow::ensure!(
+            !sources.contains(&bar_type.standard()),
+            "Cannot request {bar_type}: its source bar types form a circle",
+        );
+    }
+
+    Ok(())
+}
+
 pub(super) fn remove_request_bar_aggregation_params(params: &mut IndexMap<String, Value>) {
     params.shift_remove(BAR_TYPES);
 }
 
 pub(super) fn has_continuous_future_params(params: Option<&Params>) -> bool {
-    params.is_some_and(|params| params.contains_key(CONTINUOUS_FUTURE_TRANSITIONS))
+    params.is_some_and(|params| params.contains_key(PARAMS_CONTINUOUS_FUTURE_TRANSITIONS))
 }
 
 pub(super) fn continuous_future_request_from_bars(
@@ -398,7 +445,7 @@ pub(super) fn continuous_future_request_from_bars(
         return Ok(None);
     };
 
-    if !params.contains_key(CONTINUOUS_FUTURE_TRANSITIONS) {
+    if !params.contains_key(PARAMS_CONTINUOUS_FUTURE_TRANSITIONS) {
         return Ok(None);
     }
 
@@ -413,7 +460,7 @@ pub(super) fn continuous_future_subscription_from_bars(
         return Ok(None);
     };
 
-    if !params.contains_key(CONTINUOUS_FUTURE_TRANSITIONS) {
+    if !params.contains_key(PARAMS_CONTINUOUS_FUTURE_TRANSITIONS) {
         return Ok(None);
     }
 
@@ -440,6 +487,7 @@ fn parse_continuous_future(
     }
 
     validate_reference_bar_sources(&bar_types[1..], Some(primary_bar_type.standard()))?;
+    validate_bar_type_cycles(&bar_types)?;
 
     let reference = primary_bar_type.composite();
     let source = if reference.is_externally_aggregated() {
@@ -455,7 +503,7 @@ fn parse_continuous_future(
     };
 
     let transitions_value = params
-        .get(CONTINUOUS_FUTURE_TRANSITIONS)
+        .get(PARAMS_CONTINUOUS_FUTURE_TRANSITIONS)
         .context("missing `continuous_future_transitions`")?;
     let adjustment_mode = parse_adjustment_mode(params.get(CONTINUOUS_FUTURE_ADJUSTMENT_MODE))
         .with_context(|| {
@@ -510,6 +558,10 @@ fn parse_continuous_future(
             disable_build_with_no_updates: true,
             skip_first_non_full_bar: None,
             time_zone: time_zone_from_params(Some(params))?,
+            time_bars_origin_offset: origin_offset_from_params(Some(params))?,
+            requested_ns: UnixNanos::default(),
+            end_ns: None,
+            unfetched: AHashSet::new(),
         },
         transitions,
         adjustment_mode,
@@ -744,159 +796,6 @@ mod tests {
     }
 
     #[rstest]
-    fn test_continuous_future_request_rejects_chain_discontinuity() {
-        let params: Params = serde_json::from_value(json!({
-            "continuous_future_transitions": [
-                {
-                    "transition_time_ns": 10,
-                    "pre_instrument_id": "ESH24.GLBX",
-                    "post_instrument_id": "ESM24.GLBX",
-                    "pre_price": "100.00",
-                    "post_price": "110.00"
-                },
-                {
-                    "transition_time_ns": 20,
-                    "pre_instrument_id": "ESZ24.GLBX",
-                    "post_instrument_id": "ESU24.GLBX",
-                    "pre_price": "120.00",
-                    "post_price": "150.00"
-                }
-            ]
-        }))
-        .unwrap();
-
-        let result = continuous_future_request_from_bars(&request_with_params(params));
-
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("chain discontinuity")
-        );
-    }
-
-    #[rstest]
-    fn test_continuous_future_request_rejects_unsorted_transition_times() {
-        let params: Params = serde_json::from_value(json!({
-            "continuous_future_transitions": [
-                {
-                    "transition_time_ns": 20,
-                    "pre_instrument_id": "ESH24.GLBX",
-                    "post_instrument_id": "ESM24.GLBX",
-                    "pre_price": "100.00",
-                    "post_price": "110.00"
-                },
-                {
-                    "transition_time_ns": 10,
-                    "pre_instrument_id": "ESM24.GLBX",
-                    "post_instrument_id": "ESU24.GLBX",
-                    "pre_price": "120.00",
-                    "post_price": "150.00"
-                }
-            ]
-        }))
-        .unwrap();
-
-        let result = continuous_future_request_from_bars(&request_with_params(params));
-
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("strictly increasing")
-        );
-    }
-
-    #[rstest]
-    fn test_continuous_future_request_rejects_empty_transitions() {
-        let params: Params = serde_json::from_value(json!({
-            "continuous_future_transitions": []
-        }))
-        .unwrap();
-
-        let result = continuous_future_request_from_bars(&request_with_params(params));
-
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("must not be empty")
-        );
-    }
-
-    #[rstest]
-    #[case(
-        json!({"pre_instrument_id": "ESH24"}),
-        json!({}),
-        "Invalid continuous future transition instrument id"
-    )]
-    #[case(
-        json!({"transition_time_ns": null}),
-        json!({}),
-        "Invalid continuous future transition_time_ns"
-    )]
-    #[case(
-        json!({"pre_price": "not-a-price"}),
-        json!({}),
-        "Invalid continuous future transition price"
-    )]
-    #[case(
-        json!({"post_price": "0"}),
-        json!({"continuous_future_adjustment_mode": "FORWARD_RATIO"}),
-        "requires positive prices"
-    )]
-    #[case(
-        json!({"pre_price": "0"}),
-        json!({"continuous_future_adjustment_mode": "BACKWARD_RATIO"}),
-        "requires positive prices"
-    )]
-    #[case(
-        json!({}),
-        json!({"last_post_instrument_id": "ESZ24.GLBX"}),
-        "last_post_instrument_id"
-    )]
-    #[case(
-        json!({}),
-        json!({"first_pre_instrument_id": "ESZ24.GLBX"}),
-        "first_pre_instrument_id"
-    )]
-    fn test_continuous_future_request_rejects_invalid_transition_metadata(
-        #[case] transition_overrides: serde_json::Value,
-        #[case] params_overrides: serde_json::Value,
-        #[case] expected: &str,
-    ) {
-        let mut transition = json!({
-            "transition_time_ns": 10,
-            "pre_instrument_id": "ESH24.GLBX",
-            "post_instrument_id": "ESM24.GLBX",
-            "pre_price": "100.00",
-            "post_price": "110.00"
-        });
-        let transition_row = transition.as_object_mut().unwrap();
-        for (key, value) in transition_overrides.as_object().unwrap() {
-            transition_row.insert(key.clone(), value.clone());
-        }
-
-        let mut params_value = json!({
-            "continuous_future_adjustment_mode": "BACKWARD_SPREAD",
-            "continuous_future_transitions": [transition]
-        });
-        let params_row = params_value.as_object_mut().unwrap();
-        for (key, value) in params_overrides.as_object().unwrap() {
-            params_row.insert(key.clone(), value.clone());
-        }
-        let params: Params = serde_json::from_value(params_value).unwrap();
-
-        let result = continuous_future_request_from_bars(&request_with_params(params));
-
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains(expected));
-    }
-
-    #[rstest]
     fn test_continuous_future_next_segment_selects_contract_ranges() {
         let request = continuous_future_request_from_bars(&request_with_params(transition_params(
             "BACKWARD_SPREAD",
@@ -1004,6 +903,19 @@ mod tests {
     }
 
     #[rstest]
+    fn test_continuous_future_adjustment_for_forward_ratio() {
+        let mut params = IndexMap::clone(&transition_params("FORWARD_RATIO"));
+        params.insert("first_pre_instrument_id".to_string(), json!("ESM24.GLBX"));
+        let request =
+            continuous_future_request_from_bars(&request_with_params(Params::new(params)))
+                .unwrap()
+                .unwrap();
+
+        assert_eq!(request.adjustment_for_segment(1), Decimal::ONE);
+        assert_eq!(request.adjustment_for_segment(2), Decimal::new(8, 1));
+    }
+
+    #[rstest]
     fn test_continuous_future_adjustment_for_backward_ratio() {
         let params: Params = serde_json::from_value(json!({
             "continuous_future_adjustment_mode": "BACKWARD_RATIO",
@@ -1059,83 +971,6 @@ mod tests {
             ContinuousFutureSource::Bars(BarType::from(
                 format!("ESH24.GLBX-1-MINUTE-{source}-EXTERNAL").as_str(),
             ))
-        );
-    }
-
-    #[rstest]
-    #[case("MARK")]
-    #[case("INDEX")]
-    fn test_continuous_future_rejects_raw_reference_updates(#[case] source: &str) {
-        let target = format!("ES.GLBX-5-MINUTE-{source}-INTERNAL");
-        let mut params = IndexMap::clone(&transition_params("BACKWARD_SPREAD"));
-        params.insert("bar_types".to_string(), json!([&target]));
-        let e = continuous_future_request_from_bars(&request_with_params(Params::new(params)))
-            .unwrap_err();
-        assert_eq!(
-            e.to_string(),
-            format!(
-                "Cannot request {target}: historical MARK and INDEX aggregation requires source bars"
-            ),
-        );
-    }
-
-    #[rstest]
-    #[case::wrong_price("ES.GLBX-5-MINUTE-LAST-INTERNAL")]
-    #[case::wrong_interval("ES.GLBX-2-MINUTE-INDEX-INTERNAL@1-MINUTE-EXTERNAL")]
-    fn test_continuous_future_rejects_disconnected_index_bar(#[case] primary: &str) {
-        let downstream = "ES.GLBX-10-MINUTE-INDEX-INTERNAL@5-MINUTE-INTERNAL";
-        let mut params = IndexMap::clone(&transition_params("BACKWARD_SPREAD"));
-        params.insert("bar_types".to_string(), json!([primary, downstream]));
-        let e = continuous_future_request_from_bars(&request_with_params(Params::new(params)))
-            .unwrap_err();
-        let source = BarType::from(primary).standard();
-        assert_eq!(
-            e.to_string(),
-            format!(
-                "Cannot aggregate {downstream} from {source}: the specified source bar chain is disconnected"
-            ),
-        );
-    }
-
-    #[rstest]
-    fn test_continuous_future_rejects_duplicate_reference_bar_key() {
-        let primary = "ES.GLBX-5-MINUTE-INDEX-INTERNAL@1-MINUTE-EXTERNAL";
-        let downstream = "ES.GLBX-5-MINUTE-INDEX-INTERNAL@5-MINUTE-INTERNAL";
-        let mut params = IndexMap::clone(&transition_params("BACKWARD_SPREAD"));
-        params.insert("bar_types".to_string(), json!([primary, downstream]));
-        let e = continuous_future_request_from_bars(&request_with_params(Params::new(params)))
-            .unwrap_err();
-
-        assert_eq!(
-            e.to_string(),
-            format!(
-                "Cannot aggregate {downstream}: ES.GLBX-5-MINUTE-INDEX-INTERNAL already has a source"
-            ),
-        );
-    }
-
-    #[rstest]
-    fn test_continuous_future_source_for_bid_target_uses_quotes() {
-        let params: Params = serde_json::from_value(json!({
-            "bar_types": ["ES.GLBX-1-TICK-BID-INTERNAL"],
-            "continuous_future_transitions": [
-                {
-                    "transition_time_ns": 10,
-                    "pre_instrument_id": "ESH24.GLBX",
-                    "post_instrument_id": "ESM24.GLBX",
-                    "pre_price": "100.00",
-                    "post_price": "110.00"
-                }
-            ]
-        }))
-        .unwrap();
-        let request = continuous_future_request_from_bars(&request_with_params(params))
-            .unwrap()
-            .unwrap();
-
-        assert_eq!(
-            request.source_for_segment(InstrumentId::from("ESH24.GLBX")),
-            ContinuousFutureSource::Quotes
         );
     }
 }

@@ -51,6 +51,7 @@ pub(crate) fn hex_to_bytes(hex: &str) -> Vec<u8> {
 #[must_use]
 pub(crate) fn bytes_to_hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
+
     for b in bytes {
         write!(&mut s, "{b:02x}").expect("writing into String never fails");
     }

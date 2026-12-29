@@ -13,9 +13,11 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::fmt::{Debug, Display};
+use std::{
+    collections::VecDeque,
+    fmt::{Debug, Display},
+};
 
-use arraydeque::{ArrayDeque, Wrapping};
 use nautilus_core::correctness::FAILED;
 use nautilus_model::data::{Bar, QuoteTick, TradeTick};
 
@@ -27,8 +29,6 @@ use crate::{
 
 const DEFAULT_MA_TYPE: MovingAverageType = MovingAverageType::Exponential;
 const MAX_SIGNAL: usize = 1_024;
-
-type SignalBuf = ArrayDeque<f64, { MAX_SIGNAL + 1 }, Wrapping>;
 
 #[repr(C)]
 #[derive(Debug)]
@@ -50,8 +50,8 @@ pub struct ArcherMovingAveragesTrends {
     pub initialized: bool,
     fast_ma: Box<dyn MovingAverage + Send + 'static>,
     slow_ma: Box<dyn MovingAverage + Send + 'static>,
-    fast_ma_price: SignalBuf,
-    slow_ma_price: SignalBuf,
+    fast_ma_price: VecDeque<f64>,
+    slow_ma_price: VecDeque<f64>,
     has_inputs: bool,
 }
 
@@ -167,8 +167,8 @@ impl ArcherMovingAveragesTrends {
             short_run: false,
             fast_ma: MovingAverageFactory::create(ma_type, fast_period),
             slow_ma: MovingAverageFactory::create(ma_type, slow_period),
-            fast_ma_price: SignalBuf::new(),
-            slow_ma_price: SignalBuf::new(),
+            fast_ma_price: VecDeque::with_capacity(signal_period + 1),
+            slow_ma_price: VecDeque::with_capacity(signal_period + 1),
             has_inputs: false,
             initialized: false,
         })
@@ -183,14 +183,14 @@ impl ArcherMovingAveragesTrends {
         self.slow_ma.update_raw(close);
 
         if self.slow_ma.initialized() {
-            self.fast_ma_price.push_back(self.fast_ma.value());
-            self.slow_ma_price.push_back(self.slow_ma.value());
-
             let max_len = self.signal_period + 1;
-            if self.fast_ma_price.len() > max_len {
+            if self.fast_ma_price.len() >= max_len {
                 self.fast_ma_price.pop_front();
                 self.slow_ma_price.pop_front();
             }
+
+            self.fast_ma_price.push_back(self.fast_ma.value());
+            self.slow_ma_price.push_back(self.slow_ma.value());
 
             let fast_back = self.fast_ma.value();
             let fast_front = *self

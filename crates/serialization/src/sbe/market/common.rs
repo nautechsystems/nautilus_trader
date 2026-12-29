@@ -28,9 +28,7 @@ use rust_decimal::Decimal;
 use ustr::Ustr;
 
 use super::{
-    super::{
-        GroupSize16Encoding, MAX_GROUP_SIZE, SbeCursor, SbeDecodeError, SbeEncodeError, SbeWriter,
-    },
+    super::{GroupSize16Encoding, SbeCursor, SbeDecodeError, SbeEncodeError, SbeWriter},
     MARKET_SCHEMA_ID, MARKET_SCHEMA_VERSION,
 };
 use crate::numeric::{raw_to_wire, wire_to_raw};
@@ -243,14 +241,6 @@ pub(super) fn encode_group_header_16(
     count: usize,
     block_length: u16,
 ) -> Result<(), SbeEncodeError> {
-    if count > MAX_GROUP_SIZE as usize {
-        return Err(SbeEncodeError::GroupSizeTooLarge {
-            group,
-            count,
-            max: MAX_GROUP_SIZE,
-        });
-    }
-
     let count_u16 = u16::try_from(count).map_err(|_| SbeEncodeError::GroupSizeTooLarge {
         group,
         count,
@@ -260,6 +250,27 @@ pub(super) fn encode_group_header_16(
     writer.write_u16_le(block_length);
     writer.write_u16_le(count_u16);
     Ok(())
+}
+
+// Accepts any `u16` count, as `encode_group_header_16` can write, and checks that the buffer holds
+// the fixed blocks before the caller allocates.
+#[inline]
+pub(super) fn decode_group_header_16(
+    cursor: &mut SbeCursor<'_>,
+    block_length: u16,
+) -> Result<usize, SbeDecodeError> {
+    let actual = cursor.read_u16_le()?;
+    let count = usize::from(cursor.read_u16_le()?);
+
+    if actual != block_length {
+        return Err(SbeDecodeError::InvalidBlockLength {
+            expected: block_length,
+            actual,
+        });
+    }
+
+    cursor.require(count * usize::from(block_length))?;
+    Ok(count)
 }
 
 #[inline]

@@ -209,7 +209,7 @@ CORE_SELECTED_FEATURES := $(subst $(space),$(comma),$(strip $(CORE_SELECTED_FEAT
 STANDARD_PRECISION_ARGS := --workspace --exclude nautilus-blockchain --no-default-features --lib --tests --features "ffi,python"
 SIM_PACKAGES := -p nautilus-common -p nautilus-core -p nautilus-event-store \
 	-p nautilus-network -p nautilus-execution -p nautilus-live -p nautilus-aperiodic -p nautilus-gridnews
-SIM_ADAPTER_PACKAGES := -p nautilus-okx -p nautilus-coinapi -p nautilus-derive -p nautilus-finfeed -p nautilus-kalshi
+SIM_ADAPTER_PACKAGES := -p nautilus-okx -p nautilus-coinapi -p nautilus-derive -p nautilus-finfeed -p nautilus-kalshi -p nautilus-lighter
 SIM_MODULE_FILTER := test(dst::)
 SIM_ADAPTER_FILTERSET := $(SIM_MODULE_FILTER) + package(nautilus-finfeed) + package(nautilus-kalshi)
 SIM_FILTERSET := package(nautilus-common) + package(nautilus-event-store) + \
@@ -649,7 +649,6 @@ loc: check-tokei-installed  #-- Count Rust and Python lines of code, excluding t
 		--exclude test_data \
 		--exclude 'patches/**' \
 		--exclude crates/adapters/binance/src/spot/sbe/generated \
-		--exclude crates/serialization/generated \
 		--exclude '*.pyi'
 
 #== Dependencies
@@ -764,7 +763,7 @@ check-docsrs: check-cargo-cooldown check-hack-installed #-- Check documentation 
 	$(Q)bash scripts/ci/check-nightly-toolchain.bash docsrs "$(DOCSRS_TOOLCHAIN)"
 	cargo +$(DOCSRS_TOOLCHAIN) hack --workspace --ignore-private --ignore-unknown-features \
 		--features arrow,arrow-display,cloud,defi \
-		--features example-databento,examples,ffi,high-precision,host \
+		--features example-databento,examples,ffi,high-precision \
 		--features hypersync,indicators,live,node,persistence,plugin \
 		--features postgres,redis,replay,sbe,simulation,streaming,test-support \
 		--features tracing-bridge,transport-sockudo,turmoil \

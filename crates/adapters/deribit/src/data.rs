@@ -2304,25 +2304,47 @@ impl DataClient for DeribitDataClient {
         let start_nanos = datetime_to_unix_nanos(start);
         let end_nanos = datetime_to_unix_nanos(end);
 
-        self.spawn_request("trade request", request_id, async move {
-            let trades = http_client
-                .request_trades(instrument_id, start, end, limit)
-                .await
-                .with_context(|| format!("failed to request Deribit trades for {instrument_id}"))?;
+        self.spawn_request_task(
+            "trade request",
+            request_id,
+            move |cancelled| async move {
+                let mut trades = Vec::new();
+                let result = tokio::select! {
+                    biased;
+                    () = cancelled.cancelled() => Err(anyhow::anyhow!("Deribit trade request cancelled")),
+                    result = http_client.collect_trades(instrument_id, start, end, limit, &mut trades) => {
+                        result.with_context(|| format!("failed to request Deribit trades for {instrument_id}"))
+                    }
+                };
 
-            let response = TradesResponse::new(
-                request_id,
-                client_id,
-                instrument_id,
-                trades,
-                start_nanos,
-                end_nanos,
-                clock.get_time_ns(),
-                params,
-            );
+                let has_trades = !trades.is_empty();
 
-            Ok(DataResponse::Trades(response))
-        })
+                let respond = || {
+                    DataResponse::Trades(TradesResponse::new(
+                        request_id,
+                        client_id,
+                        instrument_id,
+                        trades,
+                        start_nanos,
+                        end_nanos,
+                        clock.get_time_ns(),
+                        params,
+                    ))
+                };
+
+                match result {
+                    Ok(()) => Ok(respond()),
+                    Err(e) if has_trades => Err(PartialResponse {
+                        reason: format!("{e:#}"),
+                        response: respond(),
+                    }
+                    .into()),
+                    Err(e) => Err(e),
+                }
+            },
+            None,
+            Ok,
+        )
     }
 
     fn request_funding_rates(&self, request: RequestFundingRates) -> anyhow::Result<()> {

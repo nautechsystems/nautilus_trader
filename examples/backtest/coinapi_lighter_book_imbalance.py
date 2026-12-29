@@ -57,6 +57,7 @@ from nautilus_trader.model import RecordFlag
 from nautilus_trader.model import StandardMarginModel
 from nautilus_trader.model import Symbol
 from nautilus_trader.persistence import ParquetDataCatalog
+from nautilus_trader.trading import OrderBookImbalance
 from nautilus_trader.trading import OrderBookImbalanceConfig
 
 
@@ -210,7 +211,7 @@ if __name__ == "__main__":
 
     try:
         node.build()
-        node.add_builtin_strategy(config.id, "OrderBookImbalance", strategy_config)
+        node.add_strategy(config.id, OrderBookImbalance(strategy_config))
         results = node.run()
 
         orders = node.generate_orders_report(config.id)

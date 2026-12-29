@@ -252,6 +252,7 @@ async fn trade_requests_preserve_exact_window_limit_correlation_and_fresh_contex
                 ("update_subscriptions".into(), true.into()),
                 ("skip_first_non_full_bar".into(), false.into()),
                 ("time_zone".into(), "UTC".into()),
+                ("origin_offset".into(), (-120_000_000_000_i64).into()),
                 ("durations_seconds".into(), vec![60, 300].into()),
                 ("point_data".into(), false.into()),
                 ("data_count".into(), 3.into()),

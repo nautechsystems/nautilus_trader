@@ -23,8 +23,9 @@ use super::enums::{BybitEnvironment, BybitProductType};
 const MIN_CONFIGURED_CREDENTIAL_LEN: usize = 8;
 const MIN_SHAPED_LABEL_LEN: usize = 16;
 
-const STREAM_MAINNET: &str = "stream";
-const STREAM_TESTNET: &str = "stream-testnet";
+pub(crate) const STREAM_MAINNET: &str = "stream.bybit.com";
+pub(crate) const STREAM_TESTNET: &str = "stream-testnet.bybit.com";
+pub(crate) const WS_PUBLIC_PATH: &str = "/v5/public/";
 
 /// Returns the base HTTP endpoint for the given environment.
 #[must_use]
@@ -36,7 +37,7 @@ pub const fn bybit_http_base_url(environment: BybitEnvironment) -> &'static str 
     }
 }
 
-fn ws_public_subdomain(environment: BybitEnvironment) -> &'static str {
+fn ws_public_host(environment: BybitEnvironment) -> &'static str {
     match environment {
         BybitEnvironment::Mainnet => STREAM_MAINNET,
         // Bybit demo trading uses mainnet public market data streams
@@ -51,11 +52,8 @@ pub fn bybit_ws_public_url(
     product_type: BybitProductType,
     environment: BybitEnvironment,
 ) -> String {
-    let subdomain = ws_public_subdomain(environment);
-    format!(
-        "wss://{subdomain}.bybit.com/v5/public/{}",
-        product_type.as_str()
-    )
+    let host = ws_public_host(environment);
+    format!("wss://{host}{WS_PUBLIC_PATH}{}", product_type.as_str())
 }
 
 /// Returns the private WebSocket endpoint for the given environment.

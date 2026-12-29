@@ -229,8 +229,9 @@ pub fn get_time_bar_start(
 /// Returns the previous, current, and next time bar boundaries in UTC.
 ///
 /// Days and longer periods follow local calendar boundaries in `time_zone`. The origin offset
-/// shifts the nominal civil boundary before resolving DST gaps and folds. Shorter periods retain
-/// UTC alignment. Gaps shift forward; folds use the first occurrence.
+/// shifts the nominal civil boundary before resolving DST gaps and folds. For months, a negative
+/// offset counts back from the start of each month. Shorter periods retain UTC alignment. Gaps
+/// shift forward; folds use the first occurrence.
 /// `calendar_origin` keeps the recurrence grid anchored to a timer's starting local date;
 /// `None` uses the current local date.
 ///
@@ -302,14 +303,20 @@ pub fn get_time_bar_bounds(
             let origin_year = reference_date.year();
             let base = Date::new(origin_year, 1, 1)
                 .expect("valid year start")
-                .at(0, 0, 0, 0)
-                .checked_add(origin)
-                .expect("valid month origin");
+                .at(0, 0, 0, 0);
 
             let boundary = |months: i64| {
-                let civil = base
-                    .checked_add(Span::new().try_months(months).expect("valid month step"))
-                    .expect("valid month boundary");
+                let months = Span::new().try_months(months).expect("valid month step");
+                // A positive origin names a day of the month, clamped in shorter months.
+                // A negative origin counts back from the start of each month.
+                let civil = if origin.is_negative() {
+                    base.checked_add(months)
+                        .and_then(|start| start.checked_add(origin))
+                } else {
+                    base.checked_add(origin)
+                        .and_then(|start| start.checked_add(months))
+                }
+                .expect("valid month boundary");
                 time_zone.to_timestamp(civil).expect("valid month boundary")
             };
 
@@ -1722,6 +1729,42 @@ mod tests {
         "2026-01-31T05:00:00Z",
         "2026-02-28T05:00:00Z",
         "2026-03-31T04:00:00Z"
+    )]
+    #[case::negative_month_two_days(
+        BarAggregation::Month,
+        "UTC",
+        "2026-03-15T12:00:00Z",
+        -172_800,
+        "2026-01-30T00:00:00Z",
+        "2026-02-27T00:00:00Z",
+        "2026-03-30T00:00:00Z"
+    )]
+    #[case::negative_month_five_days(
+        BarAggregation::Month,
+        "America/New_York",
+        "2026-03-15T12:00:00Z",
+        -432_000,
+        "2026-01-27T05:00:00Z",
+        "2026-02-24T05:00:00Z",
+        "2026-03-27T04:00:00Z"
+    )]
+    #[case::negative_month_leap_february(
+        BarAggregation::Month,
+        "UTC",
+        "2024-03-15T12:00:00Z",
+        -172_800,
+        "2024-01-30T00:00:00Z",
+        "2024-02-28T00:00:00Z",
+        "2024-03-30T00:00:00Z"
+    )]
+    #[case::negative_month_over_one_month(
+        BarAggregation::Month,
+        "UTC",
+        "2026-03-15T12:00:00Z",
+        -3_456_000,
+        "2026-01-20T00:00:00Z",
+        "2026-02-20T00:00:00Z",
+        "2026-03-22T00:00:00Z"
     )]
     #[case::leap_origin(
         BarAggregation::Year,

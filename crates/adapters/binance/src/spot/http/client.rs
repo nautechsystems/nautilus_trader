@@ -44,7 +44,11 @@ use indexmap::{IndexMap, map::Entry};
 use jiff::Timestamp;
 use nautilus_common::cache::InstrumentLookupError;
 use nautilus_core::{
-    datetime::{NANOSECONDS_IN_MICROSECOND, NANOSECONDS_IN_MILLISECOND, SECONDS_IN_DAY},
+    DurationNanos,
+    datetime::{
+        NANOSECONDS_IN_MICROSECOND, NANOSECONDS_IN_MILLISECOND, SECONDS_IN_DAY,
+        datetime_to_unix_nanos,
+    },
     hex,
     nanos::UnixNanos,
     time::AtomicTime,
@@ -64,7 +68,7 @@ use nautilus_model::{
 };
 use nautilus_network::{
     http::{
-        HttpClient, HttpRedirectPolicy, HttpResponse, Method, create_standard_nautilus_headers,
+        HttpClient, HttpRedirectPolicy, HttpResponse, Method, Url, create_standard_nautilus_headers,
     },
     ratelimiter::quota::Quota,
     retry::{RetryConfig, RetryError, RetryManager},
@@ -99,10 +103,12 @@ use super::{
 use crate::{
     book::pacing::{SnapshotAdmission, SnapshotPermit},
     common::{
+        bar::{BinanceBar, BinanceBarBatch},
         consts::{
             BINANCE_API_KEY_HEADER, BINANCE_NAUTILUS_SPOT_BROKER_ID, BINANCE_NO_SUCH_ORDER_CODE,
-            BINANCE_RETRY_AFTER_HEADER, BINANCE_SPOT_RATE_LIMITS, BINANCE_VENUE,
-            BinanceRateLimitQuota,
+            BINANCE_RETRY_AFTER_HEADER, BINANCE_SPOT_DEPTH_MAX, BINANCE_SPOT_RATE_LIMITS,
+            BINANCE_TRADE_LIMIT_MAX, BINANCE_US_SPOT_DEPTH_MAX, BINANCE_US_SPOT_HTTP_URL,
+            BINANCE_VENUE, BinanceRateLimitQuota,
         },
         credential::SigningCredential,
         encoder::{decode_client_order_id, encode_broker_id, legacy_client_order_id},
@@ -112,13 +118,13 @@ use crate::{
         },
         http::{BinanceHttpBackoff, BinanceHttpRateLimitKeys},
         http_weights::request_weight_spot,
-        instruments::BinanceInstrumentSelector,
+        instruments::{BinanceInstrumentSelector, find_instrument_symbol},
         models::BinanceErrorResponse,
         parse::{
-            get_currency, parse_fill_report_sbe, parse_klines_to_binance_bars,
+            get_currency, parse_fill_report_sbe, parse_klines_into_binance_bars,
             parse_new_order_response_sbe, parse_order_status_report_sbe,
             parse_spot_instrument_json_with_fees, parse_spot_instrument_sbe_with_fees,
-            parse_spot_trades_sbe, should_warn_on_instrument_parse_error,
+            parse_spot_trades_sbe_with_ts_init, should_warn_on_instrument_parse_error,
         },
         symbol::format_instrument_id,
         urls::get_http_base_url,
@@ -379,6 +385,7 @@ pub struct BinanceRawSpotHttpClient {
     recv_window: Option<u64>,
     order_rate_keys: Vec<String>,
     json_responses: bool,
+    depth_limit_max: u32,
     backoff: BinanceHttpBackoff,
     command_order_quota: Option<bool>,
 }
@@ -456,6 +463,15 @@ impl BinanceRawSpotHttpClient {
             get_http_base_url(BinanceProductType::Spot, environment).to_string()
         });
 
+        let is_us = Url::parse(&base_url)
+            .is_ok_and(|url| url.origin().ascii_serialization() == BINANCE_US_SPOT_HTTP_URL);
+
+        let depth_limit_max = if is_us {
+            BINANCE_US_SPOT_DEPTH_MAX
+        } else {
+            BINANCE_SPOT_DEPTH_MAX
+        };
+
         let headers = Self::default_headers(&credential, json_responses);
 
         let client = HttpClient::builder()
@@ -479,6 +495,7 @@ impl BinanceRawSpotHttpClient {
             recv_window,
             order_rate_keys: order_keys,
             json_responses,
+            depth_limit_max,
             backoff,
             command_order_quota: None,
         })
@@ -843,7 +860,7 @@ impl BinanceRawSpotHttpClient {
         query: &str,
         use_orders: bool,
     ) -> BinanceHttpRateLimitKeys {
-        let weight = request_weight_spot(method, path, query);
+        let weight = request_weight_spot(method, path, query, self.depth_limit_max);
 
         BinanceHttpRateLimitKeys::new(
             BINANCE_GLOBAL_RATE_KEY,
@@ -1133,10 +1150,13 @@ impl BinanceRawSpotHttpClient {
         &self,
         params: &AggTradesParams,
     ) -> BinanceSpotHttpResult<BinanceAggTrades> {
-        if params.limit.is_some_and(|limit| limit > 1000) {
-            return Err(BinanceSpotHttpError::ValidationError(
-                "aggregate trade limit must not exceed 1000".to_string(),
-            ));
+        if params
+            .limit
+            .is_some_and(|limit| limit > BINANCE_TRADE_LIMIT_MAX)
+        {
+            return Err(BinanceSpotHttpError::ValidationError(format!(
+                "aggregate trade limit must not exceed {BINANCE_TRADE_LIMIT_MAX}"
+            )));
         }
 
         if matches!((params.start_time, params.end_time), (Some(start), Some(end)) if start > end) {
@@ -1160,7 +1180,7 @@ impl BinanceRawSpotHttpClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails or SBE decoding fails.
+    /// Returns an error if the request fails or the response cannot be decoded.
     pub async fn klines(
         &self,
         symbol: &str,
@@ -1169,6 +1189,24 @@ impl BinanceRawSpotHttpClient {
         end_time: Option<i64>,
         limit: Option<u32>,
     ) -> BinanceSpotHttpResult<BinanceKlines> {
+        let (klines, error) = self
+            .klines_with_partial(symbol, interval, start_time, end_time, limit)
+            .await?;
+
+        match error {
+            Some(e) => Err(e),
+            None => Ok(klines),
+        }
+    }
+
+    async fn klines_with_partial(
+        &self,
+        symbol: &str,
+        interval: &str,
+        start_time: Option<i64>,
+        end_time: Option<i64>,
+        limit: Option<u32>,
+    ) -> BinanceSpotHttpResult<(BinanceKlines, Option<BinanceSpotHttpError>)> {
         let params = KlinesParams {
             symbol: symbol.to_string(),
             interval: interval.to_string(),
@@ -1185,7 +1223,8 @@ impl BinanceRawSpotHttpClient {
             spot_klines_from_json(response)
         } else {
             let bytes = self.get("klines", Some(&params)).await?;
-            Ok(parse::decode_klines(&bytes)?)
+            let klines = parse::decode_klines(&bytes)?;
+            Ok((klines, None))
         }
     }
 
@@ -2338,30 +2377,45 @@ fn spot_agg_trades_from_json(
     })
 }
 
-fn spot_klines_from_json(response: Vec<SpotKlineJson>) -> BinanceSpotHttpResult<BinanceKlines> {
-    let price_scale = decimal_common_scale(response.iter().flat_map(|kline| {
-        [
-            kline.1.as_str(),
-            kline.2.as_str(),
-            kline.3.as_str(),
-            kline.4.as_str(),
-            kline.7.as_str(),
-            kline.10.as_str(),
-        ]
-    }))?;
-    let qty_scale = decimal_common_scale(
-        response
-            .iter()
-            .flat_map(|kline| [kline.5.as_str(), kline.9.as_str()]),
-    )?;
-    let klines = response
+fn spot_klines_from_json(
+    response: Vec<SpotKlineJson>,
+) -> BinanceSpotHttpResult<(BinanceKlines, Option<BinanceSpotHttpError>)> {
+    let mut price_scale = 0;
+    let mut qty_scale = 0;
+    let mut valid_rows = 0;
+
+    // Preserve batch scales for the rows before the first invalid decimal
+    let scale_error = response
+        .iter()
+        .try_for_each(|kline| {
+            let prices = decimal_common_scale([
+                kline.1.as_str(),
+                kline.2.as_str(),
+                kline.3.as_str(),
+                kline.4.as_str(),
+                kline.7.as_str(),
+                kline.10.as_str(),
+            ])?;
+            let quantities = decimal_common_scale([kline.5.as_str(), kline.9.as_str()])?;
+            price_scale = price_scale.max(prices);
+            qty_scale = qty_scale.max(quantities);
+            valid_rows += 1;
+            Ok(())
+        })
+        .err();
+
+    let mut klines = Vec::with_capacity(valid_rows);
+
+    let error = response
         .into_iter()
-        .map(|kline| {
+        .take(valid_rows)
+        .try_for_each(|kline| {
             let volume = decimal_i128_bytes(&kline.5, qty_scale)?;
             let quote_volume = decimal_i128_bytes(&kline.7, price_scale)?;
             let taker_buy_base_volume = decimal_i128_bytes(&kline.9, qty_scale)?;
             let taker_buy_quote_volume = decimal_i128_bytes(&kline.10, price_scale)?;
-            Ok(BinanceKline {
+
+            let kline = BinanceKline {
                 open_time: millis_to_micros(kline.0)?,
                 open_price: decimal_mantissa(&kline.1, price_scale)?,
                 high_price: decimal_mantissa(&kline.2, price_scale)?,
@@ -2373,15 +2427,21 @@ fn spot_klines_from_json(response: Vec<SpotKlineJson>) -> BinanceSpotHttpResult<
                 num_trades: kline.8,
                 taker_buy_base_volume,
                 taker_buy_quote_volume,
-            })
-        })
-        .collect::<BinanceSpotHttpResult<Vec<_>>>()?;
+            };
 
-    Ok(BinanceKlines {
+            klines.push(kline);
+            Ok(())
+        })
+        .err()
+        .or(scale_error);
+
+    let klines = BinanceKlines {
         price_exponent: decimal_exponent(price_scale)?,
         qty_exponent: decimal_exponent(qty_scale)?,
         klines,
-    })
+    };
+
+    Ok((klines, error))
 }
 
 fn decimal_i128_bytes(value: &str, scale: u32) -> BinanceSpotHttpResult<[u8; 16]> {
@@ -2899,6 +2959,14 @@ impl BinanceSpotHttpClient {
         self
     }
 
+    pub(crate) fn with_us_depth_limit(mut self, us: bool) -> Self {
+        if us {
+            Arc::make_mut(&mut self.inner).depth_limit_max = BINANCE_US_SPOT_DEPTH_MAX;
+        }
+
+        self
+    }
+
     /// Creates a Spot client for an endpoint that returns JSON REST payloads.
     ///
     /// # Errors
@@ -3137,6 +3205,56 @@ impl BinanceSpotHttpClient {
             .map(|(instruments, _)| instruments)
     }
 
+    pub(crate) async fn fetch_instrument(
+        &self,
+        config: &BinanceInstrumentProviderConfig,
+        us: bool,
+        instrument_id: InstrumentId,
+    ) -> anyhow::Result<InstrumentAny> {
+        let selector = BinanceInstrumentSelector::new(config, BinanceProductType::Spot)?;
+        let ts_init = self.generate_ts_init();
+        let raw_symbol = instrument_id.symbol.as_str();
+
+        let instrument = if us {
+            let info = self.inner.exchange_info_json().await?;
+
+            let symbol = find_instrument_symbol(info.symbols, instrument_id, raw_symbol, |s| {
+                s.symbol.as_str()
+            })?;
+
+            selector.validate_venue_filters(
+                instrument_id,
+                &symbol.symbol,
+                &symbol.base_asset,
+                &symbol.quote_asset,
+                None,
+            )?;
+            parse_spot_instrument_json_with_fees(&symbol, ts_init, ts_init)?
+        } else {
+            let info = self.exchange_info().await?;
+
+            let symbol = find_instrument_symbol(info.symbols, instrument_id, raw_symbol, |s| {
+                s.symbol.as_str()
+            })?;
+
+            selector.validate_venue_filters(
+                instrument_id,
+                &symbol.symbol,
+                &symbol.base_asset,
+                &symbol.quote_asset,
+                None,
+            )?;
+            parse_spot_instrument_sbe_with_fees(&symbol, ts_init, ts_init)?
+        };
+
+        anyhow::ensure!(
+            instrument.id() == instrument_id,
+            "Parsed Binance Spot instrument {} does not match requested ID {instrument_id}",
+            instrument.id()
+        );
+        Ok(instrument)
+    }
+
     async fn load_instruments(
         &self,
         config: &BinanceInstrumentProviderConfig,
@@ -3284,6 +3402,14 @@ impl BinanceSpotHttpClient {
         }
     }
 
+    pub(crate) fn cache_requested_instrument(&self, instrument: &InstrumentAny) {
+        self.cache_instruments_from_request(
+            std::slice::from_ref(instrument),
+            instrument.ts_init(),
+            false,
+        );
+    }
+
     /// Requests recent trades for an instrument.
     ///
     /// # Errors
@@ -3297,7 +3423,6 @@ impl BinanceSpotHttpClient {
     ) -> anyhow::Result<Vec<TradeTick>> {
         let symbol = instrument_id.symbol.inner();
         let instrument = self.instrument_from_cache_by_id(instrument_id)?;
-        let ts_init = self.generate_ts_init();
 
         let trades = self
             .inner
@@ -3305,7 +3430,7 @@ impl BinanceSpotHttpClient {
             .await
             .map_err(|e| anyhow::anyhow!(e))?;
 
-        parse_spot_trades_sbe(&trades, &instrument, ts_init)
+        parse_spot_trades_sbe_with_ts_init(&trades, &instrument, None)
     }
 
     /// Requests bounded aggregate trades for an instrument.
@@ -3348,11 +3473,7 @@ impl BinanceSpotHttpClient {
                 .collect(),
         };
 
-        let mut parsed = parse_spot_trades_sbe(&trades, &instrument, UnixNanos::default())?;
-        for trade in &mut parsed {
-            trade.ts_init = trade.ts_event;
-        }
-        Ok(parsed)
+        parse_spot_trades_sbe_with_ts_init(&trades, &instrument, None)
     }
 
     /// Requests bar (kline/candlestick) data.
@@ -3367,7 +3488,24 @@ impl BinanceSpotHttpClient {
         start: Option<Timestamp>,
         end: Option<Timestamp>,
         limit: Option<u32>,
-    ) -> anyhow::Result<Vec<crate::common::bar::BinanceBar>> {
+    ) -> anyhow::Result<Vec<BinanceBar>> {
+        self.request_bar_batch(bar_type, start, end, limit)
+            .await?
+            .project(
+                datetime_to_unix_nanos(start),
+                datetime_to_unix_nanos(end),
+                |bar, _| bar,
+            )
+            .into_result()
+    }
+
+    pub(crate) async fn request_bar_batch(
+        &self,
+        bar_type: BarType,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        limit: Option<u32>,
+    ) -> anyhow::Result<BinanceBarBatch<BinanceBar>> {
         anyhow::ensure!(
             bar_type.aggregation_source() == AggregationSource::External,
             "Only EXTERNAL aggregation is supported"
@@ -3397,9 +3535,9 @@ impl BinanceSpotHttpClient {
         let instrument_id = bar_type.instrument_id();
         let symbol = instrument_id.symbol;
         let instrument = self.instrument_from_cache_by_id(instrument_id)?;
-        let klines = self
+        let (klines, conversion_error) = self
             .inner
-            .klines(
+            .klines_with_partial(
                 symbol.as_str(),
                 &interval,
                 start.map(|dt| dt.as_millisecond()),
@@ -3409,14 +3547,27 @@ impl BinanceSpotHttpClient {
             .await
             .map_err(|e| anyhow::anyhow!(e))?;
 
-        let mut bars =
-            parse_klines_to_binance_bars(&klines, bar_type, &instrument, UnixNanos::default())?;
+        let mut bars = Vec::with_capacity(klines.klines.len());
+        let error = parse_klines_into_binance_bars(
+            &klines,
+            bar_type,
+            &instrument,
+            UnixNanos::default(),
+            &mut bars,
+        )
+        .err()
+        .or_else(|| conversion_error.map(anyhow::Error::new));
+
+        let close_tick = if self.inner.json_responses {
+            DurationNanos::from_millis(1)
+        } else {
+            DurationNanos::from_micros(1)
+        };
+
         let now = self.clock.get_time_ns();
-        bars.retain(|bar| bar.ts_event < now);
-        for bar in &mut bars {
-            bar.ts_init = bar.ts_event;
-        }
-        Ok(bars)
+        bars.retain_mut(|bar| bar.set_close_boundary(close_tick, now));
+
+        Ok(BinanceBarBatch { bars, error })
     }
 
     /// Requests core bars for an instrument.
@@ -3431,15 +3582,20 @@ impl BinanceSpotHttpClient {
         end: Option<Timestamp>,
         limit: Option<u32>,
     ) -> anyhow::Result<Vec<Bar>> {
-        Ok(self
-            .request_binance_bars(bar_type, start, end, limit)
+        self.request_bar_batch(bar_type, start, end, limit)
             .await?
-            .into_iter()
-            .map(|bar| bar.bar())
-            .collect())
+            .project(
+                datetime_to_unix_nanos(start),
+                datetime_to_unix_nanos(end),
+                |_, bar| bar,
+            )
+            .into_result()
     }
 
     /// Requests an explicit L2 order-book snapshot.
+    ///
+    /// An omitted depth uses the venue default of 100 levels per side. The valid depth range
+    /// is `[1, 7500]`, or `[1, 5000]` with the Binance US REST base URL.
     ///
     /// # Errors
     ///
@@ -3450,8 +3606,21 @@ impl BinanceSpotHttpClient {
         instrument_id: InstrumentId,
         depth: Option<u32>,
     ) -> anyhow::Result<OrderBook> {
+        let depth = self.validate_book_snapshot_depth(depth.map(u64::from))?;
         self.request_book_snapshot_with_permit(instrument_id, depth, None)
             .await
+    }
+
+    pub(crate) fn validate_book_snapshot_depth(
+        &self,
+        depth: Option<u64>,
+    ) -> anyhow::Result<Option<u32>> {
+        let limit = self.inner.depth_limit_max;
+        anyhow::ensure!(
+            depth.is_none_or(|value| (1..=u64::from(limit)).contains(&value)),
+            "Binance Spot order-book depth must be between 1 and {limit}"
+        );
+        Ok(depth.map(|value| value as u32))
     }
 
     pub(crate) async fn request_book_snapshot_with_permit(
@@ -3460,10 +3629,8 @@ impl BinanceSpotHttpClient {
         depth: Option<u32>,
         permit: Option<SnapshotPermit>,
     ) -> anyhow::Result<OrderBook> {
-        if depth.is_some_and(|value| value == 0 || value > 5000) {
-            anyhow::bail!("Binance Spot order-book depth must be between 1 and 5000");
-        }
         let instrument = self.instrument_from_cache_by_id(instrument_id)?;
+
         let params = DepthParams {
             symbol: instrument_id.symbol.to_string(),
             limit: depth,
@@ -4027,7 +4194,9 @@ impl BinanceSpotHttpClient {
         let qty_str = quantity.to_string();
         let price_str = price.map(|p| p.to_string());
         let stop_price_str = trigger_price.map(|p| p.to_string());
-        let iceberg_qty_str = display_qty.map(|q| q.to_string());
+        let iceberg_qty_str = display_qty
+            .filter(|qty| *qty < quantity)
+            .map(|qty| qty.to_string());
         let client_id_str = encode_broker_id(&client_order_id, BINANCE_NAUTILUS_SPOT_BROKER_ID);
 
         if quote_quantity && binance_order_type != BinanceSpotOrderType::Market {
@@ -4978,6 +5147,47 @@ mod tests {
     }
 
     #[rstest]
+    #[case::zero(None, 0, 7500, 5)]
+    #[case::over_global_max(None, 7501, 7500, 500)]
+    #[case::over_us_max(Some(BINANCE_US_SPOT_HTTP_URL), 5001, 5000, 250)]
+    #[case::us_default_port(Some("https://api.binance.us:443"), 5001, 5000, 250)]
+    #[case::us_lookalike_host(Some("https://api.binance.us.example.org"), 7501, 7500, 500)]
+    #[tokio::test]
+    async fn test_request_book_snapshot_rejects_invalid_depth(
+        #[case] base_url: Option<&str>,
+        #[case] depth: u32,
+        #[case] max: u32,
+        #[case] weight: usize,
+    ) {
+        let client = BinanceSpotHttpClient::new(
+            BinanceEnvironment::Live,
+            nautilus_core::time::get_atomic_clock_realtime(),
+            None,
+            None,
+            base_url.map(str::to_owned),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let result = client
+            .request_book_snapshot(InstrumentId::from("BTCUSDT.BINANCE"), Some(depth))
+            .await;
+        let admission = client.inner.rate_limit_keys(
+            &Method::GET,
+            "depth",
+            &format!("symbol=BTCUSDT&limit={depth}"),
+            false,
+        );
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!("Binance Spot order-book depth must be between 1 and {max}")
+        );
+        assert_eq!(admission.pacing.len(), weight);
+    }
+
+    #[rstest]
     fn test_parse_book_snapshot_response_rejects_negative_update_id() {
         let instrument = InstrumentAny::CurrencyPair(currency_pair_btcusdt());
         let snapshot = BinanceDepth {
@@ -5210,9 +5420,10 @@ mod tests {
         ]]))
         .unwrap();
 
-        let parsed = spot_klines_from_json(response).unwrap();
+        let (parsed, error) = spot_klines_from_json(response).unwrap();
         let kline = &parsed.klines[0];
 
+        assert!(error.is_none());
         assert_eq!(parsed.price_exponent, -3);
         assert_eq!(parsed.qty_exponent, -3);
         assert_eq!(parsed.klines.len(), 1);

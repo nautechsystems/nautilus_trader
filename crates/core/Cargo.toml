@@ -70,7 +70,7 @@ rust_decimal_macros = { workspace = true }
 [build-dependencies]
 toml = { workspace = true, optional = true }
 
-[target.'cfg(madsim)'.dependencies]
+[target."cfg(madsim)".dependencies]
 madsim = { workspace = true, optional = true }
 
 [[bench]]

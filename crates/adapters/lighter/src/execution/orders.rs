@@ -335,7 +335,12 @@ impl LighterExecutionClient {
         })
     }
 
-    pub(super) fn dispatch_signed_cancel_order(&self, cmd: &CancelOrder, credential: &Credential) {
+    pub(super) fn dispatch_signed_cancel_order(
+        &self,
+        cmd: &CancelOrder,
+        plan: anyhow::Result<CancelOrderPlan>,
+        credential: &Credential,
+    ) {
         let context = match self.fanout_dispatch_context(credential) {
             Ok(context) => context,
             Err(e) => {
@@ -347,10 +352,7 @@ impl LighterExecutionClient {
 
         let emit_cancel_rejected = self.can_emit_order_cancel_rejected(&cmd.client_order_id);
 
-        let prepared = match self
-            .prepare_cancel_order_plan(cmd)
-            .and_then(|plan| context.sign_cancel_order(&plan))
-        {
+        let prepared = match plan.and_then(|plan| context.sign_cancel_order(&plan)) {
             Ok(prepared) => prepared,
             Err(e) => {
                 let reason = format!("Lighter cancel_order failed: {e:#}");
@@ -531,35 +533,18 @@ impl LighterExecutionClient {
 
         let cache = self.core.cache();
         let order = cache.try_order(&cmd.client_order_id)?;
-
-        // Lighter cancel_order targets a single order by venue order_id.
-        let voi = cmd
+        let venue_order_id = cmd
             .venue_order_id
-            .or_else(|| self.order_venue_id_for_command(&order))
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "cannot cancel Lighter order {}: venue order_id not yet known \
-                     (await OrderAccepted before issuing cancel)",
-                    cmd.client_order_id,
-                )
-            })?;
+            .or_else(|| self.order_venue_id_for_command(&order));
 
-        let venue_index: i64 = voi
-            .as_str()
-            .parse()
-            .with_context(|| format!("Lighter venue_order_id `{voi}` is not an integer index"))?;
-
-        {
-            let _events = self.dispatch.order_events.lock();
-            self.bind_cached_order_venue_id(&order, voi);
-        }
+        let venue_index = self.resolve_cancel_index(&order, venue_order_id)?;
 
         Ok(CancelOrderPlan {
             command_id: Some(cmd.command_id),
             client_order_id: cmd.client_order_id,
             strategy_id: cmd.strategy_id,
             instrument_id: cmd.instrument_id,
-            venue_order_id: Some(voi),
+            venue_order_id,
             market_index,
             venue_index,
         })
@@ -1058,6 +1043,51 @@ impl LighterExecutionClient {
         Some(confirmed.unwrap_or(mapped))
     }
 
+    fn resolve_cancel_index(
+        &self,
+        order: &OrderAny,
+        venue_order_id: Option<VenueOrderId>,
+    ) -> anyhow::Result<i64> {
+        if let Some(venue_order_id) = venue_order_id {
+            let index = venue_order_id.as_str().parse().with_context(|| {
+                format!("Lighter venue_order_id `{venue_order_id}` is not an integer index")
+            })?;
+
+            let _events = self.dispatch.order_events.lock();
+            self.bind_cached_order_venue_id(order, venue_order_id);
+            return Ok(index);
+        }
+
+        let client_order_id = order.client_order_id();
+        let oco_peer_ids = order
+            .linked_order_ids()
+            .filter(|_| order.contingency_type() == Some(ContingencyType::Oco))
+            .unwrap_or_default();
+
+        // Lighter accepts the registered client index before the venue ID arrives,
+        // but an unsent group cannot cancel its OCO peer with this leg.
+        let identity = self
+            .dispatch
+            .order_identities
+            .get(&client_order_id)
+            .map(|entry| entry.value().clone());
+
+        identity
+            .filter(|identity| {
+                oco_peer_ids.iter().all(|peer_id| {
+                    self.dispatch
+                        .order_identity(peer_id)
+                        .is_some_and(|peer| peer.shares_submission(identity))
+                })
+            })
+            .map(|identity| identity.client_order_index)
+            .with_context(|| {
+                format!(
+                    "cannot cancel Lighter order {client_order_id}: no venue order ID or usable client order index",
+                )
+            })
+    }
+
     fn bind_cached_order_venue_id(&self, order: &OrderAny, venue_order_id: VenueOrderId) {
         let cloid = order.client_order_id();
 
@@ -1117,11 +1147,17 @@ impl LighterExecutionClient {
         }
 
         let peer = cache.order(peer_id)?;
+
+        // An unapplied `OrderSubmitted` leaves the peer without an account
+        let peer_account_differs = peer
+            .account_id()
+            .is_some_and(|account_id| account_id != self.core.account_id);
+
         if peer.is_closed()
             || self.cancel_terminal_pending(peer_id)
             || peer.instrument_id() != order.instrument_id()
             || peer.strategy_id() != order.strategy_id()
-            || peer.account_id() != order.account_id()
+            || peer_account_differs
             || validate_oco_links(&order, &peer, order.parent_order_id()).is_err()
         {
             return None;
@@ -1134,7 +1170,8 @@ impl LighterExecutionClient {
                 .lookup_venue_order_id(&order.client_order_id())
         });
 
-        if original.venue_order_id != expected_venue {
+        // Acceptance can bind the venue ID after the plan targets the client index
+        if original.venue_order_id.is_some() && original.venue_order_id != expected_venue {
             return None;
         }
 
@@ -1146,24 +1183,7 @@ impl LighterExecutionClient {
 
         let market_index = self.registry.market_index(&peer.instrument_id())?;
 
-        // Lighter accepts the registered client index before the peer's venue ID arrives.
-        let venue_index = match venue_order_id {
-            Some(venue) => {
-                let index = venue.as_str().parse().ok()?;
-                let _events = self.dispatch.order_events.lock();
-                self.bind_cached_order_venue_id(&peer, venue);
-                index
-            }
-            None => {
-                let identity = self.dispatch.order_identity(peer_id)?;
-                let original = self.dispatch.order_identity(&order.client_order_id())?;
-                if !identity.shares_submission(&original) {
-                    return None;
-                }
-
-                identity.client_order_index
-            }
-        };
+        let venue_index = self.resolve_cancel_index(&peer, venue_order_id).ok()?;
 
         Some(vec![
             original,
@@ -1680,6 +1700,7 @@ mod tests {
                 spawn_next_nonce_server, strategy_id, submit_order_list_command, test_config,
                 test_config_with_use_gtd, test_limit_order, test_limit_order_with,
                 test_native_group, test_order_factory, trader_id, wait_for_spawned_tasks,
+                wait_for_unacknowledged_sends,
             },
             transactions::{BATCH_ACK_TIMEOUT, BatchOrderPlan, NONCE_CONNECTION_EPOCH_UNAVAILABLE},
         },
@@ -1964,11 +1985,10 @@ mod tests {
             recv_order_event(&mut rx).await,
             OrderEventAny::Submitted(_)
         ));
+        wait_for_unacknowledged_sends(&client, 1).await;
         assert!(
-            tokio::time::timeout(Duration::from_millis(50), rx.recv())
-                .await
-                .is_err(),
-            "unknown outcome must not emit OrderRejected",
+            rx.try_recv().is_err(),
+            "unknown outcome must not emit OrderRejected"
         );
         assert!(client.dispatch.cloid_map.contains_key(&client_order_index));
         assert_eq!(client.dispatch.pending_sendtx_len(), 1);
@@ -2219,7 +2239,7 @@ mod tests {
             .store(0, Ordering::Release);
         wait_until_async(
             || async { client.dispatch.pending_sendtx_len() == 2 },
-            Duration::from_secs(2),
+            Duration::from_secs(15),
         )
         .await;
 
@@ -2383,24 +2403,15 @@ mod tests {
         let instrument_id = register_test_instrument(&client, &cache);
         let mut factory = test_order_factory();
         let valid = test_limit_order(&mut factory, instrument_id, "O-LIST-VALID");
-        let unsupported = factory.limit(
-            instrument_id,
-            OrderSide::Buy,
-            Quantity::from("0.1000"),
-            Price::from("2361.31"),
-            Some(TimeInForce::Gtc),
-            None,
-            Some(false),
-            Some(false),
-            None,
-            Some(Quantity::from("0.0500")),
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(ClientOrderId::from("O-LIST-ICEBERG")),
-        );
+        let unsupported = factory
+            .limit()
+            .instrument_id(instrument_id)
+            .order_side(OrderSide::Buy)
+            .quantity(Quantity::from("0.1000"))
+            .price(Price::from("2361.31"))
+            .display_qty(Quantity::from("0.0500"))
+            .client_order_id(ClientOrderId::from("O-LIST-ICEBERG"))
+            .call();
         let unsupported_index = client
             .dispatch
             .derive_client_order_index(&unsupported.client_order_id());
@@ -2774,6 +2785,129 @@ mod tests {
             "Lighter groups require unique client order IDs"
         );
         assert_eq!(client.dispatch.cloid_map.len(), 0);
+    }
+
+    #[rstest]
+    #[case::sent(true, 3)]
+    #[case::sent_peer_submission_unapplied(true, 2)]
+    #[case::unsent(false, 3)]
+    #[tokio::test]
+    async fn native_oco_cancel_before_acceptance_requires_sent_group(
+        #[case] sent: bool,
+        #[case] submissions_applied: usize,
+    ) {
+        let (client, cache, _rx) = create_execution_client();
+        let instrument = register_test_instrument(&client, &cache);
+        let orders = test_native_group(
+            instrument,
+            LighterGroupingType::OneTriggersOneCancelsTheOther,
+        );
+        let group = client.prepare_create_group_plan(&orders, None).unwrap();
+        let context = client
+            .fanout_dispatch_context(client.credential.as_ref().unwrap())
+            .unwrap();
+        let signed = context.sign_create_group(&group).unwrap();
+        if sent {
+            client.dispatch.enqueue_pending_sendtx(signed.pending);
+        }
+
+        for order in &orders {
+            cache_order(&cache, order.clone());
+        }
+
+        for order in &orders[..submissions_applied] {
+            cache
+                .borrow_mut()
+                .update_order(&TestOrderEventStubs::submitted(order, account_id()))
+                .unwrap();
+        }
+
+        let [entry_command, command] = [&orders[0], &orders[1]].map(|order| {
+            CancelOrder::new(
+                trader_id(),
+                Some(client_id()),
+                strategy_id(),
+                instrument,
+                order.client_order_id(),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            )
+        });
+
+        let entry_plan = client.prepare_cancel_order_plan(&entry_command).unwrap();
+        let entry_index = client
+            .dispatch
+            .client_order_index(&orders[0].client_order_id());
+        assert_eq!(Some(entry_plan.venue_index), entry_index);
+
+        if !sent {
+            let error = client.prepare_cancel_order_plan(&command).err().unwrap();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "cannot cancel Lighter order {}: no venue order ID or usable client order index",
+                    command.client_order_id,
+                ),
+            );
+            assert!(client.prepare_oco_cancel_plans(&command).is_none());
+            return;
+        }
+
+        let plans = client.prepare_oco_cancel_plans(&command).unwrap();
+        let targets: Vec<_> = plans
+            .iter()
+            .map(|plan| (plan.client_order_id, plan.venue_order_id, plan.venue_index))
+            .collect();
+
+        let expected: Vec<_> = orders[1..]
+            .iter()
+            .map(|order| {
+                let client_order_id = order.client_order_id();
+                let index = client.dispatch.client_order_index(&client_order_id);
+                (client_order_id, None, index.unwrap())
+            })
+            .collect();
+
+        assert_eq!(targets, expected);
+    }
+
+    #[tokio::test]
+    async fn cancel_before_acceptance_ignores_retired_client_order_index() {
+        let (client, cache, _rx) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        let mut factory = test_order_factory();
+        let order = test_limit_order(&mut factory, instrument_id, "O-CANCEL-RETIRED");
+        let client_order_id = order.client_order_id();
+        let index = client.dispatch.register_create_identity(&order).unwrap();
+        cache_order(&cache, order);
+
+        let command = CancelOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            instrument_id,
+            client_order_id,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        let active = client.prepare_cancel_order_plan(&command).unwrap();
+        client.dispatch.retire_order_identity(&client_order_id);
+        let error = client.prepare_cancel_order_plan(&command).err().unwrap();
+
+        assert_eq!(active.venue_index, index);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "cannot cancel Lighter order {client_order_id}: no venue order ID or usable client order index",
+            ),
+        );
     }
 
     #[rstest]
@@ -3211,11 +3345,10 @@ mod tests {
             ))
             .unwrap();
 
+        wait_for_unacknowledged_sends(&client, 1).await;
         assert!(
-            tokio::time::timeout(Duration::from_millis(50), rx.recv())
-                .await
-                .is_err(),
-            "unknown outcome must not emit OrderCancelRejected",
+            rx.try_recv().is_err(),
+            "unknown outcome must not emit OrderCancelRejected"
         );
         assert_eq!(client.dispatch.pending_sendtx_len(), 1);
         assert_eq!(
@@ -3232,7 +3365,11 @@ mod tests {
     }
 
     #[rstest]
-    #[case::missing_venue_id(true, None, "venue order_id not yet known")]
+    #[case::missing_order_indexes(
+        true,
+        None,
+        "cannot cancel Lighter order O-CANCEL-NO-VOI: no venue order ID or usable client order index"
+    )]
     #[case::uncached_order(false, Some("123"), "order not found in cache")]
     #[tokio::test]
     async fn cancel_order_prepare_failure_emits_cancel_denied(
@@ -3501,14 +3638,24 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::accepted(false)]
+    #[case::pending_cancel(true)]
     #[tokio::test]
-    async fn cancel_all_orders_prepare_failure_denies_open_order() {
+    async fn cancel_all_orders_prepare_failure_denies_open_order(#[case] pending_cancel: bool) {
         let (client, cache, mut rx) = create_execution_client();
         let instrument_id = register_test_instrument(&client, &cache);
         let mut factory = test_order_factory();
         let order = test_limit_order(&mut factory, instrument_id, "O-CANCEL-ALL-NO-VOI");
         let client_order_id = order.client_order_id();
-        cache_accepted_order(&cache, order, VenueOrderId::from("123"), Some(client_id()));
+        let venue_order_id = VenueOrderId::from("123");
+        if pending_cancel {
+            cache_pending_cancel_order(&cache, order, venue_order_id, None);
+        } else {
+            cache_accepted_order(&cache, order, venue_order_id, Some(client_id()));
+        }
+
+        let status = cache.borrow().order(&client_order_id).unwrap().status();
 
         let command = CancelAllOrders::new(
             trader_id(),
@@ -3532,7 +3679,7 @@ mod tests {
         assert_eq!(denied.instrument_id, instrument_id);
         assert_eq!(
             cache.borrow().order(&client_order_id).unwrap().status(),
-            OrderStatus::Accepted
+            status
         );
 
         assert_nonce_reusable(&client.dispatch);
@@ -3907,11 +4054,8 @@ mod tests {
         client.batch_cancel_orders(command).unwrap();
 
         if ambiguous {
-            assert!(
-                tokio::time::timeout(Duration::from_millis(100), rx.recv())
-                    .await
-                    .is_err()
-            );
+            wait_for_unacknowledged_sends(&client, 2).await;
+            assert!(rx.try_recv().is_err());
             let pending = client.dispatch.pending_sendtx.lock().clone();
             assert_eq!(pending.len(), 2);
             assert_eq!(pending[0].batch_id, pending[1].batch_id);
@@ -4286,16 +4430,8 @@ mod tests {
             .unwrap();
 
         if ambiguous {
-            wait_until_async(
-                || async { client.dispatch.pending_sendtx_len() == 2 },
-                Duration::from_secs(2),
-            )
-            .await;
-            assert!(
-                tokio::time::timeout(Duration::from_millis(100), rx.recv())
-                    .await
-                    .is_err()
-            );
+            wait_for_unacknowledged_sends(&client, 2).await;
+            assert!(rx.try_recv().is_err());
             let pending = client.dispatch.pending_sendtx.lock().clone();
             assert_eq!(pending.len(), 2);
             assert_eq!(pending[0].batch_id, pending[1].batch_id);
@@ -4407,7 +4543,7 @@ mod tests {
         assert!(event.reason.contains("invalid"));
         wait_until_async(
             || async { client.dispatch.pending_sendtx_len() == 1 },
-            Duration::from_secs(2),
+            Duration::from_secs(15),
         )
         .await;
         let pending = client.dispatch.pending_sendtx.lock().clone();
@@ -4765,11 +4901,10 @@ mod tests {
             ))
             .unwrap();
 
+        wait_for_unacknowledged_sends(&client, 1).await;
         assert!(
-            tokio::time::timeout(Duration::from_millis(50), rx.recv())
-                .await
-                .is_err(),
-            "unknown outcome must not emit OrderModifyRejected",
+            rx.try_recv().is_err(),
+            "unknown outcome must not emit OrderModifyRejected"
         );
         assert_eq!(client.dispatch.pending_sendtx_len(), 1);
         assert_eq!(
@@ -4863,24 +4998,14 @@ mod tests {
         let (client, cache, mut rx) = create_execution_client();
         let instrument_id = register_test_instrument(&client, &cache);
         let mut factory = test_order_factory();
-        let order = factory.stop_market(
-            instrument_id,
-            OrderSide::Sell,
-            Quantity::from("0.1000"),
-            Price::from("2300.00"), // trigger
-            None,
-            Some(TimeInForce::Gtc),
-            None,
-            Some(false),
-            Some(false),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(ClientOrderId::from("O-MODIFY-STOP-MARKET")),
-        );
+        let order = factory
+            .stop_market()
+            .instrument_id(instrument_id)
+            .order_side(OrderSide::Sell)
+            .quantity(Quantity::from("0.1000"))
+            .trigger_price(Price::from("2300.00"))
+            .client_order_id(ClientOrderId::from("O-MODIFY-STOP-MARKET"))
+            .call();
         let client_order_id = order.client_order_id();
         let venue_order_id = VenueOrderId::from("123");
         cache_order(&cache, order);
@@ -4949,24 +5074,14 @@ mod tests {
         let instrument_id = register_test_instrument(&client, &cache);
         let mut factory = test_order_factory();
         let order = if stop_market {
-            factory.stop_market(
-                instrument_id,
-                OrderSide::Sell,
-                Quantity::from("0.1000"),
-                Price::from("2300.00"),
-                None,
-                Some(TimeInForce::Gtc),
-                None,
-                Some(false),
-                Some(false),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(ClientOrderId::from("O-MODIFY-INVALID")),
-            )
+            factory
+                .stop_market()
+                .instrument_id(instrument_id)
+                .order_side(OrderSide::Sell)
+                .quantity(Quantity::from("0.1000"))
+                .trigger_price(Price::from("2300.00"))
+                .client_order_id(ClientOrderId::from("O-MODIFY-INVALID"))
+                .call()
         } else {
             test_limit_order(&mut factory, instrument_id, "O-MODIFY-INVALID")
         };
@@ -5064,18 +5179,14 @@ mod tests {
         client_order_id: &str,
         side: OrderSide,
     ) -> OrderAny {
-        factory.market(
-            instrument_id,
-            side,
-            Quantity::from("0.1000"),
-            Some(TimeInForce::Ioc),
-            Some(false),
-            Some(false),
-            None,
-            None,
-            None,
-            Some(ClientOrderId::from(client_order_id)),
-        )
+        factory
+            .market()
+            .instrument_id(instrument_id)
+            .order_side(side)
+            .quantity(Quantity::from("0.1000"))
+            .time_in_force(TimeInForce::Ioc)
+            .client_order_id(ClientOrderId::from(client_order_id))
+            .call()
     }
 
     fn add_test_quote(
@@ -5143,43 +5254,23 @@ mod tests {
         let instrument_id = register_test_instrument(&client, &cache);
         let mut factory = test_order_factory();
         let order = if stop_market {
-            factory.stop_market(
-                instrument_id,
-                OrderSide::Buy,
-                Quantity::from(quantity),
-                Price::from(price),
-                None,
-                Some(TimeInForce::Gtc),
-                None,
-                Some(false),
-                Some(false),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(ClientOrderId::from("O-SUBMIT-INVALID")),
-            )
+            factory
+                .stop_market()
+                .instrument_id(instrument_id)
+                .order_side(OrderSide::Buy)
+                .quantity(Quantity::from(quantity))
+                .trigger_price(Price::from(price))
+                .client_order_id(ClientOrderId::from("O-SUBMIT-INVALID"))
+                .call()
         } else {
-            factory.limit(
-                instrument_id,
-                OrderSide::Buy,
-                Quantity::from(quantity),
-                Price::from(price),
-                Some(TimeInForce::Gtc),
-                None,
-                Some(false),
-                Some(false),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(ClientOrderId::from("O-SUBMIT-INVALID")),
-            )
+            factory
+                .limit()
+                .instrument_id(instrument_id)
+                .order_side(OrderSide::Buy)
+                .quantity(Quantity::from(quantity))
+                .price(Price::from(price))
+                .client_order_id(ClientOrderId::from("O-SUBMIT-INVALID"))
+                .call()
         };
 
         cache_order(&cache, order.clone());

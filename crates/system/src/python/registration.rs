@@ -37,7 +37,9 @@ use nautilus_model::{
 use nautilus_trading::{
     ImportableControllerConfig, ImportableStrategyConfig,
     python::{
-        algorithm::{PyExecutionAlgorithm, PyExecutionAlgorithmInner},
+        algorithm::{
+            PyExecutionAlgorithm, PyExecutionAlgorithmInner, PySplitAlgorithm, PyTwapAlgorithm,
+        },
         strategy::{PyStrategy, PyStrategyInner},
     },
 };
@@ -457,6 +459,32 @@ impl Trader {
         );
 
         Ok(())
+    }
+
+    /// Adds a SPLIT or TWAP execution algorithm which Python constructed.
+    ///
+    /// Returns `false` without registering anything when `exec_algorithm` is neither.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the instance is already registered or [`Self::add_exec_algorithm`]
+    /// rejects the algorithm.
+    pub fn add_native_exec_algorithm_instance(
+        &mut self,
+        exec_algorithm: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        if let Ok(split) = exec_algorithm.cast::<PySplitAlgorithm>() {
+            split
+                .try_borrow_mut()?
+                .register(|algorithm| self.add_exec_algorithm(algorithm))?;
+        } else if let Ok(twap) = exec_algorithm.cast::<PyTwapAlgorithm>() {
+            twap.try_borrow_mut()?
+                .register(|algorithm| self.add_exec_algorithm(algorithm))?;
+        } else {
+            return Ok(false);
+        }
+
+        Ok(true)
     }
 
     /// Gives `actor` its component clock and registers it in the global component, actor, and

@@ -24,7 +24,7 @@ use std::{
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
-use nautilus_common::messages::execution::QueryOrder;
+use nautilus_common::{live::dst::time, messages::execution::QueryOrder};
 use nautilus_core::{
     UnixNanos,
     time::{AtomicTime, get_atomic_clock_realtime},
@@ -329,8 +329,9 @@ pub(super) async fn run_order_probe(
     let lookup_delay =
         ACKED_ORDER_LOOKUP_DELAY.saturating_add(Duration::from_millis(initial_delay_ms));
     tokio::select! {
+        biased;
         () = context.cancellation_token.cancelled() => return,
-        () = tokio::time::sleep(lookup_delay) => {}
+        () = time::sleep(lookup_delay) => {}
     }
 
     if let Some(pending) = action {
@@ -592,6 +593,7 @@ async fn probe_acked_action(
     context: &AckedOrderProbeContext,
 ) -> anyhow::Result<()> {
     let (client_order_id, _) = acked_action_identity(pending)?;
+
     for attempt in 1..=ACKED_ORDER_PROBE_ATTEMPTS {
         if await_acked_delayed_execution(&pending.tx_hash, context).await {
             return Ok(());
@@ -608,8 +610,9 @@ async fn probe_acked_action(
 
         if attempt < ACKED_ORDER_PROBE_ATTEMPTS {
             tokio::select! {
+                biased;
                 () = context.cancellation_token.cancelled() => return Ok(()),
-                () = tokio::time::sleep(ACKED_ORDER_LOOKUP_DELAY) => {}
+                () = time::sleep(ACKED_ORDER_LOOKUP_DELAY) => {}
             }
         }
     }
@@ -660,8 +663,9 @@ async fn await_acked_delayed_execution(tx_hash: &str, context: &AckedOrderProbeC
         }
 
         let cancelled = tokio::select! {
+            biased;
             () = context.cancellation_token.cancelled() => true,
-            () = tokio::time::sleep(Duration::from_millis(extra_ms)) => false,
+            () = time::sleep(Duration::from_millis(extra_ms)) => false,
         };
 
         if cancelled {
@@ -711,7 +715,7 @@ pub(super) async fn recover_terminal_modify(
             .dispatch
             .clear_terminal_modify_recovery_request(&cloid, pending);
 
-        let resolved = match tokio::time::timeout(
+        let resolved = match time::timeout(
             TERMINAL_RECOVERY_TIMEOUT,
             probe_acked_action_once(pending, context),
         )
@@ -734,6 +738,7 @@ pub(super) async fn recover_terminal_modify(
             || buffered
                 .as_ref()
                 .is_some_and(|order| confirm_executed_modify(order, context));
+
         if !resolved && release_terminal_modify(order, cloid, pending, context)?.is_continue() {
             recover_terminal_trades(order.market_index, order.order_index, cloid, context).await?;
         }
@@ -1207,6 +1212,7 @@ pub(super) fn confirm_modify_order(
 
     let owned_version =
         confirm_modify_version(order, context, &identity, venue_order_id, requested_version)?;
+
     if identity.child_fill_baseline().is_some() {
         let expected_venue_order_id = venue_order_id.filter(|_| {
             identity.venue_order_id().is_some()
@@ -1464,7 +1470,7 @@ pub(super) fn flush_modify_events(
             let terminal = terminals.entry(cloid).or_insert(PendingTerminal {
                 order,
                 event: None,
-                retry_at: tokio::time::Instant::now(),
+                retry_at: time::Instant::now(),
                 attempts: 0,
             });
 
@@ -1631,8 +1637,9 @@ async fn probe_acked_create(
 
         if attempt < ACKED_ORDER_PROBE_ATTEMPTS {
             tokio::select! {
+                biased;
                 () = context.cancellation_token.cancelled() => return Ok(()),
-                () = tokio::time::sleep(ACKED_ORDER_LOOKUP_DELAY) => {}
+                () = time::sleep(ACKED_ORDER_LOOKUP_DELAY) => {}
             }
         }
     }
@@ -2452,7 +2459,7 @@ pub(super) async fn query_unanswered_create(
 
     let filled = order.status == LighterOrderStatus::Filled;
     let trades = if filled {
-        let trades = tokio::time::timeout(
+        let trades = time::timeout(
             TERMINAL_RECOVERY_TIMEOUT,
             collect_order_trades(order.market_index, order.order_index, context),
         )
@@ -2673,6 +2680,7 @@ mod tests {
     ) {
         let (client, cache, mut rx) = create_execution_client();
         let instrument_id = register_test_instrument(&client, &cache);
+
         for i in 0..3 {
             let NonceAllocation { nonce, id } = client
                 .dispatch
@@ -3203,6 +3211,7 @@ mod tests {
         );
         raw.status = LighterOrderStatus::Canceled;
         raw.filled_base_amount = trade.size;
+
         if confirmed {
             raw.initial_base_amount = Decimal::from_str("0.0100").unwrap();
             raw.price = Decimal::from_str("2400.00").unwrap();
@@ -4273,6 +4282,7 @@ mod tests {
         let order_b = test_limit_order(&mut factory, instrument_id, "ACK-B");
         enqueue_create(&client, &order_a, 10);
         enqueue_create(&client, &order_b, 11);
+
         if nonce_released {
             client
                 .dispatch
@@ -5222,6 +5232,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let mut context = acked_probe_context(&client);
         context.http_client = LighterHttpClient::new(
@@ -5481,6 +5492,7 @@ mod tests {
         .unwrap();
         client.http_client =
             LighterHttpClient::from_raw_with_registry(raw, Arc::clone(&client.registry));
+
         let initial_epoch = if reconnect {
             client.connect().await.unwrap();
             let epoch = client.ws_client.connection_epoch();
@@ -5746,6 +5758,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });

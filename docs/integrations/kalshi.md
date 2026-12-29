@@ -52,11 +52,20 @@ The adapter is implemented in Rust and exposed to Python through PyO3. It provid
   counts.
 - **WebSocket dispose**: `dispose` clears intent and reference counts and permanently rejects new
   connections and subscriptions.
-- **Disconnected recovery**: Automatic reconnects are disabled. After an unexpected disconnect,
-  call `stop()` and then `connect()` on the same Kalshi client. The new connection signs fresh
-  headers and replays retained intent. Terminal channel errors 9, 10, and 25 require this recovery.
-- **Command rejections**: Market-limit and rate-limit errors 26 and 27 emit errors and retain
-  pending intent for a later connection instead of triggering that replay.
+- **Disconnected recovery**: Managed data and private execution sessions replace lost transports
+  automatically and restore retained subscription intent. Terminal channel errors 9, 10, and 25
+  can also trigger replacement. The WebSocket session becomes active after the venue acknowledges
+  all retained subscriptions. Execution readiness also requires the existing account and order
+  recovery to complete.
+- **Command rejections** with code 18 (command timeout) or 27 (too many requests) trigger another
+  connection attempt when a managed session automatically replays a `subscribe` for a topic you
+  still want. The client reports the error and replays the latest subscriptions on the replacement
+  connection. The first retry can be immediate. Repeated short-lived connections use exponential
+  backoff capped at 5 seconds. On initial connection, explicit restart, or a new subscription,
+  these errors leave the topic pending until its filters change or the connection is replaced.
+  Code 26 (subscription market limit) leaves the topic pending even during automatic replay. This
+  retry rule excludes updates and unsubscriptions. Data client [order books](#order-books) are an
+  exception: their recovery replaces the connection after any of these rejections.
 
 Python live nodes use the configuration and factory classes from `nautilus_trader.adapters.kalshi`.
 The lower-level clients and provider are Rust components.
@@ -280,8 +289,9 @@ Production and demo use separate credentials:
 - **Key formats**: Private keys are PEM-encoded text, not file paths. The adapter accepts RSA
   PKCS#1, RSA PKCS#8, and Ed25519 PKCS#8 keys. Encrypted keys are unsupported.
 - **Signing**: The decoded key type selects RSA-PSS with SHA-256 or Ed25519. RSA uses MGF1-SHA256
-  and a salt length equal to the digest length. Each adapter-owned REST retry and each new WebSocket
-  client connection signs afresh. Lower-level HTTP retries can reuse the original signed headers.
+  and a salt length equal to the digest length. Each adapter-owned REST retry and each managed
+  WebSocket upgrade attempt signs afresh. A WebSocket signing failure sends no upgrade request.
+  Lower-level HTTP retries can reuse the original signed headers.
 - **Signature input**: Concatenate the timestamp in milliseconds, uppercase HTTP method, and full
   request path without separators. Exclude the hostname and query string.
 - **Headers**: Send `KALSHI-ACCESS-KEY` for the API key ID, `KALSHI-ACCESS-TIMESTAMP` for the
@@ -418,11 +428,12 @@ unsupported funding, book-depth, book-delta, and custom-data requests return exp
   selected-market metadata.
 - **Independent requests**: Instrument, book, and history requests run independently of WebSocket
   recovery.
-- **Disconnected recovery**: Automatic reconnects are disabled. Call `stop()` and then `connect()`
-  after an unexpected disconnect. The explicit connection replays retained subscriptions.
+- **Disconnected recovery**: The transport reconnects automatically, and the adapter replays the
+  latest retained filters. The client stays disconnected until the venue acknowledges replayed
+  subscriptions.
 - **Shutdown**: `stop()` and `disconnect()` cancel pending requests and reject new requests until
-  the next `connect()`. `stop()` preserves demand, reset clears it, and disposal permanently rejects
-  new work.
+  the next `connect()`. Shutdown also cancels transport replacement. `stop()` preserves demand,
+  reset clears it, and disposal permanently rejects new work.
 
 ### Quotes
 
@@ -461,15 +472,21 @@ parameters. Ticker quotes remain independent of book subscriptions.
 - **Deltas**: Signed venue size changes become absolute level sizes with `Add`, `Update`, or
   `Delete` actions. Malformed payloads and invalid levels or timestamps suppress the affected book
   until recovery.
-- **SID-wide failures**: A missing market identity invalidates every book on the SID.
-  Connection-wide protocol or command errors pause every demanded book.
-- **Managed rejection exception**: A correlated nonterminal managed `get_snapshot` rejection reaches
-  only that book's recovery and leaves the confirmed subscription active.
-- **Ticker rejection exception**: A correlated nonterminal `ticker` subscribe rejection fails only
-  that topic and leaves healthy books processing deltas.
+- **A missing market identity** invalidates every book on the SID.
+- **Protocol or command errors** on any channel pause every demanded book. The only exceptions
+  are correlated nonterminal rejections of the following commands.
+  - A rejected managed `get_snapshot` affects only the targeted book's recovery and leaves
+    the confirmed subscription active.
+  - A rejected `subscribe` for `ticker` or `trade` normally affects only that topic. Healthy books
+    keep processing deltas. If error 18 or 27 triggers another connection attempt during automatic
+    replay, the client reports a connection-wide error and books wait for fresh snapshots.
 
 #### Recovery
 
+- **Rejected book subscriptions**: If the venue rejects the `orderbook_delta` subscription with a
+  nonterminal error such as 18, 26, or 27, book recovery replaces the shared connection and replays
+  all retained subscriptions. This repeats while the venue keeps rejecting the subscription, and
+  each replacement interrupts the other feeds.
 - **Sequence scope**: Track one counter per server subscription ID (`sid`) across its markets and
   sequenced control replies. Duplicate and older frames produce no updates.
 - **Gap handling**: A gap suppresses every demanded book on that SID until a matching snapshot
@@ -1015,15 +1032,19 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
   new private evidence or a balance change between the two balance reads turns a missing-context
   error into a retry instead of a startup failure.
 - **Incomplete passes**: Each pass applies the order, fill, and position evidence that REST reports,
-  even when REST does not cover every received notice yet. Readiness returns only after a pass
-  whose REST evidence covers every notice. Conflicting order terms remain pending across retries
-  until REST covers them.
-- **Continuous order flow**: When REST covers every notice received before a pass started its REST
-  reads, the pass clears those notices and advances its history window. Later notices that REST
-  does not show yet wait for the next pass. The window stays bounded while a strategy submits and
-  cancels without pause, but readiness still needs a pass that covers every notice.
-- **Pending settlement**: Recovery settles a market only after REST covers every notice received
-  for that market. A notice without market identity holds settlement for every market. This
+  even when some notices still await coverage. Readiness returns only after a pass covers every
+  notice. Conflicting order terms remain pending across retries until REST covers them.
+- **Post-only crosses**: When Create Order confirms a post-only cross, the adapter emits one
+  `OrderRejected` with `due_post_only=true` and releases the order's hold. The rejection covers a
+  matching `PostOnlyCrossCancel` notice even if it arrived first and REST omits the order. The
+  notice alone cannot reject the create. All other order, fill, and position evidence still
+  requires normal coverage.
+- **Continuous order flow**: When a pass covers every notice received before it started its REST
+  reads, it clears those notices and advances its history window. Later notices that still lack
+  coverage wait for the next pass. The window stays bounded while a strategy submits and cancels
+  without pause, but readiness still needs a pass that covers every notice.
+- **Pending settlement**: Recovery settles a market only after covering all remaining notices for
+  that market. A notice without market identity holds settlement for every market. This
   prevents settlement from fixing the market's exposure before REST shows a notified fill, which
   would trigger an [irreversible block](#irreversible-blocks).
 - **Held cancellations**: A canceled order stays open until REST shows the fills that its own order
@@ -1154,7 +1175,7 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
 | Order `ts_accepted`, `ts_last`                             | REST creation/update times or WebSocket `created_ts_ms`/`last_updated_ts_ms`.                                                                  |
 | Order `avg_px`                                             | Absent from adapter order reports.                                                                                                             |
 | Order `post_only`, `reduce_only`                           | Cached instructions; private recovery defaults both to false when unavailable.                                                                 |
-| Order `cancel_reason`                                      | Absent; the adapter does not map WebSocket `last_update_reason`.                                                                               |
+| Order `cancel_reason`                                      | Absent. The adapter does not copy `last_update_reason` into `cancel_reason`.                                                                   |
 | Order contingency, trigger, display, and activation fields | Absent from the supported order slice.                                                                                                         |
 | Order `order_list_id`                                      | Retained local independent-list identity, not venue contingency.                                                                               |
 | Fill `trade_id`, `last_qty`, `last_px`, `order_side`       | REST `fill_id` or equivalent `trade_id`, count, YES price, and canonical direction.                                                            |
@@ -1352,8 +1373,11 @@ cached orders. Keep clients active until their positions settle.
 
 - **HTTP**: The client ignores ambient proxy variables and does not follow redirects. Lower-level
   transport retries can replay a signed request without entering adapter quota or signing.
-- **WebSocket**: The client uses the configured URL, timeout, backend, and explicit proxy. Automatic
-  reconnects are disabled; call `stop()` and then `connect()` after an unexpected disconnect.
+- **WebSocket**: The client uses the configured URL, timeout, backend, and explicit proxy. Managed
+  startup uses one dial attempt and a bounded subscription readiness wait. Once a transport is
+  established, automatic replacement has unlimited attempts with exponential backoff capped at
+  5 seconds. Stop, reset, and disposal cancel replacement. The raw `websocket::client::connect`
+  helper signs once, and its caller owns subsequent connections and application recovery.
 - **Tungstenite**: This backend is rejected because its TRACE handshake logs can expose
   authentication headers.
 - **Sockudo**: WARN and ERROR handshake diagnostics can include the endpoint authority and a static

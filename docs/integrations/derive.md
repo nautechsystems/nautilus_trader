@@ -358,8 +358,9 @@ and prioritize ongoing maintenance.
 
 ### Quotes
 
-`request_quotes` fetches the current ticker. If the request includes a start or end time, the
-snapshot timestamp must fall within those bounds to return a quote.
+`request_quotes` fetches the current ticker. The response is empty if the snapshot timestamp is
+before `start` or after `end`, when set. The adapter emits `DataEvent::RequestFailed` if the
+ticker cannot be fetched or parsed, or if shutdown cancels an accepted request.
 
 WebSocket tickers report complete snapshots for perpetuals, options, and spot. If either side has
 zero price or size, the adapter clears that instrument's internal quote state and emits no
@@ -643,19 +644,25 @@ reports and commands until the native state is reconciled and the node restarts.
 
 #### Snapshot coverage
 
+- **Active orders.** Every mass-status request reads both resting orders and pending trigger orders. The request
+  fails if either read fails, or if an included active order cannot be parsed or mapped, even when only order
+  history returns that order.
 - **Bounded startup and on-demand snapshots.** The adapter retains valid reports and marks coverage incomplete
-  if history fails, rows or metadata are missing, or an uncached companion remains unavailable after fallback.
-  Failed history skips companion lookups.
+  if order history, fill, or position retrieval fails, historical rows or metadata are missing, or an uncached
+  companion remains unavailable after fallback. Failed order history skips companion lookups. Fill history that
+  the adapter cannot decode still fails the request.
 - **Reconnect snapshots and unbounded mass-status requests.** The request fails if a source fails, records are
   lost, or a fill has no matching order report. It stops at the first fill companion unavailable after fallback
   and retains the venue error as the cause. It accepts retained historical rows with inferred precision.
 - **Uncached replacement chains at startup.** Recovery requires complete order, fill, and position sources, with
   native fills matching each previous leg and the cumulative filled quantity. Otherwise the request fails.
 - **Identity and companion errors.** Contradictory identities or invalid replacement ancestry fail requests,
-  including bounded snapshots. With history available, unavailable cached companions or lookup errors other than
-  `11006` also fail requests.
+  including bounded snapshots. Conflicting order history rows only make a bounded snapshot incomplete, unless
+  order history also returns an active order. With history available, unavailable cached companions or lookup
+  errors other than `11006` also fail requests.
 - **Pagination changes.** If the venue changes a private history's record or page count during pagination,
-  the adapter discards the scan and restarts it at most twice. Further count changes fail the request.
+  the adapter discards the scan and restarts it at most twice. Further count changes fail that scan. Only a
+  bounded startup or on-demand snapshot can continue after its order history scan fails.
 
 ### Margin model selection
 
@@ -1017,12 +1024,16 @@ lists remain supported.
 
 ### Order rejection semantics
 
-State-changing writes (`submit_order`, `modify_order`, `cancel_order`) are sent once over the
-WebSocket and **are not replayed**. The WebSocket request outcome determines whether the
-adapter emits a rejection or waits for reconciliation.
+The adapter sends each state-changing write (`submit_order`, `modify_order`, `cancel_order`) at most
+once over the WebSocket.
 
 If the private WebSocket session is unavailable, the adapter can reject commands before sending them
 with `WebSocket execution session is unavailable`.
+
+If a timeout, reconnect, or disconnect ends a queued request before the adapter starts to write it, the
+adapter can prove it stayed local. It emits `OrderRejected` for a tracked submit after `OrderSubmitted`, `OrderModifyDenied`
+for a pending modification, or `OrderCancelDenied` for a per-order cancel, including cancels in explicit batches.
+A modify or cancel denial settles the command and leaves the order subject to venue updates.
 
 #### Definitive failures
 
@@ -1068,7 +1079,8 @@ narrow:
 - A successful response whose venue order ID cannot be represented. The adapter retains the known command
   identity and pending replacement state for reconciliation. If that ID remains unrepresentable, status and
   fill reports cannot track the venue order. Inspect venue state using the logged command identity.
-- Request timeouts, dropped responses on reconnect, and transport errors.
+- Timeouts, reconnects, disconnects, and transport errors after the adapter starts to write a request, when
+  delivery stays unconfirmed.
 
 This distinction protects both sides of the order lifecycle. A false terminal rejection can make the engine
 treat a live order as rejected. A false ambiguous outcome can leave an unplaced order hanging in `Submitted`
@@ -1158,8 +1170,7 @@ definitive local throttling error before enqueueing the write. Instrument credit
 HTTP order methods and direct WebSocket signed-order methods accept already-signed bodies.
 Callers must account for pacing delays within those signatures' validity periods.
 
-Venue throttling remains a definitive rejection. Transport failures, timeouts, and ambiguous write outcomes
-require reconciliation. The adapter does not blindly retry signed writes.
+Venue throttling is a definitive rejection. Writes with unconfirmed delivery require reconciliation.
 
 ## WebSocket recovery
 
@@ -1199,7 +1210,7 @@ frame as a dead connection. The selected transport can report a missed Pong soon
   cache refresh. The initial private subscription deadline includes waiting for session recovery. After the
   subscribed account refresh, startup requires an authenticated session on the current socket within
   `ws_timeout_secs`. Heartbeat detection and reconnect backoff use separate timing.
-- **State-changing requests.** The adapter sends them once and never replays them. See
+- **State-changing requests.** The adapter sends them at most once. See
   [Order rejection semantics](#order-rejection-semantics).
 - **Execution session recovery.** After three retryable failures on one connection or a recovery request
   timeout, the execution client replaces the socket and keeps retrying. The delay between attempts to replace the
@@ -1348,10 +1359,10 @@ shape. Derive rejects subscriptions to the legacy `ticker` channel.
 
 Null or empty required mark/index prices reject the whole WebSocket ticker frame, including its
 quote, funding rate, and greeks. Missing required fields also reject the frame. The adapter logs a
-warning. On REST, a malformed `public/get_ticker` response fails the request. Quote requests emit no
-response, and option-chain reference prices are unavailable. Subsequent valid updates and requests
-continue normally. Zero (`0` or `"0"`) remains valid, and null optional fields produce no
-corresponding event.
+warning. On REST, a malformed `public/get_ticker` response completes a quote request with
+`DataEvent::RequestFailed` and makes the option-chain reference price unavailable. Subsequent valid
+updates and requests continue normally. Zero (`0` or `"0"`) remains valid, and null optional fields
+produce no corresponding event.
 
 #### Instrument class restrictions
 
@@ -1445,7 +1456,7 @@ Class/struct: `DeriveExecutionClientConfig`.
 | `ws_timeout_secs`         | `None`    | Per-operation WebSocket timeout (login, subscribe, read, write) in seconds. Unset uses 10s. |
 | `ws_connect_timeout_secs` | `15`      | WebSocket handshake timeout per connection attempt, in seconds.                             |
 | `transport_backend`       | `Sockudo` | WebSocket transport backend (`Sockudo` or `Tungstenite`).                                   |
-| `max_retries`             | `3`       | Retry attempts for idempotent REST reads. Order writes are sent once and never replayed.    |
+| `max_retries`             | `3`       | Retry attempts for idempotent REST reads. Order writes are sent at most once.               |
 | `retry_delay_initial_ms`  | `100`     | Initial REST retry delay in milliseconds.                                                   |
 | `retry_delay_max_ms`      | `5,000`   | Maximum REST retry backoff in milliseconds.                                                 |
 

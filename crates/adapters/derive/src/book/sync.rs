@@ -75,12 +75,20 @@ impl BookSyncTracker {
             .map(|book| book.write.clone())
     }
 
-    pub(crate) fn confirm_subscription(&self, write: &BookWrite, pending: impl FnOnce() -> bool) {
-        // Recovery attempts share a gate, so admission must serialize with generation retirement
+    pub(crate) fn confirm_subscriptions<'a>(
+        &self,
+        writes: impl IntoIterator<Item = &'a BookWrite>,
+        confirm: impl FnOnce() -> bool,
+    ) {
+        // Serialize acknowledgment and gate opening with generation retirement and deadline arming
         let _guard = self.books.lock();
 
-        if !write.generation.is_cancelled() && pending() {
-            write.gate.open();
+        if confirm() {
+            for write in writes {
+                if !write.generation.is_cancelled() {
+                    write.gate.open();
+                }
+            }
         }
     }
 
@@ -296,7 +304,7 @@ mod tests {
             let tracker = tracker.clone();
             let old = old.clone();
             std::thread::spawn(move || {
-                tracker.confirm_subscription(&old, || {
+                tracker.confirm_subscriptions([&old], || {
                     checked_tx.send(()).unwrap();
                     resume_rx.recv().unwrap();
                     true
@@ -307,27 +315,22 @@ mod tests {
         checked_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         let can_retire = tracker.books.try_lock().is_some();
 
-        let replacement = can_retire.then(|| {
-            tracker
-                .begin_recovery_write(CHANNEL, &recovery, recovery.gate.clone())
-                .unwrap()
-        });
-
         resume_tx.send(()).unwrap();
         ack.join().unwrap();
+        assert!(!can_retire);
 
-        let replacement = replacement.unwrap_or_else(|| {
-            tracker
-                .begin_recovery_write(CHANNEL, &recovery, recovery.gate.clone())
-                .unwrap()
-        });
+        let replacement = tracker
+            .begin_recovery_write(CHANNEL, &recovery, recovery.gate.clone())
+            .unwrap();
 
         assert!(old.generation.is_cancelled());
         assert!(!replacement.generation.is_cancelled());
         assert!(replacement.gate.lock().is_closed());
+        tracker.confirm_subscriptions([&old], || true);
+        assert!(replacement.gate.lock().is_closed());
         assert!(!tracker.record_snapshot(CHANNEL, 101, Some(&replacement.generation), now));
 
-        tracker.confirm_subscription(&replacement, || true);
+        tracker.confirm_subscriptions([&replacement], || true);
 
         assert!(tracker.record_snapshot(CHANNEL, 101, Some(&replacement.generation), now));
         assert!(recovery.is_accepted());
@@ -361,12 +364,12 @@ mod tests {
         let tracker = tracker();
         let now = Instant::now();
         let initial = tracker.write(CHANNEL).unwrap();
-        tracker.confirm_subscription(&initial, || true);
+        tracker.confirm_subscriptions([&initial], || true);
 
         tracker.reset_on_reconnect(timeout);
         tracker.subscription_written(CHANNEL, timeout);
         let replay = tracker.write(CHANNEL).unwrap();
-        tracker.confirm_subscription(&replay, || true);
+        tracker.confirm_subscriptions([&replay], || true);
         let recoveries = tracker.recoveries(Duration::ZERO, now + Duration::from_secs(2));
 
         assert!(initial.generation.is_cancelled());
@@ -387,7 +390,7 @@ mod tests {
         let tracker = tracker();
         let now = Instant::now();
         let initial = tracker.write(CHANNEL).unwrap();
-        tracker.confirm_subscription(&initial, || true);
+        tracker.confirm_subscriptions([&initial], || true);
         assert!(tracker.record_snapshot(CHANNEL, 100, Some(&initial.generation), now));
         let recovery = tracker
             .recoveries(Duration::from_secs(1), now + Duration::from_secs(2))
@@ -397,7 +400,7 @@ mod tests {
         let replacement = tracker
             .begin_recovery_write(CHANNEL, &recovery, recovery.gate.clone())
             .unwrap();
-        tracker.confirm_subscription(&replacement, || true);
+        tracker.confirm_subscriptions([&replacement], || true);
 
         tracker.reject_snapshot(
             CHANNEL,
@@ -418,7 +421,7 @@ mod tests {
     fn invalid_initial_snapshot_keeps_immediate_deadline_after_subscribe_returns() {
         let tracker = tracker();
         let initial = tracker.write(CHANNEL).unwrap();
-        tracker.confirm_subscription(&initial, || true);
+        tracker.confirm_subscriptions([&initial], || true);
         tracker.reject_snapshot(
             CHANNEL,
             Arc::new(DeriveWsError::NotConnected),

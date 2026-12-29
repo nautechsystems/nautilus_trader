@@ -21,29 +21,20 @@ price of 100,000 USDT and keep the order active until further notice.
 
 ```rust tab="Rust"
 use nautilus_model::{
-    enums::{OrderSide, TimeInForce, TriggerType},
+    enums::{OrderSide, TriggerType},
     identifiers::InstrumentId,
     types::{Price, Quantity},
 };
 
-let order = self.order().stop_market(
-    InstrumentId::from("BTCUSDT.BINANCE"),
-    OrderSide::Sell,
-    Quantity::from(1),
-    Price::from("100000"),
-    Some(TriggerType::LastPrice), // optional (default DEFAULT)
-    Some(TimeInForce::Gtc),       // optional (default GTC)
-    None,                         // expire_time
-    Some(false),                  // reduce_only (default false)
-    None,                         // quote_quantity (default false)
-    None,                         // display_qty
-    None,                         // emulation_trigger
-    None,                         // trigger_instrument_id
-    None,                         // exec_algorithm_id
-    None,                         // exec_algorithm_params
-    None,                         // tags
-    None,                         // client_order_id
-);
+let order = self
+    .order()
+    .stop_market()
+    .instrument_id(InstrumentId::from("BTCUSDT.BINANCE"))
+    .order_side(OrderSide::Sell)
+    .quantity(Quantity::from(1))
+    .trigger_price(Price::from("100000"))
+    .trigger_type(TriggerType::LastPrice) // optional (default DEFAULT); time_in_force defaults to GTC
+    .call();
 ```
 
 ```python tab="Python"

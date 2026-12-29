@@ -18,7 +18,7 @@ use std::fmt::{Debug, Display};
 use indexmap::IndexMap;
 use nautilus_core::{UUID4, UnixNanos};
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
     data::InstrumentClose,
@@ -62,7 +62,10 @@ pub struct ExecutionMassStatus {
     #[serde(default)]
     lookback_start: Option<UnixNanos>,
     /// Whether every report source required for this mass status completed.
-    #[serde(default = "default_true")]
+    #[serde(
+        default = "default_true",
+        deserialize_with = "deserialize_null_as_default"
+    )]
     reports_complete: bool,
     /// The order status reports.
     order_reports: IndexMap<VenueOrderId, OrderStatusReport>,
@@ -71,9 +74,17 @@ pub struct ExecutionMassStatus {
     /// The position status reports.
     position_reports: IndexMap<InstrumentId, Vec<PositionStatusReport>>,
     /// Authoritative option deliveries for this account.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_as_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     option_deliveries: Vec<OptionDelivery>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_as_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     position_settlements: Vec<FillReport>,
 }
 
@@ -197,6 +208,16 @@ impl ExecutionMassStatus {
 
 const fn default_true() -> bool {
     true
+}
+
+// Arrow decoding yields null for empty lists and for rows from files written before the field
+// existed. Null completeness is false because such a row holds no evidence of it.
+fn deserialize_null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
 impl Display for ExecutionMassStatus {
@@ -672,6 +693,27 @@ mod tests {
 
         assert_eq!(deserialized.lookback_start(), None);
         assert!(deserialized.reports_complete());
+    }
+
+    #[rstest]
+    fn test_deserialization_treats_null_as_absent_evidence() {
+        let original = test_execution_mass_status();
+        let mut value = serde_json::to_value(&original).unwrap();
+        let object = value.as_object_mut().unwrap();
+        for name in [
+            "lookback_start",
+            "reports_complete",
+            "option_deliveries",
+            "position_settlements",
+        ] {
+            object.insert(name.to_string(), serde_json::Value::Null);
+        }
+
+        let deserialized: ExecutionMassStatus = serde_json::from_value(value).unwrap();
+
+        let mut expected = original;
+        expected.set_report_window(None, false);
+        assert_eq!(deserialized, expected);
     }
 
     #[rstest]

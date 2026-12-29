@@ -37,37 +37,6 @@ use super::{
     constants::{DEFAULT_REBALANCE_COOLDOWN, DEFAULT_REBALANCE_HYSTERESIS},
 };
 
-#[derive(Debug)]
-struct StrikeObservations {
-    instrument_id: InstrumentId,
-    latest: OptionStrikeData,
-    aliases: Vec<(InstrumentId, OptionStrikeData)>,
-}
-
-impl StrikeObservations {
-    fn get_mut(&mut self, id: InstrumentId) -> Option<&mut OptionStrikeData> {
-        if self.instrument_id == id {
-            Some(&mut self.latest)
-        } else {
-            self.aliases
-                .iter_mut()
-                .find(|(alias, _)| *alias == id)
-                .map(|(_, data)| data)
-        }
-    }
-
-    fn select(&mut self, id: InstrumentId, retain_previous: bool) {
-        if let Some(index) = self.aliases.iter().position(|(alias, _)| *alias == id) {
-            let (_, data) = self.aliases.remove(index);
-            let previous_id = std::mem::replace(&mut self.instrument_id, id);
-            let previous = std::mem::replace(&mut self.latest, data);
-            if retain_previous {
-                self.aliases.push((previous_id, previous));
-            }
-        }
-    }
-}
-
 /// Accumulates quotes, trades, and Greeks and builds snapshots for an option series.
 ///
 /// The active set is a subset of the series catalog, which includes contracts
@@ -218,17 +187,12 @@ impl OptionChainAggregator {
             OptionKind::Put => &mut self.put_buffer,
         };
 
-        if remove_buffer {
+        if remove_buffer
+            || buffer
+                .get_mut(&strike)
+                .is_some_and(|data| !data.remove(*instrument_id))
+        {
             buffer.remove(&strike);
-        } else if let Some(data) = buffer.get_mut(&strike) {
-            if data.instrument_id != *instrument_id {
-                data.aliases.retain(|(id, _)| id != instrument_id);
-            } else if let Some((id, observations)) = data.aliases.pop() {
-                data.instrument_id = id;
-                data.latest = observations;
-            } else if data.latest.trade.is_some() {
-                buffer.remove(&strike);
-            }
         }
 
         true
@@ -538,10 +502,6 @@ impl OptionChainAggregator {
     /// Creates a point-in-time snapshot from accumulated buffers, applying strike filtering.
     ///
     /// Buffers retain the latest observations across snapshots.
-    ///
-    /// # Panics
-    ///
-    /// Panics if strike prices cannot be compared (NaN values).
     pub fn snapshot(&self, ts_init: UnixNanos) -> OptionChainSlice {
         let atm_price = self.atm_tracker.atm_price();
 
@@ -560,21 +520,20 @@ impl OptionChainAggregator {
                 .collect(),
         };
 
-        // Build filtered snapshot (clone from buffers)
-        let mut calls = BTreeMap::new();
+        let collect_buffer = |buffer: &BTreeMap<Price, StrikeObservations>| {
+            let mut filtered = BTreeMap::new();
 
-        for (strike, data) in &self.call_buffer {
-            if active_strikes.contains(strike) {
-                calls.insert(*strike, data.latest.clone());
+            for (strike, data) in buffer {
+                if active_strikes.contains(strike) {
+                    filtered.insert(*strike, data.latest.clone());
+                }
             }
-        }
-        let mut puts = BTreeMap::new();
 
-        for (strike, data) in &self.put_buffer {
-            if active_strikes.contains(strike) {
-                puts.insert(*strike, data.latest.clone());
-            }
-        }
+            filtered
+        };
+
+        let calls = collect_buffer(&self.call_buffer);
+        let puts = collect_buffer(&self.put_buffer);
 
         OptionChainSlice {
             series_id: self.series_id,
@@ -616,27 +575,8 @@ impl OptionChainAggregator {
             return None;
         }
 
-        if !self.is_delta() {
-            // Hysteresis check: price must cross hysteresis fraction of the gap to next strike
-            if let Some(last_strike) = self.last_atm_strike
-                && self.hysteresis > 0.0
-            {
-                // Find the next strike in the direction of price movement
-                let next_strike = match atm_price.cmp(&last_strike) {
-                    Ordering::Greater => all_strikes.iter().find(|s| **s > last_strike),
-                    Ordering::Less => all_strikes.iter().rev().find(|s| **s < last_strike),
-                    Ordering::Equal => None,
-                };
-
-                if let Some(next) = next_strike {
-                    let progress = (atm_price.as_decimal() - last_strike.as_decimal()).abs();
-                    let gap = (next.as_decimal() - last_strike.as_decimal()).abs();
-                    let progress_ratio = (progress / gap).to_f64().unwrap_or(f64::MAX);
-                    if progress_ratio < self.hysteresis {
-                        return None;
-                    }
-                }
-            }
+        if !self.is_delta() && self.within_hysteresis_band(atm_price, &all_strikes) {
+            return None;
         }
 
         // Cooldown check
@@ -648,6 +588,31 @@ impl OptionChainAggregator {
         }
 
         Some(self.rebalance_to(atm_price, &all_strikes))
+    }
+
+    fn within_hysteresis_band(&self, atm_price: Price, all_strikes: &[Price]) -> bool {
+        let Some(last_strike) = self.last_atm_strike else {
+            return false;
+        };
+
+        if self.hysteresis <= 0.0 {
+            return false;
+        }
+
+        let next_strike = match atm_price.cmp(&last_strike) {
+            Ordering::Greater => all_strikes.iter().find(|s| **s > last_strike),
+            Ordering::Less => all_strikes.iter().rev().find(|s| **s < last_strike),
+            Ordering::Equal => return false,
+        };
+
+        let Some(next) = next_strike else {
+            return false;
+        };
+
+        let progress = (atm_price.as_decimal() - last_strike.as_decimal()).abs();
+        let gap = (next.as_decimal() - last_strike.as_decimal()).abs();
+        let progress_ratio = (progress / gap).to_f64().unwrap_or(f64::MAX);
+        progress_ratio < self.hysteresis
     }
 
     pub(super) fn check_delta_catalog_rebalance(&self) -> Option<RebalanceAction> {
@@ -731,150 +696,66 @@ pub struct RebalanceAction {
     pub remove: Vec<InstrumentId>,
 }
 
-#[cfg(test)]
-impl OptionChainAggregator {
-    fn call_buffer_len(&self) -> usize {
-        self.call_buffer.len()
+#[derive(Debug)]
+struct StrikeObservations {
+    instrument_id: InstrumentId,
+    latest: OptionStrikeData,
+    aliases: Vec<(InstrumentId, OptionStrikeData)>,
+}
+
+impl StrikeObservations {
+    fn get_mut(&mut self, id: InstrumentId) -> Option<&mut OptionStrikeData> {
+        if self.instrument_id == id {
+            Some(&mut self.latest)
+        } else {
+            self.aliases
+                .iter_mut()
+                .find(|(alias, _)| *alias == id)
+                .map(|(_, data)| data)
+        }
     }
 
-    fn put_buffer_len(&self) -> usize {
-        self.put_buffer.len()
+    fn select(&mut self, id: InstrumentId, retain_previous: bool) {
+        if let Some(index) = self.aliases.iter().position(|(alias, _)| *alias == id) {
+            let (_, data) = self.aliases.remove(index);
+            let previous_id = std::mem::replace(&mut self.instrument_id, id);
+            let previous = std::mem::replace(&mut self.latest, data);
+            if retain_previous {
+                self.aliases.push((previous_id, previous));
+            }
+        }
     }
 
-    fn get_call_greeks_from_buffer(&self, strike: &Price) -> Option<&OptionGreeks> {
-        self.call_buffer
-            .get(strike)
-            .and_then(|d| d.latest.greeks.as_ref())
-    }
+    // Returns false when the strike entry should be evicted from the buffer
+    fn remove(&mut self, id: InstrumentId) -> bool {
+        if self.instrument_id != id {
+            self.aliases.retain(|(alias, _)| *alias != id);
+            return true;
+        }
 
-    pub(crate) fn last_atm_strike(&self) -> Option<Price> {
-        self.last_atm_strike
-    }
+        if let Some((alias, observations)) = self.aliases.pop() {
+            self.instrument_id = alias;
+            self.latest = observations;
+            return true;
+        }
 
-    fn set_hysteresis(&mut self, h: f64) {
-        self.hysteresis = h;
-    }
-
-    fn set_cooldown_ns(&mut self, ns: DurationNanos) {
-        self.cooldown_ns = ns;
-    }
-
-    fn pending_greeks_count(&self) -> usize {
-        self.pending_greeks.len()
+        self.latest.trade.is_none()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use nautilus_model::{
-        data::greeks::OptionGreekValues,
-        enums::AggressorSide,
-        identifiers::{TradeId, Venue},
+        data::greeks::OptionGreekValues, enums::AggressorSide, identifiers::TradeId,
         types::Quantity,
     };
     use proptest::prelude::*;
-    use rstest::*;
+    use rstest::rstest;
 
     use super::*;
+    use crate::option_chains::fixtures::*;
 
-    fn make_series_id() -> OptionSeriesId {
-        OptionSeriesId::new_derived(
-            Venue::new("DERIBIT"),
-            ustr::Ustr::from("BTC"),
-            ustr::Ustr::from("BTC"),
-            UnixNanos::from(1_700_000_000_000_000_000_u64),
-        )
-    }
-
-    fn make_quote(instrument_id: InstrumentId, bid: &str, ask: &str) -> QuoteTick {
-        QuoteTick::new(
-            instrument_id,
-            Price::from(bid),
-            Price::from(ask),
-            Quantity::from("1.0"),
-            Quantity::from("1.0"),
-            UnixNanos::from(1_u64),
-            UnixNanos::from(1_u64),
-        )
-    }
-
-    fn now() -> UnixNanos {
-        // A base timestamp for tests (far enough from zero to avoid edge cases)
-        UnixNanos::from(1_000_000_000_000_000_000_u64)
-    }
-
-    /// Sets ATM price on an aggregator via a synthetic `OptionGreeks` with the given forward price.
-    fn set_atm_via_greeks(agg: &mut OptionChainAggregator, price: f64) {
-        let greeks = OptionGreeks {
-            instrument_id: InstrumentId::from("BTC-20240101-50000-C.DERIBIT"),
-            underlying_price: Some(price),
-            ..Default::default()
-        };
-        agg.atm_tracker_mut().update_from_option_greeks(&greeks);
-    }
-
-    fn make_aggregator() -> (OptionChainAggregator, InstrumentId, InstrumentId) {
-        let call_id = InstrumentId::from("BTC-20240101-50000-C.DERIBIT");
-        let put_id = InstrumentId::from("BTC-20240101-50000-P.DERIBIT");
-        let strike = Price::from("50000");
-
-        let mut instrument_map = HashMap::new();
-        instrument_map.insert(call_id, (strike, OptionKind::Call));
-        instrument_map.insert(put_id, (strike, OptionKind::Put));
-
-        let tracker = AtmTracker::new();
-        let agg = OptionChainAggregator::new(
-            make_series_id(),
-            StrikeRange::Fixed(vec![strike]),
-            tracker,
-            instrument_map,
-        );
-
-        (agg, call_id, put_id)
-    }
-
-    #[rstest]
-    fn test_find_closest_strike_preserves_subprecision_atm() {
-        let mut atm = Price::from("100.75");
-        atm.precision = 0;
-        let strikes = [Price::from("100"), Price::from("101")];
-        assert_eq!(
-            OptionChainAggregator::find_closest_strike(&strikes, atm),
-            Some(strikes[1])
-        );
-    }
-
-    #[rstest]
-    fn test_find_closest_strike_prefers_exact_high_value_match() {
-        let collapsed = Price::from("9007199253.999000000");
-        let atm = Price::from("9007199253.999000001");
-        let strikes = [collapsed, atm];
-        assert_eq!(collapsed.as_f64(), atm.as_f64());
-
-        let result = OptionChainAggregator::find_closest_strike(&strikes, atm);
-
-        assert_eq!(result, Some(atm));
-    }
-
-    #[rstest]
-    fn test_aggregator_instrument_ids() {
-        let (agg, call_id, put_id) = make_aggregator();
-        let ids = agg.instrument_ids();
-        assert_eq!(ids.len(), 2);
-        assert!(ids.contains(&call_id));
-        assert!(ids.contains(&put_id));
-    }
-
-    #[rstest]
-    fn test_aggregator_update_quote() {
-        let (mut agg, call_id, _) = make_aggregator();
-        let quote = make_quote(call_id, "100.00", "101.00");
-
-        agg.update_quote(&quote);
-
-        assert_eq!(agg.call_buffer_len(), 1);
-        assert_eq!(agg.put_buffer_len(), 0);
-    }
+    const INITIAL_REBALANCE_TS: UnixNanos = UnixNanos::new(1_000_000_000_000_000_000);
 
     proptest! {
         #[rstest]
@@ -967,253 +848,6 @@ mod tests {
     }
 
     #[rstest]
-    fn test_aggregator_update_greeks() {
-        let (mut agg, call_id, _) = make_aggregator();
-        let quote = make_quote(call_id, "100.00", "101.00");
-        agg.update_quote(&quote);
-
-        let greeks = OptionGreeks {
-            instrument_id: call_id,
-            greeks: OptionGreekValues {
-                delta: 0.55,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        agg.update_greeks(&greeks);
-
-        let strike = Price::from("50000");
-        let data = agg.get_call_greeks_from_buffer(&strike);
-        assert!(data.is_some());
-        assert_eq!(data.unwrap().delta, 0.55);
-    }
-
-    #[rstest]
-    fn test_aggregator_snapshot_preserves_state() {
-        let (mut agg, call_id, _) = make_aggregator();
-        let quote = make_quote(call_id, "100.00", "101.00");
-        agg.update_quote(&quote);
-
-        let slice = agg.snapshot(UnixNanos::from(100_u64));
-        assert_eq!(slice.call_count(), 1);
-        assert_eq!(slice.ts_init, UnixNanos::from(100_u64));
-
-        // Buffers should still contain data (keep-latest semantics)
-        assert!(!agg.is_buffer_empty());
-
-        // Second snapshot should return the same data
-        let slice2 = agg.snapshot(UnixNanos::from(200_u64));
-        assert_eq!(slice2.call_count(), 1);
-        assert_eq!(slice2.ts_init, UnixNanos::from(200_u64));
-    }
-
-    #[rstest]
-    fn test_aggregator_ignores_unknown_instrument() {
-        let (mut agg, _, _) = make_aggregator();
-        let unknown_id = InstrumentId::from("ETH-20240101-3000-C.DERIBIT");
-        let quote = make_quote(unknown_id, "100.00", "101.00");
-
-        agg.update_quote(&quote);
-
-        assert!(agg.is_buffer_empty());
-    }
-
-    #[rstest]
-    fn test_check_rebalance_returns_none() {
-        let (agg, _, _) = make_aggregator();
-        assert!(agg.check_rebalance(now()).is_none());
-    }
-
-    // -- Rebalance tests --
-
-    /// Builds instruments with 5 strike prices (45000..55000 step 2500) and `AtmRelative` +-1.
-    /// Hysteresis and cooldown are disabled so existing rebalance tests pass unchanged.
-    fn make_multi_strike_aggregator() -> OptionChainAggregator {
-        let strikes = [45000, 47500, 50000, 52500, 55000];
-        let mut instruments = HashMap::new();
-
-        for s in &strikes {
-            let strike = Price::from(&s.to_string());
-            let call_id = InstrumentId::from(&format!("BTC-20240101-{s}-C.DERIBIT"));
-            let put_id = InstrumentId::from(&format!("BTC-20240101-{s}-P.DERIBIT"));
-            instruments.insert(call_id, (strike, OptionKind::Call));
-            instruments.insert(put_id, (strike, OptionKind::Put));
-        }
-
-        let tracker = AtmTracker::new();
-        let mut agg = OptionChainAggregator::new(
-            make_series_id(),
-            StrikeRange::AtmRelative {
-                strikes_above: 1,
-                strikes_below: 1,
-            },
-            tracker,
-            instruments,
-        );
-        // Disable guards so existing tests exercise pure rebalance logic
-        agg.set_hysteresis(0.0);
-        agg.set_cooldown_ns(DurationNanos::default());
-        agg
-    }
-
-    #[rstest]
-    fn test_check_rebalance_fixed_always_none() {
-        // Fixed range + ATM price set: still returns None
-        let (mut agg, _, _) = make_aggregator();
-        set_atm_via_greeks(&mut agg, 50000.0);
-        assert!(agg.check_rebalance(now()).is_none());
-    }
-
-    #[rstest]
-    fn test_check_rebalance_no_atm_returns_none() {
-        let agg = make_multi_strike_aggregator();
-        // No ATM price set: None
-        assert!(agg.check_rebalance(now()).is_none());
-    }
-
-    #[rstest]
-    fn test_check_rebalance_atm_unchanged_returns_none() {
-        let mut agg = make_multi_strike_aggregator();
-        // Set ATM to 50000 and apply initial rebalance
-        set_atm_via_greeks(&mut agg, 50000.0);
-        // First check detects ATM shift from None to 50000
-        let action = agg.check_rebalance(now()).unwrap();
-        agg.apply_rebalance(&action, now());
-
-        // ATM moves slightly but stays closest to 50000
-        set_atm_via_greeks(&mut agg, 50200.0);
-        assert!(agg.check_rebalance(now()).is_none());
-    }
-
-    #[rstest]
-    fn test_check_rebalance_detects_atm_shift() {
-        let mut agg = make_multi_strike_aggregator();
-        // Set ATM near 50000
-        set_atm_via_greeks(&mut agg, 50000.0);
-        let action = agg.check_rebalance(now()).unwrap();
-        agg.apply_rebalance(&action, now());
-        // Active: 47500, 50000, 52500 (ATM=50000, +-1 strike)
-        assert_eq!(agg.instrument_ids().len(), 6); // 3 strikes * 2
-
-        // Now shift ATM to 55000
-        set_atm_via_greeks(&mut agg, 55000.0);
-        let action2 = agg.check_rebalance(now()).unwrap();
-        // Should have instruments to add (55000) and remove (47500)
-        assert!(!action2.add.is_empty() || !action2.remove.is_empty());
-    }
-
-    #[rstest]
-    fn test_apply_rebalance_updates_instrument_map() {
-        let mut agg = make_multi_strike_aggregator();
-        // Set ATM near 50000
-        set_atm_via_greeks(&mut agg, 50000.0);
-        let action = agg.check_rebalance(now()).unwrap();
-        agg.apply_rebalance(&action, now());
-
-        // Active should be 3 strikes (47500, 50000, 52500)
-        let active_ids = agg.instrument_ids();
-        assert_eq!(active_ids.len(), 6); // 3 strikes * 2 (call + put)
-
-        // Now shift to 55000
-        set_atm_via_greeks(&mut agg, 55000.0);
-        let action2 = agg.check_rebalance(now()).unwrap();
-        agg.apply_rebalance(&action2, now());
-
-        // Active should now be (52500, 55000): 2 strikes at the top end
-        let active_ids2 = agg.instrument_ids();
-        assert_eq!(active_ids2.len(), 4); // 2 strikes * 2
-    }
-
-    #[rstest]
-    fn test_apply_rebalance_cleans_buffers() {
-        let mut agg = make_multi_strike_aggregator();
-        // Set ATM near 50000
-        set_atm_via_greeks(&mut agg, 50000.0);
-        let action = agg.check_rebalance(now()).unwrap();
-        agg.apply_rebalance(&action, now());
-
-        // Feed quotes for the 47500 call
-        let call_47500 = InstrumentId::from("BTC-20240101-47500-C.DERIBIT");
-
-        let quote = QuoteTick {
-            ts_event: UnixNanos::from(20),
-            ts_init: UnixNanos::from(25),
-            ..make_quote(call_47500, "100.00", "101.00")
-        };
-
-        let call_52500 = InstrumentId::from("BTC-20240101-52500-C.DERIBIT");
-        let retained_quote = make_quote(call_52500, "20.00", "21.00");
-        agg.update_quote(&quote);
-        agg.update_quote(&retained_quote);
-        assert_eq!(agg.call_buffer_len(), 2);
-
-        // Now shift ATM up so 47500 is out of range
-        set_atm_via_greeks(&mut agg, 55000.0);
-        let action2 = agg.check_rebalance(now()).unwrap();
-        agg.apply_rebalance(&action2, now());
-
-        let slice = agg.snapshot(UnixNanos::from(30));
-        assert_eq!(agg.call_buffer_len(), 1);
-        assert_eq!(slice.get_call_quote(&Price::from("47500")), None);
-        assert_eq!(
-            slice.get_call_quote(&Price::from("52500")),
-            Some(&retained_quote)
-        );
-        assert_eq!(slice.ts_event, UnixNanos::from(20));
-        assert_eq!(slice.ts_init, UnixNanos::from(30));
-    }
-
-    #[rstest]
-    fn test_initial_active_set_empty_when_no_atm() {
-        let agg = make_multi_strike_aggregator();
-        // AtmRelative with no ATM price: empty active set (deferred)
-        assert_eq!(agg.instrument_ids().len(), 0);
-        assert_eq!(agg.all_instrument_ids().len(), 10);
-    }
-
-    #[rstest]
-    fn test_catalog_vs_active_separation() {
-        let mut agg = make_multi_strike_aggregator();
-        // Set ATM near 50000 to narrow active set
-        set_atm_via_greeks(&mut agg, 50000.0);
-        let action = agg.check_rebalance(now()).unwrap();
-        agg.apply_rebalance(&action, now());
-
-        // Catalog should still have all 10 instruments
-        assert_eq!(agg.instruments().len(), 10);
-        // Active should be a subset
-        assert_eq!(agg.instrument_ids().len(), 6);
-    }
-
-    // -- add_instrument tests --
-
-    #[rstest]
-    fn test_add_instrument_already_known() {
-        let (mut agg, call_id, _) = make_aggregator();
-        let strike = Price::from("50000");
-        let count_before = agg.instruments().len();
-
-        let result = agg.add_instrument(call_id, strike, OptionKind::Call);
-
-        assert!(!result);
-        assert_eq!(agg.instruments().len(), count_before);
-    }
-
-    #[rstest]
-    fn test_add_instrument_new_in_active_range() {
-        let (mut agg, _, _) = make_aggregator();
-        // Fixed range includes strike 50000; adding another instrument at same strike
-        let new_id = InstrumentId::from("BTC-20240101-50000-C2.DERIBIT");
-        let strike = Price::from("50000");
-
-        let result = agg.add_instrument(new_id, strike, OptionKind::Call);
-
-        assert!(result);
-        assert_eq!(agg.instruments().len(), 3);
-        assert!(agg.active_ids().contains(&new_id));
-    }
-
-    #[rstest]
     fn test_observations_from_different_contracts_do_not_mix() {
         let (mut agg, call_id, _) = make_aggregator();
         let alias_id = InstrumentId::from("BTC-20240101-50000-C2.DERIBIT");
@@ -1292,6 +926,112 @@ mod tests {
     }
 
     #[rstest]
+    fn test_relisted_contract_clears_retained_quote_and_greeks() {
+        let (mut agg, call_id, _) = make_aggregator();
+        let sibling_id = InstrumentId::from("BTC-20240101-50000-C2.DERIBIT");
+        let strike = Price::from("50000");
+        let quote = make_quote(call_id, "100.00", "101.00");
+
+        let greeks = OptionGreeks {
+            instrument_id: call_id,
+            underlying_price: Some(50_000.0),
+            ..Default::default()
+        };
+
+        let trade = TradeTick::new(
+            call_id,
+            Price::from("99.00"),
+            Quantity::from("1"),
+            AggressorSide::Buy,
+            TradeId::from("relisted"),
+            2.into(),
+            2.into(),
+        );
+
+        assert!(agg.add_instrument(sibling_id, strike, OptionKind::Call));
+        agg.update_quote(&quote);
+        agg.update_greeks(&greeks);
+        assert!(agg.remove_instrument(&call_id));
+
+        let retired = agg.snapshot(1.into());
+        let entry = retired.get_call(&strike).unwrap();
+        assert_eq!(entry.quote, Some(quote));
+        assert_eq!(entry.greeks, Some(greeks));
+        assert_eq!(entry.trade, None);
+
+        assert!(agg.add_instrument(call_id, strike, OptionKind::Call));
+        assert!(agg.update_trade(&trade));
+
+        let relisted = agg.snapshot(trade.ts_init);
+        let entry = relisted.get_call(&strike).unwrap();
+        assert_eq!(entry.quote, None);
+        assert_eq!(entry.greeks, None);
+        assert_eq!(entry.trade, Some(trade));
+    }
+
+    #[rstest]
+    fn test_remove_instrument_evicts_trade_entry_with_sibling() {
+        let (mut agg, call_id, _) = make_aggregator();
+        let sibling_id = InstrumentId::from("BTC-20240101-50000-C2.DERIBIT");
+        let strike = Price::from("50000");
+
+        let trade = TradeTick::new(
+            call_id,
+            Price::from("99.00"),
+            Quantity::from("1"),
+            AggressorSide::Buy,
+            TradeId::from("retiring"),
+            2.into(),
+            2.into(),
+        );
+
+        assert!(agg.add_instrument(sibling_id, strike, OptionKind::Call));
+        assert!(agg.update_trade(&trade));
+        assert_eq!(
+            agg.snapshot(trade.ts_init).get_call(&strike).unwrap().trade,
+            Some(trade)
+        );
+
+        assert!(agg.remove_instrument(&call_id));
+        assert!(agg.snapshot(3.into()).get_call(&strike).is_none());
+        assert!(agg.call_buffer.is_empty());
+    }
+
+    #[rstest]
+    fn test_remove_instrument_prunes_non_primary_alias() {
+        let (mut agg, call_id, _) = make_aggregator();
+        let alias_id = InstrumentId::from("BTC-20240101-50000-C2.DERIBIT");
+        let sibling_id = InstrumentId::from("BTC-20240101-50000-C3.DERIBIT");
+        let strike = Price::from("50000");
+        let call_quote = make_quote(call_id, "100.00", "101.00");
+
+        let alias_trade = TradeTick::new(
+            alias_id,
+            Price::from("102.00"),
+            Quantity::from("1"),
+            AggressorSide::Buy,
+            TradeId::from("alias-primary"),
+            2.into(),
+            2.into(),
+        );
+
+        assert!(agg.add_instrument(alias_id, strike, OptionKind::Call));
+        assert!(agg.add_instrument(sibling_id, strike, OptionKind::Call));
+        agg.update_quote(&call_quote);
+        assert!(agg.update_trade(&alias_trade));
+
+        assert!(agg.remove_instrument(&call_id));
+        assert_eq!(
+            agg.snapshot(3.into()).get_call(&strike).unwrap().trade,
+            Some(alias_trade)
+        );
+
+        assert!(agg.remove_instrument(&alias_id));
+        assert!(agg.snapshot(4.into()).get_call(&strike).is_none());
+        assert!(agg.call_buffer.is_empty());
+    }
+
+    #[rstest]
     fn test_explicit_delta_fallback_moves_with_unchanged_discovery_membership() {
         let strikes: Vec<_> = (45_000..=55_000)
             .step_by(1_000)
@@ -1337,220 +1077,6 @@ mod tests {
     }
 
     #[rstest]
-    fn test_add_instrument_new_out_of_range() {
-        let (mut agg, _, _) = make_aggregator();
-        // Fixed range only includes 50000; adding instrument at 60000
-        let new_id = InstrumentId::from("BTC-20240101-60000-C.DERIBIT");
-        let strike = Price::from("60000");
-
-        let result = agg.add_instrument(new_id, strike, OptionKind::Call);
-
-        assert!(result);
-        assert_eq!(agg.instruments().len(), 3);
-        assert!(!agg.active_ids().contains(&new_id));
-    }
-
-    #[rstest]
-    fn test_add_instrument_available_for_rebalance() {
-        let mut agg = make_multi_strike_aggregator();
-        // Set ATM near 50000 and apply initial rebalance
-        set_atm_via_greeks(&mut agg, 50000.0);
-        let action = agg.check_rebalance(now()).unwrap();
-        agg.apply_rebalance(&action, now());
-        // Active: 47500, 50000, 52500 (6 instruments)
-        assert_eq!(agg.instrument_ids().len(), 6);
-
-        // Add a new instrument at strike 57500 (out of current range)
-        let new_id = InstrumentId::from("BTC-20240101-57500-C.DERIBIT");
-        let strike = Price::from("57500");
-        let result = agg.add_instrument(new_id, strike, OptionKind::Call);
-        assert!(result);
-        assert!(!agg.active_ids().contains(&new_id));
-
-        // Shift ATM to 57500: rebalance should pick up the new instrument
-        set_atm_via_greeks(&mut agg, 57500.0);
-        let action2 = agg.check_rebalance(now()).unwrap();
-        agg.apply_rebalance(&action2, now());
-
-        assert!(agg.active_ids().contains(&new_id));
-    }
-
-    // -- Hysteresis tests --
-
-    #[rstest]
-    fn test_hysteresis_blocks_small_movement() {
-        let strikes = [47500, 50000, 52500];
-        let mut instruments = HashMap::new();
-
-        for s in &strikes {
-            let strike = Price::from(&s.to_string());
-            let call_id = InstrumentId::from(&format!("BTC-20240101-{s}-C.DERIBIT"));
-            instruments.insert(call_id, (strike, OptionKind::Call));
-        }
-        let tracker = AtmTracker::new();
-        let mut agg = OptionChainAggregator::new(
-            make_series_id(),
-            StrikeRange::AtmRelative {
-                strikes_above: 1,
-                strikes_below: 1,
-            },
-            tracker,
-            instruments,
-        );
-        agg.set_hysteresis(0.6);
-        agg.set_cooldown_ns(DurationNanos::default());
-
-        // Set ATM to 50000
-        set_atm_via_greeks(&mut agg, 50000.0);
-        let action = agg.check_rebalance(now()).unwrap();
-        agg.apply_rebalance(&action, now());
-        assert_eq!(agg.last_atm_strike(), Some(Price::from("50000")));
-
-        // Move ATM slightly toward 52500: gap=2500, threshold=50000+0.6*2500=51500
-        // 51000 does NOT cross 51500
-        set_atm_via_greeks(&mut agg, 51000.0);
-        assert!(agg.check_rebalance(now()).is_none());
-    }
-
-    #[rstest]
-    fn test_hysteresis_allows_large_movement() {
-        let strikes = [47500, 50000, 52500];
-        let mut instruments = HashMap::new();
-
-        for s in &strikes {
-            let strike = Price::from(&s.to_string());
-            let call_id = InstrumentId::from(&format!("BTC-20240101-{s}-C.DERIBIT"));
-            instruments.insert(call_id, (strike, OptionKind::Call));
-        }
-        let tracker = AtmTracker::new();
-        let mut agg = OptionChainAggregator::new(
-            make_series_id(),
-            StrikeRange::AtmRelative {
-                strikes_above: 1,
-                strikes_below: 1,
-            },
-            tracker,
-            instruments,
-        );
-        agg.set_hysteresis(0.6);
-        agg.set_cooldown_ns(DurationNanos::default());
-
-        // Set ATM to 50000
-        set_atm_via_greeks(&mut agg, 50000.0);
-        let action = agg.check_rebalance(now()).unwrap();
-        agg.apply_rebalance(&action, now());
-
-        // Move ATM well past threshold: 52000 > 51500
-        set_atm_via_greeks(&mut agg, 52000.0);
-        assert!(agg.check_rebalance(now()).is_some());
-    }
-
-    #[rstest]
-    fn test_hysteresis_exact_strike_gap_boundary() {
-        let lower = Price::from("9007199253.999000000");
-        let upper = Price::from("9007199253.999002800");
-        let blocked = Price::from("9007199253.999001673");
-        let allowed = Price::from("9007199253.999001680");
-        let mut instruments = HashMap::new();
-        instruments.insert(
-            InstrumentId::from("BTC-LOW-C.DERIBIT"),
-            (lower, OptionKind::Call),
-        );
-        instruments.insert(
-            InstrumentId::from("BTC-HIGH-C.DERIBIT"),
-            (upper, OptionKind::Call),
-        );
-        let mut tracker = AtmTracker::new();
-        tracker.set_initial_price(lower);
-        let mut agg = OptionChainAggregator::new(
-            make_series_id(),
-            StrikeRange::AtmRelative {
-                strikes_above: 0,
-                strikes_below: 0,
-            },
-            tracker,
-            instruments,
-        );
-        agg.set_hysteresis(0.6);
-        agg.set_cooldown_ns(DurationNanos::default());
-
-        agg.atm_tracker_mut().set_initial_price(blocked);
-        assert!(agg.check_rebalance(now()).is_none());
-
-        agg.atm_tracker_mut().set_initial_price(allowed);
-        assert!(agg.check_rebalance(now()).is_some());
-    }
-
-    #[rstest]
-    fn test_zero_hysteresis_disables_guard() {
-        let mut agg = make_multi_strike_aggregator();
-        agg.set_hysteresis(0.0);
-        agg.set_cooldown_ns(DurationNanos::default());
-
-        set_atm_via_greeks(&mut agg, 50000.0);
-        let action = agg.check_rebalance(now()).unwrap();
-        agg.apply_rebalance(&action, now());
-
-        // Any shift past the strike boundary triggers rebalance
-        set_atm_via_greeks(&mut agg, 52500.0);
-        assert!(agg.check_rebalance(now()).is_some());
-    }
-
-    // -- Cooldown tests --
-
-    #[rstest]
-    fn test_cooldown_blocks_rapid_rebalance() {
-        let mut agg = make_multi_strike_aggregator();
-        agg.set_hysteresis(0.0);
-        agg.set_cooldown_ns(DurationNanos::from_secs(5));
-
-        set_atm_via_greeks(&mut agg, 50000.0);
-        let t0 = now();
-        let action = agg.check_rebalance(t0).unwrap();
-        agg.apply_rebalance(&action, t0);
-
-        // Shift ATM immediately: cooldown blocks
-        set_atm_via_greeks(&mut agg, 55000.0);
-        let t1 = UnixNanos::from(t0.as_u64() + 1_000_000_000); // 1s later
-        assert!(agg.check_rebalance(t1).is_none());
-    }
-
-    #[rstest]
-    fn test_cooldown_allows_after_elapsed() {
-        let mut agg = make_multi_strike_aggregator();
-        agg.set_hysteresis(0.0);
-        agg.set_cooldown_ns(DurationNanos::from_secs(5));
-
-        set_atm_via_greeks(&mut agg, 50000.0);
-        let t0 = now();
-        let action = agg.check_rebalance(t0).unwrap();
-        agg.apply_rebalance(&action, t0);
-
-        // Shift ATM after cooldown elapses
-        set_atm_via_greeks(&mut agg, 55000.0);
-        let t1 = UnixNanos::from(t0.as_u64() + 6_000_000_000); // 6s later
-        assert!(agg.check_rebalance(t1).is_some());
-    }
-
-    #[rstest]
-    fn test_zero_cooldown_disables_guard() {
-        let mut agg = make_multi_strike_aggregator();
-        agg.set_hysteresis(0.0);
-        agg.set_cooldown_ns(DurationNanos::default());
-
-        set_atm_via_greeks(&mut agg, 50000.0);
-        let t0 = now();
-        let action = agg.check_rebalance(t0).unwrap();
-        agg.apply_rebalance(&action, t0);
-
-        // Shift ATM immediately: no cooldown block
-        set_atm_via_greeks(&mut agg, 55000.0);
-        assert!(agg.check_rebalance(t0).is_some());
-    }
-
-    // -- Pending greeks tests --
-
-    #[rstest]
     fn test_pending_greeks_consumed_on_first_quote() {
         let (mut agg, call_id, _) = make_aggregator();
 
@@ -1564,8 +1090,9 @@ mod tests {
             ts_init: UnixNanos::from(25),
             ..Default::default()
         };
+
         agg.update_greeks(&greeks);
-        assert_eq!(agg.pending_greeks_count(), 1);
+        assert_eq!(agg.pending_greeks.len(), 1);
 
         let pending_slice = agg.snapshot(UnixNanos::from(30));
         assert!(pending_slice.is_empty());
@@ -1574,231 +1101,16 @@ mod tests {
 
         let quote = make_quote(call_id, "100.00", "101.00");
         agg.update_quote(&quote);
-        assert_eq!(agg.pending_greeks_count(), 0);
+        assert!(agg.pending_greeks.is_empty());
 
         let slice = agg.snapshot(UnixNanos::from(40));
         let strike = Price::from("50000");
+        assert_eq!(agg.call_buffer.len(), 1);
+        assert!(agg.put_buffer.is_empty());
         assert_eq!(slice.get_call_quote(&strike), Some(&quote));
         assert_eq!(slice.get_call_greeks(&strike), Some(&greeks));
         assert_eq!(slice.ts_event, UnixNanos::from(20));
         assert_eq!(slice.ts_init, UnixNanos::from(40));
-    }
-
-    // -- ts_event tracking tests --
-
-    #[rstest]
-    fn test_snapshot_ts_event_reflects_max_quote_timestamp() {
-        let (mut agg, call_id, put_id) = make_aggregator();
-
-        let quote1 = QuoteTick::new(
-            call_id,
-            Price::from("100.00"),
-            Price::from("101.00"),
-            Quantity::from("1.0"),
-            Quantity::from("1.0"),
-            UnixNanos::from(500_u64), // ts_event
-            UnixNanos::from(500_u64),
-        );
-        agg.update_quote(&quote1);
-
-        let quote2 = QuoteTick::new(
-            put_id,
-            Price::from("50.00"),
-            Price::from("51.00"),
-            Quantity::from("1.0"),
-            Quantity::from("1.0"),
-            UnixNanos::from(800_u64), // ts_event: later
-            UnixNanos::from(800_u64),
-        );
-        agg.update_quote(&quote2);
-
-        let slice = agg.snapshot(UnixNanos::from(1000_u64));
-        assert_eq!(slice.ts_event, UnixNanos::from(800_u64));
-        assert_eq!(slice.ts_init, UnixNanos::from(1000_u64));
-    }
-
-    #[rstest]
-    fn test_snapshot_event_time_after_greeks() {
-        let (mut agg, call_id, _) = make_aggregator();
-        let quote = make_quote(call_id, "100.00", "101.00");
-        agg.update_quote(&quote);
-
-        let greeks = OptionGreeks {
-            instrument_id: call_id,
-            ts_event: UnixNanos::from(2),
-            ..Default::default()
-        };
-
-        agg.update_greeks(&greeks);
-        let slice = agg.snapshot(UnixNanos::from(3));
-
-        assert_eq!(slice.get_call_greeks(&Price::from("50000")), Some(&greeks));
-        assert_eq!(slice.ts_event, UnixNanos::from(2));
-        assert_eq!(slice.ts_init, UnixNanos::from(3));
-    }
-
-    #[rstest]
-    fn test_snapshot_event_time_without_market_data() {
-        let (agg, _, _) = make_aggregator();
-        let slice = agg.snapshot(UnixNanos::from(1000_u64));
-
-        assert!(slice.is_empty());
-        assert_eq!(slice.ts_event, UnixNanos::from(0));
-        assert_eq!(slice.ts_init, UnixNanos::from(1000));
-    }
-
-    #[rstest]
-    fn test_snapshot_retains_buffered_data_during_hysteresis_window() {
-        // Setup: 3 strikes at 47500/50000/52500, AtmRelative +-1, hysteresis enabled
-        let strikes = [47500, 50000, 52500];
-        let mut instruments = HashMap::new();
-
-        for s in &strikes {
-            let strike = Price::from(&s.to_string());
-            let call_id = InstrumentId::from(&format!("BTC-20240101-{s}-C.DERIBIT"));
-            instruments.insert(call_id, (strike, OptionKind::Call));
-        }
-        let tracker = AtmTracker::new();
-        let mut agg = OptionChainAggregator::new(
-            make_series_id(),
-            StrikeRange::AtmRelative {
-                strikes_above: 1,
-                strikes_below: 1,
-            },
-            tracker,
-            instruments,
-        );
-        agg.set_hysteresis(0.6);
-        agg.set_cooldown_ns(DurationNanos::default());
-
-        // Set ATM to 50000, rebalance -> active: {47500, 50000, 52500}
-        set_atm_via_greeks(&mut agg, 50000.0);
-        let action = agg.check_rebalance(now()).unwrap();
-        agg.apply_rebalance(&action, now());
-        assert_eq!(agg.instrument_ids().len(), 3);
-
-        // Buffer quotes for all active strikes
-        let q1 = make_quote(
-            InstrumentId::from("BTC-20240101-47500-C.DERIBIT"),
-            "3000.00",
-            "3100.00",
-        );
-        let q2 = make_quote(
-            InstrumentId::from("BTC-20240101-50000-C.DERIBIT"),
-            "1500.00",
-            "1600.00",
-        );
-        let q3 = make_quote(
-            InstrumentId::from("BTC-20240101-52500-C.DERIBIT"),
-            "500.00",
-            "600.00",
-        );
-        agg.update_quote(&q1);
-        agg.update_quote(&q2);
-        agg.update_quote(&q3);
-        assert_eq!(agg.call_buffer_len(), 3);
-
-        // Move ATM slightly toward 52500 but within hysteresis band (no rebalance)
-        set_atm_via_greeks(&mut agg, 51000.0);
-        assert!(agg.check_rebalance(now()).is_none());
-
-        // Snapshot must still include all 3 buffered strikes
-        let slice = agg.snapshot(UnixNanos::from(100_u64));
-        assert_eq!(slice.call_count(), 3);
-    }
-
-    #[rstest]
-    fn test_remove_instrument_from_catalog() {
-        let (mut agg, call_id, put_id) = make_aggregator();
-        assert_eq!(agg.instruments().len(), 2);
-
-        let removed = agg.remove_instrument(&call_id);
-        assert!(removed);
-        assert_eq!(agg.instruments().len(), 1);
-        assert!(!agg.active_ids().contains(&call_id));
-        assert!(agg.instruments().contains_key(&put_id));
-    }
-
-    #[rstest]
-    fn test_remove_instrument_cleans_buffer() {
-        let (mut agg, call_id, _) = make_aggregator();
-        let quote = make_quote(call_id, "100.00", "101.00");
-        agg.update_quote(&quote);
-        assert_eq!(agg.call_buffer_len(), 1);
-
-        let _ = agg.remove_instrument(&call_id);
-        // No sibling call at same strike, buffer entry should be removed
-        assert_eq!(agg.call_buffer_len(), 0);
-    }
-
-    #[rstest]
-    fn test_remove_instrument_preserves_sibling_buffer() {
-        let (mut agg, call_id, _) = make_aggregator();
-        // Add a second call at the same strike
-        let sibling_id = InstrumentId::from("BTC-20240101-50000-C2.DERIBIT");
-        let strike = Price::from("50000");
-        let _ = agg.add_instrument(sibling_id, strike, OptionKind::Call);
-
-        let quote = make_quote(call_id, "100.00", "101.00");
-        agg.update_quote(&quote);
-        assert_eq!(agg.call_buffer_len(), 1);
-
-        // Remove original: sibling still shares the strike+kind
-        let _ = agg.remove_instrument(&call_id);
-        assert_eq!(agg.call_buffer_len(), 1); // buffer preserved
-        assert!(agg.instruments().contains_key(&sibling_id));
-    }
-
-    #[rstest]
-    fn test_relisted_contract_clears_retained_quote_and_greeks() {
-        let (mut agg, call_id, _) = make_aggregator();
-        let sibling_id = InstrumentId::from("BTC-20240101-50000-C2.DERIBIT");
-        let strike = Price::from("50000");
-        let quote = make_quote(call_id, "100.00", "101.00");
-
-        let greeks = OptionGreeks {
-            instrument_id: call_id,
-            underlying_price: Some(50_000.0),
-            ..Default::default()
-        };
-
-        let trade = TradeTick::new(
-            call_id,
-            Price::from("99.00"),
-            Quantity::from("1"),
-            AggressorSide::Buy,
-            TradeId::from("relisted"),
-            2.into(),
-            2.into(),
-        );
-
-        assert!(agg.add_instrument(sibling_id, strike, OptionKind::Call));
-        agg.update_quote(&quote);
-        agg.update_greeks(&greeks);
-        assert!(agg.remove_instrument(&call_id));
-
-        let retired = agg.snapshot(1.into());
-        let entry = retired.get_call(&strike).unwrap();
-        assert_eq!(entry.quote, Some(quote));
-        assert_eq!(entry.greeks, Some(greeks));
-        assert_eq!(entry.trade, None);
-
-        assert!(agg.add_instrument(call_id, strike, OptionKind::Call));
-        assert!(agg.update_trade(&trade));
-
-        let relisted = agg.snapshot(trade.ts_init);
-        let entry = relisted.get_call(&strike).unwrap();
-        assert_eq!(entry.quote, None);
-        assert_eq!(entry.greeks, None);
-        assert_eq!(entry.trade, Some(trade));
-    }
-
-    #[rstest]
-    fn test_remove_instrument_unknown_noop() {
-        let (mut agg, _, _) = make_aggregator();
-        let unknown = InstrumentId::from("ETH-20240101-3000-C.DERIBIT");
-        assert!(!agg.remove_instrument(&unknown));
-        assert_eq!(agg.instruments().len(), 2);
     }
 
     #[rstest]
@@ -1813,243 +1125,10 @@ mod tests {
             ..Default::default()
         };
         agg.update_greeks(&greeks);
-        assert_eq!(agg.pending_greeks_count(), 1);
+        assert_eq!(agg.pending_greeks.len(), 1);
 
-        let _ = agg.remove_instrument(&call_id);
-        assert_eq!(agg.pending_greeks_count(), 0);
-    }
-
-    #[rstest]
-    fn test_is_catalog_empty_after_full_removal() {
-        let (mut agg, call_id, put_id) = make_aggregator();
-        assert!(!agg.is_catalog_empty());
-
-        let _ = agg.remove_instrument(&call_id);
-        assert!(!agg.is_catalog_empty());
-
-        let _ = agg.remove_instrument(&put_id);
-        assert!(agg.is_catalog_empty());
-    }
-
-    // -- Expiry guard tests --
-
-    #[rstest]
-    fn test_expired_quote_is_dropped() {
-        let (mut agg, call_id, _) = make_aggregator();
-        // Series expires at 1_700_000_000_000_000_000; send quote AT that timestamp
-        let expired_quote = QuoteTick::new(
-            call_id,
-            Price::from("100.00"),
-            Price::from("101.00"),
-            Quantity::from("1.0"),
-            Quantity::from("1.0"),
-            UnixNanos::from(1_700_000_000_000_000_000_u64),
-            UnixNanos::from(1_700_000_000_000_000_000_u64),
-        );
-        agg.update_quote(&expired_quote);
-        assert!(agg.is_buffer_empty());
-    }
-
-    #[rstest]
-    fn test_expired_greeks_are_dropped() {
-        let (mut agg, call_id, _) = make_aggregator();
-        // First add a valid quote so greeks would normally land in the buffer
-        let quote = make_quote(call_id, "100.00", "101.00");
-        agg.update_quote(&quote);
-        assert_eq!(agg.call_buffer_len(), 1);
-
-        // Send greeks at expiry timestamp: should be dropped
-        let greeks = OptionGreeks {
-            instrument_id: call_id,
-            ts_event: UnixNanos::from(1_700_000_000_000_000_000_u64),
-            greeks: OptionGreekValues {
-                delta: 0.55,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        agg.update_greeks(&greeks);
-
-        let strike = Price::from("50000");
-        assert!(agg.get_call_greeks_from_buffer(&strike).is_none());
-    }
-
-    // -- Delta range tests --
-
-    /// Builds a `Delta`-range aggregator over `strikes` (call + put per strike),
-    /// with hysteresis and cooldown disabled so rebalance decisions reflect pure
-    /// delta resolution.
-    fn make_delta_aggregator(
-        strikes: &[i64],
-        target: f64,
-        tolerance: f64,
-    ) -> OptionChainAggregator {
-        let mut instruments = HashMap::new();
-
-        for s in strikes {
-            let strike = Price::from(&s.to_string());
-            instruments.insert(option_id(*s, OptionKind::Call), (strike, OptionKind::Call));
-            instruments.insert(option_id(*s, OptionKind::Put), (strike, OptionKind::Put));
-        }
-        let tracker = AtmTracker::new();
-        let mut agg = OptionChainAggregator::new(
-            make_series_id(),
-            StrikeRange::Delta { target, tolerance },
-            tracker,
-            instruments,
-        );
-        agg.set_hysteresis(0.0);
-        agg.set_cooldown_ns(DurationNanos::default());
-        agg
-    }
-
-    fn option_id(strike: i64, kind: OptionKind) -> InstrumentId {
-        let suffix = match kind {
-            OptionKind::Call => "C",
-            OptionKind::Put => "P",
-        };
-        InstrumentId::from(&format!("BTC-20240101-{strike}-{suffix}.DERIBIT"))
-    }
-
-    /// Feeds a quote then greeks (with the given `delta`) for one option leg.
-    fn feed_quote_and_greeks(
-        agg: &mut OptionChainAggregator,
-        strike: i64,
-        kind: OptionKind,
-        delta: f64,
-    ) {
-        let id = option_id(strike, kind);
-        agg.update_quote(&make_quote(id, "100.00", "101.00"));
-        agg.update_greeks(&OptionGreeks {
-            instrument_id: id,
-            greeks: OptionGreekValues {
-                delta,
-                ..Default::default()
-            },
-            ..Default::default()
-        });
-    }
-
-    #[rstest]
-    #[case(0.30, 0.30, 0.03, true)] // exact target
-    #[case(-0.30, 0.30, 0.03, true)] // negative delta, magnitude matches
-    #[case(0.28, 0.30, 0.03, true)] // inside band, below target
-    #[case(0.32, 0.30, 0.03, true)] // inside band, above target
-    #[case(0.20, 0.30, 0.03, false)] // below band
-    #[case(0.40, 0.30, 0.03, false)] // above band
-    fn test_delta_within_band(
-        #[case] delta: f64,
-        #[case] target: f64,
-        #[case] tolerance: f64,
-        #[case] expected: bool,
-    ) {
-        assert_eq!(
-            OptionChainAggregator::delta_within_band(delta, target, tolerance),
-            expected
-        );
-    }
-
-    #[rstest]
-    fn test_delta_target_hit() {
-        let strikes = [40000, 45000, 50000, 55000, 60000];
-        let mut agg = make_delta_aggregator(&strikes, 0.30, 0.03);
-        set_atm_via_greeks(&mut agg, 50000.0);
-        agg.recompute_active_set();
-        assert_eq!(agg.instrument_ids().len(), 10);
-
-        // Only the 55000 call sits at the 0.30 target.
-        feed_quote_and_greeks(&mut agg, 40000, OptionKind::Call, 0.95);
-        feed_quote_and_greeks(&mut agg, 40000, OptionKind::Put, -0.95);
-        feed_quote_and_greeks(&mut agg, 45000, OptionKind::Call, 0.80);
-        feed_quote_and_greeks(&mut agg, 45000, OptionKind::Put, -0.80);
-        feed_quote_and_greeks(&mut agg, 50000, OptionKind::Call, 0.55);
-        feed_quote_and_greeks(&mut agg, 50000, OptionKind::Put, -0.55);
-        feed_quote_and_greeks(&mut agg, 55000, OptionKind::Call, 0.30);
-        feed_quote_and_greeks(&mut agg, 55000, OptionKind::Put, -0.12);
-        feed_quote_and_greeks(&mut agg, 60000, OptionKind::Call, 0.12);
-        feed_quote_and_greeks(&mut agg, 60000, OptionKind::Put, -0.10);
-
-        let slice = agg.snapshot(now());
-        assert_eq!(
-            slice.calls.keys().copied().collect::<Vec<_>>(),
-            [Price::from("55000")]
-        );
-        assert_eq!(
-            slice.puts.keys().copied().collect::<Vec<_>>(),
-            [Price::from("55000")]
-        );
-    }
-
-    #[rstest]
-    fn test_delta_tolerance_band() {
-        let strikes = [45000, 50000, 55000, 60000];
-        let mut agg = make_delta_aggregator(&strikes, 0.30, 0.05);
-        set_atm_via_greeks(&mut agg, 50000.0);
-        agg.recompute_active_set();
-
-        // Band is [0.25, 0.35]: 0.50 and 0.10 are outside, 0.32 and 0.30 inside.
-        feed_quote_and_greeks(&mut agg, 45000, OptionKind::Call, 0.50);
-        feed_quote_and_greeks(&mut agg, 45000, OptionKind::Put, -0.50);
-        feed_quote_and_greeks(&mut agg, 50000, OptionKind::Call, 0.32);
-        feed_quote_and_greeks(&mut agg, 50000, OptionKind::Put, -0.50);
-        feed_quote_and_greeks(&mut agg, 55000, OptionKind::Call, 0.30);
-        feed_quote_and_greeks(&mut agg, 55000, OptionKind::Put, -0.50);
-        feed_quote_and_greeks(&mut agg, 60000, OptionKind::Call, 0.10);
-        feed_quote_and_greeks(&mut agg, 60000, OptionKind::Put, -0.10);
-
-        assert_eq!(
-            agg.snapshot(now()).strikes(),
-            ["50000", "55000"].map(Price::from)
-        );
-    }
-
-    #[rstest]
-    fn test_delta_matches_put_by_magnitude() {
-        let strikes = [45000, 50000, 55000];
-        let mut agg = make_delta_aggregator(&strikes, 0.30, 0.03);
-        set_atm_via_greeks(&mut agg, 50000.0);
-        agg.recompute_active_set();
-
-        // Only the 45000 put matches the target, isolating put-side matching.
-        feed_quote_and_greeks(&mut agg, 45000, OptionKind::Call, 0.55);
-        feed_quote_and_greeks(&mut agg, 45000, OptionKind::Put, -0.30);
-        feed_quote_and_greeks(&mut agg, 50000, OptionKind::Call, 0.55);
-        feed_quote_and_greeks(&mut agg, 50000, OptionKind::Put, -0.55);
-        feed_quote_and_greeks(&mut agg, 55000, OptionKind::Call, 0.55);
-        feed_quote_and_greeks(&mut agg, 55000, OptionKind::Put, -0.55);
-
-        let slice = agg.snapshot(now());
-        assert_eq!(
-            slice.calls.keys().copied().collect::<Vec<_>>(),
-            [Price::from("45000")]
-        );
-        assert_eq!(
-            slice.puts.keys().copied().collect::<Vec<_>>(),
-            [Price::from("45000")]
-        );
-    }
-
-    #[rstest]
-    fn test_delta_no_greeks_falls_back_to_atm_window() {
-        // 13 strikes so the ATM-relative fallback window is a proper subset.
-        let strikes: Vec<i64> = (0..13).map(|i| 40000 + i * 1000).collect();
-        let mut agg = make_delta_aggregator(&strikes, 0.25, 0.05);
-        set_atm_via_greeks(&mut agg, 46000.0); // centered
-
-        agg.recompute_active_set();
-
-        for strike in &strikes {
-            let id = option_id(*strike, OptionKind::Call);
-            agg.update_quote(&make_quote(id, "100.00", "101.00"));
-        }
-
-        let slice = agg.snapshot(now());
-        let fallback: Vec<_> = (41000..=51000)
-            .step_by(1000)
-            .map(|strike| Price::from(strike.to_string().as_str()))
-            .collect();
-        assert_eq!(slice.strikes(), fallback);
-        assert!(slice.calls.values().all(|leg| leg.greeks.is_none()));
+        assert!(agg.remove_instrument(&call_id));
+        assert!(agg.pending_greeks.is_empty());
     }
 
     #[rstest]
@@ -2074,9 +1153,10 @@ mod tests {
             },
             ..Default::default()
         });
-        assert_eq!(agg.pending_greeks_count(), 1);
 
-        let slice = agg.snapshot(now());
+        assert_eq!(agg.pending_greeks.len(), 1);
+
+        let slice = agg.snapshot(1.into());
         assert!(slice.calls.is_empty());
         assert_eq!(
             slice.puts.keys().copied().collect::<Vec<_>>(),
@@ -2084,39 +1164,143 @@ mod tests {
         );
     }
 
-    #[rstest]
-    fn test_delta_waits_for_fallback_window_greeks_before_narrowing() {
-        let mut agg = make_delta_aggregator(&[45000, 50000, 55000], 0.30, 0.03);
-        set_atm_via_greeks(&mut agg, 50000.0);
-        agg.recompute_active_set();
-
-        feed_quote_and_greeks(&mut agg, 55000, OptionKind::Call, 0.30);
-        let call = option_id(50000, OptionKind::Call);
-        agg.update_quote(&make_quote(call, "100.00", "101.00"));
-
-        let slice = agg.snapshot(now());
-        assert_eq!(slice.strikes(), ["50000", "55000"].map(Price::from));
-        assert_eq!(slice.calls[&Price::from("50000")].greeks, None);
+    fn rebalanced_aggregator(cooldown_secs: u64) -> OptionChainAggregator {
+        let mut agg = make_multi_strike_aggregator();
+        agg.hysteresis = 0.0;
+        agg.cooldown_ns = DurationNanos::from_secs(cooldown_secs);
+        apply_initial_rebalance(&mut agg, INITIAL_REBALANCE_TS);
+        agg
     }
 
     #[rstest]
-    fn test_delta_updates_selection_without_resubscribing() {
-        let mut agg = make_delta_aggregator(&[45000, 50000, 55000], 0.30, 0.03);
-        set_atm_via_greeks(&mut agg, 50000.0);
-        let initial_ids: HashSet<_> = agg.recompute_active_set().into_iter().collect();
-        for strike in [45000, 50000, 55000] {
-            feed_quote_and_greeks(&mut agg, strike, OptionKind::Call, 0.55);
-            feed_quote_and_greeks(&mut agg, strike, OptionKind::Put, -0.55);
+    fn test_check_rebalance_atm_unchanged_returns_none() {
+        let mut agg = rebalanced_aggregator(0);
+        assert_eq!(agg.last_atm_strike, Some(Price::from("50000")));
+
+        set_atm_via_greeks(&mut agg, 50200.0);
+        assert_eq!(agg.check_rebalance(INITIAL_REBALANCE_TS), None);
+    }
+
+    #[rstest]
+    #[case::before(1, false)]
+    #[case::after(6, true)]
+    fn test_cooldown_without_hysteresis(#[case] elapsed_secs: u64, #[case] allowed: bool) {
+        let mut agg = rebalanced_aggregator(5);
+        set_atm_via_greeks(&mut agg, 55000.0);
+
+        let now = INITIAL_REBALANCE_TS + DurationNanos::from_secs(elapsed_secs);
+        assert_eq!(agg.check_rebalance(now).is_some(), allowed);
+    }
+
+    #[rstest]
+    #[case::same_strike(51000.0, false)]
+    #[case::below_threshold(51499.99, false)]
+    #[case::above_threshold(52000.0, true)]
+    fn test_hysteresis_without_cooldown(#[case] forward: f64, #[case] allowed: bool) {
+        let mut agg = make_call_aggregator();
+        agg.cooldown_ns = DurationNanos::default();
+        apply_initial_rebalance(&mut agg, INITIAL_REBALANCE_TS);
+        assert_eq!(agg.last_atm_strike, Some(Price::from("50000")));
+
+        set_atm_via_greeks(&mut agg, forward);
+        let action = agg.check_rebalance(INITIAL_REBALANCE_TS);
+        if allowed {
+            let action = action.unwrap();
+            assert!(action.add.is_empty());
+            assert_eq!(action.remove, [option_id(47500, OptionKind::Call)]);
+        } else {
+            assert_eq!(action, None);
         }
+    }
 
-        feed_quote_and_greeks(&mut agg, 55000, OptionKind::Call, 0.30);
-        assert_eq!(agg.snapshot(now()).strikes(), [Price::from("55000")]);
+    #[rstest]
+    #[case::zero_hysteresis(51499.99)]
+    #[case::next_strike(52500.0)]
+    #[case::zero_cooldown(55000.0)]
+    fn test_rebalance_without_guards(#[case] forward: f64) {
+        let mut agg = rebalanced_aggregator(0);
 
-        feed_quote_and_greeks(&mut agg, 55000, OptionKind::Call, 0.45);
-        feed_quote_and_greeks(&mut agg, 45000, OptionKind::Put, -0.30);
+        set_atm_via_greeks(&mut agg, forward);
+        let shift = agg.check_rebalance(INITIAL_REBALANCE_TS).unwrap();
+        assert!(shift.add.contains(&option_id(55000, OptionKind::Call)));
+        assert!(shift.remove.contains(&option_id(47500, OptionKind::Put)));
+    }
 
-        assert_eq!(agg.snapshot(now()).strikes(), [Price::from("45000")]);
-        assert_eq!(agg.active_ids(), &initial_ids);
-        assert!(agg.check_rebalance(now()).is_none());
+    #[rstest]
+    fn test_add_instrument_available_for_immediate_rebalance() {
+        let mut agg = rebalanced_aggregator(0);
+        assert_instruments(agg.instrument_ids(), &[47500, 50000, 52500]);
+
+        let id = option_id(57500, OptionKind::Call);
+        assert!(agg.add_instrument(id, Price::from("57500"), OptionKind::Call));
+        assert!(!agg.active_ids().contains(&id));
+
+        set_atm_via_greeks(&mut agg, 57500.0);
+        let action = agg.check_rebalance(INITIAL_REBALANCE_TS).unwrap();
+        agg.apply_rebalance(&action, INITIAL_REBALANCE_TS);
+
+        let mut expected: HashSet<_> = instruments(&[55000]).into_keys().collect();
+        expected.insert(id);
+        assert_eq!(agg.active_ids(), &expected);
+    }
+
+    #[rstest]
+    fn test_apply_rebalance_cleans_buffers() {
+        let mut agg = rebalanced_aggregator(0);
+        assert_instruments(agg.instrument_ids(), &[47500, 50000, 52500]);
+
+        let call = option_id(47500, OptionKind::Call);
+
+        let quote = QuoteTick {
+            ts_event: UnixNanos::from(20),
+            ts_init: UnixNanos::from(25),
+            ..make_quote(call, "100.00", "101.00")
+        };
+
+        let retained = option_id(52500, OptionKind::Call);
+        let retained_quote = make_quote(retained, "20.00", "21.00");
+        agg.update_quote(&quote);
+        agg.update_quote(&retained_quote);
+        assert_eq!(agg.call_buffer.len(), 2);
+        assert!(agg.put_buffer.is_empty());
+
+        let put = option_id(47500, OptionKind::Put);
+        let put_quote = make_quote(put, "5.00", "6.00");
+        agg.update_quote(&put_quote);
+
+        let removed_greeks = OptionGreeks {
+            instrument_id: option_id(50000, OptionKind::Call),
+            ..Default::default()
+        };
+
+        let retained_greeks = OptionGreeks {
+            instrument_id: option_id(52500, OptionKind::Put),
+            ..Default::default()
+        };
+
+        agg.update_greeks(&removed_greeks);
+        agg.update_greeks(&retained_greeks);
+        assert_eq!(agg.put_buffer.len(), 1);
+        assert_eq!(agg.pending_greeks.len(), 2);
+
+        set_atm_via_greeks(&mut agg, 55000.0);
+        let shift = agg.check_rebalance(INITIAL_REBALANCE_TS).unwrap();
+        agg.apply_rebalance(&shift, INITIAL_REBALANCE_TS);
+        assert_instruments(agg.instrument_ids(), &[52500, 55000]);
+        let slice = agg.snapshot(30.into());
+
+        assert_eq!(agg.call_buffer.len(), 1);
+        assert!(agg.put_buffer.is_empty());
+        assert_eq!(
+            agg.pending_greeks,
+            HashMap::from([(retained_greeks.instrument_id, retained_greeks)])
+        );
+        assert_eq!(slice.get_call_quote(&Price::from("47500")), None);
+        assert_eq!(
+            slice.get_call_quote(&Price::from("52500")),
+            Some(&retained_quote)
+        );
+        assert_eq!(slice.ts_event, UnixNanos::from(20));
+        assert_eq!(slice.ts_init, UnixNanos::from(30));
     }
 }

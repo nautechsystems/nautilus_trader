@@ -42,6 +42,7 @@ from nautilus_trader.model import Venue
 from nautilus_trader.testkit.providers import TestDataProvider
 from nautilus_trader.testkit.providers import TestInstrumentProvider
 from nautilus_trader.trading import Strategy
+from nautilus_trader.trading import TwapAlgorithm
 
 
 # %% [markdown]
@@ -241,9 +242,8 @@ engine.add_strategy(strategy=strategy)
 
 # %%
 # Add the native TWAP execution algorithm
-engine.add_native_exec_algorithm(
-    "TwapAlgorithm",
-    ExecutionAlgorithmConfig(exec_algorithm_id=ExecAlgorithmId("TWAP")),
+engine.add_exec_algorithm(
+    TwapAlgorithm(ExecutionAlgorithmConfig(exec_algorithm_id=ExecAlgorithmId("TWAP"))),
 )
 
 # %% [markdown]

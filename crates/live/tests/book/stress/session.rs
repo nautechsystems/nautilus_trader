@@ -594,6 +594,7 @@ impl<V: StressVenue> Session<V> {
 
         let book = self.books.entry(instrument_id).or_default();
         book.batches += 1;
+
         if deltas
             .deltas
             .first()

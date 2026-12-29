@@ -28,10 +28,12 @@ use std::{
     time::Duration,
 };
 
+use ahash::AHashMap;
+use anyhow::Context;
 use arc_swap::ArcSwap;
 #[cfg(test)]
 use nautilus_core::string::secret::REDACTED;
-use nautilus_core::{AtomicMap, string::secret::SecretString};
+use nautilus_core::{AtomicMap, datetime::MILLISECONDS_IN_SECOND, string::secret::SecretString};
 use nautilus_live::{
     SocketControl,
     book::snapshot::SnapshotGate,
@@ -43,15 +45,16 @@ use nautilus_model::{
     instruments::{Instrument, InstrumentAny},
 };
 use nautilus_network::{
-    ConnectionUrl,
+    ConnectionUrl, TransportError,
     http::create_standard_nautilus_headers,
     mode::ConnectionMode,
     ratelimiter::quota::Quota,
     websocket::{
         SubscriptionState, TransportBackend, WebSocketClient, WebSocketConfig,
-        channel_message_handler,
+        channel_epoch_message_handler, channel_message_handler,
     },
 };
+use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
 
@@ -66,7 +69,10 @@ use crate::{
     },
     websocket::{
         error::CoinbaseWsError,
-        handler::{FeedHandler, HandlerCommand, NautilusWsMessage},
+        handler::{
+            BookCommand, BookWriteCancellation, FeedCommand, FeedCommands, FeedFrames, FeedHandler,
+            FeedOutput, HandlerCommand, NautilusWsMessage,
+        },
         messages::{CoinbaseWsAction, CoinbaseWsSubscription},
     },
 };
@@ -97,14 +103,17 @@ pub struct CoinbaseWebSocketClient {
     url: ConnectionUrl,
     connection_mode: Arc<ArcSwap<AtomicU8>>,
     signal: Arc<AtomicBool>,
-    cmd_tx: Arc<tokio::sync::RwLock<tokio::sync::mpsc::UnboundedSender<HandlerCommand>>>,
-    out_rx: Option<tokio::sync::mpsc::UnboundedReceiver<NautilusWsMessage>>,
+    cmd_tx: Arc<tokio::sync::RwLock<tokio::sync::mpsc::UnboundedSender<FeedCommand>>>,
+    out_rx: Option<FeedReceiver>,
     instruments: Arc<AtomicMap<InstrumentId, InstrumentAny>>,
     /// Maps a canonical wire `product_id` to the `product_id` the caller
     /// subscribed or submitted with. Coinbase rewrites aliased products to
     /// their canonical form on the wire (e.g. `BTC-USDC -> BTC-USD`), so
     /// inbound messages must be re-keyed to the caller's id before parsing.
     subscription_aliases: Arc<AtomicMap<Ustr, Ustr>>,
+    book_subscriptions: Arc<Mutex<AHashMap<Ustr, BookSubscription>>>,
+    market_data_subscriptions: Arc<AtomicMap<MarketDataTopic, Vec<InstrumentId>>>,
+    route_market_data: bool,
     bar_types: ahash::AHashMap<String, BarType>,
     subscriptions: SubscriptionState,
     credential: Option<CoinbaseCredential>,
@@ -112,6 +121,7 @@ pub struct CoinbaseWebSocketClient {
     task_handle: TaskSlot<()>,
     shutdown_errors: Vec<String>,
     transport_backend: TransportBackend,
+    connect_timeout_ms: u64,
     proxy_url: Option<SecretString>,
     socket_control: Option<SocketControl>,
 }
@@ -126,6 +136,9 @@ impl Clone for CoinbaseWebSocketClient {
             out_rx: None,
             instruments: Arc::clone(&self.instruments),
             subscription_aliases: Arc::clone(&self.subscription_aliases),
+            book_subscriptions: Arc::clone(&self.book_subscriptions),
+            market_data_subscriptions: Arc::clone(&self.market_data_subscriptions),
+            route_market_data: self.route_market_data,
             bar_types: self.bar_types.clone(),
             subscriptions: self.subscriptions.clone(),
             credential: self.credential.clone(),
@@ -133,6 +146,7 @@ impl Clone for CoinbaseWebSocketClient {
             task_handle: TaskSlot::new(),
             shutdown_errors: Vec::new(),
             transport_backend: self.transport_backend,
+            connect_timeout_ms: self.connect_timeout_ms,
             proxy_url: self.proxy_url.clone(),
             socket_control: self.socket_control.clone(),
         }
@@ -154,6 +168,9 @@ impl CoinbaseWebSocketClient {
             out_rx: None,
             instruments: Arc::new(AtomicMap::new()),
             subscription_aliases: Arc::new(AtomicMap::new()),
+            book_subscriptions: Arc::new(Mutex::new(AHashMap::new())),
+            market_data_subscriptions: Arc::new(AtomicMap::new()),
+            route_market_data: false,
             bar_types: ahash::AHashMap::new(),
             subscriptions: SubscriptionState::new('|'),
             credential: None,
@@ -161,9 +178,20 @@ impl CoinbaseWebSocketClient {
             task_handle: TaskSlot::new(),
             shutdown_errors: Vec::new(),
             transport_backend,
+            connect_timeout_ms: RECONNECT_TIMEOUT.as_millis() as u64,
             proxy_url: proxy_url.map(SecretString::from),
             socket_control: None,
         }
+    }
+
+    pub(crate) fn with_connect_timeout(mut self, timeout_secs: u64) -> Self {
+        self.connect_timeout_ms = timeout_secs.saturating_mul(MILLISECONDS_IN_SECOND);
+        self
+    }
+
+    pub(crate) fn with_market_data_routing(mut self) -> Self {
+        self.route_market_data = true;
+        self
     }
 
     /// Configures socket state reporting and reconnect control.
@@ -193,7 +221,7 @@ impl CoinbaseWebSocketClient {
         self.account_id = Some(account_id);
 
         let cmd_tx = self.cmd_tx.read().await;
-        if let Err(e) = cmd_tx.send(HandlerCommand::SetAccountId(account_id)) {
+        if let Err(e) = cmd_tx.send(HandlerCommand::SetAccountId(account_id).into()) {
             log::debug!("Failed to send SetAccountId: {e}");
         }
     }
@@ -243,7 +271,6 @@ impl CoinbaseWebSocketClient {
         // Clear stop signal from any previous disconnect
         self.signal.store(false, Ordering::Relaxed);
 
-        let (message_handler, raw_rx) = channel_message_handler();
         let headers = create_standard_nautilus_headers();
 
         let cfg = WebSocketConfig {
@@ -253,7 +280,7 @@ impl CoinbaseWebSocketClient {
             // application-layer liveness comes from the heartbeats channel.
             heartbeat_interval_secs: Some(WS_HEARTBEAT_SECS),
             heartbeat_payload: None,
-            connect_timeout_ms: Some(RECONNECT_TIMEOUT.as_millis() as u64),
+            connect_timeout_ms: Some(self.connect_timeout_ms),
             reconnect_delay_initial_ms: Some(RECONNECT_BASE_BACKOFF.as_millis() as u64),
             reconnect_delay_max_ms: Some(RECONNECT_MAX_BACKOFF.as_millis() as u64),
             reconnect_backoff_factor: Some(RECONNECT_BACKOFF_FACTOR),
@@ -271,29 +298,17 @@ impl CoinbaseWebSocketClient {
             max_frame_size_bytes: None,
         };
 
-        let keyed_quotas = vec![(
-            COINBASE_RATE_LIMIT_KEY_SUBSCRIPTION.to_string(),
-            *COINBASE_WS_SUBSCRIPTION_QUOTA,
-        )];
+        let (client, raw_rx) = self.connect_transport(cfg).await?;
 
-        let client = WebSocketClient::builder()
-            .config(cfg)
-            .message_handler(message_handler)
-            .keyed_quotas(keyed_quotas)
-            .default_quota(*COINBASE_WS_CONNECTION_QUOTA)
-            .maybe_state_sink(self.socket_control.as_ref().map(SocketControl::sink))
-            .connect()
-            .await?;
-
-        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<HandlerCommand>();
-        let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel::<NautilusWsMessage>();
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (out_tx, out_rx) = feed_channel(self.route_market_data);
 
         self.out_rx = Some(out_rx);
         let connection_mode = client.connection_mode_atomic();
         let reconnect_handle = client.reconnect_handle();
         log::debug!("Coinbase WebSocket connected: {}", self.url.origin());
 
-        if let Err(e) = cmd_tx.send(HandlerCommand::SetClient(client)) {
+        if let Err(e) = cmd_tx.send(HandlerCommand::SetClient(client).into()) {
             anyhow::bail!("Failed to send SetClient command: {e}");
         }
 
@@ -306,16 +321,18 @@ impl CoinbaseWebSocketClient {
 
             // Restore bar type registrations from previous session
             for (key, bar_type) in &self.bar_types {
-                if let Err(e) = cmd_tx.send(HandlerCommand::AddBarType {
+                let command = HandlerCommand::AddBarType {
                     key: key.clone(),
                     bar_type: *bar_type,
-                }) {
+                };
+
+                if let Err(e) = cmd_tx.send(command.into()) {
                     log::error!("Failed to restore bar type {key}: {e}");
                 }
             }
 
             if let Some(account_id) = self.account_id
-                && let Err(e) = cmd_tx.send(HandlerCommand::SetAccountId(account_id))
+                && let Err(e) = cmd_tx.send(HandlerCommand::SetAccountId(account_id).into())
             {
                 log::error!("Failed to restore account_id: {e}");
             }
@@ -328,6 +345,7 @@ impl CoinbaseWebSocketClient {
                 &self.credential,
                 &cmd_tx,
                 Some(&out_tx),
+                &mut self.book_subscriptions.lock(),
             );
 
             *command_sender = cmd_tx.clone();
@@ -337,34 +355,46 @@ impl CoinbaseWebSocketClient {
 
         let signal = Arc::clone(&self.signal);
         let subscriptions = self.subscriptions.clone();
+        let book_subscriptions = Arc::clone(&self.book_subscriptions);
         let credential = self.credential.clone();
         let cmd_tx_reconnect = cmd_tx.clone();
         let aliases_for_handler = Arc::clone(&self.subscription_aliases);
+        let market_data_subscriptions = self
+            .route_market_data
+            .then(|| Arc::clone(&self.market_data_subscriptions));
         let instruments = Arc::clone(&self.instruments);
 
         if let Err(e) = self.task_handle.spawn(async move {
-            let mut handler = FeedHandler::new(signal, cmd_rx, raw_rx, aliases_for_handler)
-                .with_instruments(instruments);
+            let mut handler = FeedHandler::with_frames(
+                signal,
+                FeedCommands::Client(cmd_rx),
+                raw_rx,
+                aliases_for_handler,
+            )
+            .with_instruments(instruments)
+            .with_market_data_subscriptions(market_data_subscriptions);
 
             loop {
-                match handler.next().await {
-                    Some(NautilusWsMessage::Reconnected) => {
+                match handler.next_output().await {
+                    Some(FeedOutput::Message(NautilusWsMessage::Reconnected)) => {
+                        let mut books = book_subscriptions.lock();
                         subscriptions.reset_after_reconnect();
                         resubscribe_all(
                             &subscriptions,
                             &credential,
                             &cmd_tx_reconnect,
                             Some(&out_tx),
+                            &mut books,
                         );
 
-                        if let Err(e) = out_tx.send(NautilusWsMessage::Reconnected) {
-                            log::debug!("Output channel closed: {e}");
+                        if !out_tx.send(FeedOutput::Message(NautilusWsMessage::Reconnected)) {
+                            log::debug!("Output channel closed");
                             break;
                         }
                     }
                     Some(msg) => {
-                        if let Err(e) = out_tx.send(msg) {
-                            log::debug!("Output channel closed: {e}");
+                        if !out_tx.send(msg) {
+                            log::debug!("Output channel closed");
                             break;
                         }
                     }
@@ -380,6 +410,41 @@ impl CoinbaseWebSocketClient {
         }
 
         Ok(())
+    }
+
+    async fn connect_transport(
+        &self,
+        config: WebSocketConfig,
+    ) -> Result<(WebSocketClient, FeedFrames), TransportError> {
+        let keyed_quotas = vec![(
+            COINBASE_RATE_LIMIT_KEY_SUBSCRIPTION.to_string(),
+            *COINBASE_WS_SUBSCRIPTION_QUOTA,
+        )];
+        let state_sink = self.socket_control.as_ref().map(SocketControl::sink);
+
+        if self.route_market_data {
+            let (handler, frames) = channel_epoch_message_handler();
+            let client = WebSocketClient::epoch_builder()
+                .config(config)
+                .epoch_handler(handler)
+                .keyed_quotas(keyed_quotas)
+                .default_quota(*COINBASE_WS_CONNECTION_QUOTA)
+                .maybe_state_sink(state_sink)
+                .connect()
+                .await?;
+            Ok((client, FeedFrames::Connection(frames)))
+        } else {
+            let (handler, frames) = channel_message_handler();
+            let client = WebSocketClient::builder()
+                .config(config)
+                .message_handler(handler)
+                .keyed_quotas(keyed_quotas)
+                .default_quota(*COINBASE_WS_CONNECTION_QUOTA)
+                .maybe_state_sink(state_sink)
+                .connect()
+                .await?;
+            Ok((client, FeedFrames::Direct(frames)))
+        }
     }
 
     /// Subscribes to a channel for the given product IDs.
@@ -418,11 +483,14 @@ impl CoinbaseWebSocketClient {
 
         let cmd_tx = self.cmd_tx.read().await;
         cmd_tx
-            .send(HandlerCommand::Subscribe {
-                channel: sub.channel,
-                product_ids: sub.product_ids,
-                payload: sub.payload,
-            })
+            .send(
+                HandlerCommand::Subscribe {
+                    channel: sub.channel,
+                    product_ids: sub.product_ids,
+                    payload: sub.payload,
+                }
+                .into(),
+            )
             .map_err(|e| anyhow::anyhow!("Failed to send Subscribe command: {e}"))
     }
 
@@ -454,35 +522,341 @@ impl CoinbaseWebSocketClient {
 
         let cmd_tx = self.cmd_tx.read().await;
         cmd_tx
-            .send(HandlerCommand::Unsubscribe {
-                channel: unsub.channel,
-                product_ids: unsub.product_ids,
-                payload: unsub.payload,
-            })
+            .send(
+                HandlerCommand::Unsubscribe {
+                    channel: unsub.channel,
+                    product_ids: unsub.product_ids,
+                    payload: unsub.payload,
+                }
+                .into(),
+            )
             .map_err(|e| anyhow::anyhow!("Failed to send Unsubscribe command: {e}"))
     }
 
-    /// Subscribes to the `level2` channel for one product and waits for the write.
-    ///
-    /// `gate` opens once the subscribe frame is written; the book snapshot follows on the stream.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the payload cannot be built, the feed handler is unavailable, the
-    /// write fails, or `cancel` ends the write first.
-    pub(crate) async fn subscribe_book(
+    pub(crate) fn subscribe_market_data(
+        &self,
+        channel: CoinbaseWsChannel,
+        product_id: Ustr,
+        instrument_id: InstrumentId,
+    ) -> anyhow::Result<()> {
+        let current = self.market_data_subscriptions.load();
+        let topic = (channel, product_id);
+
+        let previous = current.iter().find_map(|(&topic, owners)| {
+            (topic.0 == channel && owners.contains(&instrument_id)).then_some(topic)
+        });
+
+        if previous
+            .is_some_and(|previous| previous == topic || previous.1 != instrument_id.symbol.inner())
+        {
+            return Ok(());
+        }
+
+        let mut subscriptions = (**current).clone();
+        let superseded = previous.filter(|previous| {
+            subscriptions.get_mut(previous).is_some_and(|owners| {
+                owners.retain(|&owner| owner != instrument_id);
+                owners.is_empty()
+            })
+        });
+
+        if let Some(superseded) = superseded {
+            subscriptions.remove(&superseded);
+        }
+
+        let owners = subscriptions.entry(topic).or_default();
+        let first = owners.is_empty();
+        owners.push(instrument_id);
+
+        if first {
+            self.update_market_data_subscription(
+                subscriptions,
+                topic,
+                CoinbaseWsAction::Subscribe,
+                superseded,
+            )
+        } else {
+            self.store_market_data_subscriptions(subscriptions, superseded);
+            Ok(())
+        }
+    }
+
+    pub(crate) fn unsubscribe_market_data(
+        &self,
+        channel: CoinbaseWsChannel,
+        instrument_id: InstrumentId,
+    ) -> anyhow::Result<()> {
+        let current = self.market_data_subscriptions.load();
+
+        let Some((&topic, owners)) = current.iter().find(|((subscribed_channel, _), owners)| {
+            *subscribed_channel == channel && owners.contains(&instrument_id)
+        }) else {
+            return Ok(());
+        };
+
+        let mut subscriptions = (**current).clone();
+        if owners.len() == 1 {
+            subscriptions.remove(&topic);
+            self.update_market_data_subscription(
+                subscriptions,
+                topic,
+                CoinbaseWsAction::Unsubscribe,
+                None,
+            )
+        } else {
+            let mut owners = owners.clone();
+            owners.retain(|&owner| owner != instrument_id);
+            subscriptions.insert(topic, owners);
+            self.market_data_subscriptions.store(subscriptions);
+            Ok(())
+        }
+    }
+
+    pub(crate) fn resolve_market_data_subscriptions(
+        &self,
+        resolve_product_id: impl Fn(InstrumentId) -> Ustr,
+    ) {
+        let current = self.market_data_subscriptions.load();
+        if current.is_empty() {
+            return;
+        }
+
+        let mut resolved: AHashMap<MarketDataTopic, Vec<InstrumentId>> = AHashMap::new();
+
+        for (&(channel, _), owners) in current.iter() {
+            for &instrument_id in owners {
+                let product_id = resolve_product_id(instrument_id);
+                resolved
+                    .entry((channel, product_id))
+                    .or_default()
+                    .push(instrument_id);
+            }
+        }
+
+        if **current == resolved {
+            return;
+        }
+
+        for &(channel, product_id) in current
+            .keys()
+            .filter(|&topic| !resolved.contains_key(topic))
+        {
+            self.subscriptions
+                .mark_unsubscribe(&format!("{channel}|{product_id}"));
+        }
+
+        for &(channel, product_id) in resolved
+            .keys()
+            .filter(|&topic| !current.contains_key(topic))
+        {
+            self.subscriptions
+                .mark_subscribe(&format!("{channel}|{product_id}"));
+        }
+
+        self.market_data_subscriptions.store(resolved);
+    }
+
+    pub(crate) fn reset_market_data_subscriptions(&self) {
+        for &(channel, product_id) in self.market_data_subscriptions.load().keys() {
+            self.subscriptions
+                .mark_unsubscribe(&format!("{channel}|{product_id}"));
+        }
+
+        self.market_data_subscriptions.store(AHashMap::new());
+    }
+
+    fn update_market_data_subscription(
+        &self,
+        subscriptions: AHashMap<MarketDataTopic, Vec<InstrumentId>>,
+        (channel, product_id): MarketDataTopic,
+        action: CoinbaseWsAction,
+        superseded: Option<MarketDataTopic>,
+    ) -> anyhow::Result<()> {
+        let subscription = protect_subscription(CoinbaseWsSubscription {
+            msg_type: action,
+            product_ids: vec![product_id],
+            channel,
+            jwt: None,
+        })?;
+
+        // The data client serializes ownership changes and queues wire commands in the same order
+        let cmd_tx = self
+            .cmd_tx
+            .try_read()
+            .context("Coinbase WebSocket command sender is being replaced")?;
+        self.store_market_data_subscriptions(subscriptions, superseded);
+
+        let topic = format!("{channel}|{product_id}");
+
+        let command = match action {
+            CoinbaseWsAction::Subscribe => {
+                self.subscriptions.mark_subscribe(&topic);
+
+                HandlerCommand::Subscribe {
+                    channel,
+                    product_ids: subscription.product_ids,
+                    payload: subscription.payload,
+                }
+            }
+            CoinbaseWsAction::Unsubscribe => {
+                self.subscriptions.mark_unsubscribe(&topic);
+
+                HandlerCommand::Unsubscribe {
+                    channel,
+                    product_ids: subscription.product_ids,
+                    payload: subscription.payload,
+                }
+            }
+        };
+
+        if !cmd_tx.is_closed()
+            && let Err(e) = cmd_tx.send(command.into())
+        {
+            log::debug!("Coinbase market data subscription retained for reconnect: {e}");
+        }
+
+        Ok(())
+    }
+
+    fn store_market_data_subscriptions(
+        &self,
+        subscriptions: AHashMap<MarketDataTopic, Vec<InstrumentId>>,
+        superseded: Option<MarketDataTopic>,
+    ) {
+        // A provisional alias can already target the resolved venue topic
+        if let Some((channel, product_id)) = superseded {
+            self.subscriptions
+                .mark_unsubscribe(&format!("{channel}|{product_id}"));
+        }
+
+        self.market_data_subscriptions.store(subscriptions);
+    }
+
+    pub(crate) fn subscribe_book(
         &self,
         product_id: Ustr,
+        requested_id: Ustr,
         cancel: CancellationToken,
         gate: SnapshotGate,
-    ) -> Result<(), CoinbaseWsError> {
+    ) -> Result<Option<BookWriteResponse>, CoinbaseWsError> {
         let subscribe = self.book_payload(CoinbaseWsAction::Subscribe, product_id)?;
-        let channel = CoinbaseWsChannel::Level2;
-        self.subscriptions
-            .mark_subscribe(&format!("{}|{product_id}", channel.as_ref()));
+        let cmd_tx = self
+            .cmd_tx
+            .try_read()
+            .map_err(|e| CoinbaseWsError::ChannelSend(e.to_string()))?;
+        let mut books = self.book_subscriptions.lock();
+        self.record_book_subscription(&mut books, product_id, requested_id, gate.clone());
 
-        self.send_book_subscription(vec![subscribe], cancel, gate)
-            .await
+        if cmd_tx.is_closed() || self.signal.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+
+        let publication = books[&product_id].publication.clone();
+        let (command, response) =
+            book_write(product_id, vec![subscribe], Some(publication), cancel, gate);
+        Ok(cmd_tx.send(command).is_ok().then_some(response))
+    }
+
+    pub(crate) fn unsubscribe_book(
+        &self,
+        product_id: Ustr,
+        retire: impl FnOnce(),
+    ) -> Result<(), CoinbaseWsError> {
+        let unsubscribe = self.book_payload(CoinbaseWsAction::Unsubscribe, product_id)?;
+        let cmd_tx = self
+            .cmd_tx
+            .try_read()
+            .map_err(|e| CoinbaseWsError::ChannelSend(e.to_string()))?;
+        let mut books = self.book_subscriptions.lock();
+        let book = books.remove(&product_id);
+        if let Some(book) = &book {
+            self.retire_book_subscription(product_id, book);
+        }
+
+        retire();
+
+        if book.is_some() {
+            let (command, _) = book_write(
+                product_id,
+                vec![unsubscribe],
+                None,
+                CancellationToken::new(),
+                SnapshotGate::default(),
+            );
+            let _ = cmd_tx.send(command);
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn resolve_book_subscription(&self, provisional_id: Ustr, product_id: Ustr) {
+        let mut books = self.book_subscriptions.lock();
+
+        let Some(book) = books.remove(&provisional_id) else {
+            return;
+        };
+
+        self.retire_book_subscription(provisional_id, &book);
+        self.record_book_subscription(&mut books, product_id, provisional_id, book.gate);
+    }
+
+    fn record_book_subscription(
+        &self,
+        books: &mut AHashMap<Ustr, BookSubscription>,
+        product_id: Ustr,
+        requested_id: Ustr,
+        gate: SnapshotGate,
+    ) {
+        if let Some(previous) = books.insert(
+            product_id,
+            BookSubscription {
+                requested_id,
+                gate,
+                replay_cancel: CancellationToken::new(),
+                publication: Arc::default(),
+            },
+        ) {
+            self.retire_book_subscription(product_id, &previous);
+        }
+
+        self.register_subscription_alias(product_id, requested_id);
+        self.subscriptions.mark_subscribe(&book_topic(product_id));
+    }
+
+    pub(crate) fn reset_book_subscriptions(&self) {
+        let mut books = self.book_subscriptions.lock();
+        if books.is_empty() {
+            return;
+        }
+
+        for (&product_id, book) in books.iter() {
+            self.cancel_book_subscription(product_id, book);
+        }
+
+        self.subscription_aliases.rcu(|aliases| {
+            aliases.retain(|product_id, requested_id| {
+                books
+                    .get(product_id)
+                    .is_none_or(|book| book.requested_id != *requested_id)
+            });
+        });
+
+        books.clear();
+    }
+
+    fn retire_book_subscription(&self, product_id: Ustr, book: &BookSubscription) {
+        self.cancel_book_subscription(product_id, book);
+        self.subscription_aliases.rcu(|aliases| {
+            if aliases.get(&product_id) == Some(&book.requested_id) {
+                aliases.remove(&product_id);
+            }
+        });
+    }
+
+    fn cancel_book_subscription(&self, product_id: Ustr, book: &BookSubscription) {
+        book.replay_cancel.cancel();
+        book.publication.cancel();
+        self.subscriptions.mark_unsubscribe(&book_topic(product_id));
     }
 
     /// Replaces the `level2` subscription for one product with an unsubscribe and subscribe pair.
@@ -503,8 +877,35 @@ impl CoinbaseWebSocketClient {
         let unsubscribe = self.book_payload(CoinbaseWsAction::Unsubscribe, product_id)?;
         let subscribe = self.book_payload(CoinbaseWsAction::Subscribe, product_id)?;
 
-        self.send_book_subscription(vec![unsubscribe, subscribe], cancel, gate)
+        let receiver = {
+            let cmd_tx = self.cmd_tx.read().await;
+            let mut books = self.book_subscriptions.lock();
+
+            let Some(book) = books
+                .get_mut(&product_id)
+                .filter(|_| !cancel.is_cancelled())
+            else {
+                return Err(CoinbaseWsError::ChannelSend(
+                    "book subscription cancelled".to_string(),
+                ));
+            };
+
+            let (command, receiver) = book_write(
+                product_id,
+                vec![unsubscribe, subscribe],
+                Some(book.new_publication()),
+                cancel,
+                gate,
+            );
+            cmd_tx
+                .send(command)
+                .map_err(|e| CoinbaseWsError::ChannelSend(e.to_string()))?;
+            receiver
+        };
+
+        receiver
             .await
+            .map_err(|e| CoinbaseWsError::ChannelSend(e.to_string()))?
     }
 
     fn book_payload(
@@ -524,39 +925,16 @@ impl CoinbaseWebSocketClient {
         .map_err(|e| CoinbaseWsError::MessageSerialization(e.to_string()))
     }
 
-    async fn send_book_subscription(
-        &self,
-        payloads: Vec<SecretString>,
-        cancel: CancellationToken,
-        gate: SnapshotGate,
-    ) -> Result<(), CoinbaseWsError> {
-        let (completion, receiver) = tokio::sync::oneshot::channel();
-        let cmd_tx = self.cmd_tx.read().await;
-
-        if cancel.is_cancelled() {
-            return Err(CoinbaseWsError::ChannelSend(
-                "book subscription cancelled".to_string(),
-            ));
-        }
-
-        cmd_tx
-            .send(HandlerCommand::BookSubscription {
-                payloads,
-                cancel,
-                gate,
-                completion,
-            })
-            .map_err(|e| CoinbaseWsError::ChannelSend(e.to_string()))?;
-
-        drop(cmd_tx);
-        receiver
-            .await
-            .map_err(|e| CoinbaseWsError::ChannelSend(e.to_string()))?
-    }
-
     /// Returns the next parsed message from the feed handler.
     pub async fn next_message(&mut self) -> Option<NautilusWsMessage> {
-        self.out_rx.as_mut()?.recv().await
+        match self.out_rx.as_mut()? {
+            FeedReceiver::Direct(receiver) => receiver.recv().await,
+            FeedReceiver::Managed(receiver) => loop {
+                if let Some(message) = receiver.recv().await?.into_message() {
+                    return Some(message);
+                }
+            },
+        }
     }
 
     /// Disconnects the WebSocket and stops the feed handler.
@@ -569,8 +947,7 @@ impl CoinbaseWebSocketClient {
         // Send Disconnect command before setting the signal so the handler
         // processes it and calls notify_closed() on the inner WebSocket client
         let cmd_tx = self.cmd_tx.read().await;
-
-        if let Err(e) = cmd_tx.send(HandlerCommand::Disconnect) {
+        if let Err(e) = cmd_tx.send(HandlerCommand::Disconnect.into()) {
             log::debug!("Failed to send Disconnect command: {e}");
         }
         drop(cmd_tx);
@@ -704,30 +1081,47 @@ impl CoinbaseWebSocketClient {
         });
     }
 
-    /// Takes the output message receiver, leaving `None` in its place.
+    /// Takes the receiver for parsed WebSocket messages.
     ///
-    /// Used by the data client to move the receiver into a background consumption task.
+    /// Returns `None` when the receiver is absent or owned by the data client.
     pub fn take_out_rx(
         &mut self,
     ) -> Option<tokio::sync::mpsc::UnboundedReceiver<NautilusWsMessage>> {
-        self.out_rx.take()
+        if matches!(self.out_rx, Some(FeedReceiver::Direct(_)))
+            && let Some(FeedReceiver::Direct(receiver)) = self.out_rx.take()
+        {
+            return Some(receiver);
+        }
+
+        None
     }
 
-    /// Registers a bar type locally without notifying the handler.
+    pub(crate) fn take_data_rx(
+        &mut self,
+    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<FeedOutput>> {
+        if let Some(FeedReceiver::Managed(receiver)) = self.out_rx.take() {
+            return Some(receiver);
+        }
+
+        None
+    }
+
+    /// Registers `bar_type` for candles whose wire `product_id` matches `key`.
     ///
-    /// Used by the data client to persist registrations on the original client
-    /// before cloning for async command dispatch.
+    /// The registration takes effect the next time [`Self::connect`] starts a handler.
     pub fn register_bar_type(&mut self, key: String, bar_type: BarType) {
         self.bar_types.insert(key, bar_type);
     }
 
-    /// Registers a bar type for candle parsing.
+    /// Registers `bar_type` for candles whose wire `product_id` matches `key`.
+    ///
+    /// The handler uses the registration after processing the queued update. A new handler
+    /// also restores the local registration when [`Self::connect`] starts it.
     pub async fn add_bar_type(&mut self, key: String, bar_type: BarType) {
         self.bar_types.insert(key.clone(), bar_type);
 
         let cmd_tx = self.cmd_tx.read().await;
-
-        if let Err(e) = cmd_tx.send(HandlerCommand::AddBarType { key, bar_type }) {
+        if let Err(e) = cmd_tx.send(HandlerCommand::AddBarType { key, bar_type }.into()) {
             log::debug!("Failed to send AddBarType: {e}");
         }
     }
@@ -741,6 +1135,8 @@ impl Drop for CoinbaseWebSocketClient {
         }
     }
 }
+
+pub(super) type MarketDataTopic = (CoinbaseWsChannel, Ustr);
 
 struct ProtectedSubscription {
     channel: CoinbaseWsChannel,
@@ -760,11 +1156,87 @@ fn protect_subscription(
     })
 }
 
+pub(crate) type BookWriteResponse = tokio::sync::oneshot::Receiver<Result<(), CoinbaseWsError>>;
+
+enum FeedSender {
+    Direct(tokio::sync::mpsc::UnboundedSender<NautilusWsMessage>),
+    Managed(tokio::sync::mpsc::UnboundedSender<FeedOutput>),
+}
+
+impl FeedSender {
+    fn send(&self, output: FeedOutput) -> bool {
+        match self {
+            Self::Direct(sender) => output
+                .into_message()
+                .is_none_or(|msg| sender.send(msg).is_ok()),
+            Self::Managed(sender) => sender.send(output).is_ok(),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum FeedReceiver {
+    Direct(tokio::sync::mpsc::UnboundedReceiver<NautilusWsMessage>),
+    Managed(tokio::sync::mpsc::UnboundedReceiver<FeedOutput>),
+}
+
+fn feed_channel(managed: bool) -> (FeedSender, FeedReceiver) {
+    if managed {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (FeedSender::Managed(tx), FeedReceiver::Managed(rx))
+    } else {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (FeedSender::Direct(tx), FeedReceiver::Direct(rx))
+    }
+}
+
+#[derive(Debug)]
+struct BookSubscription {
+    requested_id: Ustr,
+    gate: SnapshotGate,
+    replay_cancel: CancellationToken,
+    publication: Arc<BookWriteCancellation>,
+}
+
+impl BookSubscription {
+    fn new_publication(&mut self) -> Arc<BookWriteCancellation> {
+        self.publication.cancel();
+        self.publication = Arc::default();
+        self.publication.clone()
+    }
+}
+
+fn book_topic(product_id: Ustr) -> String {
+    format!("{}|{product_id}", CoinbaseWsChannel::Level2.as_ref())
+}
+
+fn book_write(
+    product_id: Ustr,
+    payloads: Vec<SecretString>,
+    publication: Option<Arc<BookWriteCancellation>>,
+    cancel: CancellationToken,
+    gate: SnapshotGate,
+) -> (FeedCommand, BookWriteResponse) {
+    let (completion, response) = tokio::sync::oneshot::channel();
+
+    let command = FeedCommand::Book(BookCommand {
+        product_id,
+        payloads,
+        publication,
+        cancel,
+        gate,
+        completion,
+    });
+
+    (command, response)
+}
+
 fn resubscribe_all(
     subscriptions: &SubscriptionState,
     credential: &Option<CoinbaseCredential>,
-    cmd_tx: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
-    out_tx: Option<&tokio::sync::mpsc::UnboundedSender<NautilusWsMessage>>,
+    cmd_tx: &tokio::sync::mpsc::UnboundedSender<FeedCommand>,
+    out_tx: Option<&FeedSender>,
+    book_subscriptions: &mut AHashMap<Ustr, BookSubscription>,
 ) {
     let topics = subscriptions.all_topics();
 
@@ -792,48 +1264,22 @@ fn resubscribe_all(
             }
         };
 
-        let jwt = match credential.as_ref() {
-            Some(c) => match c.build_ws_jwt() {
-                Ok(token) => Some(token),
-                Err(e) => {
-                    if channel_enum.requires_auth() {
-                        let msg = format!(
-                            "JWT required for {channel} but build failed: {e}; topic {topic} not restored"
-                        );
-                        log::error!("{msg}");
+        let jwt = match replay_jwt(credential.as_ref(), channel_enum, &topic) {
+            Ok(jwt) => jwt,
+            Err(message) => {
+                log::error!("{message}");
 
-                        if let Some(tx) = out_tx {
-                            let _ = tx.send(NautilusWsMessage::Error(msg));
-                        }
-                        continue;
-                    }
-                    None
+                if let Some(tx) = out_tx {
+                    tx.send(FeedOutput::Message(NautilusWsMessage::Error(message)));
                 }
-            },
-            None => {
-                if channel_enum.requires_auth() {
-                    let msg = format!(
-                        "JWT required for {channel} but no credentials configured; topic {topic} not restored"
-                    );
-                    log::error!("{msg}");
 
-                    if let Some(tx) = out_tx {
-                        let _ = tx.send(NautilusWsMessage::Error(msg));
-                    }
-                    continue;
-                }
-                None
+                continue;
             }
-        };
-
-        let product_ids = match product_id {
-            Some(pid) => vec![Ustr::from(pid)],
-            None => vec![],
         };
 
         let sub = CoinbaseWsSubscription {
             msg_type: CoinbaseWsAction::Subscribe,
-            product_ids,
+            product_ids: product_id.into_iter().map(Ustr::from).collect(),
             channel: channel_enum,
             jwt,
         };
@@ -846,24 +1292,80 @@ fn resubscribe_all(
             }
         };
 
-        if let Err(e) = cmd_tx.send(HandlerCommand::Subscribe {
-            channel: sub.channel,
-            product_ids: sub.product_ids,
-            payload: sub.payload,
-        }) {
+        let command = replay_command(sub, book_subscriptions);
+        if let Err(e) = cmd_tx.send(command) {
             log::error!("Failed to resubscribe {topic}: {e}");
         }
     }
 }
 
+fn replay_jwt(
+    credential: Option<&CoinbaseCredential>,
+    channel: CoinbaseWsChannel,
+    topic: &str,
+) -> Result<Option<SecretString>, String> {
+    match credential.map(CoinbaseCredential::build_ws_jwt).transpose() {
+        Ok(Some(token)) => Ok(Some(token)),
+        Ok(None) if channel.requires_auth() => Err(format!(
+            "JWT required for {channel} but no credentials configured; topic {topic} not restored"
+        )),
+        Err(e) if channel.requires_auth() => Err(format!(
+            "JWT required for {channel} but build failed: {e}; topic {topic} not restored"
+        )),
+        _ => Ok(None),
+    }
+}
+
+fn replay_command(
+    sub: ProtectedSubscription,
+    book_subscriptions: &mut AHashMap<Ustr, BookSubscription>,
+) -> FeedCommand {
+    if sub.channel == CoinbaseWsChannel::Level2
+        && let [product_id] = sub.product_ids.as_slice()
+        && let Some(book) = book_subscriptions.get_mut(product_id)
+    {
+        book.replay_cancel.cancel();
+        book.replay_cancel = CancellationToken::new();
+        return book_write(
+            *product_id,
+            vec![sub.payload],
+            Some(book.new_publication()),
+            book.replay_cancel.clone(),
+            book.gate.clone(),
+        )
+        .0;
+    }
+
+    HandlerCommand::Subscribe {
+        channel: sub.channel,
+        product_ids: sub.product_ids,
+        payload: sub.payload,
+    }
+    .into()
+}
+
 #[cfg(test)]
 mod tests {
-    use futures_util::StreamExt;
+    use futures_util::{SinkExt, StreamExt};
+    use nautilus_common::live::dst::time::Instant;
+    use nautilus_core::UnixNanos;
+    use nautilus_live::task::TaskGroup;
+    use nautilus_model::enums::BookAction;
     use nautilus_network::websocket::SubscriptionState;
     use nautilus_testkit::connection::race_command_with_publication;
     use rstest::rstest;
+    use tokio_tungstenite::tungstenite::Message;
 
     use super::*;
+    use crate::{
+        book::{
+            BookSequenceOutcome,
+            recovery::{spawn_recovery_monitor, spawn_recovery_task},
+            sync::BookSyncTracker,
+        },
+        common::testing::load_test_fixture,
+        http::{models::ProductsResponse, parse::parse_instrument},
+    };
 
     #[rstest]
     #[tokio::test]
@@ -907,22 +1409,7 @@ mod tests {
 
     #[tokio::test]
     async fn command_during_sender_publication_reaches_initialized_handler() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (received_tx, mut received_rx) = tokio::sync::mpsc::unbounded_channel();
-
-        let server = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
-            while let Some(Ok(message)) = socket.next().await {
-                if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
-                    let payload: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
-                    let _ = received_tx.send(payload);
-                }
-            }
-        });
-
-        let url = format!("ws://{addr}");
+        let (url, mut received_rx, server) = capture_subscription_commands().await;
         let mut ws_client = CoinbaseWebSocketClient::new(&url, TransportBackend::default(), None);
         let observer = ws_client.clone();
         let expected = serde_json::json!({
@@ -942,7 +1429,7 @@ mod tests {
         race_command_with_publication(
             Arc::clone(&ws_client.cmd_tx),
             ws_client.connect(),
-            move || command,
+            move || command.into(),
             || observer.is_active(),
         )
         .await
@@ -967,6 +1454,463 @@ mod tests {
             })
         );
         assert_eq!(payload, expected);
+    }
+
+    #[tokio::test]
+    async fn queued_candle_replay_cannot_revive_retired_topic() {
+        let (url, mut received_rx, server) = capture_subscription_commands().await;
+        let mut ws_client = CoinbaseWebSocketClient::new(&url, TransportBackend::default(), None)
+            .with_market_data_routing();
+        ws_client.connect().await.unwrap();
+
+        let product = Ustr::from("BTC-USD");
+        let owner = InstrumentId::from("BTC-USDC.COINBASE");
+        let channel = CoinbaseWsChannel::Candles;
+        let subscribe = serde_json::json!({"type": "subscribe", "channel": "candles", "product_ids": [product]});
+        let unsubscribe = serde_json::json!({"type": "unsubscribe", "channel": "candles", "product_ids": [product]});
+
+        let wire_activity = async {
+            assert_eq!(received_rx.recv().await.unwrap()["channel"], "heartbeats");
+            ws_client
+                .subscribe_market_data(channel, product, owner)
+                .unwrap();
+            assert_eq!(received_rx.recv().await.unwrap(), subscribe);
+
+            // Capture replay before retirement, then queue it after the unsubscribe
+            let (replay_tx, mut replay_rx) = tokio::sync::mpsc::unbounded_channel();
+            resubscribe_all(
+                &ws_client.subscriptions,
+                &None,
+                &replay_tx,
+                None,
+                &mut ws_client.book_subscriptions.lock(),
+            );
+
+            let replay = std::iter::from_fn(|| replay_rx.try_recv().ok())
+                .find(|cmd| {
+                    matches!(
+                        cmd,
+                        FeedCommand::Direct(HandlerCommand::Subscribe {
+                            channel: CoinbaseWsChannel::Candles,
+                            ..
+                        })
+                    )
+                })
+                .unwrap();
+
+            ws_client.unsubscribe_market_data(channel, owner).unwrap();
+            ws_client.cmd_tx.read().await.send(replay).unwrap();
+            ws_client
+                .subscribe(CoinbaseWsChannel::Level2, &[product])
+                .await
+                .unwrap();
+
+            assert_eq!(received_rx.recv().await.unwrap(), unsubscribe);
+            assert_eq!(
+                received_rx.recv().await.unwrap(),
+                serde_json::json!({"type": "subscribe", "channel": "level2", "product_ids": [product]}),
+            );
+
+            ws_client
+                .subscribe_market_data(channel, product, owner)
+                .unwrap();
+            assert_eq!(received_rx.recv().await.unwrap(), subscribe);
+            ws_client.unsubscribe_market_data(channel, owner).unwrap();
+            assert_eq!(received_rx.recv().await.unwrap(), unsubscribe);
+        };
+
+        tokio::time::timeout(Duration::from_secs(5), wire_activity)
+            .await
+            .expect("managed subscription wire deadline");
+        ws_client.disconnect().await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn queued_book_replay_cannot_revive_retired_demand() {
+        let (url, mut received_rx, server) = capture_subscription_commands().await;
+        let mut ws = CoinbaseWebSocketClient::new(&url, TransportBackend::default(), None);
+        ws.connect().await.unwrap();
+
+        let product = Ustr::from("BTC-USD");
+        let channel = CoinbaseWsChannel::Level2;
+        let subscribe =
+            serde_json::json!({"type": "subscribe", "channel": "level2", "product_ids": [product]});
+        let unsubscribe = serde_json::json!({"type": "unsubscribe", "channel": "level2", "product_ids": [product]});
+        let first_gate = SnapshotGate::default();
+        first_gate.lock().close();
+        let latest_gate = SnapshotGate::default();
+        latest_gate.lock().close();
+
+        let wire_activity = async {
+            assert_eq!(received_rx.recv().await.unwrap()["channel"], "heartbeats");
+            let first = ws
+                .subscribe_book(
+                    product,
+                    product,
+                    CancellationToken::new(),
+                    first_gate.clone(),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(received_rx.recv().await.unwrap(), subscribe);
+            first.await.unwrap().unwrap();
+
+            let (replay_tx, mut replay_rx) = tokio::sync::mpsc::unbounded_channel();
+            resubscribe_all(
+                &ws.subscriptions,
+                &None,
+                &replay_tx,
+                None,
+                &mut ws.book_subscriptions.lock(),
+            );
+            let replay = std::iter::from_fn(|| replay_rx.try_recv().ok())
+                .find(|cmd| matches!(cmd, FeedCommand::Book(_)))
+                .unwrap();
+
+            ws.unsubscribe_book(product, || {}).unwrap();
+            let latest = ws
+                .subscribe_book(
+                    product,
+                    product,
+                    CancellationToken::new(),
+                    latest_gate.clone(),
+                )
+                .unwrap()
+                .unwrap();
+
+            ws.cmd_tx.read().await.send(replay).unwrap();
+            ws.subscribe(CoinbaseWsChannel::Ticker, &[product])
+                .await
+                .unwrap();
+
+            latest.await.unwrap().unwrap();
+            assert!(!first_gate.lock().is_closed());
+            assert!(!latest_gate.lock().is_closed());
+            assert!(
+                ws.subscriptions
+                    .is_subscribed(&Ustr::from(channel.as_ref()), &product)
+            );
+            assert_eq!(received_rx.recv().await.unwrap(), unsubscribe);
+            assert_eq!(received_rx.recv().await.unwrap(), subscribe);
+            assert_eq!(
+                received_rx.recv().await.unwrap(),
+                serde_json::json!({"type": "subscribe", "channel": "ticker", "product_ids": [product]}),
+            );
+        };
+
+        tokio::time::timeout(Duration::from_secs(5), wire_activity)
+            .await
+            .expect("book subscription wire deadline");
+        ws.disconnect().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unsubscribe_invalidates_queued_alias_replacement_snapshot() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("ws://{addr}");
+        let mut ws_client = CoinbaseWebSocketClient::new(&url, TransportBackend::default(), None)
+            .with_market_data_routing();
+        let product = Ustr::from("BTC-USD");
+        let alias = InstrumentId::from("BTC-USDC.COINBASE");
+        let products: ProductsResponse =
+            serde_json::from_str(&load_test_fixture("http_products.json")).unwrap();
+        let requested = products
+            .products
+            .iter()
+            .find(|p| p.product_id == alias.symbol.inner())
+            .unwrap();
+        let instrument = parse_instrument(requested, UnixNanos::default()).unwrap();
+        ws_client.cache_instrument(instrument);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let accept = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                tokio_tungstenite::accept_async(stream).await.unwrap()
+            };
+
+            let (connected, mut socket) = tokio::join!(ws_client.connect(), accept);
+            connected.unwrap();
+            let mut output = ws_client.take_data_rx().unwrap();
+            let initial = ws_client
+                .subscribe_book(
+                    product,
+                    alias.symbol.inner(),
+                    CancellationToken::new(),
+                    SnapshotGate::default(),
+                )
+                .unwrap()
+                .unwrap();
+            initial.await.unwrap().unwrap();
+            ws_client
+                .resubscribe_book(product, CancellationToken::new(), SnapshotGate::default())
+                .await
+                .unwrap();
+
+            let snapshot = load_test_fixture("ws_l2_data_snapshot.json");
+            socket.send(Message::Text(snapshot.into())).await.unwrap();
+
+            let FeedOutput::Book {
+                deltas,
+                publication,
+            } = output.recv().await.unwrap()
+            else {
+                panic!("Expected a guarded replacement snapshot");
+            };
+
+            assert_eq!(deltas.instrument_id, alias);
+            assert_eq!(deltas.deltas[0].action, BookAction::Clear);
+            assert!(publication.is_current());
+
+            ws_client.unsubscribe_book(product, || {}).unwrap();
+            assert!(!publication.is_current());
+            assert!(!ws_client.subscription_aliases().contains_key(&product));
+            ws_client.disconnect().await.unwrap();
+        })
+        .await
+        .expect("alias replacement deadline");
+    }
+
+    #[tokio::test]
+    async fn book_retirement_precedes_unsubscribe_and_rejects_delayed_recovery() {
+        let ws = CoinbaseWebSocketClient::new("wss://test", TransportBackend::default(), None);
+        let (commands, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        *ws.cmd_tx.write().await = commands;
+
+        let product = Ustr::from("BTC-USD");
+        let tracker = BookSyncTracker::default();
+        let instrument = InstrumentId::from("BTC-USD.COINBASE");
+        let now = Instant::now();
+        tracker.record_subscription(instrument, now, SnapshotGate::default());
+        assert!(tracker.record_snapshot(instrument, now));
+        assert_eq!(tracker.mark_connection_gap(), [instrument]);
+        let recovery = tracker.claim_recovery(instrument).unwrap();
+        let delayed = ws.resubscribe_book(
+            product,
+            recovery.cancellation.child_token(),
+            SnapshotGate::default(),
+        );
+
+        ws.subscribe_book(
+            product,
+            product,
+            CancellationToken::new(),
+            SnapshotGate::default(),
+        )
+        .unwrap();
+        assert!(matches!(receiver.try_recv().unwrap(), FeedCommand::Book(_)));
+
+        ws.unsubscribe_book(product, || {
+            assert_eq!(
+                receiver.try_recv().unwrap_err(),
+                tokio::sync::mpsc::error::TryRecvError::Empty
+            );
+            tracker.remove(instrument);
+        })
+        .unwrap();
+
+        let new_owner = ws
+            .subscribe_book(
+                product,
+                product,
+                CancellationToken::new(),
+                SnapshotGate::default(),
+            )
+            .unwrap();
+        assert!(new_owner.is_some());
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), delayed)
+                .await
+                .unwrap(),
+            Err(CoinbaseWsError::ChannelSend(message)) if message == "book subscription cancelled"
+        ));
+
+        for action in ["unsubscribe", "subscribe"] {
+            let FeedCommand::Book(BookCommand { payloads, .. }) = receiver.try_recv().unwrap()
+            else {
+                panic!("Expected a book subscription command");
+            };
+
+            let [payload] = payloads.as_slice() else {
+                panic!("Expected one book subscription payload");
+            };
+
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(payload.expose_secret()).unwrap(),
+                serde_json::json!({"type": action, "channel": "level2", "product_ids": [product]})
+            );
+        }
+
+        assert_eq!(
+            receiver.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_after_expiry_selection_prevents_replacement_writes() {
+        let (url, mut received_rx, server) = capture_subscription_commands().await;
+        let mut ws_client = CoinbaseWebSocketClient::new(&url, TransportBackend::default(), None);
+        ws_client.connect().await.unwrap();
+        let heartbeat = tokio::time::timeout(Duration::from_secs(5), received_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let tracker = BookSyncTracker::default();
+        let id = InstrumentId::from("BTC-USD.COINBASE");
+        let products = AtomicMap::new();
+        products.insert(id, id.symbol.inner());
+        let now = Instant::now();
+        let timeout = Duration::from_secs(10);
+        tracker.record_subscription(id, now, SnapshotGate::default());
+        assert!(tracker.record_snapshot(id, now));
+        assert_eq!(tracker.resync(&products, timeout, now), 1);
+        let expired_at = now + timeout;
+        let mut expired = tracker.claim_expired_snapshots(&products, expired_at);
+        let (instrument_id, product_id, recovery) = expired.pop().unwrap();
+        assert_eq!(instrument_id, id);
+        assert_eq!(product_id, id.symbol.inner());
+        assert!(expired.is_empty());
+        assert!(tracker.record_snapshot(id, expired_at));
+
+        let tasks = TaskGroup::new();
+        spawn_recovery_task(
+            instrument_id,
+            product_id,
+            recovery,
+            ws_client.clone(),
+            timeout,
+            &tasks.spawner().unwrap(),
+        );
+        let recoveries = tasks.len();
+        let update = tracker.validate_update(id, expired_at);
+
+        ws_client.disconnect().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(heartbeat["channel"], "heartbeats");
+        assert_eq!(recoveries, 0);
+        assert_eq!(update, BookSequenceOutcome::Accept);
+        assert_eq!(
+            received_rx.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Disconnected,
+        );
+    }
+
+    #[tokio::test]
+    async fn reconnect_snapshot_monitor_replaces_only_the_expired_book() {
+        let (url, mut received, server) = capture_subscription_commands().await;
+        let mut ws = CoinbaseWebSocketClient::new(&url, TransportBackend::default(), None);
+        ws.connect().await.unwrap();
+
+        let tracker = BookSyncTracker::default();
+        let products = Arc::new(AtomicMap::new());
+        let alias = InstrumentId::from("BTC-USDC.COINBASE");
+        let eth = InstrumentId::from("ETH-USD.COINBASE");
+        let canonical = Ustr::from("BTC-USD");
+        products.insert(alias, canonical);
+        products.insert(eth, eth.symbol.inner());
+        let now = Instant::now();
+        let timeout = Duration::from_millis(20);
+
+        let initial = ws
+            .subscribe_book(
+                canonical,
+                alias.symbol.inner(),
+                CancellationToken::new(),
+                SnapshotGate::default(),
+            )
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), initial)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(tracker.resync(&products, timeout, now), 2);
+        assert!(tracker.record_snapshot(eth, now));
+
+        let tasks = TaskGroup::new();
+        spawn_recovery_monitor(
+            tracker.clone(),
+            ws.clone(),
+            products,
+            timeout,
+            &tasks.spawner().unwrap(),
+        );
+
+        let wire = tokio::time::timeout(Duration::from_secs(5), async {
+            [
+                received.recv().await.unwrap(),
+                received.recv().await.unwrap(),
+                received.recv().await.unwrap(),
+                received.recv().await.unwrap(),
+            ]
+        })
+        .await
+        .unwrap();
+
+        tasks.begin_shutdown();
+        tasks
+            .finish_shutdown(Duration::from_secs(1), Duration::from_secs(1))
+            .await
+            .unwrap();
+        ws.disconnect().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(wire[0]["channel"], "heartbeats");
+        assert_eq!(
+            wire[1],
+            serde_json::json!({"type": "subscribe", "channel": "level2", "product_ids": [canonical]})
+        );
+        assert_eq!(
+            wire[2],
+            serde_json::json!({"type": "unsubscribe", "channel": "level2", "product_ids": [canonical]})
+        );
+        assert_eq!(
+            wire[3],
+            serde_json::json!({"type": "subscribe", "channel": "level2", "product_ids": [canonical]})
+        );
+        assert_eq!(
+            tracker.validate_update(eth, Instant::now()),
+            BookSequenceOutcome::Accept
+        );
+    }
+
+    async fn capture_subscription_commands() -> (
+        String,
+        tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (received_tx, received_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            while let Some(Ok(message)) = socket.next().await {
+                if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+                    let payload = serde_json::from_str(text.as_str()).unwrap();
+                    let _ = received_tx.send(payload);
+                }
+            }
+        });
+
+        (format!("ws://{addr}"), received_rx, server)
     }
 
     #[rstest]
@@ -1014,16 +1958,15 @@ mod tests {
         subs.mark_subscribe("level2|BTC-USD");
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        resubscribe_all(&subs, &None, &tx, None);
+        resubscribe_all(&subs, &None, &tx, None, &mut AHashMap::new());
 
         let cmd = rx.try_recv().unwrap();
-
         match cmd {
-            HandlerCommand::Subscribe {
+            FeedCommand::Direct(HandlerCommand::Subscribe {
                 channel,
                 product_ids,
                 payload,
-            } => {
+            }) => {
                 let payload: serde_json::Value =
                     serde_json::from_str(payload.expose_secret()).unwrap();
                 assert_eq!(channel, CoinbaseWsChannel::Level2);
@@ -1040,16 +1983,15 @@ mod tests {
         subs.mark_subscribe("heartbeats");
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        resubscribe_all(&subs, &None, &tx, None);
+        resubscribe_all(&subs, &None, &tx, None, &mut AHashMap::new());
 
         let cmd = rx.try_recv().unwrap();
-
         match cmd {
-            HandlerCommand::Subscribe {
+            FeedCommand::Direct(HandlerCommand::Subscribe {
                 channel,
                 product_ids,
                 ..
-            } => {
+            }) => {
                 assert_eq!(channel, CoinbaseWsChannel::Heartbeats);
                 assert!(product_ids.is_empty());
             }
@@ -1064,13 +2006,19 @@ mod tests {
         subs.mark_subscribe("ticker|ETH-USD");
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        resubscribe_all(&subs, &None, &tx, None);
+        resubscribe_all(&subs, &None, &tx, None, &mut AHashMap::new());
 
         let cmd1 = rx.try_recv().unwrap();
         let cmd2 = rx.try_recv().unwrap();
 
-        assert!(matches!(cmd1, HandlerCommand::Subscribe { .. }));
-        assert!(matches!(cmd2, HandlerCommand::Subscribe { .. }));
+        assert!(matches!(
+            cmd1,
+            FeedCommand::Direct(HandlerCommand::Subscribe { .. })
+        ));
+        assert!(matches!(
+            cmd2,
+            FeedCommand::Direct(HandlerCommand::Subscribe { .. })
+        ));
         assert!(rx.try_recv().is_err());
     }
 
@@ -1079,7 +2027,7 @@ mod tests {
         let subs = SubscriptionState::new('|');
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        resubscribe_all(&subs, &None, &tx, None);
+        resubscribe_all(&subs, &None, &tx, None, &mut AHashMap::new());
 
         assert!(rx.try_recv().is_err());
     }
@@ -1090,7 +2038,7 @@ mod tests {
         subs.mark_subscribe("nonexistent_channel|BTC-USD");
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        resubscribe_all(&subs, &None, &tx, None);
+        resubscribe_all(&subs, &None, &tx, None, &mut AHashMap::new());
 
         assert!(rx.try_recv().is_err());
     }
@@ -1111,12 +2059,11 @@ mod tests {
         subs.mark_subscribe(topic);
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        resubscribe_all(&subs, &None, &tx, None);
+        resubscribe_all(&subs, &None, &tx, None, &mut AHashMap::new());
 
         let cmd = rx.try_recv().unwrap();
-
         match cmd {
-            HandlerCommand::Subscribe { channel, .. } => {
+            FeedCommand::Direct(HandlerCommand::Subscribe { channel, .. }) => {
                 assert_eq!(channel, expected_channel);
             }
             other => panic!("Expected Subscribe, was {other:?}"),
@@ -1157,7 +2104,7 @@ mod tests {
         subs.mark_subscribe(topic);
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        resubscribe_all(&subs, &None, &tx, None);
+        resubscribe_all(&subs, &None, &tx, None, &mut AHashMap::new());
 
         // Auth channels should be skipped when no credentials are provided
         assert!(rx.try_recv().is_err());
@@ -1175,7 +2122,13 @@ mod tests {
 
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
-        resubscribe_all(&subs, &None, &cmd_tx, Some(&out_tx));
+        resubscribe_all(
+            &subs,
+            &None,
+            &cmd_tx,
+            Some(&FeedSender::Direct(out_tx)),
+            &mut AHashMap::new(),
+        );
 
         // No subscribe command should be sent for an unauthenticated auth channel.
         assert!(cmd_rx.try_recv().is_err());
@@ -1214,7 +2167,13 @@ mod tests {
 
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
-        resubscribe_all(&subs, &bad_credential, &cmd_tx, Some(&out_tx));
+        resubscribe_all(
+            &subs,
+            &bad_credential,
+            &cmd_tx,
+            Some(&FeedSender::Direct(out_tx)),
+            &mut AHashMap::new(),
+        );
 
         assert!(cmd_rx.try_recv().is_err(), "no subscribe should be sent");
         let msg = out_rx

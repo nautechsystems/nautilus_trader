@@ -60,8 +60,8 @@ impl Position {
     /// - A sub-Money PnL remainder preserves fractional amounts between updates.
     ///
     /// `Money` results round midpoint to even at their native fixed-point scale. `realized_return`
-    /// is a floating-point analytics projection. For non-premium inverse positions, it divides
-    /// gross closing PnL by the entry notional consumed by those closes, excluding fees and funding.
+    /// is a floating-point analytics projection. It divides gross closing PnL by the absolute entry
+    /// value consumed by those closes, excluding fees and funding.
     #[new]
     fn py_new(py: Python, instrument: Py<PyAny>, fill: OrderFilled) -> PyResult<Self> {
         let instrument_any = pyobject_to_instrument_any(py, instrument)?;

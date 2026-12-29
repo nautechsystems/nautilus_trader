@@ -66,7 +66,10 @@ use crate::{
         record_path_prefix,
     },
     common::{
-        arrow::{catalog_record_schema, round_trip_batches, round_trip_catalog_record_batches},
+        arrow::{
+            catalog_record_schema, matches_record_schema, round_trip_batches,
+            round_trip_catalog_record_batches,
+        },
         paths::normalize_path_separators,
         storage::normalize_storage_location,
     },
@@ -789,13 +792,14 @@ fn resolve_candidate_schemas(
             candidate.target_type_name.clone()
         };
 
+        let mut record_fingerprint = None;
+
         if let Ok(record_type) = candidate.target_type_name.parse::<NautilusRecordType>()
             && let Ok(current) = catalog_record_schema(record_type)
         {
             let expected = schema_without_identifier_column(&current);
             let actual = schema_without_identifier_column(&schema);
-
-            if schema_fingerprint(&actual) != schema_fingerprint(&expected) {
+            if !matches_record_schema(record_type, &actual, &expected) {
                 unresolved.push(UnresolvedSchema {
                     path: candidate.relative_path.clone(),
                     message: format!(
@@ -806,6 +810,9 @@ fn resolve_candidate_schemas(
 
                 continue;
             }
+
+            // Migration re-encodes records with every registered column
+            record_fingerprint = Some(schema_fingerprint(&expected));
         }
 
         if schema
@@ -832,7 +839,10 @@ fn resolve_candidate_schemas(
             Ok(resolution) => files.push(ResolvedCandidate {
                 candidate,
                 target_table,
-                resolution,
+                resolution: LegacySchemaResolution {
+                    target_fingerprint: record_fingerprint.unwrap_or(resolution.target_fingerprint),
+                    ..resolution
+                },
             }),
             Err(error @ LegacyArrowError::UnknownSchema { .. }) => {
                 unresolved.push(UnresolvedSchema {

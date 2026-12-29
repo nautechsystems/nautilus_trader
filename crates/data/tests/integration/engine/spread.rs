@@ -215,6 +215,428 @@ fn test_subscribe_spread_quotes_with_zero_interval_publishes_spread_quote(
 }
 
 #[rstest]
+#[case::limited(json!(500), false)]
+#[case::null(json!(null), true)]
+fn test_subscribe_spread_quotes_max_quote_age(
+    data_engine: Rc<RefCell<DataEngine>>,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] max_quote_age: serde_json::Value,
+    #[case] publishes_stale_leg: bool,
+) {
+    let mut data_engine = data_engine.borrow_mut();
+    let recorder = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        clock,
+        cache,
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+
+    let spread = generic_futures_spread();
+    let spread_id = spread.id();
+    let (leg_a, leg_b) = generic_futures_spread_legs();
+    data_engine.process(&InstrumentAny::FuturesSpread(spread) as &dyn Any);
+
+    let (handler, saver) =
+        get_typed_message_saving_handler::<QuoteTick>(Some(Ustr::from("spread-quotes-max-age")));
+    let spread_topic = switchboard::get_quotes_topic(spread_id);
+    msgbus::subscribe_quotes(spread_topic.into(), handler, None);
+
+    let params = serde_json::from_value(json!({
+        "aggregate_spread_quotes": true,
+        "update_interval_seconds": 0,
+        "max_quote_age_ns": max_quote_age,
+    }))
+    .unwrap();
+    let sub = SubscribeQuotes::new(
+        spread_id,
+        Some(client_id),
+        Some(venue),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        Some(params),
+    );
+    data_engine.execute(DataCommand::Subscribe(SubscribeCommand::Quotes(sub)));
+
+    let quote = |id, bid: &str, ask: &str, bid_size, ask_size, ts: u64| {
+        QuoteTick::new(
+            id,
+            Price::from(bid),
+            Price::from(ask),
+            Quantity::from(bid_size),
+            Quantity::from(ask_size),
+            ts.into(),
+            ts.into(),
+        )
+    };
+    data_engine.process_data(Data::Quote(quote(
+        leg_a, "101.00", "102.00", 5_u64, 6_u64, 1_000,
+    )));
+    data_engine.process_data(Data::Quote(quote(leg_b, "99.00", "100.00", 7, 8, 2_000)));
+    data_engine.process_data(Data::Quote(quote(leg_a, "102.00", "103.00", 5, 6, 2_100)));
+
+    let mut expected = vec![quote(spread_id, "2.00", "4.00", 5, 6, 2_100)];
+    if publishes_stale_leg {
+        expected.insert(0, quote(spread_id, "1.00", "3.00", 5, 6, 2_000));
+    }
+    assert_eq!(saver.get_messages(), expected);
+}
+
+#[rstest]
+#[case::update_interval_float((
+    "update_interval_seconds",
+    json!(5e8),
+    "`update_interval_seconds` parameter must be an unsigned 64-bit integer number of seconds"
+))]
+#[case::update_interval_string((
+    "update_interval_seconds",
+    json!("500"),
+    "`update_interval_seconds` parameter must be an unsigned 64-bit integer number of seconds"
+))]
+#[case::update_interval_negative((
+    "update_interval_seconds",
+    json!(-1),
+    "`update_interval_seconds` parameter must be an unsigned 64-bit integer number of seconds"
+))]
+#[case::update_interval_boolean((
+    "update_interval_seconds",
+    json!(true),
+    "`update_interval_seconds` parameter must be an unsigned 64-bit integer number of seconds"
+))]
+#[case::quote_build_delay_float((
+    "quote_build_delay",
+    json!(5e8),
+    "`quote_build_delay` parameter must be an unsigned 64-bit integer number of microseconds"
+))]
+#[case::quote_build_delay_string((
+    "quote_build_delay",
+    json!("500"),
+    "`quote_build_delay` parameter must be an unsigned 64-bit integer number of microseconds"
+))]
+#[case::quote_build_delay_negative((
+    "quote_build_delay",
+    json!(-1),
+    "`quote_build_delay` parameter must be an unsigned 64-bit integer number of microseconds"
+))]
+#[case::quote_build_delay_boolean((
+    "quote_build_delay",
+    json!(true),
+    "`quote_build_delay` parameter must be an unsigned 64-bit integer number of microseconds"
+))]
+#[case::disable_vega_float((
+    "disable_vega_pricing",
+    json!(1.0),
+    "`disable_vega_pricing` parameter must be a boolean"
+))]
+#[case::disable_vega_string((
+    "disable_vega_pricing",
+    json!("true"),
+    "`disable_vega_pricing` parameter must be a boolean"
+))]
+#[case::disable_vega_negative((
+    "disable_vega_pricing",
+    json!(-1),
+    "`disable_vega_pricing` parameter must be a boolean"
+))]
+#[case::disable_vega_integer((
+    "disable_vega_pricing",
+    json!(1),
+    "`disable_vega_pricing` parameter must be a boolean"
+))]
+#[case::vega_timeout_float((
+    "vega_pricing_timeout_seconds",
+    json!(5e8),
+    "`vega_pricing_timeout_seconds` parameter must be an unsigned 64-bit integer number of seconds"
+))]
+#[case::vega_timeout_string((
+    "vega_pricing_timeout_seconds",
+    json!("500"),
+    "`vega_pricing_timeout_seconds` parameter must be an unsigned 64-bit integer number of seconds"
+))]
+#[case::vega_timeout_negative((
+    "vega_pricing_timeout_seconds",
+    json!(-1),
+    "`vega_pricing_timeout_seconds` parameter must be an unsigned 64-bit integer number of seconds"
+))]
+#[case::vega_timeout_boolean((
+    "vega_pricing_timeout_seconds",
+    json!(true),
+    "`vega_pricing_timeout_seconds` parameter must be an unsigned 64-bit integer number of seconds"
+))]
+#[case::max_quote_age_float((
+    "max_quote_age_ns",
+    json!(5e8),
+    "`max_quote_age_ns` parameter must be an unsigned 64-bit integer number of nanoseconds"
+))]
+#[case::max_quote_age_string((
+    "max_quote_age_ns",
+    json!("500"),
+    "`max_quote_age_ns` parameter must be an unsigned 64-bit integer number of nanoseconds"
+))]
+#[case::max_quote_age_negative((
+    "max_quote_age_ns",
+    json!(-1),
+    "`max_quote_age_ns` parameter must be an unsigned 64-bit integer number of nanoseconds"
+))]
+#[case::max_quote_age_boolean((
+    "max_quote_age_ns",
+    json!(true),
+    "`max_quote_age_ns` parameter must be an unsigned 64-bit integer number of nanoseconds"
+))]
+#[case::aggregate_string((
+    "aggregate_spread_quotes",
+    json!("true"),
+    "`aggregate_spread_quotes` parameter must be a boolean"
+))]
+#[case::aggregate_integer((
+    "aggregate_spread_quotes",
+    json!(1),
+    "`aggregate_spread_quotes` parameter must be a boolean"
+))]
+#[case::update_interval_too_large((
+    "update_interval_seconds",
+    json!(u64::MAX),
+    "`update_interval_seconds` parameter must not exceed i64::MAX nanoseconds"
+))]
+#[case::quote_build_delay_too_large((
+    "quote_build_delay",
+    json!(u64::MAX),
+    "`quote_build_delay` parameter must not exceed i64::MAX nanoseconds"
+))]
+#[case::vega_timeout_too_large((
+    "vega_pricing_timeout_seconds",
+    json!(u64::MAX),
+    "`vega_pricing_timeout_seconds` parameter must not exceed i64::MAX nanoseconds"
+))]
+fn test_subscribe_rejects_invalid_spread_quote_param(
+    data_engine: Rc<RefCell<DataEngine>>,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    client_id: ClientId,
+    #[case] invalid: (&str, serde_json::Value, &str),
+    #[values(false, true)] shared: bool,
+    #[values(None, Some("1-MINUTE-BID-INTERNAL"))] bar_spec: Option<&str>,
+) {
+    let (key, value, expected_error) = invalid;
+    let mut data_engine = data_engine.borrow_mut();
+    let spread = generic_futures_spread();
+    let spread_id = spread.id();
+    let venue = spread_id.venue;
+    let recorder = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        clock,
+        cache,
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+
+    data_engine.process(&InstrumentAny::FuturesSpread(spread) as &dyn Any);
+
+    let mut fields = json!({
+        "aggregate_spread_quotes": true,
+        "max_quote_age_ns": 500,
+    });
+    let valid_params: Params = serde_json::from_value(fields.clone()).unwrap();
+    fields[key] = value;
+    let invalid_params: Params = serde_json::from_value(fields).unwrap();
+    let subscribe_quotes = |params: &Params| {
+        SubscribeCommand::Quotes(SubscribeQuotes::new(
+            spread_id,
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            Some(params.clone()),
+        ))
+    };
+
+    if shared {
+        data_engine
+            .execute_subscribe(subscribe_quotes(&valid_params))
+            .unwrap();
+    }
+    let timer_names = |data_engine: &DataEngine| -> Vec<String> {
+        let clock = data_engine.clock().borrow();
+        clock.timer_names().into_iter().map(String::from).collect()
+    };
+    let leg_handlers = || {
+        let (leg_a, leg_b) = generic_futures_spread_legs();
+        [leg_a, leg_b].map(|leg_id| {
+            msgbus::exact_subscriber_count_quotes(switchboard::get_quotes_topic(leg_id))
+        })
+    };
+    let commands_before = recorder.borrow().len();
+    let timers_before = timer_names(&data_engine);
+    let leg_handlers_before = leg_handlers();
+    let bars_before = data_engine.subscribed_bars();
+
+    let invalid = if let Some(bar_spec) = bar_spec {
+        SubscribeCommand::Bars(SubscribeBars::new(
+            BarType::from(format!("{spread_id}-{bar_spec}").as_str()),
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            Some(invalid_params),
+        ))
+    } else {
+        subscribe_quotes(&invalid_params)
+    };
+    let error = data_engine.execute_subscribe(invalid).unwrap_err();
+
+    assert_eq!(error.to_string(), expected_error);
+    assert_eq!(recorder.borrow().len(), commands_before);
+    assert_eq!(timer_names(&data_engine), timers_before);
+    assert_eq!(leg_handlers(), leg_handlers_before);
+    assert_eq!(data_engine.subscribed_bars(), bars_before);
+
+    if shared && bar_spec.is_none() {
+        data_engine
+            .execute_unsubscribe(&UnsubscribeCommand::Quotes(UnsubscribeQuotes::new(
+                spread_id,
+                Some(client_id),
+                Some(venue),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                Some(valid_params),
+            )))
+            .unwrap();
+
+        assert!(timer_names(&data_engine).is_empty());
+    }
+}
+
+#[rstest]
+fn test_subscribe_spread_quotes_starts_timer_with_largest_durations(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    clock
+        .borrow_mut()
+        .set_time(UnixNanos::from(1_800_000_000_000_000_000));
+    let data_engine = create_snapshot_test_engine(Rc::clone(&clock), Rc::clone(&cache));
+    let mut data_engine = data_engine.borrow_mut();
+    let recorder = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        Rc::clone(&clock),
+        cache,
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+    let spread = generic_futures_spread();
+    let spread_id = spread.id();
+    data_engine.process(&InstrumentAny::FuturesSpread(spread) as &dyn Any);
+    let params: Params = serde_json::from_value(json!({
+        "aggregate_spread_quotes": true,
+        "update_interval_seconds": 9_223_372_036_u64,
+        "quote_build_delay": 9_223_372_036_854_775_u64,
+        "vega_pricing_timeout_seconds": 9_223_372_036_u64,
+    }))
+    .unwrap();
+
+    data_engine
+        .execute_subscribe(SubscribeCommand::Quotes(SubscribeQuotes::new(
+            spread_id,
+            Some(client_id),
+            Some(spread_id.venue),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            Some(params),
+        )))
+        .unwrap();
+
+    assert_eq!(clock.borrow().timer_count(), 1);
+}
+
+#[rstest]
+#[case::trades("1-MINUTE-LAST-INTERNAL", Some("TRADES"))]
+#[case::external_bars(
+    "5-MINUTE-BID-INTERNAL@1-MINUTE-EXTERNAL",
+    Some("1-MINUTE-BID-EXTERNAL")
+)]
+#[case::internal_bars("5-MINUTE-BID-INTERNAL@1-MINUTE-INTERNAL", None)]
+fn test_subscribe_spread_bars_without_aggregated_quotes_ignores_max_quote_age(
+    data_engine: Rc<RefCell<DataEngine>>,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] bar_spec: &str,
+    #[case] expected_source: Option<&str>,
+) {
+    let mut data_engine = data_engine.borrow_mut();
+    let recorder = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        clock,
+        cache,
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+
+    let spread = generic_futures_spread();
+    let spread_id = spread.id();
+    data_engine.process(&InstrumentAny::FuturesSpread(spread) as &dyn Any);
+    let params = serde_json::from_value(json!({
+        "aggregate_spread_quotes": true,
+        "max_quote_age_ns": 5e8,
+    }))
+    .unwrap();
+
+    data_engine
+        .execute_subscribe(SubscribeCommand::Bars(SubscribeBars::new(
+            BarType::from(format!("{spread_id}-{bar_spec}").as_str()),
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            Some(params),
+        )))
+        .unwrap();
+
+    let sources: Vec<String> = recorder
+        .borrow()
+        .iter()
+        .map(|command| match command {
+            DataCommand::Subscribe(SubscribeCommand::Trades(trades)) => {
+                format!("{}-TRADES", trades.single_instrument_id().unwrap())
+            }
+            DataCommand::Subscribe(SubscribeCommand::Bars(bars)) => {
+                bars.single_bar_type().unwrap().to_string()
+            }
+            command => panic!("unexpected command: {command:?}"),
+        })
+        .collect();
+    let expected_sources: Vec<String> = expected_source
+        .map(|source| format!("{spread_id}-{source}"))
+        .into_iter()
+        .collect();
+    assert_eq!(sources, expected_sources);
+}
+
+#[rstest]
 fn test_subscribe_spread_quotes_without_exchange_endpoint_publishes_spread_quote(
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,
@@ -462,6 +884,64 @@ fn test_unsubscribe_spread_quotes_removes_leg_handlers(
     data_engine.process_data(Data::Quote(quote_b));
 
     assert!(saver.get_messages().is_empty());
+}
+
+#[rstest]
+fn test_unsubscribe_quotes_with_non_boolean_spread_flag_reaches_client(
+    data_engine: Rc<RefCell<DataEngine>>,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[values(serde_json::json!("true"), serde_json::json!(1))] flag: serde_json::Value,
+) {
+    let mut data_engine = data_engine.borrow_mut();
+    let recorder = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        clock,
+        cache,
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+    let (instrument_id, _) = generic_futures_spread_legs();
+    data_engine
+        .execute_subscribe(SubscribeCommand::Quotes(SubscribeQuotes::new(
+            instrument_id,
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        )))
+        .unwrap();
+    let params: Params = serde_json::from_value(json!({"aggregate_spread_quotes": flag})).unwrap();
+
+    let result =
+        data_engine.execute_unsubscribe(&UnsubscribeCommand::Quotes(UnsubscribeQuotes::new(
+            instrument_id,
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            Some(params),
+        )));
+
+    let commands = recorder.borrow();
+    let [
+        DataCommand::Subscribe(SubscribeCommand::Quotes(_)),
+        DataCommand::Unsubscribe(UnsubscribeCommand::Quotes(released)),
+    ] = commands.as_slice()
+    else {
+        panic!("expected the client to receive the release, was {commands:?} after {result:?}");
+    };
+    assert_eq!(released.instrument_ids, vec![instrument_id]);
+    assert_eq!(released.client_id, Some(client_id));
+    result.unwrap();
 }
 
 #[rstest]

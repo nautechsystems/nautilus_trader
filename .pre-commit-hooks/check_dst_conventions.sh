@@ -86,6 +86,8 @@ IN_SCOPE_CRATES=(
 # http/parse.rs (pure instrument parsing with caller-provided timestamps), and
 # pure error classification.
 #
+# Lighter excludes Python bindings and signing test fixtures.
+#
 # The following exclusions apply to OKX:
 # - Module declarations: lib.rs and the common/http/websocket mod.rs files.
 # - Pure venue types: common/enums.rs, websocket/enums.rs, both error.rs
@@ -174,6 +176,71 @@ ADAPTER_PATHS=(
   "crates/adapters/kalshi/src/providers.rs"
   "crates/adapters/kalshi/src/websocket/client.rs"
   "crates/adapters/kalshi/src/websocket/handler.rs"
+
+  "crates/adapters/lighter/src/book/mod.rs"
+  "crates/adapters/lighter/src/book/recovery.rs"
+  "crates/adapters/lighter/src/book/sync.rs"
+  "crates/adapters/lighter/src/collateral.rs"
+  "crates/adapters/lighter/src/common/consts.rs"
+  "crates/adapters/lighter/src/common/credential.rs"
+  "crates/adapters/lighter/src/common/deployment.rs"
+  "crates/adapters/lighter/src/common/enums.rs"
+  "crates/adapters/lighter/src/common/mod.rs"
+  "crates/adapters/lighter/src/common/parse.rs"
+  "crates/adapters/lighter/src/common/rate_limit.rs"
+  "crates/adapters/lighter/src/common/settlement.rs"
+  "crates/adapters/lighter/src/common/symbol.rs"
+  "crates/adapters/lighter/src/common/urls.rs"
+  "crates/adapters/lighter/src/config.rs"
+  "crates/adapters/lighter/src/data/lifecycle.rs"
+  "crates/adapters/lighter/src/data/limits.rs"
+  "crates/adapters/lighter/src/data/market_stats.rs"
+  "crates/adapters/lighter/src/data/mod.rs"
+  "crates/adapters/lighter/src/execution/binary_options.rs"
+  "crates/adapters/lighter/src/execution/mod.rs"
+  "crates/adapters/lighter/src/execution/orders.rs"
+  "crates/adapters/lighter/src/execution/probes.rs"
+  "crates/adapters/lighter/src/execution/recovery.rs"
+  "crates/adapters/lighter/src/execution/reports.rs"
+  "crates/adapters/lighter/src/execution/settlement.rs"
+  "crates/adapters/lighter/src/execution/startup.rs"
+  "crates/adapters/lighter/src/execution/stream.rs"
+  "crates/adapters/lighter/src/execution/transactions.rs"
+  "crates/adapters/lighter/src/factories.rs"
+  "crates/adapters/lighter/src/http/client.rs"
+  "crates/adapters/lighter/src/http/error.rs"
+  "crates/adapters/lighter/src/http/mod.rs"
+  "crates/adapters/lighter/src/http/models.rs"
+  "crates/adapters/lighter/src/http/parse.rs"
+  "crates/adapters/lighter/src/http/query.rs"
+  "crates/adapters/lighter/src/lib.rs"
+  "crates/adapters/lighter/src/signing/auth_token.rs"
+  "crates/adapters/lighter/src/signing/curve/ecgfp5.rs"
+  "crates/adapters/lighter/src/signing/curve/mod.rs"
+  "crates/adapters/lighter/src/signing/curve/scalar.rs"
+  "crates/adapters/lighter/src/signing/ecdsa.rs"
+  "crates/adapters/lighter/src/signing/field/goldilocks.rs"
+  "crates/adapters/lighter/src/signing/field/mod.rs"
+  "crates/adapters/lighter/src/signing/field/quintic.rs"
+  "crates/adapters/lighter/src/signing/hash/mod.rs"
+  "crates/adapters/lighter/src/signing/hash/params.rs"
+  "crates/adapters/lighter/src/signing/hash/poseidon2.rs"
+  "crates/adapters/lighter/src/signing/mod.rs"
+  "crates/adapters/lighter/src/signing/nonce.rs"
+  "crates/adapters/lighter/src/signing/schnorr/key.rs"
+  "crates/adapters/lighter/src/signing/schnorr/mod.rs"
+  "crates/adapters/lighter/src/signing/schnorr/sig.rs"
+  "crates/adapters/lighter/src/signing/tx/encode.rs"
+  "crates/adapters/lighter/src/signing/tx/mod.rs"
+  "crates/adapters/lighter/src/signing/tx/types.rs"
+  "crates/adapters/lighter/src/websocket/account_state.rs"
+  "crates/adapters/lighter/src/websocket/client.rs"
+  "crates/adapters/lighter/src/websocket/dispatch.rs"
+  "crates/adapters/lighter/src/websocket/error.rs"
+  "crates/adapters/lighter/src/websocket/handler.rs"
+  "crates/adapters/lighter/src/websocket/messages.rs"
+  "crates/adapters/lighter/src/websocket/mod.rs"
+  "crates/adapters/lighter/src/websocket/parse.rs"
 
   "crates/adapters/okx/src/book/mod.rs"
   "crates/adapters/okx/src/book/recovery.rs"
@@ -328,8 +395,8 @@ has_preceding_dst_cfg() {
   local start_line=$((line_num - 15))
   ((start_line < 1)) && start_line=1
 
-  sed -n "${start_line},$((line_num - 1))p" "$file" 2> /dev/null |
-    grep -qE '#\[cfg\(not\(all\(feature[[:space:]]*=[[:space:]]*"simulation"[[:space:]]*,[[:space:]]*madsim\)\)\)\]|#\[cfg\(not\(madsim\)\)\]'
+  grep -qE '#\[cfg\(not\(all\(feature[[:space:]]*=[[:space:]]*"simulation"[[:space:]]*,[[:space:]]*madsim\)\)\)\]|#\[cfg\(not\(madsim\)\)\]' \
+    < <(sed -n "${start_line},$((line_num - 1))p" "$file" 2> /dev/null)
 }
 
 report() {

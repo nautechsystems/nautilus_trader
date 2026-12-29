@@ -1190,6 +1190,37 @@ pub struct FuturesOrderTriggerData {
     pub last_update_timestamp: String,
 }
 
+/// The error body Kraken documents for every order endpoint in place of the success body.
+///
+/// Unknown fields are denied, so a body that reports on any order beside the error does not match.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct FuturesErrorResponse {
+    result: KrakenApiResult,
+    error: String,
+    #[serde(default)]
+    errors: Vec<String>,
+    #[serde(default)]
+    server_time: Option<String>,
+}
+
+impl FuturesErrorResponse {
+    /// The codes of an error `body`, or `None` when `body` is anything else.
+    pub(crate) fn parse_codes(body: &str) -> Option<Vec<String>> {
+        let response: Self = serde_json::from_str(body).ok()?;
+        if response.result != KrakenApiResult::Error || response.error.is_empty() {
+            return None;
+        }
+
+        let mut codes = response.errors;
+        if !codes.contains(&response.error) {
+            codes.insert(0, response.error);
+        }
+
+        Some(codes)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FuturesCancelOrderResponse {

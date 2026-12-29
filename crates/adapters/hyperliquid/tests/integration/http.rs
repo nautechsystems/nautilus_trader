@@ -56,7 +56,7 @@ use nautilus_hyperliquid::{
 };
 use nautilus_model::{
     accounts::{Account, MarginAccount},
-    data::BarType,
+    data::{Bar, BarType, FundingRateUpdate},
     enums::{OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
     identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
@@ -67,6 +67,7 @@ use nautilus_network::http::{HttpClient, Method};
 #[cfg(feature = "python")]
 use pyo3::{prelude::*, types::PyDict};
 use rstest::rstest;
+use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 
@@ -316,21 +317,8 @@ async fn handle_info(State(state): State<TestServerState>, body: axum::body::Byt
                 .collect();
             Json(json!(rows)).into_response()
         }
-        "candleSnapshot" => Json(json!([
-            {
-                "t": 1_703_875_200_000_u64,
-                "T": 1_703_875_260_000_u64,
-                "s": "BTC",
-                "i": "1m",
-                "o": "98450.00",
-                "c": "98460.00",
-                "h": "98470.00",
-                "l": "98440.00",
-                "v": "100.5",
-                "n": 50
-            }
-        ]))
-        .into_response(),
+        "recentTrades" => Json(load_json("http_recent_trades_btc.json")).into_response(),
+        "candleSnapshot" => Json(load_json("http_candle_snapshot_btc_minute.json")).into_response(),
         _ => (
             StatusCode::BAD_REQUEST,
             Json(json!({
@@ -656,6 +644,221 @@ async fn test_request_spot_balances_emits_one_per_non_zero_token() {
 
 #[rstest]
 #[tokio::test]
+async fn test_request_public_trades_preserves_epoch_end() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let client = create_domain_client(&addr);
+    cache_btc_instrument(&client);
+    let instrument_id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+
+    let trades = client
+        .request_public_trades(
+            instrument_id,
+            None,
+            Some(jiff::Timestamp::UNIX_EPOCH),
+            Some(1),
+        )
+        .await
+        .unwrap();
+
+    assert!(trades.is_empty());
+    assert_eq!(*state.request_count.lock().await, 1);
+}
+
+#[rstest]
+#[case::negative(-1, "DateTime timestamp cannot be negative: -1")]
+#[case::overflow(i128::from(u64::MAX) + 1, "DateTime timestamp out of range for UnixNanos: 18446744073709551616")]
+#[tokio::test]
+async fn test_history_rejects_unrepresentable_bounds_before_http(
+    #[case] nanos: i128,
+    #[case] detail: &str,
+) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let client = create_domain_client(&addr);
+    let instrument = btc_perp_instrument();
+    let instrument_id = InstrumentId::from("20-YES-OUTCOME.HYPERLIQUID");
+    let symbol = instrument_id.symbol.as_str();
+    let bar_type = BarType::from(format!("{instrument_id}-1-MINUTE-LAST-EXTERNAL").as_str());
+    let invalid = jiff::Timestamp::from_nanosecond(nanos).unwrap();
+    for (start, end, bound) in [(Some(invalid), None, "start"), (None, Some(invalid), "end")] {
+        let errors = [
+            client
+                .request_public_trades(instrument_id, start, end, None)
+                .await
+                .unwrap_err(),
+            client
+                .request_bars(bar_type, start, end, None)
+                .await
+                .unwrap_err(),
+            client
+                .request_funding_rates(&instrument, start, end, None)
+                .await
+                .unwrap_err(),
+        ];
+
+        for error in errors {
+            assert!(
+                matches!(
+                    error,
+                    Error::BadRequest(ref message)
+                        if message == &format!("Invalid history {bound}: {detail}")
+                ),
+                "{error:?}"
+            );
+        }
+    }
+
+    assert_eq!(client.get_asset_index(symbol), None);
+    assert_eq!(client.get_price_precision(symbol), None);
+    assert_eq!(*state.request_count.lock().await, 0);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_request_bars_defaults_start_from_fixed_end() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let client = create_domain_client(&addr);
+    cache_btc_instrument(&client);
+
+    let bar_type = BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL");
+    let end_ms = 1_798_286_760_000;
+    let end = timestamp_ms(end_ms);
+    let bars = client
+        .request_bars(bar_type, None, Some(end), None)
+        .await
+        .unwrap();
+
+    let request = json!({
+        "type": "candleSnapshot",
+        "req": {
+            "coin": "BTC",
+            "interval": "1m",
+            "startTime": 1_798_226_760_000_u64,
+            "endTime": end_ms
+        }
+    });
+    assert_eq!(*state.last_request_body.lock().await, Some(request));
+    assert_eq!(
+        bars,
+        [Bar::new(
+            bar_type,
+            Price::from("49305.0"),
+            Price::from("49309.0"),
+            Price::from("49294.0"),
+            Price::from("49309.0"),
+            Quantity::from("0.02651"),
+            UnixNanos::from_millis(1_798_286_700_000),
+            UnixNanos::from_millis(1_798_286_760_000),
+        )]
+    );
+}
+
+const CAPTURED_BAR_OPEN_MS: u64 = 1_798_286_700_000;
+const CAPTURED_BAR_CLOSE_MS: u64 = 1_798_286_760_000;
+const CAPTURED_BAR_OPEN_NS: i128 = 1_798_286_700_000_000_000;
+const CAPTURED_BAR_CLOSE_NS: i128 = 1_798_286_760_000_000_000;
+
+#[rstest]
+#[case::before_close(CAPTURED_BAR_OPEN_NS, CAPTURED_BAR_CLOSE_NS - 1, CAPTURED_BAR_OPEN_MS - 1, false)]
+#[case::at_close(CAPTURED_BAR_CLOSE_NS, CAPTURED_BAR_CLOSE_NS, CAPTURED_BAR_CLOSE_MS - 1, true)]
+#[case::after_close(CAPTURED_BAR_CLOSE_NS + 1, CAPTURED_BAR_CLOSE_NS + 1, CAPTURED_BAR_CLOSE_MS, false)]
+#[case::epoch(0, 0, 0, false)]
+#[tokio::test]
+async fn test_request_bars_filters_by_exact_close(
+    #[case] start_ns: i128,
+    #[case] end_ns: i128,
+    #[case] expected_wire_start: u64,
+    #[case] includes_bar: bool,
+) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let client = create_domain_client(&addr);
+    cache_btc_instrument(&client);
+    let bar_type = BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL");
+    let start = jiff::Timestamp::from_nanosecond(start_ns).unwrap();
+    let end = jiff::Timestamp::from_nanosecond(end_ns).unwrap();
+
+    let bars = client
+        .request_bars(bar_type, Some(start), Some(end), Some(1))
+        .await
+        .unwrap();
+
+    let expected: Vec<_> = includes_bar
+        .then(|| {
+            Bar::new(
+                bar_type,
+                Price::from("49305.0"),
+                Price::from("49309.0"),
+                Price::from("49294.0"),
+                Price::from("49309.0"),
+                Quantity::from("0.02651"),
+                UnixNanos::from_millis(CAPTURED_BAR_OPEN_MS),
+                UnixNanos::from_millis(CAPTURED_BAR_CLOSE_MS),
+            )
+        })
+        .into_iter()
+        .collect();
+
+    assert_eq!(bars, expected);
+    let body = state.last_request_body.lock().await.clone().unwrap();
+    assert_eq!(body["req"]["startTime"], expected_wire_start);
+    assert_eq!(body["req"]["endTime"], end.as_millisecond());
+}
+
+#[rstest]
+#[case("BID")]
+#[case("ASK")]
+#[case("MID")]
+#[tokio::test]
+async fn test_request_bars_rejects_quote_price_types(#[case] price_type: &str) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let client = create_domain_client(&addr);
+    cache_btc_instrument(&client);
+
+    let bar_type =
+        BarType::from(format!("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-{price_type}-EXTERNAL").as_str());
+    let error = client
+        .request_bars(bar_type, None, None, None)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(
+        error,
+        Error::BadRequest(ref message)
+            if message == &format!("Hyperliquid candles do not support {price_type} bars")
+    ));
+    assert_eq!(*state.request_count.lock().await, 0);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_request_bars_rejects_quote_price_before_caching_outcome() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let client = create_domain_client(&addr);
+    let symbol = "20-YES-OUTCOME";
+    let bar_type = BarType::from(format!("{symbol}.HYPERLIQUID-1-MINUTE-MID-EXTERNAL").as_str());
+    assert_eq!(client.get_asset_index(symbol), None);
+
+    let error = client
+        .request_bars(bar_type, None, None, None)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(
+        error,
+        Error::BadRequest(ref message) if message == "Hyperliquid candles do not support MID bars"
+    ));
+    assert_eq!(client.get_asset_index(symbol), None);
+    assert_eq!(client.get_price_precision(symbol), None);
+    assert_eq!(*state.request_count.lock().await, 0);
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_request_bars_missing_cached_instrument_returns_bad_request_lookup_error() {
     let client = HyperliquidHttpClient::new(HyperliquidEnvironment::Mainnet, 60, None)
         .expect("failed to create Hyperliquid HTTP client");
@@ -782,9 +985,38 @@ async fn test_request_funding_rates_paginates_range(
 
 #[rstest]
 #[tokio::test]
+async fn test_request_funding_rates_returns_later_page_error() {
+    let state = TestServerState::default();
+    let mut rows = hourly_funding_rows(500);
+    rows.push(funding_row(FUNDING_BASE_MS + 500 * HOUR_MS + 7, "invalid"));
+    *state.funding_history_rows.lock().await = rows;
+    let addr = start_mock_server(state.clone()).await;
+    let client = create_domain_client(&addr);
+
+    let error = client
+        .request_funding_rates(
+            &btc_perp_instrument(),
+            Some(timestamp_ms(FUNDING_BASE_MS)),
+            Some(timestamp_ms(FUNDING_BASE_MS + 501 * HOUR_MS)),
+            None,
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(state.funding_history_calls.load(Ordering::Relaxed), 2);
+    assert!(
+        matches!(error, Error::Serde(_)),
+        "unexpected error: {error}"
+    );
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_request_funding_rates_with_start_stops_at_limit() {
     let state = TestServerState::default();
-    *state.funding_history_rows.lock().await = hourly_funding_rows(1_100);
+    let mut rows = hourly_funding_rows(1_100);
+    rows.insert(1, funding_row(FUNDING_BASE_MS + 7, "-0.0000001"));
+    *state.funding_history_rows.lock().await = rows;
     let addr = start_mock_server(state.clone()).await;
     let client = create_domain_client(&addr);
 
@@ -801,6 +1033,7 @@ async fn test_request_funding_rates_with_start_stops_at_limit() {
     // The limit is reached on the first page, so no further pages are fetched
     assert_eq!(state.funding_history_calls.load(Ordering::Relaxed), 1);
     assert_eq!(funding_rates.len(), 2);
+    assert_eq!(funding_rates[0].rate, dec!(0.0000125));
     assert_eq!(
         funding_rates[0].ts_event.as_u64(),
         (FUNDING_BASE_MS + 7) * 1_000_000
@@ -809,6 +1042,43 @@ async fn test_request_funding_rates_with_start_stops_at_limit() {
         funding_rates[1].ts_event.as_u64(),
         (FUNDING_BASE_MS + HOUR_MS + 7) * 1_000_000
     );
+}
+
+const FIRST_FUNDING_MS: u64 = 1_797_753_600_036;
+const SECOND_FUNDING_MS: u64 = 1_797_757_200_074;
+
+#[rstest]
+#[case::exact(0, FIRST_FUNDING_MS, dec!(-0.0001296153))]
+#[case::fractional(1, SECOND_FUNDING_MS, dec!(-0.0000312462))]
+#[tokio::test]
+async fn test_request_funding_rates_applies_exact_start_before_limit(
+    #[case] start_offset_ns: u64,
+    #[case] expected_ms: u64,
+    #[case] expected_rate: Decimal,
+) {
+    let state = TestServerState::default();
+    *state.funding_history_rows.lock().await = vec![
+        funding_row(FIRST_FUNDING_MS, "-0.0001296153"),
+        funding_row(SECOND_FUNDING_MS, "-0.0000312462"),
+    ];
+    let addr = start_mock_server(state.clone()).await;
+    let client = create_domain_client(&addr);
+    let instrument = btc_perp_instrument();
+    let start_ns = UnixNanos::from_millis(FIRST_FUNDING_MS).as_u64() + start_offset_ns;
+    let start = jiff::Timestamp::from_nanosecond(i128::from(start_ns)).unwrap();
+    let end = timestamp_ms(SECOND_FUNDING_MS);
+
+    let rates = client
+        .request_funding_rates(&instrument, Some(start), Some(end), Some(1))
+        .await
+        .unwrap();
+
+    let ts = UnixNanos::from_millis(expected_ms);
+    let expected = FundingRateUpdate::new(instrument.id(), expected_rate, Some(60), None, ts, ts);
+    assert_eq!(rates, [expected]);
+    assert_eq!(rates[0].ts_event, ts);
+    assert_eq!(rates[0].ts_init, ts);
+    assert_eq!(state.funding_history_calls.load(Ordering::Relaxed), 1);
 }
 
 #[rstest]
@@ -3962,6 +4232,103 @@ async fn assert_direct_http_constructor_routes(
         expected_vault.map(Value::from).as_ref()
     );
     assert_eq!(*state.request_count.lock().await, 2);
+}
+
+#[cfg(feature = "python")]
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_python_submit_order_reports_normalized_hip3_limit_price() {
+    use nautilus_hyperliquid::http::parse::{create_instrument_from_def, parse_perp_instruments};
+    use nautilus_model::reports::OrderStatusReport;
+
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let mut client = HyperliquidHttpClient::from_credentials(
+        CONSTRUCTOR_KEY,
+        None,
+        HyperliquidEnvironment::Testnet,
+        5,
+        None,
+    )
+    .unwrap();
+    client.set_base_exchange_url(format!("http://{addr}/exchange"));
+    let account_id = AccountId::new("HYPERLIQUID-001");
+    client.set_account_id(account_id);
+
+    let meta: PerpMeta = serde_json::from_value(json!({
+        "universe": [{"name": "xyz:LOW", "szDecimals": 2, "maxLeverage": 10}],
+    }))
+    .unwrap();
+    let definitions = parse_perp_instruments(&meta, 110_000).unwrap();
+    let instrument = create_instrument_from_def(&definitions[0], UnixNanos::default()).unwrap();
+    client.cache_instrument(&instrument);
+
+    let instrument_id = InstrumentId::from("xyz:LOW-USD-PERP.HYPERLIQUID");
+    let client_order_id = ClientOrderId::new("O-PYTHON-HIP3-SUBMIT");
+    let cloid = client
+        .get_or_generate_client_order_id_cloid(client_order_id)
+        .to_hex();
+    let quantity = Quantity::from("1000.00");
+    Python::initialize();
+
+    let report: OrderStatusReport = Python::attach(|py| {
+        let globals = PyDict::new(py);
+        globals
+            .set_item("client", Py::new(py, client).unwrap())
+            .unwrap();
+        globals
+            .set_item(
+                "args",
+                (
+                    instrument_id,
+                    client_order_id,
+                    OrderSide::Buy,
+                    OrderType::Limit,
+                    quantity,
+                    TimeInForce::Gtc,
+                    Price::from("0.01234"),
+                ),
+            )
+            .unwrap();
+        py.run(
+            c"import asyncio
+async def submit():
+    return await client.submit_order(*args, post_only=True)
+report = asyncio.run(submit())",
+            Some(&globals),
+            None,
+        )
+        .unwrap();
+        globals
+            .get_item("report")
+            .unwrap()
+            .unwrap()
+            .extract()
+            .unwrap()
+    });
+
+    let request = state.last_request_body.lock().await.clone().unwrap();
+    assert_eq!(
+        request["action"],
+        json!({
+            "type": "order",
+            "grouping": "na",
+            "orders": [{
+                "a": 110_000, "b": true, "p": "0.0123", "s": "1000", "r": false,
+                "t": {"limit": {"tif": "Alo"}}, "c": cloid
+            }]
+        })
+    );
+    assert_eq!(report.account_id, account_id);
+    assert_eq!(report.instrument_id, instrument_id);
+    assert_eq!(report.client_order_id, Some(client_order_id));
+    assert_eq!(report.venue_order_id, VenueOrderId::new("12345"));
+    assert_eq!(report.order_status, OrderStatus::Accepted);
+    assert_eq!(report.order_type, OrderType::Limit);
+    assert_eq!(report.price, Some(Price::from("0.0123")));
+    assert_eq!(report.trigger_price, None);
+    assert_eq!(report.quantity, quantity);
+    assert_eq!(report.filled_qty, Quantity::zero(2));
 }
 
 #[cfg(feature = "python")]

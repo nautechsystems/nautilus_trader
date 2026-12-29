@@ -16,11 +16,12 @@
 //! Integration tests for Hyperliquid WebSocket client using a mock server.
 
 use std::{
+    collections::HashMap,
     net::SocketAddr,
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -36,6 +37,7 @@ use axum::{
 };
 use futures_util::StreamExt;
 use nautilus_common::testing::wait_until_async;
+use nautilus_core::{Params, UnixNanos};
 use nautilus_hyperliquid::{
     common::enums::HyperliquidEnvironment,
     data_types::{
@@ -45,8 +47,9 @@ use nautilus_hyperliquid::{
     websocket::{client::HyperliquidWebSocketClient, messages::NautilusWsMessage},
 };
 use nautilus_model::{
-    data::{BarType, Data},
+    data::{Bar, BarType, Data, DataType},
     identifiers::{AccountId, InstrumentId},
+    types::Price,
 };
 use nautilus_network::websocket::TransportBackend;
 use rstest::rstest;
@@ -63,7 +66,10 @@ struct TestServerState {
     subscription_events: Arc<tokio::sync::Mutex<Vec<(String, bool)>>>, // (type, success)
     fail_next_subscriptions: Arc<tokio::sync::Mutex<Vec<String>>>,
     drop_next_connection: Arc<AtomicBool>,
-    next_upgrade_delay_ms: Arc<AtomicU64>,
+    drop_on_quote_subscription: Arc<tokio::sync::Mutex<Option<&'static str>>>,
+    hold_next_upgrade: Arc<AtomicBool>,
+    upgrade_seen: Arc<tokio::sync::Notify>,
+    upgrade_release: Arc<tokio::sync::Notify>,
     send_initial_ping: Arc<AtomicBool>,
     received_pong: Arc<AtomicBool>,
     last_pong: Arc<tokio::sync::Mutex<Option<Vec<u8>>>>,
@@ -79,7 +85,10 @@ impl Default for TestServerState {
             subscription_events: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             fail_next_subscriptions: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             drop_next_connection: Arc::new(AtomicBool::new(false)),
-            next_upgrade_delay_ms: Arc::new(AtomicU64::new(0)),
+            drop_on_quote_subscription: Arc::default(),
+            hold_next_upgrade: Arc::default(),
+            upgrade_seen: Arc::default(),
+            upgrade_release: Arc::default(),
             send_initial_ping: Arc::new(AtomicBool::new(false)),
             received_pong: Arc::new(AtomicBool::new(false)),
             last_pong: Arc::new(tokio::sync::Mutex::new(None)),
@@ -114,10 +123,24 @@ impl TestServerState {
         }
     }
 
-    fn delay_next_upgrade(&self, delay: Duration) {
-        let delay_ms = u64::try_from(delay.as_millis()).expect("upgrade delay too large");
-        self.next_upgrade_delay_ms
-            .store(delay_ms, Ordering::Relaxed);
+    async fn should_drop_on_subscription(&self, topic: &str, subscription: &Value) -> bool {
+        if self.drop_next_connection.swap(false, Ordering::Relaxed) {
+            return true;
+        }
+
+        if topic != "bbo" {
+            return false;
+        }
+
+        let mut expected_coin = self.drop_on_quote_subscription.lock().await;
+        if let Some(coin) = *expected_coin
+            && subscription["coin"] == coin
+        {
+            *expected_coin = None;
+            return true;
+        }
+
+        false
     }
 }
 
@@ -135,9 +158,9 @@ async fn handle_ws_upgrade(
     ws: WebSocketUpgrade,
     State(state): State<Arc<TestServerState>>,
 ) -> Response {
-    let upgrade_delay_ms = state.next_upgrade_delay_ms.swap(0, Ordering::Relaxed);
-    if upgrade_delay_ms > 0 {
-        tokio::time::sleep(Duration::from_millis(upgrade_delay_ms)).await;
+    if state.hold_next_upgrade.swap(false, Ordering::Relaxed) {
+        state.upgrade_seen.notify_one();
+        state.upgrade_release.notified().await;
     }
 
     ws.on_upgrade(move |socket| handle_socket(socket, state))
@@ -173,7 +196,6 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
     });
 
     let book_payload = load_json("ws_book_data.json");
-    let allmids_payload = load_json("ws_allmids.json");
     let all_dexs_asset_ctxs_payload = load_json("ws_all_dexs_asset_ctxs.json");
 
     while let Some(message) = socket.next().await {
@@ -204,9 +226,6 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
                                     .lock()
                                     .await
                                     .push((sub_type.to_string(), !should_fail));
-
-                                // Send subscription acknowledgment (HyperLiquid doesn't send explicit acks)
-                                // but we'll send data immediately to simulate subscription success
 
                                 if !should_fail {
                                     let data_msg = match sub_type {
@@ -240,7 +259,15 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
                                                 "time": 1_703_875_200_000_u64
                                             }
                                         }),
-                                        "allMids" => allmids_payload.clone(),
+                                        "allMids" => {
+                                            send_all_mids_ack(
+                                                &mut socket,
+                                                "subscribe",
+                                                subscription,
+                                            )
+                                            .await;
+                                            all_mids_payload(all_mids_selector(subscription))
+                                        }
                                         "allDexsAssetCtxs" => all_dexs_asset_ctxs_payload.clone(),
                                         "userTwapHistory" => load_json("ws_user_twap_history.json"),
                                         "userTwapSliceFills" => {
@@ -258,27 +285,18 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
                                     }
                                 }
 
-                                if state.drop_next_connection.swap(false, Ordering::Relaxed) {
+                                if state
+                                    .should_drop_on_subscription(sub_type, subscription)
+                                    .await
+                                {
                                     let _ = socket.send(Message::Close(None)).await;
                                     break;
                                 }
                             }
                         }
                         Some("unsubscribe") => {
-                            if let Some(subscription) = payload.get("subscription") {
-                                {
-                                    let mut unsubs = state.unsubscriptions.lock().await;
-                                    unsubs.push(subscription.clone());
-                                }
-
-                                // Remove from active subscriptions
-                                let sub_type = subscription
-                                    .get("type")
-                                    .and_then(|t| t.as_str())
-                                    .unwrap_or("unknown");
-                                let mut subs = state.subscriptions.lock().await;
-                                subs.retain(|(t, _)| t != sub_type);
-                            }
+                            handle_unsubscribe(&mut socket, &state, payload.get("subscription"))
+                                .await;
                         }
                         Some("ping") => {
                             state.ping_count.fetch_add(1, Ordering::Relaxed);
@@ -322,11 +340,81 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
     *count = count.saturating_sub(1);
 }
 
+async fn handle_unsubscribe(
+    socket: &mut WebSocket,
+    state: &TestServerState,
+    subscription: Option<&Value>,
+) {
+    let Some(subscription) = subscription else {
+        return;
+    };
+
+    state
+        .unsubscriptions
+        .lock()
+        .await
+        .push(subscription.clone());
+    let sub_type = subscription["type"].as_str().unwrap_or("unknown");
+    let mut subs = state.subscriptions.lock().await;
+    if sub_type != "allMids" {
+        subs.retain(|(topic, _)| topic != sub_type);
+        return;
+    }
+
+    let dex = all_mids_selector(subscription);
+    subs.retain(|(topic, sub)| topic != "allMids" || all_mids_selector(sub) != dex);
+    let remaining_dex = subs
+        .iter()
+        .find(|(topic, _)| topic == "allMids")
+        .map(|(_, sub)| all_mids_selector(sub).to_owned());
+    drop(subs);
+
+    send_all_mids_ack(socket, "unsubscribe", subscription).await;
+    // A queued frame can arrive for the removed selector
+    let _ = socket
+        .send(Message::Text(all_mids_payload(dex).to_string().into()))
+        .await;
+
+    if let Some(dex) = remaining_dex {
+        let _ = socket
+            .send(Message::Text(all_mids_payload(&dex).to_string().into()))
+            .await;
+    }
+}
+
+fn all_mids_selector(subscription: &Value) -> &str {
+    subscription["dex"].as_str().unwrap_or_default()
+}
+
+fn all_mids_payload(dex: &str) -> Value {
+    load_json(match dex {
+        "" => "ws_allmids.json",
+        "xyz" => "ws_allmids_xyz.json",
+        _ => panic!("unexpected test DEX {dex}"),
+    })
+}
+
+async fn send_all_mids_ack(socket: &mut WebSocket, method: &str, subscription: &Value) {
+    let mut subscription = subscription.clone();
+    if all_mids_selector(&subscription).is_empty() {
+        subscription.as_object_mut().unwrap().remove("dex");
+    }
+
+    let ack = json!({
+        "channel": "subscriptionResponse",
+        "data": {"method": method, "subscription": subscription},
+    });
+    let _ = socket.send(Message::Text(ack.to_string().into())).await;
+}
+
 async fn start_ws_server(state: Arc<TestServerState>) -> SocketAddr {
     let router = Router::new()
         .route("/ws", get(handle_ws_upgrade))
         .with_state(state);
+    serve_ws(router).await
+}
 
+async fn serve_ws(router: Router) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("failed to bind websocket listener");
@@ -338,7 +426,6 @@ async fn start_ws_server(state: Arc<TestServerState>) -> SocketAddr {
             .expect("websocket server failed");
     });
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
     addr
 }
 
@@ -427,41 +514,30 @@ async fn wait_until_active(
     timeout_secs: f64,
 ) -> anyhow::Result<()> {
     let timeout = Duration::from_secs_f64(timeout_secs);
-    let start = std::time::Instant::now();
-
-    while start.elapsed() < timeout {
-        if client.is_active() {
-            return Ok(());
+    tokio::time::timeout(timeout, async {
+        let mut checks = tokio::time::interval(Duration::from_millis(50));
+        while !client.is_active() {
+            checks.tick().await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-
-    anyhow::bail!("Timeout waiting for client to become active")
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("Timeout waiting for client to become active"))
 }
 
 async fn wait_for_subscription_events<F>(
     state: &TestServerState,
     timeout: Duration,
-    mut predicate: F,
+    predicate: F,
 ) -> Vec<(String, bool)>
 where
-    F: FnMut(&[(String, bool)]) -> bool,
+    F: Fn(&[(String, bool)]) -> bool,
 {
-    let state_clone = state.clone();
-    let poll = async {
-        loop {
-            let events = state_clone.subscription_events().await;
-            if predicate(&events) {
-                return events;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    };
-
-    match tokio::time::timeout(timeout, poll).await {
-        Ok(events) => events,
-        Err(_) => state.subscription_events().await,
-    }
+    wait_until_async(
+        || async { predicate(&state.subscription_events.lock().await) },
+        timeout,
+    )
+    .await;
+    state.subscription_events().await
 }
 
 async fn wait_for_connection_count(state: &TestServerState, expected: usize, timeout: Duration) {
@@ -473,6 +549,42 @@ async fn wait_for_connection_count(state: &TestServerState, expected: usize, tim
         timeout,
     )
     .await;
+}
+
+async fn recv_reconnected(client: &mut HyperliquidWebSocketClient) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = client.next_event().await.expect("WebSocket stream closed");
+
+            if matches!(event, NautilusWsMessage::Reconnected) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for reconnect notification");
+}
+
+async fn recv_candle(ws_client: &mut HyperliquidWebSocketClient) -> Bar {
+    let event = tokio::time::timeout(Duration::from_secs(5), ws_client.next_event())
+        .await
+        .expect("timed out waiting for candle")
+        .expect("WebSocket stream closed");
+
+    let NautilusWsMessage::Candle(bar) = event else {
+        panic!("Expected a candle, was: {event:?}");
+    };
+
+    bar
+}
+
+async fn recv_client_command(socket: &mut WebSocket) -> Value {
+    let frame = tokio::time::timeout(Duration::from_secs(5), socket.recv())
+        .await
+        .expect("timed out waiting for WebSocket command")
+        .expect("WebSocket stream closed")
+        .unwrap();
+    serde_json::from_str(&frame.into_text().unwrap()).unwrap()
 }
 
 #[rstest]
@@ -500,7 +612,7 @@ async fn test_websocket_connection() {
 }
 
 #[rstest]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_wait_until_active_timeout() {
     let client = connect_client("ws://127.0.0.1:0/ws", None).await;
     let result = wait_until_active(&client, 0.1).await;
@@ -532,7 +644,6 @@ async fn test_is_active_lifecycle() {
     );
 
     client.disconnect().await.expect("close failed");
-    tokio::time::sleep(Duration::from_millis(100)).await;
 
     assert!(
         !client.is_active(),
@@ -559,7 +670,6 @@ async fn test_is_active_false_after_close() {
     );
 
     client.disconnect().await.expect("close failed");
-    tokio::time::sleep(Duration::from_millis(100)).await;
 
     assert!(
         !client.is_active(),
@@ -581,19 +691,24 @@ async fn test_is_active_false_during_reconnection() {
         .expect("client inactive");
     assert!(client.is_active(), "Client should be active after connect");
 
-    state.delay_next_upgrade(Duration::from_millis(500));
+    state.hold_next_upgrade.store(true, Ordering::Relaxed);
     state.drop_next_connection.store(true, Ordering::Relaxed);
-    let _ = client
+    client
         .subscribe_trades(InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"))
-        .await;
+        .await
+        .expect("subscribe failed");
 
-    wait_until_async(|| async { !client.is_active() }, Duration::from_secs(2)).await;
+    tokio::time::timeout(Duration::from_secs(5), state.upgrade_seen.notified())
+        .await
+        .expect("reconnect upgrade did not arrive");
 
     assert!(
         !client.is_active(),
         "Client should not be active during reconnection"
     );
 
+    state.upgrade_release.notify_one();
+    recv_reconnected(&mut client).await;
     wait_until_active(&client, 5.0)
         .await
         .expect("client did not reconnect");
@@ -1205,8 +1320,9 @@ async fn test_reconnection_scenario() {
 
 #[rstest]
 #[tokio::test]
-async fn test_heartbeat_timeout_reconnection() {
+async fn test_client_remains_active_after_peer_ping() {
     let state = Arc::new(TestServerState::default());
+    state.send_initial_ping.store(true, Ordering::Relaxed);
     let addr = start_ws_server(state.clone()).await;
     let ws_url = format!("ws://{addr}/ws");
 
@@ -1221,8 +1337,19 @@ async fn test_heartbeat_timeout_reconnection() {
         .await
         .expect("subscribe failed");
 
-    // Client should maintain connection with heartbeat
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    let events = wait_for_subscription_events(&state, Duration::from_secs(5), |events| {
+        events
+            .iter()
+            .any(|(topic, success)| topic == "trades" && *success)
+    })
+    .await;
+
+    wait_until_async(
+        || async { state.last_pong.lock().await.as_deref() == Some(TEST_PING_PAYLOAD) },
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(events, vec![("trades".to_string(), true)]);
     assert!(client.is_active(), "Client should still be active");
 
     client.disconnect().await.expect("close failed");
@@ -1243,37 +1370,20 @@ async fn test_reconnection_retries_failed_subscriptions() {
         .await
         .expect("client inactive");
 
-    state.clear_subscription_events().await;
-
-    // Wait to ensure events are cleared
-    wait_until_async(
-        || {
-            let state = state.clone();
-            async move { state.subscription_events().await.is_empty() }
-        },
-        Duration::from_secs(2),
-    )
-    .await;
-
     client
         .subscribe_trades(InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"))
         .await
         .expect("subscribe call succeeded");
 
-    // Wait for first subscription attempt (should fail)
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let events = state.subscription_events().await;
-            if events.iter().any(|(t, ok)| t == "trades" && !*ok) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+    let events = wait_for_subscription_events(&state, Duration::from_secs(2), |events| {
+        events
+            .iter()
+            .any(|(topic, success)| topic == "trades" && !success)
     })
-    .await
-    .expect("expected subscription failure");
+    .await;
 
-    // Note: Full retry logic requires reconnection implementation
+    assert_eq!(events, vec![("trades".to_string(), false)]);
+
     client.disconnect().await.expect("close failed");
 }
 
@@ -1368,31 +1478,32 @@ async fn test_rapid_consecutive_reconnections() {
         .await
         .expect("subscribe failed");
 
-    // Trigger multiple rapid disconnects
-    for _ in 0..3 {
-        state.clear_subscription_events().await;
+    wait_for_subscription_events(&state, Duration::from_secs(5), |events| !events.is_empty()).await;
 
-        // Wait to ensure events are cleared
-        wait_until_async(
-            || {
-                let state = state.clone();
-                async move { state.subscription_events().await.is_empty() }
-            },
-            Duration::from_secs(2),
-        )
+    for (index, coin) in ["ETH", "SOL", "ATOM"].into_iter().enumerate() {
+        state.clear_subscription_events().await;
+        *state.drop_on_quote_subscription.lock().await = Some(coin);
+
+        let instrument_id = InstrumentId::from(format!("{coin}-USD-PERP.HYPERLIQUID"));
+        client.subscribe_quotes(instrument_id).await.unwrap();
+
+        recv_reconnected(&mut client).await;
+
+        // Expect the trigger frame followed by a replay of trades and every quote subscription.
+        let events = wait_for_subscription_events(&state, Duration::from_secs(5), |events| {
+            events.len() >= index + 3
+        })
         .await;
 
-        state.drop_next_connection.store(true, Ordering::Relaxed);
-
-        let _ = client
-            .subscribe_quotes(InstrumentId::from("ETH-USD-PERP.HYPERLIQUID"))
-            .await;
-
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|(topic, ok)| topic == "trades" && *ok)
+                .count(),
+            1
+        );
+        assert!(client.is_active());
     }
-
-    // Client should eventually stabilize
-    tokio::time::sleep(Duration::from_secs(2)).await;
 
     client.disconnect().await.expect("close failed");
 }
@@ -1415,20 +1526,24 @@ async fn test_reconnection_race_condition() {
         .await
         .expect("subscribe failed");
 
-    // Trigger disconnect during active connection
-    state.drop_next_connection.store(true, Ordering::Relaxed);
-    let _ = client
+    wait_for_subscription_events(&state, Duration::from_secs(5), |events| !events.is_empty()).await;
+    state.hold_next_upgrade.store(true, Ordering::Relaxed);
+    *state.drop_on_quote_subscription.lock().await = Some("ETH");
+    client
         .subscribe_quotes(InstrumentId::from("ETH-USD-PERP.HYPERLIQUID"))
-        .await;
+        .await
+        .unwrap();
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::timeout(Duration::from_secs(5), state.upgrade_seen.notified())
+        .await
+        .expect("reconnect upgrade did not arrive");
+    assert!(!client.is_active());
+    *state.drop_on_quote_subscription.lock().await = Some("ETH");
+    state.upgrade_release.notify_one();
 
-    // Trigger another disconnect while reconnecting
-    state.drop_next_connection.store(true, Ordering::Relaxed);
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    // Client should eventually recover
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    recv_reconnected(&mut client).await;
+    recv_reconnected(&mut client).await;
+    wait_until_active(&client, 5.0).await.unwrap();
 
     client.disconnect().await.expect("close failed");
 }
@@ -1464,27 +1579,28 @@ async fn test_multiple_partial_subscription_failures() {
 
     state.clear_subscription_events().await;
 
-    // Wait to ensure events are cleared
-    wait_until_async(
-        || {
-            let state = state.clone();
-            async move { state.subscription_events().await.is_empty() }
-        },
-        Duration::from_secs(2),
-    )
-    .await;
-
-    // Set one to fail on next attempt
     state.fail_next_subscription("trades").await;
-    state.drop_next_connection.store(true, Ordering::Relaxed);
+    *state.drop_on_quote_subscription.lock().await = Some("SOL");
 
     client
-        .subscribe_trades(InstrumentId::from("SOL-USD-PERP.HYPERLIQUID"))
+        .subscribe_quotes(InstrumentId::from("SOL-USD-PERP.HYPERLIQUID"))
         .await
         .expect("trigger disconnect");
 
-    // Wait for reconnection and subscription attempts
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    recv_reconnected(&mut client).await;
+
+    let events = wait_for_subscription_events(&state, Duration::from_secs(5), |events| {
+        events.iter().any(|(t, ok)| t == "trades" && !ok)
+            && events.iter().any(|(t, ok)| t == "l2Book" && *ok)
+            && events.iter().filter(|(t, ok)| t == "bbo" && *ok).count() >= 3
+    })
+    .await;
+
+    assert_eq!(
+        events.iter().filter(|(t, ok)| t == "trades" && !ok).count(),
+        1
+    );
+    assert!(client.is_active());
 
     client.disconnect().await.expect("close failed");
 }
@@ -1506,13 +1622,10 @@ async fn test_subscribe_after_next_event_call() {
         .await
         .expect("subscribe failed");
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    // Try to get an event
-    tokio::select! {
-        _ = client.next_event() => {},
-        () = tokio::time::sleep(Duration::from_millis(200)) => {}
-    }
+    let event = tokio::time::timeout(Duration::from_secs(2), client.next_event())
+        .await
+        .expect("timed out waiting for trades");
+    assert!(matches!(event, Some(NautilusWsMessage::Trades(trades)) if trades.len() == 1));
 
     // Subscribe should still work after next_event
     let result = client
@@ -1522,6 +1635,10 @@ async fn test_subscribe_after_next_event_call() {
         result.is_ok(),
         "Subscribe should work after next_event() is called"
     );
+    wait_for_subscription_events(&state, Duration::from_secs(2), |events| {
+        events.iter().any(|(t, ok)| t == "bbo" && *ok)
+    })
+    .await;
 
     client.disconnect().await.expect("close failed");
 }
@@ -1653,6 +1770,103 @@ async fn test_unsubscribed_channel_not_resubscribed_after_disconnect() {
     );
 
     client.disconnect().await.expect("close failed");
+}
+
+#[rstest]
+#[case("BID")]
+#[case("ASK")]
+#[case("MID")]
+#[tokio::test]
+async fn test_candle_subscription_rejects_quote_price_types(#[case] price_type: &str) {
+    let (socket_tx, mut socket_rx) = tokio::sync::mpsc::channel(1);
+
+    let router = Router::new().route(
+        "/ws",
+        get(move |upgrade: WebSocketUpgrade| async move {
+            upgrade.on_upgrade(move |socket| async move {
+                socket_tx.send(socket).await.unwrap();
+            })
+        }),
+    );
+
+    let addr = serve_ws(router).await;
+    let ws_url = format!("ws://{addr}/ws");
+    let mut ws_client = connect_client(&ws_url, None).await;
+    ws_client.connect().await.unwrap();
+    let mut socket = tokio::time::timeout(Duration::from_secs(5), socket_rx.recv())
+        .await
+        .expect("timed out waiting for WebSocket upgrade")
+        .unwrap();
+
+    let bar_type = BarType::from("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-LAST-EXTERNAL");
+    let invalid_bar_type =
+        BarType::from(format!("BTC-USD-PERP.HYPERLIQUID-1-MINUTE-{price_type}-EXTERNAL").as_str());
+    let subscription = json!({"type": "candle", "coin": "BTC", "interval": "1m"});
+    let subscribe = json!({"method": "subscribe", "subscription": subscription});
+    ws_client.subscribe_bars(bar_type).await.unwrap();
+    assert_eq!(recv_client_command(&mut socket).await, subscribe);
+    let ack = json!({"channel": "subscriptionResponse", "data": subscribe});
+    socket
+        .send(Message::Text(ack.to_string().into()))
+        .await
+        .unwrap();
+
+    let mut candle = load_json("ws_candle.json");
+    let open_ms = 1_703_875_200_000_u64;
+    candle["data"]["t"] = json!(open_ms);
+    candle["data"]["T"] = json!(open_ms + 59_999);
+    socket
+        .send(Message::Text(candle.to_string().into()))
+        .await
+        .unwrap();
+    assert_eq!(recv_candle(&mut ws_client).await.bar_type, bar_type);
+    assert_eq!(ws_client.subscription_count(), 1);
+
+    let subscribe_error = ws_client
+        .subscribe_bars(invalid_bar_type)
+        .await
+        .unwrap_err();
+    assert_eq!(ws_client.get_bar_type("BTC", "1m"), Some(bar_type));
+    let unsubscribe_error = ws_client
+        .unsubscribe_bars(invalid_bar_type)
+        .await
+        .unwrap_err();
+    assert_eq!(ws_client.get_bar_type("BTC", "1m"), Some(bar_type));
+
+    // The next command proves neither rejected command reached the socket
+    ws_client
+        .subscribe_quotes(bar_type.instrument_id())
+        .await
+        .unwrap();
+    assert_eq!(
+        recv_client_command(&mut socket).await,
+        json!({"method": "subscribe", "subscription": {"type": "bbo", "coin": "BTC"}})
+    );
+
+    candle["data"]["t"] = json!(open_ms + 60_000);
+    candle["data"]["T"] = json!(open_ms + 119_999);
+    socket
+        .send(Message::Text(candle.to_string().into()))
+        .await
+        .unwrap();
+    let following = recv_candle(&mut ws_client).await;
+    assert_eq!(ws_client.subscription_count(), 1);
+
+    ws_client.unsubscribe_bars(bar_type).await.unwrap();
+    let unsubscribe = recv_client_command(&mut socket).await;
+
+    let expected_error = format!("Hyperliquid candles do not support {price_type} bars");
+    assert_eq!(subscribe_error.to_string(), expected_error);
+    assert_eq!(unsubscribe_error.to_string(), expected_error);
+    assert_eq!(following.bar_type, bar_type);
+    assert_eq!(following.ts_event, UnixNanos::from_millis(open_ms + 60_000));
+    assert_eq!(ws_client.get_bar_type("BTC", "1m"), None);
+    assert_eq!(ws_client.subscription_count(), 0);
+    assert_eq!(
+        unsubscribe,
+        json!({"method": "unsubscribe", "subscription": subscription})
+    );
+    ws_client.disconnect().await.unwrap();
 }
 
 #[rstest]
@@ -2199,10 +2413,19 @@ async fn test_resubscribe_book_skips_unregistered_stream() {
         .await
         .expect("resubscribe of an unregistered stream should be a no-op");
 
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    client
+        .subscribe_trades(InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"))
+        .await
+        .unwrap();
 
-    assert!(
-        state.subscription_events().await.is_empty(),
+    let events = wait_for_subscription_events(&state, Duration::from_secs(2), |events| {
+        events.iter().any(|(t, ok)| t == "trades" && *ok)
+    })
+    .await;
+
+    assert_eq!(
+        events,
+        vec![("trades".to_string(), true)],
         "no venue subscribe may result from an unregistered resubscribe"
     );
     assert!(state.unsubscriptions.lock().await.is_empty());
@@ -2331,9 +2554,13 @@ async fn test_resubscribe_quotes_skips_unsubscribed_stream() {
         .await
         .expect("resubscribe of an unsubscribed stream should be a no-op");
 
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    client.subscribe_trades(instrument_id).await.unwrap();
 
-    let events = state.subscription_events().await;
+    let events = wait_for_subscription_events(&state, Duration::from_secs(2), |events| {
+        events.iter().any(|(t, ok)| t == "trades" && *ok)
+    })
+    .await;
+
     assert_eq!(
         events.iter().filter(|(t, _)| t == "bbo").count(),
         1,
@@ -2416,218 +2643,151 @@ async fn test_request_reconnect_replays_subscriptions() {
     client.disconnect().await.expect("close failed");
 }
 
+#[rstest]
+#[case(None, Some("xyz"))]
+#[case(Some("xyz"), None)]
+#[case(Some(""), Some("xyz"))]
 #[tokio::test]
-async fn test_all_mids_subscription() {
+async fn test_all_mids_selector_routing(#[case] first: Option<&str>, #[case] second: Option<&str>) {
     let state = Arc::new(TestServerState::default());
     let addr = start_ws_server(state.clone()).await;
     let ws_url = format!("ws://{addr}/ws");
-
     let mut client = connect_client(&ws_url, None).await;
-    client.connect().await.expect("connect failed");
-    client
-        .subscribe_all_mids()
-        .await
-        .expect("subscribe allMids failed");
+    cache_all_mids_instruments(&client);
+    client.connect().await.unwrap();
 
-    // Wait for subscription to be recorded
-    wait_until_async(
-        || {
-            let state = state.clone();
-            async move {
-                state
-                    .subscriptions
-                    .lock()
-                    .await
-                    .iter()
-                    .any(|(t, _)| t == "allMids")
-            }
-        },
-        Duration::from_secs(5),
-    )
-    .await;
+    for dex in [first, second] {
+        let expected = if let Some(dex) = dex {
+            client.subscribe_all_mids_with_dex(Some(dex)).await.unwrap();
+            json!({"type": "allMids", "dex": dex})
+        } else {
+            client.subscribe_all_mids().await.unwrap();
+            json!({"type": "allMids"})
+        };
 
-    // Receive allMids data
-    let msg = tokio::time::timeout(Duration::from_secs(5), client.next_event())
-        .await
-        .expect("timeout waiting for allMids message")
-        .expect("no message received");
+        assert_all_mids(&mut client, dex).await;
 
-    match msg {
-        NautilusWsMessage::CustomData(data) => {
-            if let Data::Custom(custom) = data {
-                let all_mids = custom
-                    .data
-                    .as_any()
-                    .downcast_ref::<HyperliquidAllMids>()
-                    .expect("expected HyperliquidAllMids");
-                assert_eq!(all_mids.mids.len(), 3);
-                assert!(
-                    all_mids
-                        .mids
-                        .contains_key(&InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"))
-                );
-                assert!(
-                    all_mids
-                        .mids
-                        .contains_key(&InstrumentId::from("ETH-USD-PERP.HYPERLIQUID"))
-                );
-                assert!(
-                    all_mids
-                        .mids
-                        .contains_key(&InstrumentId::from("SOL-USD-PERP.HYPERLIQUID"))
-                );
-            } else {
-                panic!("expected CustomData, found {data:?}");
-            }
-        }
-        other => panic!("unexpected message type: {other:?}"),
+        let subscriptions = state.subscriptions.lock().await;
+        assert_eq!(subscriptions.last().unwrap().1, expected);
     }
 
-    client.disconnect().await.expect("close failed");
+    assert!(client.request_reconnect());
+    assert!(matches!(
+        next_message(&mut client).await,
+        NautilusWsMessage::Reconnected
+    ));
+    let mut selectors = [first, second];
+    selectors.sort_unstable();
+
+    for dex in selectors {
+        assert_all_mids(&mut client, dex).await;
+    }
+
+    client
+        .unsubscribe_all_mids_with_dex(first.filter(|dex| !dex.is_empty()))
+        .await
+        .unwrap();
+    assert_all_mids(&mut client, second).await;
+
+    client
+        .unsubscribe_all_mids_with_dex(second.or(Some("")))
+        .await
+        .unwrap();
+    let btc = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    client.subscribe_trades(btc).await.unwrap();
+    assert!(matches!(
+        next_message(&mut client).await,
+        NautilusWsMessage::Trades(trades) if trades.len() == 1 && trades[0].instrument_id == btc
+    ));
+
+    client.disconnect().await.unwrap();
 }
 
-#[tokio::test]
-async fn test_all_mids_subscription_with_dex() {
-    let state = Arc::new(TestServerState::default());
-    let addr = start_ws_server(state.clone()).await;
-    let ws_url = format!("ws://{addr}/ws");
+fn cache_all_mids_instruments(client: &HyperliquidWebSocketClient) {
+    use nautilus_model::{
+        enums::{AssetClass, CurrencyType},
+        identifiers::Symbol,
+        instruments::{BinaryOption, CurrencyPair, InstrumentAny},
+        types::{Currency, Quantity},
+    };
 
-    let mut client = connect_client(&ws_url, None).await;
-    client.connect().await.expect("connect failed");
-    client
-        .subscribe_all_mids_with_dex(Some("hyperliquid"))
-        .await
-        .expect("subscribe allMids with dex failed");
+    let ts = UnixNanos::default();
+    let purr = CurrencyPair::builder()
+        .instrument_id(InstrumentId::from("PURR-USDC-SPOT.HYPERLIQUID"))
+        .raw_symbol(Symbol::from("PURR/USDC"))
+        .base_currency(Currency::new("PURR", 8, 0, "PURR", CurrencyType::Crypto))
+        .quote_currency(Currency::USDC())
+        .price_precision(7)
+        .size_precision(0)
+        .price_increment(Price::from("0.0000001"))
+        .size_increment(Quantity::from("1"))
+        .ts_event(ts)
+        .ts_init(ts)
+        .build()
+        .unwrap();
+    let outcome = BinaryOption::builder()
+        .instrument_id(InstrumentId::from("11492-YES-OUTCOME.HYPERLIQUID"))
+        .raw_symbol(Symbol::from("#114920"))
+        .asset_class(AssetClass::Alternative)
+        .currency(Currency::USDC())
+        .activation_ns(ts)
+        .expiration_ns(ts)
+        .price_precision(6)
+        .size_precision(0)
+        .price_increment(Price::from("0.000001"))
+        .size_increment(Quantity::from("1"))
+        .ts_event(ts)
+        .ts_init(ts)
+        .build()
+        .unwrap();
+    client.cache_instrument(InstrumentAny::CurrencyPair(purr));
+    client.cache_instrument(InstrumentAny::BinaryOption(outcome));
+}
 
-    wait_until_async(
-        || {
-            let state = state.clone();
-            async move {
-                state
-                    .subscriptions
-                    .lock()
-                    .await
-                    .iter()
-                    .any(|(t, _)| t == "allMids")
-            }
-        },
-        Duration::from_secs(5),
-    )
-    .await;
+async fn assert_all_mids(client: &mut HyperliquidWebSocketClient, dex: Option<&str>) {
+    let msg = next_message(client).await;
 
-    let subscriptions = state.subscriptions.lock().await;
-    let (_, subscription) = subscriptions
+    let NautilusWsMessage::CustomData(Data::Custom(custom)) = msg else {
+        panic!("expected allMids custom data, found {msg:?}");
+    };
+
+    let all_mids = custom
+        .data
+        .as_any()
+        .downcast_ref::<HyperliquidAllMids>()
+        .unwrap();
+
+    let expected_data_type = DataType::new(
+        "HyperliquidAllMids",
+        dex.map(|dex| Params::new([("dex".to_owned(), json!(dex))].into())),
+        None,
+    );
+
+    let expected_prices: &[(&str, &str)] = if dex == Some("xyz") {
+        &[
+            ("xyz:NVDA-USD-PERP.HYPERLIQUID", "212.925"),
+            ("xyz:TSLA-USD-PERP.HYPERLIQUID", "250.0"),
+            ("xyz:XYZ100-USD-PERP.HYPERLIQUID", "26482.5"),
+        ]
+    } else {
+        &[
+            ("BTC-USD-PERP.HYPERLIQUID", "48703.5"),
+            ("ETH-USD-PERP.HYPERLIQUID", "1563.25"),
+            ("SOL-USD-PERP.HYPERLIQUID", "59.47"),
+            ("PURR-USDC-SPOT.HYPERLIQUID", "0.0755845"),
+            ("11492-YES-OUTCOME.HYPERLIQUID", "0.064735"),
+        ]
+    };
+
+    let expected_mids = expected_prices
         .iter()
-        .find(|(t, _)| t == "allMids")
-        .expect("expected allMids subscription");
-    assert_eq!(
-        subscription.get("dex").and_then(|value| value.as_str()),
-        Some("hyperliquid"),
-    );
+        .map(|&(id, price)| (InstrumentId::from(id), Price::from(price)))
+        .collect::<HashMap<_, _>>();
 
-    let msg = tokio::time::timeout(Duration::from_secs(5), client.next_event())
-        .await
-        .expect("timeout waiting for allMids message")
-        .expect("no message received");
-
-    match msg {
-        NautilusWsMessage::CustomData(Data::Custom(custom)) => {
-            assert_eq!(
-                custom
-                    .data_type
-                    .metadata()
-                    .and_then(|metadata| metadata.get_str("dex")),
-                Some("hyperliquid"),
-            );
-        }
-        other => panic!("unexpected message type: {other:?}"),
-    }
-
-    client.disconnect().await.expect("close failed");
-}
-
-#[tokio::test]
-async fn test_all_mids_default_and_dex_subscriptions_emit_distinct_data_types() {
-    let state = Arc::new(TestServerState::default());
-    let addr = start_ws_server(state.clone()).await;
-    let ws_url = format!("ws://{addr}/ws");
-
-    let mut client = connect_client(&ws_url, None).await;
-    client.connect().await.expect("connect failed");
-    client
-        .subscribe_all_mids()
-        .await
-        .expect("subscribe allMids failed");
-
-    wait_until_async(
-        || {
-            let state = state.clone();
-            async move {
-                state
-                    .subscriptions
-                    .lock()
-                    .await
-                    .iter()
-                    .any(|(topic, subscription)| {
-                        topic == "allMids" && subscription.get("dex").is_none()
-                    })
-            }
-        },
-        Duration::from_secs(5),
-    )
-    .await;
-
-    assert_eq!(next_all_mids_dex(&mut client).await.as_deref(), None);
-
-    client
-        .subscribe_all_mids_with_dex(Some("hyperliquid"))
-        .await
-        .expect("subscribe allMids with dex failed");
-
-    wait_until_async(
-        || {
-            let state = state.clone();
-            async move {
-                let subscriptions = state.subscriptions.lock().await;
-                let has_default = subscriptions.iter().any(|(topic, subscription)| {
-                    topic == "allMids" && subscription.get("dex").is_none()
-                });
-                let has_dex = subscriptions.iter().any(|(topic, subscription)| {
-                    topic == "allMids"
-                        && subscription.get("dex").and_then(|value| value.as_str())
-                            == Some("hyperliquid")
-                });
-                has_default && has_dex
-            }
-        },
-        Duration::from_secs(5),
-    )
-    .await;
-
-    let emissions = [
-        next_all_mids_emission(&mut client).await,
-        next_all_mids_emission(&mut client).await,
-    ];
-
-    assert!(emissions.iter().any(|(dex, _)| dex.is_none()));
-    assert!(
-        emissions
-            .iter()
-            .any(|(dex, _)| dex.as_deref() == Some("hyperliquid"))
-    );
-
-    // Both emissions must carry the full `mids` payload, not just one.
-    // The handler reuses the parsed map across subscribers via `mem::take`
-    // on the final iteration; a regression that gives the moved-out empty
-    // map to the wrong iteration would leave a count of zero here.
-    for (dex, count) in &emissions {
-        assert!(
-            *count > 0,
-            "AllMids emission for dex={dex:?} carried an empty mids map",
-        );
-    }
-
-    client.disconnect().await.expect("close failed");
+    assert_eq!(custom.data_type, expected_data_type);
+    assert_eq!(custom.data_type.metadata(), expected_data_type.metadata());
+    assert_eq!(all_mids.mids, expected_mids);
+    assert_eq!(all_mids.ts_event, all_mids.ts_init);
 }
 
 #[tokio::test]
@@ -2724,34 +2884,9 @@ async fn test_all_dexs_asset_ctxs_subscription_emits_normalized_custom_data() {
     client.disconnect().await.expect("close failed");
 }
 
-async fn next_all_mids_dex(client: &mut HyperliquidWebSocketClient) -> Option<String> {
-    next_all_mids_emission(client).await.0
-}
-
-/// Reads one `AllMids` emission and returns `(dex, mids_count)` so callers can
-/// assert both the routing metadata and that the payload itself was populated.
-async fn next_all_mids_emission(
-    client: &mut HyperliquidWebSocketClient,
-) -> (Option<String>, usize) {
-    let msg = tokio::time::timeout(Duration::from_secs(5), client.next_event())
+async fn next_message(client: &mut HyperliquidWebSocketClient) -> NautilusWsMessage {
+    tokio::time::timeout(Duration::from_secs(5), client.next_event())
         .await
-        .expect("timeout waiting for allMids message")
-        .expect("no message received");
-
-    match msg {
-        NautilusWsMessage::CustomData(Data::Custom(custom)) => {
-            let all_mids = custom
-                .data
-                .as_any()
-                .downcast_ref::<HyperliquidAllMids>()
-                .expect("expected HyperliquidAllMids");
-            let dex = custom
-                .data_type
-                .metadata()
-                .and_then(|metadata| metadata.get_str("dex"))
-                .map(ToString::to_string);
-            (dex, all_mids.mids.len())
-        }
-        other => panic!("unexpected message type: {other:?}"),
-    }
+        .expect("timeout waiting for WebSocket message")
+        .expect("no message received")
 }

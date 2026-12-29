@@ -13,10 +13,11 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, num::NonZeroUsize, sync::Arc};
 
 use anyhow::Context;
-use nautilus_core::{Params, UnixNanos};
+use nautilus_common::messages::data::DataResponse;
+use nautilus_core::{DurationNanos, Params, UnixNanos, correctness::FAILED};
 use nautilus_model::{
     data::{
         DataType, HasTsInit,
@@ -27,6 +28,8 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+
+use super::requests::RequestFailure;
 
 /// Represents a Binance bar (kline/candlestick) with additional Binance-specific fields.
 ///
@@ -127,9 +130,18 @@ impl BinanceBar {
     }
 
     /// Returns the core bar representation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the low exceeds the high or if the open or close falls outside `[low, high]`.
+    /// With debug assertions enabled, it also panics if the prices have different precisions.
     #[must_use]
     pub fn bar(&self) -> Bar {
-        Bar::new(
+        self.bar_checked().expect(FAILED)
+    }
+
+    pub(crate) fn bar_checked(&self) -> anyhow::Result<Bar> {
+        Bar::new_checked(
             self.bar_type,
             self.open,
             self.high,
@@ -140,11 +152,83 @@ impl BinanceBar {
             self.ts_init,
         )
     }
+
+    pub(crate) fn set_close_boundary(&mut self, close_tick: DurationNanos, now: UnixNanos) -> bool {
+        match self.ts_event.checked_add(close_tick) {
+            Some(boundary) if boundary <= now => {
+                self.ts_init = boundary;
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 impl HasTsInit for BinanceBar {
     fn ts_init(&self) -> UnixNanos {
         self.ts_init
+    }
+}
+
+pub(crate) struct BinanceBarBatch<T> {
+    pub(crate) bars: Vec<T>,
+    pub(crate) error: Option<anyhow::Error>,
+}
+
+impl<T> BinanceBarBatch<T> {
+    pub(crate) fn into_result(self) -> anyhow::Result<Vec<T>> {
+        match self.error {
+            Some(e) => Err(e),
+            None => Ok(self.bars),
+        }
+    }
+
+    pub(crate) fn into_response(
+        self,
+        response: impl FnOnce(Vec<T>) -> DataResponse,
+    ) -> anyhow::Result<DataResponse> {
+        match self.error {
+            Some(e) if self.bars.is_empty() => Err(e),
+            Some(e) => {
+                let response = response(self.bars);
+                Err(RequestFailure::with_response(e, response).into())
+            }
+            None => Ok(response(self.bars)),
+        }
+    }
+}
+
+impl BinanceBarBatch<BinanceBar> {
+    pub(crate) fn project<T>(
+        self,
+        start: Option<UnixNanos>,
+        end: Option<UnixNanos>,
+        project: impl Fn(BinanceBar, Bar) -> T,
+    ) -> BinanceBarBatch<T> {
+        let mut bars = Vec::with_capacity(self.bars.len());
+
+        for bar in self.bars {
+            match bar.bar_checked() {
+                Ok(core) => {
+                    if start.is_none_or(|start| bar.ts_init >= start)
+                        && end.is_none_or(|end| bar.ts_init <= end)
+                    {
+                        bars.push(project(bar, core));
+                    }
+                }
+                Err(e) => {
+                    return BinanceBarBatch {
+                        bars,
+                        error: Some(e),
+                    };
+                }
+            }
+        }
+
+        BinanceBarBatch {
+            bars,
+            error: self.error,
+        }
     }
 }
 
@@ -167,12 +251,14 @@ pub(crate) fn binance_bar_data_type(bar_type: BarType) -> DataType {
 
 pub(crate) fn binance_bars_to_custom_data(
     bar_type: BarType,
-    bars: Vec<BinanceBar>,
-) -> Vec<CustomData> {
+    batch: BinanceBarBatch<BinanceBar>,
+    start: Option<UnixNanos>,
+    end: Option<UnixNanos>,
+) -> BinanceBarBatch<CustomData> {
     let data_type = binance_bar_data_type(bar_type);
-    bars.into_iter()
-        .map(|bar| CustomData::new(Arc::new(bar), data_type.clone()))
-        .collect()
+    batch.project(start, end, |bar, _| {
+        CustomData::new(Arc::new(bar), data_type.clone())
+    })
 }
 
 pub(crate) fn parse_binance_bar_type(data_type: &DataType) -> anyhow::Result<BarType> {
@@ -186,6 +272,21 @@ pub(crate) fn parse_binance_bar_type(data_type: &DataType) -> anyhow::Result<Bar
         .context("BinanceBar custom data requires `bar_type` metadata")?;
     raw.parse()
         .with_context(|| format!("invalid bar_type metadata `{raw}`"))
+}
+
+pub(crate) fn validate_kline_limit(
+    limit: Option<NonZeroUsize>,
+    max: u32,
+) -> anyhow::Result<Option<u32>> {
+    let Some(limit) = limit.map(NonZeroUsize::get) else {
+        return Ok(None);
+    };
+
+    anyhow::ensure!(
+        limit <= max as usize,
+        "Binance kline limit {limit} exceeds {max}"
+    );
+    Ok(Some(limit as u32))
 }
 
 impl CustomDataTrait for BinanceBar {

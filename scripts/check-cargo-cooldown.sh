@@ -23,6 +23,8 @@
 # every tracked lockfile's registry versions (or the selected --lock subset),
 # prunes entries no lock resolves in the full-scope case, and writes atomically.
 # update-cargo-dependencies.bash records dates inside its update transaction.
+# --timeout sets the limit for each registry request in seconds, an integer in
+# [1, 300] that defaults to 15.
 #
 # --all checks every resolved registry version. With --base, or the
 # trusted-base revision in [workspace.metadata.cooldown], it also re-verifies
@@ -43,7 +45,9 @@
 # Policy lives in Cargo.toml [workspace.metadata.cooldown]. A crate listed under
 # [workspace.metadata.cooldown.allow] passes despite being fresh, but only when
 # a discovered cargo-vet audits.toml carries an audit covering that exact
-# version, as either `version = "X"` or `delta = "W -> X"`.
+# version, as either `version = "X"` or `delta = "W -> X"`. Audits are
+# discovered at .supply-chain/audits.toml or supply-chain/audits.toml and
+# overridable with --audits.
 #
 # Crates.io packages are checked. Newly introduced versions from other registry
 # sources fail closed because this script cannot verify their publication time.
@@ -52,7 +56,9 @@
 # By default this is a read-only gate. `--fix` asks Cargo to restore the prior
 # version of each fresh, unallowed upgrade when the diff identifies exactly one
 # prior version. The update wrapper snapshots the lockfiles before using this
-# mode so any failed or ambiguous repair can restore the whole transaction.
+# mode so any failed or ambiguous repair can restore the whole transaction. It
+# passes the snapshot root with --snapshot-dir, which also compares each lock
+# with its snapshot so an update the base comparison hides is still repaired.
 #
 # Exits 0 when every bumped crate is old enough, or allowed with a matching
 # audit. Unverifiable versions fail closed; use `SKIP=cargo-cooldown` to commit
@@ -64,6 +70,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 SCRIPT_PATH="${SCRIPT_DIR}/check-cargo-cooldown.sh"
 cd "$REPO_ROOT"
+
+# GIT_DIFF_OPTS overrides --unified and can remove the context lines that name
+# each changed package.
+unset GIT_DIFF_OPTS
 
 DAYS=""
 DAYS_EXPLICIT=false
@@ -83,6 +93,12 @@ AUDITS_EXPLICIT=false
 FIX=false
 SNAPSHOT_DIR=""
 
+usage() {
+  printf 'Usage: scripts/check-cargo-cooldown.sh [--all] [--cache PATH] [--days N] [--base REVISION]\n'
+  printf '         [--lock PATH]... [--db PATH] [--update-db] [--timeout SECONDS] [--audits PATH]\n'
+  printf '         [--fix] [--snapshot-dir PATH]\n'
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --all)
@@ -92,6 +108,7 @@ while [[ $# -gt 0 ]]; do
     --cache)
       (($# >= 2)) && [[ -n "$2" ]] || {
         echo "--cache requires a path" >&2
+        usage >&2
         exit 2
       }
       CACHE=$2
@@ -100,6 +117,7 @@ while [[ $# -gt 0 ]]; do
     --days)
       (($# >= 2)) || {
         echo "--days requires a value" >&2
+        usage >&2
         exit 2
       }
       DAYS="$2"
@@ -109,6 +127,7 @@ while [[ $# -gt 0 ]]; do
     --base)
       (($# >= 2)) && [[ -n "$2" ]] || {
         echo "--base requires a value" >&2
+        usage >&2
         exit 2
       }
       BASE="$2"
@@ -118,6 +137,7 @@ while [[ $# -gt 0 ]]; do
     --lock)
       (($# >= 2)) || {
         echo "--lock requires a value" >&2
+        usage >&2
         exit 2
       }
       LOCKS+=("$2")
@@ -127,6 +147,7 @@ while [[ $# -gt 0 ]]; do
     --db)
       (($# >= 2)) && [[ -n "$2" ]] || {
         echo "--db requires a path" >&2
+        usage >&2
         exit 2
       }
       DB=$2
@@ -140,6 +161,7 @@ while [[ $# -gt 0 ]]; do
     --timeout)
       (($# >= 2)) || {
         echo "--timeout requires a value" >&2
+        usage >&2
         exit 2
       }
       TIMEOUT="$2"
@@ -148,6 +170,7 @@ while [[ $# -gt 0 ]]; do
     --audits)
       (($# >= 2)) || {
         echo "--audits requires a value" >&2
+        usage >&2
         exit 2
       }
       AUDITS="$2"
@@ -161,6 +184,7 @@ while [[ $# -gt 0 ]]; do
     --snapshot-dir)
       (($# >= 2)) || {
         echo "--snapshot-dir requires a value" >&2
+        usage >&2
         exit 2
       }
       SNAPSHOT_DIR="$2"
@@ -172,6 +196,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     *)
       echo "Unknown argument: $1" >&2
+      usage >&2
       exit 2
       ;;
   esac
@@ -407,12 +432,12 @@ if [[ "$DAYS_EXPLICIT" == false ]]; then
   fi
 fi
 
-if ! [[ "$DAYS" =~ ^[0-9]+$ ]] || ((DAYS < 1 || DAYS > 365)); then
-  echo "Cooldown days must be an integer from 1 to 365, received: $DAYS" >&2
+if ! [[ "$DAYS" =~ ^[1-9][0-9]*$ ]] || ((DAYS < 1 || DAYS > 365)); then
+  echo "Cooldown days must be an integer from 1 to 365 without leading zeros, received: $DAYS" >&2
   exit 2
 fi
-if ! [[ "$TIMEOUT" =~ ^[0-9]+$ ]] || ((TIMEOUT < 1 || TIMEOUT > 300)); then
-  echo "Request timeout must be an integer from 1 to 300, received: $TIMEOUT" >&2
+if ! [[ "$TIMEOUT" =~ ^[1-9][0-9]*$ ]] || ((TIMEOUT < 1 || TIMEOUT > 300)); then
+  echo "Request timeout must be an integer from 1 to 300 without leading zeros, received: $TIMEOUT" >&2
   exit 2
 fi
 
@@ -554,10 +579,6 @@ validate_db_path || exit 2
 
 manifest_for_lock() {
   local lock=$1 lock_dir
-  if [[ "$(basename "$lock")" != "Cargo.lock" ]]; then
-    echo "--fix requires a Cargo.lock path, received: $lock" >&2
-    return 1
-  fi
   lock_dir=$(dirname "$lock")
   if [[ "$lock_dir" == "." ]]; then
     printf '%s\n' "$CARGO_TOML"
@@ -570,7 +591,7 @@ validate_lock_manifests() {
   local lock manifest
 
   for lock in "${LOCKS[@]}"; do
-    manifest=$(manifest_for_lock "$lock") || return 1
+    manifest=$(manifest_for_lock "$lock")
     if [[ ! -f "$manifest" ]]; then
       echo "Cargo manifest not found for $lock: $manifest" >&2
       return 1
@@ -721,6 +742,11 @@ write_database() (
   fi
 )
 
+# Print a lockfile without carriage returns so a CRLF checkout parses like LF.
+read_lock() {
+  tr -d '\r' < "$1"
+}
+
 # Print each registry package of the lockfile on stdin as name|version|source.
 lock_registry_entries() {
   awk '
@@ -737,7 +763,7 @@ lock_registry_entries() {
       sub(/"$/, "", version)
       next
     }
-    /^source = "registry\+/ && name != "" && version != "" {
+    /^source = "(registry|sparse)\+/ && name != "" && version != "" {
       source=$0
       sub(/^source = "/, "", source)
       sub(/"$/, "", source)
@@ -750,10 +776,13 @@ candidates=""
 candidate_entries=""
 unsupported_registry=""
 for lock in "${LOCKS[@]}"; do
-  if [[ "$ALL" == true ]]; then
-    lock_diff=$(sed 's/^/+/' "$lock")
+  # A lock absent from the base, such as an untracked file, has no diff, so
+  # every version it resolves is new.
+  if [[ "$ALL" == true ]] || ! git cat-file -e "${BASE}:${lock}" 2> /dev/null; then
+    lock_diff=$(read_lock "$lock" | sed 's/^/+/')
   else
-    lock_diff=$(git --no-pager diff --no-color --no-ext-diff --no-textconv --text --unified=3 "$BASE" -- "$lock")
+    lock_diff=$(git --no-pager diff --no-color --no-ext-diff --no-textconv --text --unified=3 "$BASE" -- "$lock" |
+      tr -d '\r')
   fi
   if [[ "$FIX" == true && -n "$SNAPSHOT_DIR" ]]; then
     previous_lock="${SNAPSHOT_DIR}/${lock}"
@@ -762,7 +791,12 @@ for lock in "${LOCKS[@]}"; do
       exit 2
     fi
     snapshot_status=0
-    snapshot_diff=$(diff -u "$previous_lock" "$lock") || snapshot_status=$?
+    if previous_content=$(read_lock "$previous_lock") && current_content=$(read_lock "$lock"); then
+      snapshot_diff=$(diff -u <(printf '%s\n' "$previous_content") <(printf '%s\n' "$current_content")) ||
+        snapshot_status=$?
+    else
+      snapshot_status=2
+    fi
     if ((snapshot_status > 1)); then
       echo "Could not compare $lock with its pre-update snapshot" >&2
       exit 2
@@ -806,7 +840,7 @@ for lock in "${LOCKS[@]}"; do
       sub(/"$/, "", version)
       next
     }
-    /^[+ ]source = "registry\+/ && name != "" && version != "" {
+    /^[+ ]source = "(registry|sparse)\+/ && name != "" && version != "" {
       source=$0
       sub(/^[+ ]source = "/, "", source)
       sub(/"$/, "", source)
@@ -816,7 +850,7 @@ for lock in "${LOCKS[@]}"; do
   ')
   [[ -n "$bumped" ]] || continue
 
-  registry_entries=$(lock_registry_entries < "$lock")
+  registry_entries=$(read_lock "$lock" | lock_registry_entries)
 
   while IFS='|' read -r entry_name entry_version source; do
     [[ -n "$entry_name" ]] || continue
@@ -825,7 +859,8 @@ for lock in "${LOCKS[@]}"; do
     fi
     case "$source" in
       registry+https://github.com/rust-lang/crates.io-index | \
-        registry+sparse+https://index.crates.io/)
+        registry+sparse+https://index.crates.io/ | \
+        sparse+https://index.crates.io/)
         candidates+="${entry_name} ${entry_version}"$'\n'
         candidate_entries+="${lock}|${entry_name}|${entry_version}"$'\n'
         ;;
@@ -916,7 +951,7 @@ if [[ "$db_valid" == true && ("$ALL" == false || "$ALL_BASE" == true) ]]; then
         introduced=$(LC_ALL=C comm -23 \
           <(printf '%s\n' "$candidates" | LC_ALL=C sort -u) \
           <(for lock in "${LOCKS[@]}"; do
-            { git show "${BASE}:${lock}" 2> /dev/null || true; } | lock_registry_entries
+            { git show "${BASE}:${lock}" 2> /dev/null || true; } | tr -d '\r' | lock_registry_entries
           done | awk -F'|' '{ print $1 " " $2 }' | LC_ALL=C sort -u))
       fi
       new_db_keys=$(LC_ALL=C comm -12 \
@@ -942,11 +977,8 @@ verify_new_db_entries
 if [[ -z "$candidates" ]]; then
   if [[ "$ALL" == true ]]; then
     echo "No resolved registry crate versions"
-    if [[ "$UPDATE_DB" == true ]]; then
-      write_database
-    fi
   elif ((${#lookup_lines[@]} == 0 && ${#parse_lines[@]} == 0 && ${#mismatch_lines[@]} == 0)); then
-    echo "No new registry crate versions vs $BASE."
+    printf 'No new registry crate versions vs %s.\n' "$BASE"
     if [[ "$FIX" == true ]]; then
       validate_lock_manifests
       echo "No cooldown rollback required"
@@ -956,18 +988,20 @@ if [[ -z "$candidates" ]]; then
   fi
 fi
 
-count=$(printf '%s\n' "$candidates" | wc -l | tr -d '[:space:]')
-if [[ "$ALL" == true ]]; then
-  printf 'Checking %s resolved crate version(s) against %s-day cooldown\n' "$count" "$DAYS"
-else
-  echo "Checking ${count} bumped crate version(s) against ${DAYS}-day cooldown"
-fi
-echo "Cutoff: ${cutoff_iso}"
-echo
+count=$(printf '%s\n' "$candidates" | awk 'NF { count++ } END { print count + 0 }')
+if ((count > 0)); then
+  if [[ "$ALL" == true ]]; then
+    printf 'Checking %s resolved crate version(s) against %s-day cooldown\n' "$count" "$DAYS"
+  else
+    echo "Checking ${count} bumped crate version(s) against ${DAYS}-day cooldown"
+  fi
+  echo "Cutoff: ${cutoff_iso}"
+  echo
 
-printf '%-32s %-14s %-22s %s\n' "crate" "version" "published" "age"
-printf -- '-%.0s' {1..82}
-printf '\n'
+  printf '%-32s %-14s %-22s %s\n' "crate" "version" "published" "age"
+  printf -- '-%.0s' {1..82}
+  printf '\n'
+fi
 
 while IFS=' ' read -r name version; do
   [[ -z "$name" ]] && continue
@@ -1024,7 +1058,9 @@ while IFS=' ' read -r name version; do
   resolved_dates+="${name}|${version}|${published}|${verified_at}"$'\n'
 done <<< "$candidates"
 
-echo
+if ((count > 0)); then
+  echo
+fi
 if ((database_date_count + registry_date_count > 0)); then
   printf 'Publication dates: %s from the cooldown database, %s from crates.io\n' \
     "$database_date_count" "$registry_date_count"
@@ -1037,7 +1073,11 @@ if ((${#lookup_lines[@]} > 0)); then
   for line in "${lookup_lines[@]}"; do
     echo "  - ${line}"
   done
-  echo "  Retry with the registry reachable, or use SKIP=cargo-cooldown to bypass the gate."
+  if [[ "$ALL" == true ]]; then
+    echo "  Retry with the registry reachable."
+  else
+    echo "  Retry with the registry reachable, or use SKIP=cargo-cooldown to bypass the gate."
+  fi
   exit_code=1
 fi
 
@@ -1088,7 +1128,7 @@ if [[ "$FIX" == false ]]; then
     for line in "${allowed_lines[@]}"; do
       echo "  - ${line}"
     done
-  else
+  elif ((count > 0)); then
     echo "OK: all ${count} bumped crate(s) are at least ${DAYS} days old."
   fi
   if ((${#unrecorded_lines[@]} > 0)) && [[ "$UPDATE_DB" == false ]]; then
@@ -1131,7 +1171,7 @@ is_fresh_version() {
 
 package_versions() {
   local lock=$1 target=$2
-  awk -v target="$target" '
+  read_lock "$lock" | awk -v target="$target" '
     /^\[\[package\]\]/ { name=""; next }
     /^name = "/ {
       name=$0
@@ -1145,7 +1185,7 @@ package_versions() {
       sub(/"$/, "", version)
       print version
     }
-  ' "$lock" | sort -u
+  ' | sort -u
 }
 
 versions_removed_from_lock() {
@@ -1164,6 +1204,7 @@ versions_removed_from_lock() {
 versions_removed_from_base() {
   local lock=$1 name=$2
   git --no-pager diff --no-color --no-ext-diff --no-textconv --text --unified=3 "$BASE" -- "$lock" |
+    tr -d '\r' |
     awk -v target="$name" '
     /^[+ -]\[\[package\]\]/ { name=""; next }
     /^[+ -]name = "/ {
@@ -1194,7 +1235,7 @@ fresh_versions_for_lock_name() {
 
 package_version_occurrences() {
   local lock=$1 target_name=$2 target_version=$3
-  awk -v target_name="$target_name" -v target_version="$target_version" '
+  read_lock "$lock" | awk -v target_name="$target_name" -v target_version="$target_version" '
     /^\[\[package\]\]/ {
       if (name == target_name && version == target_version) count++
       name=""
@@ -1216,12 +1257,12 @@ package_version_occurrences() {
       if (name == target_name && version == target_version) count++
       print count + 0
     }
-  ' "$lock"
+  '
 }
 
 package_identities() {
   local lock=$1
-  awk '
+  read_lock "$lock" | awk '
     function emit() {
       if (name != "" && version != "") print name "|" version "|" source
     }
@@ -1250,7 +1291,7 @@ package_identities() {
       sub(/"$/, "", source)
     }
     END { emit() }
-  ' "$lock" | LC_ALL=C sort
+  ' | LC_ALL=C sort
 }
 
 repair_locks=()
@@ -1278,10 +1319,7 @@ while IFS='|' read -r lock name new_version; do
     continue
   fi
 
-  if ! manifest=$(manifest_for_lock "$lock"); then
-    repair_errors+=("${name} ${new_version} in ${lock}: unsupported lock path")
-    continue
-  fi
+  manifest=$(manifest_for_lock "$lock")
   if [[ ! -f "$manifest" ]]; then
     repair_errors+=("${name} ${new_version} in ${lock}: missing ${manifest}")
     continue
@@ -1293,7 +1331,7 @@ while IFS='|' read -r lock name new_version; do
       repair_errors+=("${name} ${new_version} in ${lock}: missing snapshot ${previous_lock}")
       continue
     fi
-    if package_versions "$previous_lock" "$name" | grep -Fxq "$new_version"; then
+    if package_versions "$previous_lock" "$name" | grep -Fx "$new_version" > /dev/null; then
       old_versions=$(versions_removed_from_base "$lock" "$name")
     else
       old_versions=$(versions_removed_from_lock "$previous_lock" "$lock" "$name")

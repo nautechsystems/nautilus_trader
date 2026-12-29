@@ -1789,9 +1789,10 @@ mod tests {
     fn parquet_promotion_preserves_every_record_family(#[values(false, true)] automatic: bool) {
         use nautilus_core::UUID4;
         use nautilus_model::{
+            data::InstrumentClose,
             enums::{
-                LiquiditySide, OrderSide, OrderStatus, OrderType, PositionAdjustmentType,
-                PositionSide, TimeInForce,
+                InstrumentCloseType, LiquiditySide, OrderSide, OrderStatus, OrderType,
+                PositionAdjustmentType, PositionSide, TimeInForce,
             },
             events::{
                 OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled, OrderDenied,
@@ -1809,7 +1810,10 @@ mod tests {
             instruments::{InstrumentAny, stubs::audusd_sim},
             orders::OrderTestBuilder,
             position::Position,
-            reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
+            reports::{
+                ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport,
+                mass_status::OptionDelivery,
+            },
             stubs::TestDefault,
             types::Money,
         };
@@ -1966,6 +1970,25 @@ mod tests {
         mass.add_order_reports(vec![order.clone()]);
         mass.add_fill_reports(vec![report_fill.clone()]);
         mass.add_position_reports(vec![report_position.clone()]);
+        promote!(mass.clone());
+        mass.add_fill_reports(vec![FillReport {
+            trade_id: TradeId::from("T-079"),
+            last_px: Price::from("0.25000"),
+            commission: Money::from("0.83 USD"),
+            is_settlement: true,
+            ..report_fill
+        }]);
+        mass.set_option_deliveries(vec![OptionDelivery {
+            close: InstrumentClose::new(
+                InstrumentId::from("AUDUSD-C.SIM"),
+                Price::from("0.0215"),
+                InstrumentCloseType::ContractExpired,
+                89.into(),
+                97.into(),
+            ),
+            signed_qty: rust_decimal::Decimal::new(-101, 1),
+        }]);
+        mass.set_report_window(Some(103.into()), false);
         promote!(order);
         promote!(report_fill);
         promote!(report_position);

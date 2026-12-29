@@ -336,6 +336,7 @@ impl LighterDataClientConfig {
     }
 
     /// Returns `true` when all credential fields are present in config or the selected environment.
+    /// With `simulation` and `cfg(madsim)`, only config fields count.
     ///
     /// This checks presence without validating credentials. Public data requests do not use them.
     #[must_use]
@@ -412,9 +413,8 @@ pub struct LighterExecutionClientConfig {
     /// for Lighter clients; 255 is the `apikeys` all-keys sentinel. Falls back
     /// to the environment variable selected by `deployment` and `environment`.
     pub api_key_index: Option<u8>,
-    /// Hex-encoded API private key. Core accepts 32-byte ECDSA and 40-byte Schnorr keys.
-    /// Robinhood Chain accepts 40-byte Schnorr keys. Falls back to the environment variable
-    /// selected by `deployment` and `environment`.
+    /// Hex-encoded API private key. Both deployments accept 32-byte ECDSA and 40-byte Schnorr keys.
+    /// Falls back to the environment variable selected by `deployment` and `environment`.
     pub private_key: Option<SecretString>,
     /// Optional REST URL override.
     pub base_url_http: Option<String>,
@@ -503,6 +503,7 @@ impl Default for LighterExecutionClientConfig {
 
 impl LighterExecutionClientConfig {
     /// Returns `true` when all credential fields are present in config or the selected environment.
+    /// With `simulation` and `cfg(madsim)`, only config fields count.
     ///
     /// This checks presence without validating credentials. Client construction validates
     /// the resolved account index, API key index, and private key.
@@ -573,7 +574,8 @@ fn credentials_available(
 }
 
 fn env_var_is_set(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|value| !value.trim().is_empty())
+    !cfg!(all(feature = "simulation", madsim))
+        && std::env::var(name).is_ok_and(|value| !value.trim().is_empty())
 }
 
 fn deserialize_proxy_url<'de, D: Deserializer<'de>>(

@@ -97,7 +97,10 @@ use crate::{
             WsDispatchState, ensure_accepted_emitted,
         },
         encoder::{decode_client_order_id, encode_broker_id},
-        enums::{BinanceEnvironment, BinanceOrderStatus, BinanceSide, BinanceTimeInForce},
+        enums::{
+            BinanceEnvironment, BinanceOrderStatus, BinanceProductType, BinanceSide,
+            BinanceTimeInForce,
+        },
         error::{
             BINANCE_ORDER_RATE_LIMIT_CODE, BINANCE_RATE_LIMIT_STATUS, is_retryable_http_status,
         },
@@ -144,8 +147,8 @@ const ORDER_EVENTS_PATTERN: &str = "events.order.*";
 
 /// Live execution client for Binance Spot trading.
 ///
-/// Implements the [`ExecutionClient`] trait for order management on Binance Spot
-/// and Spot Margin markets. Uses WebSocket or HTTP for order commands. The WebSocket
+/// Implements the [`ExecutionClient`] trait for order management on Binance Spot.
+/// Uses WebSocket or HTTP for order commands. The WebSocket
 /// User Data Stream is required for successful execution lifecycle events.
 #[derive(Debug)]
 pub struct BinanceSpotExecutionClient {
@@ -177,12 +180,22 @@ impl BinanceSpotExecutionClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if the HTTP client fails to initialize or credentials are missing.
+    /// Returns an error if:
+    /// - The configuration is invalid.
+    /// - The configured product differs from [`BinanceProductType::Spot`].
+    /// - Credentials are missing.
+    /// - The HTTP client fails to initialize.
     pub fn new(
         core: ExecutionClientCore,
         config: BinanceExecutionClientConfig,
     ) -> anyhow::Result<Self> {
         config.validate()?;
+        let product_type = config.product_type;
+        anyhow::ensure!(
+            product_type == BinanceProductType::Spot,
+            "BinanceSpotExecutionClient requires Spot product type, was {product_type:?}"
+        );
+
         let (api_key, api_secret) = resolve_credentials(
             config
                 .api_key
@@ -5013,7 +5026,10 @@ fn build_new_order_params(
         new_client_order_id: Some(client_id_str),
         stop_price: order.trigger_price().map(|p| p.to_string()),
         trailing_delta: None,
-        iceberg_qty: order.display_qty().map(|q| q.to_string()),
+        iceberg_qty: order
+            .display_qty()
+            .filter(|qty| *qty < order.quantity())
+            .map(|qty| qty.to_string()),
         new_order_resp_type: Some(BinanceOrderResponseType::Full),
         self_trade_prevention_mode: None,
         strategy_id: None,
@@ -6150,6 +6166,29 @@ mod tests {
                     .unwrap();
             assert_eq!(params.time_in_force, None);
         }
+    }
+
+    #[rstest]
+    #[case::below_quantity("0.5", Some("0.4"))]
+    #[case::equal_to_quantity("0.4", None)]
+    #[case::above_quantity("0.3", None)]
+    fn test_build_new_order_params_sends_iceberg_qty_only_below_quantity(
+        #[case] quantity: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(InstrumentId::from("BTCUSDT.BINANCE"))
+            .quantity(Quantity::from("1.0"))
+            .price(Price::from("100"))
+            .display_qty(Quantity::from("0.4"))
+            .build();
+        order.set_quantity(Quantity::from(quantity));
+
+        let params =
+            build_new_order_params(&order, order.client_order_id(), false, false, false).unwrap();
+
+        assert_eq!(params.quantity.as_deref(), Some(quantity));
+        assert_eq!(params.iceberg_qty.as_deref(), expected);
     }
 
     #[rstest]

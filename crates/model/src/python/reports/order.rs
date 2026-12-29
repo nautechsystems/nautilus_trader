@@ -550,7 +550,7 @@ impl OrderStatusReport {
         }
 
         match &self.avg_px {
-            Some(p) => dict.set_item("avg_px", p)?,
+            Some(p) => dict.set_item("avg_px", p.to_string())?,
             None => dict.set_item("avg_px", py.None())?,
         }
 

@@ -37,8 +37,8 @@ use nautilus_model::{
     types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Value, value::RawValue};
 use ustr::Ustr;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -66,7 +66,7 @@ pub struct BinanceServerTime {
     pub server_time: i64,
 }
 
-/// Public trade from `GET /fapi/v1/trades`.
+/// Public trade from `GET /fapi/v1/trades` or `GET /dapi/v1/trades`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BinanceFuturesTrade {
@@ -76,7 +76,8 @@ pub struct BinanceFuturesTrade {
     pub price: String,
     /// Trade quantity.
     pub qty: String,
-    /// Quote asset quantity.
+    /// Quote asset quantity, empty when omitted. COIN-M supplies base quantity.
+    #[serde(default)]
     pub quote_qty: String,
     /// Trade timestamp in milliseconds.
     pub time: i64,
@@ -495,6 +496,16 @@ pub struct BinanceFundingRate {
     pub index_price: Option<String>,
 }
 
+pub(crate) struct BinanceFundingRateRow(pub(crate) Result<BinanceFundingRate, serde_json::Error>);
+
+impl<'de> Deserialize<'de> for BinanceFundingRateRow {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let row = <&RawValue>::deserialize(deserializer)?;
+        let record = serde_json::from_str(row.get());
+        Ok(Self(record))
+    }
+}
+
 /// Open interest record.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -529,6 +540,18 @@ pub struct BinanceOpenInterestHistRecord {
     /// USD-M-specific optional circulating supply field.
     #[serde(default, rename = "CMCCirculatingSupply")]
     pub cmc_circulating_supply: Option<String>,
+}
+
+pub(crate) struct BinanceOpenInterestHistRow(
+    pub(crate) Result<BinanceOpenInterestHistRecord, serde_json::Error>,
+);
+
+impl<'de> Deserialize<'de> for BinanceOpenInterestHistRow {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let row = <&RawValue>::deserialize(deserializer)?;
+        let record = serde_json::from_str(row.get());
+        Ok(Self(record))
+    }
 }
 
 /// Futures account balance entry.
@@ -1312,22 +1335,13 @@ impl BinanceUserTrade {
             LiquiditySide::Taker
         };
 
+        let commission = parse_futures_fill_commission(
+            self.commission.as_deref(),
+            self.commission_asset.as_deref(),
+            bnfcr_currency,
+        )?;
         let last_qty: Decimal = self.qty.parse().context("invalid qty")?;
         let last_px: Decimal = self.price.parse().context("invalid price")?;
-
-        let commission_currency = self
-            .commission_asset
-            .as_ref()
-            .map_or(bnfcr_currency, |asset| {
-                normalize_futures_asset(asset, bnfcr_currency)
-            });
-        let commission = match self.commission.as_ref() {
-            Some(raw) => {
-                let decimal = parse_required_decimal(raw, "commission")?;
-                Money::from_decimal(decimal, commission_currency)?
-            }
-            None => Money::zero(commission_currency),
-        };
 
         Ok(FillReport::new(
             account_id,
@@ -1346,6 +1360,28 @@ impl BinanceUserTrade {
             Some(UUID4::new()),
         ))
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("invalid Binance Futures fill commission: {0}")]
+pub(crate) struct BinanceFuturesFillCommissionError(#[source] pub(crate) anyhow::Error);
+
+pub(crate) fn parse_futures_fill_commission(
+    amount: Option<&str>,
+    asset: Option<&str>,
+    bnfcr_currency: Currency,
+) -> anyhow::Result<Money> {
+    let currency = asset.map_or(bnfcr_currency, |asset| {
+        normalize_futures_asset(asset, bnfcr_currency)
+    });
+
+    let Some(amount) = amount else {
+        return Ok(Money::zero(currency));
+    };
+
+    parse_required_decimal(amount, "commission")
+        .and_then(|amount| Ok(Money::from_decimal(amount, currency)?))
+        .map_err(|e| BinanceFuturesFillCommissionError(e).into())
 }
 
 /// Result of a single order in a batch operation.
@@ -1842,6 +1878,25 @@ mod tests {
 
     use super::*;
     use crate::common::testing::load_fixture_string;
+
+    #[rstest]
+    #[case::usdm("quoteQty", "97531.13", "97531.13")]
+    #[case::coinm("baseQty", "0.123", "")]
+    fn test_recent_trade_quote_quantity(
+        #[case] field: &str,
+        #[case] value: &str,
+        #[case] quote_qty: &str,
+    ) {
+        let mut payload = serde_json::json!({
+            "id": 51, "price": "42011.2", "qty": "2", "time": 1_700_000_000_123_i64,
+            "isBuyerMaker": true,
+        });
+        payload[field] = value.into();
+        let trade: BinanceFuturesTrade = serde_json::from_value(payload).unwrap();
+
+        assert_eq!(trade.quote_qty, quote_qty);
+        assert_eq!(trade.qty, "2");
+    }
 
     #[rstest]
     fn test_batch_error_cannot_deserialize_local_send_provenance(

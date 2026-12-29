@@ -697,7 +697,33 @@ option-chain, or DeFi inputs.
 For non-external data clients, the actor also checks these subscription routes:
 
 - Quote lists must share one route: client, synthetic, or aggregated spread. Spread routing requires
-  `aggregate_spread_quotes=true` and a cached spread instrument.
+  `aggregate_spread_quotes=true` and a cached spread instrument. A value for
+  `aggregate_spread_quotes` other than a boolean or `None` fails the subscription. An unsubscribe
+  never fails on this value.
+- An aggregated spread quote takes these optional parameters. Omitting one or passing `None` keeps
+  its default, except that `None` for `update_interval_seconds` means the same as `0`. A value that
+  does not match the type fails the subscription. So does an `update_interval_seconds`,
+  `quote_build_delay`, or `vega_pricing_timeout_seconds` longer than `i64::MAX` nanoseconds. The
+  first subscription to a shared spread aggregator establishes the settings.
+
+  | Parameter                      | Type             | Default  | Effect                                                               |
+  | ------------------------------ | ---------------- | -------- | -------------------------------------------------------------------- |
+  | `update_interval_seconds`      | Unsigned integer | `1`      | Seconds between builds; `0` builds as leg quotes arrive.             |
+  | `quote_build_delay`            | Unsigned integer | `0`      | Microseconds from each interval boundary to the build.               |
+  | `disable_vega_pricing`         | Boolean          | `False`  | Prices option spreads without vega weighting.                        |
+  | `vega_pricing_timeout_seconds` | Unsigned integer | `60`     | Seconds vega weighting stays off after vega information is unusable. |
+  | `max_quote_age_ns`             | Unsigned integer | No limit | Age limit for each leg quote, in nanoseconds.                        |
+
+  The leg quote age is the build time minus the quote's `ts_init`, so the limit does not detect
+  quotes that were already old on arrival. The limit is inclusive, and a later `ts_init` counts as
+  age zero.
+- Bars that the engine builds from quotes (internal, not composite, and bid, ask, or mid) take the
+  same `aggregate_spread_quotes` check, and the same parameter checks when the instrument is a
+  cached spread. An invalid value fails `subscribe_bars` before the actor registers a handler.
+- Continuous future bars (`continuous_future_transitions`) come from segment quotes when they are
+  internal bid, ask, or mid bars whose composite source, if any, is also internal. They take the
+  same `aggregate_spread_quotes` check. When it is `True`, they take the parameter checks whether or
+  not a segment is a cached spread.
 - Instrument definitions, books, status, closes, and option Greeks reject any list with multiple IDs
   and a synthetic member.
 

@@ -7,6 +7,12 @@
 The one-hour and eight-hour rates differ in each row. The response includes both ordinary decimal
 and scientific notation.
 
+## Instrument state
+
+`ws_instrument_state.json` contains the instrument names, states, and millisecond timestamps from
+Deribit Testnet at the 2026-12-22 daily settlement. The fixture reconstructs three JSON-RPC notifications
+for the [`instrument.state.future.BTC` channel](https://docs.deribit.com/subscriptions/market-data/instrumentstatekindcurrency).
+
 ## Extra JSON-RPC fields
 
 Public and private trade, combo-leg, and order-response fixtures include synthetic extra fields.

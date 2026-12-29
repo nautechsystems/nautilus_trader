@@ -172,10 +172,40 @@ fn generate_reconciliation_order_events_inner(
     if let Some(event) =
         reconcile_order_report_with_commission(&working, report, instrument, ts_now, commission)
     {
+        let followup = terminal_filled_reconciliation_update(&working, &event, report, ts_now);
         events.push(event);
+        events.extend(followup);
     }
 
     events
+}
+
+/// Returns a closing reconciliation `OrderUpdated` when a reconciled `Filled` event leaves an
+/// order open at the venue-reported terminal filled quantity (for example, while an upsize is
+/// still pending).
+#[must_use]
+pub fn terminal_filled_reconciliation_update(
+    order: &OrderAny,
+    event: &OrderEventAny,
+    report: &OrderStatusReport,
+    ts_now: UnixNanos,
+) -> Option<OrderEventAny> {
+    if !matches!(event, OrderEventAny::Filled(_))
+        || report.order_status != OrderStatus::Filled
+        || report.quantity > report.filled_qty
+    {
+        return None;
+    }
+
+    let mut working = order.clone();
+    if working.apply(event.clone()).is_err()
+        || working.is_closed()
+        || working.filled_qty() != report.filled_qty
+    {
+        return None;
+    }
+
+    Some(create_reconciliation_updated(&working, report, ts_now))
 }
 
 fn fill_qty_within_tolerance(reported: Quantity, cached: Quantity) -> bool {
@@ -291,14 +321,7 @@ fn prepare_reconciliation_order(
     let mut events: Vec<OrderEventAny> = Vec::new();
 
     if should_accept_before_reconciliation(&working, report) {
-        let Some(accepted) = create_reconciliation_accepted(&working, report, ts_now) else {
-            log::warn!(
-                "Cannot create reconciliation acceptance for {}: missing account_id",
-                order.client_order_id(),
-            );
-            return (working, events);
-        };
-
+        let accepted = create_reconciliation_accepted(&working, report, ts_now);
         if let Err(e) = working.apply(accepted.clone()) {
             log::warn!(
                 "Failed to pre-apply reconciliation acceptance for {}: {e}",
@@ -311,7 +334,8 @@ fn prepare_reconciliation_order(
 
     if report_is_confirmed_state(report)
         && (is_working(working.status())
-            || working.status() == OrderStatus::PendingUpdate && is_working(report.order_status)
+            || (working.has_pending_update_command() || working.has_pending_quantity_upsizes())
+                && is_working(report.order_status)
             || pending_terminal_quantity_update(&working, report))
         && should_reconciliation_update(&working, report)
     {
@@ -326,7 +350,36 @@ fn prepare_reconciliation_order(
         }
     }
 
+    if let Some(triggered) = create_reconciliation_pre_trigger(&working, report, ts_now)
+        && working.apply(triggered.clone()).is_ok()
+    {
+        events.push(triggered);
+    }
+
     (working, events)
+}
+
+fn create_reconciliation_pre_trigger(
+    order: &OrderAny,
+    report: &OrderStatusReport,
+    ts_now: UnixNanos,
+) -> Option<OrderEventAny> {
+    if order.status() == OrderStatus::Accepted
+        && matches!(
+            report.order_status,
+            OrderStatus::PartiallyFilled
+                | OrderStatus::Filled
+                | OrderStatus::Canceled
+                | OrderStatus::Expired
+        )
+        && report.ts_triggered.is_some()
+        && order.is_triggered() != Some(true)
+        && TRIGGERABLE_ORDER_TYPES.contains(&order.order_type())
+    {
+        Some(create_reconciliation_triggered(order, report, ts_now))
+    } else {
+        None
+    }
 }
 
 /// Reconciles an order with a venue status report, generating appropriate events.
@@ -373,6 +426,22 @@ pub fn reconcile_order_report_with_commission(
         return None;
     }
 
+    if matches!(
+        report.order_status,
+        OrderStatus::Initialized
+            | OrderStatus::Submitted
+            | OrderStatus::Denied
+            | OrderStatus::Emulated
+            | OrderStatus::Released
+    ) {
+        log::warn!(
+            "Unexpected order status in venue report for {}: {:?}",
+            order.client_order_id(),
+            report.order_status
+        );
+        return None;
+    }
+
     if is_unchanged_accepted_report_during_pending_command(order, report) {
         log::debug!(
             "Order {} remains inflight while venue reports an unchanged accepted snapshot",
@@ -411,8 +480,22 @@ pub fn reconcile_order_report_with_commission(
 
     match report.order_status {
         OrderStatus::Accepted => reconcile_accepted_report(order, report, ts_now),
-        OrderStatus::Rejected => {
-            create_reconciliation_rejected(order, report.cancel_reason.as_deref(), ts_now)
+        OrderStatus::Rejected => Some(create_rejected(
+            order,
+            order.account_id().unwrap_or(report.account_id),
+            report.cancel_reason.as_deref(),
+            ts_now,
+            ts_now,
+        )),
+        OrderStatus::Triggered
+            if order.status() == OrderStatus::PendingCancel
+                && order.is_triggered() == Some(true) =>
+        {
+            log::debug!(
+                "Order {} remains pending cancel with its trigger already recorded",
+                order.client_order_id(),
+            );
+            None
         }
         OrderStatus::Triggered => {
             if TRIGGERABLE_ORDER_TYPES.contains(&order.order_type()) {
@@ -437,21 +520,13 @@ pub fn reconcile_order_report_with_commission(
             create_reconciliation_terminal_fill_void(order, report, instrument, ts_now)
         }
 
-        OrderStatus::PendingUpdate | OrderStatus::PendingCancel => None,
-
-        // Internal states - should not appear in venue reports
-        OrderStatus::Initialized
+        OrderStatus::PendingUpdate
+        | OrderStatus::PendingCancel
+        | OrderStatus::Initialized
         | OrderStatus::Submitted
         | OrderStatus::Denied
         | OrderStatus::Emulated
-        | OrderStatus::Released => {
-            log::warn!(
-                "Unexpected order status in venue report for {}: {:?}",
-                order.client_order_id(),
-                report.order_status
-            );
-            None
-        }
+        | OrderStatus::Released => None,
     }
 }
 
@@ -472,15 +547,17 @@ fn reconcile_accepted_report(
         return None;
     }
 
-    if matches!(
+    if (matches!(
         order.status(),
         OrderStatus::Accepted | OrderStatus::PendingUpdate
-    ) && should_reconciliation_update(order, report)
+    ) || (order.status() == OrderStatus::PendingCancel
+        && (order.has_pending_update_command() || order.has_pending_quantity_upsizes())))
+        && should_reconciliation_update(order, report)
     {
         return Some(create_reconciliation_updated(order, report, ts_now));
     }
 
-    create_reconciliation_accepted(order, report, ts_now)
+    Some(create_reconciliation_accepted(order, report, ts_now))
 }
 
 fn is_unchanged_accepted_report_during_pending_command(
@@ -907,27 +984,8 @@ pub fn reconcile_fill_report(
         return None;
     }
 
-    let potential_filled_qty = order.filled_qty() + report.last_qty;
-    if potential_filled_qty > order.quantity() && !order.is_fill_report_order() {
-        if !allow_overfills {
-            log::warn!(
-                "Rejecting fill that would cause overfill for {}: order.quantity={}, order.filled_qty={}, fill.last_qty={}, would result in filled_qty={}",
-                order.client_order_id(),
-                order.quantity(),
-                order.filled_qty(),
-                report.last_qty,
-                potential_filled_qty
-            );
-            return None;
-        }
-        log::warn!(
-            "Allowing overfill during reconciliation for {}: order.quantity={}, order.filled_qty={}, fill.last_qty={}, will result in filled_qty={}",
-            order.client_order_id(),
-            order.quantity(),
-            order.filled_qty(),
-            report.last_qty,
-            potential_filled_qty
-        );
+    if fill_report_rejected_by_overfill(order, report, allow_overfills) {
+        return None;
     }
 
     let account_id = report.account_id;
@@ -972,6 +1030,53 @@ pub fn reconcile_fill_report(
     )))
 }
 
+fn fill_report_rejected_by_overfill(
+    order: &OrderAny,
+    report: &FillReport,
+    allow_overfills: bool,
+) -> bool {
+    let Some(potential_filled_qty) = order.filled_qty().checked_add(report.last_qty) else {
+        log::warn!(
+            "Rejecting fill that overflows Quantity bounds for {}: order.filled_qty={}, fill.last_qty={}",
+            order.client_order_id(),
+            order.filled_qty(),
+            report.last_qty
+        );
+        return true;
+    };
+
+    if order.is_fill_report_order() {
+        return false;
+    }
+
+    let quantity_limit = order.pending_fill_quantity_limit();
+    if potential_filled_qty <= quantity_limit {
+        return false;
+    }
+
+    if !allow_overfills {
+        log::warn!(
+            "Rejecting fill that would cause overfill for {}: order.quantity={}, order.filled_qty={}, fill.last_qty={}, would result in filled_qty={}",
+            order.client_order_id(),
+            quantity_limit,
+            order.filled_qty(),
+            report.last_qty,
+            potential_filled_qty
+        );
+        return true;
+    }
+
+    log::warn!(
+        "Allowing overfill during reconciliation for {}: order.quantity={}, order.filled_qty={}, fill.last_qty={}, will result in filled_qty={}",
+        order.client_order_id(),
+        quantity_limit,
+        order.filled_qty(),
+        report.last_qty,
+        potential_filled_qty
+    );
+    false
+}
+
 /// Checks if the order should be updated based on quantity, price, or trigger price
 /// differences from the venue report.
 ///
@@ -980,6 +1085,23 @@ pub fn reconcile_fill_report(
 /// snapshot (for example, a Filled report that omits price but supplies
 /// `avg_px`) does not trigger a spurious `OrderUpdated`.
 pub fn should_reconciliation_update(order: &OrderAny, report: &OrderStatusReport) -> bool {
+    // A working report cannot confirm a quantity at or below what is already filled,
+    // nor confirm a pending amendment with lagging fills or an older timestamp.
+    if is_working(report.order_status)
+        && ((!order.filled_qty().is_zero() && report.quantity <= order.filled_qty())
+            || ((order.has_pending_update_command() || order.has_pending_quantity_upsizes())
+                && ((report.filled_qty < order.filled_qty()
+                    && !fill_qty_within_tolerance(report.filled_qty, order.filled_qty()))
+                    || order.events_ref().iter().any(|event| {
+                        matches!(
+                            event,
+                            OrderEventAny::Updated(updated) if updated.ts_event > report.ts_last
+                        )
+                    }))))
+    {
+        return false;
+    }
+
     if report.quantity != order.quantity() && report.quantity >= order.filled_qty() {
         return true;
     }
@@ -1031,10 +1153,10 @@ pub(super) fn create_reconciliation_accepted(
     order: &OrderAny,
     report: &OrderStatusReport,
     ts_now: UnixNanos,
-) -> Option<OrderEventAny> {
-    let account_id = order.account_id()?;
+) -> OrderEventAny {
+    let account_id = order.account_id().unwrap_or(report.account_id);
 
-    Some(OrderEventAny::Accepted(OrderAccepted::new(
+    OrderEventAny::Accepted(OrderAccepted::new(
         order.trader_id(),
         order.strategy_id(),
         order.instrument_id(),
@@ -1045,7 +1167,7 @@ pub(super) fn create_reconciliation_accepted(
         report.ts_accepted,
         ts_now,
         true, // reconciliation
-    )))
+    ))
 }
 
 /// Creates an `OrderRejected` event for reconciliation.
@@ -1119,8 +1241,8 @@ pub fn create_reconciliation_triggered(
         report.ts_triggered.unwrap_or(ts_now),
         ts_now,
         true, // reconciliation
-        order.venue_order_id(),
-        order.account_id(),
+        order.venue_order_id().or(Some(report.venue_order_id)),
+        order.account_id().or(Some(report.account_id)),
     ))
 }
 
@@ -1812,7 +1934,28 @@ fn pending_terminal_quantity_update(order: &OrderAny, report: &OrderStatusReport
 }
 
 fn should_accept_before_reconciliation(order: &OrderAny, report: &OrderStatusReport) -> bool {
-    order.status() == OrderStatus::Submitted && report.order_status != OrderStatus::Rejected
+    match order.status() {
+        OrderStatus::Initialized => report_confirms_venue_acceptance(report.order_status),
+        OrderStatus::Submitted => report.order_status != OrderStatus::Rejected,
+        _ => false,
+    }
+}
+
+/// Returns whether a venue order report status confirms the venue accepted the order.
+#[must_use]
+pub fn report_confirms_venue_acceptance(status: OrderStatus) -> bool {
+    matches!(
+        status,
+        OrderStatus::Accepted
+            | OrderStatus::Triggered
+            | OrderStatus::PendingUpdate
+            | OrderStatus::PendingCancel
+            | OrderStatus::PartiallyFilled
+            | OrderStatus::Filled
+            | OrderStatus::Canceled
+            | OrderStatus::Expired
+            | OrderStatus::Voided
+    )
 }
 
 /// Handles fill quantity mismatch between cached order and venue report.
@@ -1885,12 +2028,14 @@ fn reconcile_fill_quantity_mismatch(
         );
     }
 
-    // Quantities match but status differs: if the venue reduced the order
-    // quantity (e.g. partial cancel leaving filled_qty==quantity), emit
-    // OrderUpdated so the local state machine can transition; do not
+    // Quantities match but status differs: if the venue confirmed a terminal Filled state
+    // (including a reduced quantity or lost ModifyRejected after an early fill) or changed
+    // working terms, emit OrderUpdated so the local state machine can transition; do not
     // synthesize a fill since filled_qty already matches.
     if order.status() != report.order_status {
-        if should_reconciliation_update(order, report) {
+        if (!order.is_closed() && is_terminal_fill_status_confirmation(order, report))
+            || should_reconciliation_update(order, report)
+        {
             log::info!(
                 "Status mismatch with matching fill qty for {}: local={:?}, venue={:?}, \
                  filled_qty={}, updating quantity {}->{}",
@@ -1914,6 +2059,12 @@ fn reconcile_fill_quantity_mismatch(
     }
 
     None
+}
+
+fn is_terminal_fill_status_confirmation(order: &OrderAny, report: &OrderStatusReport) -> bool {
+    report.order_status == OrderStatus::Filled
+        && !order.filled_qty().is_zero()
+        && report.quantity <= order.filled_qty()
 }
 
 /// Calculates the fill price for an incremental inferred fill.

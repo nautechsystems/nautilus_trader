@@ -28,6 +28,7 @@
 //! request-response paths.
 
 use std::{
+    collections::HashMap,
     net::SocketAddr,
     num::NonZeroUsize,
     path::PathBuf,
@@ -41,10 +42,11 @@ use std::{
 use axum::{
     Router,
     extract::{
-        Query, State,
+        Query, Request, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::StatusCode,
+    middleware::{Next, from_fn_with_state},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -59,14 +61,15 @@ use nautilus_common::{
     messages::{
         DataEvent, SystemEvent,
         data::{
-            DataResponse, RequestBars, RequestBookDepth, RequestBookSnapshot, RequestFundingRates,
-            RequestInstrument, RequestInstruments, RequestQuotes, RequestTrades, SubscribeBars,
-            SubscribeBookDeltas, SubscribeBookDepth, SubscribeFundingRates, SubscribeIndexPrices,
-            SubscribeInstrument, SubscribeInstrumentClose, SubscribeInstrumentStatus,
-            SubscribeMarkPrices, SubscribeQuotes, SubscribeTrades, UnsubscribeBars,
-            UnsubscribeBookDeltas, UnsubscribeBookDepth, UnsubscribeIndexPrices,
-            UnsubscribeInstrument, UnsubscribeInstrumentClose, UnsubscribeInstrumentStatus,
-            UnsubscribeMarkPrices, UnsubscribeQuotes, UnsubscribeTrades,
+            DataRequestFailed, DataResponse, RequestBars, RequestBookDepth, RequestBookSnapshot,
+            RequestFundingRates, RequestInstrument, RequestInstruments, RequestQuotes,
+            RequestTrades, SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth,
+            SubscribeFundingRates, SubscribeIndexPrices, SubscribeInstrument,
+            SubscribeInstrumentClose, SubscribeInstrumentStatus, SubscribeMarkPrices,
+            SubscribeQuotes, SubscribeTrades, UnsubscribeBars, UnsubscribeBookDeltas,
+            UnsubscribeBookDepth, UnsubscribeIndexPrices, UnsubscribeInstrument,
+            UnsubscribeInstrumentClose, UnsubscribeInstrumentStatus, UnsubscribeMarkPrices,
+            UnsubscribeQuotes, UnsubscribeTrades,
         },
         system::{SocketState, SocketStateChange},
     },
@@ -83,17 +86,17 @@ use nautilus_lighter::{
     execution::LighterExecutionClient,
     http::{
         client::LIGHTER_FUNDINGS_MAX_LIMIT,
-        query::{LighterEventKind, LighterFundingsQuery},
+        query::{LighterCandlesQuery, LighterEventKind, LighterFundingsQuery},
     },
 };
 use nautilus_live::{ExecutionClientCore, SocketReconnectRegistry, SocketReconnectRequestOutcome};
 use nautilus_model::{
-    data::{BarSpecification, BarType, Data, OrderBookDeltas},
+    data::{Bar, BarSpecification, BarType, Data, OrderBookDeltas, TradeTick},
     enums::{
         AccountType, AggregationSource, AggressorSide, BarAggregation, BookAction, BookType,
         InstrumentCloseType, MarketStatusAction, OmsType, PriceType, RecordFlag,
     },
-    identifiers::{AccountId, ClientId, InstrumentId, TraderId, Venue},
+    identifiers::{AccountId, ClientId, InstrumentId, TradeId, TraderId, Venue},
     instruments::{Instrument, InstrumentAny},
     orderbook::{OrderBook, analysis::book_check_integrity},
     types::{Price, Quantity},
@@ -143,7 +146,7 @@ fn client_id() -> ClientId {
 
 // Queued test frames are sent one per subscribe acknowledgement in FIFO order
 #[derive(Clone)]
-struct TestServerState {
+pub(super) struct TestServerState {
     connection_count: Arc<tokio::sync::Mutex<usize>>,
     subscribes: Arc<tokio::sync::Mutex<Vec<Value>>>,
     unsubscribes: Arc<tokio::sync::Mutex<Vec<Value>>>,
@@ -167,6 +170,10 @@ struct TestServerState {
     recent_trades_response: Arc<tokio::sync::Mutex<Option<Value>>>,
     order_book_details_calls: Arc<AtomicUsize>,
     order_book_orders_response: Arc<tokio::sync::Mutex<Option<Value>>>,
+    history_from_query: Arc<AtomicBool>,
+    pub(super) rest_paths: Arc<tokio::sync::Mutex<Vec<String>>>,
+    rest_calls_allowed: Arc<tokio::sync::Mutex<Option<usize>>>,
+    pub(super) rest_calls_ungated: tokio::sync::watch::Sender<usize>,
 }
 
 impl Default for TestServerState {
@@ -197,6 +204,10 @@ impl Default for TestServerState {
             recent_trades_response: Arc::default(),
             order_book_details_calls: Arc::default(),
             order_book_orders_response: Arc::default(),
+            history_from_query: Arc::default(),
+            rest_paths: Arc::default(),
+            rest_calls_allowed: Arc::default(),
+            rest_calls_ungated: tokio::sync::watch::Sender::new(usize::MAX),
         }
     }
 }
@@ -260,6 +271,40 @@ impl TestServerState {
             Some(q.remove(0))
         }
     }
+}
+
+async fn intercept_rest(
+    State(state): State<Arc<TestServerState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path().to_string();
+    if path == "/stream" {
+        return next.run(request).await;
+    }
+
+    let call = {
+        let mut paths = state.rest_paths.lock().await;
+        paths.push(path);
+        paths.len()
+    };
+
+    let mut ungated = state.rest_calls_ungated.subscribe();
+    ungated
+        .wait_for(|ungated| call <= *ungated)
+        .await
+        .expect("gate sender");
+
+    if let Some(allowed) = state.rest_calls_allowed.lock().await.as_mut() {
+        if *allowed == 0 {
+            let body = load_json("http_error_invalid_param.json").to_string();
+            return (StatusCode::BAD_REQUEST, body).into_response();
+        }
+
+        *allowed -= 1;
+    }
+
+    next.run(request).await
 }
 
 async fn order_book_details(State(state): State<Arc<TestServerState>>) -> Response {
@@ -327,6 +372,29 @@ async fn fundings(
         assert_eq!(query.resolution, LighterFundingResolution::OneHour,);
         assert_eq!(query.count_back, i64::from(LIGHTER_FUNDINGS_MAX_LIMIT));
         state.funding_calls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    if state.history_from_query.load(Ordering::SeqCst) {
+        let interval_ms = query.resolution.interval_millis();
+        let first = query.start_timestamp.div_euclid(interval_ms)
+            + i64::from(query.start_timestamp % interval_ms != 0);
+        let rows: Vec<Value> = (first..)
+            .map(|index| index * interval_ms)
+            .take_while(|ts| *ts < query.end_timestamp)
+            .map(|ts| {
+                json!({
+                    "timestamp": ts / 1_000,
+                    "value": "0.01",
+                    "rate": "0.0012",
+                    "direction": "long",
+                })
+            })
+            .collect();
+        let body = json!({"code": 200, "resolution": "1h", "fundings": rows});
+        return (StatusCode::OK, body.to_string()).into_response();
+    }
+
+    if state.funding_cap.load(Ordering::SeqCst) {
         return (
             StatusCode::OK,
             json!({"code": 200, "resolution": "1h", "fundings": []}).to_string(),
@@ -341,7 +409,33 @@ async fn fundings(
         .into_response()
 }
 
-async fn candles() -> Response {
+async fn candles(
+    State(state): State<Arc<TestServerState>>,
+    Query(query): Query<LighterCandlesQuery>,
+) -> Response {
+    if state.history_from_query.load(Ordering::SeqCst) {
+        let first = query.start_timestamp.div_euclid(60_000)
+            + i64::from(query.start_timestamp % 60_000 != 0);
+        let rows: Vec<Value> = (first..)
+            .map(|index| index * 60_000)
+            .take_while(|ts| *ts < query.end_timestamp)
+            .map(|ts| {
+                json!({
+                    "t": ts,
+                    "o": 2361.11,
+                    "h": 2362.22,
+                    "l": 2360.00,
+                    "c": 2361.31,
+                    "v": 1.2345,
+                    "V": 2914.872195,
+                    "i": ts / 60_000,
+                })
+            })
+            .collect();
+        let body = json!({"code": 200, "r": "1m", "c": rows});
+        return (StatusCode::OK, body.to_string()).into_response();
+    }
+
     (
         StatusCode::OK,
         std::fs::read_to_string(data_path().join("http_candles.json")).unwrap(),
@@ -425,6 +519,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<TestServerState>) {
                 match kind {
                     "subscribe" => {
                         state.subscribes.lock().await.push(value.clone());
+
                         if let Some(code) = state.pop_subscribe_error().await {
                             let gate = state.subscribe_error_gate.lock().await.take();
                             if let Some(rx) = gate {
@@ -527,16 +622,18 @@ fn build_router(state: Arc<TestServerState>) -> Router {
         .route("/api/v1/candles", get(candles))
         .route("/api/v1/events", get(events))
         .route("/stream", get(handle_ws_upgrade))
+        .layer(from_fn_with_state(Arc::clone(&state), intercept_rest))
         .with_state(state)
 }
 
-async fn start_server() -> (SocketAddr, Arc<TestServerState>) {
+pub(super) async fn start_server() -> (SocketAddr, Arc<TestServerState>) {
     let state = Arc::new(TestServerState::default());
     let router = build_router(Arc::clone(&state));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind listener");
     let addr = listener.local_addr().expect("local addr");
+
     tokio::spawn(async move {
         axum::serve(listener, router).await.expect("serve");
     });
@@ -549,7 +646,7 @@ async fn start_server() -> (SocketAddr, Arc<TestServerState>) {
     (addr, state)
 }
 
-fn build_config(addr: SocketAddr) -> LighterDataClientConfig {
+pub(super) fn build_config(addr: SocketAddr) -> LighterDataClientConfig {
     LighterDataClientConfig {
         base_url_http: Some(format!("http://{addr}")),
         base_url_ws: Some(format!("ws://{addr}/stream")),
@@ -2094,7 +2191,7 @@ async fn test_request_bars_emits_response() {
         AggregationSource::External,
     );
 
-    let start = Timestamp::from_millisecond(1_700_000_000_000).unwrap();
+    let start = Timestamp::from_millisecond(1_700_000_060_000).unwrap();
     let end = Timestamp::from_millisecond(1_700_000_120_000).unwrap();
 
     client
@@ -2116,10 +2213,47 @@ async fn test_request_bars_emits_response() {
     .await
     .expect("expected Bars response");
 
-    if let DataEvent::Response(DataResponse::Bars(response)) = event {
-        assert_eq!(response.bar_type, bar_type);
-        assert_eq!(response.data.len(), 2);
-    }
+    let DataEvent::Response(mut response) = event else {
+        panic!("expected bars response");
+    };
+
+    response.trim_to_bounds();
+
+    let DataResponse::Bars(response) = response else {
+        panic!("expected bars response");
+    };
+
+    let start_ns = UnixNanos::from_millis(1_700_000_060_000);
+    let end_ns = UnixNanos::from_millis(1_700_000_120_000);
+
+    let expected = [
+        Bar::new(
+            bar_type,
+            Price::from("2361.11"),
+            Price::from("2362.22"),
+            Price::from("2360.00"),
+            Price::from("2361.31"),
+            Quantity::from("1.2345"),
+            UnixNanos::from_millis(1_700_000_000_000),
+            start_ns,
+        ),
+        Bar::new(
+            bar_type,
+            Price::from("2361.31"),
+            Price::from("2363.00"),
+            Price::from("2361.10"),
+            Price::from("2362.50"),
+            Quantity::from("0.5000"),
+            start_ns,
+            end_ns,
+        ),
+    ];
+
+    assert_eq!(response.bar_type, bar_type);
+    assert_eq!(response.start, Some(start_ns));
+    assert_eq!(response.end, Some(end_ns));
+    assert!(response.ts_init > end_ns);
+    assert_eq!(&response.data[..], &expected);
 
     client.disconnect().await.expect("disconnect");
 }
@@ -2155,27 +2289,43 @@ async fn test_request_funding_rates_emits_response() {
     .await
     .expect("expected FundingRates response");
 
-    let DataEvent::Response(DataResponse::FundingRates(response)) = event else {
+    let DataEvent::Response(mut response) = event else {
         panic!("expected FundingRates response");
     };
 
+    response.trim_to_bounds();
+
+    let DataResponse::FundingRates(response) = response else {
+        panic!("expected FundingRates response");
+    };
+
+    let start_ns = UnixNanos::from_millis(1_778_702_400_000);
+    let end_ns = UnixNanos::from_millis(1_778_706_000_000);
     assert_eq!(response.instrument_id, eth_perp_id());
+    assert_eq!(response.start, Some(start_ns));
+    assert_eq!(response.end, Some(end_ns));
+    assert!(response.ts_init > end_ns);
     assert_eq!(response.data.len(), 2);
-    assert_eq!(response.data[0].rate, dec!(0.000012));
-    assert_eq!(response.data[0].interval, Some(60));
-    assert_eq!(
-        response.data[0].ts_event,
-        UnixNanos::from(1_778_702_400_000_000_000)
-    );
-    assert_eq!(response.data[1].rate, dec!(-0.000002));
-    assert_eq!(response.data[1].interval, Some(60));
+
+    for (update, (ts, rate)) in response
+        .data
+        .iter()
+        .zip([(start_ns, dec!(0.000012)), (end_ns, dec!(-0.000002))])
+    {
+        assert_eq!(update.instrument_id, eth_perp_id());
+        assert_eq!(update.rate, rate);
+        assert_eq!(update.interval, Some(60));
+        assert_eq!(update.next_funding_ns, None);
+        assert_eq!(update.ts_event, ts);
+        assert_eq!(update.ts_init, ts);
+    }
 
     let queries = state.funding_queries.lock().await;
     assert_eq!(queries.len(), 1);
     assert_eq!(queries[0].market_id, 0);
     assert_eq!(queries[0].resolution, LighterFundingResolution::OneHour);
     assert_eq!(queries[0].start_timestamp, 1_778_702_400_000);
-    assert_eq!(queries[0].end_timestamp, 1_778_706_000_000);
+    assert_eq!(queries[0].end_timestamp, 1_778_706_001_000);
     assert_eq!(queries[0].count_back, 100);
     drop(queries);
 
@@ -2183,8 +2333,10 @@ async fn test_request_funding_rates_emits_response() {
 }
 
 #[rstest]
+#[case::without_rows(false)]
+#[case::with_rows(true)]
 #[tokio::test]
-async fn test_request_funding_rates_does_not_emit_partial_response_at_page_cap() {
+async fn test_request_funding_rates_fails_at_page_cap(#[case] with_rows: bool) {
     let (addr, state) = start_server().await;
     let mut config = build_config(addr);
     config.rest_quota_per_min = Some(600_000);
@@ -2193,12 +2345,15 @@ async fn test_request_funding_rates_does_not_emit_partial_response_at_page_cap()
     client.connect().await.expect("connect");
     drain_pending(&mut rx);
     state.funding_cap.store(true, Ordering::SeqCst);
+    state.history_from_query.store(with_rows, Ordering::SeqCst);
 
     let start = Timestamp::from_millisecond(0).unwrap();
     let interval_ms = LighterFundingResolution::OneHour.interval_millis();
+    let page_rows = usize::from(LIGHTER_FUNDINGS_MAX_LIMIT - 1);
     let page_span_ms = i64::from(LIGHTER_FUNDINGS_MAX_LIMIT - 1) * interval_ms;
     let end_ms = i64::try_from(HISTORY_REQUEST_PAGE_CAP + 1).unwrap() * page_span_ms;
     let end = Timestamp::from_millisecond(end_ms).unwrap();
+    let request_id = UUID4::new();
 
     client
         .request_funding_rates(RequestFundingRates::new(
@@ -2207,33 +2362,52 @@ async fn test_request_funding_rates_does_not_emit_partial_response_at_page_cap()
             Some(end),
             None,
             Some(client_id()),
-            UUID4::new(),
+            request_id,
             UnixNanos::default(),
             None,
         ))
         .expect("request_funding_rates");
 
-    wait_until_async(
-        || {
-            let state = Arc::clone(&state);
-            async move { state.funding_calls.load(Ordering::SeqCst) == HISTORY_REQUEST_PAGE_CAP }
-        },
-        Duration::from_secs(2),
-    )
-    .await;
+    let failure = next_request_failure(&mut rx).await;
 
-    let response = next_event_matching(&mut rx, Duration::from_millis(100), |e| {
-        matches!(e, DataEvent::Response(DataResponse::FundingRates(_)))
-    })
-    .await;
+    client.disconnect().await.expect("disconnect");
 
     assert_eq!(
         state.funding_calls.load(Ordering::SeqCst),
         HISTORY_REQUEST_PAGE_CAP,
     );
-    assert!(response.is_none());
+    assert_eq!(failure.request_id, request_id);
+    assert!(
+        failure
+            .reason
+            .starts_with("failed to request Lighter funding rates for ETH-PERP.LIGHTER: "),
+        "was: {}",
+        failure.reason,
+    );
+    assert!(
+        failure.reason.contains("500 pages"),
+        "was: {}",
+        failure.reason
+    );
+    assert_eq!(
+        failure
+            .response
+            .as_ref()
+            .and_then(DataResponse::record_count),
+        with_rows.then_some(HISTORY_REQUEST_PAGE_CAP * page_rows),
+    );
 
-    client.disconnect().await.expect("disconnect");
+    if let Some(DataResponse::FundingRates(partial)) = &failure.response {
+        let missing_ms = i64::try_from(HISTORY_REQUEST_PAGE_CAP).unwrap() * page_span_ms;
+        let last_ms = u64::try_from(missing_ms - interval_ms).unwrap();
+        assert_eq!(partial.data[0].ts_event, UnixNanos::default());
+        assert_eq!(
+            partial.data.last().unwrap().ts_event,
+            UnixNanos::from_millis(last_ms),
+        );
+    }
+
+    assert!(rx.try_recv().is_err());
 }
 
 #[rstest]
@@ -2276,6 +2450,558 @@ async fn test_request_trades_emits_response() {
     }
 
     client.disconnect().await.expect("disconnect");
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequestFamily {
+    Instruments,
+    Instrument,
+    BookSnapshot,
+    Trades,
+    Bars,
+    FundingRates,
+}
+
+impl RequestFamily {
+    const ALL: [Self; 6] = [
+        Self::Instruments,
+        Self::Instrument,
+        Self::BookSnapshot,
+        Self::Trades,
+        Self::Bars,
+        Self::FundingRates,
+    ];
+
+    const fn description(self) -> &'static str {
+        match self {
+            Self::Instruments => "instruments request",
+            Self::Instrument => "instrument request",
+            Self::BookSnapshot => "book snapshot request",
+            Self::Trades => "trades request",
+            Self::Bars => "bars request",
+            Self::FundingRates => "funding rates request",
+        }
+    }
+
+    const fn response_kind(self) -> &'static str {
+        match self {
+            Self::Instruments => "Instruments",
+            Self::Instrument => "Instrument",
+            Self::BookSnapshot => "Book",
+            Self::Trades => "Trades",
+            Self::Bars => "Bars",
+            Self::FundingRates => "FundingRates",
+        }
+    }
+
+    fn submit(
+        self,
+        client: &LighterDataClient,
+        range_ms: Option<(i64, i64)>,
+    ) -> (UUID4, anyhow::Result<()>) {
+        let id = UUID4::new();
+        let ts = UnixNanos::default();
+        let start = range_ms.map(|(start, _)| Timestamp::from_millisecond(start).unwrap());
+        let end = range_ms.map(|(_, end)| Timestamp::from_millisecond(end).unwrap());
+        let client_id = Some(client_id());
+        let instrument_id = eth_perp_id();
+
+        let result = match self {
+            Self::Instruments => {
+                let venue = Some(*LIGHTER_VENUE);
+                let request = RequestInstruments::new(start, end, client_id, venue, id, ts, None);
+                client.request_instruments(request)
+            }
+            Self::Instrument => {
+                let request =
+                    RequestInstrument::new(instrument_id, start, end, client_id, id, ts, None);
+                client.request_instrument(request)
+            }
+            Self::BookSnapshot => {
+                let request =
+                    RequestBookSnapshot::new(instrument_id, None, client_id, id, ts, None);
+                client.request_book_snapshot(request)
+            }
+            Self::Trades => {
+                let request =
+                    RequestTrades::new(instrument_id, start, end, None, client_id, id, ts, None);
+                client.request_trades(request)
+            }
+            Self::Bars => {
+                let bar_type = BarType::from("ETH-PERP.LIGHTER-1-MINUTE-LAST-EXTERNAL");
+                let request = RequestBars::new(bar_type, start, end, None, client_id, id, ts, None);
+                client.request_bars(request)
+            }
+            Self::FundingRates => {
+                let request = RequestFundingRates::new(
+                    instrument_id,
+                    start,
+                    end,
+                    None,
+                    client_id,
+                    id,
+                    ts,
+                    None,
+                );
+                client.request_funding_rates(request)
+            }
+        };
+
+        (id, result)
+    }
+}
+
+/// Returns the next event, which must be a request failure.
+async fn next_request_failure(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+) -> DataRequestFailed {
+    let event = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        .await
+        .expect("request must complete");
+    let Some(DataEvent::RequestFailed(failure)) = event else {
+        panic!("expected a request failure, was {event:?}");
+    };
+
+    failure
+}
+
+#[rstest]
+#[case::instruments(RequestFamily::Instruments, "failed to request Lighter instruments: ")]
+#[case::instrument(
+    RequestFamily::Instrument,
+    "failed to request Lighter instrument ETH-PERP.LIGHTER: "
+)]
+#[case::book_snapshot(
+    RequestFamily::BookSnapshot,
+    "failed to request Lighter book snapshot for ETH-PERP.LIGHTER: "
+)]
+#[case::trades(
+    RequestFamily::Trades,
+    "failed to request Lighter trades for ETH-PERP.LIGHTER, no trades delivered: "
+)]
+#[case::bars(
+    RequestFamily::Bars,
+    "failed to request Lighter bars for ETH-PERP.LIGHTER-1-MINUTE-LAST-EXTERNAL: "
+)]
+#[case::funding_rates(
+    RequestFamily::FundingRates,
+    "failed to request Lighter funding rates for ETH-PERP.LIGHTER: "
+)]
+#[tokio::test]
+async fn test_refused_request_fails_once_and_next_request_succeeds(
+    #[case] family: RequestFamily,
+    #[case] reason: &str,
+) {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx) = build_client(build_config(addr));
+    client.connect().await.expect("connect");
+    drain_pending(&mut rx);
+
+    *state.rest_calls_allowed.lock().await = Some(0);
+    let (failed_id, result) = family.submit(&client, None);
+    result.expect("venue refusal happens after admission");
+    let failure = next_request_failure(&mut rx).await;
+
+    *state.rest_calls_allowed.lock().await = None;
+    let (id, result) = family.submit(&client, None);
+    result.expect("request");
+    let event = next_event_matching(&mut rx, Duration::from_secs(10), |event| {
+        !matches!(event, DataEvent::Data(Data::Instrument(_)))
+    })
+    .await;
+
+    client.disconnect().await.expect("disconnect");
+
+    assert_eq!(failure.request_id, failed_id);
+    assert!(
+        failure.reason.starts_with(reason),
+        "was: {}",
+        failure.reason
+    );
+    assert!(
+        failure.reason.contains("invalid param"),
+        "was: {}",
+        failure.reason
+    );
+    assert!(failure.response.is_none());
+
+    let Some(DataEvent::Response(response)) = event else {
+        panic!("expected a response, was {event:?}");
+    };
+
+    assert_eq!(response.correlation_id(), &id);
+    assert_eq!(response.kind(), family.response_kind());
+    assert!(rx.try_recv().is_err());
+}
+
+#[rstest]
+#[case::trades(RequestFamily::Trades)]
+#[case::bars(RequestFamily::Bars)]
+#[case::funding_rates(RequestFamily::FundingRates)]
+#[tokio::test]
+async fn test_request_without_rows_in_range_succeeds_empty(#[case] family: RequestFamily) {
+    let (addr, _state) = start_server().await;
+    let (mut client, mut rx) = build_client(build_config(addr));
+    client.connect().await.expect("connect");
+    drain_pending(&mut rx);
+
+    let (id, result) = family.submit(&client, Some((1_000_000_000_000, 1_000_000_060_000)));
+    result.expect("request");
+    let event = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        .await
+        .expect("empty request must complete");
+
+    client.disconnect().await.expect("disconnect");
+
+    let Some(DataEvent::Response(response)) = event else {
+        panic!("expected a response, was {event:?}");
+    };
+
+    assert_eq!(response.correlation_id(), &id);
+    assert_eq!(response.kind(), family.response_kind());
+    assert_eq!(response.record_count(), Some(0));
+    assert!(rx.try_recv().is_err());
+}
+
+#[rstest]
+#[case::bars(RequestFamily::Bars, 60_000, 500)]
+#[case::funding_rates(RequestFamily::FundingRates, 3_600_000, 99)]
+#[tokio::test]
+async fn test_history_failure_keeps_rows_from_completed_pages(
+    #[case] family: RequestFamily,
+    #[case] interval_ms: i64,
+    #[case] page_rows: usize,
+) {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx) = build_client(build_config(addr));
+    client.connect().await.expect("connect");
+    drain_pending(&mut rx);
+
+    state.history_from_query.store(true, Ordering::SeqCst);
+    *state.rest_calls_allowed.lock().await = Some(2);
+
+    let rows = 2 * page_rows + 5;
+    let start_ms = 1_699_999_200_000;
+    let end_ms = start_ms + i64::try_from(rows - 1).unwrap() * interval_ms;
+    let (failed_id, result) = family.submit(&client, Some((start_ms, end_ms)));
+    result.expect("request");
+    let failure = next_request_failure(&mut rx).await;
+
+    let partial_times = history_times(failure.response.as_ref().expect("completed pages"));
+    let next_ms = i64::try_from(partial_times.last().unwrap().1.as_millis()).unwrap() + 1;
+
+    *state.rest_calls_allowed.lock().await = None;
+    let (next_id, result) = family.submit(&client, Some((next_ms, end_ms)));
+    result.expect("request");
+    let event = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        .await
+        .expect("request must complete");
+
+    client.disconnect().await.expect("disconnect");
+
+    let Some(DataEvent::Response(rest)) = event else {
+        panic!("expected a response, was {event:?}");
+    };
+
+    // The requested bounds apply to `ts_init`, which is the close for bars
+    let event_offset_ms = if family == RequestFamily::Bars {
+        interval_ms
+    } else {
+        0
+    };
+    let expected: Vec<_> = (0..rows)
+        .map(|row| {
+            let ts_ms = start_ms + i64::try_from(row).unwrap() * interval_ms;
+            let ts_event = UnixNanos::from_millis(u64::try_from(ts_ms - event_offset_ms).unwrap());
+            let ts_init = UnixNanos::from_millis(u64::try_from(ts_ms).unwrap());
+            (ts_event, ts_init)
+        })
+        .collect();
+
+    assert_eq!(failure.request_id, failed_id);
+    assert!(
+        failure.reason.contains("invalid param"),
+        "was: {}",
+        failure.reason
+    );
+    assert_eq!(
+        failure.response.as_ref().map(DataResponse::correlation_id),
+        Some(&failed_id),
+    );
+    assert_eq!(partial_times, expected[..2 * page_rows]);
+    assert_eq!(rest.correlation_id(), &next_id);
+    assert_eq!(history_times(&rest), expected[2 * page_rows..]);
+    assert!(rx.try_recv().is_err());
+}
+
+fn history_times(response: &DataResponse) -> Vec<(UnixNanos, UnixNanos)> {
+    match response {
+        DataResponse::Bars(response) => response
+            .data
+            .iter()
+            .map(|bar| (bar.ts_event, bar.ts_init))
+            .collect(),
+        DataResponse::FundingRates(response) => response
+            .data
+            .iter()
+            .map(|update| (update.ts_event, update.ts_init))
+            .collect(),
+        other => panic!("expected bars or funding rates, was {other:?}"),
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_history_failure_keeps_latest_rows_within_limit() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx) = build_client(build_config(addr));
+    client.connect().await.expect("connect");
+    drain_pending(&mut rx);
+
+    state.history_from_query.store(true, Ordering::SeqCst);
+    *state.rest_calls_allowed.lock().await = Some(2);
+
+    // The lookback is one interval longer than the limit, so three pages cover 1,200 bars
+    let limit = 1_200;
+    let end_ms = 1_699_999_200_000;
+    let request_id = UUID4::new();
+    client
+        .request_bars(RequestBars::new(
+            BarType::from("ETH-PERP.LIGHTER-1-MINUTE-LAST-EXTERNAL"),
+            None,
+            Some(Timestamp::from_millisecond(end_ms).unwrap()),
+            NonZeroUsize::new(limit),
+            Some(client_id()),
+            request_id,
+            UnixNanos::default(),
+            None,
+        ))
+        .expect("request_bars");
+    let failure = next_request_failure(&mut rx).await;
+
+    client.disconnect().await.expect("disconnect");
+
+    let start_ms = end_ms - i64::try_from(limit).unwrap() * 60_000;
+    let expected: Vec<_> = (0..1_000)
+        .map(|row| UnixNanos::from_millis(u64::try_from(start_ms + row * 60_000).unwrap()))
+        .collect();
+    let closes: Vec<_> = history_times(failure.response.as_ref().expect("completed pages"))
+        .into_iter()
+        .map(|(_, ts_init)| ts_init)
+        .collect();
+    assert_eq!(failure.request_id, request_id);
+    assert_eq!(closes, expected);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_shutdown_discards_rows_from_completed_history_pages() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx) = build_client(build_config(addr));
+    client.connect().await.expect("connect");
+    drain_pending(&mut rx);
+
+    state.history_from_query.store(true, Ordering::SeqCst);
+    state.rest_paths.lock().await.clear();
+    state.rest_calls_ungated.send_replace(2);
+
+    let range_ms = Some((1_699_999_200_000, 1_700_119_200_000));
+    let (id, result) = RequestFamily::Bars.submit(&client, range_ms);
+    result.expect("request");
+    wait_until_async(
+        || async { state.rest_paths.lock().await.len() == 3 },
+        Duration::from_secs(10),
+    )
+    .await;
+
+    client.stop().expect("stop");
+    let failure = next_request_failure(&mut rx).await;
+
+    state.rest_calls_ungated.send_replace(usize::MAX);
+    client.disconnect().await.expect("disconnect");
+
+    assert_eq!(failure.request_id, id);
+    assert_eq!(failure.reason, "Lighter bars request cancelled");
+    assert!(failure.response.is_none());
+    assert!(rx.try_recv().is_err());
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_request_missing_instrument_fails() {
+    let (addr, _state) = start_server().await;
+    let (mut client, mut rx) = build_client(build_config(addr));
+    client.connect().await.expect("connect");
+    drain_pending(&mut rx);
+
+    let request_id = UUID4::new();
+    client
+        .request_instrument(RequestInstrument::new(
+            InstrumentId::from("MISSING-PERP.LIGHTER"),
+            None,
+            None,
+            Some(client_id()),
+            request_id,
+            UnixNanos::default(),
+            None,
+        ))
+        .expect("request_instrument");
+    let failure = next_request_failure(&mut rx).await;
+
+    client.disconnect().await.expect("disconnect");
+
+    assert_eq!(failure.request_id, request_id);
+    assert!(
+        failure.reason.contains("MISSING-PERP.LIGHTER"),
+        "was: {}",
+        failure.reason,
+    );
+    assert!(failure.response.is_none());
+    assert!(rx.try_recv().is_err());
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_request_instruments_publishes_nothing_when_binary_option_discovery_fails() {
+    let (addr, state) = start_server().await;
+    *state.events_default_response.lock().await = Some(load_json("http_binary_option_events.json"));
+    let mut config = build_config(addr);
+    config.binary_options = Some(LighterBinaryOptionsConfig::default());
+    let (mut client, mut rx) = build_client(config);
+    client.connect().await.expect("connect");
+    drain_pending(&mut rx);
+
+    // The order book details succeed before the events call fails
+    *state.rest_calls_allowed.lock().await = Some(1);
+    let (id, result) = RequestFamily::Instruments.submit(&client, None);
+    result.expect("request");
+    let failure = next_request_failure(&mut rx).await;
+
+    client.disconnect().await.expect("disconnect");
+
+    assert_eq!(
+        state.rest_paths.lock().await.last().unwrap(),
+        "/api/v1/events"
+    );
+    assert_eq!(failure.request_id, id);
+    assert!(failure.response.is_none());
+    assert!(rx.try_recv().is_err());
+}
+
+#[rstest]
+#[case::stop("stop")]
+#[case::reset("reset")]
+#[case::dispose("dispose")]
+#[case::disconnect("disconnect")]
+#[tokio::test]
+async fn test_shutdown_completes_pending_requests(#[case] boundary: &str) {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx) = build_client(build_config(addr));
+    client.connect().await.expect("connect");
+    drain_pending(&mut rx);
+    state.rest_paths.lock().await.clear();
+    state.rest_calls_ungated.send_replace(0);
+
+    let mut pending: HashMap<_, _> = RequestFamily::ALL
+        .into_iter()
+        .map(|family| {
+            let (id, result) = family.submit(&client, None);
+            result.expect("request before shutdown");
+            (id, family)
+        })
+        .collect();
+
+    // The refresh lock lets one of the two instrument requests reach the venue at a time
+    wait_until_async(
+        || async { state.rest_paths.lock().await.len() == RequestFamily::ALL.len() - 1 },
+        Duration::from_secs(10),
+    )
+    .await;
+
+    match boundary {
+        "stop" => client.stop().expect("stop"),
+        "reset" => client.reset().expect("reset"),
+        "dispose" => client.dispose().expect("dispose"),
+        _ => client.disconnect().await.expect("disconnect"),
+    }
+
+    for family in RequestFamily::ALL {
+        assert!(
+            family.submit(&client, None).1.is_err(),
+            "{family:?} after {boundary}"
+        );
+    }
+
+    for _ in RequestFamily::ALL {
+        let failure = next_request_failure(&mut rx).await;
+        let family = pending
+            .remove(&failure.request_id)
+            .expect("one outcome per request");
+        assert_eq!(
+            failure.reason,
+            format!("Lighter {} cancelled", family.description()),
+        );
+        assert!(failure.response.is_none());
+    }
+
+    // Venue responses after shutdown must not publish late data
+    state.rest_calls_ungated.send_replace(usize::MAX);
+    client.disconnect().await.expect("disconnect");
+    assert!(rx.try_recv().is_err());
+
+    client.connect().await.expect("reconnect");
+    drain_pending(&mut rx);
+    let mut pending: HashMap<_, _> = RequestFamily::ALL
+        .into_iter()
+        .map(|family| {
+            let (id, result) = family.submit(&client, None);
+            result.expect("request after reconnect");
+            (id, family)
+        })
+        .collect();
+
+    for _ in RequestFamily::ALL {
+        let event = next_event_matching(&mut rx, Duration::from_secs(10), |event| {
+            !matches!(event, DataEvent::Data(Data::Instrument(_)))
+        })
+        .await;
+        let Some(DataEvent::Response(response)) = event else {
+            panic!("expected a response after reconnect, was {event:?}");
+        };
+        let family = pending
+            .remove(response.correlation_id())
+            .expect("one outcome per request");
+        assert_eq!(response.kind(), family.response_kind());
+    }
+
+    client.disconnect().await.expect("disconnect");
+    assert!(rx.try_recv().is_err());
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_dropped_client_completes_pending_request() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx) = build_client(build_config(addr));
+    client.connect().await.expect("connect");
+    drain_pending(&mut rx);
+    state.rest_paths.lock().await.clear();
+    state.rest_calls_ungated.send_replace(0);
+
+    let (id, result) = RequestFamily::FundingRates.submit(&client, None);
+    result.expect("request");
+    wait_until_async(
+        || async { state.rest_paths.lock().await.len() == 1 },
+        Duration::from_secs(10),
+    )
+    .await;
+
+    drop(client);
+    let failure = next_request_failure(&mut rx).await;
+
+    assert_eq!(failure.request_id, id);
+    assert_eq!(failure.reason, "Lighter funding rates request cancelled");
+    assert!(failure.response.is_none());
 }
 
 #[rstest]
@@ -2572,17 +3298,23 @@ async fn test_disabled_discovery_and_robinhood_make_no_binary_endpoint_requests(
     .expect("instruments response");
 
     // Requesting a binary option ID when disabled must also make no /events call.
+    let request_id = UUID4::new();
     core_client
         .request_instrument(RequestInstrument::new(
             InstrumentId::from("EXAMPLE-A-4331-BO.LIGHTER"),
             None,
             None,
             Some(client_id()),
-            UUID4::new(),
+            request_id,
             UnixNanos::default(),
             None,
         ))
         .expect("request_instrument");
+
+    let failure = next_request_failure(&mut rx).await;
+    assert_eq!(failure.request_id, request_id);
+    assert!(failure.reason.contains("discovery is disabled"));
+    assert!(failure.response.is_none());
     core_client.disconnect().await.expect("disconnect core");
 
     // Robinhood Chain rejects opt-in binary options and makes no /events requests when disabled.
@@ -2917,6 +3649,7 @@ fn active_bo_event_window(spec: &BoEventWindow<'_>) -> Value {
     event["order_books"][0]["settlement_cap"] = json!(1000);
     event["order_books"][0]["default_price"] = json!(500);
     event["order_books"][0]["outcome"] = json!(spec.outcome);
+
     if let Some(price) = spec.settlement_price {
         event["order_books"][0]["settlement_price"] = json!(price);
     }
@@ -4723,30 +5456,58 @@ async fn test_request_trades_clamps_limit_handles_null_and_sorts_range() {
     .await
     .expect("sorted trades response");
 
-    let DataEvent::Response(DataResponse::Trades(sorted_resp)) = sorted_event else {
+    let DataEvent::Response(mut response) = sorted_event else {
         panic!("expected TradesResponse");
     };
 
-    assert_eq!(
-        sorted_resp
-            .data
-            .iter()
-            .map(|trade| trade.trade_id.to_string())
-            .collect::<Vec<_>>(),
-        vec!["19211490282", "19211490283", "19211490284"],
-    );
-    assert_eq!(
-        sorted_resp
-            .data
-            .iter()
-            .map(|trade| trade.ts_event.as_u64())
-            .collect::<Vec<_>>(),
-        vec![
-            1_777_945_103_092_000_000,
-            1_777_945_103_093_000_000,
-            1_777_945_103_094_000_000,
-        ],
-    );
+    response.trim_to_bounds();
+
+    let DataResponse::Trades(sorted_resp) = response else {
+        panic!("expected TradesResponse");
+    };
+
+    let start_ns = UnixNanos::from_millis(1_777_945_103_092);
+    let end_ns = UnixNanos::from_millis(1_777_945_103_094);
+
+    let expected = [
+        (
+            "19211490282",
+            "2361.31",
+            "0.0005",
+            AggressorSide::Sell,
+            start_ns,
+        ),
+        (
+            "19211490283",
+            "2361.32",
+            "0.0006",
+            AggressorSide::Buy,
+            UnixNanos::from_millis(1_777_945_103_093),
+        ),
+        (
+            "19211490284",
+            "2361.33",
+            "0.0007",
+            AggressorSide::Sell,
+            end_ns,
+        ),
+    ]
+    .map(|(id, price, size, side, ts)| {
+        TradeTick::new(
+            eth_perp_id(),
+            Price::from(price),
+            Quantity::from(size),
+            side,
+            TradeId::new(id),
+            ts,
+            ts,
+        )
+    });
+
+    assert_eq!(sorted_resp.start, Some(start_ns));
+    assert_eq!(sorted_resp.end, Some(end_ns));
+    assert!(sorted_resp.ts_init > end_ns);
+    assert_eq!(&sorted_resp.data[..], &expected);
 
     let queries = state.recent_trades_queries.lock().await;
     assert_eq!(queries[1].get("market_id").map(String::as_str), Some("0"));
@@ -5065,6 +5826,8 @@ async fn test_request_binary_option_trades_pagination_trim_and_cursor_checks() {
             "expected repeated cursor reason, was: {}",
             failure.reason,
         );
+        assert!(failure.reason.contains("no trades delivered"));
+        assert!(failure.response.is_none());
     }
 
     client.disconnect().await.expect("disconnect");

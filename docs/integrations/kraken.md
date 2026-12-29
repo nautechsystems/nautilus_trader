@@ -450,7 +450,7 @@ Kraken takes a `GTD` expiry in whole seconds, so the adapter drops any fraction 
 | `post_only`      | ✓    | ✓       | Available for limit orders.                                |
 | `reduce_only`    | ✓    | ✓       | Spot requires a margin account and resolved leverage.      |
 | `quote_quantity` | ✓    | -       | Spot only. Volume in quote currency (`viqc`); REST routed. |
-| `display_qty`    | ✓    | -       | Spot only. Iceberg orders (`displayvol`).                  |
+| `display_qty`    | ✓    | -       | Spot only. Iceberg (`displayvol`) if below the quantity.   |
 
 ### Trigger types
 
@@ -519,6 +519,11 @@ the account: `invalidArgument`, `requiredArgumentMissing`, `Json Parse Error`, `
 `accountInactive`, `accountVerificationIncomplete`, `derivativesTermsNotAccepted`, or
 `investorTypeNotEligible`.
 
+An error response to a batch that lists no orders rejects every order of that request only when its
+code refuses the request itself: `authenticationError`, `nonceBelowThreshold`, `nonceDuplicate`, or
+`Json Parse Error`. Kraken applies a batch's instructions one by one, so any other code may follow
+an order it placed.
+
 These outcomes stay unconfirmed, so the adapter logs a warning and emits no event:
 
 - `placed` or `filled` in a response that reports an error.
@@ -526,7 +531,7 @@ These outcomes stay unconfirmed, so the adapter logs a warning and emits no even
 - Any other status, such as `partiallyFilled` or one Kraken does not document.
 - Any other error code, including `apiLimitExceeded`, `Server Error`, `Unavailable`, and
   `unknownError`, or none.
-- A batch answered with an error response that lists no orders, whatever its code.
+- A batch answered with an error response that lists no orders and carries any other code or none.
 - A response with an HTTP error status, including the 403 Kraken documents for an account that may
   not trade the contract.
 
@@ -680,7 +685,8 @@ that would rest. No API exposes a held-order state.
 | Order refused at release                        | `notFound`   |
 
 Neither reply establishes the order's terminal state. The adapter emits `OrderCancelRejected` for
-`notFound`; the order can still fill. Placement or amend responses, private updates, fills, and
+`notFound`; the order can still fill. The adapter also emits it for `filled`, which Kraken documents
+for an order it found completely filled. Placement or amend responses, private updates, fills, and
 reconciliation establish the order's state and cumulative fills.
 
 - **Order IDs**: A held placement has no venue order ID until release. The adapter uses its full
@@ -718,6 +724,13 @@ Untracked cancellations produce status reports, except for skipped `partial_fill
 | Cancel-only message            | No cumulative filled quantity.     |
 | No tracked identity            | No resolvable or registered order. |
 
+A cancel-only message names only the order ID. For an untracked order, the adapter takes the instrument
+and total quantity of the status report from the last order delta or `open_orders_snapshot` that listed the
+order. Kraken sends the snapshot after a subscribe, so it covers orders already resting at startup. The
+snapshot supplies nothing else: REST reconciliation reports the orders themselves. If neither listed the
+order in a form the adapter can read, the adapter logs a warning and leaves the cancellation to
+reconciliation.
+
 The adapter skips cancel-only `full_fill` and `partial_fill` removals: full fills close through the fills
 stream; partial-fill remainders need reconciliation unless a full order delta arrives. Other cancel-only
 reasons close a tracked order immediately; later fills use fill reports for reconciliation.
@@ -753,9 +766,9 @@ It covers open orders and orders filled or canceled in the last 5 seconds.
 
 The Spot execution client routes order submission, modification, cancellation,
 and batch cancellation through Kraken's authenticated WebSocket v2 trade
-channel by default. It falls back to REST when the WebSocket is inactive. Set
-`use_ws_trade=False` on `KrakenExecutionClientConfig` to route these operations
-through REST.
+channel by default. It falls back to REST when the WebSocket is inactive or
+holds no authentication token. Set `use_ws_trade=False` on
+`KrakenExecutionClientConfig` to route these operations through REST.
 
 ### Order shapes routed via REST
 
@@ -1004,6 +1017,18 @@ Spot client tracks an order, such as one it restores (see
 [Orders open across a restart](#orders-open-across-a-restart)), and skips the snapshot's entries for
 any other order, which stays with startup reconciliation as on a connection without the snapshot.
 
+Each resubscription needs a new WebSocket token. If Kraken does not issue one, the client repeats the
+request on the same connection, first after about 1 second and then at doubling delays of up to
+60 seconds, and logs a warning before each wait. Until a request succeeds, no execution updates arrive
+and order commands go over REST. The client does not repeat a request that Kraken refuses with
+`EAPI:Invalid key` or `EAPI:Invalid signature`, as
+[Kraken's error guide](https://docs.kraken.com/exchange/guides/general/errors) advises, and asks again
+after the next reconnect. Fills missed meanwhile stay eligible for REST reconciliation.
+
+A network error, an HTTP error status other than 401 or 403, or a rate-limit error from Kraken is first
+retried within the same request, up to three times about 1 to 5 seconds apart. The delays above run
+between such requests.
+
 Each frame reports alone, and a trade's fill arrives as its own report, for an order the adapter
 keeps nothing of or one the engine cannot rebuild from its `pending_new` frame or snapshot entry.
 That covers orders open before the node connected that the Spot client does not restore (see
@@ -1121,8 +1146,6 @@ Known limits of the restore:
 - With wallet position reports, a fill no trade read holds moves the position twice: once through
   the startup position correction from the balance, and again when the order's close infers it, as
   on develop.
-- A stop-limit that triggered while the stream was down, with a cancel pending, gets a trigger the
-  engine does not apply to an order pending cancel.
 - If the WebSocket reconnects while the client connects, before it subscribes to executions, the first
   snapshot dispatches every entry as a reconnect's snapshot does, which imports an open order the
   client does not track.

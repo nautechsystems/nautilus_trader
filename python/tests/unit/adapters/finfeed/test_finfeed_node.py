@@ -54,6 +54,7 @@ from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import OrderBook
 from nautilus_trader.model import RecordFlag
 from nautilus_trader.model import TraderId
+from nautilus_trader.testkit import DataTester
 from nautilus_trader.testkit import DataTesterConfig
 from nautilus_trader.testkit.functions import eventually
 from nautilus_trader.trading import Controller
@@ -283,15 +284,16 @@ def test_builtin_data_tester_shares_activity_and_stops(polling_node) -> None:
     Run the built-in tester through exact shared quote/trade delivery and shutdown.
     """
     node, observed, requests = polling_node
-    node.add_builtin_actor(
-        "DataTester",
-        DataTesterConfig(
-            actor_id=ActorId("Builtin-DataTester"),
-            client_id=FINFEED_CLIENT_ID,
-            instrument_ids=[INSTRUMENT_ID],
-            subscribe_quotes=True,
-            subscribe_trades=True,
-            stats_interval_secs=0,
+    node.add_actor(
+        DataTester(
+            DataTesterConfig(
+                actor_id=ActorId("Builtin-DataTester"),
+                client_id=FINFEED_CLIENT_ID,
+                instrument_ids=[INSTRUMENT_ID],
+                subscribe_quotes=True,
+                subscribe_trades=True,
+                stats_interval_secs=0,
+            ),
         ),
     )
     handle = node.handle()

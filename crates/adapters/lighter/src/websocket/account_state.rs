@@ -43,6 +43,8 @@
 //! during startup that would then immediately flip when the other stream
 //! lands.
 
+use std::collections::BTreeMap;
+
 use ahash::AHashMap;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
@@ -83,7 +85,7 @@ impl Default for LighterAccountStateReconciler {
 
 #[derive(Debug, Default)]
 struct ReconcilerInner {
-    assets: AHashMap<Ustr, LighterAsset>,
+    assets: BTreeMap<Ustr, LighterAsset>,
     user_stats: Option<LighterUserStats>,
     assets_seen: bool,
     user_stats_seen: bool,
@@ -150,6 +152,7 @@ impl LighterAccountStateReconciler {
         let stats = inner.user_stats.as_ref()?;
 
         let mut balances = Vec::with_capacity(inner.assets.len());
+
         for asset in inner.assets.values() {
             let mut balance = match account_balance_from_lighter_asset(asset) {
                 Ok(balance) => balance,
@@ -459,11 +462,11 @@ mod tests {
             .expect("ready")
             .expect("ok");
 
-        assert_eq!(
-            state.balances.len(),
-            2,
-            "ETH must survive the USDC-only update"
-        );
+        assert_eq!(state.balances.len(), 2);
+        assert_eq!(state.balances[0].currency.code.as_str(), "ETH");
+        assert_eq!(state.balances[0].total.as_decimal(), Decimal::new(25, 1));
+        assert_eq!(state.balances[1].currency.code.as_str(), "USDC");
+        assert_eq!(state.balances[1].total.as_decimal(), Decimal::new(52, 0));
     }
 
     #[rstest]

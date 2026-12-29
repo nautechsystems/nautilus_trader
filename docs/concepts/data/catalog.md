@@ -444,6 +444,21 @@ All of these query methods use UNIX nanosecond time bounds and accept a DataFusi
   concrete model type.
 - `query_custom_data` resolves custom decoders through the runtime registry.
 
+:::warning[Record columns added by a later version]
+[Migrate the catalog](../../how_to/migrate_parquet_catalog.md) before filtering on a record column that a later version
+added. In a directory that mixes older and later files, the older rows read as null, so a filter such as
+`is_settlement = false` skips them without an error. In a directory with only older files, the query fails.
+[Consolidating](#consolidate-catalog) a mixed directory also adds the missing columns to the rows it merges.
+:::
+
+Parquet and Feather `ExecutionMassStatus` files that predate the following columns stay readable without a filter on
+them. Each report decodes with these values:
+
+- `lookback_start=None` and `reports_complete=false`.
+- Empty `option_deliveries` and `position_settlements`.
+
+Parquet catalog migration keeps these values because it cannot recover the originals.
+
 :::warning[Time-zone database mismatch]
 With the current `Cargo.lock`, DataFusion SQL temporal functions resolve named time zones with the
 transitive `chrono-tz` 0.10.4 database (IANA 2025b). Rust core time-zone operations use Jiff 0.2.46
@@ -521,6 +536,18 @@ validation, earlier directories stay consolidated and later ones are not process
 `ensure_contiguous_files=False` to merge gaps or overlaps intentionally. The combined filename marks the
 full span as covered, including gaps. Instrument snapshots can contain gaps, so a strict catalog-wide
 call can stop at an instrument directory.
+
+A record directory can mix files written before and after a version added optional columns. Consolidation adds the
+missing columns to the older rows and stores the value that each row decodes to. For example, an older `FillReport`
+stores `is_settlement = false` instead of null, so a filter on that value finds it.
+
+- **Same columns in every file**: The combined file keeps only those columns, even if a later version added more.
+  [Migrate the catalog](../../how_to/migrate_parquet_catalog.md) before filtering on the added columns.
+- **Incompatible columns**: Consolidation stops with a `field schemas differ` error if the column names, types, or
+  counts still differ. Examples are a file that lacks a required column, or one that lacks a column before another
+  that it has.
+- **Unreadable rows**: Consolidation stops if it needs to add columns to a row that it cannot decode, such as one with
+  an unregistered currency. The source files stay unchanged.
 
 When these methods merge Parquet files directly, each directory merge accepts up to 256 MiB of
 stored source data and 512 MiB of decoded Arrow array data. Sorting and deduplication reserve

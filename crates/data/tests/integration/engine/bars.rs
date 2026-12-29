@@ -14,10 +14,16 @@
 // -------------------------------------------------------------------------------------------------
 
 use ahash::AHashSet;
+use indexmap::IndexMap;
+use jiff::Timestamp;
 use nautilus_common::timer::TimeEventCallback;
+use nautilus_data::engine::bar::BarAggregationSnapshot;
 use nautilus_model::enums::BarIntervalType;
 
 use super::*;
+
+const ORIGIN_OFFSET_ERROR: &str =
+    "`origin_offset` parameter must be a signed 64-bit integer number of nanoseconds";
 
 #[rstest]
 #[case(PriceType::Mark, BarIntervalType::LeftOpen, ("104.00000", "105.00000"))]
@@ -2118,4 +2124,408 @@ fn test_self_referencing_composite_subscription_after_stop(
     engine.start();
 
     assert_eq!(clock.borrow().timer_count(), 1);
+}
+
+#[rstest]
+fn test_snapshot_omits_non_time_bar_during_shared_history(
+    #[from(stub_msgbus)] _stub_msgbus: Rc<RefCell<MessageBus>>,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    audusd_sim: CurrencyPair,
+    client_id: ClientId,
+) {
+    clock.borrow_mut().set_time(20.into());
+    let instrument_id = audusd_sim.id;
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+
+    let mut engine = DataEngine::new(
+        Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+        Rc::clone(&cache),
+        None,
+    );
+
+    let recorder = Rc::default();
+    register_mock_client(
+        Rc::clone(&clock),
+        Rc::clone(&cache),
+        client_id,
+        instrument_id.venue,
+        None,
+        &recorder,
+        &mut engine,
+    );
+
+    let bar_type = BarType::from("AUD/USD.SIM-3-TICK-LAST-INTERNAL");
+    let request_id = UUID4::new();
+    let params = params_from_json(json!({
+        "bar_types": [bar_type.to_string()],
+        "update_subscriptions": true,
+    }));
+
+    let request = RequestTrades::new(
+        instrument_id,
+        None,
+        None,
+        None,
+        Some(client_id),
+        request_id,
+        UnixNanos::default(),
+        Some(params),
+    );
+
+    engine
+        .execute_request(RequestCommand::Trades(request))
+        .unwrap();
+
+    let trade = make_trade(instrument_id, "0.65000", 2, "history", 10);
+    let response = DataResponse::Trades(TradesResponse::new(
+        request_id,
+        client_id,
+        instrument_id,
+        vec![trade],
+        None,
+        None,
+        15.into(),
+        None,
+    ));
+    engine.response_envelope(DataResponseEnvelope::new(response, false, None));
+    let before_subscription = engine
+        .bar_aggregation_snapshots(instrument_id)
+        .collect::<Vec<_>>();
+
+    let subscription = SubscribeBars::new(
+        bar_type,
+        Some(client_id),
+        Some(instrument_id.venue),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    engine
+        .execute_subscribe(SubscribeCommand::Bars(subscription))
+        .unwrap();
+
+    let during_history = engine
+        .bar_aggregation_snapshots(instrument_id)
+        .collect::<Vec<_>>();
+
+    engine.response_envelope(DataResponseEnvelope::terminal(request_id, None));
+    let after_history = engine
+        .bar_aggregation_snapshots(instrument_id)
+        .collect::<Vec<_>>();
+
+    let forming = make_bar(bar_type, "0.65000", "0.65000", "0.65000", "0.65000", 2, 10);
+    assert_eq!(before_subscription, []);
+    assert_eq!(during_history, []);
+    assert_eq!(
+        after_history,
+        [BarAggregationSnapshot {
+            bar_type,
+            forming: Some(forming),
+            next_close: None
+        }]
+    );
+}
+
+#[rstest]
+fn test_snapshot_at_epoch_reports_first_valid_close(
+    #[from(stub_msgbus)] _stub_msgbus: Rc<RefCell<MessageBus>>,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    audusd_sim: CurrencyPair,
+) {
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+    let mut engine = DataEngine::new(clock, cache, None);
+    let bar_type = BarType::from("AUD/USD.SIM-1-SECOND-LAST-INTERNAL");
+    let instrument_id = bar_type.instrument_id();
+
+    let cmd = SubscribeBars::new(
+        bar_type,
+        None,
+        Some(instrument_id.venue),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    engine
+        .execute_subscribe(SubscribeCommand::Bars(cmd))
+        .unwrap();
+
+    let snapshots = engine
+        .bar_aggregation_snapshots(instrument_id)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        snapshots,
+        [BarAggregationSnapshot {
+            bar_type,
+            forming: None,
+            next_close: Some(1_000_000_000.into())
+        }]
+    );
+}
+
+#[rstest]
+fn test_snapshot_reads_next_calendar_close_after_gap(
+    #[from(stub_msgbus)] _stub_msgbus: Rc<RefCell<MessageBus>>,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    audusd_sim: CurrencyPair,
+) {
+    let start = UnixNanos::from("2026-01-15T00:00:00Z".parse::<Timestamp>().unwrap());
+    let late = UnixNanos::from("2026-03-15T00:00:00Z".parse::<Timestamp>().unwrap());
+    let next_close = UnixNanos::from("2026-04-01T00:00:00Z".parse::<Timestamp>().unwrap());
+    clock.borrow_mut().set_time(start);
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+    let mut engine = DataEngine::new(Rc::clone(&clock) as Rc<RefCell<dyn Clock>>, cache, None);
+    let bar_type = BarType::from("AUD/USD.SIM-1-MONTH-LAST-INTERNAL");
+    let instrument_id = bar_type.instrument_id();
+
+    let cmd = SubscribeBars::new(
+        bar_type,
+        None,
+        Some(instrument_id.venue),
+        UUID4::new(),
+        start,
+        None,
+        None,
+    );
+
+    engine
+        .execute_subscribe(SubscribeCommand::Bars(cmd))
+        .unwrap();
+
+    advance_clock_and_dispatch(&clock, late.as_u64() - start.as_u64());
+
+    let snapshots = engine
+        .bar_aggregation_snapshots(instrument_id)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        snapshots,
+        [BarAggregationSnapshot {
+            bar_type,
+            forming: None,
+            next_close: Some(next_close)
+        }]
+    );
+}
+
+#[rstest]
+#[case::utc_default(None, None, "2026-11-02T00:00:00Z")]
+#[case::config(Some("America/New_York"), None, "2026-11-02T05:00:00Z")]
+#[case::utc_override(Some("America/New_York"), Some("UTC"), "2026-11-02T00:00:00Z")]
+fn test_calendar_zone_precedence_and_reuse(
+    #[from(stub_msgbus)] _stub_msgbus: Rc<RefCell<MessageBus>>,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    audusd_sim: CurrencyPair,
+    #[case] config_zone: Option<&str>,
+    #[case] override_zone: Option<&str>,
+    #[case] expected: &str,
+) {
+    clock.borrow_mut().set_time(UnixNanos::from(
+        "2026-11-01T12:00:00Z".parse::<Timestamp>().unwrap(),
+    ));
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+    let config = DataEngineConfig::builder()
+        .maybe_time_bars_time_zone(config_zone.map(str::to_owned))
+        .time_bars_skip_first_non_full_bar(true)
+        .build();
+
+    let mut engine = DataEngine::new(
+        Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+        Rc::clone(&cache),
+        Some(config),
+    );
+
+    let bar_type = BarType::from("AUD/USD.SIM-1-DAY-LAST-INTERNAL");
+    let instrument_id = bar_type.instrument_id();
+    let client_id = client_id();
+    let recorder = Rc::default();
+    register_mock_client(
+        Rc::clone(&clock),
+        Rc::clone(&cache),
+        client_id,
+        instrument_id.venue,
+        None,
+        &recorder,
+        &mut engine,
+    );
+    let mut params = IndexMap::from([(
+        "skip_first_non_full_bar".to_owned(),
+        serde_json::json!(false),
+    )]);
+
+    if let Some(zone) = override_zone {
+        params.insert("time_zone".to_owned(), serde_json::json!(zone));
+    }
+
+    let cmd = SubscribeBars::new(
+        bar_type,
+        None,
+        Some(instrument_id.venue),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        Some(Params::new(params)),
+    );
+
+    engine
+        .execute_subscribe(SubscribeCommand::Bars(cmd.clone()))
+        .unwrap();
+    engine
+        .execute_subscribe(SubscribeCommand::Bars(cmd.clone()))
+        .unwrap();
+    let mut params = IndexMap::clone(cmd.params.as_ref().unwrap());
+    params.insert("time_zone".to_owned(), serde_json::json!("Asia/Tokyo"));
+
+    let cmd = SubscribeBars {
+        params: Some(Params::new(params)),
+        ..cmd
+    };
+
+    let e = engine
+        .execute_subscribe(SubscribeCommand::Bars(cmd))
+        .unwrap_err();
+
+    assert_eq!(
+        e.to_string(),
+        format!("Cannot reuse bar aggregator {bar_type} with a different time zone")
+    );
+    let request_id = UUID4::new();
+    let params = params_from_json(json!({
+        "bar_types": [bar_type.to_string()],
+        "update_subscriptions": false,
+        "time_zone": "Asia/Tokyo",
+    }));
+
+    let request = RequestTrades::new(
+        instrument_id,
+        None,
+        None,
+        None,
+        Some(client_id),
+        request_id,
+        UnixNanos::default(),
+        Some(params),
+    );
+
+    engine
+        .execute_request(RequestCommand::Trades(request))
+        .unwrap();
+
+    let close = UnixNanos::from(expected.parse::<Timestamp>().unwrap());
+    assert_eq!(
+        clock.borrow().next_time_ns(&format!("TIME_BAR_{bar_type}")),
+        Some(close)
+    );
+    let waiting = engine
+        .bar_aggregation_snapshots(instrument_id)
+        .collect::<Vec<_>>();
+    let now = clock.borrow().timestamp_ns().as_u64();
+    let trade = make_trade(instrument_id, "0.65000", 2, "calendar", now);
+    engine.process_data(Data::Trade(trade));
+    let forming = engine
+        .bar_aggregation_snapshots(instrument_id)
+        .collect::<Vec<_>>();
+
+    advance_clock_and_dispatch(&clock, close.as_u64() - now);
+    let bar = make_bar(
+        bar_type,
+        "0.65000",
+        "0.65000",
+        "0.65000",
+        "0.65000",
+        2,
+        close.as_u64(),
+    );
+    assert_eq!(
+        waiting,
+        [BarAggregationSnapshot {
+            bar_type,
+            forming: None,
+            next_close: Some(close)
+        }]
+    );
+    assert_eq!(
+        forming,
+        [BarAggregationSnapshot {
+            bar_type,
+            forming: Some(bar),
+            next_close: Some(close)
+        }]
+    );
+    assert_eq!(cache.borrow().bar(&bar_type).copied(), Some(bar));
+
+    engine.response_envelope(DataResponseEnvelope::terminal(request_id, None));
+}
+
+#[rstest]
+#[case::offset_string("origin_offset", json!("1m"), ORIGIN_OFFSET_ERROR)]
+#[case::offset_fractional("origin_offset", json!(1.5), ORIGIN_OFFSET_ERROR)]
+#[case::offset_out_of_range("origin_offset", json!(u64::MAX), ORIGIN_OFFSET_ERROR)]
+#[case::offset_null("origin_offset", Value::Null, ORIGIN_OFFSET_ERROR)]
+#[case::offset_boolean("origin_offset", json!(true), ORIGIN_OFFSET_ERROR)]
+#[case::zone_wrong_type("time_zone", json!(17), "`time_zone` parameter must be a string")]
+#[case::zone_unknown("time_zone", json!("Not/A_Zone"), "invalid `time_zone` parameter \"Not/A_Zone\"")]
+fn test_bar_aggregation_rejects_invalid_time_parameters(
+    #[from(stub_msgbus)] _stub_msgbus: Rc<RefCell<MessageBus>>,
+    data_engine: Rc<RefCell<DataEngine>>,
+    #[case] key: &str,
+    #[case] value: Value,
+    #[case] expected: &str,
+) {
+    let bar_type = BarType::from("AUD/USD.SIM-1-DAY-LAST-INTERNAL");
+    let instrument_id = bar_type.instrument_id();
+    let params = params_from_json(json!({
+        "bar_types": [bar_type.to_string()],
+        (key): value,
+    }));
+
+    let request = RequestTrades::new(
+        instrument_id,
+        None,
+        None,
+        None,
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        Some(params.clone()),
+    );
+
+    let subscription = SubscribeBars::new(
+        bar_type,
+        None,
+        Some(instrument_id.venue),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        Some(params),
+    );
+
+    let mut engine = data_engine.borrow_mut();
+    let request_error = engine
+        .execute_request(RequestCommand::Trades(request))
+        .unwrap_err();
+    let subscribe_error = engine
+        .execute_subscribe(SubscribeCommand::Bars(subscription))
+        .unwrap_err();
+
+    assert_eq!(request_error.to_string(), expected);
+    assert_eq!(subscribe_error.to_string(), expected);
 }

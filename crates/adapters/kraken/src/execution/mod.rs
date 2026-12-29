@@ -52,7 +52,9 @@ use crate::{
         error::{
             KrakenBatchOrderError, KrakenHttpError, KrakenModifyOrderError, KrakenSubmitOrderError,
         },
-        futures::client::{FuturesBatchSubmitItem, is_futures_submit_rejection},
+        futures::client::{
+            FuturesBatchSubmitItem, is_futures_batch_error_rejection, is_futures_submit_rejection,
+        },
         spot::models::SpotBatchOrderResponse,
     },
 };
@@ -157,6 +159,15 @@ fn command_failure_from_spot_batch_error(error: &anyhow::Error) -> CommandFailur
 }
 
 fn command_failure_from_futures_batch_error(error: &anyhow::Error) -> CommandFailure {
+    if let Some(KrakenHttpError::ApiError(codes)) = error.downcast_ref()
+        && !codes.is_empty()
+        && codes
+            .iter()
+            .all(|code| is_futures_batch_error_rejection(code))
+    {
+        return CommandFailure::venue_rejected(format_api_errors(codes));
+    }
+
     command_failure_from_batch_error(error, false)
 }
 
@@ -400,6 +411,49 @@ mod tests {
         assert_eq!(
             command_failure_from_spot_cancel_error(error),
             CommandFailure::VenueRejected("EOrder:Rate limit exceeded".to_string())
+        );
+    }
+
+    /// A futures batch is rejected only on the codes that refuse the request itself. Kraken applies
+    /// a batch's instructions one by one, so any other code may follow an order it placed.
+    #[rstest]
+    #[case::authentication(&["authenticationError"], true)]
+    #[case::nonce_below_threshold(&["nonceBelowThreshold"], true)]
+    #[case::nonce_duplicate(&["nonceDuplicate"], true)]
+    #[case::json(&["Json Parse Error"], true)]
+    #[case::two_refusals(&["authenticationError", "nonceDuplicate"], true)]
+    #[case::account_inactive(&["accountInactive"], false)]
+    #[case::account_verification(&["accountVerificationIncomplete"], false)]
+    #[case::rate_limit(&["apiLimitExceeded"], false)]
+    #[case::cancel_only(&["cancelOnly"], false)]
+    #[case::terms(&["derivativesTermsNotAccepted"], false)]
+    #[case::invalid_argument(&["invalidArgument"], false)]
+    #[case::investor_type(&["investorTypeNotEligible"], false)]
+    #[case::market_unavailable(&["marketUnavailable"], false)]
+    #[case::not_found(&["notFound"], false)]
+    #[case::argument_missing(&["requiredArgumentMissing"], false)]
+    #[case::server_error(&["Server Error"], false)]
+    #[case::unavailable(&["Unavailable"], false)]
+    #[case::unknown_error(&["unknownError"], false)]
+    #[case::undocumented(&["authenticationErrorV2"], false)]
+    #[case::refusal_beside_a_server_error(&["authenticationError", "Server Error"], false)]
+    #[case::none(&[], false)]
+    fn test_futures_batch_error_rejects_only_on_a_request_refusal(
+        #[case] codes: &[&str],
+        #[case] rejected: bool,
+    ) {
+        let codes: Vec<_> = codes.iter().map(ToString::to_string).collect();
+        let error = KrakenHttpError::ApiError(codes.clone());
+
+        let expected = if rejected {
+            CommandFailure::VenueRejected(codes.join(", "))
+        } else {
+            CommandFailure::Ambiguous(error.to_string())
+        };
+
+        assert_eq!(
+            command_failure_from_futures_batch_error(&error.into()),
+            expected
         );
     }
 

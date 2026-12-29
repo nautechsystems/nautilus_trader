@@ -487,6 +487,14 @@ impl KrakenFuturesExecutionClient {
         let ts_init = clock.get_time_ns();
 
         match msg.message {
+            KrakenFuturesWsMessage::OpenOrdersSnapshot(orders) => {
+                dispatch::futures::open_orders_snapshot(
+                    &orders,
+                    instruments,
+                    order_instrument_map,
+                    venue_order_qty,
+                );
+            }
             KrakenFuturesWsMessage::OpenOrdersDelta(delta) => {
                 dispatch::futures::open_orders_delta_with_fills_ready(
                     &delta,

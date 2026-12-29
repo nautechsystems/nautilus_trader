@@ -41,7 +41,7 @@ use nautilus_model::{
     },
 };
 use nautilus_serialization::sbe::{
-    DataAny, FromSbe, FromSbeReuse, MAX_GROUP_SIZE, SbeDecodeError, SbeEncodeError, ToSbe,
+    DataAny, FromSbe, FromSbeReuse, SbeDecodeError, SbeEncodeError, ToSbe,
 };
 use rstest::rstest;
 use rust_decimal_macros::dec;
@@ -338,47 +338,88 @@ fn test_order_book_deltas_from_sbe_reuse_preserves_allocation() {
 }
 
 #[rstest]
-#[case(
-    0,
-    0,
-    SbeDecodeError::InvalidBlockLength {
-        expected: 69,
-        actual: 0,
-    }
-)]
-#[case(
-    2,
-    MAX_GROUP_SIZE as u16 + 1,
-    SbeDecodeError::GroupSizeTooLarge {
-        count: MAX_GROUP_SIZE + 1,
-        max: MAX_GROUP_SIZE,
-    }
-)]
-fn test_order_book_deltas_rejects_invalid_group_header(
-    #[case] offset_delta: usize,
-    #[case] value: u16,
-    #[case] expected: SbeDecodeError,
-) {
+fn test_order_book_deltas_snapshot_roundtrip_at_maximum_group_size() {
+    let instrument_id = InstrumentId::from("BTCUSDT.BINANCE");
+    let clear = OrderBookDelta::clear(instrument_id, 7, 11.into(), 13.into());
+
+    let levels = (1..65_535_u64).map(|level| {
+        let side = if level % 2 == 0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+
+        let order = BookOrder::new(
+            side,
+            Price::from_decimal_dp(level.into(), 2).unwrap(),
+            Quantity::from_decimal_dp(level.into(), 3).unwrap(),
+            level,
+        );
+
+        OrderBookDelta::new(
+            instrument_id,
+            BookAction::Add,
+            order,
+            0,
+            7,
+            11.into(),
+            13.into(),
+        )
+    });
+
+    let value = OrderBookDeltas::new(
+        instrument_id,
+        std::iter::once(clear).chain(levels).collect(),
+    );
+
+    let bytes = value.to_sbe().unwrap();
+    let decoded = OrderBookDeltas::from_sbe(&bytes).unwrap();
+
+    assert_order_book_deltas_fields(&value, &decoded);
+}
+
+#[rstest]
+fn test_order_book_deltas_rejects_invalid_group_block_length() {
     let deltas = stub_deltas();
     let mut bytes = deltas.to_sbe().unwrap();
-    let group_header_offset = 8
-        + 25
-        + 2
-        + deltas.instrument_id.symbol.as_str().len()
-        + 2
-        + deltas.instrument_id.venue.as_str().len();
-    let offset = group_header_offset + offset_delta;
-    bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    let offset = deltas_group_header_offset(&deltas);
+    bytes[offset..offset + 2].copy_from_slice(&0_u16.to_le_bytes());
 
     let result = OrderBookDeltas::from_sbe(&bytes);
 
-    assert_eq!(result, Err(expected));
+    assert_eq!(
+        result,
+        Err(SbeDecodeError::InvalidBlockLength {
+            expected: 69,
+            actual: 0,
+        })
+    );
+}
+
+#[rstest]
+fn test_order_book_deltas_rejects_truncated_group_before_allocating() {
+    let deltas = stub_deltas();
+    let mut bytes = deltas.to_sbe().unwrap();
+    let offset = deltas_group_header_offset(&deltas);
+    bytes[offset + 2..offset + 4].copy_from_slice(&u16::MAX.to_le_bytes());
+    let mut scratch = Vec::new();
+
+    let result = OrderBookDeltas::from_sbe_reuse(&bytes, &mut scratch);
+
+    assert_eq!(
+        result,
+        Err(SbeDecodeError::BufferTooShort {
+            expected: offset + 4 + 69 * usize::from(u16::MAX),
+            actual: bytes.len(),
+        })
+    );
+    assert_eq!(scratch.capacity(), 0);
 }
 
 #[rstest]
 fn test_order_book_deltas_rejects_group_above_maximum() {
     let mut value = stub_deltas();
-    value.deltas = vec![stub_delta(); MAX_GROUP_SIZE as usize + 1];
+    value.deltas = vec![stub_delta(); usize::from(u16::MAX) + 1];
 
     let result = value.to_sbe();
 
@@ -386,8 +427,8 @@ fn test_order_book_deltas_rejects_group_above_maximum() {
         result,
         Err(SbeEncodeError::GroupSizeTooLarge {
             group: "OrderBookDeltas.deltas",
-            count: MAX_GROUP_SIZE as usize + 1,
-            max: MAX_GROUP_SIZE,
+            count: 65_536,
+            max: 65_535,
         })
     );
 }
@@ -406,6 +447,7 @@ fn test_order_book_depth_roundtrip() {
 #[case(0)]
 #[case(9)]
 #[case(11)]
+#[case(10_001)]
 fn test_depth_encoding_preserves_variable_depth(#[case] levels: usize) {
     let mut depth = stub_depth10();
     depth.bids.resize(levels, depth.bids[0]);
@@ -432,16 +474,15 @@ fn test_depth_rejects_mismatched_counts() {
 #[rstest]
 fn test_depth_rejects_oversized_group() {
     let mut depth = stub_depth10();
-    depth
-        .bids
-        .resize(MAX_GROUP_SIZE as usize + 1, depth.bids[0]);
-    depth.bid_counts.resize(MAX_GROUP_SIZE as usize + 1, 9);
+    let count = usize::from(u16::MAX) + 1;
+    depth.bids.resize(count, depth.bids[0]);
+    depth.bid_counts.resize(count, 9);
     assert_eq!(
         depth.to_sbe().unwrap_err(),
         SbeEncodeError::GroupSizeTooLarge {
             group: "OrderBookDepth.bids",
-            count: MAX_GROUP_SIZE as usize + 1,
-            max: MAX_GROUP_SIZE
+            count: 65_536,
+            max: 65_535
         }
     );
 }
@@ -1002,6 +1043,14 @@ fn sample_option_greeks() -> OptionGreeks {
         ts_event: 1234567892.into(),
         ts_init: 1234567893.into(),
     }
+}
+
+fn deltas_group_header_offset(deltas: &OrderBookDeltas) -> usize {
+    8 + 25
+        + 2
+        + deltas.instrument_id.symbol.as_str().len()
+        + 2
+        + deltas.instrument_id.venue.as_str().len()
 }
 
 fn assert_book_order_fields(expected: &BookOrder, actual: &BookOrder) {

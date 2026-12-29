@@ -46,6 +46,7 @@ impl DataClientAdapter {
         cmd: DefiSubscribeCommand,
         retain_on_failure: bool,
     ) {
+        let command_id = cmd.command_id();
         #[rustfmt::skip]
         let key = match &cmd {
             DefiSubscribeCommand::Blocks(command) => DefiSubscriptionKey::Blocks(command.chain),
@@ -55,38 +56,25 @@ impl DataClientAdapter {
             DefiSubscribeCommand::PoolFeeCollects(command) => DefiSubscriptionKey::PoolFeeCollects(command.instrument_id),
             DefiSubscribeCommand::PoolFlashEvents(command) => DefiSubscriptionKey::PoolFlashEvents(command.instrument_id),
         };
-        #[rustfmt::skip]
-        let active = match &key {
-            DefiSubscriptionKey::Blocks(chain) => self.subscriptions_blocks.contains(chain),
-            DefiSubscriptionKey::Pool(id) => self.subscriptions_pools.contains(id),
-            DefiSubscriptionKey::PoolSwaps(id) => self.subscriptions_pool_swaps.contains(id),
-            DefiSubscriptionKey::PoolLiquidityUpdates(id) => self.subscriptions_pool_liquidity_updates.contains(id),
-            DefiSubscriptionKey::PoolFeeCollects(id) => self.subscriptions_pool_fee_collects.contains(id),
-            DefiSubscriptionKey::PoolFlashEvents(id) => self.subscriptions_pool_flash.contains(id),
-        };
 
-        if active {
-            self.subscriptions_active_defi
-                .retain(key, cmd.command_id(), cmd);
+        if self.has_active_defi_subscription(&key) {
+            self.subscriptions_active_defi.retain(key, command_id, cmd);
             return;
         }
 
         if self.is_stopped {
             log::debug!(
-                "Skipped DeFi subscribe after stop: client_id={}, command_id={}",
+                "Skipped DeFi subscribe after stop: client_id={}, command_id={command_id}",
                 self.client_id(),
-                cmd.command_id()
             );
 
             if retain_on_failure {
-                self.subscriptions_active_defi
-                    .retain(key, cmd.command_id(), cmd);
+                self.subscriptions_active_defi.retain(key, command_id, cmd);
             }
 
             return;
         }
 
-        let command_id = cmd.command_id();
         let retained = cmd.clone();
         #[rustfmt::skip]
         let result = match cmd {
@@ -99,16 +87,14 @@ impl DataClientAdapter {
         };
 
         if let Err(e) = result {
-            let subscription = format!("{key:?}");
-
             if retain_on_failure {
                 self.subscriptions_active_defi
-                    .retain(key, retained.command_id(), retained);
+                    .retain(key, command_id, retained);
             }
 
             log_command_error(
                 &format_args!(
-                    "DefiSubscribe {} {subscription} command {command_id}",
+                    "DefiSubscribe {} {key:?} command {command_id}",
                     self.client_id()
                 ),
                 &e,
@@ -119,8 +105,9 @@ impl DataClientAdapter {
         if let Some(subscription) = self.subscriptions_active_defi.get_mut(&key) {
             subscription.command = retained.clone();
         }
+
         self.subscriptions_active_defi
-            .retain(key, retained.command_id(), retained);
+            .retain(key, command_id, retained);
     }
 
     #[inline]
@@ -163,6 +150,19 @@ impl DataClientAdapter {
             );
         } else {
             self.subscriptions_active_defi.remove(&key);
+        }
+    }
+
+    #[must_use]
+    #[rustfmt::skip]
+    fn has_active_defi_subscription(&self, key: &DefiSubscriptionKey) -> bool {
+        match key {
+            DefiSubscriptionKey::Blocks(chain) => self.subscriptions_blocks.contains(chain),
+            DefiSubscriptionKey::Pool(id) => self.subscriptions_pools.contains(id),
+            DefiSubscriptionKey::PoolSwaps(id) => self.subscriptions_pool_swaps.contains(id),
+            DefiSubscriptionKey::PoolLiquidityUpdates(id) => self.subscriptions_pool_liquidity_updates.contains(id),
+            DefiSubscriptionKey::PoolFeeCollects(id) => self.subscriptions_pool_fee_collects.contains(id),
+            DefiSubscriptionKey::PoolFlashEvents(id) => self.subscriptions_pool_flash.contains(id),
         }
     }
 
@@ -394,5 +394,239 @@ impl DataClientAdapter {
     /// Returns an error if the client fails to process the pool snapshot request.
     pub fn request_pool_snapshot(&self, req: RequestPoolSnapshot) -> anyhow::Result<()> {
         self.client.request_pool_snapshot(req)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nautilus_common::messages::{data::DataCommand, defi::DefiUnsubscribeCommand};
+    use nautilus_core::{Params, UnixNanos};
+    use nautilus_model::{
+        defi::Blockchain,
+        identifiers::{ClientId, InstrumentId},
+    };
+    use rstest::*;
+
+    use super::*;
+    use crate::defi::fixtures::{
+        DefiClientControls, DefiShape, RecordingDefiClient, test_instrument_id,
+    };
+
+    struct AdapterFixture {
+        adapter: DataClientAdapter,
+        client_id: ClientId,
+        controls: DefiClientControls,
+    }
+
+    impl AdapterFixture {
+        fn new() -> Self {
+            let client_id = ClientId::from("DEFI-UNIT");
+            let (client, controls) = RecordingDefiClient::new(client_id);
+            let adapter = DataClientAdapter::new(client_id, None, false, false, Box::new(client));
+
+            Self {
+                adapter,
+                client_id,
+                controls,
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::retain(true)]
+    #[case::discard(false)]
+    fn test_execute_defi_subscribe_with_retained_when_stopped(#[case] retain_on_failure: bool) {
+        let mut fixture = AdapterFixture::new();
+        let chain = Blockchain::Ethereum;
+        let instrument_id = test_instrument_id();
+        fixture.adapter.is_stopped = true;
+
+        fixture.adapter.execute_defi_subscribe_with_retained(
+            DefiShape::PoolSwaps.subscribe(chain, instrument_id, fixture.client_id, None),
+            retain_on_failure,
+        );
+
+        assert!(fixture.controls.commands.borrow().is_empty());
+        assert!(
+            !fixture
+                .adapter
+                .subscriptions_pool_swaps
+                .contains(&instrument_id)
+        );
+        assert_eq!(
+            fixture.adapter.has_defi_pool_demand(&instrument_id),
+            retain_on_failure
+        );
+
+        if retain_on_failure {
+            fixture
+                .adapter
+                .execute_defi_unsubscribe(&DefiShape::PoolSwaps.unsubscribe(
+                    chain,
+                    instrument_id,
+                    fixture.client_id,
+                    UnixNanos::from(2),
+                ));
+
+            assert!(!fixture.adapter.has_defi_pool_demand(&instrument_id));
+            assert!(fixture.controls.commands.borrow().is_empty());
+        }
+    }
+
+    #[rstest]
+    #[case::retain(true)]
+    #[case::discard(false)]
+    fn test_execute_defi_subscribe_with_retained_on_client_failure(
+        #[case] retain_on_failure: bool,
+    ) {
+        let mut fixture = AdapterFixture::new();
+        let chain = Blockchain::Ethereum;
+        let instrument_id = test_instrument_id();
+        fixture.controls.fail_subscribe.set(true);
+
+        fixture.adapter.execute_defi_subscribe_with_retained(
+            DefiShape::PoolSwaps.subscribe(chain, instrument_id, fixture.client_id, None),
+            retain_on_failure,
+        );
+
+        assert!(fixture.controls.commands.borrow().is_empty());
+        assert!(
+            !fixture
+                .adapter
+                .subscriptions_pool_swaps
+                .contains(&instrument_id)
+        );
+        assert_eq!(
+            fixture.adapter.has_defi_pool_demand(&instrument_id),
+            retain_on_failure
+        );
+
+        if retain_on_failure {
+            fixture
+                .adapter
+                .execute_defi_unsubscribe(&DefiShape::PoolSwaps.unsubscribe(
+                    chain,
+                    instrument_id,
+                    fixture.client_id,
+                    UnixNanos::from(2),
+                ));
+
+            assert!(!fixture.adapter.has_defi_pool_demand(&instrument_id));
+            assert!(fixture.controls.commands.borrow().is_empty());
+        }
+    }
+
+    #[rstest]
+    fn test_execute_defi_subscribe_with_retained_updates_stored_command_on_retry_success() {
+        let mut fixture = AdapterFixture::new();
+        let chain = Blockchain::Ethereum;
+        let instrument_id = test_instrument_id();
+        let failed_params = Params::new([("attempt".to_string(), serde_json::json!(1))].into());
+        let retry_params = Params::new([("attempt".to_string(), serde_json::json!(2))].into());
+
+        fixture.controls.fail_subscribe.set(true);
+        fixture.adapter.execute_defi_subscribe_with_retained(
+            DefiShape::PoolSwaps.subscribe(
+                chain,
+                instrument_id,
+                fixture.client_id,
+                Some(failed_params),
+            ),
+            true,
+        );
+        assert!(fixture.adapter.has_defi_pool_demand(&instrument_id));
+
+        fixture.controls.fail_subscribe.set(false);
+        fixture.adapter.execute_defi_subscribe_with_retained(
+            DefiShape::PoolSwaps.subscribe(
+                chain,
+                instrument_id,
+                fixture.client_id,
+                Some(retry_params.clone()),
+            ),
+            true,
+        );
+        assert!(
+            fixture
+                .adapter
+                .subscriptions_pool_swaps
+                .contains(&instrument_id)
+        );
+
+        // First release decrements from 2 retained owners to 1; second triggers final unsubscribe
+        fixture
+            .adapter
+            .execute_defi_unsubscribe(&DefiShape::PoolSwaps.unsubscribe(
+                chain,
+                instrument_id,
+                fixture.client_id,
+                UnixNanos::from(2),
+            ));
+        assert!(fixture.adapter.has_defi_pool_demand(&instrument_id));
+
+        fixture
+            .adapter
+            .execute_defi_unsubscribe(&DefiShape::PoolSwaps.unsubscribe(
+                chain,
+                instrument_id,
+                fixture.client_id,
+                UnixNanos::from(3),
+            ));
+        assert!(!fixture.adapter.has_defi_pool_demand(&instrument_id));
+
+        let recorded = fixture.controls.commands.borrow();
+
+        let Some(DataCommand::DefiUnsubscribe(DefiUnsubscribeCommand::PoolSwaps(unsub))) =
+            recorded.last()
+        else {
+            panic!("expected final PoolSwaps unsubscribe, was {recorded:?}");
+        };
+
+        assert_eq!(unsub.params.as_ref(), Some(&retry_params));
+    }
+
+    #[rstest]
+    #[case::pool(DefiShape::Pool)]
+    #[case::swaps(DefiShape::PoolSwaps)]
+    #[case::liquidity(DefiShape::PoolLiquidityUpdates)]
+    #[case::collects(DefiShape::PoolFeeCollects)]
+    #[case::flash(DefiShape::PoolFlashEvents)]
+    fn test_has_defi_pool_demand_tracks_pool_shapes_and_ignores_blocks(#[case] shape: DefiShape) {
+        let mut fixture = AdapterFixture::new();
+        let chain = Blockchain::Ethereum;
+        let instrument_id = test_instrument_id();
+        let other_instrument_id = InstrumentId::from("WBTC/USDC.UNISWAPV3");
+
+        assert!(!fixture.adapter.has_defi_pool_demand(&instrument_id));
+
+        fixture
+            .adapter
+            .execute_defi_subscribe(DefiShape::Blocks.subscribe(
+                chain,
+                instrument_id,
+                fixture.client_id,
+                None,
+            ));
+
+        assert!(!fixture.adapter.has_defi_pool_demand(&instrument_id));
+
+        fixture.adapter.execute_defi_subscribe(shape.subscribe(
+            chain,
+            instrument_id,
+            fixture.client_id,
+            None,
+        ));
+        assert!(fixture.adapter.has_defi_pool_demand(&instrument_id));
+        assert!(!fixture.adapter.has_defi_pool_demand(&other_instrument_id));
+
+        // Even if underlying client unsubscribe fails, final owner release drops owners to 0
+        fixture.controls.fail_unsubscribe.set(true);
+        fixture.adapter.execute_defi_unsubscribe(&shape.unsubscribe(
+            chain,
+            instrument_id,
+            fixture.client_id,
+            UnixNanos::from(2),
+        ));
+        assert!(!fixture.adapter.has_defi_pool_demand(&instrument_id));
     }
 }

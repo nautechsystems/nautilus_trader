@@ -18,6 +18,7 @@
 use std::{
     collections::HashMap,
     num::NonZeroU32,
+    ops::RangeInclusive,
     sync::{Arc, LazyLock, Weak},
     time::Duration,
 };
@@ -29,7 +30,8 @@ use indexmap::IndexMap;
 use jiff::{SignedDuration, Timestamp};
 use nautilus_common::cache::InstrumentLookupError;
 use nautilus_core::{
-    datetime::{NANOSECONDS_IN_MILLISECOND, SECONDS_IN_DAY},
+    DurationNanos,
+    datetime::{NANOSECONDS_IN_MILLISECOND, SECONDS_IN_DAY, datetime_to_unix_nanos},
     nanos::UnixNanos,
     time::AtomicTime,
 };
@@ -40,7 +42,7 @@ use nautilus_model::{
         OrderType, PriceType, TimeInForce,
     },
     events::{AccountState, OrderDeniedReason},
-    identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, Symbol, TradeId, VenueOrderId},
     instruments::{Instrument, any::InstrumentAny},
     orderbook::OrderBook,
     reports::{FillReport, OrderStatusReport},
@@ -48,7 +50,7 @@ use nautilus_model::{
 };
 use nautilus_network::{
     http::{
-        HttpClient, HttpRedirectPolicy, HttpResponse, Method, create_standard_nautilus_headers,
+        HttpClient, HttpRedirectPolicy, HttpResponse, Method, Url, create_standard_nautilus_headers,
     },
     ratelimiter::{RateLimiter, clock::MonotonicClock, quota::Quota},
     retry::{RetryConfig, RetryError, RetryManager},
@@ -56,20 +58,22 @@ use nautilus_network::{
 use parking_lot::{Mutex, RwLock};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
 use ustr::Ustr;
 
 use super::{
     error::{BinanceFuturesHttpError, BinanceFuturesHttpResult},
     models::{
         BatchOrderError, BatchOrderResult, BinanceBookTicker, BinanceCancelAllOrdersResponse,
-        BinanceFundingRate, BinanceFuturesAccountInfo, BinanceFuturesAggTrade,
-        BinanceFuturesAlgoOrder, BinanceFuturesAlgoOrderCancelResponse,
+        BinanceFundingRate, BinanceFundingRateRow, BinanceFuturesAccountInfo,
+        BinanceFuturesAggTrade, BinanceFuturesAlgoOrder, BinanceFuturesAlgoOrderCancelResponse,
         BinanceFuturesCoinExchangeInfo, BinanceFuturesCoinSymbol, BinanceFuturesCommissionRate,
         BinanceFuturesKline, BinanceFuturesMarkPrice, BinanceFuturesOrder,
         BinanceFuturesTicker24hr, BinanceFuturesTrade, BinanceFuturesUsdExchangeInfo,
         BinanceFuturesUsdSymbol, BinanceHedgeModeResponse, BinanceLeverageResponse,
-        BinanceOpenInterest, BinanceOpenInterestHistRecord, BinanceOrderBook, BinancePositionRisk,
-        BinancePriceTicker, BinanceServerTime, BinanceUserTrade, ListenKeyResponse,
+        BinanceOpenInterest, BinanceOpenInterestHistRecord, BinanceOpenInterestHistRow,
+        BinanceOrderBook, BinancePositionRisk, BinancePriceTicker, BinanceServerTime,
+        BinanceUserTrade, ListenKeyResponse,
     },
     query::{
         BatchCancelItem, BatchModifyItem, BatchOrderItem, BinanceAggTradesParams,
@@ -87,12 +91,12 @@ use super::{
 use crate::{
     book::pacing::{SnapshotAdmission, SnapshotPermit},
     common::{
-        bar::BinanceBar,
+        bar::{BinanceBar, BinanceBarBatch},
         consts::{
             BINANCE_API_KEY_HEADER, BINANCE_DAPI_PATH, BINANCE_DAPI_RATE_LIMITS, BINANCE_FAPI_PATH,
             BINANCE_FAPI_RATE_LIMITS, BINANCE_INVALID_LISTEN_KEY_CODE,
             BINANCE_NAUTILUS_FUTURES_BROKER_ID, BINANCE_NO_SUCH_ORDER_CODE,
-            BINANCE_RETRY_AFTER_HEADER, BinanceRateLimitQuota,
+            BINANCE_RETRY_AFTER_HEADER, BINANCE_TRADE_LIMIT_MAX, BinanceRateLimitQuota,
         },
         credential::SigningCredential,
         encoder::{encode_broker_id, legacy_client_order_id},
@@ -102,11 +106,12 @@ use crate::{
             BinanceSide, BinanceTimeInForce, BinanceWorkingType,
         },
         http::{
-            BinanceHttpBackoff, BinanceHttpEndpointScope as BinanceFuturesEndpointScope,
-            BinanceHttpRateLimitKeys, sha256,
+            BinanceFundingQuota, BinanceHttpBackoff,
+            BinanceHttpEndpointScope as BinanceFuturesEndpointScope, BinanceHttpRateLimitKeys,
+            sha256,
         },
         http_weights::request_weight_futures,
-        instruments::BinanceInstrumentSelector,
+        instruments::{BinanceInstrumentSelector, find_instrument_symbol},
         models::BinanceErrorResponse,
         parse::{
             parse_coinm_instrument_with_fees, parse_millis, parse_required_price_at_precision,
@@ -114,7 +119,7 @@ use crate::{
             should_warn_on_instrument_parse_error,
         },
         status::{SymbolTradingStatus, futures_symbol_status},
-        symbol::{format_binance_symbol, format_instrument_id},
+        symbol::{format_binance_symbol, format_instrument_id, is_delivery_symbol},
         urls::get_http_base_url,
     },
     config::BinanceInstrumentProviderConfig,
@@ -122,10 +127,10 @@ use crate::{
 };
 
 const ORDER_HISTORY_PAGE_LIMIT: u32 = 1_000;
+const COIN_M_ORDER_HISTORY_PAGE_LIMIT: u32 = 100;
 
 const BINANCE_GLOBAL_RATE_KEY: &str = "binance:global";
 const BINANCE_ORDERS_RATE_KEY: &str = "binance:orders";
-const BINANCE_FUNDING_RATE_KEY: &str = "binance:funding";
 const BINANCE_OPEN_INTEREST_RATE_KEY: &str = "binance:open-interest";
 
 type BinanceFuturesLimiter = RateLimiter<Ustr, MonotonicClock>;
@@ -323,12 +328,6 @@ impl BinanceRawFuturesHttpClient {
             None,
             vec![
                 (Ustr::from(BINANCE_GLOBAL_RATE_KEY), quota),
-                (
-                    Ustr::from(BINANCE_FUNDING_RATE_KEY),
-                    Quota::with_period(Duration::from_millis(600))
-                        .expect("non-zero interval")
-                        .allow_burst(NonZeroU32::new(500).expect("non-zero burst")),
-                ),
                 (
                     Ustr::from(BINANCE_OPEN_INTEREST_RATE_KEY),
                     Quota::with_period(Duration::from_millis(300))
@@ -812,19 +811,43 @@ impl BinanceRawFuturesHttpClient {
         );
 
         if self.api_path == BINANCE_FAPI_PATH {
-            let path = path.trim_start_matches('/');
-            match path.strip_prefix("fapi/v1/").unwrap_or(path) {
-                "fundingRate" | "fundingInfo" => {
-                    keys.pacing.push(Ustr::from(BINANCE_FUNDING_RATE_KEY));
-                }
-                "futures/data/openInterestHist" => {
-                    keys.pacing.push(Ustr::from(BINANCE_OPEN_INTEREST_RATE_KEY));
-                }
-                _ => {}
+            let endpoint = path.trim_start_matches('/');
+            let endpoint = endpoint.strip_prefix("fapi/v1/").unwrap_or(endpoint);
+            if endpoint == "futures/data/openInterestHist" {
+                keys.pacing.push(Ustr::from(BINANCE_OPEN_INTEREST_RATE_KEY));
             }
         }
 
+        if *method == Method::GET {
+            keys.funding = self.funding_quota(path, query);
+        }
+
         keys
+    }
+
+    fn funding_quota(&self, path: &str, query: &str) -> Option<BinanceFundingQuota> {
+        let url = Url::parse(&self.build_url(path, query)).ok()?;
+        let (prefix, route) = url.path().rsplit_once('/')?;
+        if !prefix.trim_end_matches('/').ends_with(BINANCE_FAPI_PATH) {
+            return None;
+        }
+
+        match route {
+            "fundingRate" => {
+                let limit = url
+                    .query_pairs()
+                    .find(|(name, _)| name == "limit")
+                    .and_then(|(_, value)| value.parse::<u32>().ok());
+
+                Some(if limit.is_some_and(|limit| limit > 200) {
+                    BinanceFundingQuota::LargeHistory
+                } else {
+                    BinanceFundingQuota::Shared
+                })
+            }
+            "fundingInfo" => Some(BinanceFundingQuota::Shared),
+            _ => None,
+        }
     }
 
     fn parse_error_response<T>(&self, response: &HttpResponse) -> BinanceFuturesHttpResult<T> {
@@ -1031,6 +1054,13 @@ impl BinanceRawFuturesHttpClient {
         &self,
         params: &BinanceFundingRateParams,
     ) -> BinanceFuturesHttpResult<Vec<BinanceFundingRate>> {
+        self.funding_rate_rows(params).await
+    }
+
+    async fn funding_rate_rows<T: DeserializeOwned>(
+        &self,
+        params: &BinanceFundingRateParams,
+    ) -> BinanceFuturesHttpResult<Vec<T>> {
         self.get("fundingRate", Some(params), false, false).await
     }
 
@@ -1055,6 +1085,13 @@ impl BinanceRawFuturesHttpClient {
         &self,
         params: &BinanceOpenInterestHistParams,
     ) -> BinanceFuturesHttpResult<Vec<BinanceOpenInterestHistRecord>> {
+        self.open_interest_hist_rows(params).await
+    }
+
+    async fn open_interest_hist_rows<T: DeserializeOwned>(
+        &self,
+        params: &BinanceOpenInterestHistParams,
+    ) -> BinanceFuturesHttpResult<Vec<T>> {
         self.get("/futures/data/openInterestHist", Some(params), false, false)
             .await
     }
@@ -1080,10 +1117,13 @@ impl BinanceRawFuturesHttpClient {
         &self,
         params: &BinanceAggTradesParams,
     ) -> BinanceFuturesHttpResult<Vec<BinanceFuturesAggTrade>> {
-        if params.limit.is_some_and(|limit| limit > 1000) {
-            return Err(BinanceFuturesHttpError::ValidationError(
-                "aggregate trade limit must not exceed 1000".to_string(),
-            ));
+        if params
+            .limit
+            .is_some_and(|limit| limit > BINANCE_TRADE_LIMIT_MAX)
+        {
+            return Err(BinanceFuturesHttpError::ValidationError(format!(
+                "aggregate trade limit must not exceed {BINANCE_TRADE_LIMIT_MAX}"
+            )));
         }
 
         if let (Some(start), Some(end)) = (params.start_time, params.end_time) {
@@ -2076,6 +2116,15 @@ impl BinanceFuturesHttpClient {
         }
     }
 
+    pub(crate) fn cache_requested_instrument(
+        &self,
+        raw: BinanceFuturesInstrument,
+        instrument: &InstrumentAny,
+    ) {
+        self.instruments.insert(raw.symbol(), raw);
+        self.cache_reconciliation_instrument(instrument.clone());
+    }
+
     pub(crate) fn instrument_ids_reconciliation(&self) -> Vec<InstrumentId> {
         self.instruments_reconciliation
             .read()
@@ -2335,6 +2384,80 @@ impl BinanceFuturesHttpClient {
         self.load_instruments(config, None, Some((publish_lock, cancel)), apply_cache)
             .await
             .map(|(instruments, _)| instruments)
+    }
+
+    pub(crate) async fn fetch_instrument(
+        &self,
+        config: &BinanceInstrumentProviderConfig,
+        instrument_id: InstrumentId,
+    ) -> anyhow::Result<(InstrumentAny, BinanceFuturesInstrument)> {
+        let selector = BinanceInstrumentSelector::new(config, self.product_type)?;
+        let ts_init = self.clock.get_time_ns();
+        let raw_symbol = Symbol::new_checked(format_binance_symbol(&instrument_id))
+            .with_context(|| format!("invalid Binance Futures instrument ID {instrument_id}"))?;
+        anyhow::ensure!(
+            format_instrument_id(&raw_symbol.inner(), self.product_type) == instrument_id,
+            "Invalid Binance Futures instrument ID {instrument_id} for {:?}",
+            self.product_type
+        );
+
+        let (instrument, raw) = match self.product_type {
+            BinanceProductType::UsdM => {
+                let info: BinanceFuturesUsdExchangeInfo = self
+                    .inner
+                    .get("exchangeInfo", None::<&()>, false, false)
+                    .await?;
+                let symbol = find_instrument_symbol(
+                    info.symbols,
+                    instrument_id,
+                    raw_symbol.as_str(),
+                    |s| s.symbol.as_str(),
+                )?;
+                selector.validate_venue_filters(
+                    instrument_id,
+                    &symbol.symbol,
+                    &symbol.base_asset,
+                    &symbol.quote_asset,
+                    Some(&symbol.contract_type),
+                )?;
+                let instrument = parse_usdm_instrument_with_fees(&symbol, ts_init, ts_init)?;
+                (instrument, BinanceFuturesInstrument::UsdM(symbol))
+            }
+            BinanceProductType::CoinM => {
+                let info: BinanceFuturesCoinExchangeInfo = self
+                    .inner
+                    .get("exchangeInfo", None::<&()>, false, false)
+                    .await?;
+                let symbol = find_instrument_symbol(
+                    info.symbols,
+                    instrument_id,
+                    raw_symbol.as_str(),
+                    |s| s.symbol.as_str(),
+                )?;
+                selector.validate_venue_filters(
+                    instrument_id,
+                    &symbol.symbol,
+                    &symbol.base_asset,
+                    &symbol.quote_asset,
+                    Some(&symbol.contract_type),
+                )?;
+                let instrument = parse_coinm_instrument_with_fees(&symbol, ts_init, ts_init)?;
+                (instrument, BinanceFuturesInstrument::CoinM(symbol))
+            }
+            _ => anyhow::bail!("Invalid product type for futures"),
+        };
+
+        raw.precisions()?;
+        anyhow::ensure!(
+            instrument.id() == instrument_id,
+            "Binance Futures definition for {raw_symbol} does not match requested ID {instrument_id}"
+        );
+        anyhow::ensure!(
+            is_delivery_symbol(raw_symbol.as_str())
+                == matches!(instrument, InstrumentAny::CryptoFuture(_)),
+            "Binance Futures contract type does not match requested ID {instrument_id}"
+        );
+        Ok((instrument, raw))
     }
 
     async fn load_instruments(
@@ -2621,6 +2744,13 @@ impl BinanceFuturesHttpClient {
         self.inner.open_interest_hist(params).await
     }
 
+    pub(crate) async fn open_interest_hist_rows(
+        &self,
+        params: &BinanceOpenInterestHistParams,
+    ) -> BinanceFuturesHttpResult<Vec<BinanceOpenInterestHistRow>> {
+        self.inner.open_interest_hist_rows(params).await
+    }
+
     /// Queries a single order by order ID or client order ID.
     ///
     /// # Errors
@@ -2662,139 +2792,109 @@ impl BinanceFuturesHttpClient {
         instrument_id: InstrumentId,
         start: UnixNanos,
         end: UnixNanos,
-    ) -> anyhow::Result<(
-        IndexMap<i64, BinanceFuturesOrder>,
-        IndexMap<i64, BinanceFuturesAlgoOrder>,
-    )> {
+    ) -> BinanceFuturesOrderHistory {
         const MAX_INTERVAL_MS: i64 = 7 * SECONDS_IN_DAY as i64 * 1_000;
 
         let symbol = format_binance_symbol(&instrument_id);
         let end_ms = end.as_i64() / NANOSECONDS_IN_MILLISECOND as i64;
         let mut window_start = start.as_i64() / NANOSECONDS_IN_MILLISECOND as i64;
-        let mut orders = IndexMap::new();
-        let mut algo_orders = IndexMap::new();
+
+        let mut history = BinanceFuturesOrderHistory {
+            orders: IndexMap::new(),
+            algo_orders: IndexMap::new(),
+            complete: true,
+        };
 
         while window_start <= end_ms {
             let window_end = window_start.saturating_add(MAX_INTERVAL_MS - 1).min(end_ms);
-            let page = self
-                .query_order_history_window(&symbol, window_start, window_end)
-                .await?;
-            orders.extend(page.into_iter().map(|order| (order.order_id, order)));
+            let window = window_start..=window_end;
+            let result = self
+                .query_order_history_window(&symbol, &window, end_ms, &mut history.orders)
+                .await;
+            history.complete &= order_history_complete(result, instrument_id, "regular");
 
             if self.product_type == BinanceProductType::UsdM {
-                let page = self
-                    .query_algo_history_window(&symbol, window_start, window_end)
-                    .await?;
-                algo_orders.extend(page.into_iter().map(|order| (order.algo_id, order)));
+                let result = self
+                    .query_algo_history_window(&symbol, &window, end_ms, &mut history.algo_orders)
+                    .await;
+                history.complete &= order_history_complete(result, instrument_id, "algo");
             }
 
             window_start = window_end + 1;
         }
 
-        Ok((orders, algo_orders))
+        history
     }
 
     async fn query_order_history_window(
         &self,
         symbol: &str,
-        start: i64,
-        end: i64,
-    ) -> anyhow::Result<Vec<BinanceFuturesOrder>> {
-        let mut orders = Vec::new();
-        let mut order_id = None;
+        window: &RangeInclusive<i64>,
+        cutoff: i64,
+        orders: &mut IndexMap<i64, BinanceFuturesOrder>,
+    ) -> anyhow::Result<bool> {
+        let limit = if self.product_type == BinanceProductType::CoinM {
+            COIN_M_ORDER_HISTORY_PAGE_LIMIT
+        } else {
+            ORDER_HISTORY_PAGE_LIMIT
+        };
 
-        loop {
-            let params = BinanceAllOrdersParams {
-                symbol: symbol.to_string(),
-                order_id,
-                start_time: order_id.is_none().then_some(start),
-                end_time: order_id.is_none().then_some(end),
-                limit: Some(ORDER_HISTORY_PAGE_LIMIT),
-                recv_window: None,
-            };
+        collect_order_history_window(
+            orders,
+            symbol,
+            *window.end(),
+            cutoff,
+            limit,
+            ("orderId", "time"),
+            async |order_id| {
+                let params = BinanceAllOrdersParams {
+                    symbol: symbol.to_string(),
+                    order_id,
+                    start_time: order_id.is_none().then_some(*window.start()),
+                    end_time: order_id.is_none().then_some(*window.end()),
+                    limit: Some(limit),
+                    recv_window: None,
+                };
 
-            let page = self.query_all_orders(&params).await?;
-            let page_len = page.len();
-
-            let Some(last_id) = page.iter().map(|order| order.order_id).max() else {
-                break;
-            };
-
-            let past_end = page
-                .iter()
-                .any(|order| order.time.is_some_and(|time| time > end));
-            orders.extend(
-                page.into_iter()
-                    .filter(|order| order.time.is_none_or(|time| time <= end)),
-            );
-
-            if page_len < ORDER_HISTORY_PAGE_LIMIT as usize || past_end {
-                break;
-            }
-
-            let next_id = last_id
-                .checked_add(1)
-                .context("Binance Futures order ID overflow during pagination")?;
-            anyhow::ensure!(
-                next_id > order_id.unwrap_or_default(),
-                "Binance Futures order history pagination made no progress"
-            );
-            order_id = Some(next_id);
-        }
-
-        Ok(orders)
+                self.inner
+                    .get("allOrders", Some(&params), true, false)
+                    .await
+            },
+        )
+        .await
     }
 
     async fn query_algo_history_window(
         &self,
         symbol: &str,
-        start: i64,
-        end: i64,
-    ) -> anyhow::Result<Vec<BinanceFuturesAlgoOrder>> {
-        let mut orders = Vec::new();
-        let mut algo_id = None;
+        window: &RangeInclusive<i64>,
+        cutoff: i64,
+        orders: &mut IndexMap<i64, BinanceFuturesAlgoOrder>,
+    ) -> anyhow::Result<bool> {
+        collect_order_history_window(
+            orders,
+            symbol,
+            *window.end(),
+            cutoff,
+            ORDER_HISTORY_PAGE_LIMIT,
+            ("algoId", "createTime"),
+            async |algo_id| {
+                let params = BinanceAllAlgoOrdersParams {
+                    symbol: symbol.to_string(),
+                    algo_id,
+                    start_time: algo_id.is_none().then_some(*window.start()),
+                    end_time: algo_id.is_none().then_some(*window.end()),
+                    page: None,
+                    limit: Some(ORDER_HISTORY_PAGE_LIMIT),
+                    recv_window: None,
+                };
 
-        loop {
-            let params = BinanceAllAlgoOrdersParams {
-                symbol: symbol.to_string(),
-                algo_id,
-                start_time: algo_id.is_none().then_some(start),
-                end_time: algo_id.is_none().then_some(end),
-                page: None,
-                limit: Some(ORDER_HISTORY_PAGE_LIMIT),
-                recv_window: None,
-            };
-
-            let page = self.inner.query_all_algo_orders(&params).await?;
-            let page_len = page.len();
-
-            let Some(last_id) = page.iter().map(|order| order.algo_id).max() else {
-                break;
-            };
-
-            let past_end = page
-                .iter()
-                .any(|order| order.create_time.is_some_and(|time| time > end));
-            orders.extend(
-                page.into_iter()
-                    .filter(|order| order.create_time.is_none_or(|time| time <= end)),
-            );
-
-            if page_len < ORDER_HISTORY_PAGE_LIMIT as usize || past_end {
-                break;
-            }
-
-            let next_id = last_id
-                .checked_add(1)
-                .context("Binance Futures algo ID overflow during pagination")?;
-            anyhow::ensure!(
-                next_id > algo_id.unwrap_or_default(),
-                "Binance Futures algo history pagination made no progress"
-            );
-            algo_id = Some(next_id);
-        }
-
-        Ok(orders)
+                self.inner
+                    .get("allAlgoOrders", Some(&params), true, false)
+                    .await
+            },
+        )
+        .await
     }
 
     /// Fetches account information including balances and positions.
@@ -2828,6 +2928,15 @@ impl BinanceFuturesHttpClient {
         params: &BinanceUserTradesParams,
     ) -> BinanceFuturesHttpResult<Vec<BinanceUserTrade>> {
         self.inner.query_user_trades(params).await
+    }
+
+    pub(crate) async fn query_user_trade_history(
+        &self,
+        params: &BinanceUserTradesParams,
+    ) -> BinanceFuturesHttpResult<Vec<Value>> {
+        self.inner
+            .get("userTrades", Some(params), true, false)
+            .await
     }
 
     /// Submits a new order.
@@ -3722,21 +3831,12 @@ impl BinanceFuturesHttpClient {
         let params = BinanceTradesParams { symbol, limit };
 
         let trades = self.inner.trades(&params).await?;
-        let ts_init = UnixNanos::default();
-
-        let mut result = Vec::with_capacity(trades.len());
-        for trade in trades {
-            let tick = parse_futures_trade_tick(
-                &trade,
-                instrument_id,
-                price_precision,
-                size_precision,
-                ts_init,
-            )?;
-            result.push(tick);
-        }
-
-        Ok(result)
+        trades
+            .iter()
+            .map(|trade| {
+                parse_futures_trade_tick(trade, instrument_id, price_precision, size_precision)
+            })
+            .collect()
     }
 
     /// Requests bounded aggregate public trades for an instrument.
@@ -3770,14 +3870,7 @@ impl BinanceFuturesHttpClient {
         trades
             .iter()
             .map(|trade| {
-                let ts_init = parse_millis(trade.time, "Futures aggregate trade time")?;
-                parse_futures_agg_trade_tick(
-                    trade,
-                    instrument_id,
-                    price_precision,
-                    size_precision,
-                    ts_init,
-                )
+                parse_futures_agg_trade_tick(trade, instrument_id, price_precision, size_precision)
             })
             .collect()
     }
@@ -3795,6 +3888,23 @@ impl BinanceFuturesHttpClient {
         end: Option<Timestamp>,
         limit: Option<u32>,
     ) -> anyhow::Result<Vec<BinanceBar>> {
+        self.request_bar_batch(bar_type, start, end, limit)
+            .await?
+            .project(
+                datetime_to_unix_nanos(start),
+                datetime_to_unix_nanos(end),
+                |bar, _| bar,
+            )
+            .into_result()
+    }
+
+    pub(crate) async fn request_bar_batch(
+        &self,
+        bar_type: BarType,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        limit: Option<u32>,
+    ) -> anyhow::Result<BinanceBarBatch<BinanceBar>> {
         anyhow::ensure!(
             bar_type.aggregation_source() == AggregationSource::External,
             "Only EXTERNAL aggregation is supported"
@@ -3835,23 +3945,29 @@ impl BinanceFuturesHttpClient {
         let klines = self.inner.klines(&params).await?;
         let now = self.clock.get_time_ns();
 
-        let mut result = Vec::with_capacity(klines.len());
-        for kline in klines {
-            let ts_init = parse_millis(kline.close_time, "Futures kline close time")?;
-            let bar = parse_futures_kline_binance_bar(
-                &kline,
-                bar_type,
-                price_precision,
-                size_precision,
-                ts_init,
-            )?;
+        let mut bars = Vec::with_capacity(klines.len());
 
-            if bar.ts_event < now {
-                result.push(bar);
-            }
-        }
+        let error = klines
+            .into_iter()
+            .try_for_each(|kline| {
+                let ts_event = parse_millis(kline.close_time, "Futures kline close time")?;
+                let mut bar = parse_futures_kline_binance_bar(
+                    &kline,
+                    bar_type,
+                    price_precision,
+                    size_precision,
+                    ts_event,
+                )?;
 
-        Ok(result)
+                if bar.set_close_boundary(DurationNanos::from_millis(1), now) {
+                    bars.push(bar);
+                }
+
+                Ok(())
+            })
+            .err();
+
+        Ok(BinanceBarBatch { bars, error })
     }
 
     /// Requests core bars for an instrument.
@@ -3866,12 +3982,14 @@ impl BinanceFuturesHttpClient {
         end: Option<Timestamp>,
         limit: Option<u32>,
     ) -> anyhow::Result<Vec<Bar>> {
-        Ok(self
-            .request_binance_bars(bar_type, start, end, limit)
+        self.request_bar_batch(bar_type, start, end, limit)
             .await?
-            .into_iter()
-            .map(|bar| bar.bar())
-            .collect())
+            .project(
+                datetime_to_unix_nanos(start),
+                datetime_to_unix_nanos(end),
+                |_, bar| bar,
+            )
+            .into_result()
     }
 
     /// Requests an explicit L2 order-book snapshot.
@@ -3994,20 +4112,64 @@ impl BinanceFuturesHttpClient {
         end: Option<Timestamp>,
         limit: Option<u32>,
     ) -> anyhow::Result<Vec<FundingRateUpdate>> {
-        let params = BinanceFundingRateParams {
-            symbol: Some(format_binance_symbol(&instrument_id)),
-            start_time: start.map(|dt| dt.as_millisecond()),
-            end_time: end.map(|dt| dt.as_millisecond()),
-            limit,
-        };
+        let params = funding_rate_params(instrument_id, start, end, limit);
+        let rows = self.inner.funding_rate(&params).await?;
+        let mut rates = Vec::with_capacity(rows.len());
 
-        let rates = self.inner.funding_rate(&params).await?;
-        let mut result = Vec::with_capacity(rates.len());
-        for rate in rates {
-            result.push(parse_futures_funding_rate_update(&rate, instrument_id)?);
+        for row in rows {
+            let rate = parse_futures_funding_rate_update(&row, instrument_id)?;
+            rates.push(rate);
         }
 
-        Ok(result)
+        Ok(rates)
+    }
+
+    pub(crate) async fn request_funding_rate_batch(
+        &self,
+        instrument_id: InstrumentId,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        limit: Option<u32>,
+    ) -> anyhow::Result<(Vec<FundingRateUpdate>, Option<anyhow::Error>)> {
+        let params = funding_rate_params(instrument_id, start, end, limit);
+        let rows = self
+            .inner
+            .funding_rate_rows::<BinanceFundingRateRow>(&params)
+            .await?;
+        let mut rates = Vec::with_capacity(rows.len());
+        let mut error = None;
+
+        for row in rows {
+            let rate = row
+                .0
+                .context("failed to decode Binance Futures funding rate row")
+                .and_then(|row| parse_futures_funding_rate_update(&row, instrument_id));
+
+            match rate {
+                Ok(rate) => rates.push(rate),
+                Err(e) => {
+                    error.get_or_insert(e);
+                }
+            }
+        }
+
+        Ok((rates, error))
+    }
+}
+
+fn funding_rate_params(
+    instrument_id: InstrumentId,
+    start: Option<Timestamp>,
+    end: Option<Timestamp>,
+    limit: Option<u32>,
+) -> BinanceFundingRateParams {
+    let symbol = format_binance_symbol(&instrument_id);
+
+    BinanceFundingRateParams {
+        symbol: Some(symbol),
+        start_time: start.map(|dt| dt.as_millisecond()),
+        end_time: end.map(|dt| dt.as_millisecond()),
+        limit,
     }
 }
 
@@ -4059,7 +4221,6 @@ fn parse_futures_trade_tick(
     instrument_id: InstrumentId,
     price_precision: u8,
     size_precision: u8,
-    ts_init: UnixNanos,
 ) -> anyhow::Result<TradeTick> {
     let price = parse_required_price_at_precision(&trade.price, price_precision, "trade.price")
         .map_err(|e| anyhow::anyhow!("invalid Futures trade id {}: {e}", trade.id))?;
@@ -4073,15 +4234,16 @@ fn parse_futures_trade_tick(
         AggressorSide::Buy
     };
 
-    Ok(TradeTick::new(
+    TradeTick::new_checked(
         instrument_id,
         price,
         size,
         aggressor_side,
         TradeId::new(trade.id.to_string()),
         ts_event,
-        ts_init,
-    ))
+        ts_event,
+    )
+    .with_context(|| format!("invalid Futures trade id {}", trade.id))
 }
 
 fn parse_futures_agg_trade_tick(
@@ -4089,7 +4251,6 @@ fn parse_futures_agg_trade_tick(
     instrument_id: InstrumentId,
     price_precision: u8,
     size_precision: u8,
-    ts_init: UnixNanos,
 ) -> anyhow::Result<TradeTick> {
     let trade = BinanceFuturesTrade {
         id: trade.id,
@@ -4099,13 +4260,8 @@ fn parse_futures_agg_trade_tick(
         time: trade.time,
         is_buyer_maker: trade.is_buyer_maker,
     };
-    parse_futures_trade_tick(
-        &trade,
-        instrument_id,
-        price_precision,
-        size_precision,
-        ts_init,
-    )
+
+    parse_futures_trade_tick(&trade, instrument_id, price_precision, size_precision)
 }
 
 fn parse_futures_kline_binance_bar(
@@ -4113,7 +4269,7 @@ fn parse_futures_kline_binance_bar(
     bar_type: BarType,
     price_precision: u8,
     size_precision: u8,
-    ts_init: UnixNanos,
+    ts_event: UnixNanos,
 ) -> anyhow::Result<BinanceBar> {
     let open = parse_required_price_at_precision(&kline.open, price_precision, "kline.open")
         .map_err(|e| anyhow::anyhow!("invalid Futures kline {}: {e}", kline.open_time))?;
@@ -4126,7 +4282,6 @@ fn parse_futures_kline_binance_bar(
     let volume =
         parse_required_quantity_at_precision(&kline.volume, size_precision, "kline.volume")
             .map_err(|e| anyhow::anyhow!("invalid Futures kline {}: {e}", kline.open_time))?;
-    let ts_event = parse_millis(kline.close_time, "Futures kline close time")?;
 
     let quote_volume = kline.quote_volume.parse::<Decimal>().map_err(|e| {
         anyhow::anyhow!(
@@ -4171,7 +4326,7 @@ fn parse_futures_kline_binance_bar(
         taker_buy_base_volume,
         taker_buy_quote_volume,
         ts_event,
-        ts_init,
+        UnixNanos::default(),
     ))
 }
 
@@ -4295,6 +4450,121 @@ pub(crate) fn order_type_to_binance_futures(
         .ok_or(OrderDeniedReason::UnsupportedOrderType { order_type })
 }
 
+pub(crate) struct BinanceFuturesOrderHistory {
+    pub(crate) orders: IndexMap<i64, BinanceFuturesOrder>,
+    pub(crate) algo_orders: IndexMap<i64, BinanceFuturesAlgoOrder>,
+    pub(crate) complete: bool,
+}
+
+fn order_history_complete(
+    result: anyhow::Result<bool>,
+    instrument_id: InstrumentId,
+    order_kind: &str,
+) -> bool {
+    match result {
+        Ok(complete) => complete,
+        Err(e) => {
+            log::warn!(
+                "Failed to recover Binance Futures {order_kind} order history for {instrument_id}: {e}"
+            );
+            false
+        }
+    }
+}
+
+async fn collect_order_history_window<T: DeserializeOwned>(
+    orders: &mut IndexMap<i64, T>,
+    symbol: &str,
+    end: i64,
+    cutoff: i64,
+    limit: u32,
+    fields: (&str, &str),
+    query: impl AsyncFn(Option<i64>) -> BinanceFuturesHttpResult<Vec<Value>>,
+) -> anyhow::Result<bool> {
+    let (id_field, time_field) = fields;
+    let mut cursor = None;
+    let mut complete = true;
+
+    loop {
+        let page = query(cursor).await?;
+        let page_len = page.len();
+        let mut last_id = None;
+        let mut past_end = false;
+
+        for row in page {
+            if row["symbol"].as_str() != Some(symbol) {
+                log::warn!(
+                    "Binance Futures order history returned a missing or unexpected symbol for {symbol}"
+                );
+                complete = false;
+                continue;
+            }
+
+            let Some(order_id) = row[id_field].as_i64().filter(|id| *id >= 0) else {
+                log::warn!(
+                    "Binance Futures historical order for {symbol} has an invalid {id_field}"
+                );
+                complete = false;
+                continue;
+            };
+
+            let timestamp = |field: &str| {
+                row[field]
+                    .as_i64()
+                    .filter(|time| UnixNanos::from_millis_checked(*time).is_some())
+            };
+
+            let time = timestamp(time_field);
+            if time.is_none() && !row[time_field].is_null() {
+                log::warn!(
+                    "Binance Futures historical order {order_id} for {symbol} has an invalid {time_field}"
+                );
+                complete = false;
+                continue;
+            }
+
+            if time.is_some_and(|time| time > end) {
+                past_end = true;
+                continue;
+            }
+
+            last_id = last_id.max(Some(order_id));
+
+            let updated_after_cutoff = ["updateTime", "triggerTime"]
+                .into_iter()
+                .filter_map(timestamp)
+                .any(|time| time > cutoff);
+
+            if updated_after_cutoff {
+                continue;
+            }
+
+            match serde_json::from_value(row) {
+                Ok(order) => {
+                    orders.insert(order_id, order);
+                }
+                Err(e) => {
+                    log::warn!("Failed to decode Binance Futures historical order {order_id}: {e}");
+                    complete = false;
+                }
+            }
+        }
+
+        if page_len < limit as usize || past_end {
+            return Ok(complete);
+        }
+
+        let next_id = last_id
+            .and_then(|id| id.checked_add(1))
+            .context("Binance Futures order history page has no usable cursor")?;
+        anyhow::ensure!(
+            next_id > cursor.unwrap_or_default(),
+            "Binance Futures order history pagination made no progress"
+        );
+        cursor = Some(next_id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4309,6 +4579,39 @@ mod tests {
     use tokio_util::bytes::Bytes;
 
     use super::*;
+
+    #[rstest]
+    #[case(BinanceProductType::UsdM, "-PERP.BINANCE")]
+    #[case(BinanceProductType::CoinM, " -PERP.BINANCE")]
+    #[tokio::test]
+    async fn test_fetch_instrument_rejects_invalid_raw_symbol(
+        #[case] product_type: BinanceProductType,
+        #[case] requested: &str,
+    ) {
+        let client = BinanceFuturesHttpClient::new(
+            product_type,
+            BinanceEnvironment::Testnet,
+            get_atomic_clock_realtime(),
+            None,
+            None,
+            Some("http://127.0.0.1:1".to_string()),
+            None,
+            Some(1),
+            None,
+            false,
+        )
+        .unwrap();
+        let instrument_id = InstrumentId::from(requested);
+        let error = client
+            .fetch_instrument(&BinanceInstrumentProviderConfig::default(), instrument_id)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("invalid Binance Futures instrument ID {instrument_id}")
+        );
+    }
 
     #[rstest]
     #[case("MARK")]
@@ -4340,21 +4643,27 @@ mod tests {
         false,
         "BTCUSDT-PERP.BINANCE",
         "BTCUSDT",
-        "/fapi/v1/"
+        "/fapi/v1/",
+        1_000,
+        "0.001"
     )]
     #[case::usd_algo(
         BinanceProductType::UsdM,
         true,
         "BTCUSDT-PERP.BINANCE",
         "BTCUSDT",
-        "/fapi/v1/"
+        "/fapi/v1/",
+        1_000,
+        "0.001"
     )]
     #[case::coin_regular(
         BinanceProductType::CoinM,
         false,
         "BTCUSD_PERP.BINANCE",
         "BTCUSD_PERP",
-        "/dapi/v1/"
+        "/dapi/v1/",
+        100,
+        "1"
     )]
     #[tokio::test]
     async fn test_order_history_pages_with_fixed_cutoff(
@@ -4363,6 +4672,8 @@ mod tests {
         #[case] instrument: &str,
         #[case] symbol: &str,
         #[case] prefix: &str,
+        #[case] limit: usize,
+        #[case] qty: &str,
     ) {
         let captured = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let app = Router::new()
@@ -4387,36 +4698,30 @@ mod tests {
         )
         .unwrap();
 
-        let (orders, algos) = client
+        let BinanceFuturesOrderHistory {
+            orders,
+            algo_orders,
+            complete,
+        } = client
             .query_order_history(
                 InstrumentId::from(instrument),
                 10_000_000.into(),
                 20_000_000.into(),
             )
-            .await
-            .unwrap();
+            .await;
         let instrument_id = InstrumentId::from(instrument);
+        let qty = Quantity::from(qty);
 
         let report = orders[&8_886_774]
             .to_order_status_report(
                 "BINANCE-001".into(),
                 instrument_id,
                 2,
-                if product == BinanceProductType::CoinM {
-                    0
-                } else {
-                    3
-                },
+                qty.precision,
                 false,
                 20_000_000.into(),
             )
             .unwrap();
-
-        let qty = if product == BinanceProductType::CoinM {
-            Quantity::from("1")
-        } else {
-            Quantity::from("0.001")
-        };
 
         let requests = captured.lock();
 
@@ -4443,11 +4748,13 @@ mod tests {
         assert_eq!(report.quantity, qty);
         assert_eq!(report.filled_qty, qty);
         assert_eq!(report.avg_px, Some(rust_decimal_macros::dec!(50000)));
-        assert_eq!(orders.len(), if page_algo { 1 } else { 1_001 });
+
+        assert!(complete);
+        assert_eq!(orders.len(), if page_algo { 1 } else { limit + 1 });
         assert_eq!(orders[&8_886_774].symbol.as_str(), symbol);
         assert_eq!(orders[&8_886_774].order_id, 8_886_774);
         assert_eq!(
-            algos.len(),
+            algo_orders.len(),
             if product == BinanceProductType::CoinM {
                 0
             } else if page_algo {
@@ -4458,7 +4765,7 @@ mod tests {
         );
         assert_eq!(pages.len(), 2);
         assert!(!pages[0].1.contains_key(cursor));
-        assert_eq!(pages[1].1[cursor], "1001");
+        assert_eq!(pages[1].1[cursor], (limit + 1).to_string());
 
         for (path, query) in requests.iter() {
             assert!(path.starts_with(prefix));
@@ -4472,7 +4779,7 @@ mod tests {
                 assert_eq!(query["endTime"], "20");
             }
 
-            assert_eq!(query["limit"], "1000");
+            assert_eq!(query["limit"], limit.to_string());
             assert!(!query.contains_key("page"));
         }
 
@@ -4480,7 +4787,7 @@ mod tests {
             assert_eq!(requests.len(), 2);
         } else {
             assert_eq!(requests.len(), 3);
-            assert_eq!(algos[&8_886_774].symbol.as_str(), symbol);
+            assert_eq!(algo_orders[&8_886_774].symbol.as_str(), symbol);
         }
 
         server.abort();
@@ -4504,8 +4811,21 @@ mod tests {
                  axum::extract::Query(query): axum::extract::Query<
                     std::collections::HashMap<String, String>,
                 >| async move {
+                    let mut rows = Vec::new();
+
+                    if uri.path().ends_with("allOrders") && query["startTime"] == "10" {
+                        let mut row: serde_json::Value = serde_json::from_str(include_str!(
+                            "../../../test_data/futures/http_json/order_response.json"
+                        ))
+                        .unwrap();
+                        row["symbol"] = serde_json::json!(query["symbol"]);
+                        row["time"] = serde_json::json!(11);
+                        row["updateTime"] = serde_json::json!(1_209_600_130_i64);
+                        rows.push(row);
+                    }
+
                     requests.lock().push((uri.path().to_string(), query));
-                    axum::Json(serde_json::json!([]))
+                    axum::Json(rows)
                 },
             ))
             .with_state(captured.clone());
@@ -4528,14 +4848,17 @@ mod tests {
         )
         .unwrap();
 
-        let (orders, algos) = client
+        let BinanceFuturesOrderHistory {
+            orders,
+            algo_orders,
+            complete,
+        } = client
             .query_order_history(
                 InstrumentId::from(instrument),
                 10_000_000.into(),
                 1_209_600_133_000_000.into(),
             )
-            .await
-            .unwrap();
+            .await;
         let requests = captured.lock();
 
         let endpoints = if product == BinanceProductType::UsdM {
@@ -4550,8 +4873,11 @@ mod tests {
             (1_209_600_010, 1_209_600_133),
         ];
 
-        assert!(orders.is_empty());
-        assert!(algos.is_empty());
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[&12_345_678].time, Some(11));
+        assert_eq!(orders[&12_345_678].update_time, Some(1_209_600_130));
+        assert!(algo_orders.is_empty());
+        assert!(complete);
         assert_eq!(requests.len(), windows.len() * endpoints.len());
 
         for ((path, query), ((start, end), endpoint)) in requests.iter().zip(
@@ -4562,7 +4888,14 @@ mod tests {
             assert_eq!(path, &format!("{prefix}{endpoint}"));
             assert_eq!(query["startTime"], start.to_string());
             assert_eq!(query["endTime"], end.to_string());
-            assert_eq!(query["limit"], "1000");
+            assert_eq!(
+                query["limit"],
+                if product == BinanceProductType::CoinM {
+                    "100"
+                } else {
+                    "1000"
+                }
+            );
             assert!(!query.contains_key("orderId"));
             assert!(!query.contains_key("algoId"));
         }
@@ -4618,7 +4951,7 @@ mod tests {
         template["avgPrice"] = serde_json::json!("50000.00");
 
         let ids: Vec<_> = if algo == page_algo && first_page {
-            (1..=1_000).collect()
+            (1..=query["limit"].parse::<i64>().unwrap()).collect()
         } else {
             vec![8_886_774, 8_886_775]
         };
@@ -4787,15 +5120,152 @@ mod tests {
     }
 
     #[rstest]
-    #[case("fundingRate", BINANCE_FUNDING_RATE_KEY)]
-    #[case("fundingInfo", BINANCE_FUNDING_RATE_KEY)]
-    #[case("/fapi/v1/fundingRate", BINANCE_FUNDING_RATE_KEY)]
-    #[case("/futures/data/openInterestHist", BINANCE_OPEN_INTEREST_RATE_KEY)]
-    #[tokio::test]
-    async fn test_weighted_zero_ip_reads_enforce_private_quota(
+    #[case::omitted(
+        BinanceProductType::UsdM,
+        "fundingRate",
+        "symbol=BTCUSDT",
+        Some(BinanceFundingQuota::Shared),
+        0
+    )]
+    #[case::small(
+        BinanceProductType::UsdM,
+        "fundingRate",
+        "limit=199",
+        Some(BinanceFundingQuota::Shared),
+        0
+    )]
+    #[case::boundary(
+        BinanceProductType::UsdM,
+        "/fapi/v1/fundingRate",
+        "limit=200",
+        Some(BinanceFundingQuota::Shared),
+        0
+    )]
+    #[case::large(
+        BinanceProductType::UsdM,
+        "fundingRate",
+        "limit=201",
+        Some(BinanceFundingQuota::LargeHistory),
+        0
+    )]
+    #[case::info(
+        BinanceProductType::UsdM,
+        "/fapi/v1/fundingInfo",
+        "",
+        Some(BinanceFundingQuota::Shared),
+        0
+    )]
+    #[case::inline_limit(
+        BinanceProductType::UsdM,
+        "/fapi/v1/fundingRate?limit=201",
+        "",
+        Some(BinanceFundingQuota::LargeHistory),
+        1
+    )]
+    #[case::inline_and_form_query(
+        BinanceProductType::UsdM,
+        "fundingRate?symbol=BTCUSDT",
+        "startTime=1797724800000&limit=201",
+        Some(BinanceFundingQuota::LargeHistory),
+        1
+    )]
+    #[case::inline_encoded_limit_with_fragment(
+        BinanceProductType::UsdM,
+        "/fapi/v1/fundingRate?limit=%32%30%31#local",
+        "limit=200",
+        Some(BinanceFundingQuota::LargeHistory),
+        1
+    )]
+    #[case::inline_info(
+        BinanceProductType::UsdM,
+        "/fapi/v1/fundingInfo?limit=201",
+        "",
+        Some(BinanceFundingQuota::Shared),
+        1
+    )]
+    #[case::normalized_info(
+        BinanceProductType::UsdM,
+        "/fapi/v1/./fundingInfo",
+        "",
+        Some(BinanceFundingQuota::Shared),
+        1
+    )]
+    #[case::normalized_other(BinanceProductType::UsdM, "/fapi/v1/./time", "", None, 1)]
+    #[case::empty_segment_history(
+        BinanceProductType::UsdM,
+        "//fundingRate",
+        "limit=201",
+        Some(BinanceFundingQuota::LargeHistory),
+        0
+    )]
+    #[case::empty_segment_info(
+        BinanceProductType::UsdM,
+        "//fundingInfo",
+        "",
+        Some(BinanceFundingQuota::Shared),
+        0
+    )]
+    #[case::inline_other(
+        BinanceProductType::UsdM,
+        "/futures/data/openInterestHist?symbol=BTCUSDT&period=5m",
+        "",
+        None,
+        1
+    )]
+    #[case::coin_m(BinanceProductType::CoinM, "fundingRate", "limit=201", None, 1)]
+    #[case::coin_m_explicit(
+        BinanceProductType::CoinM,
+        "/dapi/v1/fundingRate",
+        "limit=201",
+        None,
+        1
+    )]
+    #[case::usd_m_via_coin_m(
+        BinanceProductType::CoinM,
+        "/fapi/v1/fundingRate",
+        "limit=201",
+        Some(BinanceFundingQuota::LargeHistory),
+        1
+    )]
+    #[case::info_via_coin_m(
+        BinanceProductType::CoinM,
+        "/fapi/v1/fundingInfo",
+        "",
+        Some(BinanceFundingQuota::Shared),
+        1
+    )]
+    #[case::other(BinanceProductType::UsdM, "time", "", None, 1)]
+    fn test_funding_quota_selection(
+        #[case] product: BinanceProductType,
         #[case] path: &str,
-        #[case] key: &str,
+        #[case] query: &str,
+        #[case] funding: Option<BinanceFundingQuota>,
+        #[case] weight: usize,
     ) {
+        let client = BinanceRawFuturesHttpClient::new(
+            product,
+            BinanceEnvironment::Live,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let keys = client.rate_limit_keys(&Method::GET, path, query, false);
+
+        assert_eq!(keys.funding, funding);
+        assert_eq!(
+            keys.pacing,
+            vec![Ustr::from(BINANCE_GLOBAL_RATE_KEY); weight]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_open_interest_history_enforces_private_quota() {
+        let path = "/futures/data/openInterestHist";
+        let key = BINANCE_OPEN_INTEREST_RATE_KEY;
         let mut client = BinanceRawFuturesHttpClient::new(
             BinanceProductType::UsdM,
             BinanceEnvironment::Live,
@@ -4837,6 +5307,134 @@ mod tests {
             client.rate_limit_keys(&Method::GET, path, "", false).pacing,
             vec![Ustr::from(key)]
         );
+    }
+
+    #[rstest]
+    #[case::shared(200, "fundingInfo", 500, "fundingInfo", false)]
+    #[case::large(201, "fundingRate", 100, "/fapi/v1/fundingRate", true)]
+    #[case::large_normalized(201, "fundingRate", 100, "/fapi/v1/./fundingRate", true)]
+    #[case::large_empty_segment(201, "fundingRate", 100, "//fundingRate", false)]
+    #[tokio::test]
+    async fn test_funding_quota_charges_each_http_attempt(
+        #[case] limit: u32,
+        #[case] quota_path: &str,
+        #[case] quota: usize,
+        #[case] blocked_path: &str,
+        #[case] inline_query: bool,
+    ) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = requests.clone();
+        let fixture = include_str!("../../../test_data/futures/http_json/funding_rate_usdm.json");
+
+        let app = Router::new().fallback(any(move |method: Method, uri: axum::http::Uri| {
+            let captured = captured.clone();
+            async move {
+                let mut requests = captured.lock();
+                requests.push((method, uri.to_string()));
+
+                if requests.len() == 1 {
+                    (StatusCode::SERVICE_UNAVAILABLE, "retry").into_response()
+                } else {
+                    (StatusCode::OK, fixture).into_response()
+                }
+            }
+        }));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let scope = blocked_path.replace('/', "_");
+        let url = format!("http://{}/{scope}", listener.local_addr().unwrap());
+
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let make_client = |product| {
+            BinanceRawFuturesHttpClient::new(
+                product,
+                BinanceEnvironment::Live,
+                None,
+                None,
+                Some(url.clone()),
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+
+        let seeded = make_client(BinanceProductType::UsdM);
+        let query = format!("limit={limit}");
+        for _ in 0..quota - 2 {
+            let keys = seeded.rate_limit_keys(&Method::GET, quota_path, &query, false);
+            assert!(
+                seeded
+                    .backoff
+                    .admit(&seeded.client, keys, false, false)
+                    .await
+                    .unwrap()
+            );
+        }
+
+        drop(seeded);
+
+        let mut client = make_client(BinanceProductType::UsdM);
+
+        client.retry_manager = Arc::new(RetryManager::new(RetryConfig {
+            max_retries: 1,
+            initial_delay_ms: 1,
+            max_delay_ms: 1,
+            jitter_ms: 0,
+            ..crate::common::http::retry_config()
+        }));
+
+        let params = BinanceFundingRateParams {
+            symbol: Some("BTCUSDT".into()),
+            start_time: Some(1_797_724_800_000),
+            end_time: Some(1_797_840_000_000),
+            limit: Some(limit),
+        };
+
+        let expected_query =
+            format!("symbol=BTCUSDT&startTime=1797724800000&endTime=1797840000000&limit={limit}");
+        let expected_uri = format!("/{scope}/fapi/v1/fundingRate?{expected_query}");
+
+        let blocked_path = if inline_query {
+            format!("{blocked_path}?{expected_query}")
+        } else {
+            blocked_path.to_owned()
+        };
+
+        let blocked_params = (!inline_query && limit > 200).then_some(&params);
+
+        let rows = client.funding_rate(&params).await.unwrap();
+        let blocked = make_client(BinanceProductType::UsdM)
+            .for_command(false)
+            .get::<_, Value>(&blocked_path, blocked_params, false, false)
+            .await;
+        let blocked_explicit = make_client(BinanceProductType::CoinM)
+            .for_command(false)
+            .get::<_, Value>("/fapi/v1/fundingRate", Some(&params), false, false)
+            .await;
+        server.abort();
+
+        let expected: Vec<BinanceFundingRate> = serde_json::from_str(fixture).unwrap();
+        assert_eq!(
+            serde_json::to_value(rows).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+        assert_eq!(
+            requests.lock().as_slice(),
+            &[
+                (Method::GET, expected_uri.clone()),
+                (Method::GET, expected_uri)
+            ],
+        );
+        assert!(matches!(
+            blocked,
+            Err(BinanceFuturesHttpError::RateLimitBlocked)
+        ));
+        assert!(matches!(
+            blocked_explicit,
+            Err(BinanceFuturesHttpError::RateLimitBlocked)
+        ));
     }
 
     #[tokio::test]
@@ -5500,13 +6098,8 @@ mod tests {
             is_buyer_maker: false,
         };
 
-        let result = parse_futures_trade_tick(
-            &trade,
-            InstrumentId::from("BTCUSDT-PERP.BINANCE"),
-            2,
-            3,
-            UnixNanos::from(1_000_000_000_u64),
-        );
+        let result =
+            parse_futures_trade_tick(&trade, InstrumentId::from("BTCUSDT-PERP.BINANCE"), 2, 3);
 
         let error = result.unwrap_err().to_string();
         assert!(error.contains("trade.price"));

@@ -250,11 +250,12 @@ Leave one blank line:
 - Before a multiline struct literal or a direct qualified `Type::new(...)` call, unless it starts a block.
 - After a statement that contains a multiline braced expression, before the next statement in the same block.
 
-The control-flow and spawn rules do not apply when the expression starts a block, continues the
-previous operation, or has an attached comment or attribute. Wrapped calls and method chains alone
-do not need a separator.
+The control-flow and spawn rules do not apply when the expression starts a block or has an attached
+comment or attribute. The control-flow rule also does not apply when the expression continues the
+previous operation. A spawn starts independent work, so leave the blank line above it even when it uses
+a variable from the previous statement. Wrapped calls and method chains alone do not need a separator.
 
-An expression continues the previous operation in either of these cases:
+A control-flow expression continues the previous operation in either of these cases:
 
 - Its first line or first body line uses a variable that the previous statement initializes with `let`
   or assigns with `=`.
@@ -262,7 +263,7 @@ An expression continues the previous operation in either of these cases:
   on it, such as `buf.push(header);` before `for item in items { buf.push(item); }`.
 
 Otherwise, a shared variable does not make two statements one operation. The formatting hook can accept
-any shared identifier, so check this distinction in review.
+any shared identifier, including above a spawn, so check these distinctions in review.
 
 Construction spacing also applies to assignments, explicit returns, and calls followed by `?` or `.await`.
 Construction must span multiple lines after rustfmt layout. One-line initializers stay together.

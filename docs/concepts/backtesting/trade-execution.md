@@ -74,6 +74,10 @@ fills do not fall back to book liquidity.
 For example, with L2 or L3 data, a `SELL` trade at 100.00 can fill a BUY LIMIT at 100.05. If no book
 level represents that fill, the engine uses 100.05 rather than granting the better trade price.
 
+**Sweeps across price levels**: Trade ticks do not identify the aggressive order, so the engine matches
+each tick separately. Simulated fills on earlier ticks do not reduce the volume of later ticks from the
+same sweep. Orders can therefore fill at levels the sweep would no longer reach.
+
 ### Matching-state restoration
 
 After the iteration, the engine restores matching references from the available market baseline:

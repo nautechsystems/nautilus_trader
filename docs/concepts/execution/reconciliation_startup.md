@@ -48,6 +48,10 @@ An adapter can still return authoritative active orders and position reports whe
 source fails. It marks the mass status incomplete to record the missing history. Incompleteness
 does not prevent recovery from an explicit position report.
 
+**Older Feather and Parquet files**: Mass statuses written before these columns were added decode with
+`lookback_start=None` and `reports_complete=false`. Startup reconciliation treats their window as undeclared, so
+historical fills can still [update positions without a position report](#bounded-history-safety).
+
 ## Report deduplication
 
 - Deduplicates order reports within the batch and logs warnings.
@@ -301,6 +305,10 @@ The following conditions govern fill adjustment:
   original orders and fills.
 - When an inverse position closes to flat and reopens at the same timestamp, the engine keeps the
   original fills so the reopening stays in the replay.
+- Before replacing the current lifecycle with a synthetic fill, the engine checks whether the full history
+  replays to the reported position in startup order. If it does and every reported fill price is positive,
+  the engine keeps the original orders and fills. This covers a position that flips without closing to flat,
+  and one that closes to flat and reopens at the same timestamp.
 - Setting `filter_position_reports` skips fill adjustment for both declared and undeclared windows.
 
 Fill adjustment uses these terms:
@@ -318,6 +326,18 @@ When `generate_missing_orders` is disabled, the engine still processes raw venue
 completed lifecycles when the current lifecycle explains the venue position. But it does not add or replace
 synthetic reports to align a fill window with the venue position. It also does not materialize an order for a
 fill group that has no order report.
+
+**Matching limits**: Fill adjustment nets every reported fill to decide whether the history explains the venue
+position. Startup can apply a different set of fills or route them to separate positions when:
+
+- `filtered_client_order_ids` excludes an order that has reported fills.
+- An order report needs an inferred fill.
+- Startup [drops or skips](#fill-reconciliation) a fill group that has neither an order report nor a cached order.
+- A `HEDGING` strategy claims a position that the venue reports as a net position without an ID.
+
+In these cases, the reported fills can match the venue position while the applied fills do not. The engine then
+keeps the reported fills, and any remaining entry-price mismatch fails
+[startup position validation](#startup-position-validation).
 
 Adapters that apply a history cutoff should still declare it through the
 [mass-status history contract](#mass-status-history-contract). The declaration records provenance.
@@ -449,6 +469,7 @@ These scenarios apply whether or not the mass status declares a `lookback_start`
 | **Incomplete single lifecycle**           | Reports miss opening fills, with no zero-crossings.     | May add a synthetic opening fill under the [fill adjustment rules](#fill-adjustment).                                                                                                          |
 | **Multiple lifecycles, current matches**  | Zero-crossings separate earlier and current lifecycles. | Filters out old lifecycles and keeps the current one. An order whose fills span the crossing keeps its earlier fills, projected onto order state only, so its filled quantity is not inferred. |
 | **Multiple lifecycles, current mismatch** | The current lifecycle differs from the venue position.  | May replace the lifecycle with a synthetic fill. On replacement, keeps orders for replay deduplication and their earlier fills as order-only. See [fill adjustment](#fill-adjustment).         |
+| **Current mismatch, full replay matches** | Current lifecycle differs, but full history matches.    | Keeps the original orders and fills instead of replacing the lifecycle, if every fill price is positive.                                                                                       |
 | **Flat position**                         | The venue reports flat regardless of fill history.      | Makes no adjustment.                                                                                                                                                                           |
 | **No fills**                              | The report set contains no fills.                       | Returns the empty fill set.                                                                                                                                                                    |
 

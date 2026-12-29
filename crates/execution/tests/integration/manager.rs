@@ -25,7 +25,7 @@ use nautilus_execution::order_manager::{OrderManagerAction, manager::OrderManage
 use nautilus_model::{
     enums::{ContingencyType, OmsType, OrderSide, OrderStatus, OrderType, TriggerType},
     events::{
-        OrderEventAny,
+        OrderEventAny, OrderModifyRejected,
         order::spec::{
             OrderAcceptedSpec, OrderCancelRejectedSpec, OrderCanceledSpec, OrderDeniedSpec,
             OrderEmulatedSpec, OrderExpiredSpec, OrderModifyDeniedSpec, OrderModifyRejectedSpec,
@@ -5354,4 +5354,507 @@ enum OwnershipEvent {
     ChildUpdated,
     ParentCanceled,
     ParentUpdated,
+}
+
+fn apply_ouo_pending_update(
+    cache: &Rc<RefCell<Cache>>,
+    order: &OrderAny,
+    command_id: UUID4,
+    quantity: u64,
+) {
+    let pending = OrderEventAny::PendingUpdate(
+        OrderPendingUpdateSpec::builder()
+            .trader_id(order.trader_id())
+            .strategy_id(order.strategy_id())
+            .instrument_id(order.instrument_id())
+            .client_order_id(order.client_order_id())
+            .account_id(order.account_id().unwrap())
+            .venue_order_id(order.venue_order_id().unwrap())
+            .causation_id(command_id)
+            .quantity(Quantity::from(quantity))
+            .build(),
+    );
+    cache.borrow_mut().update_order(&pending).unwrap();
+}
+
+#[rstest]
+fn test_ouo_amendment_fill_downsize_closure_cancels_sibling() {
+    let (clock, cache) = create_test_components();
+    let mut manager = OrderManager::new(clock, cache.clone(), false);
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+    let (first, sibling) = accepted_ouo_pair(&cache, &instrument, Quantity::from(100_000));
+    let first_id = first.client_order_id();
+    let sibling_id = sibling.client_order_id();
+
+    apply_fill(
+        &cache,
+        &first,
+        &instrument,
+        "T-OUO-1",
+        Quantity::from(40_000),
+    );
+
+    let downsize = apply_update(&cache, &first, Quantity::from(40_000));
+    assert_eq!(
+        cache.borrow().order(&first_id).unwrap().status(),
+        OrderStatus::Filled
+    );
+
+    let actions = manager.handle_event(&downsize);
+    assert!(matches!(
+        actions.as_slice(),
+        [OrderManagerAction::CancelLocal(order)] if order.client_order_id() == sibling_id
+    ));
+}
+
+#[rstest]
+fn test_ouo_amendment_fill_direct_upsize_holds_sibling_until_refusal() {
+    let (clock, cache) = create_test_components();
+    let mut manager = OrderManager::new(clock, cache.clone(), false);
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+    let (first, sibling) = accepted_ouo_pair(&cache, &instrument, Quantity::from(100_000));
+    let first_id = first.client_order_id();
+    let sibling_id = sibling.client_order_id();
+
+    let command_id = UUID4::new();
+    apply_ouo_pending_update(&cache, &first, command_id, 150_000);
+
+    let first = cache.borrow().order_owned(&first_id).unwrap();
+    let fill = apply_fill(
+        &cache,
+        &first,
+        &instrument,
+        "T-OUO-UP-1",
+        Quantity::from(100_000),
+    );
+    assert_eq!(
+        cache.borrow().order(&first_id).unwrap().status(),
+        OrderStatus::PendingUpdate
+    );
+
+    // Sibling must neither be canceled nor upsized before the upsize confirms or fails
+    assert!(manager.handle_event(&fill).is_empty());
+
+    let rejected = OrderEventAny::ModifyRejected(OrderModifyRejected {
+        causation_id: Some(command_id),
+        ..OrderModifyRejectedSpec::builder()
+            .trader_id(first.trader_id())
+            .strategy_id(first.strategy_id())
+            .instrument_id(first.instrument_id())
+            .client_order_id(first_id)
+            .account_id(first.account_id().unwrap())
+            .venue_order_id(first.venue_order_id().unwrap())
+            .build()
+    });
+
+    cache.borrow_mut().update_order(&rejected).unwrap();
+    assert_eq!(
+        cache.borrow().order(&first_id).unwrap().status(),
+        OrderStatus::Filled
+    );
+
+    let refusal_actions = manager.handle_event(&rejected);
+    assert!(matches!(
+        refusal_actions.as_slice(),
+        [OrderManagerAction::CancelLocal(order)] if order.client_order_id() == sibling_id
+    ));
+}
+
+#[rstest]
+fn test_ouo_amendment_fill_intermediate_zero_leaves_update_holds_sibling() {
+    let (clock, cache) = create_test_components();
+    let mut manager = OrderManager::new(clock, cache.clone(), false);
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+    let (first, _sibling) = accepted_ouo_pair(&cache, &instrument, Quantity::from(100_000));
+    let first_id = first.client_order_id();
+
+    let cmd1 = UUID4::new();
+    let cmd2 = UUID4::new();
+    apply_ouo_pending_update(&cache, &first, cmd1, 150_000);
+    apply_ouo_pending_update(&cache, &first, cmd2, 200_000);
+
+    let first = cache.borrow().order_owned(&first_id).unwrap();
+    apply_fill(
+        &cache,
+        &first,
+        &instrument,
+        "T-OUO-OVLP-1",
+        Quantity::from(150_000),
+    );
+
+    let intermediate =
+        apply_update_for_command(&cache, &first, Quantity::from(150_000), Some(cmd1), None);
+    assert_eq!(
+        cache.borrow().order(&first_id).unwrap().status(),
+        OrderStatus::PendingUpdate
+    );
+    assert!(manager.handle_event(&intermediate).is_empty());
+}
+
+#[rstest]
+fn test_ouo_amendment_fill_to_pending_downsize_target_still_cancels_sibling() {
+    let (clock, cache) = create_test_components();
+    let mut manager = OrderManager::new(clock, cache.clone(), false);
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+    let (first, sibling) = accepted_ouo_pair(&cache, &instrument, Quantity::from(100_000));
+    let first_id = first.client_order_id();
+    let sibling_id = sibling.client_order_id();
+
+    // Sibling fills 40_000, prompting OrderManager to track a downsize of first to 60_000
+    let sibling_fill = apply_fill(
+        &cache,
+        &sibling,
+        &instrument,
+        "T-OUO-DN-SIB",
+        Quantity::from(40_000),
+    );
+    let resize_actions = manager.handle_event(&sibling_fill);
+    assert!(matches!(
+        resize_actions.as_slice(),
+        [OrderManagerAction::ModifyLocalQuantity { order, quantity }]
+            if order.client_order_id() == first_id && *quantity == Quantity::from(60_000)
+    ));
+
+    apply_ouo_pending_update(&cache, &first, UUID4::new(), 60_000);
+
+    // First fills 60_000 before its downsize ack -> total OUO filled is 100_000, must cancel sibling
+    let first = cache.borrow().order_owned(&first_id).unwrap();
+    let first_fill = apply_fill(
+        &cache,
+        &first,
+        &instrument,
+        "T-OUO-DN-1",
+        Quantity::from(60_000),
+    );
+    let cancel_actions = manager.handle_event(&first_fill);
+    assert!(matches!(
+        cancel_actions.as_slice(),
+        [OrderManagerAction::CancelLocal(order)] if order.client_order_id() == sibling_id
+    ));
+}
+
+#[rstest]
+#[case::late_venue_reject(false)]
+#[case::terminal_reconciliation_update(true)]
+fn test_ouo_amendment_timeout_unresolved_upsize_cancels_sibling_when_settled(
+    #[case] terminal_update: bool,
+) {
+    let (clock, cache) = create_test_components();
+    let mut manager = OrderManager::new(clock, cache.clone(), false);
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+    let (first, sibling) = accepted_ouo_pair(&cache, &instrument, Quantity::from(100_000));
+    let first_id = first.client_order_id();
+    let sibling_id = sibling.client_order_id();
+
+    let cmd_id = UUID4::new();
+    apply_ouo_pending_update(&cache, &first, cmd_id, 150_000);
+
+    // Early fill hits old quantity while upsize is pending: hold sibling working
+    let first = cache.borrow().order_owned(&first_id).unwrap();
+    let early_fill = apply_fill(
+        &cache,
+        &first,
+        &instrument,
+        "T-OUO-TO-1",
+        Quantity::from(100_000),
+    );
+    assert!(manager.handle_event(&early_fill).is_empty());
+
+    // Local timeout unsticks status while preserving unresolved upsize: sibling stays working
+    let timeout_reject = OrderEventAny::ModifyRejected(
+        OrderModifyRejectedSpec::builder()
+            .trader_id(first.trader_id())
+            .strategy_id(first.strategy_id())
+            .instrument_id(first.instrument_id())
+            .client_order_id(first_id)
+            .account_id(first.account_id().unwrap())
+            .venue_order_id(first.venue_order_id().unwrap())
+            .reason("INFLIGHT_TIMEOUT".into())
+            .reconciliation(true)
+            .build(),
+    );
+    cache.borrow_mut().update_order(&timeout_reject).unwrap();
+    assert!(manager.handle_event(&timeout_reject).is_empty());
+    assert!(!cache.borrow().order(&first_id).unwrap().is_closed());
+
+    // Once venue rejects or reconciliation closes the order, OrderManager cancels the sibling
+    let settling_event = if terminal_update {
+        OrderEventAny::Updated(
+            OrderUpdatedSpec::builder()
+                .trader_id(first.trader_id())
+                .strategy_id(first.strategy_id())
+                .instrument_id(first.instrument_id())
+                .client_order_id(first_id)
+                .account_id(first.account_id().unwrap())
+                .venue_order_id(first.venue_order_id().unwrap())
+                .quantity(Quantity::from(100_000))
+                .reconciliation(true)
+                .build(),
+        )
+    } else {
+        OrderEventAny::ModifyRejected(OrderModifyRejected {
+            causation_id: Some(cmd_id),
+            ..OrderModifyRejectedSpec::builder()
+                .trader_id(first.trader_id())
+                .strategy_id(first.strategy_id())
+                .instrument_id(first.instrument_id())
+                .client_order_id(first_id)
+                .account_id(first.account_id().unwrap())
+                .venue_order_id(first.venue_order_id().unwrap())
+                .build()
+        })
+    };
+
+    cache.borrow_mut().update_order(&settling_event).unwrap();
+    assert_eq!(
+        cache.borrow().order(&first_id).unwrap().status(),
+        OrderStatus::Filled
+    );
+
+    let cancel_actions = manager.handle_event(&settling_event);
+    assert!(matches!(
+        cancel_actions.as_slice(),
+        [OrderManagerAction::CancelLocal(order)] if order.client_order_id() == sibling_id
+    ));
+}
+
+#[rstest]
+fn test_modify_denied_on_already_closed_order_does_not_rerun_contingencies() {
+    let (clock, cache) = create_test_components();
+    let mut manager = OrderManager::new(clock, cache.clone(), false);
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+    let (first, sibling) = accepted_ouo_pair(&cache, &instrument, Quantity::from(100_000));
+    let first_id = first.client_order_id();
+    let sibling_id = sibling.client_order_id();
+
+    let full_fill = apply_fill(
+        &cache,
+        &first,
+        &instrument,
+        "T-ALREADY-CLOSED-1",
+        Quantity::from(100_000),
+    );
+    let first_actions = manager.handle_event(&full_fill);
+    assert!(matches!(
+        first_actions.as_slice(),
+        [OrderManagerAction::CancelLocal(order)] if order.client_order_id() == sibling_id
+    ));
+
+    let late_modify_denied = OrderEventAny::ModifyDenied(
+        OrderModifyDeniedSpec::builder()
+            .trader_id(first.trader_id())
+            .strategy_id(first.strategy_id())
+            .instrument_id(first.instrument_id())
+            .client_order_id(first_id)
+            .reason("Order already closed".into())
+            .build(),
+    );
+    cache
+        .borrow_mut()
+        .update_order(&late_modify_denied)
+        .unwrap();
+
+    assert!(manager.handle_event(&late_modify_denied).is_empty());
+}
+
+#[rstest]
+fn test_late_modify_denied_after_closing_update_does_not_suppress_ouo_sibling_cancel() {
+    let (clock, cache) = create_test_components();
+    let mut manager = OrderManager::new(clock, cache.clone(), false);
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+    let (first, sibling) = accepted_ouo_pair(&cache, &instrument, Quantity::from(100_000));
+    let first_id = first.client_order_id();
+    let sibling_id = sibling.client_order_id();
+
+    let partial_fill = apply_fill(
+        &cache,
+        &first,
+        &instrument,
+        "T-CLOSE-UPD-DENY-1",
+        Quantity::from(60_000),
+    );
+    let _ = manager.handle_event(&partial_fill);
+
+    let closing_update = OrderEventAny::Updated(
+        OrderUpdatedSpec::builder()
+            .trader_id(first.trader_id())
+            .strategy_id(first.strategy_id())
+            .instrument_id(first.instrument_id())
+            .client_order_id(first_id)
+            .quantity(Quantity::from(60_000))
+            .build(),
+    );
+    cache.borrow_mut().update_order(&closing_update).unwrap();
+
+    // Late ModifyDenied lands in cache before handle_event delivers the closing OrderUpdated
+    let late_modify_denied = OrderEventAny::ModifyDenied(
+        OrderModifyDeniedSpec::builder()
+            .trader_id(first.trader_id())
+            .strategy_id(first.strategy_id())
+            .instrument_id(first.instrument_id())
+            .client_order_id(first_id)
+            .reason("Order already closed".into())
+            .build(),
+    );
+    cache
+        .borrow_mut()
+        .update_order(&late_modify_denied)
+        .unwrap();
+
+    let actions = manager.handle_event(&closing_update);
+    assert!(matches!(
+        actions.as_slice(),
+        [OrderManagerAction::CancelLocal(order)] if order.client_order_id() == sibling_id
+    ));
+    assert!(manager.handle_event(&late_modify_denied).is_empty());
+}
+
+#[rstest]
+fn test_ouo_modify_rejected_settling_non_reopened_fill_void_cancels_sibling() {
+    use nautilus_model::{enums::LiquiditySide, events::OrderFillVoided};
+    use ustr::Ustr;
+
+    let (clock, cache) = create_test_components();
+    let mut manager = OrderManager::new(clock, cache.clone(), false);
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+    let (first, sibling) = accepted_ouo_pair(&cache, &instrument, Quantity::from(100_000));
+    let first_id = first.client_order_id();
+    let sibling_id = sibling.client_order_id();
+
+    let first_fill = apply_fill(
+        &cache,
+        &first,
+        &instrument,
+        "T-VOID-OUO-1",
+        Quantity::from(40_000),
+    );
+    let _ = manager.handle_event(&first_fill);
+
+    let OrderEventAny::Filled(filled) = first_fill else {
+        panic!("expected fill event");
+    };
+
+    let voided = OrderEventAny::FillVoided(OrderFillVoided::new(
+        first.trader_id(),
+        first.strategy_id(),
+        first.instrument_id(),
+        first_id,
+        filled.venue_order_id,
+        filled.account_id,
+        Ustr::from("VOID-1"),
+        filled.trade_id,
+        Quantity::from(10_000),
+        None,
+        filled.order_side,
+        filled.order_type,
+        filled.last_px,
+        filled.currency,
+        LiquiditySide::Maker,
+        filled.position_id,
+        None,
+        None,
+        UUID4::new(),
+        UnixNanos::from(1),
+        UnixNanos::from(1),
+        false,
+        false,
+    ));
+    cache.borrow_mut().update_order(&voided).unwrap();
+
+    let cmd_id = UUID4::new();
+    let pending_upsize = OrderEventAny::PendingUpdate(
+        OrderPendingUpdateSpec::builder()
+            .trader_id(first.trader_id())
+            .strategy_id(first.strategy_id())
+            .instrument_id(first.instrument_id())
+            .client_order_id(first_id)
+            .account_id(first.account_id().unwrap())
+            .quantity(Quantity::from(150_000))
+            .causation_id(cmd_id)
+            .build(),
+    );
+    cache.borrow_mut().update_order(&pending_upsize).unwrap();
+
+    let second_fill = apply_fill(
+        &cache,
+        &first,
+        &instrument,
+        "T-VOID-OUO-2",
+        Quantity::from(60_000),
+    );
+    assert!(manager.handle_event(&second_fill).is_empty());
+
+    let mut rejected = OrderModifyRejectedSpec::builder()
+        .trader_id(first.trader_id())
+        .strategy_id(first.strategy_id())
+        .instrument_id(first.instrument_id())
+        .client_order_id(first_id)
+        .build();
+    rejected.causation_id = Some(cmd_id);
+    let rejected = OrderEventAny::ModifyRejected(rejected);
+    cache.borrow_mut().update_order(&rejected).unwrap();
+    assert_eq!(
+        cache.borrow().order(&first_id).unwrap().status(),
+        OrderStatus::Voided
+    );
+
+    let actions = manager.handle_event(&rejected);
+    assert!(matches!(
+        actions.as_slice(),
+        [OrderManagerAction::CancelLocal(order)] if order.client_order_id() == sibling_id
+    ));
+}
+
+#[rstest]
+fn test_ouo_released_emulated_order_refusal_closure_cancels_sibling() {
+    let (clock, cache) = create_test_components();
+    let mut manager = OrderManager::new(clock, cache.clone(), false);
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+    let (mut first, sibling) = accepted_ouo_pair(&cache, &instrument, Quantity::from(100_000));
+    let first_id = first.client_order_id();
+    let sibling_id = sibling.client_order_id();
+
+    // Simulate OrderEmulator release prepending the pre-transform OrderInitialized event
+    let pre_release_init = OrderEventAny::Initialized(first.init_event().clone());
+    if let OrderAny::Limit(limit) = &mut first {
+        limit.prepend_events([pre_release_init]);
+    }
+
+    cache
+        .borrow_mut()
+        .add_order(first.clone(), None, None, true)
+        .unwrap();
+
+    let cmd_id = UUID4::new();
+    apply_ouo_pending_update(&cache, &first, cmd_id, 150_000);
+
+    let first = cache.borrow().order_owned(&first_id).unwrap();
+    let early_fill = apply_fill(
+        &cache,
+        &first,
+        &instrument,
+        "T-EMULATED-OUO-1",
+        Quantity::from(100_000),
+    );
+    assert!(manager.handle_event(&early_fill).is_empty());
+
+    let modify_rejected = OrderEventAny::ModifyRejected(OrderModifyRejected {
+        causation_id: Some(cmd_id),
+        ..OrderModifyRejectedSpec::builder()
+            .trader_id(first.trader_id())
+            .strategy_id(first.strategy_id())
+            .instrument_id(first.instrument_id())
+            .client_order_id(first_id)
+            .account_id(first.account_id().unwrap())
+            .venue_order_id(first.venue_order_id().unwrap())
+            .build()
+    });
+
+    cache.borrow_mut().update_order(&modify_rejected).unwrap();
+
+    let cancel_actions = manager.handle_event(&modify_rejected);
+    assert!(matches!(
+        cancel_actions.as_slice(),
+        [OrderManagerAction::CancelLocal(order)] if order.client_order_id() == sibling_id
+    ));
 }

@@ -18,6 +18,7 @@
 use std::{future::Future, pin::Pin, sync::Arc};
 
 use nautilus_common::live::dst::time::{self, Duration};
+use nautilus_core::string::secret::SecretString;
 use nautilus_live::book::{
     recovery::BookRecovery,
     snapshot::{SnapshotGate, snapshot_expired},
@@ -25,13 +26,10 @@ use nautilus_live::book::{
 use nautilus_network::websocket::{SubscriptionState, WebSocketClient};
 use tokio_util::sync::CancellationToken;
 
-use crate::{
-    common::rate_limit::LIGHTER_WS_MESSAGE_RATE_LIMIT_KEY,
-    websocket::{
-        error::LighterWsError,
-        handler::HandlerCommand,
-        messages::{LighterWsChannel, LighterWsRequest},
-    },
+use crate::websocket::{
+    error::LighterWsError,
+    handler::{HandlerCommand, send_on_connection},
+    messages::{LighterWsChannel, LighterWsRequest},
 };
 
 pub(crate) fn recover(
@@ -73,12 +71,17 @@ pub(crate) fn recover(
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the write future owns its connection, generation, and recovery context"
+)]
 pub(crate) fn subscribe(
     market_index: i64,
     generation: u64,
     cancel: CancellationToken,
     write: Option<BookWrite>,
     client: Option<Arc<WebSocketClient>>,
+    connection_epoch: u64,
     subscriptions: SubscriptionState,
     snapshot_timeout: Duration,
 ) -> BookWork {
@@ -91,20 +94,13 @@ pub(crate) fn subscribe(
 
             let client = client
                 .ok_or_else(|| LighterWsError::Network("no active WebSocket client".into()))?;
-            let epoch = client.connection_epoch();
             let channel = LighterWsChannel::OrderBook(market_index).subscription_channel();
 
             if write.is_some() {
                 let payload =
                     serde_json::to_string(&LighterWsRequest::unsubscribe(channel.clone()))
                         .map_err(|e| LighterWsError::Client(e.to_string()))?;
-                client
-                    .send_text_on_connection(
-                        payload,
-                        Some(LIGHTER_WS_MESSAGE_RATE_LIMIT_KEY.as_slice()),
-                        epoch,
-                    )
-                    .await?;
+                send_on_connection(&client, SecretString::from(payload), connection_epoch).await?;
             }
 
             if subscriptions.get_reference_count(&topic) == 0 {
@@ -113,14 +109,8 @@ pub(crate) fn subscribe(
 
             let payload = serde_json::to_string(&LighterWsRequest::subscribe(channel))
                 .map_err(|e| LighterWsError::Client(e.to_string()))?;
-            client
-                .send_text_on_connection(
-                    payload,
-                    Some(LIGHTER_WS_MESSAGE_RATE_LIMIT_KEY.as_slice()),
-                    epoch,
-                )
-                .await?;
-            Ok::<_, LighterWsError>(epoch)
+            send_on_connection(&client, SecretString::from(payload), connection_epoch).await?;
+            Ok::<_, LighterWsError>(connection_epoch)
         };
 
         let send = send_with_deadline(send, snapshot_timeout);

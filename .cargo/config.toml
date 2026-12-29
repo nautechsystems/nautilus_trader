@@ -5,7 +5,7 @@ rustdocflags = ["--cfg", "docsrs", "-D", "warnings"]
 [registries.crates-io]
 min-publish-age = "3 days"
 
-[target.'cfg(all())']
+[target."cfg(all())"]
 rustflags = ["-Dwarnings"]
 
 [target.'cfg(target_os = "linux")']

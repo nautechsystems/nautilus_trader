@@ -1850,6 +1850,7 @@ mod tests {
         let mut payload: serde_json::Value = serde_json::from_str(HTTP_ORDER_BOOK_DETAILS).unwrap();
         let config = &mut payload["order_book_details"][0]["market_config"];
         config["rfq_enabled"] = serde_json::json!(rfq_enabled);
+
         match funding_fee_discounts_enabled {
             Some(enabled) => config["funding_fee_discounts_enabled"] = serde_json::json!(enabled),
             None => {

@@ -41,6 +41,7 @@ from nautilus_trader.model import OmsType
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import TraderId
 from nautilus_trader.model import Venue
+from nautilus_trader.trading import OrderBookImbalance
 from nautilus_trader.trading import OrderBookImbalanceConfig
 
 
@@ -83,14 +84,15 @@ if __name__ == "__main__":
     for instrument in instruments:
         engine.add_instrument(instrument)
     engine.add_data(deltas)
-    engine.add_builtin_strategy(
-        "OrderBookImbalance",
-        OrderBookImbalanceConfig(
-            instrument_id=instruments[0].id,
-            max_trade_size=Quantity.from_str("1"),
-            book_type=BookType.L3_MBO,
-            dry_run=True,
-            log_interval=1_000,
+    engine.add_strategy(
+        OrderBookImbalance(
+            OrderBookImbalanceConfig(
+                instrument_id=instruments[0].id,
+                max_trade_size=Quantity.from_str("1"),
+                book_type=BookType.L3_MBO,
+                dry_run=True,
+                log_interval=1_000,
+            ),
         ),
     )
     engine.run()

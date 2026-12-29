@@ -30,7 +30,7 @@ use axum::{
     Router,
     body::Body,
     extract::{Query, Request},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     response::Response,
 };
 use jiff::Timestamp;
@@ -2889,6 +2889,228 @@ async fn test_futures_raw_cancel_order() {
     let response = result.unwrap();
     assert_eq!(response.result, KrakenApiResult::Success);
     assert_eq!(response.cancel_status.status, KrakenSendStatus::Cancelled);
+}
+
+/// The base URL of a venue answering every request with `body`.
+async fn serve_response(body: &str) -> String {
+    let body = body.to_string();
+    let app = Router::new().fallback(move || {
+        let body = body.clone();
+        async move { ([(header::CONTENT_TYPE, "application/json")], body) }
+    });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    format!("http://{addr}")
+}
+
+/// A futures client, with the test instrument cached, of a venue answering every request with
+/// `body`.
+async fn futures_client_answered_with(body: &str) -> KrakenFuturesHttpClient {
+    let client = KrakenFuturesHttpClient::with_credentials(
+        "test".to_string(),
+        "test".to_string(),
+        KrakenEnvironment::Live,
+        Some(serve_response(body).await),
+        10,
+        None,
+        None,
+        None,
+        None,
+        5,
+    )
+    .unwrap();
+
+    client.cache_instrument(create_test_futures_instrument());
+    client
+}
+
+/// A raw futures client of a venue answering every request with `body`.
+async fn futures_raw_client_answered_with(body: &str) -> KrakenFuturesRawHttpClient {
+    KrakenFuturesRawHttpClient::with_credentials(
+        "test".to_string(),
+        "test".to_string(),
+        KrakenEnvironment::Live,
+        Some(serve_response(body).await),
+        10,
+        None,
+        None,
+        None,
+        None,
+        5,
+    )
+    .unwrap()
+}
+
+/// Every order endpoint whose response model requires a status reports the codes of Kraken's error
+/// body.
+#[rstest]
+#[case::one_code(
+    r#"{"result":"error","error":"apiLimitExceeded","serverTime":"2026-12-27T00:00:00.000Z"}"#,
+    &["apiLimitExceeded"]
+)]
+#[case::repeated_code(
+    r#"{"result":"error","error":"apiLimitExceeded","errors":["apiLimitExceeded"]}"#,
+    &["apiLimitExceeded"]
+)]
+#[case::more_codes(
+    r#"{"result":"error","error":"apiLimitExceeded","errors":["Server Error"]}"#,
+    &["apiLimitExceeded", "Server Error"]
+)]
+#[tokio::test]
+async fn test_futures_raw_order_endpoints_report_error_codes(
+    #[case] body: &str,
+    #[case] expected: &[&str],
+) {
+    let client = futures_raw_client_answered_with(body).await;
+
+    let errors = [
+        client.submit_orders_batch(vec![]).await.unwrap_err(),
+        client.edit_orders_batch(vec![]).await.unwrap_err(),
+        client
+            .cancel_order(Some("V-1".to_string()), None)
+            .await
+            .unwrap_err(),
+        client.cancel_all_orders(None).await.unwrap_err(),
+    ];
+
+    for error in errors {
+        let KrakenHttpError::ApiError(codes) = error else {
+            panic!("expected an API error, was {error:?}");
+        };
+
+        assert_eq!(codes, expected);
+    }
+}
+
+/// A body that is not Kraken's error body alone stays unparsed, since it may report on an order.
+#[rstest]
+#[case::empty_code(r#"{"result":"error","error":""}"#)]
+#[case::no_code(r#"{"result":"error","errors":["authenticationError"]}"#)]
+#[case::code_under_success(r#"{"result":"success","error":"authenticationError"}"#)]
+#[case::code_beside_an_unreadable_item(
+    r#"{"result":"error","error":"authenticationError","batchStatus":[{"order_tag":"0"}]}"#
+)]
+#[tokio::test]
+async fn test_futures_raw_batch_leaves_another_body_unparsed(#[case] body: &str) {
+    let client = futures_raw_client_answered_with(body).await;
+
+    let error = client.submit_orders_batch(vec![]).await.unwrap_err();
+
+    assert!(matches!(error, KrakenHttpError::ParseError(_)), "{error:?}");
+}
+
+/// Items beside an error code are returned for each to settle its own order.
+#[rstest]
+#[tokio::test]
+async fn test_futures_raw_batch_returns_the_items_beside_an_error_code() {
+    let client = futures_raw_client_answered_with(
+        r#"{"result":"error","error":"authenticationError","batchStatus":[{"order_tag":"0","status":"placed","order_id":"F-1"}]}"#,
+    )
+    .await;
+
+    let response = client.submit_orders_batch(vec![]).await.unwrap();
+
+    assert_eq!(response.result, KrakenApiResult::Error);
+    assert_eq!(response.batch_status.len(), 1);
+    assert_eq!(response.batch_status[0].status, "placed");
+}
+
+/// A cancel succeeds only when Kraken reports success and says it canceled the order.
+#[rstest]
+#[case::canceled("success", "cancelled", true)]
+#[case::filled("success", "filled", false)]
+#[case::not_found("success", "notFound", false)]
+#[case::error_result("error", "cancelled", false)]
+#[tokio::test]
+async fn test_futures_domain_cancel_order_requires_a_cancelled_status(
+    #[case] result: &str,
+    #[case] status: &str,
+    #[case] canceled: bool,
+) {
+    let body = format!(
+        r#"{{"result":"{result}","cancelStatus":{{"status":"{status}","order_id":"V-1"}}}}"#
+    );
+    let client = futures_client_answered_with(&body).await;
+
+    let result = client
+        .cancel_order(
+            AccountId::from("KRAKEN-001"),
+            InstrumentId::from("PF_XBTUSD.KRAKEN"),
+            None,
+            Some(VenueOrderId::from("V-1")),
+        )
+        .await;
+
+    let expected = if canceled {
+        Ok(())
+    } else {
+        Err(format!("Order cancellation failed: {status}"))
+    };
+
+    assert_eq!(result.map_err(|e| e.to_string()), expected);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_futures_domain_cancel_orders_batch_counts_beside_a_filled_order() {
+    let client = futures_client_answered_with(
+        r#"{"result":"success","batchStatus":[{"order_id":"V-1","status":"cancelled"},{"order_id":"V-2","status":"filled"}]}"#,
+    )
+    .await;
+
+    let count = client
+        .cancel_orders_batch(vec![VenueOrderId::from("V-1"), VenueOrderId::from("V-2")])
+        .await
+        .unwrap();
+
+    assert_eq!(count, 1);
+}
+
+/// The statuses the batch methods return carry the code of Kraken's error body.
+#[rstest]
+#[tokio::test]
+async fn test_futures_domain_batches_report_the_error_code() {
+    let client =
+        futures_client_answered_with(r#"{"result":"error","error":"apiLimitExceeded"}"#).await;
+    let instrument_id = InstrumentId::from("PF_XBTUSD.KRAKEN");
+
+    let submitted = client
+        .submit_orders_batch(vec![(
+            instrument_id,
+            ClientOrderId::new("batch-error-1"),
+            ModelOrderSide::Buy,
+            ModelOrderType::Limit,
+            Quantity::from("1"),
+            TimeInForce::Gtc,
+            Some(Price::from("45000")),
+            None,
+            None,
+            false,
+            false,
+        )])
+        .await
+        .unwrap();
+    let edited = client
+        .edit_orders_batch(vec![(
+            instrument_id,
+            None,
+            Some(VenueOrderId::from("V-1")),
+            Some(Quantity::from("1")),
+            None,
+            None,
+        )])
+        .await
+        .unwrap();
+
+    let submitted: Vec<_> = submitted.into_iter().map(|status| status.status).collect();
+    assert_eq!(submitted, ["batch_error: API error: apiLimitExceeded"]);
+    assert_eq!(edited, ["batch_error: API error: apiLimitExceeded"]);
 }
 
 #[rstest]

@@ -53,18 +53,23 @@ registration path (importable controller configs) is Python-only.
 
 | Adapter             | Rust | Python |
 | ------------------- | ---- | ------ |
+| Aperiodic           | ✓    | ✓      |
 | Architect AX        | ✓    | ✓      |
 | Betfair             | ✓    | ✓      |
 | Binance             | ✓    | ✓      |
 | Blockchain          | ✓    | ✓      |
 | Bybit               | ✓    | ✓      |
+| CoinAPI             | ✓    | ✓      |
 | Coinbase            | ✓    | ✓      |
 | Databento           | ✓    | ✓      |
 | Deribit             | ✓    | ✓      |
 | Derive              | ✓    | ✓      |
 | dYdX                | ✓    | ✓      |
+| FinFeed             | ✓    | ✓      |
+| GridNews            | ✓    | ✓      |
 | Hyperliquid         | ✓    | ✓      |
 | Interactive Brokers | ✓    | ✓      |
+| Kalshi              | ✓    | ✓      |
 | Kraken              | ✓    | ✓      |
 | Lighter             | ✓    | ✓      |
 | OKX                 | ✓    | ✓      |
@@ -88,11 +93,11 @@ The Nautilus crates are published to
 
 ```toml
 [dependencies]
-nautilus-backtest = "0.70"
-nautilus-common = "0.70"
-nautilus-execution = "0.70"
-nautilus-model = { version = "0.70", features = ["test-support"] }
-nautilus-trading = { version = "0.70", features = ["examples"] }
+nautilus-backtest = "0.71"
+nautilus-common = "0.71"
+nautilus-execution = "0.71"
+nautilus-model = { version = "0.71", features = ["test-support"] }
+nautilus-trading = { version = "0.71", features = ["examples"] }
 
 anyhow = "1"
 log = "0.4"
@@ -102,8 +107,8 @@ For live trading, add the live crate and the adapter for your venue:
 
 ```toml
 [dependencies]
-nautilus-live = "0.70"
-nautilus-okx = "0.70"
+nautilus-live = "0.71"
+nautilus-okx = "0.71"
 ```
 
 To track the latest development branch, point all Nautilus dependencies at the same git source. This avoids
@@ -118,7 +123,7 @@ nautilus-model = { git = "https://github.com/nautechsystems/nautilus_trader.git"
 nautilus-trading = { git = "https://github.com/nautechsystems/nautilus_trader.git", branch = "develop", features = ["examples"] }
 ```
 
-The minimum supported Rust version (MSRV) is **1.100.1**.
+The minimum supported Rust version (MSRV) is **1.101.0**.
 
 ### Feature flags
 
@@ -221,32 +226,25 @@ sizes, submits capped FOK or IOC limit orders, and supports dry-run signal repor
 
 The `Strategy` trait provides order methods through the facade:
 
-| Method                | Action                                    |
-| --------------------- | ----------------------------------------- |
-| `submit_order`        | Submit a new order to the venue.          |
-| `submit_order_list`   | Submit a list of contingent orders.       |
-| `modify_order`        | Modify price, quantity, or trigger price. |
-| `cancel_order`        | Cancel a specific order.                  |
-| `cancel_orders`       | Cancel a filtered set of orders.          |
-| `cancel_all_orders`   | Cancel all orders for an instrument.      |
-| `close_position`      | Close a position with a market order.     |
-| `close_all_positions` | Close all open positions.                 |
+| Method                   | Action                                                                                    |
+| ------------------------ | ----------------------------------------------------------------------------------------- |
+| `submit_order`           | Submit a new order to the venue.                                                          |
+| `submit_order_with`      | Build a submission with `position_id`, `client_id`, or `params`; finalize with `.call()`. |
+| `submit_order_list`      | Submit a list of orders.                                                                  |
+| `submit_order_list_with` | Build a list submission with options; finalize with `.call()`.                            |
+| `modify_order`           | Modify price, quantity, or trigger price.                                                 |
+| `cancel_order`           | Cancel a specific order.                                                                  |
+| `cancel_orders`          | Cancel a filtered set of orders.                                                          |
+| `cancel_all_orders`      | Cancel all orders for an instrument.                                                      |
+| `close_position`         | Close a position with a market order.                                                     |
+| `close_all_positions`    | Close all open positions.                                                                 |
 
-The `OrderApi` (accessed through `self.order()`) builds orders and order lists:
+The `OrderApi` (accessed through `self.order()`) provides `bon` builders and direct methods:
 
-- `generate_client_order_id`
-- `generate_order_list_id`
-- `market`
-- `limit`
-- `stop_market`
-- `stop_limit`
-- `market_to_limit`
-- `market_if_touched`
-- `limit_if_touched`
-- `trailing_stop_market`
-- `trailing_stop_limit`
-- `bracket`
-- `create_list`
+- **Order and bracket builders (finalize with `.call()`)**: `market`, `limit`, `stop_market`,
+  `stop_limit`, `market_to_limit`, `market_if_touched`, `limit_if_touched`,
+  `trailing_stop_market`, `trailing_stop_limit`, and `bracket`.
+- **List and ID methods**: `create_list`, `generate_client_order_id`, and `generate_order_list_id`.
 
 ### Cache and clock access
 
@@ -366,8 +364,9 @@ and
 
 ### Running Rust components
 
-Rust strategies and actors can run through two paths. The examples below use strategies, but the same pattern
-applies to bundled actors through `add_actor` (pure Rust) and `add_builtin_actor` (from Python).
+Rust strategies, actors, and execution algorithms can run through two paths. The examples below use
+strategies, but the same pattern applies to actors through `add_actor` and to execution algorithms through
+`add_exec_algorithm`.
 
 #### Pure Rust
 
@@ -383,16 +382,17 @@ node.run().await?;
 See [Run Live Trading (Rust)](../how_to/run_rust_live_trading.md) for a
 full walkthrough.
 
-#### Built-in examples from Python
+#### Bundled Rust components from Python
 
-Pass a type name and config to `add_builtin_strategy` to register a
-built-in example strategy from Python. This path exists to single-source
-the bundled example strategy code across Rust and Python docs, examples,
-and tests. It is not a first-class extension path for adding native
-strategies. For custom native components, use pure Rust.
+Construct a bundled component from its config, then register it with the same methods as a Python
+component. The component runs in Rust. Each instance registers once, so construct another instance for
+each engine or node.
+
+These classes cover the components that ship with NautilusTrader. Python cannot subclass them. For
+custom native components, use pure Rust.
 
 ```python
-from nautilus_trader.trading import GridMarketMakerConfig
+from nautilus_trader.trading import GridMarketMaker, GridMarketMakerConfig
 
 config = GridMarketMakerConfig(
     instrument_id=InstrumentId.from_str("BTC-USDT-SWAP.OKX"),
@@ -402,29 +402,24 @@ config = GridMarketMakerConfig(
     grid_step_bps=15,
 )
 
-node.add_builtin_strategy("GridMarketMaker", config)
+node.add_strategy(GridMarketMaker(config))
 ```
 
-Built-in strategy configs:
+`BacktestEngine`, `BacktestNode`, and `LiveNode` accept these classes, except that only `LiveNode`
+accepts `DataTester` and `ExecTester`. `BacktestNode` methods take the run config ID first.
 
-| Config                       | Strategy               |
-| ---------------------------- | ---------------------- |
-| `CompositeMarketMakerConfig` | `CompositeMarketMaker` |
-| `DeltaNeutralVolConfig`      | `DeltaNeutralVol`      |
-| `EmaCrossConfig`             | `EmaCross`             |
-| `ExecTesterConfig`           | `ExecTester`           |
-| `GridMarketMakerConfig`      | `GridMarketMaker`      |
-| `HurstVpinDirectionalConfig` | `HurstVpinDirectional` |
-| `OrderBookImbalanceConfig`   | `OrderBookImbalance`   |
-
-`add_builtin_actor` follows the same bundled-only rule for actors used by
-examples and tests.
-
-Built-in actor configs (through `add_builtin_actor`):
-
-| Config             | Actor        |
-| ------------------ | ------------ |
-| `DataTesterConfig` | `DataTester` |
+| Class                  | Config                       | Module                    | Method               |
+| ---------------------- | ---------------------------- | ------------------------- | -------------------- |
+| `CompositeMarketMaker` | `CompositeMarketMakerConfig` | `nautilus_trader.trading` | `add_strategy`       |
+| `DeltaNeutralVol`      | `DeltaNeutralVolConfig`      | `nautilus_trader.trading` | `add_strategy`       |
+| `EmaCross`             | `EmaCrossConfig`             | `nautilus_trader.trading` | `add_strategy`       |
+| `GridMarketMaker`      | `GridMarketMakerConfig`      | `nautilus_trader.trading` | `add_strategy`       |
+| `HurstVpinDirectional` | `HurstVpinDirectionalConfig` | `nautilus_trader.trading` | `add_strategy`       |
+| `OrderBookImbalance`   | `OrderBookImbalanceConfig`   | `nautilus_trader.trading` | `add_strategy`       |
+| `SplitAlgorithm`       | `ExecutionAlgorithmConfig`   | `nautilus_trader.trading` | `add_exec_algorithm` |
+| `TwapAlgorithm`        | `ExecutionAlgorithmConfig`   | `nautilus_trader.trading` | `add_exec_algorithm` |
+| `DataTester`           | `DataTesterConfig`           | `nautilus_trader.testkit` | `add_actor`          |
+| `ExecTester`           | `ExecTesterConfig`           | `nautilus_trader.testkit` | `add_strategy`       |
 
 ## Backtesting
 

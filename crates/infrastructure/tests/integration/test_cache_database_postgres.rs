@@ -107,7 +107,11 @@ mod serial_tests {
     use tokio::process::Command;
     use ustr::Ustr;
 
-    use crate::position_reopen::{ReplayMode, check_netting_position_reopen};
+    use crate::{
+        order_list_restart::check_order_lists_restored_with_unused_ids,
+        position_archive_restart::check_archived_cycles_survive_restarts,
+        position_reopen::{ReplayMode, check_netting_position_reopen},
+    };
 
     const POSTGRES_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -4961,6 +4965,45 @@ mod serial_tests {
         );
         cache.flush_db().unwrap();
         cache.dispose();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_order_lists_survive_cache_restart() {
+        let trader_id = TraderId::from(format!("lists-{}", UUID4::new()));
+        let adapter = get_test_pg_cache_database_for_trader(trader_id)
+            .await
+            .unwrap();
+        let mut restarted = Box::pin(check_order_lists_restored_with_unused_ids(
+            Box::new(adapter),
+            &PostgresCacheConfig::default(),
+            CacheConfig::default(),
+            trader_id,
+        ))
+        .await;
+        restarted.flush().unwrap();
+        restarted.close().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_archived_position_cycles_survive_restarts() {
+        let trader_id = TraderId::from(format!("archive-{}", UUID4::new()));
+        let adapter = get_test_pg_cache_database_for_trader(trader_id)
+            .await
+            .unwrap();
+        let mut restarted = Box::pin(check_archived_cycles_survive_restarts(
+            Box::new(adapter),
+            &PostgresCacheConfig::default(),
+            CacheConfig::default(),
+            trader_id,
+        ))
+        .await;
+        restarted.close().unwrap();
+
+        // A cache flush keeps position archives, so clear every table instead
+        let database = get_test_pg_cache_database_for_trader(trader_id)
+            .await
+            .unwrap();
+        reset_test_database(&database).await;
     }
 
     #[rstest]

@@ -884,16 +884,14 @@ pub fn mantissa_exponent_to_fixed_i128(
         });
     }
 
-    let scale = POWERS_OF_10.get(usize::from(scale_exp)).map_or_else(
-        || 10_i128.pow(u32::from(scale_exp)),
-        |&scale| i128::from(scale),
-    );
-
-    mantissa
-        .checked_mul(scale)
-        .ok_or_else(|| CorrectnessError::PredicateViolation {
-            message: "Overflow when scaling mantissa to fixed precision".to_string(),
-        })
+    // Separate products let LLVM specialize the checked multiply for u64 table entries
+    match POWERS_OF_10.get(usize::from(scale_exp)) {
+        Some(&scale) => mantissa.checked_mul(i128::from(scale)),
+        None => mantissa.checked_mul(10_i128.pow(u32::from(scale_exp))),
+    }
+    .ok_or_else(|| CorrectnessError::PredicateViolation {
+        message: "Overflow when scaling mantissa to fixed precision".to_string(),
+    })
 }
 
 pub(crate) fn mantissa_exponent_to_raw_checked<R>(

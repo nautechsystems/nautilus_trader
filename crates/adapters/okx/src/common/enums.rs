@@ -367,6 +367,7 @@ pub enum OKXInstrumentStatus {
     PostOnly,
     Rebase,
     Settling,
+    Expired,
     /// Unknown or future status.
     #[serde(other)]
     Unknown,
@@ -829,247 +830,6 @@ impl From<TriggerType> for OKXTriggerType {
             TriggerType::IndexPrice => Self::Index,
             _ => Self::Last,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::str::FromStr;
-
-    use nautilus_model::enums::{GreeksConvention, OptionKind, OrderStatus, OrderType};
-    use rstest::rstest;
-
-    use super::{
-        OKXAlgoOrderStatus, OKXAlgoOrderType, OKXGreeksType, OKXOptionType, OKXOrderCategory,
-        OKXOrderStatus, OKXOrderType, OKXPriceType, OKXRpiPermission, OKXTriggerType,
-    };
-
-    #[rstest]
-    fn test_okx_trigger_type_from_str_accepts_snake_case_values() {
-        assert_eq!(
-            OKXTriggerType::from_str("last").unwrap(),
-            OKXTriggerType::Last
-        );
-        assert_eq!(
-            OKXTriggerType::from_str("mark").unwrap(),
-            OKXTriggerType::Mark
-        );
-        assert_eq!(
-            OKXTriggerType::from_str("index").unwrap(),
-            OKXTriggerType::Index
-        );
-    }
-
-    #[rstest]
-    #[case(OKXGreeksType::Bs, "\"BS\"")]
-    #[case(OKXGreeksType::Pa, "\"PA\"")]
-    fn test_greeks_type_serde_roundtrip(#[case] input: OKXGreeksType, #[case] expected: &str) {
-        let json = serde_json::to_string(&input).unwrap();
-        assert_eq!(json, expected);
-        let parsed: OKXGreeksType = serde_json::from_str(expected).unwrap();
-        assert_eq!(parsed, input);
-    }
-
-    #[rstest]
-    fn test_greeks_type_default_is_bs() {
-        assert_eq!(OKXGreeksType::default(), OKXGreeksType::Bs);
-    }
-
-    #[rstest]
-    fn test_greeks_type_from_u8() {
-        assert_eq!(OKXGreeksType::from(0_u8), OKXGreeksType::Bs);
-        assert_eq!(OKXGreeksType::from(1_u8), OKXGreeksType::Pa);
-        assert_eq!(OKXGreeksType::from(99_u8), OKXGreeksType::Bs);
-    }
-
-    #[rstest]
-    #[case(GreeksConvention::BlackScholes, OKXGreeksType::Bs)]
-    #[case(GreeksConvention::PriceAdjusted, OKXGreeksType::Pa)]
-    fn test_greeks_type_convention_roundtrip(
-        #[case] convention: GreeksConvention,
-        #[case] expected: OKXGreeksType,
-    ) {
-        let mapped: OKXGreeksType = convention.into();
-        assert_eq!(mapped, expected);
-        let back: GreeksConvention = mapped.into();
-        assert_eq!(back, convention);
-    }
-
-    #[rstest]
-    fn test_op_fok_serializes_to_snake_case() {
-        let json = serde_json::to_string(&OKXOrderType::OpFok).unwrap();
-        assert_eq!(json, "\"op_fok\"");
-    }
-
-    #[rstest]
-    fn test_op_fok_deserializes_from_snake_case() {
-        let parsed: OKXOrderType = serde_json::from_str("\"op_fok\"").unwrap();
-        assert_eq!(parsed, OKXOrderType::OpFok);
-    }
-
-    #[rstest]
-    fn test_op_fok_converts_to_limit_order_type() {
-        let order_type: OrderType = OKXOrderType::OpFok.try_into().unwrap();
-        assert_eq!(order_type, OrderType::Limit);
-    }
-
-    #[rstest]
-    fn test_rpi_order_type_serializes_current_name_and_reads_legacy_alias() {
-        assert_eq!(
-            serde_json::to_string(&OKXOrderType::Rpi).unwrap(),
-            "\"rpi\""
-        );
-        assert_eq!(
-            serde_json::from_str::<OKXOrderType>("\"elp\"").unwrap(),
-            OKXOrderType::Rpi
-        );
-        assert_eq!(
-            OrderType::try_from(OKXOrderType::Rpi).unwrap(),
-            OrderType::Limit
-        );
-    }
-
-    #[rstest]
-    #[case("\"0\"", OKXRpiPermission::Disabled)]
-    #[case("\"1\"", OKXRpiPermission::Enabled)]
-    #[case("\"2\"", OKXRpiPermission::Permitted)]
-    fn test_rpi_permission_deserializes_string_codes(
-        #[case] json: &str,
-        #[case] expected: OKXRpiPermission,
-    ) {
-        assert_eq!(
-            serde_json::from_str::<OKXRpiPermission>(json).unwrap(),
-            expected
-        );
-    }
-
-    #[rstest]
-    #[case::call(OKXOptionType::Call, Ok(OptionKind::Call))]
-    #[case::put(OKXOptionType::Put, Ok(OptionKind::Put))]
-    #[case::none(OKXOptionType::None, Err(OKXOptionType::None))]
-    fn test_try_from_okx_option_type(
-        #[case] input: OKXOptionType,
-        #[case] expected: Result<OptionKind, OKXOptionType>,
-    ) {
-        let actual: Result<OptionKind, OKXOptionType> = input.try_into();
-        assert_eq!(actual, expected);
-    }
-
-    #[rstest]
-    #[case::canceled(OrderStatus::Canceled, Ok(OKXOrderStatus::Canceled))]
-    #[case::accepted(OrderStatus::Accepted, Ok(OKXOrderStatus::Live))]
-    #[case::partially_filled(OrderStatus::PartiallyFilled, Ok(OKXOrderStatus::PartiallyFilled))]
-    #[case::filled(OrderStatus::Filled, Ok(OKXOrderStatus::Filled))]
-    #[case::submitted(OrderStatus::Submitted, Err(OrderStatus::Submitted))]
-    #[case::pending_update(OrderStatus::PendingUpdate, Err(OrderStatus::PendingUpdate))]
-    #[case::pending_cancel(OrderStatus::PendingCancel, Err(OrderStatus::PendingCancel))]
-    #[case::triggered(OrderStatus::Triggered, Err(OrderStatus::Triggered))]
-    #[case::expired(OrderStatus::Expired, Err(OrderStatus::Expired))]
-    #[case::rejected(OrderStatus::Rejected, Err(OrderStatus::Rejected))]
-    fn test_try_from_order_status(
-        #[case] input: OrderStatus,
-        #[case] expected: Result<OKXOrderStatus, OrderStatus>,
-    ) {
-        let actual: Result<OKXOrderStatus, OrderStatus> = input.try_into();
-        assert_eq!(actual, expected);
-    }
-
-    #[rstest]
-    #[case::live(OKXOrderStatus::Live, Ok(OrderStatus::Accepted))]
-    #[case::partially_filled(OKXOrderStatus::PartiallyFilled, Ok(OrderStatus::PartiallyFilled))]
-    #[case::filled(OKXOrderStatus::Filled, Ok(OrderStatus::Filled))]
-    #[case::canceled(OKXOrderStatus::Canceled, Ok(OrderStatus::Canceled))]
-    #[case::mmp_canceled(OKXOrderStatus::MmpCanceled, Ok(OrderStatus::Canceled))]
-    #[case::unknown(OKXOrderStatus::Unknown, Err(OKXOrderStatus::Unknown))]
-    fn test_try_from_okx_order_status(
-        #[case] input: OKXOrderStatus,
-        #[case] expected: Result<OrderStatus, OKXOrderStatus>,
-    ) {
-        let actual: Result<OrderStatus, OKXOrderStatus> = input.try_into();
-        assert_eq!(actual, expected);
-    }
-
-    #[rstest]
-    #[case::live(OKXAlgoOrderStatus::Live, Ok(OrderStatus::Accepted))]
-    #[case::pause(OKXAlgoOrderStatus::Pause, Ok(OrderStatus::Accepted))]
-    #[case::effective(OKXAlgoOrderStatus::Effective, Ok(OrderStatus::Triggered))]
-    #[case::order_placed(OKXAlgoOrderStatus::OrderPlaced, Ok(OrderStatus::Triggered))]
-    #[case::partially_effective(OKXAlgoOrderStatus::PartiallyEffective, Ok(OrderStatus::Triggered))]
-    #[case::filled(OKXAlgoOrderStatus::Filled, Ok(OrderStatus::Filled))]
-    #[case::canceled(OKXAlgoOrderStatus::Canceled, Ok(OrderStatus::Canceled))]
-    #[case::order_failed(OKXAlgoOrderStatus::OrderFailed, Ok(OrderStatus::Rejected))]
-    #[case::partially_failed(OKXAlgoOrderStatus::PartiallyFailed, Ok(OrderStatus::Rejected))]
-    #[case::unknown(OKXAlgoOrderStatus::Unknown, Err(OKXAlgoOrderStatus::Unknown))]
-    fn test_try_from_okx_algo_order_status(
-        #[case] input: OKXAlgoOrderStatus,
-        #[case] expected: Result<OrderStatus, OKXAlgoOrderStatus>,
-    ) {
-        let actual: Result<OrderStatus, OKXAlgoOrderStatus> = input.try_into();
-        assert_eq!(actual, expected);
-    }
-
-    #[rstest]
-    fn test_okx_order_status_deserializes_unknown_state_as_unknown() {
-        let parsed: OKXOrderStatus = serde_json::from_str("\"future_state\"").unwrap();
-        assert_eq!(parsed, OKXOrderStatus::Unknown);
-
-        let parsed: OKXOrderStatus = serde_json::from_str("\"mmp_canceled\"").unwrap();
-        assert_eq!(parsed, OKXOrderStatus::MmpCanceled);
-    }
-
-    #[rstest]
-    fn test_okx_algo_order_status_deserializes_unknown_state_as_unknown() {
-        let parsed: OKXAlgoOrderStatus = serde_json::from_str("\"future_state\"").unwrap();
-        assert_eq!(parsed, OKXAlgoOrderStatus::Unknown);
-    }
-
-    #[rstest]
-    fn test_okx_order_type_deserializes_unknown_type_as_other() {
-        let parsed: OKXOrderType = serde_json::from_str("\"future_ord_type\"").unwrap();
-        assert_eq!(parsed, OKXOrderType::Other);
-    }
-
-    #[rstest]
-    fn test_okx_algo_order_type_deserializes_chase_and_unknown() {
-        let parsed: OKXAlgoOrderType = serde_json::from_str("\"chase\"").unwrap();
-        assert_eq!(parsed, OKXAlgoOrderType::Chase);
-
-        let parsed: OKXAlgoOrderType = serde_json::from_str("\"future_algo_type\"").unwrap();
-        assert_eq!(parsed, OKXAlgoOrderType::Other);
-    }
-
-    #[rstest]
-    fn test_okx_algo_order_type_deserializes_smart_iceberg() {
-        let parsed: OKXAlgoOrderType = serde_json::from_str("\"smart_iceberg\"").unwrap();
-        assert_eq!(parsed, OKXAlgoOrderType::SmartIceberg);
-
-        let json = serde_json::to_string(&OKXAlgoOrderType::SmartIceberg).unwrap();
-        assert_eq!(json, "\"smart_iceberg\"");
-    }
-
-    #[rstest]
-    fn test_okx_order_category_deserializes_auto_conversion() {
-        let parsed: OKXOrderCategory = serde_json::from_str("\"auto_conversion\"").unwrap();
-        assert_eq!(parsed, OKXOrderCategory::AutoConversion);
-
-        let json = serde_json::to_string(&OKXOrderCategory::AutoConversion).unwrap();
-        assert_eq!(json, "\"auto_conversion\"");
-    }
-
-    #[rstest]
-    #[case("\"\"", OKXPriceType::None)]
-    #[case("\"px\"", OKXPriceType::Px)]
-    #[case("\"pxUsd\"", OKXPriceType::Usd)]
-    #[case("\"pxVol\"", OKXPriceType::Vol)]
-    fn test_okx_price_type_deserializes_documented_values(
-        #[case] json: &str,
-        #[case] expected: OKXPriceType,
-    ) {
-        let parsed: OKXPriceType = serde_json::from_str(json).unwrap();
-        assert_eq!(parsed, expected);
-
-        let serialized = serde_json::to_string(&expected).unwrap();
-        assert_eq!(serialized, json);
     }
 }
 
@@ -1768,4 +1528,245 @@ pub enum OKXRegion {
     Eea,
     /// United States and Australia endpoints (accounts registered on app.okx.com).
     Us,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use nautilus_model::enums::{GreeksConvention, OptionKind, OrderStatus, OrderType};
+    use rstest::rstest;
+
+    use super::{
+        OKXAlgoOrderStatus, OKXAlgoOrderType, OKXGreeksType, OKXOptionType, OKXOrderCategory,
+        OKXOrderStatus, OKXOrderType, OKXPriceType, OKXRpiPermission, OKXTriggerType,
+    };
+
+    #[rstest]
+    fn test_okx_trigger_type_from_str_accepts_snake_case_values() {
+        assert_eq!(
+            OKXTriggerType::from_str("last").unwrap(),
+            OKXTriggerType::Last
+        );
+        assert_eq!(
+            OKXTriggerType::from_str("mark").unwrap(),
+            OKXTriggerType::Mark
+        );
+        assert_eq!(
+            OKXTriggerType::from_str("index").unwrap(),
+            OKXTriggerType::Index
+        );
+    }
+
+    #[rstest]
+    #[case(OKXGreeksType::Bs, "\"BS\"")]
+    #[case(OKXGreeksType::Pa, "\"PA\"")]
+    fn test_greeks_type_serde_roundtrip(#[case] input: OKXGreeksType, #[case] expected: &str) {
+        let json = serde_json::to_string(&input).unwrap();
+        assert_eq!(json, expected);
+        let parsed: OKXGreeksType = serde_json::from_str(expected).unwrap();
+        assert_eq!(parsed, input);
+    }
+
+    #[rstest]
+    fn test_greeks_type_default_is_bs() {
+        assert_eq!(OKXGreeksType::default(), OKXGreeksType::Bs);
+    }
+
+    #[rstest]
+    fn test_greeks_type_from_u8() {
+        assert_eq!(OKXGreeksType::from(0_u8), OKXGreeksType::Bs);
+        assert_eq!(OKXGreeksType::from(1_u8), OKXGreeksType::Pa);
+        assert_eq!(OKXGreeksType::from(99_u8), OKXGreeksType::Bs);
+    }
+
+    #[rstest]
+    #[case(GreeksConvention::BlackScholes, OKXGreeksType::Bs)]
+    #[case(GreeksConvention::PriceAdjusted, OKXGreeksType::Pa)]
+    fn test_greeks_type_convention_roundtrip(
+        #[case] convention: GreeksConvention,
+        #[case] expected: OKXGreeksType,
+    ) {
+        let mapped: OKXGreeksType = convention.into();
+        assert_eq!(mapped, expected);
+        let back: GreeksConvention = mapped.into();
+        assert_eq!(back, convention);
+    }
+
+    #[rstest]
+    fn test_op_fok_serializes_to_snake_case() {
+        let json = serde_json::to_string(&OKXOrderType::OpFok).unwrap();
+        assert_eq!(json, "\"op_fok\"");
+    }
+
+    #[rstest]
+    fn test_op_fok_deserializes_from_snake_case() {
+        let parsed: OKXOrderType = serde_json::from_str("\"op_fok\"").unwrap();
+        assert_eq!(parsed, OKXOrderType::OpFok);
+    }
+
+    #[rstest]
+    fn test_op_fok_converts_to_limit_order_type() {
+        let order_type: OrderType = OKXOrderType::OpFok.try_into().unwrap();
+        assert_eq!(order_type, OrderType::Limit);
+    }
+
+    #[rstest]
+    fn test_rpi_order_type_serializes_current_name_and_reads_legacy_alias() {
+        assert_eq!(
+            serde_json::to_string(&OKXOrderType::Rpi).unwrap(),
+            "\"rpi\""
+        );
+        assert_eq!(
+            serde_json::from_str::<OKXOrderType>("\"elp\"").unwrap(),
+            OKXOrderType::Rpi
+        );
+        assert_eq!(
+            OrderType::try_from(OKXOrderType::Rpi).unwrap(),
+            OrderType::Limit
+        );
+    }
+
+    #[rstest]
+    #[case("\"0\"", OKXRpiPermission::Disabled)]
+    #[case("\"1\"", OKXRpiPermission::Enabled)]
+    #[case("\"2\"", OKXRpiPermission::Permitted)]
+    fn test_rpi_permission_deserializes_string_codes(
+        #[case] json: &str,
+        #[case] expected: OKXRpiPermission,
+    ) {
+        assert_eq!(
+            serde_json::from_str::<OKXRpiPermission>(json).unwrap(),
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::call(OKXOptionType::Call, Ok(OptionKind::Call))]
+    #[case::put(OKXOptionType::Put, Ok(OptionKind::Put))]
+    #[case::none(OKXOptionType::None, Err(OKXOptionType::None))]
+    fn test_try_from_okx_option_type(
+        #[case] input: OKXOptionType,
+        #[case] expected: Result<OptionKind, OKXOptionType>,
+    ) {
+        let actual: Result<OptionKind, OKXOptionType> = input.try_into();
+        assert_eq!(actual, expected);
+    }
+
+    #[rstest]
+    #[case::canceled(OrderStatus::Canceled, Ok(OKXOrderStatus::Canceled))]
+    #[case::accepted(OrderStatus::Accepted, Ok(OKXOrderStatus::Live))]
+    #[case::partially_filled(OrderStatus::PartiallyFilled, Ok(OKXOrderStatus::PartiallyFilled))]
+    #[case::filled(OrderStatus::Filled, Ok(OKXOrderStatus::Filled))]
+    #[case::submitted(OrderStatus::Submitted, Err(OrderStatus::Submitted))]
+    #[case::pending_update(OrderStatus::PendingUpdate, Err(OrderStatus::PendingUpdate))]
+    #[case::pending_cancel(OrderStatus::PendingCancel, Err(OrderStatus::PendingCancel))]
+    #[case::triggered(OrderStatus::Triggered, Err(OrderStatus::Triggered))]
+    #[case::expired(OrderStatus::Expired, Err(OrderStatus::Expired))]
+    #[case::rejected(OrderStatus::Rejected, Err(OrderStatus::Rejected))]
+    fn test_try_from_order_status(
+        #[case] input: OrderStatus,
+        #[case] expected: Result<OKXOrderStatus, OrderStatus>,
+    ) {
+        let actual: Result<OKXOrderStatus, OrderStatus> = input.try_into();
+        assert_eq!(actual, expected);
+    }
+
+    #[rstest]
+    #[case::live(OKXOrderStatus::Live, Ok(OrderStatus::Accepted))]
+    #[case::partially_filled(OKXOrderStatus::PartiallyFilled, Ok(OrderStatus::PartiallyFilled))]
+    #[case::filled(OKXOrderStatus::Filled, Ok(OrderStatus::Filled))]
+    #[case::canceled(OKXOrderStatus::Canceled, Ok(OrderStatus::Canceled))]
+    #[case::mmp_canceled(OKXOrderStatus::MmpCanceled, Ok(OrderStatus::Canceled))]
+    #[case::unknown(OKXOrderStatus::Unknown, Err(OKXOrderStatus::Unknown))]
+    fn test_try_from_okx_order_status(
+        #[case] input: OKXOrderStatus,
+        #[case] expected: Result<OrderStatus, OKXOrderStatus>,
+    ) {
+        let actual: Result<OrderStatus, OKXOrderStatus> = input.try_into();
+        assert_eq!(actual, expected);
+    }
+
+    #[rstest]
+    #[case::live(OKXAlgoOrderStatus::Live, Ok(OrderStatus::Accepted))]
+    #[case::pause(OKXAlgoOrderStatus::Pause, Ok(OrderStatus::Accepted))]
+    #[case::effective(OKXAlgoOrderStatus::Effective, Ok(OrderStatus::Triggered))]
+    #[case::order_placed(OKXAlgoOrderStatus::OrderPlaced, Ok(OrderStatus::Triggered))]
+    #[case::partially_effective(OKXAlgoOrderStatus::PartiallyEffective, Ok(OrderStatus::Triggered))]
+    #[case::filled(OKXAlgoOrderStatus::Filled, Ok(OrderStatus::Filled))]
+    #[case::canceled(OKXAlgoOrderStatus::Canceled, Ok(OrderStatus::Canceled))]
+    #[case::order_failed(OKXAlgoOrderStatus::OrderFailed, Ok(OrderStatus::Rejected))]
+    #[case::partially_failed(OKXAlgoOrderStatus::PartiallyFailed, Ok(OrderStatus::Rejected))]
+    #[case::unknown(OKXAlgoOrderStatus::Unknown, Err(OKXAlgoOrderStatus::Unknown))]
+    fn test_try_from_okx_algo_order_status(
+        #[case] input: OKXAlgoOrderStatus,
+        #[case] expected: Result<OrderStatus, OKXAlgoOrderStatus>,
+    ) {
+        let actual: Result<OrderStatus, OKXAlgoOrderStatus> = input.try_into();
+        assert_eq!(actual, expected);
+    }
+
+    #[rstest]
+    fn test_okx_order_status_deserializes_unknown_state_as_unknown() {
+        let parsed: OKXOrderStatus = serde_json::from_str("\"future_state\"").unwrap();
+        assert_eq!(parsed, OKXOrderStatus::Unknown);
+
+        let parsed: OKXOrderStatus = serde_json::from_str("\"mmp_canceled\"").unwrap();
+        assert_eq!(parsed, OKXOrderStatus::MmpCanceled);
+    }
+
+    #[rstest]
+    fn test_okx_algo_order_status_deserializes_unknown_state_as_unknown() {
+        let parsed: OKXAlgoOrderStatus = serde_json::from_str("\"future_state\"").unwrap();
+        assert_eq!(parsed, OKXAlgoOrderStatus::Unknown);
+    }
+
+    #[rstest]
+    fn test_okx_order_type_deserializes_unknown_type_as_other() {
+        let parsed: OKXOrderType = serde_json::from_str("\"future_ord_type\"").unwrap();
+        assert_eq!(parsed, OKXOrderType::Other);
+    }
+
+    #[rstest]
+    fn test_okx_algo_order_type_deserializes_chase_and_unknown() {
+        let parsed: OKXAlgoOrderType = serde_json::from_str("\"chase\"").unwrap();
+        assert_eq!(parsed, OKXAlgoOrderType::Chase);
+
+        let parsed: OKXAlgoOrderType = serde_json::from_str("\"future_algo_type\"").unwrap();
+        assert_eq!(parsed, OKXAlgoOrderType::Other);
+    }
+
+    #[rstest]
+    fn test_okx_algo_order_type_deserializes_smart_iceberg() {
+        let parsed: OKXAlgoOrderType = serde_json::from_str("\"smart_iceberg\"").unwrap();
+        assert_eq!(parsed, OKXAlgoOrderType::SmartIceberg);
+
+        let json = serde_json::to_string(&OKXAlgoOrderType::SmartIceberg).unwrap();
+        assert_eq!(json, "\"smart_iceberg\"");
+    }
+
+    #[rstest]
+    fn test_okx_order_category_deserializes_auto_conversion() {
+        let parsed: OKXOrderCategory = serde_json::from_str("\"auto_conversion\"").unwrap();
+        assert_eq!(parsed, OKXOrderCategory::AutoConversion);
+
+        let json = serde_json::to_string(&OKXOrderCategory::AutoConversion).unwrap();
+        assert_eq!(json, "\"auto_conversion\"");
+    }
+
+    #[rstest]
+    #[case("\"\"", OKXPriceType::None)]
+    #[case("\"px\"", OKXPriceType::Px)]
+    #[case("\"pxUsd\"", OKXPriceType::Usd)]
+    #[case("\"pxVol\"", OKXPriceType::Vol)]
+    fn test_okx_price_type_deserializes_documented_values(
+        #[case] json: &str,
+        #[case] expected: OKXPriceType,
+    ) {
+        let parsed: OKXPriceType = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed, expected);
+
+        let serialized = serde_json::to_string(&expected).unwrap();
+        assert_eq!(serialized, json);
+    }
 }

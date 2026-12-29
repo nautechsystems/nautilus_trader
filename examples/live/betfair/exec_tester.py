@@ -44,6 +44,7 @@ from nautilus_trader.model import Quantity
 from nautilus_trader.model import StrategyId
 from nautilus_trader.model import TimeInForce
 from nautilus_trader.model import TraderId
+from nautilus_trader.testkit import ExecTester
 from nautilus_trader.testkit import ExecTesterConfig
 
 
@@ -91,26 +92,27 @@ def main() -> None:
         )
         .build()
     )
-    node.add_builtin_strategy(
-        "ExecTester",
-        ExecTesterConfig(
-            strategy_id=STRATEGY_ID,
-            instrument_id=instrument_id,
-            client_id=ClientId.from_str(BETFAIR),
-            external_order_instrument_ids=[instrument_id],
-            order_qty=Quantity.from_str(ORDER_QTY),
-            subscribe_quotes=False,
-            subscribe_trades=False,
-            open_position_on_start_qty=Decimal(ORDER_QTY),
-            open_position_time_in_force=TimeInForce.AT_THE_CLOSE,
-            enable_limit_buys=False,
-            enable_limit_sells=False,
-            cancel_orders_on_stop=True,
-            close_positions_on_stop=False,
-            reduce_only_on_stop=False,
-            dry_run=DRY_RUN,
-            can_unsubscribe=False,
-            log_data=False,
+    node.add_strategy(
+        ExecTester(
+            ExecTesterConfig(
+                strategy_id=STRATEGY_ID,
+                instrument_id=instrument_id,
+                client_id=ClientId.from_str(BETFAIR),
+                external_order_instrument_ids=[instrument_id],
+                order_qty=Quantity.from_str(ORDER_QTY),
+                subscribe_quotes=False,
+                subscribe_trades=False,
+                open_position_on_start_qty=Decimal(ORDER_QTY),
+                open_position_time_in_force=TimeInForce.AT_THE_CLOSE,
+                enable_limit_buys=False,
+                enable_limit_sells=False,
+                cancel_orders_on_stop=True,
+                close_positions_on_stop=False,
+                reduce_only_on_stop=False,
+                dry_run=DRY_RUN,
+                can_unsubscribe=False,
+                log_data=False,
+            ),
         ),
     )
 

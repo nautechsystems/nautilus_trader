@@ -61,8 +61,8 @@ pub enum DeriveWsError {
         method: String,
     },
 
-    /// No response arrived within the configured request timeout. The request
-    /// was sent, so the outcome of a state-changing write is unknown.
+    /// No response arrived within the configured request timeout. A state-changing
+    /// request may have expired locally or reached the venue.
     #[error("request `{method}` timed out before response was received")]
     Timeout {
         /// Method that was awaiting a response.
@@ -153,6 +153,33 @@ impl DeriveWsError {
             "14038: Signature expires at {signature_expiry}s, session key expires at {key_expiry}s; \
              use a key valid through the signature expiry",
         ))
+    }
+}
+
+pub(crate) type RequestResult<T> = std::result::Result<T, RequestFailure>;
+
+#[derive(Debug, Error)]
+pub(crate) enum RequestFailure {
+    #[error("request `{0}` timed out before dispatch")]
+    TimeoutNotSent(&'static str),
+    #[error(transparent)]
+    WebSocket(#[from] DeriveWsError),
+}
+
+impl From<serde_json::Error> for RequestFailure {
+    fn from(error: serde_json::Error) -> Self {
+        DeriveWsError::Serde(error).into()
+    }
+}
+
+impl From<RequestFailure> for DeriveWsError {
+    fn from(failure: RequestFailure) -> Self {
+        match failure {
+            RequestFailure::TimeoutNotSent(method) => Self::Timeout {
+                method: method.to_owned(),
+            },
+            RequestFailure::WebSocket(error) => error,
+        }
     }
 }
 

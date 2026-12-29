@@ -57,6 +57,7 @@ from nautilus_trader.model import AggressorSide
 from nautilus_trader.model import BarType
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import TraderId
+from nautilus_trader.testkit import DataTester
 from nautilus_trader.testkit import DataTesterConfig
 
 
@@ -124,17 +125,18 @@ async def main() -> None:
         .add_data_client(None, PolymarketDataClientFactory(), native)
         .build()
     )
-    node.add_builtin_actor(
-        "DataTester",
-        DataTesterConfig(
-            actor_id=ActorId("FinFeed-Live-DataTester"),
-            client_id=FINFEED_CLIENT_ID,
-            instrument_ids=[INSTRUMENT_ID],
-            subscribe_quotes=True,
-            subscribe_trades=True,
-            subscribe_book_deltas=True,
-            stats_interval_secs=0,
-            log_data=True,
+    node.add_actor(
+        DataTester(
+            DataTesterConfig(
+                actor_id=ActorId("FinFeed-Live-DataTester"),
+                client_id=FINFEED_CLIENT_ID,
+                instrument_ids=[INSTRUMENT_ID],
+                subscribe_quotes=True,
+                subscribe_trades=True,
+                subscribe_book_deltas=True,
+                stats_interval_secs=0,
+                log_data=True,
+            ),
         ),
     )
     observer = HistoryObserver()

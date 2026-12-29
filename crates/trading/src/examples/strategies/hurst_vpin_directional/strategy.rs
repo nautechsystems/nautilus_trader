@@ -271,20 +271,17 @@ impl HurstVpinDirectional {
     fn submit_entry(&mut self, side: OrderSide) -> anyhow::Result<()> {
         let instrument_id = self.config.instrument_id;
         let trade_size = self.config.trade_size;
-        let order = self.order().market(
-            instrument_id,
-            side,
-            trade_size,
-            Some(TimeInForce::Ioc),
-            None, // reduce_only
-            None, // quote_quantity
-            None, // exec_algorithm_id
-            None, // exec_algorithm_params
-            None, // tags
-            None, // client_order_id
-        );
+        let order = self
+            .order()
+            .market()
+            .instrument_id(instrument_id)
+            .order_side(side)
+            .quantity(trade_size)
+            .time_in_force(TimeInForce::Ioc)
+            .call();
         self.entry_order_id = Some(order.client_order_id());
-        if let Err(e) = self.submit_order(order, None, None, None) {
+
+        if let Err(e) = self.submit_order_with(order).call() {
             self.entry_order_id = None;
             return Err(e);
         }
@@ -313,21 +310,24 @@ impl HurstVpinDirectional {
             let Some(closing_side) = OrderCore::closing_side(side) else {
                 continue;
             };
-            let close_order = self.order().market(
-                instrument_id,
-                closing_side,
-                quantity,
-                Some(TimeInForce::Ioc),
-                Some(true), // reduce_only
-                None,
-                None,
-                None,
-                None,
-                None,
-            );
+
+            let close_order = self
+                .order()
+                .market()
+                .instrument_id(instrument_id)
+                .order_side(closing_side)
+                .quantity(quantity)
+                .time_in_force(TimeInForce::Ioc)
+                .reduce_only(true)
+                .call();
             let client_order_id = close_order.client_order_id();
             self.exit_order_ids.insert(client_order_id);
-            if let Err(e) = self.submit_order(close_order, Some(position_id), None, None) {
+
+            if let Err(e) = self
+                .submit_order_with(close_order)
+                .position_id(position_id)
+                .call()
+            {
                 self.exit_order_ids.remove(&client_order_id);
                 return Err(e);
             }

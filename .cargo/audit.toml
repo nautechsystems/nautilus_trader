@@ -30,5 +30,5 @@ ignore = [
   # no fixed releases exist; remove the ignores when upstream migrates.
   "RUSTSEC-2026-0543", # chrono via Arrow/DataFusion and object_store
   "RUSTSEC-2026-0555", # chrono-tz via Arrow/DataFusion
-  "RUSTSEC-2026-0542", # humantime via object_store
+  "RUSTSEC-2026-0542", # humantime via cucumber (dev-only)
 ]

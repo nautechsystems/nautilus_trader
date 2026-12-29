@@ -56,7 +56,7 @@ use nautilus_core::{
 };
 use nautilus_model::{
     data::{
-        Bar, BarType, BookOrder, FundingRateUpdate, IndexPriceUpdate, MarkPriceUpdate,
+        self, Bar, BarType, BookOrder, FundingRateUpdate, IndexPriceUpdate, MarkPriceUpdate,
         OrderBookDelta, OrderBookDeltas, TradeTick,
         bar::{get_bar_interval_ns, get_time_bar_bounds},
     },
@@ -96,10 +96,11 @@ use super::{
         OKXDeltaHedgeCurrency, OKXEventContractEvent, OKXEventContractMarket,
         OKXEventContractSeries, OKXFeeRate, OKXFundingRateHistory, OKXIndexTicker, OKXMarkPrice,
         OKXOptionSummary, OKXOrderAlgo, OKXOrderBookSnapshot, OKXOrderHistory,
-        OKXPlaceAlgoOrderRequest, OKXPlaceAlgoOrderResponse, OKXPlaceOrderRequest,
-        OKXPlaceOrderResponse, OKXPlaceSpreadOrderRequest, OKXPosition, OKXPositionHistory,
-        OKXPositionTier, OKXPriceLimit, OKXRpiOrderBookSnapshot, OKXServerTime, OKXSpread,
-        OKXSpreadOrder, OKXSpreadTrade, OKXTransactionDetail,
+        OKXPlaceAlgoOrderAck, OKXPlaceAlgoOrderEnvelope, OKXPlaceAlgoOrderRequest,
+        OKXPlaceAlgoOrderResponse, OKXPlaceOrderRequest, OKXPlaceOrderResponse,
+        OKXPlaceSpreadOrderRequest, OKXPosition, OKXPositionHistory, OKXPositionTier,
+        OKXPriceLimit, OKXRpiOrderBookSnapshot, OKXServerTime, OKXSpread, OKXSpreadOrder,
+        OKXSpreadTrade, OKXTransactionDetail, OKXTransactionDetailWithFillTime,
     },
     query::{
         ActivateFeatureParams, GetAccountBillsParams, GetAlgoOrderParams,
@@ -125,10 +126,10 @@ use crate::{
         consts::{
             OKX_FIELD_SCODE, OKX_FIELD_SMSG, OKX_HTTP_CANCEL_BATCH_SIZE, OKX_HTTP_URL,
             OKX_NAUTILUS_BROKER_ID, OKX_POST_ONLY_CANCEL_REASON, OKX_POST_ONLY_CANCEL_SOURCE,
-            OKX_SUPPORTED_ORDER_TYPES, okx_algo_target_currency, okx_market_target_currency,
-            okx_reduce_only_wire_value, spot_trade_quote_ccy_wire_value,
-            validate_algo_trigger_type, validate_order_time_in_force,
-            validate_regular_order_params,
+            OKX_SUPPORTED_ORDER_TYPES, instrument_family_in_scope, okx_algo_target_currency,
+            okx_market_target_currency, okx_reduce_only_wire_value,
+            spot_trade_quote_ccy_wire_value, validate_algo_trigger_type,
+            validate_order_time_in_force, validate_regular_order_params,
         },
         credential::Credential,
         enums::{
@@ -140,12 +141,12 @@ use crate::{
         models::OKXInstrument,
         parse::{
             INST_ID_CODE_INFO_KEY, TRADE_QUOTE_CCY_LIST_INFO_KEY, extract_inst_family,
-            is_okx_spread_symbol, is_order_status_report_more_advanced, okx_instrument_type,
-            okx_instrument_type_from_symbol, parse_account_state_with_completeness,
-            parse_base_quote_from_symbol, parse_candlestick, parse_fill_report, parse_funding_rate,
-            parse_index_price_update, parse_instrument_any, parse_instrument_id,
-            parse_mark_price_update, parse_millisecond_timestamp, parse_order_status_report,
-            parse_position_status_report, parse_price, parse_quantity,
+            is_okx_spread_symbol, is_order_status_report_more_advanced,
+            merge_event_series_definition, okx_instrument_type, okx_instrument_type_from_symbol,
+            parse_account_state_with_completeness, parse_base_quote_from_symbol, parse_candlestick,
+            parse_fill_report, parse_funding_rate, parse_index_price_update, parse_instrument_any,
+            parse_instrument_id, parse_mark_price_update, parse_millisecond_timestamp,
+            parse_order_status_report, parse_position_status_report, parse_price, parse_quantity,
             parse_spot_position_quantity, parse_spread_fill_report, parse_spread_instrument,
             parse_spread_order_status_report, parse_trade_tick, prefer_rpi_response_fields,
         },
@@ -181,6 +182,46 @@ impl OKXInstrumentDefinitionError {
             anyhow::anyhow!("expected instrument {requested}, received {received}"),
         )
     }
+}
+
+pub(crate) struct InstrumentMetadata {
+    pub(crate) symbol: Ustr,
+    pub(crate) ts_init: UnixNanos,
+    code: Option<u64>,
+    currencies: Vec<Ustr>,
+}
+
+impl InstrumentMetadata {
+    pub(crate) fn new(row: &OKXInstrument, ts_init: UnixNanos) -> Option<Self> {
+        (row.inst_id_code.is_some() || !row.trade_quote_ccy_list.is_empty()).then(|| Self {
+            symbol: row.inst_id,
+            ts_init,
+            code: row.inst_id_code,
+            currencies: row.trade_quote_ccy_list.clone(),
+        })
+    }
+}
+
+pub(crate) fn parse_instrument_batch(
+    rows: &[OKXInstrument],
+    ts_init: UnixNanos,
+    mut on_instrument: impl FnMut(&OKXInstrument, InstrumentAny),
+) -> Vec<String> {
+    let mut failures = Vec::new();
+
+    for row in rows {
+        if row.state == OKXInstrumentStatus::Preopen {
+            continue;
+        }
+
+        match parse_instrument_any(row, None, None, ts_init) {
+            Ok(Some(instrument)) => on_instrument(row, instrument),
+            Ok(None) => {}
+            Err(e) => failures.push(format!("Failed to parse instrument {}: {e}", row.inst_id)),
+        }
+    }
+
+    failures
 }
 
 fn unmatched_instrument_error(requested: InstrumentId, received: Option<Ustr>) -> anyhow::Error {
@@ -387,662 +428,6 @@ fn retry_after(headers: &HashMap<String, String>, now: Timestamp) -> Option<Dura
     delay
 }
 
-#[cfg(test)]
-mod tests {
-    use std::{collections::HashMap, time::Duration};
-
-    use anyhow::Context;
-    use nautilus_core::UnixNanos;
-    use nautilus_model::{
-        data::BarType,
-        identifiers::{InstrumentId, Symbol},
-        instruments::{
-            CryptoFuture, CryptoFuturesSpread, InstrumentAny,
-            stubs::{crypto_future_btcusdt, crypto_futures_spread_btc_deribit},
-        },
-    };
-    use nautilus_network::http::{HttpResponse, HttpStatus, StatusCode};
-    use rstest::rstest;
-    use rust_decimal::Decimal;
-    use serde::{Serialize, Serializer, ser::Error as _};
-
-    use super::{
-        Method, OKX_GLOBAL_RATE_KEY, OKXEnvironment, OKXHistoryCoverage, OKXHttpClient,
-        OKXHttpError, OKXInstrumentDefinitionError, OKXInstrumentType, OKXPlaceAlgoOrderAck,
-        OKXRawHttpClient, Timestamp, Ustr, decode_algo_order_ack, deserialize_okx_response,
-        parse_retry_after, reconciliation_history_page_limit, resolve_okx_error_code,
-        resolve_okx_error_message,
-    };
-    use crate::http::models::OKXFeeRate;
-
-    #[rstest]
-    #[case::missing(serde_json::json!({}), Some("A123"), None)]
-    #[case::null(serde_json::json!({"algoClOrdId": null, "clOrdId": null}), Some("A123"), None)]
-    #[case::empty(serde_json::json!({"algoClOrdId": "", "clOrdId": ""}), Some("A123"), Some(""))]
-    #[case::both(serde_json::json!({"algoClOrdId": "A123", "clOrdId": "A123"}), Some("A123"), Some("A123"))]
-    #[case::legacy(serde_json::json!({"algoClOrdId": "", "clOrdId": "A123"}), Some("A123"), Some(""))]
-    #[case::no_request_id(serde_json::json!({"algoClOrdId": ""}), None, Some(""))]
-    fn test_algo_submit_ack_accepts_optional_echoes(
-        #[case] mut row: serde_json::Value,
-        #[case] client_order_id: Option<&str>,
-        #[case] expected_echo: Option<&str>,
-    ) {
-        let algo_id = "18446744073709551616";
-        row["algoId"] = algo_id.into();
-        row["sCode"] = "0".into();
-        row["sMsg"] = "".into();
-        row["reqId"] = "REQ456".into();
-
-        let ack: OKXPlaceAlgoOrderAck = serde_json::from_value(row).unwrap();
-        let response = ack.into_response(client_order_id, None).unwrap();
-
-        assert_eq!(response.algo_id, algo_id);
-        assert_eq!(response.algo_cl_ord_id.as_deref(), expected_echo);
-        assert_eq!(response.s_code.as_deref(), Some("0"));
-        assert_eq!(response.s_msg.as_deref(), Some(""));
-        assert_eq!(response.req_id.as_deref(), Some("REQ456"));
-    }
-
-    #[rstest]
-    #[case::missing_code("sCode", serde_json::Value::Null, Some("A123"), "invalid result code")]
-    #[case::blank_code("sCode", "".into(), Some("A123"), "invalid result code")]
-    #[case::padded_code("sCode", " 0 ".into(), Some("A123"), "invalid result code")]
-    #[case::malformed_code("sCode", "error".into(), Some("A123"), "invalid result code")]
-    #[case::missing_id(
-        "algoId",
-        serde_json::Value::Null,
-        Some("A123"),
-        "invalid algo order ID"
-    )]
-    #[case::unicode_id("algoId", "\u{ff17}\u{ff10}\u{ff10}\u{ff13}".into(), Some("A123"), "invalid algo order ID")]
-    #[case::padded_id("algoId", "7003 ".into(), Some("A123"), "invalid algo order ID")]
-    #[case::whitespace_echo("algoClOrdId", " ".into(), Some("A123"), "mismatched client order ID")]
-    #[case::wrong_legacy_echo("clOrdId", "B456".into(), Some("A123"), "mismatched client order ID")]
-    #[case::unexpected_echo("algoClOrdId", "B456".into(), None, "mismatched client order ID")]
-    fn test_algo_submit_ack_rejects_invalid_evidence(
-        #[case] field: &str,
-        #[case] value: serde_json::Value,
-        #[case] client_order_id: Option<&str>,
-        #[case] expected: &str,
-    ) {
-        let mut row = serde_json::json!({"algoId": "7003", "sCode": "0", "clOrdId": ""});
-        if let Some(client_order_id) = client_order_id {
-            row["algoClOrdId"] = client_order_id.into();
-        }
-
-        row[field] = value;
-
-        let ack: OKXPlaceAlgoOrderAck = serde_json::from_value(row).unwrap();
-        assert!(matches!(
-            ack.into_response(client_order_id, None),
-            Err(OKXHttpError::ResponseDecoding(reason))
-                if reason == format!("Invalid algo order acknowledgment: {expected}")
-        ));
-    }
-
-    #[rstest]
-    #[case::forbidden(StatusCode::FORBIDDEN, false)]
-    #[case::throttled(StatusCode::TOO_MANY_REQUESTS, true)]
-    #[case::bad_gateway(StatusCode::BAD_GATEWAY, true)]
-    fn test_algo_submit_ack_preserves_unstructured_http_errors(
-        #[case] status: StatusCode,
-        #[case] retryable: bool,
-    ) {
-        let body = "<html>Gateway error</html>";
-        let retry_after = Some(Duration::from_secs(7));
-
-        let response = HttpResponse {
-            status: HttpStatus::new(status),
-            headers: HashMap::new(),
-            body: body.into(),
-        };
-
-        let error = decode_algo_order_ack(&response, retry_after, Some("A123")).unwrap_err();
-
-        if retryable {
-            assert!(matches!(
-                error,
-                OKXHttpError::RetryableStatus { status: actual, body: response_body, retry_after: delay }
-                    if actual == status && response_body == body && delay == retry_after
-            ));
-        } else {
-            assert!(matches!(
-                error,
-                OKXHttpError::UnexpectedStatus { status: actual, body: response_body }
-                    if actual == status && response_body == body
-            ));
-        }
-    }
-
-    #[rstest]
-    #[case::null_data(
-        r#"{"code":"50113","msg":"Invalid signature","data":null}"#,
-        "50113",
-        "Invalid signature"
-    )]
-    #[case::blank_message(
-        r#"{"code":"1","msg":" ","data":[{"sCode":"51000","sMsg":"Invalid order"}]}"#,
-        "51000",
-        "Invalid order"
-    )]
-    fn test_algo_submit_ack_preserves_gateway_rejection(
-        #[case] body: &'static str,
-        #[case] code: &str,
-        #[case] message: &str,
-    ) {
-        let response = HttpResponse {
-            status: HttpStatus::new(StatusCode::BAD_REQUEST),
-            headers: HashMap::new(),
-            body: body.into(),
-        };
-
-        assert!(matches!(
-            decode_algo_order_ack(&response, None, Some("A123")),
-            Err(OKXHttpError::OkxError { error_code, message: actual })
-                if error_code == code && actual == message
-        ));
-    }
-
-    #[rstest]
-    fn test_public_quote_currencies_refresh_until_account_override() {
-        let client = OKXHttpClient::new(
-            Some("http://127.0.0.1:1".into()),
-            1,
-            0,
-            1,
-            1,
-            OKXEnvironment::Demo,
-            None,
-        )
-        .unwrap();
-        let symbol = Ustr::from("BTC-USD");
-        let usd = Ustr::from("USD");
-        let usdc = Ustr::from("USDC");
-        let usdt = Ustr::from("USDT");
-
-        client.apply_trade_quote_ccy_lists([(symbol, vec![usd])], false);
-        client.apply_trade_quote_ccy_lists([(symbol, vec![usdc])], false);
-        assert_eq!(client.trade_quote_ccy_list(&symbol), Some(vec![usdc]));
-
-        client.cache_trade_quote_ccy_lists([(symbol, vec![usdt])]);
-        client.apply_trade_quote_ccy_lists([(symbol, vec![usd])], false);
-        assert_eq!(client.trade_quote_ccy_list(&symbol), Some(vec![usdt]));
-    }
-
-    #[rstest]
-    #[case::empty("")]
-    #[case::blank(" \t")]
-    #[tokio::test]
-    async fn test_current_report_rejects_invalid_instrument_symbol(#[case] symbol: &str) {
-        let client = OKXHttpClient::new(
-            Some("http://127.0.0.1:1".into()),
-            1,
-            0,
-            1,
-            1,
-            OKXEnvironment::Demo,
-            None,
-        )
-        .unwrap();
-
-        let Err(e) = client
-            .resolve_report_instrument(
-                Ustr::from(symbol),
-                OKXInstrumentType::Swap,
-                false,
-                true,
-                None,
-            )
-            .await
-        else {
-            panic!("invalid active report symbol must fail");
-        };
-
-        assert_eq!(e.to_string(), "invalid report instrument symbol");
-    }
-
-    #[rstest]
-    #[case::default(None, 50)]
-    #[case::disabled(Some(0), 0)]
-    #[case::below_cap(Some(49), 49)]
-    #[case::at_cap(Some(50), 50)]
-    #[case::above_cap(Some(51), 50)]
-    #[case::maximum(Some(u32::MAX), 50)]
-    fn test_reconciliation_history_page_limit(
-        #[case] max_pages: Option<u32>,
-        #[case] expected: usize,
-    ) {
-        assert_eq!(reconciliation_history_page_limit(max_pages), expected);
-    }
-
-    #[rstest]
-    fn test_is_spread_prefers_cached_future(mut crypto_future_btcusdt: CryptoFuture) {
-        let client = OKXHttpClient::default();
-        let instrument_id = InstrumentId::from("BTC-USDT_BTC-USDT-SWAP.OKX");
-        crypto_future_btcusdt.id = instrument_id;
-        crypto_future_btcusdt.raw_symbol = instrument_id.symbol;
-        let uncached = client.is_spread(instrument_id);
-
-        client.cache_instrument(InstrumentAny::CryptoFuture(crypto_future_btcusdt));
-
-        assert!(uncached);
-        assert!(!client.is_spread(instrument_id));
-    }
-
-    #[rstest]
-    fn test_is_spread_prefers_cached_spread(
-        mut crypto_futures_spread_btc_deribit: CryptoFuturesSpread,
-    ) {
-        let client = OKXHttpClient::default();
-        let instrument_id = InstrumentId::from("BTC-USD_UM_XPERP-310404.OKX");
-        crypto_futures_spread_btc_deribit.id = instrument_id;
-        crypto_futures_spread_btc_deribit.raw_symbol = Symbol::from("BTC-USD_UM_XPERP-310404");
-        let uncached = client.is_spread(instrument_id);
-
-        client.cache_instrument(InstrumentAny::CryptoFuturesSpread(
-            crypto_futures_spread_btc_deribit,
-        ));
-
-        assert!(!uncached);
-        assert!(client.is_spread(instrument_id));
-    }
-
-    struct UnserializableParams;
-
-    impl Serialize for UnserializableParams {
-        fn serialize<S>(&self, _serializer: S) -> Result<S::Ok, S::Error>
-        where
-            S: Serializer,
-        {
-            Err(S::Error::custom("intentional serialization failure"))
-        }
-    }
-
-    #[rstest]
-    fn test_instrument_definition_error_survives_anyhow_context_downcast() {
-        let result: anyhow::Result<()> = Err(OKXInstrumentDefinitionError::new(
-            "USDG-SGD",
-            anyhow::anyhow!("`tick_sz` is empty"),
-        )
-        .into());
-
-        let err = result.context("fetch instrument from API").unwrap_err();
-
-        assert!(err.downcast_ref::<OKXInstrumentDefinitionError>().is_some());
-    }
-
-    #[rstest]
-    fn test_resolve_okx_error_message_prefers_detailed_s_msg_over_generic_top_level() {
-        let body = br#"{
-            "code": "1",
-            "msg": "All operations failed",
-            "data": [
-                {
-                    "sCode": "51046",
-                    "sMsg": "Test detailed failure"
-                }
-            ]
-        }"#;
-
-        assert_eq!(
-            resolve_okx_error_message(body, "All operations failed"),
-            "Test detailed failure",
-        );
-    }
-
-    #[rstest]
-    fn test_resolve_okx_error_code_prefers_item_s_code_over_envelope() {
-        let body = br#"{
-            "code": "1",
-            "msg": "All operations failed",
-            "data": [
-                {
-                    "sCode": "50013",
-                    "sMsg": "System busy, please retry later"
-                }
-            ]
-        }"#;
-
-        assert_eq!(resolve_okx_error_code(body, "1"), "50013");
-    }
-
-    #[rstest]
-    #[case("/api/v5/account/bills", 200)]
-    #[case("/api/v5/account/bills-archive", 400)]
-    #[case::delta_hedge_currencies("/api/v5/public/delta-hedge-currencies", 100)]
-    fn test_request_quotas_without_bursts(#[case] endpoint: &str, #[case] interval_ms: u64) {
-        let keys = OKXRawHttpClient::rate_limit_keys(&format!("{endpoint}?ccy=USDT"));
-        assert_eq!(keys[0].as_str(), OKX_GLOBAL_RATE_KEY);
-        assert_eq!(keys[1].as_str(), format!("okx:{endpoint}"));
-        let quota = OKXRawHttpClient::rate_limiter_quotas()
-            .into_iter()
-            .find_map(|(key, quota)| (key == keys[1].as_str()).then_some(quota))
-            .expect("endpoint quota");
-
-        assert_eq!(quota.burst_size().get(), 1);
-        assert_eq!(
-            quota.replenish_interval(),
-            Duration::from_millis(interval_ms)
-        );
-    }
-
-    #[rstest]
-    fn test_activate_feature_quota_fits_five_per_two_seconds() {
-        let keys = OKXRawHttpClient::rate_limit_keys("/api/v5/account/activate-feature");
-        let quota = OKXRawHttpClient::rate_limiter_quotas()
-            .into_iter()
-            .find_map(|(key, quota)| (key == keys[1].as_str()).then_some(quota))
-            .expect("activate-feature quota");
-
-        assert_eq!(quota.burst_size().get(), 2);
-        assert_eq!(quota.replenish_interval(), Duration::from_millis(500));
-    }
-
-    #[rstest]
-    fn test_rpi_response_fields_prefer_current_names_over_transition_aliases() {
-        let response = br#"{
-            "code": "0",
-            "msg": "",
-            "data": [{
-                "level": "VIP1",
-                "taker": "-0.0005",
-                "maker": "-0.0002",
-                "takerU": "-0.0005",
-                "makerU": "-0.0002",
-                "rpiMaker": "-0.00015",
-                "elpMaker": "-0.00016",
-                "instType": "SPOT",
-                "category": "1",
-                "ts": "1785406500000"
-            }]
-        }"#;
-
-        let parsed = deserialize_okx_response::<OKXFeeRate>(response).unwrap();
-
-        assert_eq!(parsed.data.len(), 1);
-        assert_eq!(parsed.data[0].rpi_maker, Some(Decimal::new(-15, 5)));
-    }
-
-    #[rstest]
-    fn test_parse_retry_after_supports_delay_seconds_and_http_date() {
-        let now: Timestamp = "1994-11-06T08:49:36Z".parse().unwrap();
-
-        assert_eq!(
-            parse_retry_after("5", now),
-            Some(std::time::Duration::from_secs(5))
-        );
-        assert_eq!(
-            parse_retry_after("Sun, 06 Nov 1994 08:51:36 GMT", now),
-            Some(std::time::Duration::from_secs(120))
-        );
-        assert_eq!(
-            parse_retry_after("Sun, 06 Nov 1994 08:47:36 GMT", now),
-            Some(std::time::Duration::ZERO)
-        );
-        assert_eq!(parse_retry_after("soon", now), None);
-    }
-
-    #[rstest]
-    fn test_empty_response_is_distinct_from_malformed_json() {
-        let empty = deserialize_okx_response::<serde_json::Value>(b"").unwrap_err();
-        let malformed = deserialize_okx_response::<serde_json::Value>(b"{").unwrap_err();
-
-        assert!(matches!(empty, OKXHttpError::EmptyResponse));
-        assert!(matches!(malformed, OKXHttpError::MalformedResponse(_)));
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn test_request_serialization_failure_is_typed_before_transport() {
-        let client = OKXRawHttpClient::new(
-            Some("http://127.0.0.1:1".to_string()),
-            1,
-            0,
-            1,
-            1,
-            OKXEnvironment::Live,
-            None,
-        )
-        .unwrap();
-
-        let error = client
-            .send_request::<serde_json::Value, _>(
-                Method::GET,
-                "/api/v5/test",
-                Some(&UnserializableParams),
-                None,
-                false,
-            )
-            .await
-            .unwrap_err();
-
-        assert!(matches!(
-            error,
-            OKXHttpError::RequestSerialization(message)
-                if message.contains("intentional serialization failure")
-        ));
-    }
-
-    #[rstest]
-    #[case("BTC-USD")]
-    #[case("BTC-USD-241217")]
-    #[case("BTC-USD-241217-92000")]
-    fn test_option_summary_exp_time_rejects_short_symbol(#[case] symbol: &str) {
-        let result = super::OKXHttpClient::option_summary_exp_time(symbol);
-        assert!(result.is_err());
-        let err = result.unwrap_err().to_string();
-        assert!(
-            err.contains("Expected OKX option symbol with expiry"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[rstest]
-    fn test_option_summary_exp_time_extracts_expiry() {
-        let result =
-            super::OKXHttpClient::option_summary_exp_time("BTC-USD-241217-92000-C").unwrap();
-        assert_eq!(result, Some("241217".to_string()));
-    }
-
-    fn spot_instruments() -> Vec<InstrumentAny> {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("test_data")
-            .join("http_get_instruments_spot.json");
-        let response: super::OKXResponse<crate::common::models::OKXInstrument> =
-            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        response
-            .data
-            .iter()
-            .filter_map(|raw| {
-                crate::common::parse::parse_instrument_any(raw, None, None, UnixNanos::default())
-                    .ok()
-                    .flatten()
-            })
-            .collect()
-    }
-
-    #[rstest]
-    #[case::no_limit(None, OKXHistoryCoverage::Truncated)]
-    #[case::limit_met_on_the_last_page(Some(300), OKXHistoryCoverage::Unverified)]
-    #[tokio::test]
-    async fn test_request_trades_paged_at_the_page_cap(
-        #[case] limit: Option<u32>,
-        #[case] expected: OKXHistoryCoverage,
-    ) {
-        // One trade a millisecond: three pages reach 300 ms back, the start is a day back
-        let now_ms = Timestamp::now().as_millisecond();
-
-        let router = axum::Router::new().route(
-            "/api/v5/market/history-trades",
-            axum::routing::get(
-                move |axum::extract::Query(params): axum::extract::Query<
-                    HashMap<String, String>,
-                >| async move {
-                    let below = params
-                        .get("after")
-                        .and_then(|s| s.parse::<i64>().ok())
-                        .unwrap_or(1_000_001);
-
-                    let data: Vec<serde_json::Value> = (1..=100)
-                        .map(|i| below - i)
-                        .map(|id| {
-                            serde_json::json!({
-                                "instId": "BTC-USD",
-                                "side": "buy",
-                                "sz": "0.01",
-                                "px": "100000.0",
-                                "tradeId": id.to_string(),
-                                "ts": (now_ms - (1_000_001 - id)).to_string(),
-                            })
-                        })
-                        .collect();
-
-                    axum::Json(serde_json::json!({"code": "0", "msg": "", "data": data}))
-                },
-            ),
-        );
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let client = OKXHttpClient::new(
-            Some(format!("http://{addr}")),
-            60,
-            3,
-            1000,
-            10_000,
-            OKXEnvironment::Live,
-            None,
-        )
-        .unwrap();
-
-        for instrument in spot_instruments() {
-            client.cache_instrument(instrument);
-        }
-
-        let (trades, coverage) = client
-            .request_trades_paged(
-                InstrumentId::from("BTC-USD.OKX"),
-                Some(Timestamp::now() - jiff::SignedDuration::from_hours(24)),
-                None,
-                limit,
-                3,
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(coverage, expected);
-        assert_eq!(trades.len(), 300);
-    }
-
-    #[rstest]
-    #[case("MARK")]
-    #[case("INDEX")]
-    #[tokio::test]
-    async fn test_request_bars_rejects_reference_candles(#[case] price_type: &str) {
-        let client =
-            OKXHttpClient::new(None, 60, 3, 1000, 10_000, OKXEnvironment::Live, None).unwrap();
-        let error = client
-            .request_bars(
-                BarType::from(format!("BTC-USD.OKX-1-MINUTE-{price_type}-EXTERNAL").as_str()),
-                None,
-                None,
-                None,
-            )
-            .await
-            .unwrap_err();
-
-        assert_eq!(
-            error.to_string(),
-            format!("OKX historical candles do not support {price_type} bars")
-        );
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn test_request_bars_paged_is_truncated_at_the_page_cap() {
-        // A day of minute candles, a window ten days long: two history pages of 100 cannot reach the start
-        let first: Timestamp = "2026-09-01T00:00:00Z".parse().unwrap();
-        let candles: Vec<serde_json::Value> = (0..1_440_i64)
-            .rev()
-            .map(|index| {
-                let ts = first.as_millisecond() + index * 60_000;
-                serde_json::json!([
-                    ts.to_string(),
-                    "33528.6",
-                    "33870.0",
-                    "33500.1",
-                    "33783.9",
-                    "778.838",
-                    "26291398.9",
-                    "26291398.9",
-                    "1"
-                ])
-            })
-            .collect();
-
-        let route = axum::routing::get(
-            move |axum::extract::Query(params): axum::extract::Query<HashMap<String, String>>| {
-                let candles = candles.clone();
-
-                async move {
-                    let after = params.get("after").map(|v| v.parse::<i64>().unwrap());
-                    let before = params.get("before").map(|v| v.parse::<i64>().unwrap());
-                    let limit = params
-                        .get("limit")
-                        .map_or(100, |v| v.parse::<usize>().unwrap());
-
-                    let data: Vec<serde_json::Value> = candles
-                        .into_iter()
-                        .filter(|c| {
-                            let ts = c[0].as_str().unwrap().parse::<i64>().unwrap();
-                            after.is_none_or(|a| ts < a) && before.is_none_or(|b| ts > b)
-                        })
-                        .take(limit)
-                        .collect();
-
-                    axum::Json(serde_json::json!({"code": "0", "msg": "", "data": data}))
-                }
-            },
-        );
-
-        let router = axum::Router::new()
-            .route("/api/v5/market/candles", route.clone())
-            .route("/api/v5/market/history-candles", route);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let client = OKXHttpClient::new(
-            Some(format!("http://{addr}")),
-            60,
-            3,
-            1000,
-            10_000,
-            OKXEnvironment::Live,
-            None,
-        )
-        .unwrap();
-
-        for instrument in spot_instruments() {
-            client.cache_instrument(instrument);
-        }
-
-        let (bars, coverage) = client
-            .request_bars_paged(
-                BarType::from("BTC-USD.OKX-1-MINUTE-LAST-EXTERNAL"),
-                Some(first - jiff::SignedDuration::from_hours(216)),
-                Some(first + jiff::SignedDuration::from_hours(24)),
-                None,
-                2,
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(coverage, OKXHistoryCoverage::Truncated);
-        assert_eq!(bars.len(), 200);
-    }
-}
-
 /// Default OKX REST API rate limit: 500 requests per 2 seconds.
 ///
 /// - Sub-account order limit: 1000 requests per 2 seconds.
@@ -1055,6 +440,10 @@ pub static OKX_REST_QUOTA: LazyLock<Quota> = LazyLock::new(|| {
     Quota::per_second(NonZeroU32::new(250).expect("non-zero")).expect("valid constant")
 });
 
+const OKX_HISTORY_TRADES: &str = "/api/v5/market/history-trades";
+const OKX_CANDLES: &str = "/api/v5/market/candles";
+const OKX_HISTORY_CANDLES: &str = "/api/v5/market/history-candles";
+const OKX_FUNDING_RATE_HISTORY: &str = "/api/v5/public/funding-rate-history";
 const OKX_GLOBAL_RATE_KEY: &str = "okx:global";
 
 const OKX_HTTP_CANCEL_BATCHES_PER_WINDOW: usize = 300 / OKX_HTTP_CANCEL_BATCH_SIZE;
@@ -1480,7 +869,10 @@ impl OKXRawHttpClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if retry delays are invalid or the HTTP transport cannot be created.
+    /// Returns an error if:
+    /// - Retry delays are invalid.
+    /// - A credential is blank.
+    /// - The HTTP transport cannot be created.
     #[expect(clippy::too_many_arguments)]
     pub fn with_credentials(
         api_key: String,
@@ -1495,6 +887,7 @@ impl OKXRawHttpClient {
         proxy_url: Option<String>,
     ) -> anyhow::Result<Self> {
         crate::config::validate_retry_delays(retry_delay_ms, retry_delay_max_ms)?;
+        let credential = Credential::try_new(api_key, api_secret, api_passphrase)?;
 
         let retry_config = RetryConfig {
             max_retries,
@@ -1524,7 +917,7 @@ impl OKXRawHttpClient {
                 .map_err(|e| {
                     OKXHttpError::ValidationError(format!("Failed to create HTTP client: {e}"))
                 })?,
-            credential: Some(Credential::new(api_key, api_secret, api_passphrase)),
+            credential: Some(credential),
             retry_manager,
             cancellation_token: CancellationToken::new(),
             environment,
@@ -2260,14 +1653,8 @@ impl OKXRawHttpClient {
         &self,
         params: GetTradesParams,
     ) -> Result<Vec<OKXTrade>, OKXHttpError> {
-        self.send_request(
-            Method::GET,
-            "/api/v5/market/history-trades",
-            Some(&params),
-            None,
-            false,
-        )
-        .await
+        self.send_request(Method::GET, OKX_HISTORY_TRADES, Some(&params), None, false)
+            .await
     }
 
     /// Requests order book snapshot.
@@ -2331,7 +1718,7 @@ impl OKXRawHttpClient {
     ) -> Result<Vec<OKXFundingRateHistory>, OKXHttpError> {
         self.send_request(
             Method::GET,
-            "/api/v5/public/funding-rate-history",
+            OKX_FUNDING_RATE_HISTORY,
             Some(&params),
             None,
             false,
@@ -2352,14 +1739,8 @@ impl OKXRawHttpClient {
         &self,
         params: GetCandlesticksParams,
     ) -> Result<Vec<OKXCandlestick>, OKXHttpError> {
-        self.send_request(
-            Method::GET,
-            "/api/v5/market/candles",
-            Some(&params),
-            None,
-            false,
-        )
-        .await
+        self.send_request(Method::GET, OKX_CANDLES, Some(&params), None, false)
+            .await
     }
 
     /// Requests historical candlestick data.
@@ -2375,14 +1756,8 @@ impl OKXRawHttpClient {
         &self,
         params: GetCandlesticksParams,
     ) -> Result<Vec<OKXCandlestick>, OKXHttpError> {
-        self.send_request(
-            Method::GET,
-            "/api/v5/market/history-candles",
-            Some(&params),
-            None,
-            false,
-        )
-        .await
+        self.send_request(Method::GET, OKX_HISTORY_CANDLES, Some(&params), None, false)
+            .await
     }
 
     /// Requests currencies that share an underlying asset.
@@ -2678,14 +2053,8 @@ impl OKXRawHttpClient {
         &self,
         params: GetTransactionDetailsParams,
     ) -> Result<Vec<OKXTransactionDetail>, OKXHttpError> {
-        self.send_request(
-            Method::GET,
-            "/api/v5/trade/fills",
-            Some(&params),
-            None,
-            true,
-        )
-        .await
+        self.get_transaction_details(&params, FillHistory::Recent)
+            .await
     }
 
     /// Requests transaction details (fills) from the extended history.
@@ -2701,14 +2070,22 @@ impl OKXRawHttpClient {
         &self,
         params: GetTransactionDetailsParams,
     ) -> Result<Vec<OKXTransactionDetail>, OKXHttpError> {
-        self.send_request(
-            Method::GET,
-            "/api/v5/trade/fills-history",
-            Some(&params),
-            None,
-            true,
-        )
-        .await
+        self.get_transaction_details(&params, FillHistory::Extended)
+            .await
+    }
+
+    async fn get_transaction_details<T: DeserializeOwned>(
+        &self,
+        params: &GetTransactionDetailsParams,
+        history: FillHistory,
+    ) -> Result<Vec<T>, OKXHttpError> {
+        let path = match history {
+            FillHistory::Recent => "/api/v5/trade/fills",
+            FillHistory::Extended => "/api/v5/trade/fills-history",
+        };
+
+        self.send_request(Method::GET, path, Some(params), None, true)
+            .await
     }
 
     /// Requests information on your positions. When the account is in net mode, net positions will
@@ -2899,7 +2276,11 @@ impl OKXHttpClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if retry delays are invalid, credentials are missing, or transport setup fails.
+    /// Returns an error if:
+    /// - Retry delays are invalid.
+    /// - A required credential environment variable is missing or contains invalid Unicode.
+    /// - A credential is blank.
+    /// - The HTTP transport cannot be created.
     #[expect(clippy::too_many_arguments)]
     pub fn with_credentials(
         api_key: Option<String>,
@@ -3183,15 +2564,6 @@ impl OKXHttpClient {
             .collect()
     }
 
-    fn cache_trade_quote_ccy_list_from_instrument(&self, instrument: &OKXInstrument) {
-        if !instrument.trade_quote_ccy_list.is_empty() {
-            self.apply_trade_quote_ccy_lists(
-                [(instrument.inst_id, instrument.trade_quote_ccy_list.clone())],
-                false,
-            );
-        }
-    }
-
     fn resolve_spot_trade_quote_ccy(
         &self,
         instrument_type: OKXInstrumentType,
@@ -3366,9 +2738,28 @@ impl OKXHttpClient {
         instrument_type: OKXInstrumentType,
         instrument_family: Option<String>,
     ) -> anyhow::Result<(Vec<InstrumentAny>, Vec<(Ustr, u64)>)> {
-        let (instruments, inst_id_codes, parse_failures) = self
-            .request_instruments_with_parse_failures(instrument_type, instrument_family)
-            .await?;
+        let ts_init = self.generate_ts_init();
+        let mut rows = Vec::new();
+        self.fetch_instrument_batches(instrument_type, instrument_family, |mut batch| {
+            rows.append(&mut batch);
+        })
+        .await?;
+
+        let mut instruments = Vec::new();
+        let parse_failures =
+            parse_instrument_batch(&rows, ts_init, |_, instrument| instruments.push(instrument));
+        let inst_id_codes: Vec<_> = rows
+            .iter()
+            .filter_map(|row| row.inst_id_code.map(|code| (row.inst_id, code)))
+            .collect();
+        self.apply_trade_quote_ccy_lists(
+            rows.iter()
+                .filter(|row| !row.trade_quote_ccy_list.is_empty())
+                .map(|row| (row.inst_id, row.trade_quote_ccy_list.clone())),
+            false,
+        );
+        self.inst_id_codes
+            .rcu(|codes| codes.extend(inst_id_codes.iter().copied()));
 
         for failure in parse_failures {
             log::warn!("{failure}");
@@ -3377,21 +2768,20 @@ impl OKXHttpClient {
         Ok((instruments, inst_id_codes))
     }
 
-    pub(crate) async fn request_instruments_with_parse_failures(
+    pub(crate) async fn fetch_instrument_batches(
         &self,
         instrument_type: OKXInstrumentType,
         instrument_family: Option<String>,
-    ) -> anyhow::Result<(Vec<InstrumentAny>, Vec<(Ustr, u64)>, Vec<String>)> {
+        mut on_batch: impl FnMut(Vec<OKXInstrument>),
+    ) -> anyhow::Result<()> {
         if instrument_type == OKXInstrumentType::Option && instrument_family.is_none() {
             anyhow::bail!(
                 "option instruments require instrument_family (OKX instFamily), for example BTC-USD"
             );
         }
 
-        let ts_init = self.generate_ts_init();
-
-        let resp = if instrument_type == OKXInstrumentType::Events {
-            let series_ids = if let Some(series_id) = instrument_family.clone() {
+        if instrument_type == OKXInstrumentType::Events {
+            let series_ids = if let Some(series_id) = instrument_family {
                 vec![series_id]
             } else {
                 self.inner
@@ -3403,77 +2793,37 @@ impl OKXHttpClient {
                     .collect()
             };
 
-            let mut event_instruments = Vec::new();
-
             for series_id in series_ids {
                 let mut params = GetInstrumentsParamsBuilder::default();
                 params.inst_type(OKXInstrumentType::Events);
                 params.series_id(series_id);
                 let params = params.build().map_err(|e| anyhow::anyhow!(e))?;
-                let mut page = self
+                let batch = self
                     .inner
                     .get_instruments(params)
                     .await
                     .map_err(|e| anyhow::anyhow!(e))?;
-                event_instruments.append(&mut page);
+                on_batch(batch);
             }
-
-            event_instruments
         } else {
             let mut params = GetInstrumentsParamsBuilder::default();
             params.inst_type(instrument_type);
-            if let Some(family) = instrument_family.clone() {
+
+            if let Some(family) = instrument_family {
                 params.inst_family(family);
             }
 
             let params = params.build().map_err(|e| anyhow::anyhow!(e))?;
 
-            self.inner
+            let batch = self
+                .inner
                 .get_instruments(params)
                 .await
-                .map_err(|e| anyhow::anyhow!(e))?
-        };
-
-        let mut instruments: Vec<InstrumentAny> = Vec::new();
-        let mut inst_id_codes: Vec<(Ustr, u64)> = Vec::new();
-        let mut trade_quote_ccy_lists: Vec<(Ustr, Vec<Ustr>)> = Vec::new();
-        let mut parse_failures: Vec<String> = Vec::new();
-
-        for inst in &resp {
-            // Collect inst_id_code mappings for WebSocket order operations
-            if let Some(code) = inst.inst_id_code {
-                inst_id_codes.push((inst.inst_id, code));
-            }
-
-            if !inst.trade_quote_ccy_list.is_empty() {
-                trade_quote_ccy_lists.push((inst.inst_id, inst.trade_quote_ccy_list.clone()));
-            }
-
-            // Skip pre-open instruments which have incomplete/empty field values
-            // Keep suspended instruments as they have valid metadata and may return to live
-            if inst.state == OKXInstrumentStatus::Preopen {
-                continue;
-            }
-
-            match parse_instrument_any(inst, None, None, ts_init) {
-                Ok(Some(instrument_any)) => {
-                    instruments.push(instrument_any);
-                }
-                Ok(None) => {
-                    // Unsupported instrument type, skip silently
-                }
-                Err(e) => {
-                    parse_failures
-                        .push(format!("Failed to parse instrument {}: {e}", inst.inst_id));
-                }
-            }
+                .map_err(|e| anyhow::anyhow!(e))?;
+            on_batch(batch);
         }
 
-        self.apply_trade_quote_ccy_lists(trade_quote_ccy_lists, false);
-        self.inst_id_codes
-            .rcu(|codes| codes.extend(inst_id_codes.iter().copied()));
-
-        Ok((instruments, inst_id_codes, parse_failures))
+        Ok(())
     }
 
     /// Requests spread instruments from OKX.
@@ -3538,17 +2888,32 @@ impl OKXHttpClient {
         &self,
         instrument_id: InstrumentId,
     ) -> anyhow::Result<InstrumentAny> {
-        let instrument = self.fetch_instrument(instrument_id).await?;
-        Ok(self.cache_latest_instrument(&instrument))
+        let instrument = self
+            .fetch_instrument(instrument_id, None, None, |_, row| {
+                self.cache_instrument_metadata(row);
+            })
+            .await?;
+
+        Ok(self.cache_latest_instrument_with(&instrument, merge_event_series_definition))
     }
 
     pub(crate) fn cache_latest_instrument(&self, instrument: &InstrumentAny) -> InstrumentAny {
+        self.cache_latest_instrument_with(instrument, |_, _| {})
+    }
+
+    fn cache_latest_instrument_with(
+        &self,
+        instrument: &InstrumentAny,
+        merge: impl Fn(&mut InstrumentAny, &InstrumentAny),
+    ) -> InstrumentAny {
         let symbol = instrument.raw_symbol().inner();
         let mut current = instrument.clone();
         self.instruments_cache.rcu(|cache| {
             let cached = cache.entry(symbol).or_insert_with(|| instrument.clone());
             if cached.ts_init() <= instrument.ts_init() {
-                *cached = instrument.clone();
+                let mut update = instrument.clone();
+                merge(&mut update, cached);
+                *cached = update;
             }
 
             current = cached.clone();
@@ -3561,17 +2926,26 @@ impl OKXHttpClient {
     pub(crate) async fn fetch_instrument(
         &self,
         instrument_id: InstrumentId,
+        requested_type: Option<OKXInstrumentType>,
+        instrument_families: Option<&[String]>,
+        on_metadata: impl FnOnce(UnixNanos, &OKXInstrument),
     ) -> anyhow::Result<InstrumentAny> {
         let symbol = instrument_id.symbol.as_str();
         if self.is_spread(instrument_id) {
             return self.request_spread_instrument(instrument_id).await;
         }
 
-        let instrument_type = okx_instrument_type_from_symbol(symbol);
+        let instrument_type =
+            requested_type.unwrap_or_else(|| okx_instrument_type_from_symbol(symbol));
         let ts_init = self.generate_ts_init();
 
         let raw_inst = if instrument_type == OKXInstrumentType::Events {
-            self.fetch_event_instrument(instrument_id).await?
+            if let Some(series_ids) = instrument_families.filter(|series| !series.is_empty()) {
+                self.fetch_event_instrument_in_series(instrument_id, series_ids)
+                    .await?
+            } else {
+                self.fetch_event_instrument(instrument_id).await?
+            }
         } else {
             let mut params = GetInstrumentsParamsBuilder::default();
             params.inst_type(instrument_type);
@@ -3594,10 +2968,27 @@ impl OKXHttpClient {
                 .ok_or_else(|| unmatched_instrument_error(instrument_id, first_symbol))?
         };
 
-        self.cache_trade_quote_ccy_list_from_instrument(&raw_inst);
-        if let Some(code) = raw_inst.inst_id_code {
-            self.inst_id_codes.insert(raw_inst.inst_id, code);
+        if matches!(
+            requested_type,
+            Some(OKXInstrumentType::Spot | OKXInstrumentType::Margin)
+        ) && raw_inst.inst_type != instrument_type
+        {
+            return Err(OKXInstrumentDefinitionError::new(
+                symbol,
+                anyhow::anyhow!(
+                    "expected instrument type {instrument_type:?} for {instrument_id}, received {:?}",
+                    raw_inst.inst_type
+                ),
+            )
+            .into());
         }
+
+        anyhow::ensure!(
+            instrument_family_in_scope(&raw_inst, instrument_families),
+            "Instrument {instrument_id} filtered out by instrument_families config"
+        );
+
+        on_metadata(ts_init, &raw_inst);
 
         // Skip pre-open instruments which have incomplete/empty field values
         if raw_inst.state == OKXInstrumentStatus::Preopen {
@@ -3619,6 +3010,46 @@ impl OKXHttpClient {
         };
 
         Ok(instrument)
+    }
+
+    fn cache_instrument_metadata(&self, instrument: &OKXInstrument) {
+        if !instrument.trade_quote_ccy_list.is_empty() {
+            self.apply_trade_quote_ccy_lists(
+                [(instrument.inst_id, instrument.trade_quote_ccy_list.clone())],
+                false,
+            );
+        }
+
+        if let Some(code) = instrument.inst_id_code {
+            self.inst_id_codes.insert(instrument.inst_id, code);
+        }
+    }
+
+    pub(crate) fn cache_requested_instrument_metadata(
+        &self,
+        entries: impl Iterator<Item = InstrumentMetadata>,
+    ) {
+        let mut codes = Vec::new();
+        let mut currencies = Vec::new();
+
+        for entry in entries {
+            if let Some(code) = entry.code {
+                codes.push((entry.symbol, code));
+            }
+
+            if !entry.currencies.is_empty() {
+                currencies.push((entry.symbol, entry.currencies));
+            }
+        }
+
+        if !currencies.is_empty() {
+            self.apply_trade_quote_ccy_lists(currencies, false);
+        }
+
+        if !codes.is_empty() {
+            self.inst_id_codes
+                .rcu(|map| map.extend(codes.iter().copied()));
+        }
     }
 
     async fn fetch_event_instrument(
@@ -3656,6 +3087,32 @@ impl OKXHttpClient {
         }
 
         Err(unmatched_instrument_error(instrument_id, first_symbol))
+    }
+
+    async fn fetch_event_instrument_in_series(
+        &self,
+        instrument_id: InstrumentId,
+        series_ids: &[String],
+    ) -> anyhow::Result<OKXInstrument> {
+        for series_id in series_ids {
+            // A single-ID EVENTS response can omit seriesId even when a series is specified
+            let params = GetInstrumentsParams {
+                inst_type: OKXInstrumentType::Events,
+                series_id: Some(series_id.clone()),
+                ..Default::default()
+            };
+
+            let definitions = self.inner.get_instruments(params).await?;
+            if let Some(definition) = definitions.into_iter().find(|definition| {
+                parse_instrument_id(definition.inst_id) == instrument_id
+                    && definition.inst_type == OKXInstrumentType::Events
+                    && instrument_family_in_scope(definition, Some(std::slice::from_ref(series_id)))
+            }) {
+                return Ok(definition);
+            }
+        }
+
+        anyhow::bail!("Instrument {instrument_id} not found in configured event series")
     }
 
     async fn request_spread_instrument(
@@ -3730,9 +3187,15 @@ impl OKXHttpClient {
 
     /// Requests the reference price for an OKX option-chain bootstrap.
     ///
+    /// Returns `Ok(None)` if no option matches or the forward price is empty or non-positive.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the HTTP request fails or the option symbol is invalid.
+    /// Returns an error if:
+    /// - The option symbol is invalid.
+    /// - The option summary request or response decoding fails.
+    /// - The matching option's non-empty `fwdPx` fails decimal parsing.
+    /// - The positive forward price exceeds the range of [`Price`].
     pub(crate) async fn request_option_chain_reference_price(
         &self,
         instrument_id: InstrumentId,
@@ -3755,16 +3218,19 @@ impl OKXHttpClient {
                 continue;
             }
 
-            let decimal = match Decimal::from_str(&summary.fwd_px) {
-                Ok(decimal) if decimal > Decimal::ZERO => decimal,
-                Ok(_) => return Ok(None),
-                Err(e) => {
-                    log::warn!("Invalid OKX option-chain reference price for {instrument_id}: {e}");
-                    return Ok(None);
-                }
-            };
+            if summary.fwd_px.is_empty() {
+                return Ok(None);
+            }
 
-            return Price::from_decimal(decimal).map(Some).map_err(Into::into);
+            let invalid_price = || format!("invalid fwdPx for {instrument_id}");
+            let decimal = Decimal::from_str(&summary.fwd_px).with_context(invalid_price)?;
+            if decimal <= Decimal::ZERO {
+                return Ok(None);
+            }
+
+            return Price::from_decimal(decimal)
+                .map(Some)
+                .with_context(invalid_price);
         }
 
         Ok(None)
@@ -3900,14 +3366,14 @@ impl OKXHttpClient {
             .first()
             .ok_or_else(|| anyhow::anyhow!("No order book returned from OKX"))?;
 
-        let ts_event = UnixNanos::from(snapshot.ts * NANOSECONDS_IN_MILLISECOND);
-        let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
+        let ts_event = parse_millisecond_timestamp(snapshot.ts);
+        let mut book = new_snapshot_book(instrument_id, snapshot.seq_id, ts_event);
 
         for (i, level) in snapshot.bids.iter().enumerate() {
             let price = parse_price(&level.0, price_precision)?;
             let size = parse_quantity(&level.1, size_precision)?;
             let order = BookOrder::new(OrderSide::Buy, price, size, i as u64);
-            book.add(order, 0, i as u64, ts_event);
+            book.add(order, 0, snapshot.seq_id, ts_event);
         }
 
         let bids_len = snapshot.bids.len();
@@ -3916,7 +3382,7 @@ impl OKXHttpClient {
             let price = parse_price(&level.0, price_precision)?;
             let size = parse_quantity(&level.1, size_precision)?;
             let order = BookOrder::new(OrderSide::Sell, price, size, (bids_len + i) as u64);
-            book.add(order, 0, (bids_len + i) as u64, ts_event);
+            book.add(order, 0, snapshot.seq_id, ts_event);
         }
 
         log::debug!(
@@ -3956,14 +3422,14 @@ impl OKXHttpClient {
         let snapshot = resp
             .first()
             .ok_or_else(|| anyhow::anyhow!("No RPI order book returned from OKX"))?;
-        let ts_event = UnixNanos::from(snapshot.ts * NANOSECONDS_IN_MILLISECOND);
-        let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
+        let ts_event = parse_millisecond_timestamp(snapshot.ts);
+        let mut book = new_snapshot_book(instrument_id, snapshot.seq_id, ts_event);
 
         for (i, level) in snapshot.bids.iter().enumerate() {
             let price = Price::from_decimal_dp(level.0, price_precision)?;
             let size = Quantity::from_decimal_dp(level.1, size_precision)?;
             let order = BookOrder::new(OrderSide::Buy, price, size, i as u64);
-            book.add(order, 0, i as u64, ts_event);
+            book.add(order, 0, snapshot.seq_id, ts_event);
         }
 
         let bids_len = snapshot.bids.len();
@@ -3973,7 +3439,7 @@ impl OKXHttpClient {
             let size = Quantity::from_decimal_dp(level.1, size_precision)?;
             let index = (bids_len + i) as u64;
             let order = BookOrder::new(OrderSide::Sell, price, size, index);
-            book.add(order, 0, index, ts_event);
+            book.add(order, 0, snapshot.seq_id, ts_event);
         }
 
         log::debug!(
@@ -4015,11 +3481,11 @@ impl OKXHttpClient {
             .first()
             .ok_or_else(|| anyhow::anyhow!("No order book returned from OKX"))?;
 
-        let ts_event = UnixNanos::from(snapshot.ts * NANOSECONDS_IN_MILLISECOND);
+        let ts_event = parse_millisecond_timestamp(snapshot.ts);
         let total_levels = snapshot.bids.len() + snapshot.asks.len();
         let mut deltas = Vec::with_capacity(total_levels + 1);
 
-        let mut clear = OrderBookDelta::clear(instrument_id, 0, ts_event, ts_event);
+        let mut clear = OrderBookDelta::clear(instrument_id, snapshot.seq_id, ts_event, ts_event);
         if total_levels == 0 {
             clear.flags |= RecordFlag::F_LAST as u8;
         }
@@ -4043,7 +3509,7 @@ impl OKXHttpClient {
                 BookAction::Add,
                 order,
                 flags,
-                0,
+                snapshot.seq_id,
                 ts_event,
                 ts_event,
             ));
@@ -4066,7 +3532,7 @@ impl OKXHttpClient {
                 BookAction::Add,
                 order,
                 flags,
-                0,
+                snapshot.seq_id,
                 ts_event,
                 ts_event,
             ));
@@ -4115,6 +3581,21 @@ impl OKXHttpClient {
         end: Option<Timestamp>,
         limit: Option<u32>,
     ) -> anyhow::Result<(Vec<FundingRateUpdate>, OKXHistoryCoverage)> {
+        let mut history = History::standalone();
+        let coverage = self
+            .collect_funding_rates(instrument_id, start, end, limit, &mut history)
+            .await?;
+        Ok((history.finish(None), coverage))
+    }
+
+    pub(crate) async fn collect_funding_rates(
+        &self,
+        instrument_id: InstrumentId,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        limit: Option<u32>,
+        history: &mut History<FundingRateUpdate>,
+    ) -> anyhow::Result<OKXHistoryCoverage> {
         // OKX returns at most 400 records a page, which is also its default when no limit is set
         const OKX_FUNDING_PAGE_SIZE: usize = 400;
 
@@ -4135,47 +3616,19 @@ impl OKXHttpClient {
 
         params.limit = limit;
 
-        let resp = self
-            .inner
-            .get_funding_rate_history(params)
-            .await
-            .map_err(|e| anyhow::anyhow!(e))?;
-
-        let mut rates = Vec::with_capacity(resp.len());
-
-        for window in resp.windows(2) {
-            let raw = &window[0];
-            let interval_millis = raw
-                .funding_time
-                .checked_sub(window[1].funding_time)
-                .context("funding interval negative, funding rates out of order")?;
-            let rate = parse_funding_rate(raw, instrument_id, Some(interval_millis))?;
-            rates.push(rate);
-        }
-
-        if let Some(last_raw) = resp.last() {
-            // oldest funding update has no previous one to compute interval
-            let rate = parse_funding_rate(last_raw, instrument_id, None)?;
-            rates.push(rate);
-        }
-
-        // OKX returns newest-first; reverse to chronological order so that
-        // cache.add_funding_rates (which push_fronts) leaves the newest at front
-        rates.reverse();
-
-        log::debug!(
-            "Fetched {} funding rates for {}",
-            rates.len(),
-            instrument_id,
-        );
-
-        let coverage = match (start, rates.first()) {
+        let page = history
+            .page(&self.inner, OKX_FUNDING_RATE_HISTORY, &params)
+            .await?;
+        let result = history.append_funding_rates(page, instrument_id);
+        let rates = &mut history.rows;
+        let coverage = match (start, rates.last()) {
             (Some(start), Some(oldest)) if limit.is_none() => {
                 let start_ns = start.as_nanosecond();
                 let oldest_ns = i128::from(oldest.ts_event.as_u64());
-                if resp.len() >= OKX_FUNDING_PAGE_SIZE && oldest_ns > start_ns {
+                if rates.len() >= OKX_FUNDING_PAGE_SIZE && oldest_ns > start_ns {
                     OKXHistoryCoverage::Truncated
-                } else if let Some(interval_mins) = rates.get(1).and_then(|rate| rate.interval)
+                } else if let Some(interval_mins) =
+                    rates.iter().rev().nth(1).and_then(|rate| rate.interval)
                     && oldest_ns < start_ns + i128::from(interval_mins) * 60_000_000_000
                 {
                     OKXHistoryCoverage::Complete
@@ -4189,12 +3642,20 @@ impl OKXHttpClient {
         // A start with sub-millisecond precision lets the settlement just before it through the
         // widened lower bound. That record shows the page reached the start, so it is dropped
         // only after the coverage check above
-        if let Some(start) = start {
-            let start_ns = start.as_nanosecond();
-            rates.retain(|rate| i128::from(rate.ts_event.as_u64()) >= start_ns);
-        }
+        let start_ns = start.map(Timestamp::as_nanosecond);
+        let end_ns = end.map(Timestamp::as_nanosecond);
+        rates.retain(|rate| {
+            let ts = i128::from(rate.ts_event.as_u64());
+            start_ns.is_none_or(|s| ts >= s) && end_ns.is_none_or(|e| ts <= e)
+        });
 
-        Ok((rates, coverage))
+        result?;
+        log::debug!(
+            "Fetched {} funding rates for {}",
+            rates.len(),
+            instrument_id
+        );
+        Ok(coverage)
     }
 
     /// Requests trades for the `instrument_id` and `start` -> `end` time range.
@@ -4230,9 +3691,24 @@ impl OKXHttpClient {
         end: Option<Timestamp>,
         limit: Option<u32>,
     ) -> anyhow::Result<(Vec<TradeTick>, OKXHistoryCoverage)> {
+        let mut history = History::standalone();
+        let coverage = self
+            .collect_trades(instrument_id, start, end, limit, &mut history)
+            .await?;
+        Ok((history.finish(limit), coverage))
+    }
+
+    pub(crate) async fn collect_trades(
+        &self,
+        instrument_id: InstrumentId,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        limit: Option<u32>,
+        history: &mut History<TradeTick>,
+    ) -> anyhow::Result<OKXHistoryCoverage> {
         const MAX_PAGES: usize = 500;
 
-        self.request_trades_paged(instrument_id, start, end, limit, MAX_PAGES)
+        self.request_trades_paged(instrument_id, start, end, limit, MAX_PAGES, history)
             .await
     }
 
@@ -4243,18 +3719,12 @@ impl OKXHttpClient {
         end: Option<Timestamp>,
         limit: Option<u32>,
         max_pages: usize,
-    ) -> anyhow::Result<(Vec<TradeTick>, OKXHistoryCoverage)> {
+        history: &mut History<TradeTick>,
+    ) -> anyhow::Result<OKXHistoryCoverage> {
         const OKX_TRADES_MAX_LIMIT: u32 = 100;
         const MAX_CONSECUTIVE_EMPTY: usize = 3;
 
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        enum Mode {
-            Latest,
-            Backward,
-            Range,
-        }
-
-        let limit = if limit == Some(0) { None } else { limit };
+        let limit = limit.filter(|&limit| limit > 0);
 
         if let (Some(s), Some(e)) = (start, end) {
             anyhow::ensure!(s < e, "Invalid time range: start={s:?} end={e:?}");
@@ -4262,303 +3732,136 @@ impl OKXHttpClient {
 
         let now = self.inner.clock.get_time_ns().to_datetime_utc();
 
-        if let Some(s) = start
-            && s > now
-        {
-            return Ok((Vec::new(), OKXHistoryCoverage::Unverified));
+        if start.is_some_and(|s| s > now) {
+            return Ok(OKXHistoryCoverage::Unverified);
         }
 
-        let end = if let Some(e) = end
-            && e > now
-        {
-            Some(now)
+        let end = end.map(|end| end.min(now));
+        let latest =
+            start.is_none() && end.is_none() && limit.is_none_or(|n| n <= OKX_TRADES_MAX_LIMIT);
+
+        let effective_limit = limit.unwrap_or(if start.is_some() {
+            u32::MAX
         } else {
-            end
-        };
+            OKX_TRADES_MAX_LIMIT
+        }) as usize;
 
-        let mode = match (start, end) {
-            (None, None) => Mode::Latest,
-            (Some(_), None) => Mode::Backward,
-            (None, Some(_)) => Mode::Backward,
-            (Some(_), Some(_)) => Mode::Range,
-        };
-
-        let start_ms = start.map(jiff::Timestamp::as_millisecond);
-        let end_ms = end.map(jiff::Timestamp::as_millisecond);
-
+        let start_ns = start.map(Timestamp::as_nanosecond);
+        let end_ns = end.map(Timestamp::as_nanosecond);
         let inst = self.instrument_from_cache_by_id(instrument_id)?;
+        let price_precision = inst.price_precision();
+        let size_precision = inst.size_precision();
+        let mut cursor: Option<String> = None;
+        let mut seen = AHashSet::new();
+        let mut empty_pages = 0;
+        let mut unverified = false;
 
-        // Historical pagination walks backwards using trade IDs, OKX does not honor timestamps for
-        // standalone `before` requests (type=2)
-        if matches!(mode, Mode::Backward | Mode::Range) {
-            let mut before_trade_id: Option<String> = None;
-            let mut pages = 0_usize;
-            let mut page_results: Vec<Vec<TradeTick>> = Vec::new();
-            let mut seen_trades: AHashSet<(String, i64)> = AHashSet::new();
-            let mut unique_count = 0_usize;
-            let mut consecutive_empty_pages = 0_usize;
-            let mut coverage = OKXHistoryCoverage::Unverified;
-            let mut parse_failures = 0_usize;
+        for _ in 0..max_pages {
+            let remaining = effective_limit.saturating_sub(history.rows.len());
+            let page_cap = remaining.min(OKX_TRADES_MAX_LIMIT as usize) as u32;
+            let mut builder = GetTradesParamsBuilder::default();
+            builder
+                .inst_id(instrument_id.symbol.inner())
+                .limit(page_cap);
 
-            // Only apply default limit when there's no start boundary
-            // (start provides a natural stopping point, end alone allows infinite backward pagination)
-            let effective_limit = if start.is_some() {
-                limit.unwrap_or(u32::MAX)
-            } else {
-                limit.unwrap_or(OKX_TRADES_MAX_LIMIT)
-            };
+            if !latest {
+                builder.pagination_type(1);
+            }
 
-            log::debug!(
-                "Starting trades pagination: mode={mode:?}, start={start:?}, end={end:?}, limit={limit:?}, effective_limit={effective_limit}"
-            );
+            if let Some(id) = &cursor {
+                builder.after(id.clone());
+            }
 
-            loop {
-                // A limit met on the last allowed page is a complete answer, not a cut one
-                if effective_limit < u32::MAX && unique_count >= effective_limit as usize {
-                    log::debug!("Reached effective limit: unique_count={unique_count}");
-                    break;
-                }
+            let params = builder.build()?;
+            let HistoryPage {
+                rows: raw,
+                mut error,
+                ..
+            } = history
+                .page::<OKXTrade, _>(&self.inner, OKX_HISTORY_TRADES, &params)
+                .await?;
+            let before = history.rows.len();
+            let mut crossed_start = false;
 
-                if pages >= max_pages {
-                    log::warn!("Hit page limit of {max_pages}");
-                    coverage = OKXHistoryCoverage::Truncated;
-                    break;
-                }
+            for r in &raw {
+                let timestamp = i128::from(r.ts) * i128::from(NANOSECONDS_IN_MILLISECOND);
+                let too_early = start_ns.is_some_and(|bound| timestamp < bound);
+                let too_late = end_ns.is_some_and(|bound| timestamp > bound);
 
-                let remaining = (effective_limit as usize).saturating_sub(unique_count);
-                let page_cap = remaining.min(OKX_TRADES_MAX_LIMIT as usize) as u32;
+                let result = validate_history_row(
+                    "trade",
+                    r.ts,
+                    r.inst_id,
+                    history.data_request.then_some(instrument_id),
+                )
+                .and_then(|ts| {
+                    parse_trade_tick(r, instrument_id, price_precision, size_precision, ts)
+                });
 
-                log::debug!(
-                    "Requesting page {}: before_id={:?}, page_cap={}, unique_count={}",
-                    pages + 1,
-                    before_trade_id,
-                    page_cap,
-                    unique_count
-                );
+                match result {
+                    Ok(_) if too_late => {}
+                    Ok(_) if too_early => {
+                        crossed_start = true;
 
-                let mut params_builder = GetTradesParamsBuilder::default();
-                params_builder
-                    .inst_id(instrument_id.symbol.inner())
-                    .limit(page_cap)
-                    .pagination_type(1);
-
-                // Use 'after' to get older trades (OKX API: after=cursor means < cursor)
-                if let Some(ref before_id) = before_trade_id {
-                    params_builder.after(before_id.clone());
-                }
-
-                let params = params_builder.build().map_err(anyhow::Error::new)?;
-                let raw = self
-                    .inner
-                    .get_history_trades(params)
-                    .await
-                    .map_err(anyhow::Error::new)?;
-
-                log::debug!("Received {} raw trades from API", raw.len());
-
-                if let (Some(first), Some(last)) = (raw.first(), raw.last()) {
-                    log::debug!(
-                        "Raw response trade ID range: first={} (newest), last={} (oldest)",
-                        first.trade_id,
-                        last.trade_id,
-                    );
-                }
-
-                if raw.is_empty() {
-                    log::debug!("API returned empty page, stopping pagination");
-                    break;
-                }
-
-                pages += 1;
-
-                let mut page_trades: Vec<TradeTick> = Vec::with_capacity(raw.len());
-                let mut hit_start_boundary = false;
-                let mut filtered_out = 0_usize;
-                let mut duplicates = 0_usize;
-
-                for r in &raw {
-                    // Historical trades use their own time as ts_init: the data engine trims
-                    // responses to the requested window on ts_init
-                    match parse_trade_tick(
-                        r,
-                        instrument_id,
-                        inst.price_precision(),
-                        inst.size_precision(),
-                        parse_millisecond_timestamp(r.ts),
-                    ) {
-                        Ok(trade) => {
-                            let ts_ms = trade.ts_event.as_i64() / 1_000_000;
-
-                            if let Some(e_ms) = end_ms
-                                && ts_ms > e_ms
-                            {
-                                filtered_out += 1;
-                                continue;
-                            }
-
-                            if let Some(s_ms) = start_ms
-                                && ts_ms < s_ms
-                            {
-                                hit_start_boundary = true;
-                                filtered_out += 1;
-                                break;
-                            }
-
-                            let trade_key = (trade.trade_id.to_string(), trade.ts_event.as_i64());
-                            if seen_trades.insert(trade_key) {
-                                unique_count += 1;
-                                page_trades.push(trade);
-                            } else {
-                                duplicates += 1;
-                            }
-                        }
-                        Err(e) => {
-                            parse_failures += 1;
-                            log::error!("{e}");
-                        }
-                    }
-                }
-
-                log::debug!(
-                    "Page {} processed: {} trades kept, {} filtered out, {} duplicates, hit_start_boundary={}",
-                    pages,
-                    page_trades.len(),
-                    filtered_out,
-                    duplicates,
-                    hit_start_boundary
-                );
-
-                if hit_start_boundary {
-                    coverage = OKXHistoryCoverage::Complete;
-                }
-
-                // Extract oldest unique trade ID for next page cursor
-                let oldest_trade_id = if page_trades.is_empty() {
-                    // Only apply consecutive empty guard if we've already collected some trades
-                    // This allows historical backfills to paginate through empty prelude
-                    if unique_count > 0 {
-                        consecutive_empty_pages += 1;
-
-                        if consecutive_empty_pages >= MAX_CONSECUTIVE_EMPTY {
-                            log::debug!(
-                                "Stopping: {consecutive_empty_pages} consecutive pages with no trades in range after collecting {unique_count} trades"
-                            );
+                        if !history.data_request {
                             break;
                         }
                     }
+                    Ok(trade) => {
+                        unverified |= crossed_start;
 
-                    // No unique trades on page, use raw response for cursor
-                    raw.last().map(|t| {
-                        let id = t.trade_id.to_string();
-                        log::debug!(
-                            "Setting cursor from raw response (no unique trades): oldest_id={id}"
-                        );
-                        id
-                    })
-                } else {
-                    // Use oldest deduplicated trade ID before reversing
-                    let oldest_id = page_trades.last().map(|t| {
-                        let id = t.trade_id.to_string();
-                        log::debug!(
-                            "Setting cursor from deduplicated trades: oldest_id={}, ts_event={}",
-                            id,
-                            t.ts_event.as_i64()
-                        );
-                        id
-                    });
+                        if latest || seen.insert((trade.trade_id, trade.ts_event)) {
+                            history.rows.push(trade);
+                        }
+                    }
+                    Err(e) if history.data_request && (r.ts == 0 || (!too_early && !too_late)) => {
+                        error.get_or_insert(e);
+                    }
+                    Err(e) => {
+                        unverified = true;
+                        log::error!("Skipping invalid OKX trade: {e:#}");
+                    }
+                }
+            }
 
-                    page_trades.reverse();
-                    page_results.push(page_trades);
-                    consecutive_empty_pages = 0;
-                    oldest_id
-                };
+            if let Some(e) = error {
+                return Err(e);
+            }
 
-                if let Some(ref old_id) = before_trade_id
-                    && oldest_trade_id.as_ref() == Some(old_id)
-                {
-                    break;
+            if crossed_start && !unverified {
+                return Ok(OKXHistoryCoverage::Complete);
+            }
+
+            if latest || raw.is_empty() || crossed_start || history.rows.len() >= effective_limit {
+                return Ok(OKXHistoryCoverage::Unverified);
+            }
+
+            // Prefer the oldest unique trade, falling back to the last raw ID on a filtered page
+            let next = if history.rows.len() == before {
+                if before > 0 {
+                    empty_pages += 1;
+
+                    if empty_pages >= MAX_CONSECUTIVE_EMPTY {
+                        return Ok(OKXHistoryCoverage::Unverified);
+                    }
                 }
 
-                if oldest_trade_id.is_none() {
-                    break;
-                }
+                raw.last().map(|r| r.trade_id.to_string())
+            } else {
+                empty_pages = 0;
+                history.rows.last().map(|trade| trade.trade_id.to_string())
+            };
 
-                before_trade_id = oldest_trade_id;
-
-                if hit_start_boundary {
-                    break;
-                }
-
-                time::sleep(time::Duration::from_millis(50)).await;
+            if next == cursor || next.is_none() {
+                return Ok(OKXHistoryCoverage::Unverified);
             }
 
-            log::debug!(
-                "Pagination complete: {pages} pages, {unique_count} unique trades collected"
-            );
-
-            let mut out: Vec<TradeTick> = Vec::new();
-            for page in page_results.into_iter().rev() {
-                out.extend(page);
-            }
-
-            if let Some(lim) = limit
-                && lim > 0
-                && out.len() > lim as usize
-            {
-                let excess = out.len() - lim as usize;
-                log::debug!("Trimming {excess} oldest trades to respect limit={lim}");
-                out.drain(0..excess);
-            }
-
-            // A trade dropped on a parse error leaves a gap the window cannot vouch for
-            if parse_failures > 0 && coverage == OKXHistoryCoverage::Complete {
-                coverage = OKXHistoryCoverage::Unverified;
-            }
-
-            log::debug!("Returning {} trades, coverage={coverage:?}", out.len());
-            return Ok((out, coverage));
+            cursor = next;
+            time::sleep(time::Duration::from_millis(50)).await;
         }
 
-        let req_limit = limit
-            .unwrap_or(OKX_TRADES_MAX_LIMIT)
-            .min(OKX_TRADES_MAX_LIMIT);
-        let params = GetTradesParamsBuilder::default()
-            .inst_id(instrument_id.symbol.inner())
-            .limit(req_limit)
-            .build()
-            .map_err(anyhow::Error::new)?;
-
-        let raw = self
-            .inner
-            .get_history_trades(params)
-            .await
-            .map_err(anyhow::Error::new)?;
-
-        let mut trades: Vec<TradeTick> = Vec::with_capacity(raw.len());
-
-        for r in &raw {
-            match parse_trade_tick(
-                r,
-                instrument_id,
-                inst.price_precision(),
-                inst.size_precision(),
-                parse_millisecond_timestamp(r.ts),
-            ) {
-                Ok(trade) => trades.push(trade),
-                Err(e) => log::error!("{e}"),
-            }
-        }
-
-        // OKX returns newest-first, reverse to oldest-first
-        trades.reverse();
-        if let Some(lim) = limit
-            && lim > 0
-            && trades.len() > lim as usize
-        {
-            trades.drain(0..trades.len() - lim as usize);
-        }
-
-        Ok((trades, OKXHistoryCoverage::Unverified))
+        log::warn!("Hit page limit of {max_pages}");
+        Ok(OKXHistoryCoverage::Truncated)
     }
 
     /// Requests historical bars for the given bar type and time range.
@@ -4636,9 +3939,24 @@ impl OKXHttpClient {
         end: Option<Timestamp>,
         limit: Option<u32>,
     ) -> anyhow::Result<(Vec<Bar>, OKXHistoryCoverage)> {
+        let mut history = History::standalone();
+        let coverage = self
+            .collect_bars(bar_type, start, end, limit, &mut history)
+            .await?;
+        Ok((history.finish(limit), coverage))
+    }
+
+    pub(crate) async fn collect_bars(
+        &self,
+        bar_type: BarType,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        limit: Option<u32>,
+        history: &mut History<Bar>,
+    ) -> anyhow::Result<OKXHistoryCoverage> {
         const MAX_PAGES_SOFT: usize = 500;
 
-        self.request_bars_paged(bar_type, start, end, limit, MAX_PAGES_SOFT)
+        self.request_bars_paged(bar_type, start, end, limit, MAX_PAGES_SOFT, history)
             .await
     }
 
@@ -4649,8 +3967,11 @@ impl OKXHttpClient {
         mut end: Option<Timestamp>,
         limit: Option<u32>,
         max_pages: usize,
-    ) -> anyhow::Result<(Vec<Bar>, OKXHistoryCoverage)> {
+        history: &mut History<Bar>,
+    ) -> anyhow::Result<OKXHistoryCoverage> {
         const HISTORY_SPLIT_DAYS: i64 = 100;
+        const HISTORY_PAGE_CAP: usize = 100;
+        const MAX_PROGRESSLESS_LOOPS: u8 = 3;
 
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum Mode {
@@ -4659,7 +3980,7 @@ impl OKXHttpClient {
             Range,
         }
 
-        let limit = if limit == Some(0) { None } else { limit };
+        let limit = limit.filter(|&limit| limit > 0);
 
         anyhow::ensure!(
             bar_type.aggregation_source() == AggregationSource::External,
@@ -4680,7 +4001,7 @@ impl OKXHttpClient {
         if let Some(s) = start
             && s > now
         {
-            return Ok((Vec::new(), OKXHistoryCoverage::Unverified));
+            return Ok(OKXHistoryCoverage::Unverified);
         }
 
         if let Some(e) = end
@@ -4716,8 +4037,7 @@ impl OKXHttpClient {
 
         let mode = match (start, end) {
             (None, None) => Mode::Latest,
-            (Some(_), None) => Mode::Backward, // Changed: when only start is provided, work backward from now
-            (None, Some(_)) => Mode::Backward,
+            (Some(_), None) | (None, Some(_)) => Mode::Backward,
             (Some(_), Some(_)) => Mode::Range,
         };
 
@@ -4756,7 +4076,6 @@ impl OKXHttpClient {
         let symbol = instrument_id.symbol;
         let inst = self.instrument_from_cache_by_id(instrument_id)?;
 
-        let mut out: Vec<Bar> = Vec::new();
         let mut pages = 0_usize;
 
         // IMPORTANT: OKX API has COUNTER-INTUITIVE semantics (same for bars and trades):
@@ -4768,71 +4087,57 @@ impl OKXHttpClient {
             _ => None,
         };
 
-        let mut before_ms: Option<i64> = match mode {
-            Mode::Backward => end_ms.map(|v| v.saturating_sub(1)),
-            Mode::Range => start_ms.map(|v| v.saturating_sub(1)),
-            Mode::Latest => None,
+        let one_second = bar_param == "1s";
+        let cutoff_ms = now_ms.saturating_sub(slot_ms.max(60_000));
+        let buffered_cursor = |ms: i64| ms.saturating_sub(1).min(cutoff_ms);
+
+        let recent_end = end.filter(|e| e.as_millisecond() > cutoff_ms);
+        let mut before_ms = match (mode, recent_end) {
+            (Mode::Backward, Some(end)) if is_month => {
+                let (_, open, _) = get_monthly_bar_bounds(end, &bar_type);
+                Some(open.as_millisecond())
+            }
+            // For recent one-second bars, exclude opens at or after the last eligible close
+            (Mode::Backward, Some(end)) if one_second => {
+                let ms = end.as_millisecond();
+                Some((ms / slot_ms * slot_ms).saturating_sub(1))
+            }
+            (Mode::Backward, _) => end_ms.map(buffered_cursor),
+            (Mode::Range, _) => start_ms.map(buffered_cursor),
+            (Mode::Latest, _) => None,
         };
 
-        // For Range mode, we'll paginate backwards like Backward mode
-        let forward_prepend_mode = matches!(mode, Mode::Range);
-
-        // Adjust before_ms to ensure we get data from the API
-        // OKX API might not have bars for the very recent past
-        // This handles both explicit end=now and the actor layer setting end=now when it's None
-        if matches!(mode, Mode::Backward | Mode::Range)
-            && let Some(b) = before_ms
-        {
-            // OKX endpoints have different data availability windows:
-            // - Regular endpoint: has most recent data but limited depth
-            // - History endpoint: has deep history but lags behind current time
-            // Use a small buffer to avoid the "dead zone"
-            let buffer_ms = slot_ms.max(60_000); // At least 1 minute or 1 bar
-            if b >= now_ms.saturating_sub(buffer_ms) {
-                before_ms = Some(now_ms.saturating_sub(buffer_ms));
-            }
-        }
-
-        let mut have_latest_first_page = false;
+        let bounded_seconds = mode != Mode::Latest
+            && one_second
+            && matches!(
+                inst,
+                InstrumentAny::CurrencyPair(_)
+                    | InstrumentAny::CryptoPerpetual(_)
+                    | InstrumentAny::CryptoFuture(_)
+            );
+        let mut history_only = false;
         let mut progressless_loops = 0_u8;
         let mut truncated = false;
-        // Open times of candles OKX has not confirmed yet; they rule out a covered window
-        let mut unconfirmed: Vec<UnixNanos> = Vec::new();
+        let mut unverified = AHashSet::new();
 
         loop {
-            if let Some(lim) = limit
-                && lim > 0
-                && out.len() >= lim as usize
-            {
-                break;
-            }
-
             if pages >= max_pages {
                 log::warn!("Hit page limit of {max_pages}");
                 truncated = true;
                 break;
             }
 
-            let pivot_ms = if let Some(a) = after_ms {
-                a
-            } else if let Some(b) = before_ms {
-                b
-            } else {
-                now_ms
-            };
-
-            // Choose endpoint based on how old the data is:
-            // - Use regular endpoint for recent data (< 1 hour old)
-            // - Use history endpoint for older data (> 1 hour old)
-            // This avoids the "gap" where history endpoint has no recent data
-            // and regular endpoint has limited depth
+            // History can lag behind recent candles, and the recent endpoint has limited depth
+            let pivot_ms = after_ms.or(before_ms).unwrap_or(now_ms);
             let age_ms = now_ms.saturating_sub(pivot_ms);
             let age_hours = age_ms / (60 * 60 * 1000);
-            let using_history = age_hours > 1; // Use history if data is > 1 hour old
-            let page_ceiling = if using_history { 100 } else { 300 };
-            let remaining = limit
-                .filter(|&l| l > 0) // Treat limit=0 as no limit
-                .map_or(page_ceiling, |l| (l as usize).saturating_sub(out.len()));
+            let using_history = history_only || age_hours > 1;
+            let page_ceiling = if using_history { HISTORY_PAGE_CAP } else { 300 };
+
+            let remaining = limit.map_or(page_ceiling, |l| {
+                (l as usize).saturating_sub(history.rows.len())
+            });
+
             let page_cap = remaining.min(page_ceiling);
 
             let mut p = GetCandlesticksParamsBuilder::default();
@@ -4840,264 +4145,97 @@ impl OKXHttpClient {
                 .bar(&bar_param)
                 .limit(page_cap as u32);
 
-            // Track whether this planned request uses BEFORE or AFTER.
-            let mut req_used_before = false;
-
             match mode {
-                Mode::Latest => {
-                    if have_latest_first_page && let Some(b) = before_ms {
-                        p.before_ms(b);
-                        req_used_before = true;
-                    }
-                }
                 Mode::Backward => {
-                    // Use 'after' to get older bars (OKX API: after=cursor means < cursor)
                     if let Some(b) = before_ms {
                         p.after_ms(b);
                     }
                 }
-                Mode::Range => {
-                    // For Range mode, use both after and before to specify the full range
-                    // This is much more efficient than pagination
+                Mode::Latest | Mode::Range => {
                     if let Some(a) = after_ms {
                         p.after_ms(a);
                     }
 
                     if let Some(b) = before_ms {
                         p.before_ms(b);
-                        req_used_before = true;
                     }
                 }
             }
 
-            let params = p.build().map_err(anyhow::Error::new)?;
+            let mut params = p.build()?;
 
-            let mut raw = if using_history {
-                self.inner
-                    .get_history_candles(params.clone())
-                    .await
-                    .map_err(anyhow::Error::new)?
+            let path = if using_history {
+                OKX_HISTORY_CANDLES
             } else {
-                self.inner
-                    .get_candles(params.clone())
-                    .await
-                    .map_err(anyhow::Error::new)?
+                OKX_CANDLES
             };
 
-            if raw.is_empty() {
-                // LATEST: retry same cursor via history, then step back a page-interval before giving up
-                if matches!(mode, Mode::Latest)
-                    && have_latest_first_page
-                    && !using_history
-                    && let Some(b) = before_ms
-                {
-                    let mut p2 = GetCandlesticksParamsBuilder::default();
-                    p2.inst_id(symbol.as_str())
-                        .bar(&bar_param)
-                        .limit(page_cap as u32);
-                    p2.before_ms(b);
-                    let params2 = p2.build().map_err(anyhow::Error::new)?;
-                    let raw2 = self
-                        .inner
-                        .get_history_candles(params2)
-                        .await
-                        .map_err(anyhow::Error::new)?;
+            let mut page = history.page(&self.inner, path, &params).await?;
 
-                    if raw2.is_empty() {
-                        // Step back one page interval and retry loop
-                        let jump = (page_cap as i64).saturating_mul(slot_ms.max(1));
-                        before_ms = Some(b.saturating_sub(jump));
-                        progressless_loops = progressless_loops.saturating_add(1);
-                        if progressless_loops >= 3 {
-                            break;
-                        }
+            // The latest 1,440 one-second candles span only 24 minutes
+            if page.rows.is_empty() && bounded_seconds && !using_history {
+                history_only = true;
+                continue;
+            }
 
-                        continue;
-                    } else {
-                        raw = raw2;
-                    }
-                }
-
-                // First LATEST page empty: jump back >100d to force history, then continue loop
-                if raw.is_empty()
-                    && matches!(mode, Mode::Latest)
-                    && !have_latest_first_page
-                    && !using_history
-                {
-                    let jump_days_ms = (HISTORY_SPLIT_DAYS + 1) * 86_400_000;
-                    before_ms = Some(now_ms.saturating_sub(jump_days_ms));
-                    have_latest_first_page = true;
-                    continue;
-                }
-
-                // Still empty for any other case? Just break.
-                if raw.is_empty() {
+            if page.rows.is_empty() {
+                if !matches!(mode, Mode::Latest) || using_history {
                     break;
+                }
+
+                if after_ms.is_none() {
+                    params.limit = Some(page_cap.min(HISTORY_PAGE_CAP) as u32);
+                }
+
+                page = history
+                    .page(&self.inner, OKX_HISTORY_CANDLES, &params)
+                    .await?;
+
+                if page.rows.is_empty() {
+                    progressless_loops = progressless_loops.saturating_add(1);
+                    if after_ms.is_none() || progressless_loops >= MAX_PROGRESSLESS_LOOPS {
+                        break;
+                    }
+
+                    continue;
                 }
             }
 
             pages += 1;
 
-            // Parse, oldest → newest
-            let mut page: Vec<Bar> = Vec::with_capacity(raw.len());
+            let previous_len = history.rows.len();
+            let page_oldest_ms =
+                history.append_bars(page, bar_type, &inst, (start_ns, end_ns), &mut unverified)?;
 
-            for r in &raw {
-                let bar = parse_historical_candlestick(
-                    r,
-                    bar_type,
-                    inst.price_precision(),
-                    inst.size_precision(),
-                )?;
-
-                if r.8 != "1" {
-                    unconfirmed.push(bar.ts_event);
-                }
-
-                page.push(bar);
-            }
-
-            page.reverse();
-
-            let page_oldest_ms = page.first().map(|b| b.ts_event.as_i64() / 1_000_000);
-            let page_newest_ms = page.last().map(|b| b.ts_event.as_i64() / 1_000_000);
-
-            let mut filtered: Vec<Bar> = page
-                .clone()
-                .into_iter()
-                .filter(|b| {
-                    let ts = b.ts_init.as_i64();
-                    let ok_after = start_ns.is_none_or(|sns| ts >= sns);
-                    let ok_before = end_ns.is_none_or(|ens| ts <= ens);
-                    ok_after && ok_before
-                })
-                .collect();
-
-            if !page.is_empty() && filtered.is_empty() {
-                // For Range mode, if all bars are before our start time, there's no point continuing
-                if matches!(mode, Mode::Range)
-                    && !forward_prepend_mode
-                    && let (Some(newest_ms), Some(start_ms)) = (page_newest_ms, start_ms)
-                    && newest_ms < start_ms.saturating_sub(slot_ms * 2)
-                {
-                    // Bars are too old (more than 2 bar periods before start), stop
-                    break;
-                }
-            }
-
-            // Track contribution for progress guard
-            let contribution;
-            if out.is_empty() {
-                contribution = filtered.len();
-                out = filtered;
-            } else {
-                match mode {
-                    Mode::Backward | Mode::Latest => {
-                        if let Some(first) = out.first() {
-                            filtered.retain(|b| b.ts_event < first.ts_event);
-                        }
-
-                        contribution = filtered.len();
-                        if contribution != 0 {
-                            let mut new_out = Vec::with_capacity(out.len() + filtered.len());
-                            new_out.extend_from_slice(&filtered);
-                            new_out.extend_from_slice(&out);
-                            out = new_out;
-                        }
-                    }
-                    Mode::Range => {
-                        if forward_prepend_mode || req_used_before {
-                            // We are backfilling older pages: prepend them.
-                            if let Some(first) = out.first() {
-                                filtered.retain(|b| b.ts_event < first.ts_event);
-                            }
-
-                            contribution = filtered.len();
-                            if contribution != 0 {
-                                let mut new_out = Vec::with_capacity(out.len() + filtered.len());
-                                new_out.extend_from_slice(&filtered);
-                                new_out.extend_from_slice(&out);
-                                out = new_out;
-                            }
-                        } else {
-                            // Normal forward: append newer pages.
-                            if let Some(last) = out.last() {
-                                filtered.retain(|b| b.ts_event > last.ts_event);
-                            }
-
-                            contribution = filtered.len();
-                            out.extend(filtered);
-                        }
-                    }
-                }
-            }
-
-            if contribution == 0 {
+            if history.rows.len() == previous_len {
                 // An unaligned end can exclude the newest candle by its close time
                 match mode {
                     Mode::Range => after_ms = page_oldest_ms,
                     Mode::Backward => before_ms = page_oldest_ms,
-                    Mode::Latest => {
-                        if let Some(b) = before_ms {
-                            let jump = (page_cap as i64).saturating_mul(slot_ms.max(1));
-                            before_ms = Some(b.saturating_sub(jump));
-                        }
-                    }
+                    Mode::Latest => {}
                 }
 
                 progressless_loops = progressless_loops.saturating_add(1);
-                if progressless_loops >= 3 {
+                if progressless_loops >= MAX_PROGRESSLESS_LOOPS {
                     break;
                 }
             } else {
                 progressless_loops = 0;
 
-                // Advance cursors only when we made progress
                 match mode {
-                    Mode::Latest | Mode::Backward => {
-                        if let Some(oldest) = page_oldest_ms {
-                            before_ms = Some(oldest.saturating_sub(1));
-                            have_latest_first_page = true;
-                        } else {
-                            break;
-                        }
-                    }
-                    Mode::Range => {
-                        if forward_prepend_mode || req_used_before {
-                            if let Some(oldest) = page_oldest_ms {
-                                after_ms = Some(oldest);
-                            } else {
-                                break;
-                            }
-                        } else if let Some(newest) = page_newest_ms {
-                            after_ms = Some(newest.saturating_add(1));
-                            before_ms = None;
-                        } else {
-                            break;
-                        }
-                    }
+                    Mode::Latest | Mode::Range => after_ms = page_oldest_ms,
+                    Mode::Backward => before_ms = page_oldest_ms.map(|ms| ms.saturating_sub(1)),
                 }
             }
 
-            // Stop conditions
-            if let Some(lim) = limit
-                && lim > 0
-                && out.len() >= lim as usize
-            {
-                break;
-            }
-
-            if let Some(ens) = end_ns
-                && let Some(last) = out.last()
-                && last.ts_event.as_i64() >= ens
-            {
+            if limit.is_some_and(|lim| history.rows.len() >= lim as usize) {
                 break;
             }
 
             // The earliest bar in the window closes within one bar of the start
             if let Some(sns) = start_ns
-                && let Some(first) = out.first()
-                && (matches!(mode, Mode::Backward) || forward_prepend_mode)
-                && first.ts_init.as_i64() < sns.saturating_add(min_slot_ns)
+                && let Some(oldest) = history.rows.last()
+                && oldest.ts_init.as_i64() < sns.saturating_add(min_slot_ns)
             {
                 break;
             }
@@ -5105,8 +4243,7 @@ impl OKXHttpClient {
             time::sleep(time::Duration::from_millis(50)).await;
         }
 
-        // Final rescue for FORWARD/RANGE when nothing gathered
-        if out.is_empty() && matches!(mode, Mode::Range) {
+        if history.rows.is_empty() && matches!(mode, Mode::Range) {
             let pivot = end_ms.unwrap_or(now_ms.saturating_sub(1));
             let hist = (now_ms.saturating_sub(pivot)) / (24 * 60 * 60 * 1000) > HISTORY_SPLIT_DAYS;
             let mut p = GetCandlesticksParamsBuilder::default();
@@ -5115,80 +4252,26 @@ impl OKXHttpClient {
                 .limit(300)
                 .before_ms(pivot);
             let params = p.build().map_err(anyhow::Error::new)?;
-            let raw = if hist {
-                self.inner.get_history_candles(params).await
+
+            let path = if hist {
+                OKX_HISTORY_CANDLES
             } else {
-                self.inner.get_candles(params).await
-            }
-            .map_err(anyhow::Error::new)?;
+                OKX_CANDLES
+            };
 
-            if !raw.is_empty() {
-                let mut page: Vec<Bar> = Vec::with_capacity(raw.len());
-
-                for r in &raw {
-                    let bar = parse_historical_candlestick(
-                        r,
-                        bar_type,
-                        inst.price_precision(),
-                        inst.size_precision(),
-                    )?;
-
-                    if r.8 != "1" {
-                        unconfirmed.push(bar.ts_event);
-                    }
-
-                    page.push(bar);
-                }
-
-                page.reverse();
-                out = page
-                    .into_iter()
-                    .filter(|b| {
-                        let ts = b.ts_init.as_i64();
-                        let ok_after = start_ns.is_none_or(|sns| ts >= sns);
-                        let ok_before = end_ns.is_none_or(|ens| ts <= ens);
-                        ok_after && ok_before
-                    })
-                    .collect();
-            }
+            let page = history.page(&self.inner, path, &params).await?;
+            history.append_bars(page, bar_type, &inst, (start_ns, end_ns), &mut unverified)?;
         }
 
-        // Trim against end bound if needed (keep ≤ end)
-        if let Some(ens) = end_ns {
-            while out.last().is_some_and(|b| b.ts_event.as_i64() > ens) {
-                out.pop();
-            }
-        }
-
-        // Clamp first bar for Range when using forward pagination
-        if matches!(mode, Mode::Range)
-            && !forward_prepend_mode
-            && let Some(sns) = start_ns
-        {
-            let lower = sns.saturating_sub(slot_ns);
-
-            while out.first().is_some_and(|b| b.ts_event.as_i64() < lower) {
-                out.remove(0);
-            }
-        }
-
-        // Keep the most recent N bars when limit is specified
-        if let Some(lim) = limit
-            && lim > 0
-            && out.len() > lim as usize
-        {
-            let start = out.len() - lim as usize;
-            out.drain(..start);
-        }
-
-        let limited = limit.is_some_and(|lim| lim > 0 && out.len() >= lim as usize);
+        let out = &history.rows;
+        let limited = limit.is_some_and(|lim| out.len() >= lim as usize);
 
         let coverage = if truncated {
             OKXHistoryCoverage::Truncated
         } else if !limited
             && !is_month
-            && !out.iter().any(|bar| unconfirmed.contains(&bar.ts_event))
-            && let (Some(sns), Some(first)) = (start_ns, out.first())
+            && !out.iter().any(|bar| unverified.contains(&bar.ts_event))
+            && let (Some(sns), Some(first)) = (start_ns, out.last())
             && first.ts_init.as_i64() < sns.saturating_add(slot_ns)
         {
             OKXHistoryCoverage::Complete
@@ -5196,7 +4279,7 @@ impl OKXHttpClient {
             OKXHistoryCoverage::Unverified
         };
 
-        Ok((out, coverage))
+        Ok(coverage)
     }
 
     /// Requests historical order status reports for the given parameters.
@@ -5936,7 +5019,7 @@ impl OKXHttpClient {
         limit: Option<u32>,
         history: FillHistory,
         max_pages: usize,
-    ) -> anyhow::Result<PageSweep<OKXTransactionDetail>> {
+    ) -> anyhow::Result<PageSweep<OKXTransactionDetailWithFillTime>> {
         let mut all = Vec::new();
         let mut cursor: Option<String> = None;
         let mut exhausted = true;
@@ -5944,14 +5027,11 @@ impl OKXHttpClient {
         for _ in 0..max_pages {
             let mut params = base.clone();
             params.after = cursor.take();
-            let page = match history {
-                FillHistory::Recent => self.inner.get_fills(params).await,
-                FillHistory::Extended => self.inner.get_fills_history(params).await,
-            }
-            .map_err(|e| anyhow::anyhow!(e))?;
+            let page: Vec<OKXTransactionDetailWithFillTime> =
+                self.inner.get_transaction_details(&params, history).await?;
 
             let page_len = page.len();
-            cursor = page.last().map(|o| o.bill_id.to_string());
+            cursor = page.last().map(|row| row.detail.bill_id.to_string());
             all.extend(page);
 
             if page_len < OKX_PAGE_SIZE {
@@ -6203,7 +5283,7 @@ impl OKXHttpClient {
         let ts_init = self.generate_ts_init();
         let mut reports = Vec::with_capacity(sweep.items.len());
 
-        for detail in sweep.items {
+        for OKXTransactionDetailWithFillTime { detail, fill_time } in sweep.items {
             // Skip fills with zero or negative quantity (cancelled orders, etc)
             if detail.fill_sz.is_empty() {
                 continue;
@@ -6218,6 +5298,7 @@ impl OKXHttpClient {
                 continue;
             }
 
+            // OKX applies begin and end to the record generation time
             if report_ts_outside_window(detail.ts, start_ns, end_ns) {
                 continue;
             }
@@ -6234,7 +5315,7 @@ impl OKXHttpClient {
                 }
             };
 
-            let report = parse_fill_report(
+            let mut report = parse_fill_report(
                 &detail,
                 account_id,
                 inst.id(),
@@ -6249,16 +5330,11 @@ impl OKXHttpClient {
                 )
             })?;
 
-            if let Some(start_ns) = start_ns
-                && report.ts_event < start_ns
-            {
-                continue;
-            }
-
-            if let Some(end_ns) = end_ns
-                && report.ts_event > end_ns
-            {
-                continue;
+            if let Some(fill_time) = fill_time {
+                report.ts_event = fill_time
+                    .checked_mul(NANOSECONDS_IN_MILLISECOND)
+                    .context("fill time exceeds Unix nanoseconds range")?
+                    .into();
             }
 
             reports.push(report);
@@ -8059,6 +7135,7 @@ impl OKXHttpClient {
             let mut params_builder = GetAlgoOrdersParamsBuilder::default();
             params_builder.inst_type(inst_type);
             params_builder.ord_type(ord_type);
+
             if let Some(inst_id) = instrument_id {
                 params_builder.inst_id(inst_id.symbol.inner().to_string());
             }
@@ -8746,17 +7823,6 @@ impl OKXHttpClient {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct OKXPlaceAlgoOrderAck {
-    algo_id: Option<String>,
-    algo_cl_ord_id: Option<String>,
-    cl_ord_id: Option<String>,
-    s_code: Option<String>,
-    s_msg: Option<String>,
-    req_id: Option<String>,
-}
-
 impl OKXPlaceAlgoOrderAck {
     fn into_response(
         self,
@@ -8816,14 +7882,6 @@ impl OKXPlaceAlgoOrderAck {
             req_id: self.req_id,
         })
     }
-}
-
-#[derive(Deserialize)]
-struct OKXPlaceAlgoOrderEnvelope<'a> {
-    code: String,
-    msg: String,
-    #[serde(borrow, default)]
-    data: Option<Vec<&'a RawValue>>,
 }
 
 fn decode_algo_order_ack(
@@ -8914,11 +7972,310 @@ fn is_algo_order_error_code(code: &str) -> bool {
             .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
+fn new_snapshot_book(instrument_id: InstrumentId, sequence: u64, ts_event: UnixNanos) -> OrderBook {
+    let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
+    book.sequence = sequence;
+    book.ts_last = ts_event;
+    book
+}
+
+pub(crate) struct History<T> {
+    rows: Vec<T>,
+    data_request: bool,
+}
+
+#[derive(Deserialize)]
+struct HistoryEnvelope<'a> {
+    code: String,
+    #[serde(borrow)]
+    data: Vec<&'a RawValue>,
+}
+
+struct HistoryPage<T> {
+    rows: Vec<T>,
+    raw_len: usize,
+    error: Option<anyhow::Error>,
+}
+
+impl<T: data::HasTsInit> History<T> {
+    fn standalone() -> Self {
+        Self {
+            rows: Vec::new(),
+            data_request: false,
+        }
+    }
+
+    pub(crate) fn for_request() -> Self {
+        Self {
+            rows: Vec::new(),
+            data_request: true,
+        }
+    }
+
+    async fn page<R: DeserializeOwned, P: Serialize>(
+        &self,
+        client: &OKXRawHttpClient,
+        path: &str,
+        params: &P,
+    ) -> anyhow::Result<HistoryPage<R>> {
+        let recover = self.data_request;
+
+        let page = client
+            .send_request_decoded(
+                Method::GET,
+                path,
+                Some(params),
+                None,
+                false,
+                |response, retry_after| {
+                    let decode_error = match decode_okx_response::<R>(response, retry_after, false)
+                    {
+                        Err(
+                            e @ (OKXHttpError::ResponseDecoding(_)
+                            | OKXHttpError::MalformedResponse(_)),
+                        ) if recover && response.status.is_success() => e,
+                        result => {
+                            return result.map(|rows| HistoryPage {
+                                raw_len: rows.len(),
+                                rows,
+                                error: None,
+                            });
+                        }
+                    };
+
+                    // Recover one complete success object even if its message or trailing bytes are malformed
+                    let mut decoder = serde_json::Deserializer::from_slice(&response.body);
+
+                    let Ok(page) = HistoryEnvelope::deserialize(&mut decoder) else {
+                        return Err(decode_error);
+                    };
+
+                    if page.code != OKX_SUCCESS_CODE
+                        || response.body.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{')
+                    {
+                        return Err(decode_error);
+                    }
+
+                    let raw_len = page.data.len();
+                    let rows: Vec<R> = page
+                        .data
+                        .into_iter()
+                        .filter_map(|row| serde_json::from_str(row.get()).ok())
+                        .collect();
+
+                    if rows.is_empty() {
+                        return Err(decode_error);
+                    }
+
+                    Ok(HistoryPage {
+                        rows,
+                        raw_len,
+                        error: Some(anyhow::Error::new(decode_error)),
+                    })
+                },
+            )
+            .await?;
+
+        Ok(page)
+    }
+
+    pub(crate) fn finish(&mut self, limit: Option<u32>) -> Vec<T> {
+        let mut rows = std::mem::take(&mut self.rows);
+        rows.reverse();
+
+        if self.data_request {
+            rows.sort_by_key(data::HasTsInit::ts_init);
+        }
+
+        if let Some(limit) = limit.filter(|&n| n > 0) {
+            let excess = rows.len().saturating_sub(limit as usize);
+            rows.drain(..excess);
+        }
+
+        rows
+    }
+}
+
+fn validate_history_row(
+    kind: &str,
+    ms: u64,
+    inst_id: Ustr,
+    requested: Option<InstrumentId>,
+) -> anyhow::Result<UnixNanos> {
+    if let Some(id) = requested {
+        anyhow::ensure!(
+            inst_id == id.symbol.inner(),
+            "unexpected {kind} instrument {inst_id} for {id}"
+        );
+        anyhow::ensure!(ms != 0, "invalid {kind} timestamp: {ms}");
+    }
+
+    let ns = ms
+        .checked_mul(NANOSECONDS_IN_MILLISECOND)
+        .and_then(|ns| i64::try_from(ns).ok())
+        .with_context(|| format!("invalid {kind} timestamp: {ms}"))?;
+    Ok(UnixNanos::from(ns as u64))
+}
+
+impl History<Bar> {
+    fn append_bars(
+        &mut self,
+        page: HistoryPage<OKXCandlestick>,
+        bar_type: BarType,
+        instrument: &InstrumentAny,
+        (start, end): (Option<i64>, Option<i64>),
+        unverified: &mut AHashSet<UnixNanos>,
+    ) -> anyhow::Result<Option<i64>> {
+        let HistoryPage {
+            rows: raw,
+            mut error,
+            ..
+        } = page;
+        let previous = self.rows.last().map(|bar| bar.ts_event);
+        let price_precision = instrument.price_precision();
+        let size_precision = instrument.size_precision();
+        let mut oldest = None;
+
+        for r in &raw {
+            let bar = match parse_historical_candlestick(
+                r,
+                bar_type,
+                price_precision,
+                size_precision,
+                self.data_request,
+            ) {
+                Ok(bar) => bar,
+                Err(e) if self.data_request => {
+                    error.get_or_insert(e);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+
+            oldest = Some(bar.ts_event.as_i64() / 1_000_000);
+
+            if r.8 != "1" {
+                unverified.insert(bar.ts_event);
+            }
+
+            let ts = bar.ts_init.as_i64();
+
+            if start.is_some_and(|bound| ts < bound) || end.is_some_and(|bound| ts > bound) {
+                continue;
+            }
+
+            self.insert_bar(bar, previous, unverified);
+        }
+
+        if let Some(e) = error {
+            return Err(e);
+        }
+
+        if let Some(first) = previous.filter(|_| self.data_request) {
+            oldest = oldest.map(|t| t.min(first.as_i64() / 1_000_000));
+        }
+
+        Ok(oldest)
+    }
+
+    fn insert_bar(
+        &mut self,
+        bar: Bar,
+        previous: Option<UnixNanos>,
+        unverified: &mut AHashSet<UnixNanos>,
+    ) {
+        let cutoff = if self.data_request {
+            self.rows.last().map(|bar| bar.ts_event)
+        } else {
+            previous
+        };
+
+        if cutoff.is_none_or(|first| bar.ts_event < first) {
+            self.rows.push(bar);
+        } else if self.data_request
+            && let Err(i) = self
+                .rows
+                .binary_search_by(|row| bar.ts_event.cmp(&row.ts_event))
+        {
+            // Sorting a reordered reply must not turn a gap into proof of coverage
+            unverified.insert(bar.ts_event);
+            self.rows.insert(i, bar);
+        }
+    }
+}
+
+impl History<FundingRateUpdate> {
+    fn append_funding_rates(
+        &mut self,
+        page: HistoryPage<OKXFundingRateHistory>,
+        instrument_id: InstrumentId,
+    ) -> anyhow::Result<()> {
+        let HistoryPage {
+            mut rows,
+            raw_len,
+            mut error,
+        } = page;
+        // A lost row or an invalid timestamp makes the settlement sequence unreliable
+        rows.retain(|row| {
+            match validate_history_row(
+                "funding",
+                row.funding_time,
+                row.inst_id,
+                self.data_request.then_some(instrument_id),
+            ) {
+                Ok(_) => true,
+                Err(e) => {
+                    error.get_or_insert(e);
+                    false
+                }
+            }
+        });
+
+        let ordered = rows.is_sorted_by(|a, b| a.funding_time >= b.funding_time);
+        if !ordered {
+            error.get_or_insert_with(|| {
+                anyhow::anyhow!("funding interval negative, funding rates out of order")
+            });
+        }
+
+        let infer_intervals = ordered && rows.len() == raw_len;
+        self.rows.reserve(rows.len());
+
+        for (i, row) in rows.iter().enumerate() {
+            let interval = rows
+                .get(i + 1)
+                .filter(|_| infer_intervals)
+                .map(|older| row.funding_time - older.funding_time);
+
+            match parse_funding_rate(row, instrument_id, interval) {
+                Ok(rate) => self.rows.push(rate),
+                Err(e) if self.data_request => {
+                    error.get_or_insert(e);
+
+                    if interval.is_some()
+                        && let Ok(rate) = parse_funding_rate(row, instrument_id, None)
+                    {
+                        self.rows.push(rate);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        if let Some(e) = error {
+            return Err(e);
+        }
+
+        Ok(())
+    }
+}
+
 fn parse_historical_candlestick(
     raw: &OKXCandlestick,
     bar_type: BarType,
     price_precision: u8,
     size_precision: u8,
+    data_request: bool,
 ) -> anyhow::Result<Bar> {
     let mut bar = parse_candlestick(
         raw,
@@ -8928,21 +8285,33 @@ fn parse_historical_candlestick(
         UnixNanos::default(),
     )?;
 
+    anyhow::ensure!(
+        (!data_request || bar.ts_event.as_u64() != 0)
+            && i64::try_from(bar.ts_event.as_u64()).is_ok(),
+        "invalid candle timestamp: {}",
+        raw.0
+    );
+
     bar.ts_init = if bar_type.spec().aggregation == BarAggregation::Month {
-        let time_zone = jiff::tz::TimeZone::fixed(jiff::tz::offset(8));
-        let (_, _, close) = get_time_bar_bounds(
-            bar.ts_event.to_datetime_utc(),
-            &bar_type,
-            None,
-            &time_zone,
-            None,
-        );
+        let (_, _, close) = get_monthly_bar_bounds(bar.ts_event.to_datetime_utc(), &bar_type);
         UnixNanos::from(close)
     } else {
-        bar.ts_event + get_bar_interval_ns(&bar_type)
+        bar.ts_event
+            .checked_add(get_bar_interval_ns(&bar_type))
+            .context("invalid candle close time")?
     };
 
+    i64::try_from(bar.ts_init.as_u64()).context("invalid candle close time")?;
+
     Ok(bar)
+}
+
+fn get_monthly_bar_bounds(
+    timestamp: Timestamp,
+    bar_type: &BarType,
+) -> (Timestamp, Timestamp, Timestamp) {
+    let time_zone = jiff::tz::TimeZone::fixed(jiff::tz::offset(8));
+    get_time_bar_bounds(timestamp, bar_type, None, &time_zone, None)
 }
 
 fn apply_post_only_rejection(order: &OKXOrderHistory, report: &mut OrderStatusReport) {
@@ -9134,4 +8503,891 @@ fn spot_position_base_currency(
     }
 
     instrument.base_currency()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::Cell, collections::HashMap, sync::Arc, time::Duration};
+
+    use anyhow::Context;
+    use axum::extract::Query;
+    use jiff::SignedDuration;
+    use nautilus_core::{AtomicTime, UnixNanos};
+    use nautilus_model::{
+        data::BarType,
+        identifiers::{InstrumentId, Symbol},
+        instruments::{
+            CryptoFuture, CryptoFuturesSpread, Instrument, InstrumentAny,
+            stubs::{crypto_future_btcusdt, crypto_futures_spread_btc_deribit},
+        },
+        types::Price,
+    };
+    use nautilus_network::http::{HttpResponse, HttpStatus, StatusCode};
+    use rstest::rstest;
+    use rust_decimal::Decimal;
+    use serde::{Serialize, Serializer, ser::Error as _};
+
+    use super::{
+        GetCandlesticksParams, History, Method, OKX_GLOBAL_RATE_KEY, OKXEnvironment,
+        OKXHistoryCoverage, OKXHttpClient, OKXHttpError, OKXInstrument,
+        OKXInstrumentDefinitionError, OKXInstrumentType, OKXPlaceAlgoOrderAck, OKXRawHttpClient,
+        Timestamp, Ustr, decode_algo_order_ack, deserialize_okx_response,
+        merge_event_series_definition, parse_instrument_any, parse_retry_after,
+        reconciliation_history_page_limit, resolve_okx_error_code, resolve_okx_error_message,
+    };
+    use crate::{common::testing::load_test_json, http::models::OKXFeeRate};
+
+    #[rstest]
+    #[case::accepted_correction(true, 2, "ETH-UPDOWN-5MIN")]
+    #[case::mapping_only(false, 1, "BTC-UPDOWN-5MIN")]
+    fn test_cache_requested_event_uses_current_identity(
+        #[case] correction_accepted: bool,
+        #[case] expected_attempts: usize,
+        #[case] expected_series: &str,
+    ) {
+        let client = OKXHttpClient::new(
+            Some("http://127.0.0.1:9".to_string()),
+            5,
+            0,
+            1,
+            1,
+            OKXEnvironment::Live,
+            None,
+        )
+        .unwrap();
+        let payload: serde_json::Value =
+            serde_json::from_str(&load_test_json("http_get_instruments_events.json")).unwrap();
+        let original: OKXInstrument = serde_json::from_value(payload["data"][0].clone()).unwrap();
+
+        let parse = |row: &OKXInstrument, ts_init| {
+            parse_instrument_any(row, None, None, UnixNanos::from(ts_init))
+                .unwrap()
+                .unwrap()
+        };
+
+        client.cache_instrument(parse(&original, 10_u64));
+
+        let mut wire = original.clone();
+        wire.series_id = None;
+        wire.inst_id_code = None;
+        wire.tick_sz = "0.005".to_string();
+        let pending = parse(&wire, 30_u64);
+
+        let mut corrected = original;
+        corrected.series_id = Some(Ustr::from("ETH-UPDOWN-5MIN"));
+        corrected.inst_id_code = Some(631_645);
+        let correction = parse(&corrected, 20_u64);
+        let attempts = Cell::new(0);
+        let returned = client.cache_latest_instrument_with(&pending, |update, cached| {
+            if attempts.replace(attempts.get() + 1) == 0 {
+                client.inst_id_codes.insert(corrected.inst_id, 631_645);
+
+                if correction_accepted {
+                    client.cache_latest_instrument(&correction);
+                }
+            }
+
+            merge_event_series_definition(update, cached);
+        });
+
+        let cached = client.get_instrument(&corrected.inst_id).unwrap();
+
+        let InstrumentAny::BinaryOption(option) = &returned else {
+            panic!("expected event definition");
+        };
+
+        assert_eq!(attempts.get(), expected_attempts);
+        assert_eq!(option.id, pending.id());
+        assert_eq!(option.ts_init, UnixNanos::from(30));
+        assert_eq!(option.price_increment, Price::from("0.005"));
+        assert_eq!(option.description, Some(Ustr::from(expected_series)));
+        let info = option.info().unwrap();
+        assert_eq!(info.get_str("series_id"), Some(expected_series));
+        assert_eq!(info.get_u64("inst_id_code"), None);
+        assert!(cached.same_definition(&returned));
+        assert_eq!(client.inst_id_code(&corrected.inst_id), Some(631_645));
+    }
+
+    #[rstest]
+    #[case::missing(serde_json::json!({}), Some("A123"), None)]
+    #[case::null(serde_json::json!({"algoClOrdId": null, "clOrdId": null}), Some("A123"), None)]
+    #[case::empty(serde_json::json!({"algoClOrdId": "", "clOrdId": ""}), Some("A123"), Some(""))]
+    #[case::both(serde_json::json!({"algoClOrdId": "A123", "clOrdId": "A123"}), Some("A123"), Some("A123"))]
+    #[case::legacy(serde_json::json!({"algoClOrdId": "", "clOrdId": "A123"}), Some("A123"), Some(""))]
+    #[case::no_request_id(serde_json::json!({"algoClOrdId": ""}), None, Some(""))]
+    fn test_algo_submit_ack_accepts_optional_echoes(
+        #[case] mut row: serde_json::Value,
+        #[case] client_order_id: Option<&str>,
+        #[case] expected_echo: Option<&str>,
+    ) {
+        let algo_id = "18446744073709551616";
+        row["algoId"] = algo_id.into();
+        row["sCode"] = "0".into();
+        row["sMsg"] = "".into();
+        row["reqId"] = "REQ456".into();
+
+        let ack: OKXPlaceAlgoOrderAck = serde_json::from_value(row).unwrap();
+        let response = ack.into_response(client_order_id, None).unwrap();
+
+        assert_eq!(response.algo_id, algo_id);
+        assert_eq!(response.algo_cl_ord_id.as_deref(), expected_echo);
+        assert_eq!(response.s_code.as_deref(), Some("0"));
+        assert_eq!(response.s_msg.as_deref(), Some(""));
+        assert_eq!(response.req_id.as_deref(), Some("REQ456"));
+    }
+
+    #[rstest]
+    #[case::missing_code("sCode", serde_json::Value::Null, Some("A123"), "invalid result code")]
+    #[case::blank_code("sCode", "".into(), Some("A123"), "invalid result code")]
+    #[case::padded_code("sCode", " 0 ".into(), Some("A123"), "invalid result code")]
+    #[case::malformed_code("sCode", "error".into(), Some("A123"), "invalid result code")]
+    #[case::missing_id(
+        "algoId",
+        serde_json::Value::Null,
+        Some("A123"),
+        "invalid algo order ID"
+    )]
+    #[case::unicode_id("algoId", "\u{ff17}\u{ff10}\u{ff10}\u{ff13}".into(), Some("A123"), "invalid algo order ID")]
+    #[case::padded_id("algoId", "7003 ".into(), Some("A123"), "invalid algo order ID")]
+    #[case::whitespace_echo("algoClOrdId", " ".into(), Some("A123"), "mismatched client order ID")]
+    #[case::wrong_legacy_echo("clOrdId", "B456".into(), Some("A123"), "mismatched client order ID")]
+    #[case::unexpected_echo("algoClOrdId", "B456".into(), None, "mismatched client order ID")]
+    fn test_algo_submit_ack_rejects_invalid_evidence(
+        #[case] field: &str,
+        #[case] value: serde_json::Value,
+        #[case] client_order_id: Option<&str>,
+        #[case] expected: &str,
+    ) {
+        let mut row = serde_json::json!({"algoId": "7003", "sCode": "0", "clOrdId": ""});
+        if let Some(client_order_id) = client_order_id {
+            row["algoClOrdId"] = client_order_id.into();
+        }
+
+        row[field] = value;
+
+        let ack: OKXPlaceAlgoOrderAck = serde_json::from_value(row).unwrap();
+        assert!(matches!(
+            ack.into_response(client_order_id, None),
+            Err(OKXHttpError::ResponseDecoding(reason))
+                if reason == format!("Invalid algo order acknowledgment: {expected}")
+        ));
+    }
+
+    #[rstest]
+    #[case::forbidden(StatusCode::FORBIDDEN, false)]
+    #[case::throttled(StatusCode::TOO_MANY_REQUESTS, true)]
+    #[case::bad_gateway(StatusCode::BAD_GATEWAY, true)]
+    fn test_algo_submit_ack_preserves_unstructured_http_errors(
+        #[case] status: StatusCode,
+        #[case] retryable: bool,
+    ) {
+        let body = "<html>Gateway error</html>";
+        let retry_after = Some(Duration::from_secs(7));
+
+        let response = HttpResponse {
+            status: HttpStatus::new(status),
+            headers: HashMap::new(),
+            body: body.into(),
+        };
+
+        let error = decode_algo_order_ack(&response, retry_after, Some("A123")).unwrap_err();
+
+        if retryable {
+            assert!(matches!(
+                error,
+                OKXHttpError::RetryableStatus { status: actual, body: response_body, retry_after: delay }
+                    if actual == status && response_body == body && delay == retry_after
+            ));
+        } else {
+            assert!(matches!(
+                error,
+                OKXHttpError::UnexpectedStatus { status: actual, body: response_body }
+                    if actual == status && response_body == body
+            ));
+        }
+    }
+
+    #[rstest]
+    #[case::null_data(
+        r#"{"code":"50113","msg":"Invalid signature","data":null}"#,
+        "50113",
+        "Invalid signature"
+    )]
+    #[case::blank_message(
+        r#"{"code":"1","msg":" ","data":[{"sCode":"51000","sMsg":"Invalid order"}]}"#,
+        "51000",
+        "Invalid order"
+    )]
+    fn test_algo_submit_ack_preserves_gateway_rejection(
+        #[case] body: &'static str,
+        #[case] code: &str,
+        #[case] message: &str,
+    ) {
+        let response = HttpResponse {
+            status: HttpStatus::new(StatusCode::BAD_REQUEST),
+            headers: HashMap::new(),
+            body: body.into(),
+        };
+
+        assert!(matches!(
+            decode_algo_order_ack(&response, None, Some("A123")),
+            Err(OKXHttpError::OkxError { error_code, message: actual })
+                if error_code == code && actual == message
+        ));
+    }
+
+    #[rstest]
+    fn test_public_quote_currencies_refresh_until_account_override() {
+        let client = OKXHttpClient::new(
+            Some("http://127.0.0.1:1".into()),
+            1,
+            0,
+            1,
+            1,
+            OKXEnvironment::Demo,
+            None,
+        )
+        .unwrap();
+        let symbol = Ustr::from("BTC-USD");
+        let usd = Ustr::from("USD");
+        let usdc = Ustr::from("USDC");
+        let usdt = Ustr::from("USDT");
+
+        client.apply_trade_quote_ccy_lists([(symbol, vec![usd])], false);
+        client.apply_trade_quote_ccy_lists([(symbol, vec![usdc])], false);
+        assert_eq!(client.trade_quote_ccy_list(&symbol), Some(vec![usdc]));
+
+        client.cache_trade_quote_ccy_lists([(symbol, vec![usdt])]);
+        client.apply_trade_quote_ccy_lists([(symbol, vec![usd])], false);
+        assert_eq!(client.trade_quote_ccy_list(&symbol), Some(vec![usdt]));
+    }
+
+    #[rstest]
+    #[case::empty("")]
+    #[case::blank(" \t")]
+    #[tokio::test]
+    async fn test_current_report_rejects_invalid_instrument_symbol(#[case] symbol: &str) {
+        let client = OKXHttpClient::new(
+            Some("http://127.0.0.1:1".into()),
+            1,
+            0,
+            1,
+            1,
+            OKXEnvironment::Demo,
+            None,
+        )
+        .unwrap();
+
+        let Err(e) = client
+            .resolve_report_instrument(
+                Ustr::from(symbol),
+                OKXInstrumentType::Swap,
+                false,
+                true,
+                None,
+            )
+            .await
+        else {
+            panic!("invalid active report symbol must fail");
+        };
+
+        assert_eq!(e.to_string(), "invalid report instrument symbol");
+    }
+
+    #[rstest]
+    #[case::default(None, 50)]
+    #[case::disabled(Some(0), 0)]
+    #[case::below_cap(Some(49), 49)]
+    #[case::at_cap(Some(50), 50)]
+    #[case::above_cap(Some(51), 50)]
+    #[case::maximum(Some(u32::MAX), 50)]
+    fn test_reconciliation_history_page_limit(
+        #[case] max_pages: Option<u32>,
+        #[case] expected: usize,
+    ) {
+        assert_eq!(reconciliation_history_page_limit(max_pages), expected);
+    }
+
+    #[rstest]
+    fn test_is_spread_prefers_cached_future(mut crypto_future_btcusdt: CryptoFuture) {
+        let client = OKXHttpClient::default();
+        let instrument_id = InstrumentId::from("BTC-USDT_BTC-USDT-SWAP.OKX");
+        crypto_future_btcusdt.id = instrument_id;
+        crypto_future_btcusdt.raw_symbol = instrument_id.symbol;
+        let uncached = client.is_spread(instrument_id);
+
+        client.cache_instrument(InstrumentAny::CryptoFuture(crypto_future_btcusdt));
+
+        assert!(uncached);
+        assert!(!client.is_spread(instrument_id));
+    }
+
+    #[rstest]
+    fn test_is_spread_prefers_cached_spread(
+        mut crypto_futures_spread_btc_deribit: CryptoFuturesSpread,
+    ) {
+        let client = OKXHttpClient::default();
+        let instrument_id = InstrumentId::from("BTC-USD_UM_XPERP-310404.OKX");
+        crypto_futures_spread_btc_deribit.id = instrument_id;
+        crypto_futures_spread_btc_deribit.raw_symbol = Symbol::from("BTC-USD_UM_XPERP-310404");
+        let uncached = client.is_spread(instrument_id);
+
+        client.cache_instrument(InstrumentAny::CryptoFuturesSpread(
+            crypto_futures_spread_btc_deribit,
+        ));
+
+        assert!(!uncached);
+        assert!(client.is_spread(instrument_id));
+    }
+
+    struct UnserializableParams;
+
+    impl Serialize for UnserializableParams {
+        fn serialize<S>(&self, _serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: Serializer,
+        {
+            Err(S::Error::custom("intentional serialization failure"))
+        }
+    }
+
+    #[rstest]
+    fn test_instrument_definition_error_survives_anyhow_context_downcast() {
+        let result: anyhow::Result<()> = Err(OKXInstrumentDefinitionError::new(
+            "USDG-SGD",
+            anyhow::anyhow!("`tick_sz` is empty"),
+        )
+        .into());
+
+        let err = result.context("fetch instrument from API").unwrap_err();
+
+        assert!(err.downcast_ref::<OKXInstrumentDefinitionError>().is_some());
+    }
+
+    #[rstest]
+    fn test_resolve_okx_error_message_prefers_detailed_s_msg_over_generic_top_level() {
+        let body = br#"{
+            "code": "1",
+            "msg": "All operations failed",
+            "data": [
+                {
+                    "sCode": "51046",
+                    "sMsg": "Test detailed failure"
+                }
+            ]
+        }"#;
+
+        assert_eq!(
+            resolve_okx_error_message(body, "All operations failed"),
+            "Test detailed failure",
+        );
+    }
+
+    #[rstest]
+    fn test_resolve_okx_error_code_prefers_item_s_code_over_envelope() {
+        let body = br#"{
+            "code": "1",
+            "msg": "All operations failed",
+            "data": [
+                {
+                    "sCode": "50013",
+                    "sMsg": "System busy, please retry later"
+                }
+            ]
+        }"#;
+
+        assert_eq!(resolve_okx_error_code(body, "1"), "50013");
+    }
+
+    #[rstest]
+    #[case("/api/v5/account/bills", 200)]
+    #[case("/api/v5/account/bills-archive", 400)]
+    #[case::delta_hedge_currencies("/api/v5/public/delta-hedge-currencies", 100)]
+    fn test_request_quotas_without_bursts(#[case] endpoint: &str, #[case] interval_ms: u64) {
+        let keys = OKXRawHttpClient::rate_limit_keys(&format!("{endpoint}?ccy=USDT"));
+        assert_eq!(keys[0].as_str(), OKX_GLOBAL_RATE_KEY);
+        assert_eq!(keys[1].as_str(), format!("okx:{endpoint}"));
+        let quota = OKXRawHttpClient::rate_limiter_quotas()
+            .into_iter()
+            .find_map(|(key, quota)| (key == keys[1].as_str()).then_some(quota))
+            .expect("endpoint quota");
+
+        assert_eq!(quota.burst_size().get(), 1);
+        assert_eq!(
+            quota.replenish_interval(),
+            Duration::from_millis(interval_ms)
+        );
+    }
+
+    #[rstest]
+    fn test_activate_feature_quota_fits_five_per_two_seconds() {
+        let keys = OKXRawHttpClient::rate_limit_keys("/api/v5/account/activate-feature");
+        let quota = OKXRawHttpClient::rate_limiter_quotas()
+            .into_iter()
+            .find_map(|(key, quota)| (key == keys[1].as_str()).then_some(quota))
+            .expect("activate-feature quota");
+
+        assert_eq!(quota.burst_size().get(), 2);
+        assert_eq!(quota.replenish_interval(), Duration::from_millis(500));
+    }
+
+    #[rstest]
+    fn test_rpi_response_fields_prefer_current_names_over_transition_aliases() {
+        let response = br#"{
+            "code": "0",
+            "msg": "",
+            "data": [{
+                "level": "VIP1",
+                "taker": "-0.0005",
+                "maker": "-0.0002",
+                "takerU": "-0.0005",
+                "makerU": "-0.0002",
+                "rpiMaker": "-0.00015",
+                "elpMaker": "-0.00016",
+                "instType": "SPOT",
+                "category": "1",
+                "ts": "1785406500000"
+            }]
+        }"#;
+
+        let parsed = deserialize_okx_response::<OKXFeeRate>(response).unwrap();
+
+        assert_eq!(parsed.data.len(), 1);
+        assert_eq!(parsed.data[0].rpi_maker, Some(Decimal::new(-15, 5)));
+    }
+
+    #[rstest]
+    fn test_parse_retry_after_supports_delay_seconds_and_http_date() {
+        let now: Timestamp = "1994-11-06T08:49:36Z".parse().unwrap();
+
+        assert_eq!(
+            parse_retry_after("5", now),
+            Some(std::time::Duration::from_secs(5))
+        );
+        assert_eq!(
+            parse_retry_after("Sun, 06 Nov 1994 08:51:36 GMT", now),
+            Some(std::time::Duration::from_secs(120))
+        );
+        assert_eq!(
+            parse_retry_after("Sun, 06 Nov 1994 08:47:36 GMT", now),
+            Some(std::time::Duration::ZERO)
+        );
+        assert_eq!(parse_retry_after("soon", now), None);
+    }
+
+    #[rstest]
+    fn test_empty_response_is_distinct_from_malformed_json() {
+        let empty = deserialize_okx_response::<serde_json::Value>(b"").unwrap_err();
+        let malformed = deserialize_okx_response::<serde_json::Value>(b"{").unwrap_err();
+
+        assert!(matches!(empty, OKXHttpError::EmptyResponse));
+        assert!(matches!(malformed, OKXHttpError::MalformedResponse(_)));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_request_serialization_failure_is_typed_before_transport() {
+        let client = OKXRawHttpClient::new(
+            Some("http://127.0.0.1:1".to_string()),
+            1,
+            0,
+            1,
+            1,
+            OKXEnvironment::Live,
+            None,
+        )
+        .unwrap();
+
+        let error = client
+            .send_request::<serde_json::Value, _>(
+                Method::GET,
+                "/api/v5/test",
+                Some(&UnserializableParams),
+                None,
+                false,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            OKXHttpError::RequestSerialization(message)
+                if message.contains("intentional serialization failure")
+        ));
+    }
+
+    #[rstest]
+    #[case("BTC-USD")]
+    #[case("BTC-USD-241217")]
+    #[case("BTC-USD-241217-92000")]
+    fn test_option_summary_exp_time_rejects_short_symbol(#[case] symbol: &str) {
+        let result = super::OKXHttpClient::option_summary_exp_time(symbol);
+        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("Expected OKX option symbol with expiry"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[rstest]
+    fn test_option_summary_exp_time_extracts_expiry() {
+        let result =
+            super::OKXHttpClient::option_summary_exp_time("BTC-USD-241217-92000-C").unwrap();
+        assert_eq!(result, Some("241217".to_string()));
+    }
+
+    fn spot_instruments() -> Vec<InstrumentAny> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("test_data")
+            .join("http_get_instruments_spot.json");
+        let response: super::OKXResponse<crate::common::models::OKXInstrument> =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        response
+            .data
+            .iter()
+            .filter_map(|raw| {
+                crate::common::parse::parse_instrument_any(raw, None, None, UnixNanos::default())
+                    .ok()
+                    .flatten()
+            })
+            .collect()
+    }
+
+    #[rstest]
+    #[case::no_limit(false, None, OKXHistoryCoverage::Truncated)]
+    #[case::limit_met_on_the_last_page(false, Some(300), OKXHistoryCoverage::Unverified)]
+    #[case::latest_at_cap(true, Some(300), OKXHistoryCoverage::Unverified)]
+    #[case::latest_over_cap(true, Some(301), OKXHistoryCoverage::Truncated)]
+    #[tokio::test]
+    async fn test_request_trades_paged_at_the_page_cap(
+        #[case] latest: bool,
+        #[case] limit: Option<u32>,
+        #[case] expected: OKXHistoryCoverage,
+    ) {
+        let start = (!latest).then(|| Timestamp::now() - jiff::SignedDuration::from_hours(24));
+        let now_ms = Timestamp::now().as_millisecond();
+
+        let router = axum::Router::new().route(
+            "/api/v5/market/history-trades",
+            axum::routing::get(
+                move |axum::extract::Query(params): axum::extract::Query<
+                    HashMap<String, String>,
+                >| async move {
+                    let below = params
+                        .get("after")
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(1_000_001);
+
+                    let data: Vec<serde_json::Value> = (1..=100)
+                        .map(|i| below - i)
+                        .map(|id| {
+                            serde_json::json!({
+                                "instId": "BTC-USD",
+                                "side": "buy",
+                                "sz": "0.01",
+                                "px": "100000.0",
+                                "tradeId": id.to_string(),
+                                "ts": (now_ms - (1_000_001 - id)).to_string(),
+                            })
+                        })
+                        .collect();
+
+                    axum::Json(serde_json::json!({"code": "0", "msg": "", "data": data}))
+                },
+            ),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = OKXHttpClient::new(
+            Some(format!("http://{addr}")),
+            60,
+            3,
+            1000,
+            10_000,
+            OKXEnvironment::Live,
+            None,
+        )
+        .unwrap();
+
+        for instrument in spot_instruments() {
+            client.cache_instrument(instrument);
+        }
+
+        let mut history = History::standalone();
+        let coverage = client
+            .request_trades_paged(
+                InstrumentId::from("BTC-USD.OKX"),
+                start,
+                None,
+                limit,
+                3,
+                &mut history,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(coverage, expected);
+        assert_eq!(history.finish(limit).len(), 300);
+    }
+
+    #[rstest]
+    #[case("MARK")]
+    #[case("INDEX")]
+    #[tokio::test]
+    async fn test_request_bars_rejects_reference_candles(#[case] price_type: &str) {
+        let client =
+            OKXHttpClient::new(None, 60, 3, 1000, 10_000, OKXEnvironment::Live, None).unwrap();
+        let error = client
+            .request_bars(
+                BarType::from(format!("BTC-USD.OKX-1-MINUTE-{price_type}-EXTERNAL").as_str()),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("OKX historical candles do not support {price_type} bars")
+        );
+    }
+
+    #[rstest]
+    #[case::february(
+        1,
+        "2024-12-31T16:00:00Z",
+        "2025-01-31T16:00:00Z",
+        "2025-02-28T16:00:00Z"
+    )]
+    #[case::leap(
+        1,
+        "2023-12-31T16:00:00Z",
+        "2024-01-31T16:00:00Z",
+        "2024-02-29T16:00:00Z"
+    )]
+    #[case::april(
+        1,
+        "2025-02-28T16:00:00Z",
+        "2025-03-31T16:00:00Z",
+        "2025-04-30T16:00:00Z"
+    )]
+    #[case::january(
+        1,
+        "2024-11-30T16:00:00Z",
+        "2024-12-31T16:00:00Z",
+        "2025-01-31T16:00:00Z"
+    )]
+    #[case::quarter(
+        3,
+        "2024-09-30T16:00:00Z",
+        "2024-12-31T16:00:00Z",
+        "2025-03-31T16:00:00Z"
+    )]
+    #[tokio::test]
+    async fn test_request_bars_monthly_recent_end_only(
+        #[case] step: usize,
+        #[case] previous: Timestamp,
+        #[case] open: Timestamp,
+        #[case] close: Timestamp,
+        #[values(
+            SignedDuration::from_nanos(-1),
+            SignedDuration::ZERO,
+            SignedDuration::from_nanos(1),
+            SignedDuration::from_hours(100 * 24)
+        )]
+        offset: SignedDuration,
+    ) {
+        let mut response: serde_json::Value =
+            serde_json::from_str(&load_test_json("http_get_candlesticks_full.json")).unwrap();
+        response["data"][0][0] = open.as_millisecond().to_string().into();
+        response["data"][1][0] = previous.as_millisecond().to_string().into();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let route = axum::routing::get(move |Query(params): Query<GetCandlesticksParams>| {
+            let mut page = response.clone();
+            let after = params.after_ms.unwrap();
+            let rows = page["data"].as_array_mut().unwrap();
+            rows.retain(|row| row[0].as_str().unwrap().parse::<i64>().unwrap() < after);
+            rows.truncate(params.limit.unwrap() as usize);
+            tx.send(params).unwrap();
+            async move { axum::Json(page) }
+        });
+
+        let router = axum::Router::new()
+            .route("/api/v5/market/candles", route.clone())
+            .route("/api/v5/market/history-candles", route);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let mut client = OKXHttpClient::new(
+            Some(format!("http://{addr}")),
+            60,
+            0,
+            1,
+            1,
+            OKXEnvironment::Live,
+            None,
+        )
+        .unwrap();
+        client.cache_instruments(&spot_instruments());
+        let now = close + SignedDuration::from_nanos(1);
+        let clock = AtomicTime::new(false, UnixNanos::from(now));
+        Arc::get_mut(&mut client.inner).unwrap().clock = Box::leak(Box::new(clock));
+
+        let bar_type = BarType::from(format!("BTC-USD.OKX-{step}-MONTH-LAST-EXTERNAL").as_str());
+        let end = close + offset;
+        let (bars, coverage) = client
+            .request_bars_with_coverage(bar_type, None, Some(end), Some(1))
+            .await
+            .unwrap();
+
+        let (expected_open, expected_close) = if offset.is_negative() {
+            (previous, open)
+        } else {
+            (open, close)
+        };
+
+        let params = rx.try_recv().unwrap();
+        assert_eq!(params.inst_id, "BTC-USD");
+        assert_eq!(params.bar, format!("{step}M"));
+        assert_eq!(params.after_ms, Some(expected_close.as_millisecond()));
+        assert_eq!(params.before_ms, None);
+        assert_eq!(params.limit, Some(1));
+        assert!(rx.is_empty());
+        assert_eq!(coverage, OKXHistoryCoverage::Unverified);
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars[0].bar_type, bar_type);
+        assert_eq!(bars[0].ts_event, UnixNanos::from(expected_open));
+        assert_eq!(bars[0].ts_init, UnixNanos::from(expected_close));
+    }
+
+    #[rstest]
+    #[case::range("MINUTE", true, None, 200)]
+    #[case::range_crossing_recent_depth("SECOND", true, None, 150)]
+    #[case::latest("MINUTE", false, None, 400)]
+    #[case::latest_zero_limit("MINUTE", false, Some(0), 400)]
+    #[tokio::test]
+    async fn test_request_bars_paged_is_truncated_at_the_page_cap(
+        #[case] unit: &str,
+        #[case] bounded: bool,
+        #[case] limit: Option<u32>,
+        #[case] expected: usize,
+    ) {
+        use axum::{extract::Query, http::Uri};
+
+        const RECENT_SECONDS: usize = 50;
+
+        let bar_type = BarType::from(format!("BTC-USD.OKX-1-{unit}-LAST-EXTERNAL").as_str());
+        let interval = bar_type.spec().timedelta();
+
+        let first: Timestamp = if unit == "SECOND" {
+            Timestamp::from_second(Timestamp::now().as_second() - 2 * 1_440 + RECENT_SECONDS as i64)
+                .unwrap()
+        } else {
+            "2026-09-01T00:00:00Z".parse().unwrap()
+        };
+
+        let candles: Vec<serde_json::Value> = (0..1_440)
+            .rev()
+            .map(|index| {
+                let ts = (first + interval * index).as_millisecond();
+                serde_json::json!([
+                    ts.to_string(),
+                    "33528.6",
+                    "33870.0",
+                    "33500.1",
+                    "33783.9",
+                    "778.838",
+                    "26291398.9",
+                    "26291398.9",
+                    "1"
+                ])
+            })
+            .collect();
+
+        let route = axum::routing::get(
+            move |uri: Uri, Query(params): Query<HashMap<String, String>>| {
+                let candles = candles.clone();
+
+                async move {
+                    let after = params.get("after").map(|v| v.parse::<i64>().unwrap());
+                    let before = params.get("before").map(|v| v.parse::<i64>().unwrap());
+                    let limit = params
+                        .get("limit")
+                        .map_or(100, |v| v.parse::<usize>().unwrap());
+
+                    let depth = if params["bar"] == "1s" && uri.path() == "/api/v5/market/candles" {
+                        RECENT_SECONDS
+                    } else {
+                        candles.len()
+                    };
+
+                    let data: Vec<serde_json::Value> = candles
+                        .into_iter()
+                        .take(depth)
+                        .filter(|c| {
+                            let ts = c[0].as_str().unwrap().parse::<i64>().unwrap();
+                            after.is_none_or(|a| ts < a) && before.is_none_or(|b| ts > b)
+                        })
+                        .take(limit)
+                        .collect();
+
+                    axum::Json(serde_json::json!({"code": "0", "msg": "", "data": data}))
+                }
+            },
+        );
+
+        let router = axum::Router::new()
+            .route("/api/v5/market/candles", route.clone())
+            .route("/api/v5/market/history-candles", route);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = OKXHttpClient::new(
+            Some(format!("http://{addr}")),
+            60,
+            3,
+            1000,
+            10_000,
+            OKXEnvironment::Live,
+            None,
+        )
+        .unwrap();
+
+        for instrument in spot_instruments() {
+            client.cache_instrument(instrument);
+        }
+
+        let mut history = History::standalone();
+        let coverage = client
+            .request_bars_paged(
+                bar_type,
+                bounded.then_some(first - jiff::SignedDuration::from_hours(216)),
+                bounded.then_some(first + interval * 1_440),
+                limit,
+                2,
+                &mut history,
+            )
+            .await
+            .unwrap();
+        let bars = history.finish(limit);
+
+        assert_eq!(coverage, OKXHistoryCoverage::Truncated);
+        assert_eq!(bars.len(), expected);
+
+        for (index, bar) in bars.iter().enumerate() {
+            let open = first + interval * (1_440 - expected + index) as i32;
+            assert_eq!(bar.ts_event, UnixNanos::from(open));
+            assert_eq!(bar.ts_init, UnixNanos::from(open + interval));
+        }
+    }
 }

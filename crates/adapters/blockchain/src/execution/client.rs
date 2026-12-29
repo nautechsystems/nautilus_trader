@@ -18863,6 +18863,7 @@ mod tests {
                 UnixNanos::default(),
                 false,
                 Some(venue),
+                None,
             );
             event.causation_id = Some(command_id);
             OrderEventAny::PendingUpdate(event)

@@ -180,6 +180,7 @@ async fn repay_coin(
 mod tests {
     use std::sync::Arc;
 
+    use ahash::AHashMap;
     use axum::{
         Json, Router,
         extract::State,
@@ -188,6 +189,12 @@ mod tests {
         routing::{get, post},
     };
     use nautilus_core::{UnixNanos, datetime::NANOSECONDS_IN_SECOND};
+    use nautilus_live::emitter::ExecutionEventEmitter;
+    use nautilus_model::{
+        enums::{AccountType, OrderSide, OrderType},
+        identifiers::{AccountId, ClientOrderId, StrategyId, TraderId},
+        instruments::Instrument,
+    };
     use parking_lot::Mutex;
     use rstest::rstest;
     use rust_decimal::Decimal;
@@ -195,6 +202,14 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::{
+        common::{parse::parse_spot_instrument, testing::load_test_json},
+        http::models::BybitInstrumentSpotResponse,
+        websocket::{
+            dispatch::{OrderIdentity, WsDispatchState, dispatch_ws_message},
+            messages::BybitWsMessage,
+        },
+    };
 
     type RepayBodies = Arc<Mutex<Vec<Value>>>;
 
@@ -429,6 +444,81 @@ mod tests {
             repay_bodies.lock().is_empty(),
             "Should not repay when the borrow amount is unknown"
         );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_replayed_spot_execution_repays_bought_quantity_once() {
+        let (base_url, repay_bodies, no_convert_repay_bodies) =
+            spawn_mock_venue(Some(wallet_with_borrow("BTC", "1.0")), "SU").await;
+
+        let instruments: BybitInstrumentSpotResponse =
+            serde_json::from_str(&load_test_json("http_get_instruments_spot.json")).unwrap();
+        let ts = UnixNanos::default();
+        let instrument = parse_spot_instrument(&instruments.result.list[0], ts, ts).unwrap();
+        let instrument_id = instrument.id();
+        let instruments = AHashMap::from([(instrument_id.symbol.inner(), instrument)]);
+
+        let clock: &'static AtomicTime = Box::leak(Box::new(AtomicTime::new(false, ns_at(30, 0))));
+        let account_id = AccountId::from("BYBIT-001");
+
+        let mut emitter = ExecutionEventEmitter::new(
+            clock,
+            TraderId::from("TESTER-001"),
+            account_id,
+            AccountType::Margin,
+            None,
+        );
+
+        let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+        emitter.set_sender(event_tx);
+
+        let state = WsDispatchState::default();
+        let (repay_tx, repay_rx) = tokio::sync::mpsc::unbounded_channel();
+        state.set_repay_sender(repay_tx);
+        state.order_identities.insert(
+            ClientOrderId::from("test-order-link-001"),
+            OrderIdentity {
+                instrument_id,
+                strategy_id: StrategyId::from("S-001"),
+                order_side: OrderSide::Buy,
+                order_type: OrderType::Market,
+                venue_position_id: None,
+            },
+        );
+
+        for (exec_id, exec_qty, leaves_qty) in [
+            ("first", "0.0015", "0.0025"),
+            ("first", "0.0015", "0.0025"),
+            ("second", "0.0025", "0"),
+            ("second", "0.0025", "0"),
+        ] {
+            let mut execution: Value =
+                serde_json::from_str(&load_test_json("ws_account_execution.json")).unwrap();
+            let data = &mut execution["data"][0];
+            data["category"] = json!("spot");
+            data["side"] = json!("Buy");
+            data["execId"] = json!(exec_id);
+            data["execQty"] = json!(exec_qty);
+            data["leavesQty"] = json!(leaves_qty);
+            data["execFee"] = json!("0.0000015");
+            data["feeCurrency"] = json!("BTC");
+
+            dispatch_ws_message(
+                &BybitWsMessage::AccountExecution(serde_json::from_value(execution).unwrap()),
+                account_id,
+                &instruments,
+                clock,
+                &state,
+                &emitter,
+            );
+        }
+
+        state.clear_repay_sender();
+        run_spot_repay_consumer(repay_rx, test_client(base_url), clock).await;
+
+        assert_eq!(single_repay_amount(&repay_bodies, "BTC"), dec!(0.0040));
+        assert!(no_convert_repay_bodies.lock().is_empty());
     }
 
     fn ns_at(minute: u64, second: u64) -> UnixNanos {
