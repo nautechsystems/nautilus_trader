@@ -486,18 +486,21 @@ impl Quantity {
 
     /// Returns a raw fixed-point quantity as a `Decimal`.
     #[must_use]
-    #[allow(
-        clippy::unnecessary_fallible_conversions,
-        reason = "try_from is infallible when QuantityRaw is u64, fallible when u128"
-    )]
     #[cfg(not(feature = "defi"))]
     pub(crate) fn raw_as_decimal(raw: QuantityRaw) -> Decimal {
-        let whole =
-            i128::try_from(raw / FIXED_SCALAR_RAW).expect("Whole raw quantity must fit in Decimal");
-        let fractional = i128::try_from(raw % FIXED_SCALAR_RAW)
-            .expect("Fractional raw quantity must fit in Decimal");
+        // Skip Decimal addition per level but preserve its scale for whole sizes and zero
+        if raw != 0 && raw.is_multiple_of(FIXED_SCALAR_RAW) {
+            return Decimal::from(raw / FIXED_SCALAR_RAW);
+        }
 
-        Decimal::from(whole) + Decimal::from_i128_with_scale(fractional, u32::from(FIXED_PRECISION))
+        let mantissa = Self::raw_as_u128(raw);
+        let scale = u32::from(FIXED_PRECISION);
+        if mantissa <= Decimal::MAX.mantissa().cast_unsigned() {
+            return Decimal::from_i128_with_scale(mantissa.cast_signed(), scale);
+        }
+
+        let fractional = Self::raw_as_u128(raw % FIXED_SCALAR_RAW).cast_signed();
+        Decimal::from(raw / FIXED_SCALAR_RAW) + Decimal::from_i128_with_scale(fractional, scale)
     }
 
     /// Returns a formatted string representation of this instance.
@@ -1069,6 +1072,41 @@ mod tests {
         let qty = Quantity::from_raw(raw, 16);
 
         assert_eq!(qty.as_decimal(), expected);
+    }
+
+    #[cfg(not(feature = "defi"))]
+    #[rstest]
+    #[case(0, dec!(0), FIXED_PRECISION)]
+    #[case(
+        1,
+        Decimal::from_i128_with_scale(1, u32::from(FIXED_PRECISION)),
+        FIXED_PRECISION
+    )]
+    #[case(2 * FIXED_SCALAR_RAW, dec!(2), 0)]
+    #[case(FIXED_SCALAR_RAW * 5 / 4, dec!(1.25), FIXED_PRECISION)]
+    fn test_raw_as_decimal_preserves_scale(
+        #[case] raw: QuantityRaw,
+        #[case] expected: Decimal,
+        #[case] scale: u8,
+    ) {
+        let result = Quantity::raw_as_decimal(raw);
+
+        assert_eq!(result, expected);
+        assert_eq!(result.scale(), u32::from(scale));
+        assert!(result.is_sign_positive());
+    }
+
+    #[cfg(all(feature = "high-precision", not(feature = "defi")))]
+    #[rstest]
+    #[case((1_u128 << 96) - 1, dec!(7922816251426.4337593543950335))]
+    #[case(1_u128 << 96, dec!(7922816251426.433759354395034))]
+    #[case(QUANTITY_RAW_MAX, dec!(34028236692093))]
+    #[case(u128::MAX, dec!(34028236692093846346337.460743))]
+    fn test_raw_as_decimal_high_precision(#[case] raw: QuantityRaw, #[case] expected: Decimal) {
+        let result = Quantity::raw_as_decimal(raw);
+
+        assert_eq!(result, expected);
+        assert_eq!(result.scale(), expected.scale());
     }
 
     #[rstest]

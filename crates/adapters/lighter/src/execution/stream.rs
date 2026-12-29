@@ -20,7 +20,7 @@ use std::{
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
-use nautilus_common::messages::ExecutionReport;
+use nautilus_common::{live::dst::time, messages::ExecutionReport};
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_live::ExecutionEventEmitter;
 use nautilus_model::{
@@ -522,10 +522,9 @@ impl LighterExecutionClient {
                                 // authoritative and drives the diff. A
                                 // synthetic flat from the lifecycle would
                                 // produce a false close+reopen on a healthy
-                                // flap. Trade-off: between reconnect and the
-                                // next snapshot (~<1s typically),
-                                // `generate_position_status_reports` may
-                                // return stale data.
+                                // flap. Until that snapshot restores coverage,
+                                // position reports fail and mass status omits
+                                // the retained perpetual rows.
 
                                 let refresh_guard = nonce_submission_gate.write().await;
                                 let disconnected_epoch = connection_epoch.saturating_sub(1);
@@ -776,13 +775,14 @@ impl LighterExecutionClient {
                             None => {
                                 log::debug!(target: LOG_TARGET, "Lighter execution next_event returned None");
                                 tokio::select! {
+                                    biased;
                                     () = cancellation_token.cancelled() => {
                                         log::debug!(
                                             target: LOG_TARGET, "Lighter execution consumption loop cancelled"
                                         );
                                         break;
                                     }
-                                    () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                                    () = time::sleep(Duration::from_secs(1)) => {}
                                 }
                             }
                         }
@@ -1070,7 +1070,7 @@ fn defer_owned_order(
         .filter(|terminal| terminal.requires_complete_fills())
     {
         if refresh_held_terminal(terminal, order) {
-            terminal.retry_at = tokio::time::Instant::now();
+            terminal.retry_at = time::Instant::now();
             terminal.attempts = 0;
             drop(terminals);
             release_terminal(cloid, false, dispatch, emitter, events);
@@ -2066,7 +2066,7 @@ mod tests {
     use nautilus_execution::engine::ExecutionEngine;
     use nautilus_model::{
         enums::{LiquiditySide, OrderSide, OrderStatus, OrderType, TimeInForce},
-        events::{OrderAccepted, OrderEventAny, OrderFilled},
+        events::{OrderAccepted, OrderEventAny, OrderFilled, OrderPendingCancel},
         identifiers::{ClientOrderId, InstrumentId, PositionId, TradeId, VenueOrderId},
         orders::{
             LIMIT_ORDER_TYPES, Order, OrderTestBuilder, STOP_ORDER_TYPES, TRIGGERABLE_ORDER_TYPES,
@@ -2504,6 +2504,104 @@ mod tests {
                 price: Some(Price::from("2352.74")),
                 trigger_price: None,
             }),
+        );
+    }
+
+    #[rstest]
+    #[case::accepted_then_updated(OrderType::Limit, OrderStatus::Accepted, "0.0030")]
+    #[case::accepted_then_triggered(OrderType::StopLimit, OrderStatus::Triggered, "0.0050")]
+    fn dispatch_lighter_order_keeps_first_live_frame_while_cancel_pending(
+        #[case] kind: OrderType,
+        #[case] expected_status: OrderStatus,
+        #[case] expected_qty: &str,
+    ) {
+        let mut rig = dispatcher_rig("FIRST-FRAME-PENDING-CANCEL");
+        let mut frame = dispatcher_test_order(&rig, LighterOrderStatus::Open);
+        let mut builder = OrderTestBuilder::new(kind);
+        builder
+            .trader_id(trader_id())
+            .strategy_id(strategy_id())
+            .instrument_id(rig.instrument_id)
+            .client_order_id(rig.cloid)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("0.0050"))
+            .price(Price::from("2352.74"));
+        let trigger = kind == OrderType::StopLimit;
+        if trigger {
+            frame.order_type = LighterOrderKind::StopLossLimit;
+            frame.trigger_status = LighterTriggerStatus::Ready;
+            frame.trigger_price = Decimal::from_str("2300.00").unwrap();
+            builder.trigger_price(Price::from("2300.00"));
+        } else {
+            frame.remaining_base_amount = Decimal::from_str(expected_qty).unwrap();
+        }
+
+        let mut order = builder.build();
+        rig.dispatch.register_create_identity(&order).unwrap();
+        rig.dispatch
+            .mark_order_submission(&rig.cloid, TEST_SUBMISSION_NONCE);
+        let command_id = UUID4::new();
+        rig.dispatch
+            .register_cancel_command(rig.cloid, command_id, true);
+        assert!(rig.dispatch.promote_pending_cancel(
+            &rig.cloid,
+            command_id,
+            0,
+            TEST_SUBMISSION_NONCE + 1,
+            true,
+        ));
+        order
+            .apply(TestOrderEventStubs::submitted(&order, account_id()))
+            .unwrap();
+        order
+            .apply(OrderEventAny::PendingCancel(OrderPendingCancel::new(
+                trader_id(),
+                strategy_id(),
+                rig.instrument_id,
+                rig.cloid,
+                Some(account_id()),
+                UUID4::new(),
+                UnixNanos::default(),
+                UnixNanos::default(),
+                false,
+                None,
+            )))
+            .unwrap();
+
+        dispatch_lighter_order(
+            &frame,
+            &rig.dispatch,
+            &rig.emitter,
+            &rig.registry,
+            account_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
+            UnixNanos::from(1),
+        );
+        let events = drain_events(&mut rig.rx);
+
+        let [ExecutionEvent::Order(first), ExecutionEvent::Order(second)] = events.as_slice()
+        else {
+            panic!("expected exactly two order events, was {events:?}");
+        };
+
+        assert!(matches!(first, OrderEventAny::Accepted(_)));
+        assert!(match second {
+            OrderEventAny::Triggered(_) => trigger,
+            OrderEventAny::Updated(event) =>
+                !trigger && event.quantity == Quantity::from(expected_qty),
+            _ => false,
+        });
+        order.apply(first.clone()).unwrap();
+        order.apply(second.clone()).unwrap();
+        assert_eq!(order.status(), expected_status);
+        assert_eq!(order.quantity(), Quantity::from(expected_qty));
+        assert_eq!(
+            order.venue_order_id(),
+            Some(VenueOrderId::new(&frame.order_id))
+        );
+        assert_eq!(
+            rig.dispatch.pending_order_action(&rig.cloid),
+            Some(PendingOrderAction::Cancel),
         );
     }
 

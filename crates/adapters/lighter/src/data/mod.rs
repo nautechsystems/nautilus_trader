@@ -15,12 +15,9 @@
 
 //! Live data client for the Lighter adapter.
 
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
-    time::Duration,
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use ahash::{AHashMap, AHashSet};
@@ -30,7 +27,11 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 use nautilus_common::{
     cache::InstrumentLookupError,
     clients::{DataClient, execute_bar_subscriptions, execute_instrument_subscriptions},
-    live::{runner::get_data_event_sender, sender::EventSender},
+    live::{
+        dst::time::{self, Duration},
+        runner::get_data_event_sender,
+        sender::EventSender,
+    },
     messages::{
         DataEvent,
         data::{
@@ -328,6 +329,45 @@ impl LighterDataClient {
         if let Err(e) = self.tasks.spawn(future) {
             log::debug!("Skipping Lighter data task after shutdown began: {e}");
         }
+    }
+
+    fn spawn_request(
+        &self,
+        description: &'static str,
+        request_id: UUID4,
+        request: impl Future<Output = anyhow::Result<DataResponse>> + Send + 'static,
+    ) -> anyhow::Result<()> {
+        let cancellation_token = self.cancellation_token.clone();
+        let completion = Arc::new(RequestCompletion {
+            sender: self.data_sender.clone(),
+            request_id,
+            description,
+            pending: AtomicBool::new(true),
+        });
+
+        let task_completion = Arc::clone(&completion);
+
+        let admission = self.tasks.spawn(async move {
+            let result = tokio::select! {
+                biased;
+                () = cancellation_token.cancelled() => Err(task_completion.cancelled()),
+                result = request => match result {
+                    // A failure during shutdown is a cancellation, so it carries no partial rows
+                    Err(_) if cancellation_token.is_cancelled() => Err(task_completion.cancelled()),
+                    result => result,
+                },
+            };
+
+            task_completion.complete(result);
+        });
+
+        // The caller reports a refused request, so the dropped task must not
+        if admission.is_err() {
+            completion.pending.store(false, Ordering::Relaxed);
+        }
+
+        admission?;
+        Ok(())
     }
 
     fn abort_tasks(&self) {
@@ -656,13 +696,14 @@ impl LighterDataClient {
                             None => {
                                 log::debug!("Lighter WebSocket next_event returned None");
                                 tokio::select! {
+                                    biased;
                                     () = cancellation_token.cancelled() => {
                                         log::debug!(
                                             "Lighter WebSocket consumption loop cancelled"
                                         );
                                         break;
                                     }
-                                    () = tokio::time::sleep(tokio::time::Duration::from_secs(1)) => {}
+                                    () = time::sleep(Duration::from_secs(1)) => {}
                                 }
                             }
                         }
@@ -753,9 +794,10 @@ impl LighterDataClient {
 
         let future = async move {
             loop {
-                let sleep = tokio::time::sleep(interval);
+                let sleep = time::sleep(interval);
                 tokio::pin!(sleep);
                 tokio::select! {
+                    biased;
                     () = cancellation.cancelled() => {
                         log::debug!("Lighter instrument refresh task cancelled");
                         break;
@@ -1540,6 +1582,75 @@ fn parse_all_instrument_payloads(
     })
 }
 
+struct RequestCompletion {
+    sender: EventSender<DataEvent>,
+    request_id: UUID4,
+    description: &'static str,
+    pending: AtomicBool,
+}
+
+impl RequestCompletion {
+    fn complete(&self, result: anyhow::Result<DataResponse>) {
+        self.pending.store(false, Ordering::Relaxed);
+
+        let event = match result {
+            Ok(response) => DataEvent::Response(response),
+            Err(e) => {
+                let (reason, response) = match e.downcast::<PartialResponse>() {
+                    Ok(partial) => (format!("{:#}", partial.source), Some(partial.response)),
+                    Err(e) => (format!("{e:#}"), None),
+                };
+
+                DataEvent::RequestFailed(DataRequestFailed {
+                    request_id: self.request_id,
+                    reason,
+                    response,
+                })
+            }
+        };
+
+        if let Err(e) = self.sender.send(event) {
+            log::error!(
+                "Failed to complete Lighter {} {}: {e}",
+                self.description,
+                self.request_id,
+            );
+        }
+    }
+
+    fn cancelled(&self) -> anyhow::Error {
+        anyhow::anyhow!("Lighter {} cancelled", self.description)
+    }
+}
+
+impl Drop for RequestCompletion {
+    fn drop(&mut self) {
+        if *self.pending.get_mut() {
+            self.complete(Err(self.cancelled()));
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{source:#}")]
+struct PartialResponse {
+    source: anyhow::Error,
+    response: DataResponse,
+}
+
+fn complete_history_response(
+    response: DataResponse,
+    result: anyhow::Result<()>,
+) -> anyhow::Result<DataResponse> {
+    match result {
+        Ok(()) => Ok(response),
+        Err(source) if response.record_count().is_some_and(|count| count > 0) => {
+            Err(PartialResponse { source, response }.into())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 struct BinaryOptionRefreshContext {
     http_client: LighterHttpClient,
     instrument_refresh_lock: Arc<tokio::sync::Mutex<()>>,
@@ -1556,6 +1667,15 @@ struct BinaryOptionRefreshContext {
 }
 
 impl BinaryOptionRefreshContext {
+    // Call under `publish_lock`, so `stop` and `reset` cannot cancel before publication ends
+    fn ensure_active(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.cancellation.is_cancelled(),
+            "Lighter request cancelled",
+        );
+        Ok(())
+    }
+
     async fn enqueue_stats_subscribe(
         &self,
         instrument_id: InstrumentId,
@@ -1911,7 +2031,7 @@ async fn run_binary_option_window_loop(ctx: &BinaryOptionRefreshContext) {
         let next_delay = ctx.lifecycle.next_window_boundary_delay(now);
         match next_delay {
             Some(delay) => {
-                let sleep = tokio::time::sleep(delay);
+                let sleep = time::sleep(delay);
                 tokio::pin!(sleep);
                 tokio::select! {
                     biased;
@@ -2024,7 +2144,7 @@ async fn run_binary_option_refresh_loop(
                 guard,
             } => {
                 delayed_retries.push(async move {
-                    tokio::time::sleep(delay).await;
+                    time::sleep(delay).await;
                     (instrument_id, market_id, next_attempt, allow_retries, guard)
                 });
             }
@@ -2217,18 +2337,6 @@ fn build_ws_instrument_cache(
                 .map(|idx| (idx, instrument.clone()))
         })
         .collect()
-}
-
-fn send_data_request_failed(sender: &EventSender<DataEvent>, request_id: UUID4, reason: String) {
-    let failure = DataEvent::RequestFailed(DataRequestFailed {
-        request_id,
-        reason,
-        response: None,
-    });
-
-    if let Err(e) = sender.send(failure) {
-        log::error!("Failed to send Lighter data request failure for {request_id}: {e}");
-    }
 }
 
 fn emit_lighter_instrument(sender: &EventSender<DataEvent>, instrument: &InstrumentAny) {
@@ -2930,7 +3038,7 @@ impl DataClient for LighterDataClient {
         let params = request.params;
         let binary_options = self.binary_options_config().cloned();
 
-        self.spawn_task(async move {
+        self.spawn_request("instruments request", request_id, async move {
             let _refresh_guard = ctx.instrument_refresh_lock.lock().await;
 
             let extra_market_ids = if publish {
@@ -2941,33 +3049,24 @@ impl DataClient for LighterDataClient {
 
             let rest_fetch_epoch = ctx.lifecycle.ws_status_epoch();
 
-            let result = fetch_all_instrument_payloads(
+            let payload = fetch_all_instrument_payloads(
                 &ctx.http_client,
                 binary_options.as_ref(),
                 &extra_market_ids,
             )
-            .await;
+            .await
+            .context("failed to request Lighter instruments")?;
+
             let _publish_guard = ctx.publish_lock.lock();
+            ctx.ensure_active()?;
 
-            if ctx.cancellation.is_cancelled() {
-                return;
-            }
-
-            let parsed = match result.and_then(|payload| {
-                parse_all_instrument_payloads(
-                    &ctx.http_client,
-                    &payload,
-                    binary_options.as_ref(),
-                    publish,
-                )
-            }) {
-                Ok(parsed) => parsed,
-                Err(e) => {
-                    log::error!("Failed to fetch Lighter instruments: {e:?}");
-                    send_data_request_failed(&ctx.data_sender, request_id, format!("{e:#}"));
-                    return;
-                }
-            };
+            let parsed = parse_all_instrument_payloads(
+                &ctx.http_client,
+                &payload,
+                binary_options.as_ref(),
+                publish,
+            )
+            .context("failed to parse Lighter instruments")?;
 
             let instruments = parsed.collect_instruments();
 
@@ -2980,7 +3079,7 @@ impl DataClient for LighterDataClient {
                 );
             }
 
-            let response = DataResponse::Instruments(InstrumentsResponse::new(
+            Ok(DataResponse::Instruments(InstrumentsResponse::new(
                 request_id,
                 client_id,
                 venue,
@@ -2989,14 +3088,8 @@ impl DataClient for LighterDataClient {
                 end_nanos,
                 ctx.clock.get_time_ns(),
                 params,
-            ));
-
-            if let Err(e) = ctx.data_sender.send(DataEvent::Response(response)) {
-                log::error!("Failed to send instruments response: {e}");
-            }
-        });
-
-        Ok(())
+            )))
+        })
     }
 
     fn request_instrument(&self, request: RequestInstrument) -> anyhow::Result<()> {
@@ -3014,46 +3107,30 @@ impl DataClient for LighterDataClient {
         let params = request.params;
         let binary_options_enabled = self.binary_options_config().is_some();
 
-        self.spawn_task(async move {
+        self.spawn_request("instrument request", request_id, async move {
             let _refresh_guard = ctx.instrument_refresh_lock.lock().await;
             let rest_fetch_epoch = ctx.lifecycle.ws_status_epoch();
 
-            let fetched = match fetch_single_instrument_payload(
+            let fetched = fetch_single_instrument_payload(
                 &ctx.http_client,
                 &ctx.registry,
                 instrument_id,
                 binary_options_enabled,
             )
             .await
-            {
-                Ok(fetched) => fetched,
-                Err(e) => {
-                    log::error!("Failed to fetch Lighter instrument {instrument_id}: {e:?}");
-                    send_data_request_failed(&ctx.data_sender, request_id, format!("{e:#}"));
-                    return;
-                }
-            };
+            .with_context(|| format!("failed to request Lighter instrument {instrument_id}"))?;
 
             let _publish_guard = ctx.publish_lock.lock();
+            ctx.ensure_active()?;
 
-            if ctx.cancellation.is_cancelled() {
-                return;
-            }
-
-            let parsed = match parse_single_instrument_payload(
+            let parsed = parse_single_instrument_payload(
                 &ctx.http_client,
                 &ctx.registry,
                 fetched,
                 instrument_id,
                 publish,
-            ) {
-                Ok(parsed) => parsed,
-                Err(e) => {
-                    log::error!("Failed to fetch Lighter instrument {instrument_id}: {e:?}");
-                    send_data_request_failed(&ctx.data_sender, request_id, format!("{e:#}"));
-                    return;
-                }
-            };
+            )
+            .with_context(|| format!("failed to parse Lighter instrument {instrument_id}"))?;
 
             let instrument = match parsed {
                 ParsedSingleInstrument::OrderBook(instrument, status) => {
@@ -3091,7 +3168,7 @@ impl DataClient for LighterDataClient {
                 }
             };
 
-            let response = DataResponse::Instrument(Box::new(InstrumentResponse::new(
+            Ok(DataResponse::Instrument(Box::new(InstrumentResponse::new(
                 request_id,
                 client_id,
                 instrument.id(),
@@ -3100,14 +3177,8 @@ impl DataClient for LighterDataClient {
                 end_nanos,
                 ctx.clock.get_time_ns(),
                 params,
-            )));
-
-            if let Err(e) = ctx.data_sender.send(DataEvent::Response(response)) {
-                log::error!("Failed to send instrument response: {e}");
-            }
-        });
-
-        Ok(())
+            ))))
+        })
     }
 
     fn request_bars(&self, request: RequestBars) -> anyhow::Result<()> {
@@ -3130,7 +3201,6 @@ impl DataClient for LighterDataClient {
         );
 
         let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
         let start = request.start;
         let end = request.end;
         let limit = request.limit.map(|n| n.get() as u32);
@@ -3141,34 +3211,26 @@ impl DataClient for LighterDataClient {
         let start_nanos = datetime_to_unix_nanos(start);
         let end_nanos = datetime_to_unix_nanos(end);
 
-        self.spawn_task(async move {
-            match http
-                .request_bars(&instrument, bar_type, start, end, limit)
+        self.spawn_request("bars request", request_id, async move {
+            let mut bars = Vec::new();
+            let result = http
+                .collect_bars(&instrument, bar_type, start, end, limit, &mut bars)
                 .await
-            {
-                Ok(bars) => {
-                    let response = DataResponse::Bars(BarsResponse::new(
-                        request_id,
-                        client_id,
-                        bar_type,
-                        bars,
-                        start_nanos,
-                        end_nanos,
-                        clock.get_time_ns(),
-                        params,
-                    ));
+                .with_context(|| format!("failed to request Lighter bars for {bar_type}"));
 
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send bars response: {e}");
-                    }
-                }
-                Err(e) => {
-                    log::error!("Lighter bars request failed for {instrument_id}: {e:?}");
-                }
-            }
-        });
+            let response = DataResponse::Bars(BarsResponse::new(
+                request_id,
+                client_id,
+                bar_type,
+                bars,
+                start_nanos,
+                end_nanos,
+                clock.get_time_ns(),
+                params,
+            ));
 
-        Ok(())
+            complete_history_response(response, result)
+        })
     }
 
     fn request_quotes(&self, request: RequestQuotes) -> anyhow::Result<()> {
@@ -3191,7 +3253,6 @@ impl DataClient for LighterDataClient {
             .ok_or_else(|| InstrumentLookupError::not_found(instrument_id))?;
 
         let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
         let raw_limit = request.limit.map(|n| n.get());
@@ -3201,8 +3262,8 @@ impl DataClient for LighterDataClient {
         let params = request.params;
         let clock = self.clock;
 
-        self.spawn_task(async move {
-            let result = if matches!(instrument, InstrumentAny::BinaryOption(_)) {
+        self.spawn_request("trades request", request_id, async move {
+            let trades = if matches!(instrument, InstrumentAny::BinaryOption(_)) {
                 http.request_binary_option_trades(&instrument, start_nanos, end_nanos, raw_limit)
                     .await
             } else {
@@ -3212,33 +3273,22 @@ impl DataClient for LighterDataClient {
                         retain_trades_in_range(&mut trades, start_nanos, end_nanos);
                         trades
                     })
-            };
-
-            match result {
-                Ok(trades) => {
-                    let response = DataResponse::Trades(TradesResponse::new(
-                        request_id,
-                        client_id,
-                        instrument_id,
-                        trades,
-                        start_nanos,
-                        end_nanos,
-                        clock.get_time_ns(),
-                        params,
-                    ));
-
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send trades response: {e}");
-                    }
-                }
-                Err(e) => {
-                    log::error!("Lighter trades request failed for {instrument_id}: {e}");
-                    send_data_request_failed(&sender, request_id, format!("{e:#}"));
-                }
             }
-        });
+            .with_context(|| {
+                format!("failed to request Lighter trades for {instrument_id}, no trades delivered")
+            })?;
 
-        Ok(())
+            Ok(DataResponse::Trades(TradesResponse::new(
+                request_id,
+                client_id,
+                instrument_id,
+                trades,
+                start_nanos,
+                end_nanos,
+                clock.get_time_ns(),
+                params,
+            )))
+        })
     }
 
     fn request_funding_rates(&self, request: RequestFundingRates) -> anyhow::Result<()> {
@@ -3257,7 +3307,6 @@ impl DataClient for LighterDataClient {
         );
 
         let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
         let start = request.start;
@@ -3268,34 +3317,28 @@ impl DataClient for LighterDataClient {
         let params = request.params;
         let clock = self.clock;
 
-        self.spawn_task(async move {
-            match http
-                .request_funding_rates(&instrument, start, end, limit)
+        self.spawn_request("funding rates request", request_id, async move {
+            let mut funding_rates = Vec::new();
+            let result = http
+                .collect_funding_rates(&instrument, start, end, limit, &mut funding_rates)
                 .await
-            {
-                Ok(funding_rates) => {
-                    let response = DataResponse::FundingRates(FundingRatesResponse::new(
-                        request_id,
-                        client_id,
-                        instrument_id,
-                        funding_rates,
-                        start_nanos,
-                        end_nanos,
-                        clock.get_time_ns(),
-                        params,
-                    ));
+                .with_context(|| {
+                    format!("failed to request Lighter funding rates for {instrument_id}")
+                });
 
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send funding rates response: {e}");
-                    }
-                }
-                Err(e) => {
-                    log::error!("Lighter funding rates request failed for {instrument_id}: {e:?}");
-                }
-            }
-        });
+            let response = DataResponse::FundingRates(FundingRatesResponse::new(
+                request_id,
+                client_id,
+                instrument_id,
+                funding_rates,
+                start_nanos,
+                end_nanos,
+                clock.get_time_ns(),
+                params,
+            ));
 
-        Ok(())
+            complete_history_response(response, result)
+        })
     }
 
     fn request_book_snapshot(&self, request: RequestBookSnapshot) -> anyhow::Result<()> {
@@ -3313,7 +3356,6 @@ impl DataClient for LighterDataClient {
         })?;
 
         let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
         let limit = clamp_book_snapshot_limit(request.depth);
@@ -3327,39 +3369,34 @@ impl DataClient for LighterDataClient {
             limit,
         };
 
-        self.spawn_task(async move {
-            match http.inner.get_order_book_orders(&query).await {
-                Ok(snapshot) => {
-                    let ts_init = clock.get_time_ns();
-                    let book = parse_l2_order_book_snapshot(
-                        &snapshot,
-                        instrument_id,
-                        price_precision,
-                        size_precision,
-                    );
+        self.spawn_request("book snapshot request", request_id, async move {
+            let snapshot = http
+                .inner
+                .get_order_book_orders(&query)
+                .await
+                .with_context(|| {
+                    format!("failed to request Lighter book snapshot for {instrument_id}")
+                })?;
 
-                    let response = DataResponse::Book(BookResponse::new(
-                        request_id,
-                        client_id,
-                        instrument_id,
-                        book,
-                        None,
-                        None,
-                        ts_init,
-                        params,
-                    ));
+            let ts_init = clock.get_time_ns();
+            let book = parse_l2_order_book_snapshot(
+                &snapshot,
+                instrument_id,
+                price_precision,
+                size_precision,
+            );
 
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send book snapshot response: {e}");
-                    }
-                }
-                Err(e) => {
-                    log::error!("Lighter book snapshot request failed for {instrument_id}: {e:?}");
-                }
-            }
-        });
-
-        Ok(())
+            Ok(DataResponse::Book(BookResponse::new(
+                request_id,
+                client_id,
+                instrument_id,
+                book,
+                None,
+                None,
+                ts_init,
+                params,
+            )))
+        })
     }
 
     fn request_book_depth(&self, request: RequestBookDepth) -> anyhow::Result<()> {
@@ -4177,6 +4214,127 @@ mod tests {
         );
     }
 
+    fn funding_rates_response(request_id: UUID4) -> DataResponse {
+        DataResponse::FundingRates(FundingRatesResponse::new(
+            request_id,
+            ClientId::from("LIGHTER"),
+            InstrumentId::from("ETH-PERP.LIGHTER"),
+            Vec::new(),
+            None,
+            None,
+            UnixNanos::default(),
+            None,
+        ))
+    }
+
+    #[rstest]
+    #[case::cancelled_before_response_is_ready(true, false, true)]
+    #[case::cancelled_as_response_becomes_ready(false, false, false)]
+    #[case::cancelled_as_partial_failure_becomes_ready(false, true, true)]
+    #[tokio::test]
+    async fn test_request_completes_once_when_cancellation_races_response(
+        #[case] cancelled_first: bool,
+        #[case] partial_failure: bool,
+        #[case] expect_cancellation: bool,
+    ) {
+        let (client, mut receiver) = create_data_client_with_receiver_for_test();
+        let request_id = UUID4::new();
+        let cancellation = client.cancellation_token.clone();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+
+        client
+            .spawn_request("funding rates request", request_id, async move {
+                released.await?;
+                cancellation.cancel();
+                let response = funding_rates_response(request_id);
+
+                if partial_failure {
+                    let source = anyhow::anyhow!("later page failed");
+                    return Err(PartialResponse { source, response }.into());
+                }
+                Ok(response)
+            })
+            .unwrap();
+
+        // Keep the response gated until the event arrives when cancellation must win
+        if cancelled_first {
+            client.tasks.begin_shutdown();
+        } else {
+            release.send(()).unwrap();
+        }
+
+        let event = tokio::time::timeout(Duration::from_secs(10), receiver.recv())
+            .await
+            .expect("request must complete");
+        drop(client);
+
+        match event {
+            Some(DataEvent::RequestFailed(failure)) if expect_cancellation => {
+                assert_eq!(failure.request_id, request_id);
+                assert_eq!(failure.reason, "Lighter funding rates request cancelled");
+                assert!(failure.response.is_none());
+            }
+            Some(DataEvent::Response(response)) if !expect_cancellation => {
+                assert_eq!(response.correlation_id(), &request_id);
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert!(receiver.try_recv().is_err());
+    }
+
+    fn request_completion(
+        request_id: UUID4,
+    ) -> (
+        RequestCompletion,
+        tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    ) {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let completion = RequestCompletion {
+            sender: sender.into(),
+            request_id,
+            description: "bars request",
+            pending: AtomicBool::new(true),
+        };
+        (completion, receiver)
+    }
+
+    #[rstest]
+    fn test_request_completion_disarms_when_receiver_is_closed() {
+        let request_id = UUID4::new();
+        let (completion, receiver) = request_completion(request_id);
+        drop(receiver);
+
+        completion.complete(Ok(funding_rates_response(request_id)));
+
+        assert!(!completion.pending.load(Ordering::Relaxed));
+    }
+
+    #[rstest]
+    fn test_request_completion_reports_cancellation_when_runtime_shuts_down() {
+        let request_id = UUID4::new();
+        let (completion, mut receiver) = request_completion(request_id);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+
+        runtime.spawn(async move {
+            std::future::pending::<()>().await;
+            completion.complete(Ok(funding_rates_response(request_id)));
+        });
+
+        runtime.shutdown_timeout(Duration::from_secs(10));
+
+        let Some(DataEvent::RequestFailed(failure)) = receiver.blocking_recv() else {
+            panic!("expected a cancellation");
+        };
+
+        assert_eq!(failure.request_id, request_id);
+        assert_eq!(failure.reason, "Lighter bars request cancelled");
+        assert!(failure.response.is_none());
+        assert!(receiver.blocking_recv().is_none());
+    }
+
     #[tokio::test]
     async fn test_connect_is_idempotent_when_already_connected() {
         let (mut client, _receiver) = create_data_client_with_receiver_for_test();
@@ -4489,7 +4647,7 @@ mod tests {
 
         // Exhausting a cycle without confirmation enforces a cooldown instead of
         // immediately restarting another full retry cycle.
-        let now = std::time::Instant::now();
+        let now = time::Instant::now();
         lifecycle.finish_settlement_refresh_at(18_954, false, now);
         assert_eq!(lifecycle.try_begin_settlement_refresh_at(18_954, now), None);
         assert_eq!(

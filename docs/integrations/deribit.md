@@ -410,6 +410,15 @@ for the first change after a quiet period. See the [Deribit JSON-RPC changelog](
 The adapter receives fills as separate trade records on `user.trades.any.any.raw`, a channel
 outside the announced 10 ms rule.
 
+A fill can arrive before the first status of an order that this client did not submit. The adapter
+holds the fill until that status arrives, so that Nautilus creates the order before it applies the
+fill. Without a status, it releases the fill after about 500 ms, or earlier on a reconnect, a stop,
+or a cancellation of the order by this client. It does not hold a fill that Deribit marks as a
+liquidation of your side.
+
+If the status of such an order includes a fill that has not arrived yet, Nautilus infers the fill
+and can count it again when it arrives.
+
 Deribit documents a 100 ms send interval for routine raw ticker updates. Changes to the best bid,
 best ask, or instrument state can prompt an immediate send.
 See the [Deribit ticker channel](https://docs.deribit.com/subscriptions/market-data/tickerinstrument_nameinterval).
@@ -699,6 +708,8 @@ For the following cases, the adapter queues `OrderDenied` and returns `Ok(())` w
 - `UNSUPPORTED_QUOTE_QUANTITY` for a quote quantity in unsupported units.
 - `UNSUPPORTED_REDUCE_ONLY` for a reduce-only spot order.
 - `UNSUPPORTED_TIME_IN_FORCE: FOK` for a spot market-style order with `FOK`.
+- `UNSUPPORTED_TIME_IN_FORCE: <value>` for a derivative market-style order with any value other than
+  `GTC` or `GTD`.
 - `VALIDATION_FAILED: Deribit does not support display_qty` for an explicit display quantity.
 
 For other validation or event-queue failures, the adapter returns an error without sending the order.
@@ -720,7 +731,7 @@ See [Spot](#spot) for additional restrictions on routed pairs.
 
 | Nautilus order type    | Deribit order type | Supported | Notes                                   |
 | ---------------------- | ------------------ | --------- | --------------------------------------- |
-| `MARKET`               | `market`           | ✓         | Immediate execution at market price.    |
+| `MARKET`               | `market`           | ✓         | Executes against available liquidity.   |
 | `LIMIT`                | `limit`            | ✓         | Execution at specified price or better. |
 | `STOP_MARKET`          | `stop_market`      | ✓         | Conditional market order on trigger.    |
 | `STOP_LIMIT`           | `stop_limit`       | ✓         | Conditional limit order on trigger.     |
@@ -741,17 +752,24 @@ See [Spot](#spot) for additional restrictions on routed pairs.
 
 ### Time in force
 
-| Time in force | Supported | Notes                                                   |
-| ------------- | --------- | ------------------------------------------------------- |
-| `GTC`         | ✓         | Good till canceled (`good_til_cancelled`).              |
-| `GTD`         | ✓         | Derivatives only; expires at 8:00 UTC (`good_til_day`). |
-| `IOC`         | ✓         | Immediate or cancel (`immediate_or_cancel`).            |
-| `FOK`         | ✓         | Fill or kill (`fill_or_kill`).                          |
+| Time in force | Supported | Notes                                                                              |
+| ------------- | --------- | ---------------------------------------------------------------------------------- |
+| `GTC`         | ✓         | Good till canceled (`good_til_cancelled`).                                         |
+| `GTD`         | ✓         | Derivatives only; expires at 8:00 UTC (`good_til_day`).                            |
+| `IOC`         | ✓         | Immediate or cancel (`immediate_or_cancel`). Derivatives: limit-style orders only. |
+| `FOK`         | ✓         | Fill or kill (`fill_or_kill`). Limit-style orders only.                            |
 
-The adapter sends `time_in_force` on limit-style orders and omits it for `MARKET`, `STOP_MARKET`,
-and `MARKET_IF_TOUCHED`. It denies `FOK` on spot orders of those market-style types because
-omitting the field would lose the fill-or-kill guarantee. Both spot routes support `FOK` on
-`LIMIT` orders.
+The adapter sends `time_in_force` on limit-style orders (`LIMIT`, `STOP_LIMIT`, and `LIMIT_IF_TOUCHED`).
+Market-style orders (`MARKET`, `STOP_MARKET`, and `MARKET_IF_TOUCHED`) follow these rules:
+
+- **Derivatives with `GTC`**: the adapter omits the field and Deribit applies `good_til_cancelled`. If the
+  order cannot fill in full, the remainder can rest at the edge of Deribit's allowed price range.
+- **Derivatives with `GTD`**: the adapter sends `good_til_day` for `STOP_MARKET` and `MARKET_IF_TOUCHED`.
+  A Nautilus `MARKET` order cannot use `GTD`.
+- **Derivatives with any other value**: the adapter denies the order. Deribit refuses `immediate_or_cancel`
+  and `fill_or_kill` on these types. To use `IOC` or `FOK`, submit a `LIMIT` order.
+- **Spot**: the adapter omits the field on accepted orders, including `IOC`. It denies `FOK` because
+  omitting the field would lose the fill-or-kill guarantee. Both spot routes support `FOK` on `LIMIT` orders.
 
 For spot `MARKET` orders, Deribit accepts an omitted `time_in_force` on both routes. It also
 accepts `good_til_cancelled` on its own matching engine and `immediate_or_cancel` on the Coinbase

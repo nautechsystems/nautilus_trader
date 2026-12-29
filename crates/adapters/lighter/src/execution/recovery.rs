@@ -22,9 +22,12 @@ use std::{
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use futures_util::{StreamExt, stream};
-use nautilus_common::messages::{
-    ExecutionReport,
-    execution::{GenerateFillReports, GenerateOrderStatusReport},
+use nautilus_common::{
+    live::dst::time,
+    messages::{
+        ExecutionReport,
+        execution::{GenerateFillReports, GenerateOrderStatusReport},
+    },
 };
 use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_execution::reconciliation::{
@@ -263,6 +266,7 @@ async fn run_child_recovery(cloid: ClientOrderId, epoch: u64, context: AckedOrde
         }
 
         let result = tokio::select! {
+            biased;
             () = context.cancellation_token.cancelled() => break,
             result = recover_child_order(cloid, epoch, &context) => result,
         };
@@ -278,8 +282,9 @@ async fn run_child_recovery(cloid: ClientOrderId, epoch: u64, context: AckedOrde
 
         if attempt + 1 < ACKED_ORDER_PROBE_ATTEMPTS {
             tokio::select! {
+                biased;
                 () = context.cancellation_token.cancelled() => break,
-                () = tokio::time::sleep(ACKED_ORDER_LOOKUP_DELAY) => {},
+                () = time::sleep(ACKED_ORDER_LOOKUP_DELAY) => {},
             }
         }
     }
@@ -612,8 +617,10 @@ fn collect_child_recoveries(
 ) -> Option<(Vec<ClientOrderId>, Vec<ChildRecovery>)> {
     let mut children = Vec::new();
     let mut ids = Vec::new();
+    let mut pending: Vec<_> = events.iter().collect();
+    pending.sort_unstable_by_key(|(id, _)| **id);
 
-    for (id, deferred) in events {
+    for (id, deferred) in pending {
         let Some(other) = dispatch.order_identity(id) else {
             if seeded_child_blocks_position(dispatch, id, deferred, identity) {
                 return None;
@@ -975,7 +982,7 @@ pub(super) fn defer_terminal(
         PendingTerminal {
             order: order.clone(),
             event: Some(event),
-            retry_at: tokio::time::Instant::now() + TERMINAL_FILL_DELAY,
+            retry_at: time::Instant::now() + TERMINAL_FILL_DELAY,
             attempts: 0,
         },
     );
@@ -1063,8 +1070,8 @@ pub(super) async fn run_terminal_recovery(
     context: AckedOrderProbeContext,
     producers_stopped: CancellationToken,
 ) {
-    let mut interval = tokio::time::interval(Duration::from_millis(100));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut interval = time::interval(Duration::from_millis(100));
+    interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut immediate = false;
 
     loop {
@@ -1099,15 +1106,17 @@ pub(super) async fn run_terminal_recovery(
         }
     };
 
-    let _ = tokio::time::timeout(TERMINAL_SHUTDOWN_TIMEOUT, drain).await;
+    let _ = time::timeout(TERMINAL_SHUTDOWN_TIMEOUT, drain).await;
     let events = context.dispatch.order_events.lock();
-    let remaining = context
+    let mut remaining = context
         .dispatch
         .terminals_pending
         .lock()
         .keys()
         .copied()
         .collect::<Vec<_>>();
+
+    remaining.sort_unstable();
 
     for cloid in remaining {
         release_terminal(cloid, true, &context.dispatch, &context.emitter, &events);
@@ -1121,13 +1130,8 @@ enum TerminalRecovery {
 }
 
 async fn recover_terminals(context: &AckedOrderProbeContext, immediate: bool) {
-    let now = tokio::time::Instant::now();
-
-    #[expect(
-        clippy::needless_collect,
-        reason = "recovery must release the pending-terminals lock before processing the snapshot"
-    )]
-    let candidates = context
+    let now = time::Instant::now();
+    let mut candidates = context
         .dispatch
         .terminals_pending
         .lock()
@@ -1143,6 +1147,8 @@ async fn recover_terminals(context: &AckedOrderProbeContext, immediate: bool) {
             )
         })
         .collect::<Vec<_>>();
+
+    candidates.sort_unstable_by_key(|(cloid, _, _)| *cloid);
 
     let modifies = context
         .dispatch
@@ -1216,7 +1222,7 @@ async fn recover_terminals(context: &AckedOrderProbeContext, immediate: bool) {
                     return;
                 };
 
-                terminal.retry_at = tokio::time::Instant::now() + TERMINAL_FILL_DELAY;
+                terminal.retry_at = time::Instant::now() + TERMINAL_FILL_DELAY;
                 terminal.attempts >= ACKED_ORDER_PROBE_ATTEMPTS
             };
 
@@ -1519,7 +1525,7 @@ pub(super) async fn recover_terminal_trades(
     cloid: ClientOrderId,
     context: &AckedOrderProbeContext,
 ) -> anyhow::Result<()> {
-    let trades = tokio::time::timeout(
+    let trades = time::timeout(
         TERMINAL_RECOVERY_TIMEOUT,
         collect_order_trades(market_index, order_index, context),
     )
@@ -1691,6 +1697,7 @@ mod tests {
         cache::Cache,
         clients::ExecutionClient,
         clock::{Clock, VirtualClock},
+        live::dst::time,
         messages::{
             ExecutionEvent, ExecutionReport, ExecutionReport as EngineExecutionReport,
             execution::{
@@ -3476,7 +3483,7 @@ mod tests {
                 let mut terminals = rig.dispatch.terminals_pending.lock();
                 let held = terminals.get_mut(&rig.cloid).unwrap();
                 held.attempts = ACKED_ORDER_PROBE_ATTEMPTS;
-                held.retry_at = tokio::time::Instant::now() + TERMINAL_FILL_DELAY;
+                held.retry_at = time::Instant::now() + TERMINAL_FILL_DELAY;
             }
 
             dispatch_reduce_frame(&rig, &order, false);
@@ -4353,7 +4360,7 @@ mod tests {
                 .lock()
                 .get_mut(&rig.cloid)
                 .unwrap()
-                .retry_at = tokio::time::Instant::now() + Duration::from_secs(3600);
+                .retry_at = time::Instant::now() + Duration::from_secs(3600);
         }
 
         client

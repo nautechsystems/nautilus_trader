@@ -16,18 +16,19 @@
 //! Outer WebSocket client orchestrating connection lifecycle and subscriptions.
 
 use std::{
+    collections::BTreeSet,
     fmt::Debug,
     num::NonZeroU32,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
-    time::Duration,
 };
 
 use ahash::AHashSet;
 use arc_swap::ArcSwap;
 use dashmap::{DashMap, mapref::entry::Entry};
+use nautilus_common::live::dst::time::{self, Duration};
 use nautilus_core::string::secret::{SecretString, redact_option};
 use nautilus_live::{
     SocketControl,
@@ -364,9 +365,9 @@ impl LighterWebSocketClient {
         let timeout_secs = self.ws_timeout_secs;
         let timeout = Duration::from_secs(timeout_secs);
 
-        tokio::time::timeout(timeout, async {
+        time::timeout(timeout, async {
             while !self.is_active() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
@@ -505,14 +506,13 @@ impl LighterWebSocketClient {
             )
             .connect();
 
-        let client =
-            match tokio::time::timeout(Duration::from_secs(self.ws_timeout_secs), connect).await {
-                Ok(result) => result?,
-                Err(_) => anyhow::bail!(
-                    "Lighter WebSocket initial connection timeout after {} seconds",
-                    self.ws_timeout_secs,
-                ),
-            };
+        let client = match time::timeout(Duration::from_secs(self.ws_timeout_secs), connect).await {
+            Ok(result) => result?,
+            Err(_) => anyhow::bail!(
+                "Lighter WebSocket initial connection timeout after {} seconds",
+                self.ws_timeout_secs,
+            ),
+        };
 
         if cancellation_token.is_cancelled()
             || generation != self.connection_generation.load(Ordering::Acquire)
@@ -577,73 +577,7 @@ impl LighterWebSocketClient {
 
             handler.set_command_sender(cmd_tx_for_reconnect.clone());
 
-            let restore_subscriptions = || {
-                if subscription_args.is_empty() {
-                    log::debug!("No active Lighter subscriptions to restore after reconnect");
-                    return;
-                }
-
-                log::debug!(
-                    "Restoring {} Lighter subscriptions after reconnect",
-                    subscription_args.len(),
-                );
-
-                // Replay first; the execution client replaces account tokens after reconnect
-                for entry in subscription_args.iter() {
-                    let args = entry.value().clone();
-
-                    if let Err(e) = cmd_tx_for_reconnect.send(HandlerCommand::Subscribe {
-                        channel: args.channel,
-                        auth: args.auth,
-                        response_tx: None,
-                    }) {
-                        log::error!("Failed to resend Lighter subscribe command: {e}");
-                    }
-                }
-            };
-
-            loop {
-                match handler.next().await {
-                    Some(NautilusWsMessage::Reconnected { connection_epoch }) => {
-                        log::debug!("Lighter WebSocket reconnected");
-                        restore_subscriptions();
-
-                        if handler
-                            .send(NautilusWsMessage::Reconnected { connection_epoch })
-                            .is_err()
-                        {
-                            if handler.is_stopped() {
-                                log::debug!("Failed to forward Reconnected (receiver dropped)");
-                            } else {
-                                log::error!("Failed to forward Reconnected (receiver dropped)");
-                            }
-
-                            break;
-                        }
-                    }
-                    Some(msg) => {
-                        if handler.send(msg).is_err() {
-                            if handler.is_stopped() {
-                                log::debug!("Failed to send Lighter message (receiver dropped)");
-                            } else {
-                                log::error!("Failed to send Lighter message (receiver dropped)");
-                            }
-
-                            break;
-                        }
-                    }
-                    None => {
-                        if handler.is_stopped() {
-                            log::debug!("Lighter handler stop signal observed, exiting loop");
-                            break;
-                        }
-
-                        log::warn!("Lighter WebSocket stream ended unexpectedly");
-                        break;
-                    }
-                }
-            }
-
+            run_handler(&mut handler, &subscription_args, &cmd_tx_for_reconnect).await;
             log::debug!("Lighter handler task completed");
         }) {
             self.out_rx = None;
@@ -1488,6 +1422,78 @@ impl Drop for LighterWebSocketClient {
     }
 }
 
+async fn run_handler(
+    handler: &mut FeedHandler,
+    subscription_args: &DashMap<String, SubscriptionArgs>,
+    sender: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
+) {
+    loop {
+        let Some(message) = handler.next().await else {
+            if handler.is_stopped() {
+                log::debug!("Lighter handler stop signal observed, exiting loop");
+            } else {
+                log::warn!("Lighter WebSocket stream ended unexpectedly");
+            }
+
+            break;
+        };
+
+        let failure = if matches!(message, NautilusWsMessage::Reconnected { .. }) {
+            log::debug!("Lighter WebSocket reconnected");
+            restore_subscriptions(subscription_args, sender);
+            "Failed to forward Reconnected (receiver dropped)"
+        } else {
+            "Failed to send Lighter message (receiver dropped)"
+        };
+
+        if handler.send(message).is_err() {
+            if handler.is_stopped() {
+                log::debug!("{failure}");
+            } else {
+                log::error!("{failure}");
+            }
+
+            break;
+        }
+    }
+}
+
+fn restore_subscriptions(
+    subscription_args: &DashMap<String, SubscriptionArgs>,
+    sender: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
+) {
+    if subscription_args.is_empty() {
+        log::debug!("No active Lighter subscriptions to restore after reconnect");
+        return;
+    }
+
+    log::debug!(
+        "Restoring {} Lighter subscriptions after reconnect",
+        subscription_args.len(),
+    );
+
+    let topics: BTreeSet<String> = subscription_args
+        .iter()
+        .map(|entry| entry.key().clone())
+        .collect();
+
+    // Replay first; the execution client replaces account tokens after reconnect
+    for topic in topics {
+        // Hold the entry while sending so a replaced token cannot be queued before the old one
+        let Some(args) = subscription_args.get(&topic) else {
+            continue;
+        };
+
+        if let Err(e) = sender.send(HandlerCommand::Subscribe {
+            channel: args.channel.clone(),
+            auth: args.auth.clone(),
+            response_tx: None,
+        }) {
+            log::error!("Failed to resend Lighter subscribe command: {e}");
+        }
+    }
+}
+
 fn send_command(
     sender: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
     cmd: HandlerCommand,
@@ -1597,7 +1603,7 @@ mod tests {
 
         race_command_with_publication(
             Arc::clone(&ws_client.cmd_tx),
-            ws_client.connect(),
+            Box::pin(ws_client.connect()),
             move || {
                 assert!(published.is_active());
                 assert_eq!(published.connection_epoch(), 0);
@@ -1853,12 +1859,15 @@ mod tests {
         let (drop_tx, mut drop_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
 
-        client.task_handle.insert(get_runtime().spawn(async move {
-            let _notify = NotifyOnDrop { tx: Some(drop_tx) };
-            let _ = started_tx.send(());
-            let _ = release_rx.recv();
-            std::future::pending::<()>().await;
-        }));
+        client
+            .task_handle
+            .spawn(async move {
+                let _notify = NotifyOnDrop { tx: Some(drop_tx) };
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+                std::future::pending::<()>().await;
+            })
+            .expect("handler task spawn");
 
         tokio::time::timeout(Duration::from_secs(2), started_rx)
             .await
@@ -1903,7 +1912,8 @@ mod tests {
 
         client
             .task_handle
-            .insert(get_runtime().spawn(std::future::pending()));
+            .spawn(std::future::pending())
+            .expect("handler task spawn");
         let clone = client.clone();
 
         drop(clone);
@@ -1932,7 +1942,8 @@ mod tests {
 
         client
             .task_handle
-            .insert(get_runtime().spawn(std::future::pending()));
+            .spawn(std::future::pending())
+            .expect("handler task spawn");
         let signal = Arc::clone(&client.signal);
         let retained = Arc::new(RetainedTaskSlot::new());
         let disconnect_future = client.disconnect_with_task_retention(Arc::clone(&retained));

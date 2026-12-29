@@ -2817,7 +2817,7 @@ mod tests {
     };
     use nautilus_core::{UUID4, UnixNanos, time::AtomicTime};
     use nautilus_model::{
-        enums::{ContingencyType, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
+        enums::{ContingencyType, OrderSide, OrderStatus, OrderType, PositionSide},
         events::{OrderCanceled, OrderEventAny, OrderSubmitted, OrderTriggered},
         identifiers::{ClientOrderId, InstrumentId, TradeId, VenueOrderId},
         orders::{Order, OrderAny, OrderTestBuilder, stubs::TestOrderEventStubs},
@@ -4243,26 +4243,15 @@ mod tests {
         let (client, cache, _rx) = create_execution_client();
         let instrument_id = register_test_instrument(&client, &cache);
         let mut factory = test_order_factory();
-        let order = factory.stop_limit(
-            instrument_id,
-            OrderSide::Sell,
-            Quantity::from("0.1000"),
-            Price::from("2290.00"),
-            Price::from("2300.00"),
-            None,
-            Some(TimeInForce::Gtc),
-            None,
-            Some(false),
-            Some(false),
-            Some(false),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(ClientOrderId::from("O-RECON-TRIGGERED")),
-        );
+        let order = factory
+            .stop_limit()
+            .instrument_id(instrument_id)
+            .order_side(OrderSide::Sell)
+            .quantity(Quantity::from("0.1000"))
+            .price(Price::from("2290.00"))
+            .trigger_price(Price::from("2300.00"))
+            .client_order_id(ClientOrderId::from("O-RECON-TRIGGERED"))
+            .call();
         let cloid = order.client_order_id();
         let venue_order_id = VenueOrderId::from("281476929510124");
         cache_accepted_order(&cache, order, venue_order_id, None);

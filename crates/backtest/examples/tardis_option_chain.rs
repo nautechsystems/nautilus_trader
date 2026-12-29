@@ -44,7 +44,7 @@ use nautilus_model::{
         NautilusDataType, QuoteTick,
         option_chain::{OptionChainLegSource, OptionChainSlice, StrikeRange},
     },
-    enums::{AccountType, BookType, OmsType, OrderSide, TimeInForce},
+    enums::{AccountType, BookType, OmsType, OrderSide},
     identifiers::{InstrumentId, OptionSeriesId, StrategyId, Venue},
     instruments::InstrumentAny,
     types::{Price, Quantity},
@@ -189,39 +189,25 @@ impl OptionChainBacktest {
         );
 
         let trade_size = self.trade_size;
-        let maker_order = self.order().limit(
-            selected.instrument_id,
-            OrderSide::Buy,
-            trade_size,
-            selected.quote.bid_price,
-            Some(TimeInForce::Gtc),
-            None,
-            Some(true),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
-        self.submit_order(maker_order, None, None, None)?;
+        let maker_order = self
+            .order()
+            .limit()
+            .instrument_id(selected.instrument_id)
+            .order_side(OrderSide::Buy)
+            .quantity(trade_size)
+            .price(selected.quote.bid_price)
+            .post_only(true)
+            .call();
+        self.submit_order_with(maker_order).call()?;
 
-        let taker_order = self.order().market(
-            selected.instrument_id,
-            OrderSide::Buy,
-            trade_size,
-            Some(TimeInForce::Gtc),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
-        self.submit_order(taker_order, None, None, None)?;
+        let taker_order = self
+            .order()
+            .market()
+            .instrument_id(selected.instrument_id)
+            .order_side(OrderSide::Buy)
+            .quantity(trade_size)
+            .call();
+        self.submit_order_with(taker_order).call()?;
 
         self.orders_submitted = true;
         Ok(())

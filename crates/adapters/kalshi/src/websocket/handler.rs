@@ -17,13 +17,15 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, Weak, atomic::Ordering},
     time::Duration,
 };
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use nautilus_common::live::dst::time;
-use nautilus_network::{RECONNECTED, transport::Message, websocket::WebSocketClient};
+use nautilus_network::{
+    RECONNECTED, error::SendError, transport::Message, websocket::WebSocketClient,
+};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -143,9 +145,9 @@ impl KalshiWsHandler {
         self.expire_pending();
 
         let closed = self.ws_client.is_closed();
-        if closed && report_disconnect {
+        if closed {
             // The disconnect command can arrive after the expiry drain sampled the queue
-            self.forward_disconnect();
+            self.forward_disconnect(report_disconnect);
         }
         closed
     }
@@ -155,7 +157,7 @@ impl KalshiWsHandler {
             pending.book_cancel.is_none() && pending.deadline <= time::Instant::now()
         }) {
             self.error("Kalshi WebSocket command acknowledgement timed out");
-            self.recover();
+            self.recover(None);
         }
     }
 
@@ -171,7 +173,9 @@ impl KalshiWsHandler {
 
         match command {
             HandlerCommand::Reconcile => self.reconcile().await,
-            HandlerCommand::Disconnected => self.forward_disconnect(),
+            HandlerCommand::Disconnected { report_disconnect } => {
+                self.forward_disconnect(report_disconnect);
+            }
             HandlerCommand::Snapshot { topic, markets } => self.snapshot(topic, markets).await,
             HandlerCommand::BookSnapshot {
                 topic,
@@ -187,13 +191,27 @@ impl KalshiWsHandler {
         }
     }
 
-    fn forward_disconnect(&self) {
+    fn forward_disconnect(&mut self, report_disconnect: bool) {
+        if self.cancellation.is_cancelled() || !self.owns_connection() {
+            return;
+        }
+
         // Stop and handler-initiated reconnect clear readiness before closing the socket
-        if !self.cancellation.is_cancelled()
-            && self.owns_connection()
-            && self.shared.ready.swap(false, Ordering::AcqRel)
-        {
+        if report_disconnect && self.shared.ready.swap(false, Ordering::AcqRel) {
             self.error("Kalshi WebSocket transport disconnected");
+        }
+
+        let state = self
+            .shared
+            .state
+            .lock()
+            .expect("client state lock is not poisoned");
+
+        if !self.ws_client.is_active() && state.disconnect_notify.upgrade().is_some() {
+            // The inactive writer cannot confirm its startup subscriptions
+            self.pending.retain(|_, pending| {
+                !matches!(pending.operation, KalshiOperation::Subscribe { .. })
+            });
         }
     }
 
@@ -315,20 +333,23 @@ impl KalshiWsHandler {
             },
         );
 
-        if !matches!(
-            time::timeout(
-                timeout,
-                self.ws_client
-                    .send_text_on_connection(wire, None, self.epoch)
-            )
-            .await,
-            Ok(Ok(()))
-        ) {
+        let result = time::timeout(
+            timeout,
+            self.ws_client
+                .send_text_on_connection(wire, None, self.epoch),
+        )
+        .await;
+
+        if !matches!(result, Ok(Ok(()))) {
             if self.owns_connection() {
                 self.error("Kalshi WebSocket command send failed");
             }
 
-            self.recover();
+            let send_error = match &result {
+                Ok(Err(e)) => Some(e),
+                _ => None,
+            };
+            self.recover(send_error);
             return false;
         }
 
@@ -488,7 +509,7 @@ impl KalshiWsHandler {
 
         let Some(active) = self.active.get(&topic) else {
             if self.blocked.contains_key(&topic) {
-                self.recover();
+                self.recover(None);
             }
 
             return Err(KalshiWsError::Client(
@@ -862,7 +883,7 @@ impl KalshiWsHandler {
         }
 
         if terminal {
-            self.recover();
+            self.recover(None);
             return true;
         }
 
@@ -874,20 +895,26 @@ impl KalshiWsHandler {
         self.shared.subscriptions.mark_failure(&pending.topic);
 
         if retry_replay {
-            self.recover();
+            self.recover(None);
         } else {
             self.blocked.insert(pending.topic, pending.desired);
         }
         true
     }
 
-    fn recover(&mut self) {
+    fn recover(&mut self, send_error: Option<&SendError>) {
         self.shared.ready.store(false, Ordering::Release);
         self.shared.auth.invalidate();
         self.pending.clear();
 
+        let state = self
+            .shared
+            .state
+            .lock()
+            .expect("client state lock is not poisoned");
+
         if self.owns_connection() {
-            let _ = self.ws_client.request_reconnect();
+            state.request_reconnect(&self.ws_client, send_error);
         }
     }
 
@@ -900,7 +927,7 @@ impl KalshiWsHandler {
     }
 
     fn publish_ready(&self) {
-        let state = self
+        let mut state = self
             .shared
             .state
             .lock()
@@ -918,6 +945,7 @@ impl KalshiWsHandler {
             });
 
         if ready && !self.shared.ready.swap(true, Ordering::AcqRel) {
+            state.disconnect_notify = Weak::new();
             let _ = self.shared.events.send(KalshiWsEvent::Ready {
                 generation: self.generation,
             });
@@ -938,7 +966,9 @@ impl KalshiWsHandler {
 
 pub(super) enum HandlerCommand {
     Reconcile,
-    Disconnected,
+    Disconnected {
+        report_disconnect: bool,
+    },
     Snapshot {
         topic: String,
         markets: Vec<String>,
@@ -1060,7 +1090,11 @@ mod expiry_tests {
                     .epoch_handler(Arc::new(|_, _| {}))
                     .state_sink(SocketStateSink::new(move |state| {
                         if state == SocketState::Disconnected {
-                            sender.send(HandlerCommand::Disconnected).unwrap();
+                            sender
+                                .send(HandlerCommand::Disconnected {
+                                    report_disconnect: true,
+                                })
+                                .unwrap();
                         }
                     }))
                     .connect()
@@ -1079,7 +1113,7 @@ mod expiry_tests {
             let before_close = handler.receiver.len();
             assert!(ws_client.request_reconnect());
             while !ws_client.is_closed() {
-                task::yield_now().await;
+                time::sleep(Duration::from_millis(1)).await;
             }
             assert_eq!(handler.receiver.len(), 1);
 

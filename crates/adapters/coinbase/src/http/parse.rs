@@ -63,9 +63,9 @@ use crate::{
 pub fn parse_rfc3339_timestamp(timestamp: &str) -> anyhow::Result<UnixNanos> {
     let dt = timestamp
         .parse::<Timestamp>()
-        .context(format!("Failed to parse timestamp '{timestamp}'"))?;
+        .with_context(|| format!("Failed to parse timestamp '{timestamp}'"))?;
     let nanos = u64::try_from(dt.as_nanosecond())
-        .context(format!("Timestamp out of range: '{timestamp}'"))?;
+        .with_context(|| format!("Timestamp out of range: '{timestamp}'"))?;
     Ok(UnixNanos::from(nanos))
 }
 
@@ -698,6 +698,26 @@ pub fn parse_order_status(status: CoinbaseOrderStatus) -> OrderStatus {
     }
 }
 
+// Returns the venue reason for a canceled, expired, or rejected order, taking the first usable
+// value in `reject_reasons` for a rejection. Blank and unspecified values are not usable.
+pub(crate) fn parse_cancel_reason(
+    order_status: OrderStatus,
+    cancel_reason: &str,
+    reject_reasons: &[&str],
+) -> Option<String> {
+    let reasons = match order_status {
+        OrderStatus::Canceled | OrderStatus::Expired => &[cancel_reason],
+        OrderStatus::Rejected => reject_reasons,
+        _ => return None,
+    };
+
+    reasons
+        .iter()
+        .map(|reason| reason.trim())
+        .find(|reason| !reason.is_empty() && *reason != "REJECT_REASON_UNSPECIFIED")
+        .map(str::to_string)
+}
+
 /// Converts a Coinbase time-in-force to the Nautilus [`TimeInForce`].
 pub fn parse_time_in_force(tif: Option<CoinbaseTimeInForce>) -> TimeInForce {
     match tif {
@@ -742,7 +762,10 @@ pub fn parse_order_type(order_type: CoinbaseOrderType) -> OrderType {
 ///
 /// Uses the given instrument's price and size precision to build quantities
 /// and prices, and derives the limit price from the order configuration when
-/// present. Timestamps default to `ts_init` when Coinbase omits them.
+/// present. Sets `ts_accepted` from `created_time` or, if missing or invalid, `ts_init`.
+/// Sets `ts_last` to the latest valid `last_fill_time` or `replace_accept_timestamp`
+/// in `edit_history`, falling back to `ts_accepted`. Ignores edit times at the Unix
+/// epoch or before a known creation time.
 ///
 /// # Errors
 ///
@@ -753,6 +776,17 @@ pub fn parse_order_status_report(
     account_id: AccountId,
     ts_init: UnixNanos,
 ) -> anyhow::Result<OrderStatusReport> {
+    let (report, _, _) =
+        parse_order_status_report_with_times(order, instrument, account_id, ts_init)?;
+    Ok(report)
+}
+
+pub(crate) fn parse_order_status_report_with_times(
+    order: &Order,
+    instrument: &InstrumentAny,
+    account_id: AccountId,
+    ts_init: UnixNanos,
+) -> anyhow::Result<(OrderStatusReport, UnixNanos, bool)> {
     let instrument_id = instrument.id();
     let price_precision = instrument.price_precision();
     let size_precision = instrument.size_precision();
@@ -794,17 +828,14 @@ pub fn parse_order_status_report(
         order_status = OrderStatus::PartiallyFilled;
     }
 
-    let ts_accepted = if order.created_time.is_empty() {
-        ts_init
-    } else {
-        parse_rfc3339_timestamp(&order.created_time).unwrap_or(ts_init)
-    };
-    let ts_last = order
+    let ts_created = parse_optional_timestamp(&order.created_time);
+    let ts_accepted = ts_created.unwrap_or(ts_init);
+    let ts_fill = order
         .last_fill_time
         .as_deref()
-        .filter(|s| !s.is_empty())
-        .and_then(|s| parse_rfc3339_timestamp(s).ok())
-        .unwrap_or(ts_accepted);
+        .and_then(parse_optional_timestamp);
+    let ts_edit = last_edit_time(order, ts_created);
+    let ts_last = ts_fill.max(ts_edit).unwrap_or(ts_accepted);
 
     let mut report = OrderStatusReport::new(
         account_id,
@@ -849,7 +880,13 @@ pub fn parse_order_status_report(
         report = report.with_expire_time(expire_time);
     }
 
-    Ok(report)
+    report.cancel_reason = parse_cancel_reason(
+        order_status,
+        &order.cancel_message,
+        &[&order.reject_message, &order.reject_reason],
+    );
+
+    Ok((report, ts_fill.unwrap_or(ts_accepted), ts_edit.is_some()))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1247,6 +1284,26 @@ pub fn parse_cfm_position_status_report(
     ))
 }
 
+fn last_edit_time(order: &Order, ts_created: Option<UnixNanos>) -> Option<UnixNanos> {
+    order
+        .edit_history
+        .as_ref()?
+        .as_array()?
+        .iter()
+        .filter_map(|edit| edit.get("replace_accept_timestamp")?.as_str())
+        .filter_map(parse_optional_timestamp)
+        .filter(|ts| !ts.is_zero() && ts_created.is_none_or(|created| *ts >= created))
+        .max()
+}
+
+fn parse_optional_timestamp(timestamp: &str) -> Option<UnixNanos> {
+    if timestamp.is_empty() {
+        return None;
+    }
+
+    parse_rfc3339_timestamp(timestamp).ok()
+}
+
 // Coinbase history endpoints return a wider set of configuration shapes than
 // `OrderConfiguration` covers (bracket, TWAP, trigger variants). History
 // `Order.order_configuration` is kept as a raw `serde_json::Value`; these
@@ -1418,6 +1475,7 @@ mod tests {
     };
     use rstest::rstest;
     use rust_decimal_macros::dec;
+    use serde_json::json;
     use ustr::Ustr;
 
     use super::*;
@@ -1916,6 +1974,98 @@ mod tests {
         assert_eq!(report.filled_qty, Quantity::from("0.001"));
         assert_eq!(report.price, Some(Price::from("10000.00")));
         assert_eq!(report.avg_px, Some(Decimal::from(50)));
+        assert_eq!(
+            report.ts_last,
+            parse_rfc3339_timestamp("2021-05-31T10:30:00Z").unwrap()
+        );
+    }
+
+    #[rstest]
+    #[case::no_edits(json!([]), None, "2026-12-29T05:19:50.016280Z")]
+    #[case::accepted_edit(
+        json!([{"price": "43590.22", "size": "0.000026", "replace_accept_timestamp": "2026-12-29T05:19:51.942065204Z"}]),
+        None,
+        "2026-12-29T05:19:51.942065204Z",
+    )]
+    #[case::latest_edit_after_fill(
+        json!([
+            {"replace_accept_timestamp": "2026-12-29T05:19:51Z"},
+            {"replace_accept_timestamp": "2026-12-29T05:19:54Z"},
+            {"replace_accept_timestamp": "2026-12-29T05:19:52Z"},
+            {"replace_accept_timestamp": "invalid"},
+        ]),
+        Some("2026-12-29T05:19:53Z"),
+        "2026-12-29T05:19:54Z",
+    )]
+    #[case::fill_after_edit(
+        json!([{"replace_accept_timestamp": "2026-12-29T05:19:51Z"}]),
+        Some("2026-12-29T05:19:52Z"),
+        "2026-12-29T05:19:52Z",
+    )]
+    #[case::unusable_edits(
+        json!([{}, {"replace_accept_timestamp": null}, {"replace_accept_timestamp": "2026-12-29T05:19:49Z"}]),
+        Some("invalid"),
+        "2026-12-29T05:19:50.016280Z",
+    )]
+    #[case::malformed_history(
+        json!({"replace_accept_timestamp": "2026-12-29T05:19:51Z"}),
+        Some("0001-01-01T00:00:00Z"),
+        "2026-12-29T05:19:50.016280Z",
+    )]
+    fn test_parse_order_status_report_last_update(
+        #[case] edits: Value,
+        #[case] last_fill: Option<&str>,
+        #[case] expected: &str,
+    ) {
+        let mut response: Value =
+            serde_json::from_str(&load_test_fixture("http_order.json")).unwrap();
+        let order = &mut response["order"];
+        order["created_time"] = json!("2026-12-29T05:19:50.016280Z");
+        order["last_update_time"] = order["created_time"].clone();
+        order["last_fill_time"] = json!(last_fill);
+        order["edit_history"] = edits;
+        let order: Order = serde_json::from_value(order.take()).unwrap();
+        let ts_init = parse_rfc3339_timestamp("2026-12-29T05:20:00Z").unwrap();
+
+        let report = parse_order_status_report(
+            &order,
+            &btc_usd_instrument(),
+            AccountId::new("COINBASE-001"),
+            ts_init,
+        )
+        .unwrap();
+
+        assert_eq!(
+            report.ts_accepted,
+            UnixNanos::from(1_798_521_590_016_280_000)
+        );
+        assert_eq!(report.ts_last, parse_rfc3339_timestamp(expected).unwrap());
+        assert_eq!(report.ts_init, ts_init);
+    }
+
+    #[rstest]
+    #[case::valid_edit("2024-01-15T10:00:02Z", "2024-01-15T10:00:02Z")]
+    #[case::zero_edit("1970-01-01T00:00:00Z", "2024-01-15T10:00:03Z")]
+    fn test_parse_order_status_report_missing_creation_time(
+        #[case] edit: &str,
+        #[case] expected: &str,
+    ) {
+        let mut order = make_limit_gtc_order("1", "100", "0", CoinbaseOrderStatus::Open);
+        order.created_time.clear();
+        order.edit_history = Some(json!([{"replace_accept_timestamp": edit}]));
+        let ts_init = parse_rfc3339_timestamp("2024-01-15T10:00:03Z").unwrap();
+
+        let report = parse_order_status_report(
+            &order,
+            &btc_usd_instrument(),
+            AccountId::new("COINBASE-001"),
+            ts_init,
+        )
+        .unwrap();
+
+        assert_eq!(report.ts_accepted, ts_init);
+        assert_eq!(report.ts_last, parse_rfc3339_timestamp(expected).unwrap());
+        assert_eq!(report.ts_init, ts_init);
     }
 
     #[rstest]
@@ -2191,7 +2341,92 @@ mod tests {
             retail_portfolio_id: String::new(),
             originating_order_id: String::new(),
             attached_order_id: String::new(),
+            edit_history: None,
         }
+    }
+
+    #[rstest]
+    #[case::canceled("CANCELLED", json!({"cancel_message": "User requested cancel"}), Some("User requested cancel"))]
+    #[case::canceled_absent("CANCELLED", json!({}), None)]
+    #[case::canceled_blank("CANCELLED", json!({"cancel_message": "  "}), None)]
+    #[case::canceled_unspecified("CANCELLED", json!({"cancel_message": "REJECT_REASON_UNSPECIFIED"}), None)]
+    #[case::canceled_irrelevant("CANCELLED", json!({"cancel_message": "", "reject_message": "Hold failed", "reject_reason": "HOLD_FAILURE"}), None)]
+    #[case::expired("EXPIRED", json!({"cancel_message": "Order expired"}), Some("Order expired"))]
+    #[case::expired_absent("EXPIRED", json!({}), None)]
+    #[case::expired_blank("EXPIRED", json!({"cancel_message": ""}), None)]
+    #[case::expired_unspecified("EXPIRED", json!({"cancel_message": "REJECT_REASON_UNSPECIFIED"}), None)]
+    #[case::expired_irrelevant("EXPIRED", json!({"reject_message": "Hold failed", "reject_reason": "HOLD_FAILURE"}), None)]
+    #[case::rejected_message("FAILED", json!({"reject_message": "Hold failed", "reject_reason": "HOLD_FAILURE"}), Some("Hold failed"))]
+    #[case::rejected_code("FAILED", json!({"reject_message": " ", "reject_reason": "HOLD_FAILURE"}), Some("HOLD_FAILURE"))]
+    #[case::rejected_absent("FAILED", json!({}), None)]
+    #[case::rejected_blank("FAILED", json!({"reject_message": "", "reject_reason": " "}), None)]
+    #[case::rejected_unspecified("FAILED", json!({"reject_message": "", "reject_reason": "REJECT_REASON_UNSPECIFIED"}), None)]
+    #[case::rejected_irrelevant("FAILED", json!({"cancel_message": "User requested cancel"}), None)]
+    #[case::open("OPEN", json!({"cancel_message": "User requested cancel", "reject_message": "Hold failed", "reject_reason": "HOLD_FAILURE"}), None)]
+    #[case::cancel_queued("CANCEL_QUEUED", json!({"cancel_message": "User requested cancel"}), None)]
+    #[case::filled("FILLED", json!({"cancel_message": "User requested cancel"}), None)]
+    fn test_parse_order_status_report_sets_only_cancel_reason(
+        #[case] status: &str,
+        #[case] reasons: serde_json::Value,
+        #[case] expected: Option<&str>,
+    ) {
+        let json = load_test_fixture("http_order_canceled.json");
+        let mut payload: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let fields = payload["order"].as_object_mut().unwrap();
+        fields.insert("status".to_string(), status.into());
+        fields.retain(|key, _| {
+            !["cancel_message", "reject_message", "reject_reason"].contains(&key.as_str())
+        });
+        let parse = |payload: serde_json::Value| {
+            let response: crate::http::models::OrderResponse =
+                serde_json::from_value(payload).unwrap();
+            parse_order_status_report(
+                &response.order,
+                &btc_usd_instrument(),
+                AccountId::new("COINBASE-001"),
+                UnixNanos::from(1),
+            )
+            .unwrap()
+        };
+
+        let mut expected_report = parse(payload.clone());
+        payload["order"]
+            .as_object_mut()
+            .unwrap()
+            .extend(reasons.as_object().unwrap().clone());
+
+        let report = parse(payload);
+
+        expected_report.report_id = report.report_id;
+        expected_report.cancel_reason = expected.map(str::to_string);
+        assert_eq!(report, expected_report);
+    }
+
+    #[rstest]
+    #[case::canceled(
+        "http_order_canceled.json",
+        OrderStatus::Canceled,
+        "User requested cancel"
+    )]
+    #[case::expired("http_order_expired.json", OrderStatus::Expired, "Order expired")]
+    fn test_parse_order_status_report_carries_captured_reason(
+        #[case] fixture: &str,
+        #[case] expected_status: OrderStatus,
+        #[case] expected_reason: &str,
+    ) {
+        let json = load_test_fixture(fixture);
+        let response: crate::http::models::OrderResponse = serde_json::from_str(&json).unwrap();
+
+        let report = parse_order_status_report(
+            &response.order,
+            &btc_usd_instrument(),
+            AccountId::new("COINBASE-001"),
+            UnixNanos::from(1),
+        )
+        .unwrap();
+
+        assert_eq!(report.order_status, expected_status);
+        assert_eq!(report.cancel_reason.as_deref(), Some(expected_reason));
     }
 
     #[rstest]

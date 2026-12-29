@@ -135,18 +135,13 @@ impl DataActor for MarketOrderStrategy {
             self.submitted = true;
             let instrument_id = self.instrument_id;
             let trade_size = self.trade_size;
-            let order = self.order().market(
-                instrument_id,
-                OrderSide::Buy,
-                trade_size,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            );
+            let order = self
+                .order()
+                .market()
+                .instrument_id(instrument_id)
+                .order_side(OrderSide::Buy)
+                .quantity(trade_size)
+                .call();
             self.submit_order(order, None, None, None)?;
         }
         Ok(())

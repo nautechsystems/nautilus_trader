@@ -593,11 +593,11 @@ impl ExecTester {
     /// Submit an order, applying `order_params` if configured.
     fn submit_order_apply_params(&mut self, order: OrderAny) -> anyhow::Result<()> {
         let client_id = self.config.client_id;
-        if let Some(params) = &self.config.order_params {
-            self.submit_order(order, None, client_id, Some(params.clone()))
-        } else {
-            self.submit_order(order, None, client_id, None)
-        }
+        let params = self.config.order_params.clone();
+        self.submit_order_with(order)
+            .maybe_client_id(client_id)
+            .maybe_params(params)
+            .call()
     }
 
     /// Maintain orders based on current market prices.
@@ -1184,50 +1184,47 @@ impl ExecTester {
         let display_qty = self.config.order_display_qty;
         let emulation_trigger = self.config.emulation_trigger;
 
-        let buy_order = self.order_factory().limit(
-            instrument_id,
-            OrderSide::Buy,
-            quantity,
-            buy_price,
-            Some(time_in_force),
-            expire_time,
-            Some(post_only),
-            None,
-            Some(quote_quantity),
-            display_qty,
-            emulation_trigger,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+        let buy_order = self
+            .order_factory()
+            .limit()
+            .instrument_id(instrument_id)
+            .order_side(OrderSide::Buy)
+            .quantity(quantity)
+            .price(buy_price)
+            .time_in_force(time_in_force)
+            .maybe_expire_time(expire_time)
+            .post_only(post_only)
+            .quote_quantity(quote_quantity)
+            .maybe_display_qty(display_qty)
+            .maybe_emulation_trigger(emulation_trigger)
+            .call();
 
-        let sell_order = self.order_factory().limit(
-            instrument_id,
-            OrderSide::Sell,
-            quantity,
-            sell_price,
-            Some(time_in_force),
-            expire_time,
-            Some(post_only),
-            None,
-            Some(quote_quantity),
-            display_qty,
-            emulation_trigger,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+        let sell_order = self
+            .order_factory()
+            .limit()
+            .instrument_id(instrument_id)
+            .order_side(OrderSide::Sell)
+            .quantity(quantity)
+            .price(sell_price)
+            .time_in_force(time_in_force)
+            .maybe_expire_time(expire_time)
+            .post_only(post_only)
+            .quote_quantity(quote_quantity)
+            .maybe_display_qty(display_qty)
+            .maybe_emulation_trigger(emulation_trigger)
+            .call();
 
         self.buy_order = Some(buy_order.clone());
         self.sell_order = Some(sell_order.clone());
 
         let client_id = self.config.client_id;
         let params = self.config.order_params.clone();
-        if let Err(e) = self.submit_order_list(vec![buy_order, sell_order], None, client_id, params)
+
+        if let Err(e) = self
+            .submit_order_list_with(vec![buy_order, sell_order])
+            .maybe_client_id(client_id)
+            .maybe_params(params)
+            .call()
         {
             log::error!("Failed to submit batch limit pair: {e}");
         }
@@ -1671,24 +1668,20 @@ impl ExecTester {
             .map(|display_qty| display_qty.min(quantity));
         let emulation_trigger = self.config.emulation_trigger;
 
-        let order = self.order_factory().limit(
-            instrument_id,
-            order_side,
-            quantity,
-            price,
-            Some(time_in_force),
-            expire_time,
-            Some(post_only),
-            None, // reduce_only
-            Some(quote_quantity),
-            display_qty,
-            emulation_trigger,
-            None, // trigger_instrument_id
-            None, // exec_algorithm_id
-            None, // exec_algorithm_params
-            None, // tags
-            None, // client_order_id
-        );
+        let order = self
+            .order_factory()
+            .limit()
+            .instrument_id(instrument_id)
+            .order_side(order_side)
+            .quantity(quantity)
+            .price(price)
+            .time_in_force(time_in_force)
+            .maybe_expire_time(expire_time)
+            .post_only(post_only)
+            .quote_quantity(quote_quantity)
+            .maybe_display_qty(display_qty)
+            .maybe_emulation_trigger(emulation_trigger)
+            .call();
 
         if order_side == OrderSide::Buy {
             self.buy_order = Some(order.clone());
@@ -1779,118 +1772,90 @@ impl ExecTester {
         let trailing_offset_type = self.config.trailing_offset_type;
 
         let mut factory = self.order_factory();
-
         let mut order: OrderAny = match stop_order_type {
-            OrderType::StopMarket => factory.stop_market(
-                instrument_id,
-                order_side,
-                quantity,
-                trigger_price,
-                Some(trigger_type),
-                Some(time_in_force),
-                expire_time,
-                None, // reduce_only
-                Some(quote_quantity),
-                None, // display_qty
-                emulation_trigger,
-                None, // trigger_instrument_id
-                None, // exec_algorithm_id
-                None, // exec_algorithm_params
-                None, // tags
-                None, // client_order_id
-            ),
+            OrderType::StopMarket => factory
+                .stop_market()
+                .instrument_id(instrument_id)
+                .order_side(order_side)
+                .quantity(quantity)
+                .trigger_price(trigger_price)
+                .trigger_type(trigger_type)
+                .time_in_force(time_in_force)
+                .maybe_expire_time(expire_time)
+                .quote_quantity(quote_quantity)
+                .maybe_emulation_trigger(emulation_trigger)
+                .call(),
             OrderType::StopLimit => {
                 let Some(limit_price) = limit_price else {
                     anyhow::bail!("STOP_LIMIT order requires limit_price");
                 };
-                factory.stop_limit(
-                    instrument_id,
-                    order_side,
-                    quantity,
-                    limit_price,
-                    trigger_price,
-                    Some(trigger_type),
-                    Some(time_in_force),
-                    expire_time,
-                    None, // post_only
-                    None, // reduce_only
-                    Some(quote_quantity),
-                    display_qty,
-                    emulation_trigger,
-                    None, // trigger_instrument_id
-                    None, // exec_algorithm_id
-                    None, // exec_algorithm_params
-                    None, // tags
-                    None, // client_order_id
-                )
+
+                factory
+                    .stop_limit()
+                    .instrument_id(instrument_id)
+                    .order_side(order_side)
+                    .quantity(quantity)
+                    .price(limit_price)
+                    .trigger_price(trigger_price)
+                    .trigger_type(trigger_type)
+                    .time_in_force(time_in_force)
+                    .maybe_expire_time(expire_time)
+                    .quote_quantity(quote_quantity)
+                    .maybe_display_qty(display_qty)
+                    .maybe_emulation_trigger(emulation_trigger)
+                    .call()
             }
-            OrderType::MarketIfTouched => factory.market_if_touched(
-                instrument_id,
-                order_side,
-                quantity,
-                trigger_price,
-                Some(trigger_type),
-                Some(time_in_force),
-                expire_time,
-                None, // reduce_only
-                Some(quote_quantity),
-                emulation_trigger,
-                None, // trigger_instrument_id
-                None, // exec_algorithm_id
-                None, // exec_algorithm_params
-                None, // tags
-                None, // client_order_id
-            ),
+            OrderType::MarketIfTouched => factory
+                .market_if_touched()
+                .instrument_id(instrument_id)
+                .order_side(order_side)
+                .quantity(quantity)
+                .trigger_price(trigger_price)
+                .trigger_type(trigger_type)
+                .time_in_force(time_in_force)
+                .maybe_expire_time(expire_time)
+                .quote_quantity(quote_quantity)
+                .maybe_emulation_trigger(emulation_trigger)
+                .call(),
             OrderType::LimitIfTouched => {
                 let Some(limit_price) = limit_price else {
                     anyhow::bail!("LIMIT_IF_TOUCHED order requires limit_price");
                 };
-                factory.limit_if_touched(
-                    instrument_id,
-                    order_side,
-                    quantity,
-                    limit_price,
-                    trigger_price,
-                    Some(trigger_type),
-                    Some(time_in_force),
-                    expire_time,
-                    None, // post_only
-                    None, // reduce_only
-                    Some(quote_quantity),
-                    display_qty,
-                    emulation_trigger,
-                    None, // trigger_instrument_id
-                    None, // exec_algorithm_id
-                    None, // exec_algorithm_params
-                    None, // tags
-                    None, // client_order_id
-                )
+
+                factory
+                    .limit_if_touched()
+                    .instrument_id(instrument_id)
+                    .order_side(order_side)
+                    .quantity(quantity)
+                    .price(limit_price)
+                    .trigger_price(trigger_price)
+                    .trigger_type(trigger_type)
+                    .time_in_force(time_in_force)
+                    .maybe_expire_time(expire_time)
+                    .quote_quantity(quote_quantity)
+                    .maybe_display_qty(display_qty)
+                    .maybe_emulation_trigger(emulation_trigger)
+                    .call()
             }
             OrderType::TrailingStopMarket => {
                 let Some(trailing_offset) = trailing_offset else {
                     anyhow::bail!("TRAILING_STOP_MARKET order requires trailing_offset config");
                 };
-                factory.trailing_stop_market(
-                    instrument_id,
-                    order_side,
-                    quantity,
-                    trailing_offset,
-                    Some(trailing_offset_type),
-                    None,
-                    Some(trigger_price),
-                    Some(trigger_type),
-                    Some(time_in_force),
-                    expire_time,
-                    None, // reduce_only
-                    Some(quote_quantity),
-                    None, // display_qty
-                    emulation_trigger,
-                    None, // trigger_instrument_id
-                    None, // exec_algorithm_id
-                    None, // exec_algorithm_params
-                    None, // tags
-                    None, // client_order_id
-                )
+
+                factory
+                    .trailing_stop_market()
+                    .instrument_id(instrument_id)
+                    .order_side(order_side)
+                    .quantity(quantity)
+                    .trailing_offset(trailing_offset)
+                    .trailing_offset_type(trailing_offset_type)
+                    .trigger_price(trigger_price)
+                    .trigger_type(trigger_type)
+                    .time_in_force(time_in_force)
+                    .maybe_expire_time(expire_time)
+                    .quote_quantity(quote_quantity)
+                    .maybe_emulation_trigger(emulation_trigger)
+                    .call()
             }
             _ => {
                 anyhow::bail!("Unknown stop order type: {stop_order_type:?}");
@@ -2045,11 +2010,11 @@ impl ExecTester {
         self.arm_limit_order_maintenance(order_side, entry_order.client_order_id());
 
         let client_id = self.config.client_id;
-        if let Some(params) = &self.config.order_params {
-            self.submit_order_list(orders, None, client_id, Some(params.clone()))
-        } else {
-            self.submit_order_list(orders, None, client_id, None)
-        }
+        let params = self.config.order_params.clone();
+        self.submit_order_list_with(orders)
+            .maybe_client_id(client_id)
+            .maybe_params(params)
+            .call()
     }
 
     fn close_positions_on_stop(
@@ -2108,20 +2073,21 @@ impl ExecTester {
             let Some(closing_side) = OrderCore::closing_side(position.side) else {
                 continue;
             };
-            let order = self.order_factory().market(
-                position.instrument_id,
-                closing_side,
-                close_quantity,
-                time_in_force,
-                reduce_only,
-                None,
-                None,
-                None,
-                None,
-                None,
-            );
 
-            self.submit_order(order, Some(position_id), client_id, None)?;
+            let order = self
+                .order_factory()
+                .market()
+                .instrument_id(position.instrument_id)
+                .order_side(closing_side)
+                .quantity(close_quantity)
+                .maybe_time_in_force(time_in_force)
+                .maybe_reduce_only(reduce_only)
+                .call();
+
+            self.submit_order_with(order)
+                .position_id(position_id)
+                .maybe_client_id(client_id)
+                .call()?;
         }
 
         Ok(())
@@ -2165,18 +2131,16 @@ impl ExecTester {
         let time_in_force = self.config.open_position_time_in_force;
         let quote_quantity = self.config.use_quote_quantity;
 
-        let order = self.order_factory().market(
-            instrument_id,
-            order_side,
-            quantity,
-            Some(time_in_force),
-            reduce_only,
-            Some(quote_quantity),
-            None, // exec_algorithm_id
-            None, // exec_algorithm_params
-            None, // tags
-            None, // client_order_id
-        );
+        let order = self
+            .order_factory()
+            .market()
+            .instrument_id(instrument_id)
+            .order_side(order_side)
+            .quantity(quantity)
+            .time_in_force(time_in_force)
+            .maybe_reduce_only(reduce_only)
+            .quote_quantity(quote_quantity)
+            .call();
 
         self.submit_order_apply_params(order)
     }

@@ -23,6 +23,7 @@ use std::{
 };
 
 use anyhow::Context;
+use nautilus_common::live::dst::{task, time};
 use nautilus_core::{
     UUID4, UnixNanos,
     time::{AtomicTime, get_atomic_clock_realtime},
@@ -284,8 +285,9 @@ impl NonceRefreshRetry {
 
             loop {
                 tokio::select! {
+                    biased;
                     () = self.cancellation_token.cancelled() => return,
-                    () = tokio::time::sleep(retry_delay) => {}
+                    () = time::sleep(retry_delay) => {}
                 }
 
                 if self.ws_client.connection_epoch() != connection_epoch
@@ -295,6 +297,7 @@ impl NonceRefreshRetry {
                 }
 
                 let _refresh_guard = tokio::select! {
+                    biased;
                     () = self.cancellation_token.cancelled() => return,
                     guard = self.submission_gate.write() => guard,
                 };
@@ -306,6 +309,7 @@ impl NonceRefreshRetry {
                 }
 
                 let result = tokio::select! {
+                    biased;
                     () = self.cancellation_token.cancelled() => return,
                     result = refresh_nonce_baseline(
                         &self.dispatch, &self.http_client, &credential, connection_epoch,
@@ -414,7 +418,7 @@ impl TxSendSequencer {
             }
 
             if changed.changed().await.is_err() {
-                tokio::task::yield_now().await;
+                task::yield_now().await;
             }
         }
     }
@@ -627,7 +631,7 @@ impl FanoutDispatchContext {
             .context("scheduled cancellation deadline overflows milliseconds")?;
         let cancellation = self.pending_tasks.cancellation_token().child_token();
         let _guard = cancellation.clone().drop_guard();
-        tokio::time::timeout(
+        time::timeout(
             SCHEDULED_CANCEL_REQUEST_TIMEOUT,
             self.send_cancel_all(
                 LighterCancelAllTimeInForce::Scheduled,
@@ -787,11 +791,11 @@ impl FanoutDispatchContext {
                     }
                 }
 
-                tokio::time::sleep(ACKED_ORDER_LOOKUP_DELAY).await;
+                time::sleep(ACKED_ORDER_LOOKUP_DELAY).await;
             }
         };
 
-        tokio::time::timeout(
+        time::timeout(
             if require_execution {
                 SCHEDULED_CANCEL_REQUEST_TIMEOUT
             } else {
@@ -879,7 +883,7 @@ impl FanoutDispatchContext {
                     }
                     Err(e) if should_retry_batch_signing(&e) => {
                         self.send_batch(std::mem::take(&mut batch)).await;
-                        tokio::time::sleep(retry_delay).await;
+                        time::sleep(retry_delay).await;
                         retry_delay = (retry_delay * 2).min(NONCE_REFRESH_RETRY_MAX_DELAY);
                         continue;
                     }
@@ -1195,28 +1199,16 @@ impl FanoutDispatchContext {
             plan.own_delay_ms
         };
 
-        let client_order_index = match self.dispatch.register_create_identity(&plan.order) {
-            Ok(index) => index,
-            Err(e) => {
-                if plan.is_binary_option {
-                    self.dispatch.bo_collateral.release_local_order(&cloid);
-                }
-
-                return Err(e);
+        let release_collateral = |_: &anyhow::Error| {
+            if plan.is_binary_option {
+                self.dispatch.bo_collateral.release_local_order(&cloid);
             }
         };
 
         let ReservedTxContext {
             context,
             send_reservation,
-        } = match self.build_tx_context() {
-            Ok(context) => context,
-            Err(e) => {
-                self.dispatch.forget_cloid(client_order_index);
-                self.dispatch.forget_order_identity(&cloid);
-                return Err(e);
-            }
-        };
+        } = self.build_tx_context().inspect_err(release_collateral)?;
 
         let nonce = context.nonce;
         let api_key_index = context.api_key_index;
@@ -1224,8 +1216,14 @@ impl FanoutDispatchContext {
             self.dispatch.clone(),
             &self.credential,
             Some(send_reservation.allocation),
-        )
-        .with_order_identity(cloid, client_order_index);
+        );
+
+        // Publish the identity after reserving the nonce so a cancel that reads it takes a higher one
+        let client_order_index = self
+            .dispatch
+            .register_create_identity(&plan.order)
+            .inspect_err(release_collateral)?;
+        let rollback_guard = rollback_guard.with_order_identity(cloid, client_order_index);
 
         let tx = CreateOrderTxInfo {
             context,
@@ -1634,7 +1632,7 @@ impl FanoutDispatchContext {
         // Release every signed reservation before waiting so nonce refresh can proceed.
         // Re-read pending delays on each poll so predecessor ACK extensions widen the wait.
         let mut max_batch_delay_ms = initial_max_delay_ms.min(MAX_TAKER_DELAY_MS);
-        let started_at = tokio::time::Instant::now();
+        let started_at = time::Instant::now();
 
         loop {
             let live_max_delay_ms = {
@@ -1668,7 +1666,7 @@ impl FanoutDispatchContext {
             }
 
             let remaining = ack_timeout.saturating_sub(elapsed);
-            tokio::time::sleep(remaining.min(Duration::from_millis(10))).await;
+            time::sleep(remaining.min(Duration::from_millis(10))).await;
         }
     }
 
@@ -2425,7 +2423,7 @@ mod tests {
     };
     use nautilus_common::{
         clients::ExecutionClient,
-        messages::execution::{ModifyOrder, QueryOrder, SubmitOrder},
+        messages::execution::{CancelOrder, ModifyOrder, QueryOrder, SubmitOrder},
         testing::wait_until_async,
     };
     use nautilus_core::{DurationNanos, UUID4, UnixNanos, time::AtomicTime};
@@ -2812,6 +2810,102 @@ mod tests {
             context
                 .tx_send_sequencer
                 .ready_to_send(higher.send_reservation.key, higher.context.nonce)
+        );
+    }
+
+    #[tokio::test]
+    async fn plain_list_create_reserves_nonce_before_publishing_cancel_identity() {
+        let (client, cache, _rx) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        let mut factory = test_order_factory();
+        let order = test_limit_order(&mut factory, instrument_id, "O-EARLY-LIST-CANCEL");
+        let cloid = order.client_order_id();
+        let client_index = client.dispatch.derive_client_order_index(&cloid);
+        let context = client
+            .fanout_dispatch_context(client.credential.as_ref().unwrap())
+            .unwrap();
+        let plan = client.prepare_create_order_plan(&order, None).unwrap();
+        cache_order(&cache, order);
+
+        // Let registration claim the client index but hold back the identity that cancels read
+        let identity_entry = client.dispatch.order_identities.entry(cloid);
+        let create_context = context.clone();
+
+        let signing = tokio::task::spawn_blocking(move || {
+            create_context.sign_batch_plan(&BatchOrderPlan::Create(Box::new(plan)))
+        });
+
+        wait_until_async(
+            || async {
+                client.dispatch.cloid_map.contains_key(&client_index)
+                    && client
+                        .dispatch
+                        .nonce_manager
+                        .last_issued(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+                        == Some(TEST_NEXT_NONCE)
+            },
+            Duration::from_secs(10),
+        )
+        .await;
+
+        drop(identity_entry);
+
+        let create = signing.await.unwrap().unwrap();
+
+        let command = CancelOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            instrument_id,
+            cloid,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        let cancel_plan = client.prepare_cancel_order_plan(&command).unwrap();
+        let cancel = context.sign_cancel_order(&cancel_plan).unwrap();
+
+        assert_eq!(create.pending.nonce, TEST_NEXT_NONCE);
+        assert_eq!(cancel_plan.venue_index, client_index);
+        assert_eq!(cancel.nonce, TEST_NEXT_NONCE + 1);
+    }
+
+    #[rstest]
+    fn create_nonce_refusal_preserves_existing_registration() {
+        let (client, cache, _rx) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        let mut factory = test_order_factory();
+        let order = test_limit_order(&mut factory, instrument_id, "O-EXISTING-CREATE");
+        let cloid = order.client_order_id();
+        let context = client
+            .fanout_dispatch_context(client.credential.as_ref().unwrap())
+            .unwrap();
+        let plan = client.prepare_create_order_plan(&order, None).unwrap();
+        let index = client.dispatch.register_create_identity(&order).unwrap();
+        client
+            .dispatch
+            .mark_order_submission(&cloid, TEST_NEXT_NONCE);
+
+        let nonce_refresh = client.nonce_submission_gate.try_write().unwrap();
+        let error = context.sign_create_order(&plan).err().unwrap();
+        drop(nonce_refresh);
+
+        assert_eq!(error.to_string(), "Lighter nonce refresh is in progress");
+        assert_eq!(
+            client
+                .dispatch
+                .cloid_map
+                .get(&index)
+                .map(|entry| *entry.value()),
+            Some(cloid),
+        );
+        assert!(
+            client
+                .dispatch
+                .create_submission_is_pending(&cloid, index, TEST_NEXT_NONCE)
         );
     }
 

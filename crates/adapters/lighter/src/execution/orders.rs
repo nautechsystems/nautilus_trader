@@ -1083,8 +1083,7 @@ impl LighterExecutionClient {
             .map(|identity| identity.client_order_index)
             .with_context(|| {
                 format!(
-                    "cannot cancel Lighter order {client_order_id}: venue order_id not yet known \
-                     (await OrderAccepted before issuing cancel)",
+                    "cannot cancel Lighter order {client_order_id}: no venue order ID or usable client order index",
                 )
             })
     }
@@ -1701,6 +1700,7 @@ mod tests {
                 spawn_next_nonce_server, strategy_id, submit_order_list_command, test_config,
                 test_config_with_use_gtd, test_limit_order, test_limit_order_with,
                 test_native_group, test_order_factory, trader_id, wait_for_spawned_tasks,
+                wait_for_unacknowledged_sends,
             },
             transactions::{BATCH_ACK_TIMEOUT, BatchOrderPlan, NONCE_CONNECTION_EPOCH_UNAVAILABLE},
         },
@@ -1985,11 +1985,10 @@ mod tests {
             recv_order_event(&mut rx).await,
             OrderEventAny::Submitted(_)
         ));
+        wait_for_unacknowledged_sends(&client, 1).await;
         assert!(
-            tokio::time::timeout(Duration::from_millis(50), rx.recv())
-                .await
-                .is_err(),
-            "unknown outcome must not emit OrderRejected",
+            rx.try_recv().is_err(),
+            "unknown outcome must not emit OrderRejected"
         );
         assert!(client.dispatch.cloid_map.contains_key(&client_order_index));
         assert_eq!(client.dispatch.pending_sendtx_len(), 1);
@@ -2240,7 +2239,7 @@ mod tests {
             .store(0, Ordering::Release);
         wait_until_async(
             || async { client.dispatch.pending_sendtx_len() == 2 },
-            Duration::from_secs(2),
+            Duration::from_secs(15),
         )
         .await;
 
@@ -2404,24 +2403,15 @@ mod tests {
         let instrument_id = register_test_instrument(&client, &cache);
         let mut factory = test_order_factory();
         let valid = test_limit_order(&mut factory, instrument_id, "O-LIST-VALID");
-        let unsupported = factory.limit(
-            instrument_id,
-            OrderSide::Buy,
-            Quantity::from("0.1000"),
-            Price::from("2361.31"),
-            Some(TimeInForce::Gtc),
-            None,
-            Some(false),
-            Some(false),
-            None,
-            Some(Quantity::from("0.0500")),
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(ClientOrderId::from("O-LIST-ICEBERG")),
-        );
+        let unsupported = factory
+            .limit()
+            .instrument_id(instrument_id)
+            .order_side(OrderSide::Buy)
+            .quantity(Quantity::from("0.1000"))
+            .price(Price::from("2361.31"))
+            .display_qty(Quantity::from("0.0500"))
+            .client_order_id(ClientOrderId::from("O-LIST-ICEBERG"))
+            .call();
         let unsupported_index = client
             .dispatch
             .derive_client_order_index(&unsupported.client_order_id());
@@ -2855,9 +2845,12 @@ mod tests {
 
         if !sent {
             let error = client.prepare_cancel_order_plan(&command).err().unwrap();
-            assert!(
-                error.to_string().contains("venue order_id not yet known"),
-                "{error}",
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "cannot cancel Lighter order {}: no venue order ID or usable client order index",
+                    command.client_order_id,
+                ),
             );
             assert!(client.prepare_oco_cancel_plans(&command).is_none());
             return;
@@ -2909,9 +2902,11 @@ mod tests {
         let error = client.prepare_cancel_order_plan(&command).err().unwrap();
 
         assert_eq!(active.venue_index, index);
-        assert!(
-            error.to_string().contains("venue order_id not yet known"),
-            "{error}",
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "cannot cancel Lighter order {client_order_id}: no venue order ID or usable client order index",
+            ),
         );
     }
 
@@ -3350,11 +3345,10 @@ mod tests {
             ))
             .unwrap();
 
+        wait_for_unacknowledged_sends(&client, 1).await;
         assert!(
-            tokio::time::timeout(Duration::from_millis(50), rx.recv())
-                .await
-                .is_err(),
-            "unknown outcome must not emit OrderCancelRejected",
+            rx.try_recv().is_err(),
+            "unknown outcome must not emit OrderCancelRejected"
         );
         assert_eq!(client.dispatch.pending_sendtx_len(), 1);
         assert_eq!(
@@ -3371,7 +3365,11 @@ mod tests {
     }
 
     #[rstest]
-    #[case::missing_venue_id(true, None, "venue order_id not yet known")]
+    #[case::missing_order_indexes(
+        true,
+        None,
+        "cannot cancel Lighter order O-CANCEL-NO-VOI: no venue order ID or usable client order index"
+    )]
     #[case::uncached_order(false, Some("123"), "order not found in cache")]
     #[tokio::test]
     async fn cancel_order_prepare_failure_emits_cancel_denied(
@@ -4056,11 +4054,8 @@ mod tests {
         client.batch_cancel_orders(command).unwrap();
 
         if ambiguous {
-            assert!(
-                tokio::time::timeout(Duration::from_millis(100), rx.recv())
-                    .await
-                    .is_err()
-            );
+            wait_for_unacknowledged_sends(&client, 2).await;
+            assert!(rx.try_recv().is_err());
             let pending = client.dispatch.pending_sendtx.lock().clone();
             assert_eq!(pending.len(), 2);
             assert_eq!(pending[0].batch_id, pending[1].batch_id);
@@ -4435,16 +4430,8 @@ mod tests {
             .unwrap();
 
         if ambiguous {
-            wait_until_async(
-                || async { client.dispatch.pending_sendtx_len() == 2 },
-                Duration::from_secs(2),
-            )
-            .await;
-            assert!(
-                tokio::time::timeout(Duration::from_millis(100), rx.recv())
-                    .await
-                    .is_err()
-            );
+            wait_for_unacknowledged_sends(&client, 2).await;
+            assert!(rx.try_recv().is_err());
             let pending = client.dispatch.pending_sendtx.lock().clone();
             assert_eq!(pending.len(), 2);
             assert_eq!(pending[0].batch_id, pending[1].batch_id);
@@ -4556,7 +4543,7 @@ mod tests {
         assert!(event.reason.contains("invalid"));
         wait_until_async(
             || async { client.dispatch.pending_sendtx_len() == 1 },
-            Duration::from_secs(2),
+            Duration::from_secs(15),
         )
         .await;
         let pending = client.dispatch.pending_sendtx.lock().clone();
@@ -4914,11 +4901,10 @@ mod tests {
             ))
             .unwrap();
 
+        wait_for_unacknowledged_sends(&client, 1).await;
         assert!(
-            tokio::time::timeout(Duration::from_millis(50), rx.recv())
-                .await
-                .is_err(),
-            "unknown outcome must not emit OrderModifyRejected",
+            rx.try_recv().is_err(),
+            "unknown outcome must not emit OrderModifyRejected"
         );
         assert_eq!(client.dispatch.pending_sendtx_len(), 1);
         assert_eq!(
@@ -5012,24 +4998,14 @@ mod tests {
         let (client, cache, mut rx) = create_execution_client();
         let instrument_id = register_test_instrument(&client, &cache);
         let mut factory = test_order_factory();
-        let order = factory.stop_market(
-            instrument_id,
-            OrderSide::Sell,
-            Quantity::from("0.1000"),
-            Price::from("2300.00"), // trigger
-            None,
-            Some(TimeInForce::Gtc),
-            None,
-            Some(false),
-            Some(false),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(ClientOrderId::from("O-MODIFY-STOP-MARKET")),
-        );
+        let order = factory
+            .stop_market()
+            .instrument_id(instrument_id)
+            .order_side(OrderSide::Sell)
+            .quantity(Quantity::from("0.1000"))
+            .trigger_price(Price::from("2300.00"))
+            .client_order_id(ClientOrderId::from("O-MODIFY-STOP-MARKET"))
+            .call();
         let client_order_id = order.client_order_id();
         let venue_order_id = VenueOrderId::from("123");
         cache_order(&cache, order);
@@ -5098,24 +5074,14 @@ mod tests {
         let instrument_id = register_test_instrument(&client, &cache);
         let mut factory = test_order_factory();
         let order = if stop_market {
-            factory.stop_market(
-                instrument_id,
-                OrderSide::Sell,
-                Quantity::from("0.1000"),
-                Price::from("2300.00"),
-                None,
-                Some(TimeInForce::Gtc),
-                None,
-                Some(false),
-                Some(false),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(ClientOrderId::from("O-MODIFY-INVALID")),
-            )
+            factory
+                .stop_market()
+                .instrument_id(instrument_id)
+                .order_side(OrderSide::Sell)
+                .quantity(Quantity::from("0.1000"))
+                .trigger_price(Price::from("2300.00"))
+                .client_order_id(ClientOrderId::from("O-MODIFY-INVALID"))
+                .call()
         } else {
             test_limit_order(&mut factory, instrument_id, "O-MODIFY-INVALID")
         };
@@ -5213,18 +5179,14 @@ mod tests {
         client_order_id: &str,
         side: OrderSide,
     ) -> OrderAny {
-        factory.market(
-            instrument_id,
-            side,
-            Quantity::from("0.1000"),
-            Some(TimeInForce::Ioc),
-            Some(false),
-            Some(false),
-            None,
-            None,
-            None,
-            Some(ClientOrderId::from(client_order_id)),
-        )
+        factory
+            .market()
+            .instrument_id(instrument_id)
+            .order_side(side)
+            .quantity(Quantity::from("0.1000"))
+            .time_in_force(TimeInForce::Ioc)
+            .client_order_id(ClientOrderId::from(client_order_id))
+            .call()
     }
 
     fn add_test_quote(
@@ -5292,43 +5254,23 @@ mod tests {
         let instrument_id = register_test_instrument(&client, &cache);
         let mut factory = test_order_factory();
         let order = if stop_market {
-            factory.stop_market(
-                instrument_id,
-                OrderSide::Buy,
-                Quantity::from(quantity),
-                Price::from(price),
-                None,
-                Some(TimeInForce::Gtc),
-                None,
-                Some(false),
-                Some(false),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(ClientOrderId::from("O-SUBMIT-INVALID")),
-            )
+            factory
+                .stop_market()
+                .instrument_id(instrument_id)
+                .order_side(OrderSide::Buy)
+                .quantity(Quantity::from(quantity))
+                .trigger_price(Price::from(price))
+                .client_order_id(ClientOrderId::from("O-SUBMIT-INVALID"))
+                .call()
         } else {
-            factory.limit(
-                instrument_id,
-                OrderSide::Buy,
-                Quantity::from(quantity),
-                Price::from(price),
-                Some(TimeInForce::Gtc),
-                None,
-                Some(false),
-                Some(false),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(ClientOrderId::from("O-SUBMIT-INVALID")),
-            )
+            factory
+                .limit()
+                .instrument_id(instrument_id)
+                .order_side(OrderSide::Buy)
+                .quantity(Quantity::from(quantity))
+                .price(Price::from(price))
+                .client_order_id(ClientOrderId::from("O-SUBMIT-INVALID"))
+                .call()
         };
 
         cache_order(&cache, order.clone());

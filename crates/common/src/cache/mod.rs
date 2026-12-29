@@ -668,6 +668,11 @@ impl Cache {
     /// supplies its `ts_init`. These values and the member order can differ from the submitted
     /// list, for example when its members have different instruments.
     ///
+    /// For each loaded position with persisted archived cycles, the readable cycles replace any frames
+    /// held for it. They can include cycles superseded by a fill void, purge, or flush, because their
+    /// persisted entries remain. An unreadable cycle or a gap in the archive is logged as an error, and
+    /// leaves the position's historical realized PnL incomplete.
+    ///
     /// # Errors
     ///
     /// Returns an error if loading cache data fails or a loaded yield curve fails
@@ -710,7 +715,7 @@ impl Cache {
             self.clear_index();
             self.general = general;
         } else if self.database.is_some() {
-            self.replace_position_oms(general);
+            self.replace_position_entries(general);
         }
 
         #[cfg(feature = "defi")]
@@ -922,6 +927,8 @@ impl Cache {
 
     /// Clears and reloads positions and their OMS metadata from the database.
     ///
+    /// Restores archived position cycles as [`Self::cache_all`] does.
+    ///
     /// # Errors
     ///
     /// Returns an error if loading positions or their OMS metadata fails.
@@ -929,7 +936,7 @@ impl Cache {
         let positions = match &self.database {
             Some(db) => {
                 let (general, cache_map) = db.load_for_recovery(true).await?;
-                self.replace_position_oms(general);
+                self.replace_position_entries(general);
                 cache_map.positions
             }
             None => AHashMap::new(),
@@ -948,16 +955,20 @@ impl Cache {
             .map(|(id, position)| (id, SharedCell::new(position)))
             .collect();
         self.index_position_oms();
+        self.restore_position_snapshots();
     }
 
-    fn replace_position_oms(&mut self, persisted: AHashMap<String, Bytes>) {
-        self.general
-            .retain(|key, _| !key.starts_with(POSITION_OMS_KEY_PREFIX));
+    fn replace_position_entries(&mut self, persisted: AHashMap<String, Bytes>) {
+        let is_position_entry = |key: &str| {
+            key.starts_with(POSITION_OMS_KEY_PREFIX)
+                || key.starts_with(CacheSnapshotRef::POSITION_PREFIX)
+        };
 
+        self.general.retain(|key, _| !is_position_entry(key));
         self.general.extend(
             persisted
                 .into_iter()
-                .filter(|(key, _)| key.starts_with(POSITION_OMS_KEY_PREFIX)),
+                .filter(|(key, _)| is_position_entry(key)),
         );
     }
 
@@ -4148,6 +4159,7 @@ impl Cache {
             self.index.position_pnl_bounds.clear();
         }
 
+        self.remove_corrected_position_snapshot(&position_cell.borrow(), position);
         *position_cell.borrow_mut() = position.clone();
         self.refresh_position_indexes(position);
 

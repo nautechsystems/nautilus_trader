@@ -35,13 +35,10 @@
 //! Schnorr packs the auth message into limbs as raw little-endian bytes.
 //! The transaction hash encodes each field as an `Fp`-domain integer.
 
-use std::{
-    fmt::Write,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{fmt::Write, time::UNIX_EPOCH};
 
 use anyhow::Context;
-use nautilus_core::string::secret::SecretString;
+use nautilus_core::{string::secret::SecretString, time::wall_clock_now};
 use rand::{TryRng, rngs::SysRng};
 use thiserror::Error;
 
@@ -103,7 +100,9 @@ pub enum AuthTokenError {
 pub const DEFAULT_AUTH_TOKEN_TTL_SECS: i64 = 7 * 60 * 60;
 
 /// Mint an auth token from a [`crate::common::credential::Credential`] using
-/// the default 7-hour TTL and a fresh CSPRNG nonce.
+/// the default 7-hour TTL. With `simulation` and `cfg(madsim)`, Schnorr signing requires
+/// the synthetic credential and draws seeded nonces from a running Madsim runtime.
+/// Other builds draw Schnorr nonces from the operating system.
 ///
 /// The token format matches the Go reference's `ConstructAuthToken`. The
 /// returned string is the value the WebSocket subscribe handshake sends in
@@ -114,7 +113,7 @@ pub const DEFAULT_AUTH_TOKEN_TTL_SECS: i64 = 7 * 60 * 60;
 /// Returns an error if the system clock predates the Unix epoch, the deadline is invalid
 /// or overflows, or Schnorr nonce generation or signing fails.
 pub fn build_auth_token_for(credential: &Credential) -> anyhow::Result<SecretString> {
-    let now = SystemTime::now()
+    let now = wall_clock_now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| anyhow::anyhow!("system clock is before UNIX epoch"))?
         .as_secs();
@@ -143,7 +142,8 @@ fn build_auth_token_for_at(
         let signature = key.sign(message.as_bytes());
         Ok(format_token(&message, &signature))
     } else {
-        let signature = sign_message(&message, &credential.private_key()?, fresh_k()?)?;
+        let key = credential.private_key()?;
+        let signature = sign_message(&message, &key, signing_nonce(&key)?)?;
         Ok(format_token(&message, &signature))
     }
 }
@@ -159,12 +159,39 @@ fn build_auth_token_for_at(
 ///
 /// Returns an error if the operating system's random number source fails.
 pub fn fresh_k() -> anyhow::Result<Scalar> {
-    let mut bytes = [0_u8; SCALAR_BYTES];
-
-    loop {
+    draw_nonce(|bytes| {
         SysRng
-            .try_fill_bytes(&mut bytes)
-            .context("failed to draw Lighter signing nonce")?;
+            .try_fill_bytes(bytes)
+            .context("failed to draw Lighter signing nonce")
+    })
+}
+
+#[cfg(not(all(feature = "simulation", madsim)))]
+pub(crate) fn signing_nonce(_key: &PrivateKey) -> anyhow::Result<Scalar> {
+    fresh_k()
+}
+
+#[cfg(all(feature = "simulation", madsim))]
+pub(crate) fn signing_nonce(key: &PrivateKey) -> anyhow::Result<Scalar> {
+    use madsim::rand::RngCore;
+
+    use crate::common::credential::SIMULATION_KEY_BYTE;
+
+    anyhow::ensure!(
+        key.to_le_bytes() == [SIMULATION_KEY_BYTE; SCALAR_BYTES]
+            && madsim::runtime::Handle::try_current().is_ok(),
+        "Lighter simulation signing requires the synthetic key and a running simulator"
+    );
+    draw_nonce(|bytes| {
+        madsim::rand::thread_rng().fill_bytes(bytes);
+        Ok(())
+    })
+}
+
+fn draw_nonce(mut fill: impl FnMut(&mut [u8]) -> anyhow::Result<()>) -> anyhow::Result<Scalar> {
+    let mut bytes = [0_u8; SCALAR_BYTES];
+    loop {
+        fill(&mut bytes)?;
         let k = Scalar::from_le_bytes_reduce(bytes);
         if !k.is_zero() && k.to_le_bytes() == bytes {
             return Ok(k);
@@ -191,7 +218,7 @@ pub fn build_auth_token(
     sk: &PrivateKey,
     k: Scalar,
 ) -> Result<SecretString, AuthTokenError> {
-    let now = SystemTime::now()
+    let now = wall_clock_now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| AuthTokenError::ClockBeforeEpoch)?
         .as_secs();
@@ -415,7 +442,7 @@ mod tests {
         // wall-clock now and verify the token's structural shape. The signing
         // pipeline is exercised by the *_at variant; this test just gates the
         // SystemTime plumbing and Result threading.
-        let now = SystemTime::now()
+        let now = wall_clock_now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
@@ -494,7 +521,7 @@ mod tests {
     #[case::order(ORDER)]
     fn auth_token_builders_reject_invalid_signing_nonce(#[case] k: Scalar) {
         let sk = fixed_sk();
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let now = wall_clock_now().duration_since(UNIX_EPOCH).unwrap();
         let now = i64::try_from(now.as_secs()).unwrap();
         let deadline = now + 600;
         let expected = AuthTokenError::InvalidSigningNonce(InvalidSigningNonce);
@@ -784,5 +811,27 @@ mod tests {
         assert_eq!(parts.len(), 3);
         assert_eq!(parts[1], "12345");
         assert_eq!(parts[2], "5");
+    }
+
+    #[cfg(all(feature = "simulation", madsim))]
+    mod dst {
+        use super::*;
+
+        #[rstest]
+        fn signing_nonce_requires_a_running_simulator() {
+            let key = PrivateKey::from_le_bytes_reduce([1; SCALAR_BYTES]);
+            assert_eq!(
+                signing_nonce(&key).unwrap_err().to_string(),
+                "Lighter simulation signing requires the synthetic key and a running simulator"
+            );
+        }
+
+        #[madsim::test]
+        async fn signing_nonce_requires_the_synthetic_key() {
+            assert_eq!(
+                signing_nonce(&fixed_sk()).unwrap_err().to_string(),
+                "Lighter simulation signing requires the synthetic key and a running simulator"
+            );
+        }
     }
 }

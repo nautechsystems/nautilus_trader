@@ -340,6 +340,17 @@ rules: a protective stop must set `reduce_only=true` and satisfy the conditions 
 `REDUCING`. `HALTED` denies released orders, including protective stops. Modifications of held
 emulated orders stay local to the emulator and bypass these risk-engine restrictions.
 
+Configure and control trading state as follows:
+
+- **Initial state**: Set `initial_trading_state` on `RiskEngineConfig` or `LiveRiskEngineConfig`
+  (defaults to `ACTIVE`). Resetting the risk engine restores this configured state.
+- **Bypass validation**: Setting `bypass=true` with a non-`ACTIVE` `initial_trading_state` fails
+  configuration validation.
+- **Live runtime control**: Request a trading state change through
+  `LiveNodeHandle.set_trading_state(state)` and read the last applied state from
+  `LiveNodeHandle.trading_state`. See [Access and shutdown](../live.md#access-and-shutdown) for
+  when requests take effect.
+
 :::warning[Bypassing trading-state checks]
 When `RiskEngineConfig.bypass` is enabled, trading state is not enforced. Execution clients still follow
 the [reduce-only send-or-reject contract](../adapters.md#reduce-only-execution-contract).

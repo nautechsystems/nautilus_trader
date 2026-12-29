@@ -29,13 +29,16 @@ use std::{
         Arc, LazyLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
 };
 
 use ahash::{AHashMap, AHashSet, RandomState};
 use anyhow::Context;
 use dashmap::{DashMap, DashSet, mapref::entry::Entry, try_result::TryResult};
-use nautilus_common::{cache::fifo::FifoCacheMap, messages::execution::ModifyOrder};
+use nautilus_common::{
+    cache::fifo::FifoCacheMap,
+    live::dst::time::{self, Duration, Instant},
+    messages::execution::ModifyOrder,
+};
 use nautilus_core::{
     AtomicTime, UUID4, UnixNanos,
     datetime::{MILLISECONDS_IN_SECOND, NANOSECONDS_IN_MILLISECOND, SECONDS_IN_DAY},
@@ -1030,7 +1033,7 @@ pub(crate) enum ObservedChildFill {
 pub(crate) struct PendingTerminal {
     pub(crate) order: LighterOrder,
     pub(crate) event: Option<ParsedOrderEvent>,
-    pub(crate) retry_at: tokio::time::Instant,
+    pub(crate) retry_at: Instant,
     pub(crate) attempts: usize,
 }
 
@@ -1457,7 +1460,7 @@ impl AccountStreamsReady {
             let until_warn = next_warn.saturating_duration_since(now);
             let wait = until_timeout.min(until_warn);
 
-            let _ = tokio::time::timeout(wait, waiter).await;
+            let _ = time::timeout(wait, waiter).await;
 
             if !self.all_ready() && Instant::now() >= next_warn {
                 log::warn!(
@@ -2293,7 +2296,8 @@ impl WsDispatchState {
         immediate: bool,
         stopping: bool,
     ) -> Vec<(ClientOrderId, PendingSendTx)> {
-        self.pending_order_actions
+        let mut recoveries: Vec<_> = self
+            .pending_order_actions
             .iter()
             .filter_map(|state| {
                 let modify = state.modify.as_ref().filter(|modify| {
@@ -2303,7 +2307,10 @@ impl WsDispatchState {
 
                 Some((*state.key(), modify.transaction.clone()?))
             })
-            .collect()
+            .collect();
+
+        recoveries.sort_unstable_by_key(|(cloid, _)| *cloid);
+        recoveries
     }
 
     pub(crate) fn clear_terminal_modify_recovery_request(
@@ -3903,12 +3910,13 @@ fn replace_position_reports(
 ) -> Vec<InstrumentId> {
     let new_ids: AHashSet<InstrumentId> = snapshot.iter().map(|r| r.instrument_id).collect();
     let retained_ids: AHashSet<InstrumentId> = retained.iter().copied().collect();
-    let removed: Vec<InstrumentId> = current
+    let mut removed: Vec<InstrumentId> = current
         .keys()
         .filter(|id| !new_ids.contains(id) && !retained_ids.contains(id))
         .copied()
         .collect();
 
+    removed.sort_unstable();
     current.retain(|id, _| retained_ids.contains(id));
     for report in snapshot {
         current.insert(report.instrument_id, report.clone());
@@ -6434,13 +6442,11 @@ mod tests {
         state.replace_position_snapshot(&prior_reports, &[], &[]);
 
         let next_reports: Vec<PositionStatusReport> = next.iter().map(|i| position_at(i)).collect();
-        let mut removed = state.replace_position_snapshot(&next_reports, &[], &[]);
-        removed.sort();
-        let mut expected: Vec<InstrumentId> = expected_removed
+        let removed = state.replace_position_snapshot(&next_reports, &[], &[]);
+        let expected: Vec<InstrumentId> = expected_removed
             .iter()
             .map(|i| InstrumentId::from(*i))
             .collect();
-        expected.sort();
 
         assert_eq!(removed, expected);
     }
@@ -7858,5 +7864,26 @@ mod tests {
             Some(PendingOrderAction::Modify)
         );
         assert_eq!(state.pending_modify_nonce(&id), Some((1, 40)));
+    }
+
+    #[cfg(all(feature = "simulation", madsim))]
+    mod dst {
+        use super::*;
+
+        #[madsim::test]
+        async fn account_stream_deadline_uses_virtual_time() {
+            let ready = AccountStreamsReady::new();
+            ready.mark_orders();
+            ready.mark_positions();
+            ready.mark_assets();
+            ready.mark_user_stats();
+            let result = ready.await_all(Duration::from_secs(12)).await;
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                r#"Timeout after 12.0s awaiting Lighter account streams: pending=["trades"]"#
+            );
+            ready.mark_trades();
+            ready.await_all(Duration::ZERO).await.unwrap();
+        }
     }
 }

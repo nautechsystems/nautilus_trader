@@ -57,7 +57,7 @@ use crate::{
             BybitOrderSide, BybitOrderStatus, BybitPositionSide, BybitProductType, BybitTimeInForce,
         },
         parse::{
-            bybit_rejection_due_post_only, get_currency, is_portfolio_margin,
+            bybit_rejection_due_post_only, get_currency, is_portfolio_margin, is_price_unset,
             make_hedge_venue_position_id, parse_book_level_with_precision, parse_bybit_order_type,
             parse_exact_option_price, parse_instrument_price, parse_millis_timestamp,
             parse_order_report_quantity, parse_portfolio_margin, parse_price_with_precision,
@@ -880,19 +880,19 @@ pub fn parse_ws_order_status_report(
         report = report.with_client_order_id(ClientOrderId::new(order.order_link_id));
     }
 
-    if !order.price.is_empty() && order.price != "0" {
+    if !is_price_unset(&order.price) {
         let price = parse_instrument_price(&order.price, instrument, "order.price")?;
         report = report.with_price(price);
     }
 
-    if !order.avg_price.is_empty() && order.avg_price != "0" {
+    if !is_price_unset(&order.avg_price) {
         let avg_px = order.avg_price.parse::<Decimal>().with_context(|| {
             format!("Failed to parse avg_price='{}' as Decimal", order.avg_price)
         })?;
         report = report.with_avg_px(avg_px);
     }
 
-    if !order.trigger_price.is_empty() && order.trigger_price != "0" {
+    if !is_price_unset(&order.trigger_price) {
         let trigger_price =
             parse_instrument_price(&order.trigger_price, instrument, "order.triggerPrice")?;
         report = report.with_trigger_price(trigger_price);
@@ -1919,6 +1919,92 @@ mod tests {
             "O-20251001-164609-APEX-000-49"
         );
         assert_eq!(report.cancel_reason, Some("UNKNOWN".to_string()));
+    }
+
+    #[rstest]
+    fn parse_ws_spot_order_omits_padded_zero_trigger() {
+        let instrument = spot_instrument();
+        let json = load_test_json("ws_account_order_spot.json");
+        let msg: BybitWsAccountOrderMsg = serde_json::from_str(&json).unwrap();
+        let account_id = AccountId::new("BYBIT-001");
+
+        let report =
+            parse_ws_order_status_report(&msg.data[0], &instrument, account_id, TS).unwrap();
+
+        assert_eq!(report.order_type, OrderType::Limit);
+        assert_eq!(report.order_status, OrderStatus::Accepted);
+        assert_eq!(report.avg_px, None);
+        assert_eq!(report.trigger_price, None);
+        assert_eq!(report.trigger_type, None);
+    }
+
+    #[rstest]
+    #[case::empty("")]
+    #[case::padded_zero("0.0000")]
+    fn parse_ws_order_unset_prices(#[case] unset: &str) {
+        let instrument = linear_instrument();
+        let json = load_test_json("ws_account_order.json");
+        let mut msg: BybitWsAccountOrderMsg = serde_json::from_str(&json).unwrap();
+        let order = &mut msg.data[0];
+        order.price = unset.to_string();
+        order.avg_price = unset.to_string();
+        order.trigger_price = unset.to_string();
+        let account_id = AccountId::new("BYBIT-001");
+
+        let report = parse_ws_order_status_report(order, &instrument, account_id, TS).unwrap();
+
+        assert_eq!(report.price, None);
+        assert_eq!(report.avg_px, None);
+        assert_eq!(report.trigger_price, None);
+        assert_eq!(report.trigger_type, None);
+    }
+
+    #[rstest]
+    fn parse_ws_order_preserves_nonzero_prices() {
+        let instrument = linear_instrument();
+        let json = load_test_json("ws_account_order_stop_limit.json");
+        let mut msg: BybitWsAccountOrderMsg = serde_json::from_str(&json).unwrap();
+        let order = &mut msg.data[0];
+        order.price = "0.3".to_string();
+        order.avg_price = "0.0001".to_string();
+        order.trigger_price = "0.2".to_string();
+        let account_id = AccountId::new("BYBIT-001");
+
+        let report = parse_ws_order_status_report(order, &instrument, account_id, TS).unwrap();
+
+        assert_eq!(report.price.unwrap().as_decimal(), dec!(0.3));
+        assert_eq!(report.avg_px, Some(dec!(0.0001)));
+        assert_eq!(report.trigger_price.unwrap().as_decimal(), dec!(0.2));
+        assert_eq!(report.trigger_type, Some(TriggerType::LastPrice));
+    }
+
+    #[rstest]
+    #[case::price("0.0.0", "0", "0", "order.price")]
+    #[case::avg_price("0", "0.0.0", "0", "avg_price")]
+    #[case::trigger_price("0", "0", "0.0.0", "order.triggerPrice")]
+    fn parse_ws_order_rejects_invalid_price(
+        #[case] price: &str,
+        #[case] avg_price: &str,
+        #[case] trigger_price: &str,
+        #[case] field: &str,
+    ) {
+        let instrument = linear_instrument();
+        let json = load_test_json("ws_account_order.json");
+        let mut msg: BybitWsAccountOrderMsg = serde_json::from_str(&json).unwrap();
+        let order = &mut msg.data[0];
+        order.price = price.to_string();
+        order.avg_price = avg_price.to_string();
+        order.trigger_price = trigger_price.to_string();
+        let account_id = AccountId::new("BYBIT-001");
+
+        let error = parse_ws_order_status_report(order, &instrument, account_id, TS).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .starts_with(&format!("Failed to parse {field}='0.0.0'")),
+            "{error}"
+        );
     }
 
     #[rstest]

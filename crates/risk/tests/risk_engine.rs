@@ -216,6 +216,7 @@ fn test_deny_order_exceeding_max_notional(
         max_order_modify: RateLimit::new(5, DurationNanos::new(1000)),
         max_notional_per_order: AHashMap::new(),
         full_position_exit_venues: AHashSet::new(),
+        ..RiskEngineConfig::default()
     };
 
     let mut risk_engine = get_risk_engine(
@@ -368,6 +369,7 @@ fn config_fixture(
         max_order_modify,
         max_notional_per_order,
         full_position_exit_venues: AHashSet::new(),
+        ..RiskEngineConfig::default()
     }
 }
 
@@ -511,6 +513,7 @@ fn get_risk_engine(
         max_order_modify: RateLimit::new(5, DurationNanos::new(1000)),
         max_notional_per_order: AHashMap::new(),
         full_position_exit_venues: AHashSet::new(),
+        ..RiskEngineConfig::default()
     });
     let clock = clock.unwrap_or(Rc::new(RefCell::new(VirtualClock::new())));
     let portfolio = Portfolio::new(
@@ -532,6 +535,7 @@ fn get_risk_engine_for_full_position_exit(
         max_order_modify: RateLimit::new(5, DurationNanos::new(1000)),
         max_notional_per_order: AHashMap::new(),
         full_position_exit_venues: [venue].into_iter().collect(),
+        ..RiskEngineConfig::default()
     };
     get_risk_engine(cache, Some(config), None, false)
 }
@@ -11999,6 +12003,7 @@ fn test_set_trading_state_publishes_trading_state_changed_event() {
         max_order_modify: RateLimit::new(50, DurationNanos::from_secs(1)),
         max_notional_per_order: AHashMap::new(),
         full_position_exit_venues: [Venue::from("BINANCE")].into_iter().collect(),
+        ..RiskEngineConfig::default()
     };
 
     let mut risk_engine = get_risk_engine(None, Some(config), None, false);
@@ -12026,6 +12031,7 @@ fn test_set_trading_state_publishes_trading_state_changed_event() {
     assert_eq!(event.config["max_order_modify_rate"], "50/00:00:01");
     assert_eq!(event.config["full_position_exit_venues"], "BINANCE");
     assert_eq!(event.config["debug"], "true");
+    assert_eq!(event.config["initial_trading_state"], "ACTIVE");
     assert_eq!(event.config["max_notional_per_order.AUD/USD.SIM"], "500000");
 }
 
@@ -12066,6 +12072,7 @@ fn test_reset_restores_trading_state_and_config_notionals() {
         max_order_modify: RateLimit::new(5, DurationNanos::new(1000)),
         max_notional_per_order: config_notionals,
         full_position_exit_venues: AHashSet::new(),
+        ..RiskEngineConfig::default()
     };
 
     let mut risk_engine = get_risk_engine(None, Some(config), None, false);
@@ -12131,6 +12138,113 @@ fn test_reset_from_active_publishes_nothing_and_logs_no_unchanged_state_warning(
     msgbus::unsubscribe_any(MessagingSwitchboard::risk_events_topic().into(), &handler);
     assert!(msgbus::stubs::get_saved_messages::<TradingStateChanged>(&handler).is_empty());
     assert!(take_risk_logs().is_empty());
+}
+
+#[rstest]
+#[case(TradingState::Halted)]
+#[case(TradingState::Reducing)]
+fn test_new_starts_in_configured_initial_trading_state_without_event(
+    #[case] initial_state: TradingState,
+) {
+    let handler = msgbus::stubs::get_message_saving_handler::<TradingStateChanged>(None);
+    msgbus::subscribe_any(
+        MessagingSwitchboard::risk_events_topic().into(),
+        handler.clone(),
+        None,
+    );
+
+    let config = RiskEngineConfig {
+        initial_trading_state: initial_state,
+        ..RiskEngineConfig::default()
+    };
+
+    let risk_engine = get_risk_engine(None, Some(config), None, false);
+
+    msgbus::unsubscribe_any(MessagingSwitchboard::risk_events_topic().into(), &handler);
+    assert_eq!(risk_engine.trading_state(), initial_state);
+    assert!(msgbus::stubs::get_saved_messages::<TradingStateChanged>(&handler).is_empty());
+}
+
+#[rstest]
+#[case(TradingState::Halted)]
+#[case(TradingState::Reducing)]
+fn test_reset_restores_configured_initial_trading_state(#[case] initial_state: TradingState) {
+    let config = RiskEngineConfig {
+        initial_trading_state: initial_state,
+        ..RiskEngineConfig::default()
+    };
+
+    let mut risk_engine = get_risk_engine(None, Some(config), None, false);
+    risk_engine.set_trading_state(TradingState::Active);
+
+    let handler = msgbus::stubs::get_message_saving_handler::<TradingStateChanged>(None);
+    msgbus::subscribe_any(
+        MessagingSwitchboard::risk_events_topic().into(),
+        handler.clone(),
+        None,
+    );
+
+    risk_engine.reset();
+
+    msgbus::unsubscribe_any(MessagingSwitchboard::risk_events_topic().into(), &handler);
+    assert_eq!(risk_engine.trading_state(), initial_state);
+    let events = msgbus::stubs::get_saved_messages::<TradingStateChanged>(&handler);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].state, initial_state);
+    assert_eq!(
+        events[0].config["initial_trading_state"],
+        initial_state.to_string()
+    );
+}
+
+#[rstest]
+fn test_reset_from_matching_non_active_initial_state_publishes_nothing() {
+    let config = RiskEngineConfig {
+        initial_trading_state: TradingState::Halted,
+        ..RiskEngineConfig::default()
+    };
+
+    let mut risk_engine = get_risk_engine(None, Some(config), None, false);
+    let handler = msgbus::stubs::get_message_saving_handler::<TradingStateChanged>(None);
+    msgbus::subscribe_any(
+        MessagingSwitchboard::risk_events_topic().into(),
+        handler.clone(),
+        None,
+    );
+    capture_risk_logs();
+
+    risk_engine.reset();
+
+    msgbus::unsubscribe_any(MessagingSwitchboard::risk_events_topic().into(), &handler);
+    assert_eq!(risk_engine.trading_state(), TradingState::Halted);
+    assert!(msgbus::stubs::get_saved_messages::<TradingStateChanged>(&handler).is_empty());
+    assert!(take_risk_logs().is_empty());
+}
+
+#[rstest]
+fn test_trading_state_observer_prevents_replacement_until_cleared() {
+    let mut risk_engine = get_risk_engine(None, None, None, false);
+    let observed = Rc::new(RefCell::new(Vec::new()));
+    let observed_clone = Rc::clone(&observed);
+    let token = risk_engine
+        .set_trading_state_observer(Box::new(move |state| {
+            observed_clone.borrow_mut().push(state);
+        }))
+        .unwrap();
+
+    assert!(
+        risk_engine
+            .set_trading_state_observer(Box::new(|_| {}))
+            .is_err()
+    );
+    assert!(!risk_engine.clear_trading_state_observer(token.wrapping_add(1)));
+
+    risk_engine.set_trading_state(TradingState::Halted);
+    assert_eq!(observed.borrow().as_slice(), &[TradingState::Halted]);
+
+    assert!(risk_engine.clear_trading_state_observer(token));
+    risk_engine.set_trading_state(TradingState::Active);
+    assert_eq!(observed.borrow().as_slice(), &[TradingState::Halted]);
 }
 
 #[rstest]

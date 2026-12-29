@@ -769,7 +769,7 @@ async fn handle_ws_upgrade(
 
 /// Build the typed `subscribed/account_all_*` payload the venue emits after
 /// each account subscribe ack. Returns `None` for non-account channels.
-fn account_subscribed_frame(channel: &str) -> Option<Value> {
+pub(super) fn account_subscribed_frame(channel: &str) -> Option<Value> {
     if channel.starts_with("account_tx:") {
         Some(json!({"type": "subscribed/account_tx", "channel": channel}))
     } else if channel.starts_with("account_all_orders:") {
@@ -1121,7 +1121,7 @@ async fn start_server() -> (SocketAddr, Arc<TestServerState>) {
     (addr, state)
 }
 
-fn build_config(addr: SocketAddr) -> LighterExecutionClientConfig {
+pub(super) fn build_config(addr: SocketAddr) -> LighterExecutionClientConfig {
     // Pin every credential field explicitly so a stray `LIGHTER_*` env var
     // cannot leak into a test.
     LighterExecutionClientConfig {
@@ -1282,7 +1282,7 @@ fn build_client_with(
     build_client_with_cache(config, cache)
 }
 
-fn build_client_with_data_rx(
+pub(super) fn build_client_with_data_rx(
     config: LighterExecutionClientConfig,
 ) -> (
     LighterExecutionClient,
@@ -1550,7 +1550,7 @@ async fn assert_local_order_denied_once(
     reason
 }
 
-fn make_limit_order(
+pub(super) fn make_limit_order(
     id: &str,
     side: OrderSide,
     qty: Quantity,
@@ -1672,7 +1672,7 @@ fn make_stop_market_order_with_tif(
     )
 }
 
-fn cache_order(cache: &Rc<RefCell<Cache>>, order: OrderAny) {
+pub(super) fn cache_order(cache: &Rc<RefCell<Cache>>, order: OrderAny) {
     cache
         .borrow_mut()
         .add_order(order, None, Some(client_id()), false)
@@ -1733,7 +1733,7 @@ fn cache_pending_cancel_order(
         .expect("apply OrderPendingCancel");
 }
 
-fn submit_command(order: &OrderAny) -> SubmitOrder {
+pub(super) fn submit_command(order: &OrderAny) -> SubmitOrder {
     SubmitOrder::from_order(
         order,
         order.trader_id(),
@@ -8417,7 +8417,7 @@ fn http_orders_payload(orders: &[Value], next_cursor: Option<&str>) -> Value {
     })
 }
 
-fn http_order_fixture(
+pub(super) fn http_order_fixture(
     order_id: &str,
     client_order_id: &str,
     status: &str,
@@ -8464,7 +8464,7 @@ fn http_order_fixture(
     })
 }
 
-fn http_trade_fixture(trade_id: i64, bid_client_id: i64) -> Value {
+pub(super) fn http_trade_fixture(trade_id: i64, bid_client_id: i64) -> Value {
     json!({
         "trade_id": trade_id,
         "trade_id_str": trade_id.to_string(),
@@ -11425,6 +11425,32 @@ async fn test_account_all_positions_invalid_known_market_does_not_flatten_cached
         "unexpected error: {error:#}",
     );
 
+    let mass_status = client
+        .generate_mass_status(None)
+        .await
+        .expect("mass status")
+        .expect("mass status available");
+
+    assert!(!mass_status.reports_complete());
+    assert!(mass_status.position_reports().is_empty());
+
+    let mut flat_snapshot = load_json("ws_account_all_positions_update.json");
+    flat_snapshot["type"] = json!("subscribed/account_all_positions");
+    flat_snapshot["positions"] = json!({});
+    state.push_frame(&flat_snapshot);
+
+    next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        matches!(
+            event,
+            ExecutionEvent::Report(ExecutionReport::Position(report))
+                if report.instrument_id == eth_perp_id()
+                    && report.position_side == PositionSide::Flat
+                    && report.quantity.is_zero()
+        )
+    })
+    .await
+    .expect("flat position report after covered snapshot");
+
     client.disconnect().await.expect("disconnect");
 }
 
@@ -11432,7 +11458,7 @@ async fn test_account_all_positions_invalid_known_market_does_not_flatten_cached
 #[tokio::test(flavor = "multi_thread")]
 async fn test_bounded_mass_status_rejects_stale_position_coverage_after_reconnect() {
     let (addr, state) = start_server().await;
-    let (mut client, _rx, cache) = build_client(addr);
+    let (mut client, mut rx, cache) = build_client(addr);
     client.connect().await.expect("connect");
     await_subscribe_count(&state, 4).await;
 
@@ -11512,15 +11538,40 @@ async fn test_bounded_mass_status_rejects_stale_position_coverage_after_reconnec
     let order_report = order_reports
         .get(&venue_order_id)
         .expect("active order report");
-    let position_report = &position_reports[&eth_perp_id()][0];
 
     assert!(mass_status.lookback_start().is_some());
     assert!(!mass_status.reports_complete());
     assert_eq!(order_reports.len(), 1);
     assert_eq!(order_report.order_status, OrderStatus::Accepted);
+    assert!(position_reports.is_empty());
+
+    let mut replacement = load_json("ws_account_all_positions_update.json");
+    replacement["type"] = json!("subscribed/account_all_positions");
+    replacement["positions"]["0"]["position"] = json!("0.7000");
+    state.push_frame(&replacement);
+
+    next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        matches!(
+            event,
+            ExecutionEvent::Report(ExecutionReport::Position(report))
+                if report.instrument_id == eth_perp_id()
+                    && report.quantity == Quantity::from("0.7000")
+        )
+    })
+    .await
+    .expect("replacement position report");
+
+    let mass_status = client
+        .generate_mass_status(Some(60))
+        .await
+        .expect("mass status")
+        .expect("mass status available");
+    let position_reports = mass_status.position_reports();
+    let position_report = &position_reports[&eth_perp_id()][0];
+
     assert_eq!(position_reports.len(), 1);
     assert_eq!(position_report.position_side, PositionSide::Long);
-    assert_eq!(position_report.quantity, Quantity::from("1.5000"));
+    assert_eq!(position_report.quantity, Quantity::from("0.7000"));
 
     client.disconnect().await.expect("disconnect");
 }
@@ -13384,7 +13435,7 @@ async fn test_acknowledged_modify_failure_recovers_rejection(
     client.disconnect().await.unwrap();
 }
 
-fn modify_command(id: ClientOrderId, venue: VenueOrderId, price: &str) -> ModifyOrder {
+pub(super) fn modify_command(id: ClientOrderId, venue: VenueOrderId, price: &str) -> ModifyOrder {
     ModifyOrder::new(
         trader_id(),
         Some(client_id()),

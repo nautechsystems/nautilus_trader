@@ -1485,15 +1485,17 @@ impl BybitWebSocketClient {
         self.unsubscribe(vec![ticker_topic(instrument_id)]).await
     }
 
-    pub(crate) fn queue_option_ticker_subscription(
+    pub(crate) fn queue_ticker_subscription(
         &self,
         instrument_id: InstrumentId,
         subscribe: bool,
-        publish: impl FnOnce(),
+        publish: impl Fn(bool),
     ) -> BybitWsResult<()> {
-        let topic = ticker_topic(instrument_id);
-        let sender = self.subscription_sender()?;
-        self.update_option_subscription(&sender, &topic, subscribe, publish)
+        self.queue_data_subscription(&ticker_topic(instrument_id), subscribe, publish)
+    }
+
+    pub(crate) fn ensure_subscription_admission(&self) -> BybitWsResult<()> {
+        self.ensure_subscription_sender(&*self.subscription_sender()?)
     }
 
     fn subscription_sender(
@@ -4648,7 +4650,7 @@ pub(crate) mod tests {
         let replacement_topic = "tickers.BYBIT-REPLAY-CAPACITY-NEW";
 
         let error = ws_client
-            .queue_option_ticker_subscription(replacement, true, || {
+            .queue_ticker_subscription(replacement, true, |_| {
                 panic!("Refused demand cannot be published");
             })
             .unwrap_err();
@@ -4660,7 +4662,7 @@ pub(crate) mod tests {
         assert_eq!(subscriptions.get_reference_count(replacement_topic), 0);
 
         ws_client
-            .queue_option_ticker_subscription(instrument_id, false, || ())
+            .queue_ticker_subscription(instrument_id, false, |_| ())
             .unwrap();
         assert_eq!(subscriptions.get_reference_count(topic), 0);
         assert!(subscriptions.pending_subscribe_topics().is_empty());
@@ -4671,7 +4673,7 @@ pub(crate) mod tests {
         ));
 
         ws_client
-            .queue_option_ticker_subscription(replacement, true, || ())
+            .queue_ticker_subscription(replacement, true, |_| ())
             .unwrap();
         assert_eq!(subscriptions.get_reference_count(replacement_topic), 1);
         assert_eq!(

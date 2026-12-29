@@ -48,7 +48,7 @@ use super::types::{
 use crate::{
     common::credential::ApiKey,
     signing::{
-        auth_token::fresh_k,
+        auth_token::signing_nonce,
         curve::Scalar,
         ecdsa::EcdsaPrivateKey,
         field::{Fp, Fp5},
@@ -162,7 +162,7 @@ pub struct TxSigner<'a>(TxSigningKey<'a>);
 impl<'a> TxSigner<'a> {
     pub(crate) fn new(key: &'a ApiKey) -> anyhow::Result<Self> {
         let key = match key {
-            ApiKey::Schnorr(key) => TxSigningKey::Schnorr(key, fresh_k()?),
+            ApiKey::Schnorr(key) => TxSigningKey::Schnorr(key, signing_nonce(key)?),
             ApiKey::Ecdsa(key) => TxSigningKey::Ecdsa(key),
         };
 

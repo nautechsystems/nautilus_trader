@@ -758,7 +758,9 @@ async fn test_submit_timeout_is_ambiguous() {
 
 #[rstest]
 #[tokio::test]
-async fn test_wait_retries_transient_poll_error() {
+async fn test_wait_retries_transient_poll_error(
+    #[values(Duration::from_millis(400), Duration::MAX)] wait_timeout: Duration,
+) {
     let state = TestServerState::default();
     *state.poll_statuses.lock().await =
         VecDeque::from([StatusCode::INTERNAL_SERVER_ERROR, StatusCode::OK]);
@@ -773,6 +775,7 @@ async fn test_wait_retries_transient_poll_error() {
     ]);
     let addr = start_mock_server(state).await;
     let outcome = position_client(&addr)
+        .with_wait_timeout(wait_timeout)
         .split_position(CONDITION_ID, dec!(1))
         .await
         .unwrap()

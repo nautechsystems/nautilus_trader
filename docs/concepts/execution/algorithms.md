@@ -160,19 +160,15 @@ engine.add_exec_algorithm(SplitAlgorithm::new(SplitAlgorithmConfig {
     ..Default::default()
 }))?;
 
-let order = order_factory.market(
-    instrument_id,
-    OrderSide::Buy,
-    Quantity::from("2500"),
-    None, // time_in_force
-    None, // reduce_only
-    None, // quote_quantity
-    Some(split_id),
-    Some([("max_child_qty".into(), "1000".into())].into()),
-    None, // tags
-    None, // client_order_id
-);
-strategy.submit_order(order, None, None, None)?;
+let order = order_factory
+    .market()
+    .instrument_id(instrument_id)
+    .order_side(OrderSide::Buy)
+    .quantity(Quantity::from("2500"))
+    .exec_algorithm_id(split_id)
+    .exec_algorithm_params([("max_child_qty".into(), "1000".into())].into())
+    .call();
+strategy.submit_order_with(order).call()?;
 ```
 
 SPLIT denies invalid slice quantities before dispatch. It rejects quote-denominated orders, contingent

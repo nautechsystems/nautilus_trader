@@ -29,6 +29,9 @@ use crate::{
     signing::{curve::SCALAR_BYTES, ecdsa::EcdsaPrivateKey, schnorr::PrivateKey, tx::TxSigner},
 };
 
+#[cfg(all(feature = "simulation", madsim))]
+pub(crate) const SIMULATION_KEY_BYTE: u8 = 1;
+
 const LIGHTER_API_KEY_INDEX_VAR: &str = "LIGHTER_API_KEY_INDEX";
 const LIGHTER_API_SECRET_VAR: &str = "LIGHTER_API_SECRET";
 const LIGHTER_ACCOUNT_INDEX_VAR: &str = "LIGHTER_ACCOUNT_INDEX";
@@ -93,6 +96,10 @@ pub const fn credential_env_vars_for_deployment(
 ///
 /// Lighter identifies API keys by numeric index. The API private key signs both
 /// auth tokens and L2 transactions for `(account_index, api_key_index)`.
+///
+/// With `simulation` and `cfg(madsim)`, supply account 1234, key index 5, and a synthetic
+/// key of 32 (ECDSA) or 40 (Schnorr) bytes, each set to `0x01`. Simulation ignores
+/// credential environment variables and rejects other credentials.
 #[derive(Clone, ZeroizeOnDrop)]
 pub struct Credential {
     api_key_index: u8,
@@ -144,6 +151,12 @@ impl Credential {
         let account_index = i64::try_from(account_index)
             .context("Lighter account index exceeds signed 64-bit range")?;
 
+        #[cfg(all(feature = "simulation", madsim))]
+        anyhow::ensure!(
+            (account_index, api_key_index) == (1234, 5),
+            "Lighter simulation requires account 1234 and API key index 5"
+        );
+
         let secret = Zeroizing::new(api_secret.into());
         let private_key = decode_private_key_hex(&secret, deployment)?;
 
@@ -157,9 +170,10 @@ impl Credential {
     /// Resolves credentials from provided config values or environment
     /// variables.
     ///
-    /// Config values take precedence, but a blank or whitespace-only
-    /// `private_key` falls back to the environment variable. Environment
-    /// variables follow [`credential_env_vars`]. `LIGHTER_API_KEY_INDEX` is
+    /// Config values take precedence. Outside simulation, missing fields and a blank
+    /// `private_key` fall back to the variables in [`credential_env_vars`].
+    /// With `simulation` and `cfg(madsim)`, only config values apply.
+    /// `LIGHTER_API_KEY_INDEX` is
     /// the per-account API key slot (0..=254), separate from any hex public
     /// key the venue reports for that slot.
     /// ECDSA credentials use the Lighter Core address domain.
@@ -186,9 +200,9 @@ impl Credential {
 
     /// Resolves credentials for a deployment from provided config values or environment variables.
     ///
-    /// Config values take precedence, but a blank or whitespace-only `private_key` falls back to
-    /// the deployment-specific environment variable selected by
-    /// [`credential_env_vars_for_deployment`].
+    /// Config values take precedence. Outside simulation, missing fields and a blank
+    /// `private_key` fall back to the variables in [`credential_env_vars_for_deployment`].
+    /// With `simulation` and `cfg(madsim)`, only config values apply.
     /// ECDSA credentials use the selected deployment's address domain.
     ///
     /// # Errors
@@ -205,11 +219,24 @@ impl Credential {
         let (api_key_var, api_secret_var, account_index_var) =
             credential_env_vars_for_deployment(deployment, environment);
 
+        let private_key = private_key.filter(|s| !s.trim().is_empty());
+
+        if cfg!(all(feature = "simulation", madsim)) {
+            return credential_from_resolved_values(
+                api_key_index,
+                account_index,
+                private_key,
+                deployment,
+                api_key_var,
+                api_secret_var,
+                account_index_var,
+            );
+        }
+
         let api_key_index = resolve_api_key_index(api_key_index, api_key_var)?;
         let account_index = resolve_account_index(account_index, account_index_var)?;
         let api_secret =
-            get_or_env_var_opt(private_key.filter(|s| !s.trim().is_empty()), api_secret_var)
-                .filter(|s| !s.trim().is_empty());
+            get_or_env_var_opt(private_key, api_secret_var).filter(|s| !s.trim().is_empty());
 
         credential_from_resolved_values(
             api_key_index,
@@ -379,6 +406,14 @@ fn decode_private_key_hex(value: &str, deployment: LighterDeployment) -> anyhow:
             .map_err(|_| anyhow::anyhow!("Lighter API secret must be valid hex"))?;
         *slot = byte;
     }
+
+    #[cfg(all(feature = "simulation", madsim))]
+    anyhow::ensure!(
+        bytes[..pairs.len()]
+            .iter()
+            .all(|byte| *byte == SIMULATION_KEY_BYTE),
+        "Lighter simulation only accepts synthetic keys"
+    );
 
     if pairs.len() == SECRET_KEY_SIZE {
         let (scalar, _) = bytes
@@ -612,5 +647,45 @@ mod tests {
     #[rstest]
     fn scrub_auth_empty_input_returns_empty() {
         assert_eq!(scrub_auth(""), "");
+    }
+
+    #[cfg(all(feature = "simulation", madsim))]
+    mod dst {
+        use super::*;
+        use crate::config::{LighterDataClientConfig, LighterExecutionClientConfig};
+
+        #[rstest]
+        #[case(None)]
+        #[case(Some("   ".to_string()))]
+        fn missing_credentials_stay_unset(#[case] key: Option<String>) {
+            let data = LighterDataClientConfig::default();
+            let exec = LighterExecutionClientConfig::default();
+            let resolved = Credential::resolve(key, None, None, exec.environment).unwrap();
+
+            assert!(!data.has_credentials());
+            assert!(!exec.has_credentials());
+            assert!(resolved.is_none());
+        }
+
+        #[rstest]
+        #[case(5, "02".repeat(40), 1234)]
+        #[case(5, "02".repeat(32), 1234)]
+        #[case(4, "01".repeat(40), 1234)]
+        #[case(5, "01".repeat(40), 1235)]
+        fn rejects_non_fixture_credentials(
+            #[case] index: u8,
+            #[case] key: String,
+            #[case] account: u64,
+        ) {
+            let error = Credential::new(index, key, account).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                if index == 5 && account == 1234 {
+                    "Lighter simulation only accepts synthetic keys"
+                } else {
+                    "Lighter simulation requires account 1234 and API key index 5"
+                }
+            );
+        }
     }
 }

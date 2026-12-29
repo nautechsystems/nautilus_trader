@@ -458,24 +458,15 @@ nautilus_strategy!(TickStrategy);
 
 impl TickStrategy {
     fn submit(&mut self, price: Price) -> anyhow::Result<()> {
-        let order = self.order().limit(
-            self.instrument_id,
-            OrderSide::Buy,
-            self.quantity,
-            price,
-            Some(TimeInForce::Gtc),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(order_id(self.count)),
-        );
+        let order = self
+            .order()
+            .limit()
+            .instrument_id(self.instrument_id)
+            .order_side(OrderSide::Buy)
+            .quantity(self.quantity)
+            .price(price)
+            .client_order_id(order_id(self.count))
+            .call();
         self.count += 1;
         self.submit_order(order, None, Some(ClientId::from(EXEC_CLIENT)), None)
     }

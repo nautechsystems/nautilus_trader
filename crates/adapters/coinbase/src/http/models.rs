@@ -341,8 +341,11 @@ pub struct OrderSuccessResponse {
 /// Order creation error details.
 #[derive(Clone, Debug, Deserialize)]
 pub struct OrderErrorResponse {
+    #[serde(default)]
     pub error: String,
+    #[serde(default)]
     pub message: String,
+    #[serde(default)]
     pub error_details: String,
     #[serde(default)]
     pub preview_failure_reason: String,
@@ -481,6 +484,8 @@ pub struct Order {
     pub originating_order_id: String,
     #[serde(default)]
     pub attached_order_id: String,
+    #[serde(default)]
+    pub edit_history: Option<serde_json::Value>,
 }
 
 /// Response for `GET /api/v3/brokerage/cfm/balance_summary`.

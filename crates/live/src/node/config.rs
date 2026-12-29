@@ -40,7 +40,7 @@ use nautilus_execution::{
     engine::config::ExecutionEngineConfig, order_emulator::config::OrderEmulatorConfig,
 };
 use nautilus_model::{
-    enums::{BarAggregation, BarIntervalType},
+    enums::{BarAggregation, BarIntervalType, TradingState},
     identifiers::{ClientId, ClientOrderId, InstrumentId, TraderId, Venue},
 };
 use nautilus_portfolio::config::PortfolioConfig;
@@ -216,6 +216,12 @@ pub struct LiveRiskEngineConfig {
     /// any value other than the default.
     #[builder(default = 100_000)]
     pub qsize: u32,
+    /// Initial trading state for risk control enforcement (defaults to [`TradingState::Active`]).
+    ///
+    /// Resetting the risk engine restores this state. Validation fails when `bypass` is `true` and
+    /// this field is not [`TradingState::Active`].
+    #[builder(default)]
+    pub initial_trading_state: TradingState,
 }
 
 impl Default for LiveRiskEngineConfig {
@@ -255,6 +261,7 @@ impl From<LiveRiskEngineConfig> for RiskEngineConfig {
             max_notional_per_order,
             full_position_exit_venues,
             debug: config.debug,
+            initial_trading_state: config.initial_trading_state,
         }
     }
 }
@@ -1013,9 +1020,29 @@ impl LiveRiskEngineConfig {
             self.qsize == default.qsize,
             RUST_RUNTIME_UNSUPPORTED,
         ));
+        collector.collect(validate_initial_trading_state(
+            "LiveRiskEngineConfig.initial_trading_state",
+            self.bypass,
+            self.initial_trading_state,
+        ));
 
         collector.into_result()
     }
+}
+
+pub(crate) fn validate_initial_trading_state(
+    field: impl Into<String>,
+    bypass: bool,
+    initial_trading_state: TradingState,
+) -> ConfigResult<()> {
+    if bypass && initial_trading_state != TradingState::Active {
+        return Err(ConfigError::invalid_value(
+            field,
+            "cannot be non-ACTIVE when bypass is enabled",
+        ));
+    }
+
+    Ok(())
 }
 
 impl LiveExecutionEngineConfig {
@@ -1667,6 +1694,37 @@ mean_dispatch_ns_clear = 700
             [Venue::from("BINANCE")].into_iter().collect(),
         );
         assert!(converted.debug);
+        assert_eq!(converted.initial_trading_state, TradingState::Active);
+
+        let halted_config = LiveRiskEngineConfig {
+            initial_trading_state: TradingState::Halted,
+            ..Default::default()
+        };
+
+        let converted_halted: RiskEngineConfig = halted_config.into();
+        assert_eq!(converted_halted.initial_trading_state, TradingState::Halted);
+    }
+
+    #[rstest]
+    #[case(TradingState::Reducing)]
+    #[case(TradingState::Halted)]
+    fn test_validate_runtime_support_rejects_bypass_with_non_active_initial_trading_state(
+        #[case] state: TradingState,
+    ) {
+        let config = LiveNodeConfig {
+            risk_engine: LiveRiskEngineConfig {
+                bypass: true,
+                initial_trading_state: state,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let error = config.validate_runtime_support().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid LiveRiskEngineConfig.initial_trading_state: cannot be non-ACTIVE when bypass is enabled",
+        );
     }
 
     #[rstest]
@@ -2266,6 +2324,26 @@ mean_dispatch_ns_clear = 700
         assert!(config.full_position_exit_venues.is_empty());
         assert!(!config.debug);
         assert_eq!(config.qsize, 100_000);
+        assert_eq!(config.initial_trading_state, TradingState::Active);
+    }
+
+    #[rstest]
+    #[case("ACTIVE", TradingState::Active)]
+    #[case("REDUCING", TradingState::Reducing)]
+    #[case("HALTED", TradingState::Halted)]
+    fn test_live_node_config_toml_parses_initial_trading_state(
+        #[case] raw_state: &str,
+        #[case] expected: TradingState,
+    ) {
+        let config: LiveNodeConfig = toml::from_str(&format!(
+            r#"
+[risk_engine]
+initial_trading_state = "{raw_state}"
+"#
+        ))
+        .unwrap();
+
+        assert_eq!(config.risk_engine.initial_trading_state, expected);
     }
 
     #[rstest]

@@ -45,7 +45,7 @@ use nautilus_live::book::{
 };
 use nautilus_model::{
     data::{Bar, CustomData, Data, DataType, InstrumentStatus},
-    enums::{MarketStatusAction, OrderSide, OrderType},
+    enums::{MarketStatusAction, OrderSide, OrderStatus, OrderType},
     events::{
         OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderFilled, OrderModifyDenied,
         OrderModifyRejected, OrderRejected,
@@ -54,7 +54,7 @@ use nautilus_model::{
         AccountId, ClientOrderId, InstrumentId, StrategyId, Symbol, TradeId, TraderId, VenueOrderId,
     },
     instruments::{Instrument, InstrumentAny},
-    reports::FillReport,
+    reports::{FillReport, OrderStatusReport},
     types::Currency,
 };
 use nautilus_network::{
@@ -110,8 +110,11 @@ use crate::{
 // Deribit documents a 32 kB frame limit: https://docs.deribit.com/articles/errors
 const SUBSCRIPTION_REQUEST_MAX_BYTES: usize = 32_000;
 
-// Bounds replay and terminal tombstone caches only, never pending or active ownership
+// Bounds replay, held fill, and terminal tombstone state only, never pending or active ownership
 const REPLAY_CACHE_CAPACITY: usize = 10_000;
+
+// Observed gaps are under 10 ms, and a lost segment adds a round trip plus a 200 ms retransmit
+const HELD_FILL_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Type of pending request for request ID correlation.
 #[derive(Clone, Debug)]
@@ -389,6 +392,9 @@ pub struct DeribitWsFeedHandler {
     terminal_order_contexts: FifoCacheMap<VenueOrderId, OrderContext, REPLAY_CACHE_CAPACITY>,
 
     emitted_trades: FifoCache<(VenueOrderId, TradeId), REPLAY_CACHE_CAPACITY>,
+    // Fills of untracked orders with their release times, in arrival order until a status is sent
+    held_fills: VecDeque<(Instant, FillReport)>,
+    reported_order_ids: FifoCache<VenueOrderId, REPLAY_CACHE_CAPACITY>,
     pending_bars: AHashMap<String, Bar>,
     bars_timestamp_on_close: bool,
     portfolio: Option<PortfolioState>,
@@ -480,6 +486,8 @@ impl DeribitWsFeedHandler {
             order_contexts_fill_pending: AHashSet::new(),
             terminal_order_contexts: FifoCacheMap::new(),
             emitted_trades: FifoCache::new(),
+            held_fills: VecDeque::new(),
+            reported_order_ids: FifoCache::new(),
             pending_bars: AHashMap::new(),
             bars_timestamp_on_close,
             portfolio: Some(PortfolioState::default()),
@@ -1409,6 +1417,7 @@ impl DeribitWsFeedHandler {
             }
             HandlerCommand::Disconnect => {
                 log::debug!("Disconnecting WebSocket");
+                self.release_held_fills(self.held_fills.len());
 
                 if let Some(client) = self.inner.take() {
                     client.disconnect().await;
@@ -1671,6 +1680,7 @@ impl DeribitWsFeedHandler {
             log::info!("Received reconnection signal");
 
             self.auth_tracker.invalidate();
+            self.release_held_fills(self.held_fills.len());
             self.clear_state();
 
             if self.portfolio.is_none() {
@@ -1884,6 +1894,9 @@ impl DeribitWsFeedHandler {
                                                     );
                                                 }
 
+                                                // The order's later status is suppressed
+                                                let fills = self.take_held_fills(venue_order_id);
+                                                self.send_fills(fills);
                                                 return Some(NautilusWsMessage::OrderCanceled(
                                                     event,
                                                 ));
@@ -2008,24 +2021,21 @@ impl DeribitWsFeedHandler {
                                                         instrument,
                                                         account_id,
                                                         ts_init,
-                                                    );
-                                                    let outgoing = self.route_user_trades(
-                                                        &order_response.trades,
-                                                        ts_init,
-                                                    );
-                                                    self.pending_outgoing.extend(outgoing);
-                                                    return report
-                                                    .map(|report| {
-                                                        NautilusWsMessage::OrderStatusReports(vec![
-                                                            report,
-                                                        ])
-                                                    })
-                                                    .map_err(|e| {
+                                                    )
+                                                    .inspect_err(|e| {
                                                         log::warn!(
                                                             "Failed to parse external edit response for order {venue_order_id} on {instrument_name_ustr}: {e:#}"
                                                         );
                                                     })
                                                     .ok();
+
+                                                    let outgoing = self.route_edit_report(
+                                                        report,
+                                                        &order_response.trades,
+                                                        ts_init,
+                                                    );
+                                                    self.pending_outgoing.extend(outgoing);
+                                                    return None;
                                                 };
 
                                                 let signature =
@@ -2130,11 +2140,9 @@ impl DeribitWsFeedHandler {
                                                     &order_msg, instrument, account_id, ts_init,
                                                 ) {
                                                     Ok(report) => {
-                                                        return Some(
-                                                            NautilusWsMessage::OrderStatusReports(
-                                                                vec![report],
-                                                            ),
-                                                        );
+                                                        let outgoing =
+                                                            self.route_order_report(report);
+                                                        self.pending_outgoing.extend(outgoing);
                                                     }
                                                     Err(e) => {
                                                         log::warn!(
@@ -2579,11 +2587,10 @@ impl DeribitWsFeedHandler {
                                             match parse_user_order_msg(
                                                 order, instrument, account_id, ts_init,
                                             ) {
-                                                Ok(report) => outgoing.push(
-                                                    NautilusWsMessage::OrderStatusReports(vec![
-                                                        report,
-                                                    ]),
-                                                ),
+                                                Ok(report) => {
+                                                    outgoing
+                                                        .extend(self.route_order_report(report));
+                                                }
                                                 Err(e) => log::warn!(
                                                     "Failed to parse external order {venue_order_id} on {instrument_name}: {e:#}"
                                                 ),
@@ -3681,6 +3688,17 @@ impl DeribitWsFeedHandler {
 
         let Some(mut context) = self.find_order_context(venue_order_id, report.client_order_id)
         else {
+            // Deribit names the liquidated side, which can be the counterparty's
+            let is_liquidated = matches!(
+                (trade.liquidation.as_deref(), trade.liquidity.as_str()),
+                (Some("M" | "MT"), "M") | (Some("T" | "MT"), "T")
+            );
+
+            if !is_liquidated && !self.reported_order_ids.contains(&venue_order_id) {
+                self.hold_fill(report);
+                return;
+            }
+
             log::debug!(
                 "Parsed external fill report: {} @ {}",
                 report.trade_id,
@@ -3745,6 +3763,93 @@ impl DeribitWsFeedHandler {
         }
 
         self.bind_order_context(venue_order_id, context);
+    }
+
+    fn hold_fill(&mut self, report: FillReport) {
+        // Every held fill is sent later, so its key can be consumed here
+        if !self
+            .emitted_trades
+            .insert((report.venue_order_id, report.trade_id))
+        {
+            return;
+        }
+
+        if self.held_fills.len() == REPLAY_CACHE_CAPACITY {
+            self.release_held_fills(1);
+        }
+
+        log::debug!(
+            "Holding external fill until its order status: {} for {}",
+            report.trade_id,
+            report.venue_order_id
+        );
+        self.held_fills
+            .push_back((Instant::now() + HELD_FILL_TIMEOUT, report));
+    }
+
+    fn take_held_fills(&mut self, venue_order_id: VenueOrderId) -> Vec<FillReport> {
+        let (fills, held): (Vec<_>, _) = std::mem::take(&mut self.held_fills)
+            .into_iter()
+            .partition(|(_, fill)| fill.venue_order_id == venue_order_id);
+        self.held_fills = held.into();
+        fills.into_iter().map(|(_, fill)| fill).collect()
+    }
+
+    fn release_held_fills(&mut self, count: usize) {
+        let fills = self
+            .held_fills
+            .drain(..count)
+            .map(|(_, fill)| fill)
+            .collect();
+        self.send_fills(fills);
+    }
+
+    fn send_fills(&self, fills: Vec<FillReport>) {
+        if !fills.is_empty() {
+            log::debug!("Releasing {} fill(s) without an order status", fills.len());
+            let _ = self.out_tx.send(NautilusWsMessage::FillReports(fills));
+        }
+    }
+
+    fn release_overdue_fills(&mut self) {
+        let now = Instant::now();
+        let count = self
+            .held_fills
+            .partition_point(|(release_at, _)| *release_at <= now);
+        self.release_held_fills(count);
+    }
+
+    fn route_order_report(&mut self, report: OrderStatusReport) -> Vec<NautilusWsMessage> {
+        let fills = self.take_held_fills(report.venue_order_id);
+        self.reported_order_ids.add(report.venue_order_id);
+
+        let mut outgoing = Vec::new();
+
+        if !fills.is_empty() {
+            let opening = opening_report(&report, &fills);
+            outgoing.push(NautilusWsMessage::OrderStatusReports(vec![opening]));
+            outgoing.push(NautilusWsMessage::FillReports(fills));
+        }
+
+        outgoing.push(NautilusWsMessage::OrderStatusReports(vec![report]));
+        outgoing
+    }
+
+    fn route_edit_report(
+        &mut self,
+        report: Option<OrderStatusReport>,
+        trades: &[DeribitUserTradeMsg],
+        ts_init: UnixNanos,
+    ) -> Vec<NautilusWsMessage> {
+        let Some(report) = report else {
+            return self.route_user_trades(trades, ts_init);
+        };
+
+        // Hold new trades so they follow an opening status, even for an order already reported
+        self.reported_order_ids.remove(&report.venue_order_id);
+        let mut outgoing = self.route_user_trades(trades, ts_init);
+        outgoing.extend(self.route_order_report(report));
+        outgoing
     }
 
     /// Main message processing loop.
@@ -3888,6 +3993,7 @@ impl DeribitWsFeedHandler {
                 }
                 // Check for stop signal, and poll book health on its own cadence
                 _ = book_monitor.tick() => {
+                    self.release_overdue_fills();
                     self.poll_book_recoveries();
                 }
             }
@@ -3916,6 +4022,25 @@ impl DeribitWsFeedHandler {
 
         Some(message)
     }
+}
+
+impl Drop for DeribitWsFeedHandler {
+    fn drop(&mut self) {
+        // A forced abort can skip the release at disconnect
+        self.release_held_fills(self.held_fills.len());
+    }
+}
+
+// States the order as it was before `fills`, so the engine neither infers them nor ends the order early
+fn opening_report(report: &OrderStatusReport, fills: &[FillReport]) -> OrderStatusReport {
+    let mut opening = report.clone();
+    opening.order_status = OrderStatus::Accepted;
+    opening.filled_qty = fills
+        .iter()
+        .fold(report.filled_qty, |qty, fill| qty - fill.last_qty.min(qty));
+    opening.avg_px = None;
+    opening.report_id = UUID4::new();
+    opening
 }
 
 type SubscriptionSend = BoxFuture<'static, (u64, Result<(), DeribitWsError>)>;
@@ -4663,6 +4788,9 @@ mod tests {
         other_trade["order_id"] = serde_json::json!("ETH-584830575");
         other_trade["trade_id"] = serde_json::json!("ETH-2696069");
         other_trade["label"] = serde_json::json!("");
+        handler
+            .reported_order_ids
+            .add(VenueOrderId::from("ETH-584830575"));
         let update = subscription(
             "user.trades.any.any.raw",
             &serde_json::json!([invalid_trade, other_trade]),
@@ -4854,6 +4982,8 @@ mod tests {
                     last_order_signature: None,
                 },
             );
+        } else {
+            handler.reported_order_ids.add(venue_order_id);
         }
 
         let mut first_trade = trade_data();
@@ -4944,6 +5074,11 @@ mod tests {
         let first_trade = trade_data();
         let mut second_trade = first_trade.clone();
         second_trade["order_id"] = serde_json::json!("ETH-584830575");
+
+        for order_id in ["ETH-584830574", "ETH-584830575"] {
+            handler.reported_order_ids.add(VenueOrderId::from(order_id));
+        }
+
         let trades: Vec<DeribitUserTradeMsg> = serde_json::from_str(
             &serde_json::json!([first_trade.clone(), first_trade, second_trade]).to_string(),
         )
@@ -6068,6 +6203,9 @@ mod tests {
             trade["trade_id"] = serde_json::json!("ETH-2696069");
             trade["label"] = serde_json::Value::Null;
             trades.push(trade);
+            handler
+                .reported_order_ids
+                .add(VenueOrderId::from("ETH-584830575"));
         }
 
         let filled_response = serde_json::json!({
@@ -6478,64 +6616,583 @@ mod tests {
         assert!(handler.pending_outgoing.is_empty());
     }
 
+    /// Delivers one frame and describes the messages it sends, in order.
+    async fn deliver(handler: &mut DeribitWsFeedHandler, frame: &str) -> Vec<String> {
+        let returned = handler.process_raw_message(frame).await;
+        returned
+            .into_iter()
+            .chain(handler.pending_outgoing.drain(..))
+            .flat_map(|message| describe(&message))
+            .collect()
+    }
+
+    async fn deliver_orders(
+        handler: &mut DeribitWsFeedHandler,
+        orders: &[serde_json::Value],
+    ) -> Vec<String> {
+        let data = serde_json::json!(orders);
+        deliver(handler, &subscription("user.orders.any.any.raw", &data)).await
+    }
+
+    async fn deliver_trades(
+        handler: &mut DeribitWsFeedHandler,
+        trades: &[serde_json::Value],
+    ) -> Vec<String> {
+        let data = serde_json::json!(trades);
+        deliver(handler, &subscription("user.trades.any.any.raw", &data)).await
+    }
+
+    fn describe(message: &NautilusWsMessage) -> Vec<String> {
+        match message {
+            NautilusWsMessage::OrderStatusReports(reports) => reports
+                .iter()
+                .map(|report| {
+                    format!(
+                        "{:?} {}/{}",
+                        report.order_status, report.filled_qty, report.quantity
+                    )
+                })
+                .collect(),
+            NautilusWsMessage::FillReports(reports) => reports
+                .iter()
+                .map(|report| format!("fill {}", report.trade_id))
+                .collect(),
+            NautilusWsMessage::Reconnected => vec!["reconnected".to_string()],
+            other => vec![format!("{other:?}")],
+        }
+    }
+
+    fn external_order(order_id: &str, order_state: &str, filled: u32) -> serde_json::Value {
+        let mut order = order_data(order_state, false);
+        order["order_id"] = order_id.into();
+        order["label"] = "".into();
+        order["filled_amount"] = filled.into();
+        order
+    }
+
+    fn external_trade(order_id: &str, trade_id: &str) -> serde_json::Value {
+        let mut trade = trade_data();
+        trade["order_id"] = order_id.into();
+        trade["trade_id"] = trade_id.into();
+        trade["label"] = "".into();
+        trade["amount"] = 1.into();
+        trade
+    }
+
+    /// Connects a routing handler to live input and output channels.
+    fn connected_handler() -> (
+        DeribitWsFeedHandler,
+        tokio::sync::mpsc::UnboundedSender<Message>,
+        tokio::sync::mpsc::UnboundedReceiver<NautilusWsMessage>,
+    ) {
+        let mut handler = routing_test_handler().with_portfolio_for_execution(true);
+        let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel();
+        handler.raw_rx = SocketMessages::Unscoped(raw_rx);
+        handler.out_tx = out_tx;
+        (handler, raw_tx, out_rx)
+    }
+
+    async fn receive(
+        out_rx: &mut tokio::sync::mpsc::UnboundedReceiver<NautilusWsMessage>,
+    ) -> NautilusWsMessage {
+        tokio::time::timeout(Duration::from_secs(10), out_rx.recv())
+            .await
+            .expect("no message was sent")
+            .expect("output channel closed")
+    }
+
     #[rstest]
-    #[case::mapped("open", Some(OrderStatus::Accepted))]
-    #[case::unmapped("future_state", None)]
+    #[case::filled("filled", 2, "Filled 2/2")]
+    #[case::partial("open", 2, "PartiallyFilled 2/3")]
+    #[case::canceled("cancelled", 2, "Canceled 2/3")]
+    #[case::expired("expired", 2, "Expired 2/3")]
     #[tokio::test]
-    async fn edit_response_without_tracked_context_uses_report_path(
-        #[case] state: &str,
-        #[case] expected_status: Option<OrderStatus>,
+    async fn untracked_fills_wait_for_order_status(
+        #[case] order_state: &str,
+        #[case] filled: u32,
+        #[case] expected_status: &str,
+    ) {
+        let mut handler = routing_test_handler();
+        let mut order = external_order("E-1", order_state, filled);
+        order["amount"] = if order_state == "filled" { 2 } else { 3 }.into();
+        let first = external_trade("E-1", "T-1");
+        let second = external_trade("E-1", "T-2");
+        let third = external_trade("E-1", "T-3");
+
+        let held = [
+            deliver_trades(&mut handler, &[first.clone(), first.clone()]).await,
+            deliver_trades(&mut handler, &[first.clone(), second.clone()]).await,
+        ];
+
+        let sent = deliver_orders(&mut handler, std::slice::from_ref(&order)).await;
+        let replayed = deliver_trades(&mut handler, &[first, second, third]).await;
+        let repeated = deliver_orders(&mut handler, &[order]).await;
+
+        let expected_opening = format!(
+            "Accepted 0/{}",
+            &expected_status[expected_status.len() - 1..]
+        );
+        assert_eq!(held, [Vec::<String>::new(), Vec::new()]);
+        assert_eq!(
+            sent,
+            [
+                expected_opening.as_str(),
+                "fill T-1",
+                "fill T-2",
+                expected_status
+            ]
+        );
+        assert_eq!(replayed, ["fill T-3"]);
+        assert_eq!(repeated, [expected_status]);
+        assert!(handler.held_fills.is_empty());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn opening_status_keeps_order_terms_without_fills() {
+        let mut handler = routing_test_handler();
+        let mut order = external_order("E-1", "filled", 2);
+        order["order_type"] = "limit".into();
+        order["post_only"] = true.into();
+        order["label"] = "external-label".into();
+        let mut trade = external_trade("E-1", "T-1");
+        trade["amount"] = 2.into();
+        deliver_trades(&mut handler, &[trade]).await;
+
+        handler
+            .process_raw_message(&subscription("user.orders.any.any.raw", &order))
+            .await;
+
+        let messages: Vec<_> = handler.pending_outgoing.drain(..).collect();
+
+        let [
+            NautilusWsMessage::OrderStatusReports(opening),
+            NautilusWsMessage::FillReports(_),
+            NautilusWsMessage::OrderStatusReports(actual),
+        ] = messages.as_slice()
+        else {
+            panic!("unexpected messages: {messages:?}");
+        };
+
+        let mut expected = actual[0].clone();
+        expected.order_status = OrderStatus::Accepted;
+        expected.filled_qty = Quantity::from(0);
+        expected.avg_px = None;
+        expected.report_id = opening[0].report_id;
+        assert_eq!(opening, &[expected]);
+        assert_ne!(opening[0].report_id, actual[0].report_id);
+        assert_eq!(actual[0].order_status, OrderStatus::Filled);
+        assert_eq!(actual[0].filled_qty, Quantity::from(2));
+        assert_eq!(actual[0].avg_px, Some(rust_decimal_macros::dec!(203.8)));
+        assert_eq!(
+            actual[0].ts_last,
+            UnixNanos::from(1_590_480_712_800_000_000)
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn held_fills_follow_their_own_order() {
+        let mut handler = routing_test_handler();
+        let mut unusable = external_order("E-1", "filled", 2);
+        unusable["order_type"] = "trailing_stop".into();
+
+        let trades = [
+            external_trade("E-1", "T-1"),
+            external_trade("E-2", "T-2"),
+            external_trade("E-1", "T-3"),
+        ];
+
+        let held = deliver_trades(&mut handler, &trades).await;
+
+        let sent = [
+            deliver_orders(&mut handler, &[unusable]).await,
+            deliver_orders(&mut handler, &[external_order("E-2", "open", 1)]).await,
+            deliver_orders(&mut handler, &[external_order("E-1", "filled", 2)]).await,
+        ];
+
+        assert!(held.is_empty());
+        assert_eq!(
+            sent,
+            [
+                vec![],
+                vec!["Accepted 0/2", "fill T-2", "PartiallyFilled 1/2"],
+                vec!["Accepted 0/2", "fill T-1", "fill T-3", "Filled 2/2"],
+            ]
+        );
+    }
+
+    #[rstest]
+    #[case::maker_liquidated("M", "M", false)]
+    #[case::taker_liquidated("T", "T", false)]
+    #[case::both_liquidated_maker("MT", "M", false)]
+    #[case::both_liquidated_taker("MT", "T", false)]
+    #[case::counterparty_taker("T", "M", true)]
+    #[case::counterparty_maker("M", "T", true)]
+    #[case::empty("", "T", true)]
+    #[case::unknown_side("X", "T", true)]
+    #[case::unknown_role("MT", "", true)]
+    #[tokio::test]
+    async fn liquidated_order_fill_is_not_held(
+        #[case] liquidation: &str,
+        #[case] liquidity: &str,
+        #[case] is_held: bool,
+    ) {
+        let mut handler = routing_test_handler();
+        let mut trade = external_trade("E-1", "T-1");
+        trade["liquidation"] = liquidation.into();
+        trade["liquidity"] = liquidity.into();
+
+        let sent = deliver_trades(&mut handler, &[trade]).await;
+
+        assert_eq!(sent.is_empty(), is_held);
+        assert_eq!(handler.held_fills.len(), usize::from(is_held));
+    }
+
+    #[rstest]
+    #[case::held_fill(true, &["Accepted 0/2", "fill T-1", "PartiallyFilled 1/2"])]
+    #[case::no_held_fill(false, &["PartiallyFilled 1/2"])]
+    #[tokio::test]
+    async fn order_state_response_sends_held_fills_first(
+        #[case] has_held_fill: bool,
+        #[case] expected: &[&str],
     ) {
         let mut handler = routing_test_handler();
         handler.pending_requests.insert(
             42,
-            PendingRequestType::Edit {
-                venue_order_id: None,
-                causation_id: None,
-                client_order_id: ClientOrderId::from("UNKNOWN-CLIENT-ID"),
+            PendingRequestType::GetOrderState {
+                client_order_id: ClientOrderId::from("E-1"),
                 trader_id: TraderId::from("TRADER-001"),
                 strategy_id: StrategyId::from("S-001"),
                 instrument_id: InstrumentId::from("BTC-PERPETUAL.DERIBIT"),
             },
         );
 
+        if has_held_fill {
+            deliver_trades(&mut handler, &[external_trade("E-1", "T-1")]).await;
+        }
+
         let response = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "result": external_order("E-1", "open", 1)
+        });
+        let sent = deliver(&mut handler, &response.to_string()).await;
+
+        assert_eq!(sent, expected);
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn held_fill_is_released_after_timeout_on_quiet_socket() {
+        let (mut handler, raw_tx, mut out_rx) = connected_handler();
+
+        let trades = |trade_id: &str| {
+            let data = serde_json::json!([external_trade("E-1", trade_id)]);
+            Message::Text(subscription("user.trades.any.any.raw", &data).into())
+        };
+
+        let started = Instant::now();
+
+        let run = tokio::spawn(async move { handler.next().await });
+
+        raw_tx.send(trades("T-1")).unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        raw_tx.send(trades("T-2")).unwrap();
+        let first = receive(&mut out_rx).await;
+        let first_at = started.elapsed();
+        let second = receive(&mut out_rx).await;
+        let second_at = started.elapsed();
+
+        raw_tx.send(trades("T-1")).unwrap();
+        let order = external_order("E-1", "filled", 2);
+        raw_tx
+            .send(Message::Text(
+                subscription("user.orders.any.any.raw", &order).into(),
+            ))
+            .unwrap();
+        let status = receive(&mut out_rx).await;
+        run.abort();
+
+        assert_eq!(describe(&first), ["fill T-1"]);
+        assert_eq!(describe(&second), ["fill T-2"]);
+        assert_eq!(describe(&status), ["Filled 2/2"]);
+        assert!(
+            (HELD_FILL_TIMEOUT..=HELD_FILL_TIMEOUT + Duration::from_millis(100))
+                .contains(&first_at),
+            "released after {first_at:?}"
+        );
+        assert!(second_at >= Duration::from_millis(250) + HELD_FILL_TIMEOUT);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn reconnect_releases_held_fills_once() {
+        let (mut handler, raw_tx, mut out_rx) = connected_handler();
+        let trades = subscription(
+            "user.trades.any.any.raw",
+            &serde_json::json!([external_trade("E-1", "T-1"), external_trade("E-2", "T-2")]),
+        );
+        raw_tx.send(Message::Text(trades.clone().into())).unwrap();
+        raw_tx.send(Message::Text(RECONNECTED.into())).unwrap();
+
+        let returned = handler.next().await;
+        let mut sent = Vec::new();
+        while let Ok(message) = out_rx.try_recv() {
+            sent.extend(describe(&message));
+        }
+
+        let replayed = deliver(&mut handler, &trades).await;
+
+        assert!(matches!(returned, Some(NautilusWsMessage::Reconnected)));
+        assert_eq!(sent, ["fill T-1", "fill T-2", "reconnected"]);
+        assert!(replayed.is_empty());
+        assert!(handler.held_fills.is_empty());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn stop_releases_held_fills_before_output_closes() {
+        let (mut handler, _raw_tx, mut out_rx) = connected_handler();
+        deliver_trades(&mut handler, &[external_trade("E-1", "T-1")]).await;
+        handler.signal.store(true, Ordering::Relaxed);
+
+        let returned = handler.next().await;
+        let released = out_rx.try_recv();
+        drop(handler);
+
+        assert!(returned.is_none());
+        assert_eq!(describe(&released.unwrap()), ["fill T-1"]);
+        assert!(out_rx.recv().await.is_none());
+    }
+
+    #[rstest]
+    #[case::queued_command(false)]
+    #[case::stop_flag(true)]
+    #[tokio::test]
+    async fn disconnect_sends_held_fills_before_closing_transport(#[case] is_stopped: bool) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(stream).await.unwrap()
+        });
+
+        let (message_handler, _transport_rx) = channel_message_handler();
+        let config = WebSocketConfig::builder()
+            .url(format!("ws://{addr}"))
+            .build()
+            .unwrap();
+        let client = WebSocketClient::builder()
+            .config(config)
+            .message_handler(message_handler)
+            .connect()
+            .await
+            .unwrap();
+        let client = Arc::new(client);
+        let _socket = server.await.unwrap();
+
+        let (mut handler, _raw_tx, mut out_rx) = connected_handler();
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        handler.cmd_rx = SocketCommands::Unscoped(cmd_rx);
+        handler.inner = Some(Arc::clone(&client));
+        deliver_trades(&mut handler, &[external_trade("E-1", "T-1")]).await;
+
+        if is_stopped {
+            handler.signal.store(true, Ordering::Relaxed);
+        } else {
+            cmd_tx.send(HandlerCommand::Disconnect).unwrap();
+        }
+
+        let mut next = Box::pin(handler.next());
+        assert!(futures_util::poll!(&mut next).is_pending());
+        let released = out_rx.try_recv();
+        let is_disconnecting = client.is_disconnecting();
+        drop(next);
+        drop(handler);
+
+        assert!(is_disconnecting);
+        assert_eq!(describe(&released.unwrap()), ["fill T-1"]);
+        assert!(out_rx.recv().await.is_none());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn cancel_response_sends_held_fills_first() {
+        let (mut handler, _raw_tx, mut out_rx) = connected_handler();
+
+        let trades = [
+            external_trade("E-1", "T-1"),
+            external_trade("E-2", "T-2"),
+            external_trade("E-1", "T-3"),
+        ];
+
+        deliver_trades(&mut handler, &trades).await;
+
+        handler.pending_requests.insert(
+            42,
+            PendingRequestType::Cancel {
+                venue_order_id: Some(VenueOrderId::from("E-1")),
+                causation_id: None,
+                client_order_id: ClientOrderId::from("O-1"),
+                trader_id: TraderId::from("TRADER-001"),
+                strategy_id: StrategyId::from("S-001"),
+                instrument_id: InstrumentId::from("BTC-PERPETUAL.DERIBIT"),
+            },
+        );
+
+        let order = external_order("E-1", "cancelled", 2);
+        let response = serde_json::json!({"jsonrpc": "2.0", "id": 42, "result": order.clone()});
+        let returned = handler.process_raw_message(&response.to_string()).await;
+        let released = out_rx.try_recv();
+        let row = deliver_orders(&mut handler, &[order]).await;
+
+        let Some(NautilusWsMessage::OrderCanceled(canceled)) = returned else {
+            panic!("expected a cancellation, was {returned:?}");
+        };
+
+        assert_eq!(canceled.client_order_id, ClientOrderId::from("O-1"));
+        assert_eq!(describe(&released.unwrap()), ["fill T-1", "fill T-3"]);
+        assert!(out_rx.try_recv().is_err());
+        assert_eq!(row, Vec::<String>::new());
+        assert_eq!(handler.held_fills.len(), 1);
+        assert_eq!(handler.held_fills[0].1.trade_id, TradeId::from("T-2"));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn abort_releases_held_fills_before_output_closes() {
+        let (mut handler, _raw_tx, mut out_rx) = connected_handler();
+        deliver_trades(&mut handler, &[external_trade("E-1", "T-1")]).await;
+
+        let task = tokio::spawn(async move { handler.next().await });
+
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+
+        assert_eq!(describe(&out_rx.recv().await.unwrap()), ["fill T-1"]);
+        assert!(out_rx.recv().await.is_none());
+    }
+
+    #[rstest]
+    #[case::all_held("filled", 2, 2, "Accepted 0/2")]
+    #[case::earlier_fill("open", 2, 1, "Accepted 1/2")]
+    #[case::row_older_than_trade("open", 0, 1, "Accepted 0/2")]
+    #[tokio::test]
+    async fn opening_status_excludes_only_held_fills(
+        #[case] state: &str,
+        #[case] filled: u32,
+        #[case] held: usize,
+        #[case] expected: &str,
+    ) {
+        let mut handler = routing_test_handler();
+        let trades: Vec<_> = (0..held)
+            .map(|index| external_trade("E-1", &format!("T-{index}")))
+            .collect();
+        deliver_trades(&mut handler, &trades).await;
+
+        let sent = deliver_orders(&mut handler, &[external_order("E-1", state, filled)]).await;
+
+        // A later row that counts every held fill goes out alone
+        let later = deliver_orders(&mut handler, &[external_order("E-1", "filled", 2)]).await;
+
+        assert_eq!(sent.first().map(String::as_str), Some(expected));
+        assert_eq!(sent.len(), held + 2);
+        assert_eq!(later, ["Filled 2/2"]);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn drop_with_held_fill_and_closed_output_does_not_panic() {
+        let (mut handler, _raw_tx, out_rx) = connected_handler();
+        deliver_trades(&mut handler, &[external_trade("E-1", "T-1")]).await;
+        drop(out_rx);
+
+        assert_eq!(handler.held_fills.len(), 1);
+        drop(handler);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn full_hold_releases_oldest_fill() {
+        let (mut handler, _raw_tx, mut out_rx) = connected_handler();
+        deliver_trades(&mut handler, &[external_trade("E-1", "T-0")]).await;
+        let template = handler.held_fills[0].1.clone();
+        for index in 1..=REPLAY_CACHE_CAPACITY {
+            let mut report = template.clone();
+            report.trade_id = TradeId::from(format!("T-{index}").as_str());
+            handler.hold_fill(report);
+        }
+
+        assert_eq!(describe(&out_rx.try_recv().unwrap()), ["fill T-0"]);
+        assert!(out_rx.try_recv().is_err());
+        assert_eq!(handler.held_fills.len(), REPLAY_CACHE_CAPACITY);
+        assert_eq!(handler.held_fills[0].1.trade_id, TradeId::from("T-1"));
+    }
+
+    #[rstest]
+    #[case::unreported(
+        "filled",
+        false,
+        &["Accepted 0/2", "fill ETH-2696068", "Filled 2/2"],
+        &["Filled 2/2"]
+    )]
+    #[case::reported(
+        "filled",
+        true,
+        &["Accepted 0/2", "fill ETH-2696068", "Filled 2/2"],
+        &["Filled 2/2"]
+    )]
+    #[case::unmapped_unreported(
+        "future_state",
+        false,
+        &[],
+        &["Accepted 0/2", "fill ETH-2696068", "Filled 2/2"]
+    )]
+    #[case::unmapped_reported("future_state", true, &["fill ETH-2696068"], &["Filled 2/2"])]
+    #[tokio::test]
+    async fn untracked_edit_response_sends_new_trades_before_status(
+        #[case] state: &str,
+        #[case] is_reported: bool,
+        #[case] expected_first: &[&str],
+        #[case] expected_replay: &[&str],
+    ) {
+        let mut handler = routing_test_handler();
+        let venue_order_id = VenueOrderId::from("ETH-584830574");
+
+        if is_reported {
+            deliver_orders(&mut handler, &[order_data("open", false)]).await;
+        }
+
+        let edit = PendingRequestType::Edit {
+            venue_order_id: None,
+            causation_id: None,
+            client_order_id: ClientOrderId::from("UNKNOWN-CLIENT-ID"),
+            trader_id: TraderId::from("TRADER-001"),
+            strategy_id: StrategyId::from("S-001"),
+            instrument_id: InstrumentId::from("BTC-PERPETUAL.DERIBIT"),
+        };
+
+        handler.pending_requests.insert(42, edit.clone());
+        handler.pending_requests.insert(43, edit);
+
+        let mut response = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 42,
             "result": { "order": order_data(state, true), "trades": [trade_data()] }
         });
+        let first = deliver(&mut handler, &response.to_string()).await;
+        response["id"] = 43.into();
+        response["result"]["order"] = order_data("filled", true);
+        let replay = deliver(&mut handler, &response.to_string()).await;
 
-        let message = handler.process_raw_message(&response.to_string()).await;
-        let fill = handler.pending_outgoing.pop_front().unwrap();
-
-        match (expected_status, message) {
-            (Some(expected), Some(NautilusWsMessage::OrderStatusReports(reports))) => {
-                assert_eq!(reports.len(), 1);
-                assert_eq!(reports[0].order_status, expected);
-                assert_eq!(
-                    reports[0].venue_order_id,
-                    VenueOrderId::from("ETH-584830574")
-                );
-            }
-            (None, None) => {}
-            (_, other) => panic!("Unexpected order status outcome: {other:?}"),
-        }
-
-        let NautilusWsMessage::FillReports(reports) = fill else {
-            panic!("Expected the bundled fill report");
-        };
-
-        assert_eq!(reports.len(), 1);
-        assert_eq!(
-            reports[0].venue_order_id,
-            VenueOrderId::from("ETH-584830574")
-        );
-        assert_eq!(reports[0].trade_id, TradeId::from("ETH-2696068"));
-        assert_eq!(reports[0].last_qty, Quantity::from("2"));
-        assert_eq!(reports[0].last_px, Price::from("203.8"));
-        assert_eq!(reports[0].commission, Money::from("0.00073602 USDT"));
+        assert_eq!(first, expected_first);
+        assert_eq!(replay, expected_replay);
+        assert!(handler.held_fills.is_empty());
+        assert!(handler.reported_order_ids.contains(&venue_order_id));
         assert!(handler.order_contexts.is_empty());
-        assert!(handler.pending_outgoing.is_empty());
     }
 
     #[rstest]

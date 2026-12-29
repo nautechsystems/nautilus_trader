@@ -104,6 +104,7 @@ mod serial_tests {
 
     use crate::{
         order_list_restart::check_order_lists_restored_with_unused_ids,
+        position_archive_restart::check_archived_cycles_survive_restarts,
         position_flip::populate_flip_cache,
         position_reopen::{ReplayMode, check_netting_position_reopen},
     };
@@ -1902,6 +1903,36 @@ mod serial_tests {
         let mut conn = database.con.clone();
         let adapter = Box::new(RedisCacheDatabaseAdapter { database });
         let mut restarted = Box::pin(check_order_lists_restored_with_unused_ids(
+            adapter,
+            &database_config,
+            config,
+            trader_id,
+        ))
+        .await;
+        restarted.close().unwrap();
+
+        let keys: Vec<String> = conn.keys(format!("{trader_key}:*")).await.unwrap();
+        let _: usize = conn.del(keys).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_archived_position_cycles_survive_restarts() {
+        let _guard = redis_test_mutex().lock().await;
+        let trader_id = TraderId::from(format!("archive-{}", UUID4::new()));
+        let config = CacheConfig::default();
+        let database_config = redis_cache_config();
+        let database = RedisCacheDatabase::new(
+            trader_id,
+            UUID4::new(),
+            config.clone(),
+            database_config.clone(),
+        )
+        .await
+        .unwrap();
+        let trader_key = database.trader_key.clone();
+        let mut conn = database.con.clone();
+        let adapter = Box::new(RedisCacheDatabaseAdapter { database });
+        let mut restarted = Box::pin(check_archived_cycles_survive_restarts(
             adapter,
             &database_config,
             config,

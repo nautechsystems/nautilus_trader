@@ -75,8 +75,7 @@ use nautilus_model::{
         AccountType, AggregationSource, AggressorSide, AssetClass, BarAggregation, BarIntervalType,
         BookAction, BookType, ContingencyType, ExerciseStyle, InstrumentCloseType, LiquiditySide,
         OmsType, OptionKind, OptionPremiumStyle, OrderSide, OrderStatus, OrderType,
-        PositionAdjustmentType, PriceType, SettlementType, TimeInForce, TrailingOffsetType,
-        TriggerType,
+        PositionAdjustmentType, PriceType, SettlementType, TimeInForce, TriggerType,
     },
     events::{
         AccountState, OrderAccepted, OrderEventAny, OrderEventType, OrderFilled, OrderInitialized,
@@ -796,18 +795,13 @@ impl EmaCross {
     fn enter(&mut self, side: OrderSide) -> anyhow::Result<()> {
         let instrument_id = self.instrument_id;
         let trade_size = self.trade_size;
-        let order = self.order().market(
-            instrument_id,
-            side,
-            trade_size,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+        let order = self
+            .order()
+            .market()
+            .instrument_id(instrument_id)
+            .order_side(side)
+            .quantity(trade_size)
+            .call();
         self.submit_order(order, None, None, None)
     }
 }
@@ -925,18 +919,15 @@ impl TwapOrderStrategy {
         );
         params.insert(Ustr::from("interval_secs"), Ustr::from("1.0"));
 
-        let order = self.order().market(
-            self.instrument_id,
-            OrderSide::Buy,
-            self.quantity,
-            None,
-            None,
-            None,
-            Some(self.exec_algorithm_id),
-            Some(params),
-            None,
-            None,
-        );
+        let order = self
+            .order()
+            .market()
+            .instrument_id(self.instrument_id)
+            .order_side(OrderSide::Buy)
+            .quantity(self.quantity)
+            .exec_algorithm_id(self.exec_algorithm_id)
+            .exec_algorithm_params(params)
+            .call();
         self.submit_order(order, None, None, None)
     }
 }
@@ -966,18 +957,13 @@ impl SnapshotNettingFlip {
     fn submit_market(&mut self, side: OrderSide) -> anyhow::Result<()> {
         let instrument_id = self.instrument_id;
         let trade_size = self.trade_size;
-        let order = self.order().market(
-            instrument_id,
-            side,
-            trade_size,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+        let order = self
+            .order()
+            .market()
+            .instrument_id(instrument_id)
+            .order_side(side)
+            .quantity(trade_size)
+            .call();
         self.submit_order(order, None, None, None)
     }
 }
@@ -1078,18 +1064,13 @@ impl DataActor for OpenOptionOnQuote {
         let instrument_id = self.instrument_id;
         let trade_size = self.trade_size;
         let order_side = self.order_side;
-        let order = self.order().market(
-            instrument_id,
-            order_side,
-            trade_size,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+        let order = self
+            .order()
+            .market()
+            .instrument_id(instrument_id)
+            .order_side(order_side)
+            .quantity(trade_size)
+            .call();
         self.submit_order(order, None, None, None)
     }
 }
@@ -4307,24 +4288,17 @@ fn test_reset_after_panic_discards_gtd_expiry_before_order_id_reuse(
     let submit = |tif: TimeInForce, expiry: Option<UnixNanos>| {
         entry
             .step(|strategy| {
-                let order = strategy.order().limit(
-                    instrument_id,
-                    OrderSide::Buy,
-                    Quantity::from("1.000"),
-                    Price::from("900.00"),
-                    Some(tif),
-                    expiry,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(id),
-                );
+                let order = strategy
+                    .order()
+                    .limit()
+                    .instrument_id(instrument_id)
+                    .order_side(OrderSide::Buy)
+                    .quantity(Quantity::from("1.000"))
+                    .price(Price::from("900.00"))
+                    .time_in_force(tif)
+                    .maybe_expire_time(expiry)
+                    .client_order_id(id)
+                    .call();
                 strategy.submit_order(order, None, None, None)
             })
             .unwrap()
@@ -5256,18 +5230,13 @@ impl DataActor for ShutdownAndScheduleNewAlert {
 
     fn on_time_event(&mut self, event: &TimeEvent) -> anyhow::Result<()> {
         if event.name == "submit_timer" {
-            let order = self.order().market(
-                self.instrument_id,
-                OrderSide::Buy,
-                Quantity::from("1.000"),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            );
+            let order = self
+                .order()
+                .market()
+                .instrument_id(self.instrument_id)
+                .order_side(OrderSide::Buy)
+                .quantity(Quantity::from("1.000"))
+                .call();
             self.submit_order(order, None, None, None)?;
         } else if event.name == "shutdown_timer" {
             self.shutdown_fired.set(self.shutdown_fired.get() + 1);
@@ -6100,24 +6069,14 @@ nautilus_strategy!(CascadingStopStrategy, {
             self.stop_submitted.set(true);
             let instrument_id = self.instrument_id;
             let trade_size = self.trade_size;
-            let order = self.order().stop_market(
-                instrument_id,
-                OrderSide::Sell,
-                trade_size,
-                Price::from("900.00"),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            );
+            let order = self
+                .order()
+                .stop_market()
+                .instrument_id(instrument_id)
+                .order_side(OrderSide::Sell)
+                .quantity(trade_size)
+                .trigger_price(Price::from("900.00"))
+                .call();
             self.submit_order(order, None, None, None)
                 .expect("failed to submit cascading stop loss");
         }
@@ -6156,18 +6115,13 @@ impl DataActor for CascadingStopStrategy {
             self.entry_submitted.set(true);
             let instrument_id = self.instrument_id;
             let trade_size = self.trade_size;
-            let order = self.order().market(
-                instrument_id,
-                OrderSide::Buy,
-                trade_size,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            );
+            let order = self
+                .order()
+                .market()
+                .instrument_id(instrument_id)
+                .order_side(OrderSide::Buy)
+                .quantity(trade_size)
+                .call();
             self.submit_order(order, None, None, None)?;
         }
         Ok(())
@@ -6286,24 +6240,14 @@ impl DataActor for OrderLifecycleStrategy {
 
         if self.entry_id.get().is_none() {
             let instrument_id = self.instrument_id;
-            let order = self.order().limit(
-                instrument_id,
-                OrderSide::Buy,
-                Quantity::from("1.000"),
-                quote.ask_price,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            );
+            let order = self
+                .order()
+                .limit()
+                .instrument_id(instrument_id)
+                .order_side(OrderSide::Buy)
+                .quantity(Quantity::from("1.000"))
+                .price(quote.ask_price)
+                .call();
             self.entry_id.set(Some(order.client_order_id()));
             self.submit_order(order, None, None, None)?;
             self.record("submit_order returned");
@@ -6643,39 +6587,26 @@ impl DataActor for StopModifyRejection {
 
         match self.bar_count {
             1 | 4 if self.bar_count == 1 || self.add_entry => {
-                let order = self.order().market(
-                    self.bar_type.instrument_id(),
-                    OrderSide::Buy,
-                    Quantity::from(10),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                );
+                let order = self
+                    .order()
+                    .market()
+                    .instrument_id(self.bar_type.instrument_id())
+                    .order_side(OrderSide::Buy)
+                    .quantity(Quantity::from(10))
+                    .call();
                 self.submit_order(order, None, None, None)?;
             }
             3 => {
-                let order = self.order().stop_market(
-                    self.bar_type.instrument_id(),
-                    OrderSide::Sell,
-                    Quantity::from(10),
-                    Price::from("99.00"),
-                    None,
-                    None,
-                    None,
-                    Some(true),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(self.stop_id),
-                );
+                let order = self
+                    .order()
+                    .stop_market()
+                    .instrument_id(self.bar_type.instrument_id())
+                    .order_side(OrderSide::Sell)
+                    .quantity(Quantity::from(10))
+                    .trigger_price(Price::from("99.00"))
+                    .reduce_only(true)
+                    .client_order_id(self.stop_id)
+                    .call();
                 self.submit_order(order, None, None, None)?;
             }
             5 => {
@@ -6760,24 +6691,16 @@ impl DataActor for EmulatedStopEntryOnQuote {
         let instrument_id = self.instrument_id;
         let trade_size = self.trade_size;
         let trigger_price = self.trigger_price;
-        let order = self.order().stop_market(
-            instrument_id,
-            OrderSide::Buy,
-            trade_size,
-            trigger_price,
-            Some(TriggerType::BidAsk),
-            Some(TimeInForce::Gtc),
-            None,
-            None,
-            None,
-            None,
-            Some(TriggerType::BidAsk),
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+        let order = self
+            .order()
+            .stop_market()
+            .instrument_id(instrument_id)
+            .order_side(OrderSide::Buy)
+            .quantity(trade_size)
+            .trigger_price(trigger_price)
+            .trigger_type(TriggerType::BidAsk)
+            .emulation_trigger(TriggerType::BidAsk)
+            .call();
         self.submit_order(order, self.position_id, None, None)
     }
 }
@@ -6891,27 +6814,17 @@ impl DataActor for EmulatedTrailingStopOnQuote {
 
         let instrument_id = self.instrument_id;
         let trade_size = self.trade_size;
-        let order = self.order().trailing_stop_market(
-            instrument_id,
-            OrderSide::Buy,
-            trade_size,
-            Decimal::from(5),
-            Some(TrailingOffsetType::Price),
-            None,
-            Some(Price::from("1010.00")),
-            Some(TriggerType::BidAsk),
-            Some(TimeInForce::Gtc),
-            None,
-            None,
-            None,
-            None,
-            Some(TriggerType::BidAsk),
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+        let order = self
+            .order()
+            .trailing_stop_market()
+            .instrument_id(instrument_id)
+            .order_side(OrderSide::Buy)
+            .quantity(trade_size)
+            .trailing_offset(Decimal::from(5))
+            .trigger_price(Price::from("1010.00"))
+            .trigger_type(TriggerType::BidAsk)
+            .emulation_trigger(TriggerType::BidAsk)
+            .call();
         self.submit_order(order, None, None, None)
     }
 
@@ -7389,18 +7302,13 @@ impl DataActor for DualTimerStrategy {
         };
         let instrument_id = self.instrument_id;
         let trade_size = self.trade_size;
-        let order = self.order().market(
-            instrument_id,
-            side,
-            trade_size,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+        let order = self
+            .order()
+            .market()
+            .instrument_id(instrument_id)
+            .order_side(side)
+            .quantity(trade_size)
+            .call();
         self.submit_order(order, None, None, None)?;
         Ok(())
     }
@@ -7634,18 +7542,13 @@ impl DataActor for BarSubscriberStrategy {
 
         if let Some(quantity) = self.startup_quantity {
             let instrument_id = self.instrument_id;
-            let order = self.order().market(
-                instrument_id,
-                OrderSide::Buy,
-                quantity,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            );
+            let order = self
+                .order()
+                .market()
+                .instrument_id(instrument_id)
+                .order_side(OrderSide::Buy)
+                .quantity(quantity)
+                .call();
             self.submit_order(order, None, None, None)?;
         }
 
@@ -9636,46 +9539,27 @@ impl DataActor for AmendToTouchOnQuote {
         let (resting, touch) = self.prices;
         let quantity = Quantity::from("1.000");
         let client_order_id = ClientOrderId::from("O-AMEND-TOUCH");
+
         let order = if self.with_trigger {
-            self.order().stop_limit(
-                self.instrument_id,
-                self.side,
-                quantity,
-                resting,
-                touch,
-                Some(TriggerType::LastPrice),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(client_order_id),
-            )
+            self.order()
+                .stop_limit()
+                .instrument_id(self.instrument_id)
+                .order_side(self.side)
+                .quantity(quantity)
+                .price(resting)
+                .trigger_price(touch)
+                .trigger_type(TriggerType::LastPrice)
+                .client_order_id(client_order_id)
+                .call()
         } else {
-            self.order().limit(
-                self.instrument_id,
-                self.side,
-                quantity,
-                resting,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(client_order_id),
-            )
+            self.order()
+                .limit()
+                .instrument_id(self.instrument_id)
+                .order_side(self.side)
+                .quantity(quantity)
+                .price(resting)
+                .client_order_id(client_order_id)
+                .call()
         };
         self.submit_order(order, None, None, None)?;
         self.modify_order(client_order_id, None, Some(touch), None, None, None)
@@ -9831,18 +9715,13 @@ impl DataActor for CloseOnStop {
         self.opened = true;
         let instrument_id = self.instrument_id;
         let trade_size = self.trade_size;
-        let order = self.order().market(
-            instrument_id,
-            OrderSide::Buy,
-            trade_size,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+        let order = self
+            .order()
+            .market()
+            .instrument_id(instrument_id)
+            .order_side(OrderSide::Buy)
+            .quantity(trade_size)
+            .call();
         self.submit_order(order, None, None, None)
     }
 }
@@ -10123,24 +10002,15 @@ impl CancelAllSeeder {
             OrderSide::Buy => Price::from("900.00"),
             OrderSide::Sell => Price::from("1100.00"),
         };
-        let order = self.order().limit(
-            instrument_id,
-            side,
-            Quantity::from("1.000"),
-            price,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+
+        let order = self
+            .order()
+            .limit()
+            .instrument_id(instrument_id)
+            .order_side(side)
+            .quantity(Quantity::from("1.000"))
+            .price(price)
+            .call();
         self.recorded.borrow_mut().push(order.client_order_id());
         self.submit_order(order, None, None, None)?;
         self.submitted[index] = true;
@@ -10229,24 +10099,15 @@ impl CancelAllCaller {
             OrderSide::Buy => Price::from("900.00"),
             OrderSide::Sell => Price::from("1100.00"),
         };
-        let order = self.order().limit(
-            self.instrument_id,
-            side,
-            Quantity::from("1.000"),
-            price,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+
+        let order = self
+            .order()
+            .limit()
+            .instrument_id(self.instrument_id)
+            .order_side(side)
+            .quantity(Quantity::from("1.000"))
+            .price(price)
+            .call();
         self.recorded.borrow_mut().push(order.client_order_id());
         self.submit_order(order, None, None, None)
     }
@@ -10470,24 +10331,14 @@ impl DataActor for CancelOnStop {
         let instrument_id = self.instrument_id;
         let trade_size = self.trade_size;
         let limit_price = self.limit_price;
-        let order = self.order().limit(
-            instrument_id,
-            OrderSide::Buy,
-            trade_size,
-            limit_price,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+        let order = self
+            .order()
+            .limit()
+            .instrument_id(instrument_id)
+            .order_side(OrderSide::Buy)
+            .quantity(trade_size)
+            .price(limit_price)
+            .call();
         self.submit_order(order, None, None, None)
     }
 }
@@ -10855,18 +10706,13 @@ impl DataActor for OpenOnEveryQuote {
     fn on_quote(&mut self, _quote: &QuoteTick) -> anyhow::Result<()> {
         let instrument_id = self.instrument_id;
         let trade_size = self.trade_size;
-        let order = self.order().market(
-            instrument_id,
-            OrderSide::Buy,
-            trade_size,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+        let order = self
+            .order()
+            .market()
+            .instrument_id(instrument_id)
+            .order_side(OrderSide::Buy)
+            .quantity(trade_size)
+            .call();
         self.submit_order(order, None, None, None)
     }
 }
@@ -10925,18 +10771,13 @@ impl DataActor for OpenOnFirstBar {
         }
         self.submitted = true;
 
-        let order = self.order().market(
-            self.instrument_id,
-            OrderSide::Buy,
-            Quantity::from("1.000"),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+        let order = self
+            .order()
+            .market()
+            .instrument_id(self.instrument_id)
+            .order_side(OrderSide::Buy)
+            .quantity(Quantity::from("1.000"))
+            .call();
         self.submit_order(order, None, None, None)
     }
 
@@ -11560,18 +11401,13 @@ impl DataActor for MultiInstrumentCloseOnStop {
         }
         self.opened[idx] = true;
         let trade_size = self.trade_size;
-        let order = self.order().market(
-            quote.instrument_id,
-            OrderSide::Buy,
-            trade_size,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+        let order = self
+            .order()
+            .market()
+            .instrument_id(quote.instrument_id)
+            .order_side(OrderSide::Buy)
+            .quantity(trade_size)
+            .call();
         self.submit_order(order, None, None, None)
     }
 }
@@ -12010,24 +11846,15 @@ impl TradeFillChain {
         price: Price,
         id: ClientOrderId,
     ) -> anyhow::Result<()> {
-        let order = self.order().limit(
-            self.instrument_id,
-            side,
-            quantity,
-            price,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(id),
-        );
+        let order = self
+            .order()
+            .limit()
+            .instrument_id(self.instrument_id)
+            .order_side(side)
+            .quantity(quantity)
+            .price(price)
+            .client_order_id(id)
+            .call();
         self.submit_order(order, None, None, None)
     }
 }
@@ -12107,24 +11934,15 @@ impl DataActor for NativeMarkStop {
             "990.00"
         });
 
-        let order = self.order().stop_market(
-            self.instrument_id,
-            self.side,
-            Quantity::from("1.000"),
-            trigger,
-            Some(self.trigger_type),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+        let order = self
+            .order()
+            .stop_market()
+            .instrument_id(self.instrument_id)
+            .order_side(self.side)
+            .quantity(Quantity::from("1.000"))
+            .trigger_price(trigger)
+            .trigger_type(self.trigger_type)
+            .call();
         self.submit_order(order, None, None, None)
     }
 }

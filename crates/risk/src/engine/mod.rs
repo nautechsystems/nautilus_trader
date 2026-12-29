@@ -66,6 +66,7 @@ use ustr::Ustr;
 
 type SubmitCommandFn = Box<dyn Fn(TradingCommand)>;
 type ModifyOrderFn = Box<dyn Fn(ModifyOrder)>;
+type TradingStateObserverFn = Box<dyn Fn(TradingState)>;
 
 /// Central risk management engine that validates and controls trading operations.
 ///
@@ -79,6 +80,8 @@ pub struct RiskEngine {
     cache: Rc<RefCell<Cache>>,
     portfolio: Portfolio,
     trading_state: TradingState,
+    trading_state_observer: Option<(u64, TradingStateObserverFn)>,
+    next_trading_state_observer_id: u64,
     config: RiskEngineConfig,
     max_notional_per_order: AHashMap<InstrumentId, Decimal>,
     throttler_submit: Throttler<TradingCommand, SubmitCommandFn>,
@@ -115,12 +118,15 @@ impl RiskEngine {
         let throttler_modify =
             Self::create_modify_throttler(&config, Rc::clone(&clock), Rc::clone(&cache));
         let max_notional_per_order = config.max_notional_per_order.clone();
+        let trading_state = config.initial_trading_state;
 
         Self {
             clock,
             cache,
             portfolio,
-            trading_state: TradingState::Active,
+            trading_state,
+            trading_state_observer: None,
+            next_trading_state_observer_id: 1,
             config,
             max_notional_per_order,
             throttler_submit,
@@ -412,9 +418,47 @@ impl RiskEngine {
         self.handle_position_event(event);
     }
 
+    /// Registers a direct observer notified whenever the trading state changes.
+    ///
+    /// Returns an opaque token required to clear the registration via
+    /// [`Self::clear_trading_state_observer`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a trading state observer is already registered.
+    pub fn set_trading_state_observer(
+        &mut self,
+        observer: TradingStateObserverFn,
+    ) -> Result<u64, &'static str> {
+        if self.trading_state_observer.is_some() {
+            return Err("A trading state observer is already registered");
+        }
+
+        let token = self.next_trading_state_observer_id;
+        self.next_trading_state_observer_id = self.next_trading_state_observer_id.wrapping_add(1);
+        self.trading_state_observer = Some((token, observer));
+        Ok(token)
+    }
+
+    /// Clears the registered trading state observer when `token` matches the active registration.
+    pub fn clear_trading_state_observer(&mut self, token: u64) -> bool {
+        if self
+            .trading_state_observer
+            .as_ref()
+            .is_some_and(|(active, _)| *active == token)
+        {
+            self.trading_state_observer = None;
+            return true;
+        }
+
+        false
+    }
+
     /// Sets the trading state for risk control enforcement.
     ///
-    /// [`TradingState::Halted`] denies all new submit and modify commands.
+    /// [`TradingState::Halted`] denies all new submit and modify commands. Subscribers on the
+    /// `events.risk` topic run synchronously while the risk engine is mutably borrowed, so
+    /// Rust handlers must not borrow `RiskEngine` directly from that callback.
     pub fn set_trading_state(&mut self, state: TradingState) {
         if state == self.trading_state {
             log::warn!("No change to trading state: already set to {state:?}");
@@ -422,6 +466,10 @@ impl RiskEngine {
         }
 
         self.trading_state = state;
+
+        if let Some((_, observer)) = &self.trading_state_observer {
+            observer(state);
+        }
 
         let ts_now = self.clock.borrow().timestamp_ns();
         let trader_id = get_message_bus().borrow().trader_id;
@@ -432,7 +480,14 @@ impl RiskEngine {
 
         msgbus::publish_any(MessagingSwitchboard::risk_events_topic(), &event);
 
-        log::info!("Trading state set to {state:?}");
+        if self.config.bypass && state != TradingState::Active {
+            log::warn!(
+                "Trading state set to {state:?} while risk engine bypass is enabled; \
+                 submissions and modifications remain bypassed"
+            );
+        } else {
+            log::info!("Trading state set to {state:?}");
+        }
     }
 
     /// Sets the maximum notional value per order for the specified instrument.
@@ -462,8 +517,8 @@ impl RiskEngine {
         self.command_count = 0;
         self.event_count = 0;
 
-        if self.trading_state != TradingState::Active {
-            self.set_trading_state(TradingState::Active);
+        if self.trading_state != self.config.initial_trading_state {
+            self.set_trading_state(self.config.initial_trading_state);
         }
 
         log::info!("Reset");
@@ -471,6 +526,7 @@ impl RiskEngine {
 
     /// Disposes of the risk engine, releasing resources.
     pub fn dispose(&mut self) {
+        self.trading_state_observer = None;
         log::info!("Disposed");
     }
 
@@ -553,6 +609,10 @@ impl RiskEngine {
         );
 
         map.insert("debug".to_string(), self.config.debug.to_string());
+        map.insert(
+            "initial_trading_state".to_string(),
+            self.config.initial_trading_state.to_string(),
+        );
         map
     }
 

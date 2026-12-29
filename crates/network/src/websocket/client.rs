@@ -285,7 +285,6 @@ impl WebSocketClientInner {
     /// # Errors
     ///
     /// Returns an error if the exponential backoff configuration is invalid.
-    #[allow(unknown_lints, reason = "Clippy lint is unavailable on Rust 1.97")]
     #[expect(
         clippy::unused_async,
         clippy::unused_async_trait_impl,
@@ -665,7 +664,6 @@ impl WebSocketClientInner {
     /// established, the proxy refuses the tunnel, or the WebSocket handshake is rejected by the
     /// peer. Also returns an error if the Sockudo backend is selected without the
     /// `transport-sockudo` feature.
-    #[inline]
     pub async fn connect_with_server(
         url: &str,
         headers: Vec<(String, String)>,
@@ -829,7 +827,6 @@ impl WebSocketClientInner {
     /// A SOCKS or other unsupported proxy scheme is an error; the client never
     /// falls back to a direct connection. Only available in production builds; the
     /// turmoil simulator does not model arbitrary outbound TCP via a proxy.
-    #[inline]
     #[cfg(not(feature = "turmoil"))]
     async fn connect_tungstenite_via_proxy(
         url: &str,
@@ -859,9 +856,7 @@ impl WebSocketClientInner {
 
     /// Turmoil simulator variant: HTTP `CONNECT` tunneling is not supported
     /// under the simulator so any proxy URL is rejected up front.
-    #[inline]
     #[cfg(feature = "turmoil")]
-    #[allow(unknown_lints, reason = "Clippy lint is unavailable on Rust 1.97")]
     #[expect(
         clippy::unused_async,
         clippy::unused_async_trait_impl,
@@ -922,7 +917,6 @@ impl WebSocketClientInner {
     /// Under the turmoil simulator, only plaintext `ws://` is supported (the
     /// simulator does not model TLS), so a `wss://` URL returns
     /// [`TransportError::Tls`] up front.
-    #[inline]
     #[cfg(feature = "transport-sockudo")]
     async fn connect_sockudo(
         url: &str,
@@ -974,7 +968,6 @@ impl WebSocketClientInner {
     ///
     /// A SOCKS or other unsupported proxy scheme is an error, matching the
     /// Tungstenite path.
-    #[inline]
     #[cfg(all(feature = "transport-sockudo", not(feature = "turmoil")))]
     async fn connect_sockudo_via_proxy(
         url: &str,
@@ -999,9 +992,7 @@ impl WebSocketClientInner {
 
     /// Turmoil simulator variant: HTTP `CONNECT` tunneling is not modeled under
     /// the simulator so any proxy URL is rejected up front.
-    #[inline]
     #[cfg(all(feature = "transport-sockudo", feature = "turmoil"))]
-    #[allow(unknown_lints, reason = "Clippy lint is unavailable on Rust 1.97")]
     #[expect(
         clippy::unused_async,
         clippy::unused_async_trait_impl,
@@ -3749,7 +3740,6 @@ impl WebSocketClient {
     /// Returns an error if:
     /// - The payload exceeds 125 bytes, the RFC 6455 control-frame limit.
     /// - The writer channel is broken or its control allowance is full.
-    #[allow(unknown_lints, reason = "Clippy lint is unavailable on Rust 1.97")]
     #[expect(
         clippy::unused_async,
         clippy::unused_async_trait_impl,
@@ -3778,7 +3768,6 @@ impl WebSocketClient {
     /// Returns an error if:
     /// - The payload exceeds 125 bytes, the RFC 6455 control-frame limit.
     /// - The writer channel is broken or its control allowance is full.
-    #[allow(unknown_lints, reason = "Clippy lint is unavailable on Rust 1.97")]
     #[expect(
         clippy::unused_async,
         clippy::unused_async_trait_impl,

@@ -587,7 +587,8 @@ Before trading, approve the integrator with a non-maker-only key on the same acc
 
 To revoke approval on either mainnet when leaving the adapter, send `ApproveIntegrator` with
 `approval_expiry = 0` and zero maximum fees. The next execution-client startup with a non-maker-only
-key renews zero-fee approval on every tier of either mainnet. The commands below support Lighter Mainnet only.
+key renews zero-fee approval on every tier of either mainnet. The commands below support Lighter only,
+not Robinhood, and select Mainnet by default.
 
 ```bash
 export LIGHTER_API_KEY_INDEX=5
@@ -596,6 +597,9 @@ export LIGHTER_ACCOUNT_INDEX=123456
 cargo run -p nautilus-lighter --bin lighter-integrator-revoke           # Lighter Mainnet
 ```
 
+The command accepts at most one argument, `mainnet` (default) or `testnet`, and rejects unknown or extra
+arguments.
+
 Script source:
 [`crates/adapters/lighter/bin/integrator_revoke.rs`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/lighter/bin/integrator_revoke.rs).
 
@@ -603,11 +607,33 @@ Script source:
 # Python (PyO3 binding) - reads the same env vars as the Rust bin
 from nautilus_trader.adapters.lighter import revoke_lighter_integrator
 
-await revoke_lighter_integrator()  # Lighter Mainnet (default)
+print(await revoke_lighter_integrator())  # Lighter Mainnet (default)
 ```
 
-The Rust command displays the action and waits for Enter before signing or sending. Abort with `Ctrl+C`
-if it is wrong. The Python binding does not prompt; review the active environment variables before calling it.
+- **Rust command**: Displays the action and waits for confirmation before it contacts the venue. Only Enter
+  on an empty line confirms. On any other text or at the end of input, it sends nothing and exits with an
+  error. Abort with `Ctrl+C` if the action is wrong.
+- **Python binding**: Does not prompt. Review the active environment variables before calling it.
+
+#### Checking the result
+
+Both return once the venue accepts the transaction. A submitted revocation is
+[not proof that the venue executed it](https://docs.lighter.xyz/developers/getting-started/core-concepts#transaction-lifecycle).
+Look up the transaction hash from the output on the selected network's
+[REST URL](#deployments-and-environments):
+
+```bash
+curl "https://mainnet.zklighter.elliot.ai/api/v1/tx?by=hash&value=TX_HASH"
+```
+
+The [`status`](https://docs.lighter.xyz/developers/reference/data-structures-constants-and-errors#transaction-status-mapping)
+is `2` when the venue executed the transaction, `0` when it failed, and `1` or `3` while it is pending.
+With status `2`, an error in the `ae` field of `event_info` also means that the revocation failed.
+
+If the submission fails, the outcome can be unknown. The error of the Rust command names the transaction
+hash and nonce. Follow
+[Retrying safely](https://docs.lighter.xyz/developers/getting-started/core-concepts#retrying-safely) before
+you retry.
 
 ## Data subscriptions
 
@@ -686,6 +712,32 @@ from lowercase OHLC. Nautilus bar history uses lowercase OHLC and leaves the opt
 
 See [Funding rates](#funding-rates) for live and historical funding semantics.
 
+### Data request results
+
+While the data event receiver is open, the data client completes each accepted request for instruments, book
+snapshots, trades, bars, or funding rates exactly once, with its original request ID:
+
+- **Success**: The client emits a response. An empty bars or funding rates response means that no rows matched. For
+  perpetual and spot trades, it means that no recent trade matched, because the request covers recent trades only.
+- **Failure**: The client emits `DataRequestFailed` with the reason. This includes a venue error, and a
+  `request_instrument` call for an unlisted instrument or for a binary option while `binary_options` is unset.
+- **Shutdown**: Stopping, disconnecting, resetting, or disposing of the client cancels pending requests. Each
+  one completes with `DataRequestFailed` and without data. If the result of a request is already complete at that
+  moment, the client can still deliver the response instead.
+
+The client refuses a request it cannot start, such as a bar request for an instrument it has not loaded, or any
+new request between shutdown and reconnection. The data engine completes a refused request as failed.
+
+A failure other than a cancellation can carry data:
+
+- **Bars and funding rates**: The failure includes any rows from completed pages, oldest first and within the
+  request `limit`. No page is missing between these rows, only the end of the range. To continue a request that
+  set `start`, move `start` to just after the `ts_init` of the last row, and subtract the received rows from any
+  `limit`. A repeat of the whole range delivers the same rows again.
+- **Trades, instruments, and book snapshots**: The failure includes no data. Binary option trade pages arrive
+  newest first, so a partial result would lack the older trades. When binary option discovery fails,
+  `request_instruments` publishes no definitions.
+
 ### Unsupported data requests
 
 `request_quotes` is not implemented: the adapter's REST endpoints provide no timestamped quote snapshot
@@ -735,9 +787,9 @@ Deltas and depth share a recovery episode for each market:
 Recovery never ends in a failed state. Rejected replacements and subscriptions replayed after reconnect keep
 retrying at the growing interval. A late snapshot still restores the book.
 
-A venue rejection attributed to the book (`30012` or `23001`) fails a waiting initial subscribe call, even
-during recovery. The adapter keeps subscribing only if another consumer remains. Later subscriptions start
-afresh, and other markets recover independently.
+A venue rejection attributed to the book (`30012`, `23001`, or `30005`) fails a waiting initial
+subscribe call, even during recovery. The adapter keeps subscribing only if another consumer remains. Later
+subscriptions start afresh, and other markets recover independently.
 
 See [Order book recovery ownership](../developer_guide/adapters.md#order-book-recovery-ownership)
 for the shared recovery machinery and adapter responsibilities.
@@ -1230,14 +1282,17 @@ becomes ambiguous. A local refusal preserves the earlier probe.
 #### Cancel before acceptance
 
 You can request cancellation before `OrderAccepted`, including during a taker delay. Until the venue order ID
-is known, the adapter targets the order's client order index, and the cancel normally executes after the create
-on the same API key. The outcome depends on the order:
+is known, the adapter targets the order's client order index. The cancel uses the same API key as the create
+and normally takes a higher nonce, so the create executes first. The outcome depends on the order:
 
 - **Resting order**: Emits `OrderAccepted`, then `OrderCanceled`. `OrderAccepted` moves the order from
-  `PENDING_CANCEL` to `ACCEPTED` even though the cancel is still pending. If an order status query reports the
-  cancellation before the WebSocket reports the order, emits only `OrderCanceled`.
-- **Refused cancel**: Emits `OrderCancelRejected`, which can arrive before `OrderAccepted`. The refusal does not
-  close the order. A cancel requested while an order list is being sent can execute first and be refused.
+  `PENDING_CANCEL` to `ACCEPTED` even though the cancel is still pending. If the WebSocket update that
+  confirms acceptance also shows a reduced quantity or a triggered conditional limit, the adapter next emits
+  `OrderUpdated`, `OrderTriggered`, or both in that order.
+- **Resting order, status query first**: If an order status query reports the cancellation before the
+  WebSocket reports the order, `OrderCanceled` can arrive without an earlier `OrderAccepted`.
+- **Refused cancel**: Emits `OrderCancelRejected`, which can arrive before `OrderAccepted`.
+  The refusal does not close the order.
 - **Child of a native group**: Emits only `OrderCanceled`, without a venue order ID, when the venue creates and
   cancels the child before reporting it open.
 - **Create ends first**: Emits the order's own outcome, such as `OrderRejected` or an IOC `OrderCanceled`. If
@@ -1550,7 +1605,8 @@ native trades account for that quantity.
 Startup mass status can include queued WebSocket trades when matching order reports and the venue
 position confirm their effect. Other queued trades stay on the live stream, and mass status marks
 the reports incomplete. It retains unrelated REST orders and fills. It can also reuse an earlier
-snapshot when the venue evidence establishes the position before the queued trades.
+snapshot when the venue evidence establishes the position before the queued trades. For a perpetual, this
+reuse also needs current [coverage](#position-snapshots-and-updates).
 
 The adapter waits briefly when a new REST-only fill lacks matching order or position evidence.
 It also waits for missing trades when a REST `Filled` report describes an external order accepted
@@ -1618,8 +1674,32 @@ Perpetuals use one net position per market. Spot balances use account asset stat
   cache without affecting cached binary option positions.
 - Retains cached positions for unmapped or unparsable rows to prevent false flat reports.
 
-Reconnect invalidates snapshot market coverage. Bounded reconciliation reports an absent touched market
-as flat only with current coverage. Unmapped or malformed rows leave mass status incomplete instead of proving flat.
+Reconnect invalidates snapshot market coverage, and only a new `subscribed/account_all_positions`
+snapshot restores it. A market with an unmapped or malformed row also lacks coverage until a later
+snapshot covers it or an update brings a valid row. Bounded reconciliation reports an absent touched
+market as flat only with current coverage. While a market lacks coverage:
+
+- **Position queries** fail when their scope includes the market.
+- **Mass status** omits a cached perpetual position, logs a warning, and remains incomplete. Markets with
+  coverage are still reported.
+- **Historical fills** in a startup lookback follow the
+  [order-only projection](../concepts/execution/reconciliation.md#order-only-fill-projection) rules.
+
+Missing coverage alone does not delay startup. If a snapshot arrives during the startup queries and shows
+a changed position, startup fails unless [trade evidence](#startup-position-checks) explains the change
+or the node's cached position already matches. Restart the node to connect with a new snapshot.
+
+:::warning
+When startup omits a perpetual position, the node can start with a missing or incorrect position. A later
+fill that reduces the venue position can then open a position on the opposite side in the node. The node
+keeps it until a position check corrects it, because a later venue snapshot only logs the difference.
+
+To correct the position, set `position_check_interval_secs` on `LiveExecutionEngineConfig`.
+[Position checks](../concepts/execution/reconciliation_runtime.md#position-checks) are disabled by default
+and need complete account coverage. A correction without matching fills also needs
+`generate_missing_orders`, which is enabled by default. A recent fill that cannot be applied delays it
+until `position_check_threshold_ms` has passed.
+:::
 
 Incremental `update/account_all_positions` frames replace nonzero positions, flatten explicit zeros,
 and retain omitted markets. Empty updates retain all positions.
@@ -1946,12 +2026,20 @@ the next reconnect.
 - **Subscription-limit rejection (`23001`)**: Fails the rejected subscribe calls, and the data client logs each
   error. Accepted subscriptions keep running. Unsubscribe from other channels before subscribing again, or
   split the markets across clients within the limits for your IP.
-- **Rejection attribution**: Lighter does not name the channel in a `23001` rejection. If one arrives after its
-  subscribe was retried, canceled, or timed out, the adapter can fail a different pending subscribe.
-  Subscribe to that channel again.
-- **Disabled snapshot deadline**: With `book_snapshot_timeout_secs = 0`, a book subscribe that Lighter never
-  answers can leave a subscribe rejected with `23001` waiting until you unsubscribe the book or the connection
-  resets.
+- **Invalid-channel rejection (`30005`)**: Fails subscribe calls for channels that Lighter does not serve, such
+  as those of a delisted market, and the data client logs each error. Accepted subscriptions keep running.
+  Lighter still accepts subscriptions for some inactive markets, so the outcome depends on its answer and not
+  on the market status.
+- **Rejection attribution**: Lighter does not name the channel in a `23001` or `30005` rejection. The adapter
+  waits for the answers to the other subscribes in flight before it fails the rejected one. If both codes
+  arrive during that wait, the error can name both. If a rejection arrives after its subscribe was retried,
+  canceled, or timed out, the adapter can fail a different pending subscribe with that code, even when its
+  channel is valid. Subscribe to that channel again. The adapter retries pending subscribes itself when Lighter
+  reports a rate limit, or when a canceled subscribe leaves it unclear which one was rejected.
+- **Unanswered subscribes**: A subscribe that Lighter never answers can leave a subscribe rejected with `23001`
+  or `30005` waiting until the connection resets. For books, that wait applies only with
+  `book_snapshot_timeout_secs = 0`. If Lighter accepted the unanswered subscribe, unsubscribing from its
+  channel also ends the wait.
 
 ### Historical request limits
 
@@ -1959,10 +2047,11 @@ Bar, funding, and binary option trade history cap at 500 REST pages: up to 250,0
 funding intervals, or 50,000 binary option trades. Completion on the final page succeeds, as does an
 explicit-`start` bar or funding request satisfying its explicit `limit`.
 
-Uncovered bar or funding ranges return `LighterHttpError::HistoryIncomplete` without partial history or
-retry, and the data client logs the error without emitting a response. Exhausted or stalled binary
-option trade pagination returns `LighterHttpError::Parse`; the data client logs the error and emits
-`DataEvent::RequestFailed`. Narrow the range to continue.
+Uncovered bar or funding ranges return `LighterHttpError::HistoryIncomplete` without retry. Exhausted or
+stalled binary option trade pagination returns `LighterHttpError::Parse`. The data client completes either
+request as failed; see [Data request results](#data-request-results) for the rows that a failure includes.
+Narrow the range to continue. For binary option trades, use a later `start`: an earlier `end` does not reduce
+the number of pages.
 
 ## Volume quota and no-fill quoting
 
@@ -2039,8 +2128,9 @@ subscription does not require an initial transaction update.
 Only `subscribed/account_all_positions` satisfies position readiness; live updates do not.
 REST account payloads are never a fallback.
 
-Transparent reconnects and auth rotations do not re-enter `connect()`. Positions persist until the next
-`subscribed/account_all_positions` applies snapshot replacement rules. Live updates merge without evicting
+Transparent reconnects and auth rotations do not re-enter `connect()`. Cached positions persist until
+the next `subscribed/account_all_positions` applies snapshot replacement rules, but a reconnect
+invalidates their [coverage](#position-snapshots-and-updates). Live updates merge without evicting
 omitted markets.
 
 ## API credentials
@@ -2256,6 +2346,57 @@ inactive-order and fill replay in startup mass status.
 - [Data structures, constants, and errors](https://docs.lighter.xyz/developers/reference/data-structures-constants-and-errors)
 - [REST OpenAPI](https://raw.githubusercontent.com/elliottech/lighter-python/main/openapi.json)
 - [WebSocket reference](https://docs.lighter.xyz/api/websocket)
+
+## Deterministic simulation testing
+
+Run the Rust tests for the [adapter DST contract](../concepts/dst.md#adapter-dst-contract) from
+the repository root. The tests start local peers and supply synthetic credentials.
+
+```bash
+RUSTFLAGS="--cfg madsim -Dwarnings" MADSIM_TEST_SEED=42 cargo nextest run --locked \
+  -p nautilus-lighter --lib --test integration --no-default-features --features simulation \
+  --cargo-profile nextest -E 'test(dst::)' --retries 0
+```
+
+To compare runs in fresh processes, add `--no-capture` and run the command twice with the same
+seed. Compare the `DST_TRACE` and `DST_DOMAIN` lines for each integration test.
+
+### Custom simulations
+
+- Point `base_url_http` and `base_url_ws` at local `http://` and `ws://` peers.
+  Select `TransportBackend::Tungstenite`. The default client configurations select Sockudo.
+- With `simulation` and `cfg(madsim)`, the adapter ignores credential environment
+  variables. It accepts only account index `1234`, API key index `5`, and a key with every byte set
+  to `0x01` (40 bytes for Schnorr or 32 for ECDSA). Never fund these keys.
+- Run Schnorr signing inside Madsim so the signer can draw seeded nonces.
+
+### Tested scope
+
+The `check-dst-conventions` hook covers the adapter's Rust source except Python bindings and signing
+test fixtures. The tests use a simulated clock and scripted peers.
+
+- Market data tests check quotes, trades, book snapshots and deltas, gap recovery, resubscription,
+  instrument refresh, and shutdown.
+- Instrument requests retry after a transient error and report a correlated failure when the peer
+  closes every HTTP connection before responding.
+- History tests check the default time windows for candles and funding rates.
+- Private account tests check replay and balance ordering. Authenticated HTTP retries reuse the
+  original authorization header.
+- Perpetual order tests check startup, limit order rejection, acceptance, fills, duplicate trades,
+  stale updates, and repeated shutdown. The modify test submits three orders with consecutive
+  nonces, then modifies and cancels the first order using the next two nonces. While the modify
+  is pending, the client holds cancellations for the other two orders. It publishes the order
+  update first, then the cancellations in client order ID order.
+- If the peer disconnects before acknowledging a submission, the client looks up the original
+  transaction hash after reconnecting. A missing receipt leaves the order unresolved without
+  resubmission or rejection.
+- Binary option tests check market statistics ordering and the settlement refresh cooldown.
+
+### Limits
+
+These tests do not establish deterministic market or conditional orders, resolution of late
+receipts, engine reconciliation, or end-to-end binary option settlement. The comparison excludes
+live venue state, TCP, TLS, WebSocket handshake keys, and operating system scheduling.
 
 ## Contributing
 

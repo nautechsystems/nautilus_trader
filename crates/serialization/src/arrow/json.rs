@@ -21,8 +21,9 @@ use std::{
 
 use arrow::{
     array::{
-        Array, ArrayRef, BooleanArray, BooleanBuilder, Float64Array, Float64Builder, StringBuilder,
-        StringDictionaryBuilder, TimestampNanosecondArray, UInt64Array, UInt64Builder,
+        Array, ArrayBuilder, ArrayRef, BooleanArray, BooleanBuilder, Float64Array, Float64Builder,
+        StringBuilder, StringDictionaryBuilder, TimestampNanosecondArray, UInt64Array,
+        UInt64Builder,
     },
     datatypes::{DataType, Field, Int8Type, Schema},
     error::ArrowError,
@@ -415,7 +416,8 @@ fn encode_utf8_column(
     field: JsonFieldSpec,
     rows: &[Map<String, Value>],
 ) -> Result<ArrayRef, ArrowError> {
-    let mut builder = StringBuilder::new();
+    let data_capacity = string_data_capacity(rows.len());
+    let mut builder = StringBuilder::with_capacity(rows.len(), data_capacity);
 
     for row in rows {
         match require_value(field, row.get(field.name))? {
@@ -424,14 +426,15 @@ fn encode_utf8_column(
         }
     }
 
-    Ok(Arc::new(builder.finish()))
+    Ok(finish_string_column(builder))
 }
 
 fn encode_utf8_json_column(
     field: JsonFieldSpec,
     rows: &[Map<String, Value>],
 ) -> Result<ArrayRef, ArrowError> {
-    let mut builder = StringBuilder::new();
+    let data_capacity = string_data_capacity(rows.len());
+    let mut builder = StringBuilder::with_capacity(rows.len(), data_capacity);
 
     for row in rows {
         match require_value(field, row.get(field.name))? {
@@ -442,14 +445,16 @@ fn encode_utf8_json_column(
         }
     }
 
-    Ok(Arc::new(builder.finish()))
+    Ok(finish_string_column(builder))
 }
 
 fn encode_enum_dictionary_column(
     field: JsonFieldSpec,
     rows: &[Map<String, Value>],
 ) -> Result<ArrayRef, ArrowError> {
-    let mut builder = StringDictionaryBuilder::<Int8Type>::new();
+    let data_capacity = string_data_capacity(rows.len());
+    let mut builder =
+        StringDictionaryBuilder::<Int8Type>::with_capacity(rows.len(), 0, data_capacity);
 
     for row in rows {
         match require_value(field, row.get(field.name))? {
@@ -460,14 +465,25 @@ fn encode_enum_dictionary_column(
         }
     }
 
-    Ok(Arc::new(builder.finish()))
+    Ok(finish_string_column(builder))
+}
+
+fn string_data_capacity(rows: usize) -> usize {
+    // A single append cannot trigger repeated growth. Otherwise keep Arrow's byte capacity
+    if rows <= 1 { 0 } else { 1024 }
+}
+
+fn finish_string_column(mut builder: impl ArrayBuilder) -> ArrayRef {
+    let mut column = builder.finish();
+    column.shrink_to_fit();
+    column
 }
 
 fn encode_u64_column(
     field: JsonFieldSpec,
     rows: &[Map<String, Value>],
 ) -> Result<ArrayRef, ArrowError> {
-    let mut builder = UInt64Builder::new();
+    let mut builder = UInt64Builder::with_capacity(rows.len());
 
     for row in rows {
         match require_value(field, row.get(field.name))? {
@@ -498,7 +514,7 @@ fn encode_f64_column(
     field: JsonFieldSpec,
     rows: &[Map<String, Value>],
 ) -> Result<ArrayRef, ArrowError> {
-    let mut builder = Float64Builder::new();
+    let mut builder = Float64Builder::with_capacity(rows.len());
 
     for row in rows {
         match require_value(field, row.get(field.name))? {
@@ -514,7 +530,7 @@ fn encode_bool_column(
     field: JsonFieldSpec,
     rows: &[Map<String, Value>],
 ) -> Result<ArrayRef, ArrowError> {
-    let mut builder = BooleanBuilder::new();
+    let mut builder = BooleanBuilder::with_capacity(rows.len());
 
     for row in rows {
         match require_value(field, row.get(field.name))? {
@@ -874,6 +890,47 @@ mod tests {
         let error = encode_batch("Record", &HashMap::new(), &rows, &FIELDS[..1]).unwrap_err();
 
         assert!(matches!(error, ArrowError::InvalidArgumentError(message) if message == expected));
+    }
+
+    #[rstest]
+    #[case::utf8(JsonFieldSpec::utf8("value", true))]
+    #[case::utf8_json(JsonFieldSpec::utf8_json("value", true))]
+    #[case::dictionary(JsonFieldSpec::enum_dictionary("value", true))]
+    #[case::integer(JsonFieldSpec::u64("value", true))]
+    #[case::float(JsonFieldSpec::f64("value", true))]
+    #[case::boolean(JsonFieldSpec::boolean("value", true))]
+    fn encode_column_sizes_buffers_by_row_count(#[case] field: JsonFieldSpec) {
+        let rows = vec![Map::new(); 1024];
+        let single = encode_column(field, &rows[..1]).unwrap();
+        let full = encode_column(field, &rows).unwrap();
+
+        assert_eq!(single.null_count(), 1);
+        assert_eq!(full.null_count(), 1024);
+        assert!(single.get_buffer_memory_size() < full.get_buffer_memory_size());
+    }
+
+    #[rstest]
+    #[case::utf8(JsonFieldSpec::utf8("value", false), 1000)]
+    #[case::utf8_json(JsonFieldSpec::utf8_json("value", false), 998)]
+    #[case::dictionary(JsonFieldSpec::enum_dictionary("value", false), 1000)]
+    fn encode_column_limits_unused_string_capacity(
+        #[case] field: JsonFieldSpec,
+        #[case] len: usize,
+    ) {
+        let rows: Vec<_> = (0..65)
+            .map(|i| {
+                let value = format!("{i:0len$}");
+                Map::from_iter([("value".to_string(), Value::from(value))])
+            })
+            .collect();
+
+        let metadata = HashMap::new();
+        let batch = encode_batch("Record", &metadata, &rows, &[field]).unwrap();
+        let decoded =
+            decode_batch::<Map<String, Value>>(&metadata, &batch, &[field], None).unwrap();
+
+        assert_eq!(decoded, rows);
+        assert!(batch.column(0).get_buffer_memory_size() < 64 * 1024);
     }
 
     #[rstest]

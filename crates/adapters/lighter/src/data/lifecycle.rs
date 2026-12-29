@@ -16,16 +16,19 @@
 //! Binary option market lifecycle state, window transitions, and settlement
 //! close publication for the Lighter data client.
 
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::{Duration, Instant},
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
 };
 
 use dashmap::{DashMap, mapref::entry::Entry};
-use nautilus_common::{live::sender::EventSender, messages::DataEvent};
+use nautilus_common::{
+    live::{
+        dst::time::{Duration, Instant},
+        sender::EventSender,
+    },
+    messages::DataEvent,
+};
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     data::{Data, InstrumentClose, InstrumentStatus},
@@ -614,6 +617,7 @@ impl BinaryOptionLifecycle {
             }
         }
 
+        active.sort_unstable();
         active
     }
 
@@ -674,6 +678,7 @@ impl BinaryOptionLifecycle {
             }
         }
 
+        pending.sort_unstable();
         pending
     }
 
@@ -1016,12 +1021,14 @@ impl BinaryOptionLifecycle {
     /// status-subscribed binary options and emits any newly reached transitions.
     pub(super) fn reconcile_windows(&self, sender: &EventSender<DataEvent>, now: UnixNanos) {
         let now_ms = unix_nanos_to_millis(now);
-        let subscribed_ids: Vec<InstrumentId> = self
+        let mut subscribed_ids: Vec<InstrumentId> = self
             .subscriptions
             .iter()
             .filter(|entry| entry.value().flags.status)
             .map(|entry| *entry.key())
             .collect();
+
+        subscribed_ids.sort_unstable();
 
         for instrument_id in subscribed_ids {
             let Some(mut entry) = self.entries.get_mut(&instrument_id) else {
@@ -1939,5 +1946,21 @@ mod tests {
             rx.try_recv().is_err(),
             "older refresh timestamp must not emit Trading after window expiry",
         );
+    }
+
+    #[cfg(all(feature = "simulation", madsim))]
+    mod dst {
+        use super::*;
+
+        #[madsim::test]
+        async fn settlement_probe_resumes_after_virtual_cooldown() {
+            let lifecycle = BinaryOptionLifecycle::new();
+            assert_eq!(lifecycle.try_begin_settlement_refresh(18_954), Some(true));
+            lifecycle.finish_settlement_refresh(18_954, false);
+            madsim::time::sleep(Duration::from_secs(59)).await;
+            assert_eq!(lifecycle.try_begin_settlement_refresh(18_954), None);
+            madsim::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(lifecycle.try_begin_settlement_refresh(18_954), Some(false));
+        }
     }
 }

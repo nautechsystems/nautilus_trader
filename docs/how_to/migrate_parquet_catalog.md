@@ -168,7 +168,8 @@ destination format preserves order IDs for subsequent writes.
 - **Feather trees.** `backtest` and `live` Feather trees are outside this command's scope. Convert staged runs
   through the [streaming workflow](stream_parquet_catalog.md) instead. Conversion keeps the staged columns, so convert
   runs staged by an older version into the source catalog before migrating it. Files converted into the destination
-  afterwards lack later optional columns and do not consolidate with the migrated files.
+  afterwards lack later optional columns, so a filter on those columns can fail or skip their rows until you
+  [consolidate](../concepts/data/catalog.md#consolidate-catalog) them with the migrated files.
 - **Unmigrated paths.** `portfolio_snapshot` directories, non-Parquet leaves, and unrecognized catalog directories
   are reported as unmigrated and never converted.
 - **Preflight failures.** Schema conflicts, missing `type_name` metadata outside legacy `custom_<type>`

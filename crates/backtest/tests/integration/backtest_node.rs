@@ -498,18 +498,13 @@ impl DataActor for MarketOrderStrategy {
             self.submitted = true;
             let instrument_id = self.instrument_id;
             let trade_size = self.trade_size;
-            let order = self.order().market(
-                instrument_id,
-                OrderSide::Buy,
-                trade_size,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            );
+            let order = self
+                .order()
+                .market()
+                .instrument_id(instrument_id)
+                .order_side(OrderSide::Buy)
+                .quantity(trade_size)
+                .call();
             self.submit_order(order, None, None, None)?;
         }
         Ok(())
@@ -3325,24 +3320,14 @@ impl DataActor for BookDeltasRecorder {
 
         if let Some(price) = self.bid_price.take() {
             let instrument_id = self.instrument_id;
-            let order = self.order().limit(
-                instrument_id,
-                OrderSide::Buy,
-                Quantity::from("1.000"),
-                price,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            );
+            let order = self
+                .order()
+                .limit()
+                .instrument_id(instrument_id)
+                .order_side(OrderSide::Buy)
+                .quantity(Quantity::from("1.000"))
+                .price(price)
+                .call();
             self.submit_order(order, None, None, None)?;
         }
         Ok(())

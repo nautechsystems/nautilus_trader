@@ -67,7 +67,7 @@ use crate::{
     },
     common::{
         arrow::{
-            catalog_record_schema, ensure_catalog_record_schema_decodes, round_trip_batches,
+            catalog_record_schema, matches_record_schema, round_trip_batches,
             round_trip_catalog_record_batches,
         },
         paths::normalize_path_separators,
@@ -873,26 +873,6 @@ fn resolve_candidate_schemas(
         .collect();
 
     Ok((files, unresolved))
-}
-
-// Accepts an older file that lacks columns later appended to the schema. The decoder decides which
-// ones are optional, because it still requires most nullable columns.
-fn matches_record_schema(
-    record_type: NautilusRecordType,
-    actual: &Schema,
-    expected: &Schema,
-) -> bool {
-    let fingerprint = schema_fingerprint(actual);
-    if fingerprint == schema_fingerprint(expected) {
-        return true;
-    }
-
-    let Some(fields) = expected.fields().get(..actual.fields().len()) else {
-        return false;
-    };
-
-    fingerprint == schema_fingerprint(&Schema::new(fields))
-        && ensure_catalog_record_schema_decodes(record_type, actual).is_ok()
 }
 
 #[derive(Debug)]

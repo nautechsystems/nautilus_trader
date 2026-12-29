@@ -41,3 +41,12 @@ vary these captures to check field precedence, identity conflicts, and stale upd
 `settling` and `expired` WebSocket `instruments` rows for
 `BTC-UPDOWN-5MIN-261227-1705-1710`, captured from OKX Global mainnet on 2026-12-27.
 Both WebSocket rows omit `seriesId`.
+
+`option_summary_responses.json` contains three responses from OKX Global mainnet's public
+`GET /api/v5/public/opt-summary` with `instFamily=BTC-USD` on 2026-12-28.
+
+- `valid` retains two options with different forward prices from the request without an expiry filter.
+- `empty` contains no rows for the expired series (`expTime=241217`).
+- `error` contains error 51000 for `expTime=invalid`.
+
+The tests vary the instrument type, ID, and forward price in `valid`.

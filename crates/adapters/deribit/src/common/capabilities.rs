@@ -51,11 +51,21 @@ pub(crate) fn validate_order(instrument: &InstrumentAny, order: &dyn Order) -> a
 
     anyhow::ensure!(supported, unsupported_type);
 
+    let time_in_force = order.time_in_force();
+
     if !matches!(instrument, InstrumentAny::CurrencyPair(_)) {
-        return validate_order_qty(instrument, order);
+        validate_order_qty(instrument, order)?;
+
+        // Deribit refuses immediate_or_cancel and fill_or_kill on these order types
+        anyhow::ensure!(
+            !is_market_style_order(order_type)
+                || matches!(time_in_force, TimeInForce::Gtc | TimeInForce::Gtd),
+            OrderDeniedReason::UnsupportedTimeInForce(time_in_force)
+        );
+
+        return Ok(());
     }
 
-    let time_in_force = order.time_in_force();
     anyhow::ensure!(
         time_in_force != TimeInForce::Gtd,
         "Deribit spot instruments do not support good_til_day"
@@ -164,7 +174,7 @@ mod tests {
     use nautilus_model::{
         enums::ContingencyType,
         identifiers::{ClientOrderId, InstrumentId},
-        orders::OrderTestBuilder,
+        orders::{OrderAny, OrderTestBuilder},
         types::{Price, Quantity},
     };
     use rstest::rstest;
@@ -414,6 +424,75 @@ mod tests {
     }
 
     #[rstest]
+    #[case(TimeInForce::Gtc, true)]
+    #[case(TimeInForce::Gtd, true)]
+    #[case(TimeInForce::Ioc, false)]
+    #[case(TimeInForce::Fok, false)]
+    #[case(TimeInForce::Day, false)]
+    #[case(TimeInForce::AtTheOpen, false)]
+    #[case(TimeInForce::AtTheClose, false)]
+    fn derivative_market_style_time_in_force(
+        #[case] tif: TimeInForce,
+        #[case] supported: bool,
+        #[values(
+            ("http_get_instruments.json", "/result/0"),
+            ("http_get_instruments.json", "/result/1"),
+            ("http_get_instruments_future_combo.json", "/result/0")
+        )]
+        source: (&str, &str),
+        #[values(OrderType::StopMarket, OrderType::MarketIfTouched)] order_type: OrderType,
+    ) {
+        let instrument = derivative_instrument(source.0, source.1);
+        let order = market_style_order(&instrument, order_type, tif, false);
+
+        assert_eq!(
+            denied_reason(&instrument, &order),
+            (!supported).then_some(OrderDeniedReason::UnsupportedTimeInForce(tif))
+        );
+    }
+
+    #[rstest]
+    #[case(TimeInForce::Gtc, true)]
+    #[case(TimeInForce::Ioc, false)]
+    #[case(TimeInForce::Fok, false)]
+    #[case(TimeInForce::Day, false)]
+    fn derivative_market_time_in_force(
+        #[case] tif: TimeInForce,
+        #[case] supported: bool,
+        #[values("/result/0", "/result/1", "/result/2")] pointer: &str,
+    ) {
+        let instrument = derivative_instrument("http_get_instruments.json", pointer);
+        let order = market_style_order(&instrument, OrderType::Market, tif, false);
+
+        assert_eq!(
+            denied_reason(&instrument, &order),
+            (!supported).then_some(OrderDeniedReason::UnsupportedTimeInForce(tif))
+        );
+    }
+
+    #[rstest]
+    #[case::order_type(
+        OrderType::StopMarket,
+        false,
+        OrderDeniedReason::UnsupportedOrderType { order_type: OrderType::StopMarket }
+    )]
+    #[case::quote_qty(
+        OrderType::Market,
+        true,
+        OrderDeniedReason::unsupported_quote_quantity()
+    )]
+    fn option_denials_precede_time_in_force(
+        #[case] order_type: OrderType,
+        #[case] quote_qty: bool,
+        #[case] expected: OrderDeniedReason,
+    ) {
+        let instrument = derivative_instrument("http_get_instruments.json", "/result/2");
+        let order = market_style_order(&instrument, order_type, TimeInForce::Ioc, quote_qty);
+
+        assert_eq!(denied_reason(&instrument, &order), Some(expected));
+    }
+
+    #[rstest]
     fn ordinary_spot_preserves_order_and_public_data_features() {
         let mut instrument = routed_spot_instrument();
 
@@ -437,5 +516,38 @@ mod tests {
             validate_public_trades(&instrument).map_err(|e| e.to_string()),
             Ok(())
         );
+    }
+
+    fn derivative_instrument(fixture: &str, pointer: &str) -> InstrumentAny {
+        let json: Value = serde_json::from_str(&load_test_json(fixture)).unwrap();
+        let json = json.pointer(pointer).unwrap().to_string();
+        let definition: DeribitInstrument = serde_json::from_str(&json).unwrap();
+
+        parse_deribit_instrument_any(&definition, UnixNanos::default(), UnixNanos::default())
+            .unwrap()
+            .unwrap()
+    }
+
+    fn market_style_order(
+        instrument: &InstrumentAny,
+        order_type: OrderType,
+        tif: TimeInForce,
+        quote_qty: bool,
+    ) -> OrderAny {
+        OrderTestBuilder::new(order_type)
+            .instrument_id(instrument.id())
+            .quantity(Quantity::from("20"))
+            .trigger_price(Price::from("4500"))
+            .trigger_type(TriggerType::MarkPrice)
+            .time_in_force(tif)
+            .expire_time(UnixNanos::from(1_800_000_000_000_000_000))
+            .quote_quantity(quote_qty)
+            .build()
+    }
+
+    fn denied_reason(instrument: &InstrumentAny, order: &OrderAny) -> Option<OrderDeniedReason> {
+        validate_order(instrument, order)
+            .err()
+            .map(|e| e.downcast::<OrderDeniedReason>().unwrap())
     }
 }

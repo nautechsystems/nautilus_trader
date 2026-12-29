@@ -27,6 +27,9 @@ mod defi_currency;
 mod order_list_restart;
 
 #[cfg(all(target_os = "linux", any(feature = "redis", feature = "postgres")))]
+mod position_archive_restart;
+
+#[cfg(all(target_os = "linux", any(feature = "redis", feature = "postgres")))]
 mod position_flip;
 
 #[cfg(all(target_os = "linux", any(feature = "redis", feature = "postgres")))]

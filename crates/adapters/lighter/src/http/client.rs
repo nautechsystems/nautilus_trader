@@ -557,7 +557,9 @@ impl LighterRawHttpClient {
     {
         let url = self.url(endpoint);
         let rate_limit_keys = Self::rate_limit_keys(endpoint);
-        self.retry_manager
+
+        let request = self
+            .retry_manager
             .invocation(
                 endpoint,
                 || {
@@ -585,8 +587,11 @@ impl LighterRawHttpClient {
                 |e| create_lighter_http_timeout_error(e.to_string()),
             )
             .retry_delay(&LighterHttpError::retry_after)
-            .execute()
-            .await
+            .execute();
+
+        #[cfg(all(feature = "simulation", madsim))]
+        let request = Box::pin(request);
+        request.await
     }
 
     // Single-shot: sendTx / sendTxBatch carry a signed nonce; transport-layer
@@ -1597,6 +1602,22 @@ impl LighterHttpClient {
         end: Option<Timestamp>,
         limit: Option<u32>,
     ) -> LighterHttpResult<Vec<Bar>> {
+        let mut bars = Vec::new();
+        self.collect_bars(instrument, bar_type, start, end, limit, &mut bars)
+            .await?;
+        Ok(bars)
+    }
+
+    // On error, `bars` holds the rows from completed pages, oldest first and without a gap
+    pub(crate) async fn collect_bars(
+        &self,
+        instrument: &InstrumentAny,
+        bar_type: BarType,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        limit: Option<u32>,
+        bars: &mut Vec<Bar>,
+    ) -> LighterHttpResult<()> {
         if matches!(instrument, InstrumentAny::BinaryOption(_)) {
             return Err(LighterHttpError::Parse(format!(
                 "contract bars are not available for binary option instruments: {}",
@@ -1607,7 +1628,7 @@ impl LighterHttpClient {
         let market_id = self.market_index(instrument)?;
         let resolution = LighterCandleResolution::try_from(&bar_type)?;
         let interval_ms = resolution.interval_millis();
-        let now = Timestamp::now();
+        let now = self.clock.get_time_ns().to_datetime_utc();
 
         let Some(range) = HistoryRange::new(
             start,
@@ -1619,10 +1640,8 @@ impl LighterHttpClient {
             "bar",
         )?
         else {
-            return Ok(Vec::new());
+            return Ok(());
         };
-
-        let mut bars = Vec::new();
 
         let mut cursor_ms = if start.is_some() {
             range.start_ms.max(interval_ms)
@@ -1683,11 +1702,12 @@ impl LighterHttpClient {
             )?;
 
             bars.extend(page.into_iter().take(range.remaining(bars.len())));
+            range.retain_latest(bars);
             cursor_ms = window_end_ms;
             pages += 1;
         }
 
-        range.finish(bars, cursor_ms, pages, MAX_BAR_REQUEST_PAGES, "bar")
+        range.finish(bars.len(), cursor_ms, pages, MAX_BAR_REQUEST_PAGES, "bar")
     }
 
     /// Requests historical funding rates and parses them into Nautilus updates.
@@ -1709,6 +1729,21 @@ impl LighterHttpClient {
         end: Option<Timestamp>,
         limit: Option<usize>,
     ) -> LighterHttpResult<Vec<FundingRateUpdate>> {
+        let mut funding_rates = Vec::new();
+        self.collect_funding_rates(instrument, start, end, limit, &mut funding_rates)
+            .await?;
+        Ok(funding_rates)
+    }
+
+    // On error, `funding_rates` holds the rows from completed pages, oldest first and without a gap
+    pub(crate) async fn collect_funding_rates(
+        &self,
+        instrument: &InstrumentAny,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        limit: Option<usize>,
+        funding_rates: &mut Vec<FundingRateUpdate>,
+    ) -> LighterHttpResult<()> {
         if !matches!(instrument, InstrumentAny::CryptoPerpetual(_)) {
             return Err(LighterHttpError::Parse(format!(
                 "funding rates are only available for perpetual instruments: {}",
@@ -1719,7 +1754,7 @@ impl LighterHttpClient {
         let market_id = self.market_index(instrument)?;
         let resolution = LighterFundingResolution::OneHour;
         let interval_ms = resolution.interval_millis();
-        let now = Timestamp::now();
+        let now = self.clock.get_time_ns().to_datetime_utc();
 
         let Some(range) = HistoryRange::new(
             start,
@@ -1731,11 +1766,10 @@ impl LighterHttpClient {
             "funding",
         )?
         else {
-            return Ok(Vec::new());
+            return Ok(());
         };
 
         let interval = Some(resolution.interval_minutes());
-        let mut funding_rates = Vec::new();
         let mut cursor_ms = range.start_ms;
         let mut pages = 0_usize;
         // `cap - 1`, not `cap`: the endpoint excludes `end_timestamp`, so a
@@ -1788,12 +1822,13 @@ impl LighterHttpClient {
                 }
             }
 
+            range.retain_latest(funding_rates);
             cursor_ms = window_end_ms;
             pages += 1;
         }
 
         range.finish(
-            funding_rates,
+            funding_rates.len(),
             cursor_ms,
             pages,
             MAX_FUNDING_REQUEST_PAGES,
@@ -2241,25 +2276,25 @@ impl HistoryRange {
         }
     }
 
-    fn finish<T>(
+    fn retain_latest<T>(&self, rows: &mut Vec<T>) {
+        if let HistoryLimit::Latest(limit) = self.limit {
+            rows.drain(..rows.len().saturating_sub(limit));
+        }
+    }
+
+    fn finish(
         &self,
-        mut rows: Vec<T>,
+        rows: usize,
         cursor_ms: i64,
         pages: usize,
         page_cap: usize,
         data_type: &'static str,
-    ) -> LighterHttpResult<Vec<T>> {
-        if pages >= page_cap && cursor_ms < self.end_ms && !self.limit_reached(rows.len()) {
+    ) -> LighterHttpResult<()> {
+        if pages >= page_cap && cursor_ms < self.end_ms && !self.limit_reached(rows) {
             return Err(LighterHttpError::HistoryIncomplete { data_type, pages });
         }
 
-        if let HistoryLimit::Latest(limit) = self.limit
-            && rows.len() > limit
-        {
-            rows = rows.split_off(rows.len() - limit);
-        }
-
-        Ok(rows)
+        Ok(())
     }
 }
 

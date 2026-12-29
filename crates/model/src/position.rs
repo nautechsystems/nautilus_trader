@@ -2596,6 +2596,22 @@ fn invalid(message: &str) -> CorrectnessError {
 }
 
 pub(crate) fn from_raw(mut raw: i128, mut scale: u32) -> CorrectnessResult<Decimal> {
+    let out_of_bounds = |_| invalid("position input exceeds exact Decimal representation");
+
+    // Avoid dividing all three Decimal limbs for each trailing zero
+    if let Ok(mut mantissa) = i64::try_from(raw) {
+        if mantissa == 0 {
+            return Ok(Decimal::ZERO);
+        }
+
+        while scale > 0 && mantissa % 10 == 0 {
+            mantissa /= 10;
+            scale -= 1;
+        }
+
+        return Decimal::try_new(mantissa, scale).map_err(out_of_bounds);
+    }
+
     if let Ok(value) = Decimal::try_from_i128_with_scale(raw, scale) {
         return Ok(value.normalize());
     }
@@ -2605,8 +2621,7 @@ pub(crate) fn from_raw(mut raw: i128, mut scale: u32) -> CorrectnessResult<Decim
         scale -= 1;
     }
 
-    Decimal::try_from_i128_with_scale(raw, scale)
-        .map_err(|_| invalid("position input exceeds exact Decimal representation"))
+    Decimal::try_from_i128_with_scale(raw, scale).map_err(out_of_bounds)
 }
 
 #[allow(
@@ -11903,6 +11918,8 @@ mod tests {
     #[case(0, 56, Some((0, 0)))]
     #[case(123_450_000, 7, Some((12345, 3)))]
     #[case(-123_450_000, 7, Some((-12345, 3)))]
+    #[case(-42_000, 2, Some((-420, 0)))]
+    #[case(i128::from(i64::MIN), 16, Some((i128::from(i64::MIN), 16)))]
     #[case(Decimal::MAX.mantissa() * 10, 1, Some((Decimal::MAX.mantissa(), 0)))]
     #[case(Decimal::MAX.mantissa() * 10 + 1, 1, None)]
     #[case(10, 29, Some((1, 28)))]

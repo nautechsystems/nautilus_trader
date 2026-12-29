@@ -370,7 +370,9 @@ impl DeribitExecutionClient {
         }
         .to_string();
 
-        let time_in_force = if is_market_style_order(order.order_type()) {
+        let time_in_force = if is_market_style_order(order.order_type())
+            && order.time_in_force() != TimeInForce::Gtd
+        {
             None
         } else {
             Some(
@@ -2986,11 +2988,15 @@ mod tests {
     }
 
     #[rstest]
-    #[case(OrderType::Market, None)]
-    #[case(OrderType::StopMarket, None)]
-    #[case(OrderType::MarketIfTouched, None)]
-    #[case(OrderType::Limit, Some("fill_or_kill"))]
-    fn derivatives_preserve_order_params(#[case] order_type: OrderType, #[case] tif: Option<&str>) {
+    #[case(OrderType::Market, TimeInForce::Gtc, None)]
+    #[case(OrderType::StopMarket, TimeInForce::Gtc, None)]
+    #[case(OrderType::MarketIfTouched, TimeInForce::Gtc, None)]
+    #[case(OrderType::Limit, TimeInForce::Fok, Some("fill_or_kill"))]
+    fn derivatives_preserve_order_params(
+        #[case] order_type: OrderType,
+        #[case] tif: TimeInForce,
+        #[case] expected_tif: Option<&str>,
+    ) {
         let (client, _, _) = submission_test_rig(TimeInForce::Gtc);
         let order = OrderTestBuilder::new(order_type)
             .instrument_id(InstrumentId::from("BTC-PERPETUAL.DERIBIT"))
@@ -2998,7 +3004,7 @@ mod tests {
             .price(Price::from("51000"))
             .trigger_price(Price::from("52000"))
             .trigger_type(TriggerType::LastPrice)
-            .time_in_force(TimeInForce::Fok)
+            .time_in_force(tif)
             .reduce_only(true)
             .build();
         let params = client.build_order_params(&order).unwrap();
@@ -3006,7 +3012,7 @@ mod tests {
 
         assert_eq!(
             wire.get("time_in_force").cloned(),
-            tif.map(serde_json::Value::from)
+            expected_tif.map(serde_json::Value::from)
         );
         assert_eq!(wire["reduce_only"], true);
     }
@@ -3161,6 +3167,27 @@ mod tests {
         true,
         "UNSUPPORTED_REDUCE_ONLY"
     )]
+    #[case::perpetual_market_ioc(
+        perpetual_instrument(),
+        OrderType::Market,
+        TimeInForce::Ioc,
+        false,
+        "UNSUPPORTED_TIME_IN_FORCE: IOC"
+    )]
+    #[case::perpetual_stop_market_fok(
+        perpetual_instrument(),
+        OrderType::StopMarket,
+        TimeInForce::Fok,
+        false,
+        "UNSUPPORTED_TIME_IN_FORCE: FOK"
+    )]
+    #[case::perpetual_market_if_touched_day(
+        perpetual_instrument(),
+        OrderType::MarketIfTouched,
+        TimeInForce::Day,
+        false,
+        "UNSUPPORTED_TIME_IN_FORCE: DAY"
+    )]
     #[case::option_stop_market(crypto_option_btc_deribit::default().into(), OrderType::StopMarket, TimeInForce::Gtc, false, "UNSUPPORTED_ORDER_TYPE: STOP_MARKET")]
     #[case::option_stop_limit(crypto_option_btc_deribit::default().into(), OrderType::StopLimit, TimeInForce::Gtc, false, "UNSUPPORTED_ORDER_TYPE: STOP_LIMIT")]
     #[case::option_market_if_touched(crypto_option_btc_deribit::default().into(), OrderType::MarketIfTouched, TimeInForce::Gtc, false, "UNSUPPORTED_ORDER_TYPE: MARKET_IF_TOUCHED")]
@@ -3281,11 +3308,19 @@ mod tests {
         instrument
     }
 
+    fn perpetual_instrument() -> InstrumentAny {
+        first_instrument(include_str!("../test_data/http_get_instruments.json"))
+    }
+
     fn option_combo_instrument() -> InstrumentAny {
-        let response: DeribitJsonRpcResponse<Vec<DeribitInstrument>> = serde_json::from_str(
-            include_str!("../test_data/http_get_instruments_option_combo.json"),
-        )
-        .unwrap();
+        first_instrument(include_str!(
+            "../test_data/http_get_instruments_option_combo.json"
+        ))
+    }
+
+    fn first_instrument(json: &str) -> InstrumentAny {
+        let response: DeribitJsonRpcResponse<Vec<DeribitInstrument>> =
+            serde_json::from_str(json).unwrap();
 
         parse_deribit_instrument_any(
             &response.result.unwrap()[0],
