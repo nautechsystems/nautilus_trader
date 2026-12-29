@@ -1500,6 +1500,22 @@ Mass status requests query three independent IB sources:
   way with a warning, and connect goes on; the account summary and ledger subscriptions stay open and
   deliver the account state when TWS answers.
 
+IB answers these requests one at a time, so a fill can fall between them. A mass status therefore reads the
+executions, the positions, the orders, and the executions again. It accepts that read when the second
+execution list has no execution that the first one lacks, and lists each execution that the order update
+stream delivered in the same window. Otherwise, it reads the account again.
+
+If no read passes within `request_timeout`, the mass status fails and startup fails with it. This happens on
+an account that does not stop trading. The node's `timeout_reconciliation` also bounds the start: its default
+of 30 seconds ends such a start before the default `request_timeout` of 60 seconds does.
+
+A fill that the stream delivers during the start reaches the cache after the node starts. The mass status
+leaves it to the stream where the reports cannot give it to both the order and the position:
+
+- **Cached combo leg**: the fill is taken out of the leg's position report.
+- **Currency pair with `reconciliation_lookback_mins` set**: the order is left out of the order and fill
+  reports when the stream delivered each of its fills that the cache lacks.
+
 The adapter reports no position for a forex pair. IB's `CASH` position rows are TWS's virtual FX
 position, which can differ from the account's cash and executions, and the currencies held are
 account balances. A forex position therefore comes from fills. With `reconciliation_lookback_mins`

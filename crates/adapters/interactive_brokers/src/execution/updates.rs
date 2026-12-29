@@ -11,6 +11,7 @@
 
 use std::{fmt::Display, future::Future};
 
+use futures_util::FutureExt;
 use ibapi::{
     notices::{CancelReply, NoticeEvent, RestoredOutages, TwsLink},
     orders::CommissionAndFeesReport,
@@ -787,43 +788,29 @@ impl ExecutionSession {
             INACTIVE_NOTICE_CHECK_INTERVAL,
         );
         let mut executions_without_currency = AHashSet::new();
+        let mut sync_requests = self.orders.update_sync.requests.try_lock().ok();
 
         loop {
             tokio::select! {
-                update_result = subscription.next() => {
-                    let Some(update_result) = update_result else {
-                        return OrderUpdateStreamOutcome::Ended;
-                    };
-
-                    match update_result {
-                        Ok(SubscriptionItem::Data(update)) => {
-                            if let Err(e) = Box::pin(self.handle_order_update(&update, fill_matcher)).await {
-                                log::error!("Error handling order update: {e}");
-                            }
-                        }
-                        // A lag means order frames were dropped, so the active orders are queried
-                        // as after a reconnect
-                        Ok(SubscriptionItem::Gap(gap)) => {
-                            if matches!(gap, Gap::Lagged { .. }) {
-                                log::warn!("IB order updates were dropped, recovering: {gap}");
-                            }
-                            self.recover_after_order_stream_gap(matches!(gap, Gap::Reconnected));
-                        }
-                        // ibapi broadcasts a 1104 on the global notice stream too, whose handler
-                        // takes it
-                        Ok(SubscriptionItem::Notice(notice))
-                            if notice.code == ibapi::notices::ORDER_CREATION_PENDING_CODE => {}
-                        Ok(SubscriptionItem::Notice(notice)) => {
-                            if let Err(e) =
-                                self.handle_order_notice(&notice, self.clock.get_time_ns())
-                            {
-                                log::error!("Error handling IB order update notice: {e}");
-                            }
-                        }
-                        // A decode error ends the ibapi subscription; the next poll would
-                        // only yield `None`. Hand the reason to the caller.
-                        Err(e) => return OrderUpdateStreamOutcome::Error(e),
+                item = subscription.next() => {
+                    if let Some(outcome) =
+                        Box::pin(self.handle_stream_item(item, fill_matcher)).await
+                    {
+                        return outcome;
                     }
+                }
+                Some(handled) = async { sync_requests.as_mut()?.recv().await } => {
+                    // Every update received before the request is on the subscription by now.
+                    // Without the task budget, a queued update never reads as not yet there
+                    while let Some(item) = tokio::task::unconstrained(subscription.next()).now_or_never() {
+                        if let Some(outcome) =
+                            Box::pin(self.handle_stream_item(item, fill_matcher)).await
+                        {
+                            return outcome;
+                        }
+                    }
+                    // The caller can have given up
+                    let _ = handled.send(());
                 }
                 _ = commission_timeout.tick() => {
                     if let Err(e) = self
@@ -846,6 +833,46 @@ impl ExecutionSession {
                 }
             }
         }
+    }
+
+    // Handles the next item of the order update stream, returning how the stream ended when it
+    // did
+    async fn handle_stream_item(
+        &self,
+        item: Option<Result<SubscriptionItem<OrderUpdate>, ibapi::Error>>,
+        fill_matcher: &Arc<Mutex<FillMatcher>>,
+    ) -> Option<OrderUpdateStreamOutcome> {
+        let Some(item) = item else {
+            return Some(OrderUpdateStreamOutcome::Ended);
+        };
+
+        match item {
+            Ok(SubscriptionItem::Data(update)) => {
+                if let Err(e) = Box::pin(self.handle_order_update(&update, fill_matcher)).await {
+                    log::error!("Error handling order update: {e}");
+                }
+            }
+            // A lag means order frames were dropped, so the active orders are queried as after a
+            // reconnect
+            Ok(SubscriptionItem::Gap(gap)) => {
+                if matches!(gap, Gap::Lagged { .. }) {
+                    log::warn!("IB order updates were dropped, recovering: {gap}");
+                }
+                self.recover_after_order_stream_gap(matches!(gap, Gap::Reconnected));
+            }
+            // ibapi broadcasts a 1104 on the global notice stream too, whose handler takes it
+            Ok(SubscriptionItem::Notice(notice))
+                if notice.code == ibapi::notices::ORDER_CREATION_PENDING_CODE => {}
+            Ok(SubscriptionItem::Notice(notice)) => {
+                if let Err(e) = self.handle_order_notice(&notice, self.clock.get_time_ns()) {
+                    log::error!("Error handling IB order update notice: {e}");
+                }
+            }
+            // A decode error ends the ibapi subscription; the next poll would only yield
+            // `None`. Hand the reason to the caller.
+            Err(e) => return Some(OrderUpdateStreamOutcome::Error(e)),
+        }
+        None
     }
 
     pub(super) async fn flush_executions_without_commission(
@@ -3844,13 +3871,21 @@ impl ExecutionSession {
                 Box::pin(self.handle_order_status(status, ts_init)).await?;
             }
             OrderUpdate::ExecutionData(exec_data) => {
-                if !self.execution_in_account(exec_data)?
-                    || self.orders.lock()?.pending_creation_raw_id_ambiguous(
-                        exec_data.execution.client_id,
-                        exec_data.execution.order_id,
-                        exec_data.execution.perm_id,
-                    )
-                {
+                if !self.execution_in_account(exec_data)? {
+                    return Ok(());
+                }
+                let ts_event = parse::parse_execution_time(&exec_data.execution.time)
+                    .unwrap_or_else(|_| self.clock.get_time_ns());
+                self.orders
+                    .lock()?
+                    .streamed_executions
+                    .insert(exec_data.execution.execution_id.clone(), ts_event);
+
+                if self.orders.lock()?.pending_creation_raw_id_ambiguous(
+                    exec_data.execution.client_id,
+                    exec_data.execution.order_id,
+                    exec_data.execution.perm_id,
+                ) {
                     return Ok(());
                 }
                 self.orders

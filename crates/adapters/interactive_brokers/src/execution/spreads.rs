@@ -182,6 +182,13 @@ impl ExecutionSession {
     }
 }
 
+/// A leg fill of a cached combo order.
+pub(super) struct CachedLegFill {
+    /// The ID of the leg execution, which `fill` names with the leg's position.
+    pub(super) execution_id: TradeId,
+    pub(super) fill: FillReport,
+}
+
 impl InteractiveBrokersExecutionClient {
     fn leg_client_order_id(
         spread_client_order_id: &str,
@@ -240,19 +247,14 @@ impl InteractiveBrokersExecutionClient {
                 continue;
             }
 
-            let leg_position = Self::get_leg_position(&spread.instrument_id, &leg.instrument_id);
             let client_order_id = Self::leg_client_order_id(
                 leg.client_order_id
                     .as_ref()
                     .map_or(leg.venue_order_id.as_str(), |id| id.as_str()),
                 &leg.instrument_id,
             );
-            let venue_order_id = Self::leg_venue_order_id(&leg.venue_order_id, leg_position);
-
-            let mut fill = leg.clone();
-            fill.client_order_id = Some(client_order_id);
-            fill.venue_order_id = venue_order_id;
-            fill.trade_id = Self::leg_trade_id(leg.trade_id.as_str(), leg_position);
+            let fill = Self::leg_fill_report(leg, &spread.instrument_id, client_order_id);
+            let venue_order_id = fill.venue_order_id;
 
             match orders.get_mut(&venue_order_id) {
                 Some(order) => {
@@ -290,6 +292,46 @@ impl InteractiveBrokersExecutionClient {
         }
 
         (orders.into_values().collect(), fills)
+    }
+
+    // The fill report of a leg execution under the identities the live path gives the leg
+    fn leg_fill_report(
+        leg: &FillReport,
+        spread_instrument_id: &InstrumentId,
+        client_order_id: ClientOrderId,
+    ) -> FillReport {
+        let leg_position = Self::get_leg_position(spread_instrument_id, &leg.instrument_id);
+        let mut fill = leg.clone();
+        fill.client_order_id = Some(client_order_id);
+        fill.venue_order_id = Self::leg_venue_order_id(&leg.venue_order_id, leg_position);
+        fill.trade_id = Self::leg_trade_id(leg.trade_id.as_str(), leg_position);
+        fill
+    }
+
+    /// Returns the leg fills of the combo orders `is_cached` names, whose combo fill is in
+    /// `evidence`, under the identities the live path gives them.
+    pub(super) fn cached_combo_leg_fills(
+        evidence: &FillEvidence,
+        is_cached: impl Fn(&ClientOrderId) -> bool,
+    ) -> Vec<CachedLegFill> {
+        evidence
+            .combo_leg_reports
+            .iter()
+            .filter_map(|leg| {
+                let spread = evidence.reports.iter().find(|report| {
+                    report.venue_order_id == leg.venue_order_id
+                        && report.account_id == leg.account_id
+                        && is_spread_instrument_id(&report.instrument_id)
+                })?;
+                let spread_order_id = spread.client_order_id.filter(&is_cached)?;
+                let client_order_id =
+                    Self::leg_client_order_id(spread_order_id.as_str(), &leg.instrument_id);
+                Some(CachedLegFill {
+                    execution_id: leg.trade_id,
+                    fill: Self::leg_fill_report(leg, &spread.instrument_id, client_order_id),
+                })
+            })
+            .collect()
     }
 
     pub(super) fn get_leg_position(

@@ -34,9 +34,9 @@ use ibapi::{
     },
 };
 use nautilus_common::{
-    cache::Cache,
+    cache::{Cache, CacheView},
     clock::{Clock, VirtualClock},
-    factories::{DataClientFactory, ExecutionClientFactory},
+    factories::{ClientConfig, DataClientFactory, ExecutionClientFactory},
     live::runner::{replace_data_event_sender, replace_exec_event_sender},
     messages::{data::SubscribeQuotes, execution::TradingCommand},
     msgbus::{
@@ -48,6 +48,8 @@ use nautilus_core::Params;
 use nautilus_execution::engine::ExecutionEngine;
 use nautilus_live::{
     ExecutionClientCore,
+    builder::LiveNodeBuilder,
+    config::{LiveExecutionEngineConfig, LiveNodeConfig},
     execution::{failure::CommandFailure, submission::SubmissionRecoveryPolicy},
     manager::{ExecutionManager, ExecutionManagerConfig},
     runner::AsyncRunner,
@@ -14556,7 +14558,7 @@ async fn test_order_update_stream_recovers_active_orders_after_missed_updates(
             };
 
             let (outcome, ()) = tokio::join!(
-                fixture.session.run_order_update_stream(
+                Box::pin(fixture.session.run_order_update_stream(
                     LiveCountedSubscription::new(ended, &live),
                     bind,
                     || true,
@@ -14566,7 +14568,7 @@ async fn test_order_update_stream_recovers_active_orders_after_missed_updates(
                         after_bind_failure: Duration::from_millis(10),
                     },
                     &fixture.fill_matcher
-                ),
+                )),
                 recovered
             );
             assert_eq!(outcome, OrderUpdateLoopOutcome::Canceled);
@@ -24731,29 +24733,13 @@ async fn interrupted_executions_fail_report_collection(#[case] mass_status: bool
     let port = listener.local_addr().unwrap().port();
     let server = tokio::spawn(async move {
         let mut socket = accept_fake_tws(&listener).await;
-        let mut executions_sent = false;
-        let mut completed_sent = false;
-        while !executions_sent || (mass_status && !completed_sent) {
-            let frame = read_ib_frame(&mut socket).await.unwrap();
-            let responses = match frame_message_id(&frame) {
-                261 => vec![proto_frame(262, &[])],
-                216 | REQUEST_OPEN_ORDERS => no_open_order_frames(0),
-                REQUEST_COMPLETED_ORDERS => {
-                    completed_sent = true;
-                    no_completed_order_frames(0)
-                }
-                REQUEST_EXECUTIONS => {
-                    executions_sent = true;
-                    let mut rows = aapl_arca_execution_frames(proto_varint_value(&frame[5..]));
-                    assert_eq!(frame_message_id(&rows.pop().unwrap()[4..]), 255);
-                    rows
-                }
-                _ => continue,
-            };
+        let frame = read_ib_frame(&mut socket).await.unwrap();
+        assert_eq!(frame_message_id(&frame), REQUEST_EXECUTIONS);
+        let mut rows = aapl_arca_execution_frames(proto_varint_value(&frame[5..]));
+        assert_eq!(frame_message_id(&rows.pop().unwrap()[4..]), 255);
 
-            for response in responses {
-                socket.write_all(&response).await.unwrap();
-            }
+        for row in rows {
+            socket.write_all(&row).await.unwrap();
         }
         socket.shutdown().await.unwrap();
     });
@@ -25022,7 +25008,8 @@ async fn serve_mass_status_venue(
     }
 
     let mut served = 0;
-    while served < 5 {
+    // The executions are read before and after the positions and orders
+    while served < 6 {
         let frame = read_frame(&mut socket).await;
         let responses = match i32::from_be_bytes(frame[..4].try_into().unwrap()) {
             REQUEST_OPEN_ORDERS => vec![open_orders_end.clone()],
@@ -39880,4 +39867,1014 @@ async fn reports_read_a_completed_row_with_the_ids_of_its_open_row() {
 
     assert_eq!(reports, [("PERM-108".to_string(), None)].into());
     assert_eq!(cached_order_state(&cache, "tag").0, OrderStatus::Submitted);
+}
+
+// A contract the scripted TWS of the startup tests names
+#[derive(Clone, Copy)]
+struct VenueContract {
+    contract_id: i32,
+    symbol: &'static str,
+    security_type: &'static str,
+    exchange: &'static str,
+    legs: &'static [(i32, &'static str)],
+}
+
+const VENUE_AAPL: VenueContract = VenueContract {
+    contract_id: 265_598,
+    symbol: "AAPL",
+    security_type: "STK",
+    exchange: "SMART",
+    legs: &[],
+};
+const VENUE_EUR_USD: VenueContract = VenueContract {
+    contract_id: 12_087_792,
+    symbol: "EUR",
+    security_type: "CASH",
+    exchange: "IDEALPRO",
+    legs: &[],
+};
+const VENUE_COMBO: VenueContract = VenueContract {
+    contract_id: 28_812_380,
+    symbol: "SPY",
+    security_type: "BAG",
+    exchange: "SMART",
+    legs: &[(12_345, "BUY"), (67_890, "SELL")],
+};
+const VENUE_LONG_LEG: VenueContract = VenueContract {
+    contract_id: 12_345,
+    symbol: "SPY",
+    security_type: "STK",
+    exchange: "SMART",
+    legs: &[],
+};
+const VENUE_SHORT_LEG: VenueContract = VenueContract {
+    contract_id: 67_890,
+    ..VENUE_LONG_LEG
+};
+
+impl VenueContract {
+    fn proto(&self) -> Vec<u8> {
+        let mut contract = Vec::new();
+        proto_varint_field(&mut contract, 1, self.contract_id as u64);
+        proto_bytes_field(&mut contract, 2, self.symbol.as_bytes());
+        proto_bytes_field(&mut contract, 3, self.security_type.as_bytes());
+        proto_bytes_field(&mut contract, 8, self.exchange.as_bytes());
+        proto_bytes_field(&mut contract, 10, b"USD");
+
+        for (contract_id, action) in self.legs {
+            let mut leg = Vec::new();
+            proto_varint_field(&mut leg, 1, *contract_id as u64);
+            proto_varint_field(&mut leg, 2, 1);
+            proto_bytes_field(&mut leg, 3, action.as_bytes());
+            proto_bytes_field(&mut leg, 4, b"SMART");
+            proto_bytes_field(&mut contract, 20, &leg);
+        }
+        contract
+    }
+}
+
+#[derive(Clone)]
+struct VenueOrder {
+    order_id: i32,
+    perm_id: i64,
+    order_ref: &'static str,
+    contract: VenueContract,
+    action: &'static str,
+    quantity: f64,
+}
+
+#[derive(Clone)]
+struct VenueFill {
+    execution_id: String,
+    contract: VenueContract,
+    order_id: i32,
+    perm_id: i64,
+    client_id: i32,
+    order_ref: &'static str,
+    side: &'static str,
+    quantity: f64,
+}
+
+impl VenueFill {
+    // The fill of `order` under the execution ID `execution_id`
+    fn of(order: &VenueOrder, execution_id: &str, quantity: f64) -> Self {
+        Self {
+            execution_id: execution_id.to_string(),
+            contract: order.contract,
+            order_id: order.order_id,
+            perm_id: order.perm_id,
+            client_id: 7,
+            order_ref: order.order_ref,
+            side: if order.action == "BUY" { "BOT" } else { "SLD" },
+            quantity,
+        }
+    }
+
+    // The combo execution of `order` and the executions of its two legs
+    fn combo(order: &VenueOrder, prefix: &str, quantity: f64) -> Vec<Self> {
+        let combo = Self::of(order, &format!("{prefix}.01.01"), quantity);
+        let leg = |suffix: &str, contract, side| Self {
+            execution_id: format!("{prefix}.{suffix}"),
+            contract,
+            side,
+            ..combo.clone()
+        };
+        vec![
+            combo.clone(),
+            leg("02.01", VENUE_SHORT_LEG, "SLD"),
+            leg("03.01", VENUE_LONG_LEG, "BOT"),
+        ]
+    }
+
+    fn signed_quantity(&self) -> f64 {
+        if self.side == "BOT" {
+            self.quantity
+        } else {
+            -self.quantity
+        }
+    }
+
+    fn execution_frame(&self, request_id: i64) -> Vec<u8> {
+        let time = jiff::Timestamp::now()
+            .strftime("%Y%m%d %H:%M:%S UTC")
+            .to_string();
+        let price = 2.5;
+        let mut execution = Vec::new();
+        proto_varint_field(&mut execution, 1, self.order_id as u64);
+        proto_bytes_field(&mut execution, 2, self.execution_id.as_bytes());
+        proto_bytes_field(&mut execution, 3, time.as_bytes());
+        proto_bytes_field(&mut execution, 4, b"DU123");
+        proto_bytes_field(&mut execution, 5, b"SMART");
+        proto_bytes_field(&mut execution, 6, self.side.as_bytes());
+        proto_bytes_field(&mut execution, 7, self.quantity.to_string().as_bytes());
+        proto_double_field(&mut execution, 8, price);
+        proto_varint_field(&mut execution, 9, self.perm_id as u64);
+        proto_varint_field(&mut execution, 10, self.client_id as u64);
+        proto_bytes_field(&mut execution, 12, self.quantity.to_string().as_bytes());
+        proto_double_field(&mut execution, 13, price);
+
+        if !self.order_ref.is_empty() {
+            proto_bytes_field(&mut execution, 14, self.order_ref.as_bytes());
+        }
+
+        let mut data = Vec::new();
+        proto_varint_field(&mut data, 1, request_id as u64);
+        proto_bytes_field(&mut data, 2, &self.contract.proto());
+        proto_bytes_field(&mut data, 3, &execution);
+        proto_frame(211, &data)
+    }
+
+    // IB sends no commission report for a combo execution
+    fn commission_frame(&self) -> Option<Vec<u8>> {
+        (self.contract.security_type != "BAG").then(|| {
+            let mut report = Vec::new();
+            proto_bytes_field(&mut report, 1, self.execution_id.as_bytes());
+            proto_double_field(&mut report, 2, 0.8);
+            proto_bytes_field(&mut report, 3, b"USD");
+            proto_frame(259, &report)
+        })
+    }
+}
+
+// When the scripted TWS makes a fill, counted over the requests since the mass status began,
+// which the second positions request marks as the first one belongs to the connect
+#[derive(Clone, Copy)]
+enum FillPoint {
+    Before(i32, usize),
+    After(i32, usize),
+    BeforeEvery(i32),
+}
+
+struct FillStep {
+    at: FillPoint,
+    fills: Vec<VenueFill>,
+    streamed: bool,
+}
+
+// TWS as the account of the startup tests stands: its positions, orders, and executions, and the
+// fills it makes while a node starts
+#[derive(Default)]
+struct StartupVenue {
+    positions: Vec<(VenueContract, f64)>,
+    orders: Vec<VenueOrder>,
+    fills: Vec<VenueFill>,
+    steps: Vec<FillStep>,
+}
+
+impl StartupVenue {
+    fn apply(&mut self, fills: &[VenueFill]) {
+        for fill in fills {
+            self.fills.push(fill.clone());
+
+            if fill.contract.security_type == "BAG" {
+                continue;
+            }
+
+            match self
+                .positions
+                .iter_mut()
+                .find(|(contract, _)| contract.contract_id == fill.contract.contract_id)
+            {
+                Some((_, quantity)) => *quantity += fill.signed_quantity(),
+                None => self.positions.push((fill.contract, fill.signed_quantity())),
+            }
+        }
+    }
+
+    // Makes the fills due at `point`, and returns the frames TWS sends this client live
+    fn step(&mut self, message_id: i32, count: usize, after: bool) -> Vec<Vec<u8>> {
+        let mut live = Vec::new();
+        let mut made = Vec::new();
+
+        for step in &self.steps {
+            let fills: Vec<VenueFill> = match step.at {
+                FillPoint::Before(id, nth) if !after && id == message_id && nth == count => {
+                    step.fills.clone()
+                }
+                FillPoint::After(id, nth) if after && id == message_id && nth == count => {
+                    step.fills.clone()
+                }
+                FillPoint::BeforeEvery(id) if !after && id == message_id => step
+                    .fills
+                    .iter()
+                    .map(|fill| VenueFill {
+                        execution_id: format!("{}.{count}", fill.execution_id),
+                        ..fill.clone()
+                    })
+                    .collect(),
+                _ => continue,
+            };
+
+            if step.streamed {
+                live.extend(Self::live_frames(&fills));
+            }
+            made.extend(fills);
+        }
+
+        self.apply(&made);
+        live
+    }
+
+    fn live_frames(fills: &[VenueFill]) -> Vec<Vec<u8>> {
+        fills
+            .iter()
+            .flat_map(|fill| {
+                std::iter::once(fill.execution_frame(-1)).chain(fill.commission_frame())
+            })
+            .collect()
+    }
+
+    fn filled(&self, order: &VenueOrder) -> f64 {
+        self.fills
+            .iter()
+            .filter(|fill| {
+                fill.perm_id == order.perm_id
+                    && fill.contract.contract_id == order.contract.contract_id
+            })
+            .map(|fill| fill.quantity)
+            .sum()
+    }
+
+    // The open orders (`completed` false) or completed orders reply
+    fn order_rows(&self, completed: bool) -> Vec<Vec<u8>> {
+        let mut frames: Vec<Vec<u8>> = self
+            .orders
+            .iter()
+            .filter(|order| (self.filled(order) >= order.quantity) == completed)
+            .map(|order| {
+                let filled = self.filled(order);
+                let mut row = Vec::new();
+                proto_varint_field(&mut row, 1, 7);
+                proto_varint_field(&mut row, 2, order.order_id as u64);
+                proto_varint_field(&mut row, 3, order.perm_id as u64);
+                proto_bytes_field(&mut row, 5, order.action.as_bytes());
+                proto_bytes_field(&mut row, 6, order.quantity.to_string().as_bytes());
+                proto_bytes_field(&mut row, 8, b"LMT");
+                proto_double_field(&mut row, 9, 2.5);
+                proto_bytes_field(&mut row, 11, b"DAY");
+                proto_bytes_field(&mut row, 12, b"DU123");
+                proto_bytes_field(&mut row, 28, order.order_ref.as_bytes());
+
+                if filled > 0.0 {
+                    proto_bytes_field(&mut row, 115, filled.to_string().as_bytes());
+                }
+
+                let mut order_state = Vec::new();
+                let mut body = Vec::new();
+
+                if completed {
+                    let time = jiff::Timestamp::now()
+                        .strftime("%Y%m%d %H:%M:%S UTC")
+                        .to_string();
+                    proto_bytes_field(&mut order_state, 1, b"Filled");
+                    proto_bytes_field(&mut order_state, 29, time.as_bytes());
+                    proto_bytes_field(&mut body, 1, &order.contract.proto());
+                    proto_bytes_field(&mut body, 2, &row);
+                    proto_bytes_field(&mut body, 3, &order_state);
+                    proto_frame(301, &body)
+                } else {
+                    proto_bytes_field(&mut order_state, 1, b"Submitted");
+                    proto_varint_field(&mut body, 1, order.order_id as u64);
+                    proto_bytes_field(&mut body, 2, &order.contract.proto());
+                    proto_bytes_field(&mut body, 3, &row);
+                    proto_bytes_field(&mut body, 4, &order_state);
+                    proto_frame(205, &body)
+                }
+            })
+            .collect();
+        frames.push(proto_frame(if completed { 302 } else { 253 }, &[]));
+        frames
+    }
+
+    fn responses(&self, message_id: i32, frame: &[u8]) -> Vec<Vec<u8>> {
+        match message_id {
+            208 => {
+                let mut next_valid_id = Vec::new();
+                proto_varint_field(&mut next_valid_id, 1, 100);
+                vec![proto_frame(209, &next_valid_id)]
+            }
+            216 | REQUEST_OPEN_ORDERS => self.order_rows(false),
+            299 => self.order_rows(true),
+            REQUEST_EXECUTIONS => {
+                let request_id = proto_varint_value(&frame[5..]) as i64;
+                let mut end = Vec::new();
+                proto_varint_field(&mut end, 1, request_id as u64);
+                self.fills
+                    .iter()
+                    .map(|fill| fill.execution_frame(request_id))
+                    .chain(self.fills.iter().filter_map(VenueFill::commission_frame))
+                    .chain(std::iter::once(proto_frame(255, &end)))
+                    .collect()
+            }
+            209 => aapl_details_frames(proto_varint_value(&frame[5..]) as u64),
+            // IB sends no position row for a currency pair
+            261 => self
+                .positions
+                .iter()
+                .filter(|(contract, _)| contract.security_type != "CASH")
+                .map(|(contract, quantity)| {
+                    let mut position = Vec::new();
+                    proto_bytes_field(&mut position, 1, b"DU123");
+                    proto_bytes_field(&mut position, 2, &contract.proto());
+                    proto_bytes_field(&mut position, 3, quantity.to_string().as_bytes());
+                    proto_double_field(&mut position, 4, 2.5);
+                    proto_frame(261, &position)
+                })
+                .chain(std::iter::once(proto_frame(262, &[])))
+                .collect(),
+            262 => {
+                let request_id = proto_varint_value(&frame[5..]) as u64;
+                let mut row = Vec::new();
+                proto_varint_field(&mut row, 1, request_id);
+                proto_bytes_field(&mut row, 2, b"DU123");
+                proto_bytes_field(&mut row, 3, b"NetLiquidation");
+                proto_bytes_field(&mut row, 4, b"100.00");
+                proto_bytes_field(&mut row, 5, b"USD");
+                let mut end = Vec::new();
+                proto_varint_field(&mut end, 1, request_id);
+                vec![proto_frame(263, &row), proto_frame(264, &end)]
+            }
+            REQUEST_ACCOUNT_LEDGER => account_ledger_frames(
+                proto_varint_value(&frame[5..]),
+                "DU123",
+                &[("CashBalance", "100000.00", "USD")],
+            ),
+            206 if frame.get(5) == Some(&1) => vec![proto_frame(254, &[])],
+            _ => Vec::new(),
+        }
+    }
+}
+
+// Serves `venue` until `done`, making its fills at their points and each fill sent on `live` as
+// it arrives, and returns the message IDs of the requests
+async fn serve_startup_venue(
+    listener: tokio::net::TcpListener,
+    mut venue: StartupVenue,
+    mut live: tokio::sync::mpsc::UnboundedReceiver<Vec<VenueFill>>,
+    mut done: tokio::sync::oneshot::Receiver<()>,
+) -> Vec<i32> {
+    use tokio::io::AsyncWriteExt;
+
+    let (mut read, mut write) = accept_fake_tws(&listener).await.into_split();
+    let (frame_sender, mut frames) = tokio::sync::mpsc::unbounded_channel();
+
+    let reader = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+
+        while let Ok(length) = read.read_u32().await {
+            let mut frame = vec![0; length as usize];
+            if read.read_exact(&mut frame).await.is_err() || frame_sender.send(frame).is_err() {
+                return;
+            }
+        }
+    });
+    let mut requests = Vec::new();
+    let mut counts = AHashMap::<i32, usize>::new();
+    let mut positions_requests = 0;
+
+    loop {
+        let frame = tokio::select! {
+            _ = &mut done => break,
+            Some(fills) = live.recv() => {
+                venue.apply(&fills);
+                for frame in StartupVenue::live_frames(&fills) {
+                    write.write_all(&frame).await.unwrap();
+                }
+                continue;
+            }
+            frame = frames.recv() => frame,
+        };
+        let Some(frame) = frame else {
+            let _ = done.await;
+            break;
+        };
+        let message_id = frame_message_id(&frame);
+        requests.push(message_id);
+
+        if message_id == 261 {
+            positions_requests += 1;
+        }
+        let count = (positions_requests >= 2).then(|| {
+            let count = counts.entry(message_id).or_default();
+            *count += 1;
+            *count
+        });
+        let mut responses = Vec::new();
+
+        if let Some(count) = count {
+            responses = venue.step(message_id, count, false);
+        }
+        responses.extend(venue.responses(message_id, &frame));
+
+        if let Some(count) = count {
+            responses.extend(venue.step(message_id, count, true));
+        }
+
+        for response in responses {
+            // The client can be gone, as after a start that failed
+            if write.write_all(&response).await.is_err() {
+                break;
+            }
+        }
+    }
+    reader.abort();
+    requests
+}
+
+#[derive(Debug)]
+struct StartupExecClientFactory(Arc<InteractiveBrokersInstrumentProvider>);
+
+impl ExecutionClientFactory for StartupExecClientFactory {
+    fn create(
+        &self,
+        trader_id: TraderId,
+        name: &str,
+        config: &dyn ClientConfig,
+        cache: CacheView,
+        _clock: Rc<RefCell<dyn Clock>>,
+    ) -> anyhow::Result<Box<dyn ExecutionClient>> {
+        let config = config
+            .as_any()
+            .downcast_ref::<InteractiveBrokersExecutionClientConfig>()
+            .context("not an IB execution client config")?
+            .clone();
+        let core = ExecutionClientCore::new(
+            trader_id,
+            ClientId::from(name),
+            *IB_VENUE,
+            OmsType::Netting,
+            AccountId::from("IB-DU123"),
+            AccountType::Margin,
+            None,
+            cache,
+        );
+        Ok(Box::new(InteractiveBrokersExecutionClient::new(
+            core,
+            config,
+            Arc::clone(&self.0),
+        )?))
+    }
+
+    fn name(&self) -> &'static str {
+        "IB"
+    }
+
+    fn config_type(&self) -> &'static str {
+        stringify!(InteractiveBrokersExecutionClientConfig)
+    }
+}
+
+// The instruments of the startup tests, and a provider that knows their IB contracts
+fn startup_instruments() -> (
+    Arc<InteractiveBrokersInstrumentProvider>,
+    Vec<InstrumentAny>,
+) {
+    let provider = create_test_instrument_provider();
+    provider.insert_test_instrument(equity_aapl().into(), VENUE_AAPL.contract_id, 1);
+    provider.insert_test_instrument(
+        crate::stubs::currency_pair("EUR", "USD", 5, "0.00001"),
+        VENUE_EUR_USD.contract_id,
+        1,
+    );
+    provider.insert_test_instrument(
+        InstrumentAny::from(create_test_option_spread()),
+        VENUE_COMBO.contract_id,
+        1,
+    );
+    let (long_leg, short_leg) = insert_test_spread_legs(&provider);
+    let instruments = [
+        equity_aapl().id(),
+        InstrumentId::from("EUR/USD.IDEALPRO"),
+        create_test_spread_instrument(),
+        long_leg,
+        short_leg,
+    ]
+    .iter()
+    .map(|id| provider.find(id).unwrap())
+    .collect();
+    (provider, instruments)
+}
+
+// Adds the order of `venue` to the cache as `strategy_id`'s accepted order
+fn cache_working_order(
+    cache: &Rc<RefCell<Cache>>,
+    venue: &VenueOrder,
+    instrument_id: InstrumentId,
+) {
+    let account_id = AccountId::from("IB-DU123");
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument_id)
+        .client_order_id(ClientOrderId::from(venue.order_ref))
+        .strategy_id(StrategyId::from("S-001"))
+        .side(if venue.action == "BUY" {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        })
+        .quantity(Quantity::new(venue.quantity, 0))
+        .price(Price::from("2.50"))
+        .build();
+    let mut cache = cache.borrow_mut();
+    cache
+        .add_order(order.clone(), None, Some(ClientId::from("IB")), false)
+        .unwrap();
+    let submitted = TestOrderEventStubs::submitted(&order, account_id);
+    let order = cache.update_order(&submitted).unwrap();
+    let accepted = TestOrderEventStubs::accepted(
+        &order,
+        account_id,
+        parse::ib_venue_order_id(venue.order_id, venue.perm_id),
+    );
+    cache.update_order(&accepted).unwrap();
+}
+
+// Adds `strategy_id`'s position, opened by a filled order, to the cache
+fn cache_position(
+    cache: &Rc<RefCell<Cache>>,
+    instrument: &InstrumentAny,
+    side: OrderSide,
+    quantity: &str,
+) {
+    let account_id = AccountId::from("IB-DU123");
+    let strategy_id = StrategyId::from("S-001");
+    let order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(instrument.id())
+        .client_order_id(ClientOrderId::from("O-OPENING"))
+        .strategy_id(strategy_id)
+        .side(side)
+        .quantity(Quantity::from(quantity))
+        .build();
+    let position_id = PositionId::from(format!("{}-{strategy_id}", instrument.id()).as_str());
+    let fill = TestOrderEventStubs::filled(
+        &order,
+        instrument,
+        Some(TradeId::from("E-OPENING")),
+        Some(position_id),
+        Some(Price::from("2.50")),
+        None,
+        None,
+        None,
+        None,
+        Some(account_id),
+    );
+    let mut cache = cache.borrow_mut();
+    cache
+        .add_order(order, None, Some(ClientId::from("IB")), false)
+        .unwrap();
+    let order = cache
+        .order(&ClientOrderId::from("O-OPENING"))
+        .unwrap()
+        .clone();
+    cache
+        .update_order(&TestOrderEventStubs::submitted(&order, account_id))
+        .unwrap();
+    cache.update_order(&fill).unwrap();
+    let OrderEventAny::Filled(fill) = fill else {
+        panic!("expected a fill");
+    };
+    let position = Position::new(instrument, fill);
+    cache.add_position(&position, OmsType::Netting).unwrap();
+}
+
+// What a node holds once it started and applied the events queued meanwhile
+#[derive(Debug, Default, PartialEq)]
+struct StartedState {
+    // Signed quantity of each open position, by instrument and strategy
+    positions: Vec<(String, String, Decimal)>,
+    // Trade IDs of each order but the one that opened a cached position, by client order ID
+    fills: Vec<(String, Vec<String>)>,
+    // Trade IDs of each order reconciliation created, in no particular client order ID
+    external_fills: Vec<Vec<String>>,
+}
+
+impl StartedState {
+    fn of(cache: &Rc<RefCell<Cache>>) -> Self {
+        let cache = cache.borrow();
+        let mut positions: Vec<_> = cache
+            .positions_open(None, None, None, None, None)
+            .iter()
+            .map(|position| {
+                (
+                    position.instrument_id.to_string(),
+                    position.strategy_id.to_string(),
+                    position.signed_decimal_qty(),
+                )
+            })
+            .collect();
+        positions.sort();
+        let trade_ids = |order: &OrderAny| {
+            let mut ids: Vec<_> = order.trade_ids().iter().map(ToString::to_string).collect();
+            ids.sort();
+            ids
+        };
+        let mut fills = Vec::new();
+        let mut external_fills = Vec::new();
+
+        for order in cache.orders(None, None, None, None, None) {
+            if order.strategy_id() == StrategyId::external() {
+                external_fills.push(trade_ids(&order));
+            } else if order.client_order_id() != ClientOrderId::from("O-OPENING") {
+                fills.push((order.client_order_id().to_string(), trade_ids(&order)));
+            }
+        }
+        fills.sort();
+        external_fills.sort();
+        Self {
+            positions,
+            fills,
+            external_fills,
+        }
+    }
+}
+
+struct StartupRun {
+    venue: StartupVenue,
+    lookback_mins: Option<u32>,
+    // Fills TWS makes after the node started
+    after_start: Vec<VenueFill>,
+}
+
+// Starts a live node with the IB execution client against `run.venue`, on the cache `seed` fills
+// with the instruments of the tests, then stops it, which applies the events still queued
+async fn start_node_against(
+    run: StartupRun,
+    seed: impl FnOnce(&Rc<RefCell<Cache>>, &[InstrumentAny]),
+) -> (anyhow::Result<()>, StartedState) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let (live_tx, live_rx) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(serve_startup_venue(listener, run.venue, live_rx, done_rx));
+    let (provider, instruments) = startup_instruments();
+    let config = LiveNodeConfig {
+        exec_engine: LiveExecutionEngineConfig {
+            reconciliation: true,
+            reconciliation_lookback_mins: run.lookback_mins,
+            ..Default::default()
+        },
+        delay_post_stop: Duration::from_millis(500),
+        timeout_disconnection: Duration::from_secs(2),
+        ..Default::default()
+    };
+    let mut node = LiveNodeBuilder::from_config(config)
+        .unwrap()
+        .with_name("IbStartupNode")
+        .add_exec_client(
+            Some("IB".to_string()),
+            Box::new(StartupExecClientFactory(provider)),
+            Box::new(InteractiveBrokersExecutionClientConfig {
+                host: "127.0.0.1".to_string(),
+                port,
+                client_id: 7,
+                account_id: Some("DU123".to_string()),
+                request_timeout: 2,
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+    let cache = node.kernel().cache();
+
+    for instrument in &instruments {
+        cache
+            .borrow_mut()
+            .add_instrument(instrument.clone())
+            .unwrap();
+    }
+    register_account(&cache, AccountId::from("IB-DU123"));
+    seed(&cache, &instruments);
+
+    let result = tokio::time::timeout(Duration::from_secs(60), node.start())
+        .await
+        .expect("the start must end");
+
+    if result.is_ok() {
+        if !run.after_start.is_empty() {
+            live_tx.send(run.after_start).unwrap();
+        }
+        node.stop().await.unwrap();
+    }
+    // Disposal clears the cache
+    let state = StartedState::of(&cache);
+    node.dispose();
+    done_tx.send(()).unwrap();
+    server.await.unwrap();
+    (result, state)
+}
+
+fn venue_order(
+    order_ref: &'static str,
+    contract: VenueContract,
+    action: &'static str,
+    quantity: f64,
+) -> VenueOrder {
+    VenueOrder {
+        order_id: if contract.security_type == "BAG" {
+            31
+        } else {
+            30
+        },
+        perm_id: if contract.security_type == "BAG" {
+            TEST_COMBO_PERM_ID
+        } else {
+            9_001
+        },
+        order_ref,
+        contract,
+        action,
+        quantity,
+    }
+}
+
+fn open_positions(positions: &[(&str, &str, Decimal)]) -> Vec<(String, String, Decimal)> {
+    positions
+        .iter()
+        .map(|(instrument, strategy, quantity)| {
+            (instrument.to_string(), strategy.to_string(), *quantity)
+        })
+        .collect()
+}
+
+fn order_fills(fills: &[(&str, &[&str])]) -> Vec<(String, Vec<String>)> {
+    fills
+        .iter()
+        .map(|(id, trade_ids)| {
+            (
+                id.to_string(),
+                trade_ids.iter().map(ToString::to_string).collect(),
+            )
+        })
+        .collect()
+}
+
+// A strategy that holds one AAPL share has an order to add to it or to flip it, which fills at
+// the named point of the start
+#[rstest]
+#[case::before_positions_add(FillPoint::Before(261, 1), "BUY", 1.0, dec!(2))]
+#[case::before_positions_flip(FillPoint::Before(261, 1), "SELL", 2.0, dec!(-1))]
+#[case::between_positions_and_executions_add(FillPoint::After(261, 1), "BUY", 1.0, dec!(2))]
+#[case::between_positions_and_executions_flip(FillPoint::After(261, 1), "SELL", 2.0, dec!(-1))]
+#[case::between_executions_and_completed_orders(FillPoint::Before(299, 1), "BUY", 1.0, dec!(2))]
+#[tokio::test]
+async fn test_startup_counts_a_fill_made_at_any_point_once(
+    #[case] at: FillPoint,
+    #[case] action: &'static str,
+    #[case] quantity: f64,
+    #[case] position: Decimal,
+) {
+    let order = venue_order("O-FILL", VENUE_AAPL, action, quantity);
+    let run = StartupRun {
+        venue: StartupVenue {
+            positions: vec![(VENUE_AAPL, 1.0)],
+            orders: vec![order.clone()],
+            steps: vec![FillStep {
+                at,
+                fills: vec![VenueFill::of(&order, "E-FILL.01.01", quantity)],
+                streamed: true,
+            }],
+            ..Default::default()
+        },
+        lookback_mins: None,
+        after_start: Vec::new(),
+    };
+
+    let (result, state) = start_node_against(run, |cache, instruments| {
+        cache_position(cache, &instruments[0], OrderSide::Buy, "1");
+        cache_working_order(cache, &order, instruments[0].id());
+    })
+    .await;
+
+    result.unwrap();
+    assert_eq!(
+        state,
+        StartedState {
+            positions: open_positions(&[("AAPL.XNAS", "S-001", position)]),
+            fills: order_fills(&[("O-FILL", &["E-FILL.01.01"])]),
+            external_fills: Vec::new(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn test_startup_counts_a_fill_made_after_the_start_once() {
+    let order = venue_order("O-FILL", VENUE_AAPL, "BUY", 1.0);
+    let run = StartupRun {
+        venue: StartupVenue {
+            positions: vec![(VENUE_AAPL, 1.0)],
+            orders: vec![order.clone()],
+            ..Default::default()
+        },
+        lookback_mins: None,
+        after_start: vec![VenueFill::of(&order, "E-FILL.01.01", 1.0)],
+    };
+
+    let (result, state) = start_node_against(run, |cache, instruments| {
+        cache_position(cache, &instruments[0], OrderSide::Buy, "1");
+        cache_working_order(cache, &order, instruments[0].id());
+    })
+    .await;
+
+    result.unwrap();
+    assert_eq!(
+        state,
+        StartedState {
+            positions: open_positions(&[("AAPL.XNAS", "S-001", dec!(2))]),
+            fills: order_fills(&[("O-FILL", &["E-FILL.01.01"])]),
+            external_fills: Vec::new(),
+        }
+    );
+}
+
+// Another program sells the share, which the order update stream does not carry to this client
+#[rstest]
+#[case::before_positions(FillPoint::Before(261, 1))]
+#[case::between_positions_and_executions(FillPoint::After(261, 1))]
+#[tokio::test]
+async fn test_startup_counts_another_clients_fill_once(#[case] at: FillPoint) {
+    let fill = VenueFill {
+        execution_id: "E-OTHER.01.01".to_string(),
+        contract: VENUE_AAPL,
+        order_id: 4,
+        perm_id: 9_002,
+        client_id: 3,
+        order_ref: "",
+        side: "SLD",
+        quantity: 1.0,
+    };
+    let run = StartupRun {
+        venue: StartupVenue {
+            positions: vec![(VENUE_AAPL, 1.0)],
+            steps: vec![FillStep {
+                at,
+                fills: vec![fill],
+                streamed: false,
+            }],
+            ..Default::default()
+        },
+        lookback_mins: None,
+        after_start: Vec::new(),
+    };
+
+    let (result, state) = start_node_against(run, |cache, instruments| {
+        cache_position(cache, &instruments[0], OrderSide::Buy, "1");
+    })
+    .await;
+
+    result.unwrap();
+    // No order list shows another client's order, so reconciliation closes the gap to the
+    // position with a fill of its own
+    assert_eq!(
+        (state.positions, state.fills, state.external_fills.len()),
+        (
+            open_positions(&[
+                ("AAPL.XNAS", "EXTERNAL", dec!(-1)),
+                ("AAPL.XNAS", "S-001", dec!(1)),
+            ]),
+            Vec::new(),
+            1,
+        )
+    );
+}
+
+#[tokio::test]
+async fn test_startup_counts_a_cached_combo_leg_fill_once() {
+    let order = venue_order("O-COMBO", VENUE_COMBO, "BUY", 1.0);
+    let run = StartupRun {
+        venue: StartupVenue {
+            orders: vec![order.clone()],
+            steps: vec![FillStep {
+                at: FillPoint::Before(261, 1),
+                fills: VenueFill::combo(&order, "E-COMBO", 1.0),
+                streamed: true,
+            }],
+            ..Default::default()
+        },
+        lookback_mins: None,
+        after_start: Vec::new(),
+    };
+
+    let (result, state) = start_node_against(run, |cache, _| {
+        cache_working_order(cache, &order, create_test_spread_instrument());
+    })
+    .await;
+
+    result.unwrap();
+    assert_eq!(
+        state,
+        StartedState {
+            positions: open_positions(&[
+                ("SPY C400.SMART", "S-001", dec!(1)),
+                ("SPY C410.SMART", "S-001", dec!(-1)),
+            ]),
+            fills: order_fills(&[("O-COMBO", &["E-COMBO.01.01"])]),
+            external_fills: Vec::new(),
+        }
+    );
+}
+
+// IB sends no position row for a currency pair, and with a lookback reconciliation applies a
+// listed fill of one to its order only
+#[tokio::test]
+async fn test_startup_counts_a_currency_pair_fill_once_with_a_lookback() {
+    let order = venue_order("O-CASH", VENUE_EUR_USD, "BUY", 1000.0);
+    let run = StartupRun {
+        venue: StartupVenue {
+            orders: vec![order.clone()],
+            steps: vec![FillStep {
+                at: FillPoint::Before(261, 1),
+                fills: vec![VenueFill::of(&order, "E-CASH.01.01", 1000.0)],
+                streamed: true,
+            }],
+            ..Default::default()
+        },
+        lookback_mins: Some(60),
+        after_start: Vec::new(),
+    };
+
+    let (result, state) = start_node_against(run, |cache, _| {
+        cache_working_order(cache, &order, InstrumentId::from("EUR/USD.IDEALPRO"));
+    })
+    .await;
+
+    result.unwrap();
+    assert_eq!(
+        state,
+        StartedState {
+            positions: open_positions(&[("EUR/USD.IDEALPRO", "S-001", dec!(1000))]),
+            fills: order_fills(&[("O-CASH", &["E-CASH.01.01"])]),
+            external_fills: Vec::new(),
+        }
+    );
+}
+
+// A new execution appears on every pass, so no pass is consistent
+#[tokio::test]
+async fn test_startup_fails_when_executions_never_stop() {
+    let order = venue_order("O-FILL", VENUE_AAPL, "BUY", 1_000.0);
+    let run = StartupRun {
+        venue: StartupVenue {
+            orders: vec![order.clone()],
+            steps: vec![FillStep {
+                at: FillPoint::BeforeEvery(261),
+                fills: vec![VenueFill::of(&order, "E-BUSY.01", 1.0)],
+                streamed: false,
+            }],
+            ..Default::default()
+        },
+        lookback_mins: None,
+        after_start: Vec::new(),
+    };
+
+    let (result, _) = start_node_against(run, |cache, _| {
+        cache_working_order(cache, &order, equity_aapl().id());
+    })
+    .await;
+
+    assert_eq!(
+        format!("{:#}", result.unwrap_err()),
+        "Failed to get mass status from IB: IB made a new execution during every read of the \
+         account for 2s, so the positions and orders cannot be matched to the executions; start \
+         the node again when the account is quiet"
+    );
 }

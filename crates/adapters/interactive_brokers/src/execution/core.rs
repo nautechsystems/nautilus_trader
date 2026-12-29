@@ -121,7 +121,10 @@ pub(super) use super::{
         ib_venue_order_id, parse_execution_to_unidentified_fill_report, parse_execution_ts,
         parse_order_status_to_unidentified_report,
     },
-    reports::{FillReportCollector, IbReportClient, IbReportContext, reread_execution_commissions},
+    reports::{
+        FillReportCollector, IbReportClient, IbReportContext, OrderEvidence,
+        reread_execution_commissions,
+    },
     transform::{nautilus_order_to_ib_order, requested_display_size},
 };
 use super::{
@@ -357,6 +360,39 @@ pub(super) struct OrderTracker {
     /// Wakes the task that drives `OrderTrackerState::unconfirmed` after an event changed when
     /// it next needs to act.
     pub(super) unconfirmed_wake: Arc<tokio::sync::Notify>,
+    pub(super) update_sync: Arc<OrderUpdateSync>,
+}
+
+/// Lets a caller wait until the order update task has handled every update the client received.
+pub(super) struct OrderUpdateSync {
+    sender: tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>,
+    /// Held by the order update task while it reads updates.
+    pub(super) requests:
+        AsyncMutex<tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>>>,
+}
+
+impl OrderUpdateSync {
+    fn new() -> Self {
+        let (sender, requests) = tokio::sync::mpsc::unbounded_channel();
+        Self {
+            sender,
+            requests: AsyncMutex::new(requests),
+        }
+    }
+
+    /// Returns once the order update task has handled every update the client received before
+    /// this call, or at once when no task reads updates.
+    pub(super) async fn wait(&self) {
+        if self.requests.try_lock().is_ok() {
+            return;
+        }
+        let (done, handled) = tokio::sync::oneshot::channel();
+
+        if self.sender.send(done).is_ok() {
+            // A task that stops reading drops the request
+            let _ = handled.await;
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -422,6 +458,8 @@ pub(super) struct OrderTrackerState {
     /// Cached orders whose unconfirmed cancel a connect found in their history. The first
     /// working row for one sends the cancel again and sets its flag.
     pub(super) cancel_when_worked: AHashMap<ClientOrderId, bool>,
+    /// This account's executions the order update stream delivered, with their execution times.
+    pub(super) streamed_executions: AHashMap<String, UnixNanos>,
     pub(super) order_id_map: AHashMap<ClientOrderId, i32>,
     pub(super) venue_order_id_map: AHashMap<i32, ClientOrderId>,
     pub(super) active_orders: AHashMap<i32, TrackedOrder>,
@@ -803,6 +841,7 @@ impl OrderTracker {
                 auxiliary_orders: AHashMap::new(),
                 client_id,
                 cancel_when_worked: AHashMap::new(),
+                streamed_executions: AHashMap::new(),
                 order_id_map: AHashMap::new(),
                 venue_order_id_map: AHashMap::new(),
                 active_orders: AHashMap::new(),
@@ -823,6 +862,7 @@ impl OrderTracker {
             recovery_lock: Arc::new(AsyncMutex::new(())),
             terminal_resolved: Arc::new(tokio::sync::Notify::new()),
             unconfirmed_wake: Arc::new(tokio::sync::Notify::new()),
+            update_sync: Arc::new(OrderUpdateSync::new()),
         }
     }
 
@@ -1171,6 +1211,216 @@ impl InteractiveBrokersExecutionClient {
             order_references: OrderReferences::default(),
             fill_matcher: Arc::new(Mutex::new(parse::fill_matcher())),
         })
+    }
+
+    // Reads the positions, order lists, and executions of a mass status. They are separate
+    // requests, so a pass counts only when no execution appeared while it ran: the positions and
+    // orders then show exactly the fills the executions list
+    async fn read_mass_evidence(
+        &self,
+        order_cmd: &GenerateOrderStatusReports,
+        fill_cmd: &GenerateFillReports,
+        position_cmd: &GeneratePositionStatusReports,
+    ) -> anyhow::Result<(
+        Vec<PositionStatusReport>,
+        OrderEvidence,
+        parse::FillEvidence,
+    )> {
+        let timeout = Duration::from_secs(self.config.request_timeout);
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        loop {
+            let listed_before = self
+                .report_client()?
+                .read_execution_ids(fill_cmd.start)
+                .await?;
+            // Position reports load the instruments of positions, flat ones included, and order
+            // and fill reports resolve contracts through the loaded instruments: a fill resolved
+            // before its instrument loads is dropped as not loaded, or an order gets another
+            // venue's ID
+            let position_reports = self.generate_position_status_reports(position_cmd).await?;
+            let (order_evidence, fill_evidence) = self
+                .report_client()?
+                .generate_mass_evidence(order_cmd, fill_cmd.clone())
+                .await?;
+            // The stream can still hold an execution IB sent before the executions reply ended
+            tokio::time::timeout(timeout, self.orders.update_sync.wait())
+                .await
+                .context("Timed out waiting for the IB order update task")?;
+
+            // Without a start time IB lists the current UTC day's executions only
+            let listed_from = fill_cmd.start.map_or_else(
+                || {
+                    let now = get_atomic_clock_realtime().get_time_ns().as_u64();
+                    now - now % NANOSECONDS_IN_DAY
+                },
+                |start| start.as_u64(),
+            );
+
+            if fill_evidence.execution_ids.is_subset(&listed_before)
+                && self
+                    .orders
+                    .lock()?
+                    .streamed_executions
+                    .iter()
+                    .all(|(id, ts_event)| {
+                        ts_event.as_u64() < listed_from || fill_evidence.execution_ids.contains(id)
+                    })
+            {
+                return Ok((position_reports, order_evidence, fill_evidence));
+            }
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "IB made a new execution during every read of the account for {timeout:?}, so \
+                 the positions and orders cannot be matched to the executions; start the node \
+                 again when the account is quiet"
+            );
+            log::info!("IB made a new execution while the account was read, reading it again");
+        }
+    }
+
+    // IB sends no position row for a currency pair, and with a lookback reconciliation then
+    // applies a listed fill to its order only, so the position would lose a fill the order
+    // update stream also delivered. Such an order is left to the stream, which applies its fills
+    // to both
+    fn leave_currency_fills_to_stream(
+        &self,
+        order_reports: &mut Vec<OrderStatusReport>,
+        fill_reports: &mut Vec<FillReport>,
+    ) -> anyhow::Result<()> {
+        let state = self.orders.lock()?;
+        let cache = self.core.cache();
+        // Whether the stream delivered every fill the cache lacks, by order
+        let mut queued = AHashMap::new();
+
+        for fill in fill_reports.iter() {
+            if !matches!(
+                self.instrument_provider.find(&fill.instrument_id),
+                Some(InstrumentAny::CurrencyPair(_))
+            ) {
+                continue;
+            }
+            let order = fill
+                .client_order_id
+                .as_ref()
+                .or_else(|| cache.client_order_id(&fill.venue_order_id))
+                .and_then(|id| cache.order(id));
+
+            if order
+                .as_ref()
+                .is_some_and(|order| order.trade_ids().contains(&&fill.trade_id))
+            {
+                continue;
+            }
+            *queued.entry(fill.venue_order_id).or_insert(true) &= order.is_some()
+                && state
+                    .streamed_executions
+                    .contains_key(fill.trade_id.as_str());
+        }
+        let is_queued = |id: &VenueOrderId| queued.get(id) == Some(&true);
+        order_reports.retain(|report| !is_queued(&report.venue_order_id));
+        fill_reports.retain(|fill| !is_queued(&fill.venue_order_id));
+        Ok(())
+    }
+
+    // The leg fills of cached combo orders that the order update stream delivered and the cache
+    // does not hold yet: their events apply once the node has started
+    fn queued_combo_leg_fills(
+        &self,
+        evidence: &parse::FillEvidence,
+    ) -> anyhow::Result<Vec<FillReport>> {
+        let state = self.orders.lock()?;
+        let cache = self.core.cache();
+
+        Ok(
+            Self::cached_combo_leg_fills(evidence, |id| cache.order(id).is_some())
+                .into_iter()
+                .filter(|leg| {
+                    state
+                        .streamed_executions
+                        .contains_key(leg.execution_id.as_str())
+                        && !self.position_holds_trade(&leg.fill)
+                })
+                .map(|leg| leg.fill)
+                .collect(),
+        )
+    }
+
+    // Whether a cached position, open, closed, or an archived cycle, holds the trade of `fill`
+    fn position_holds_trade(&self, fill: &FillReport) -> bool {
+        let cache = self.core.cache();
+        let account_id = Some(&fill.account_id);
+
+        cache
+            .positions(None, Some(&fill.instrument_id), None, account_id, None)
+            .iter()
+            .any(|position| {
+                position.trade_ids.contains(&fill.trade_id)
+                    || position.has_replay_trade_id(fill.trade_id)
+            })
+            || cache
+                .position_snapshots(None, account_id)
+                .iter()
+                .any(|position| {
+                    position.instrument_id == fill.instrument_id
+                        && position.trade_ids.contains(&fill.trade_id)
+                })
+    }
+
+    // Takes `fills` out of the positions IB reports, so reconciliation leaves them to their events
+    fn exclude_from_position_reports(
+        &self,
+        reports: &mut Vec<PositionStatusReport>,
+        fills: &[FillReport],
+        ts_init: UnixNanos,
+    ) {
+        let contract_id = |id: &InstrumentId| {
+            self.instrument_provider
+                .instrument_id_to_ib_contract(id)
+                .map(|contract| contract.contract_id)
+                .filter(|contract_id| *contract_id != 0)
+        };
+
+        for fill in fills {
+            let signed = if fill.order_side == OrderSide::Buy {
+                fill.last_qty.as_decimal()
+            } else {
+                -fill.last_qty.as_decimal()
+            };
+            // IB lists no row for a contract that went flat before today
+            let index = reports.iter().position(|report| {
+                report.instrument_id == fill.instrument_id
+                    || contract_id(&report.instrument_id)
+                        .is_some_and(|id| Some(id) == contract_id(&fill.instrument_id))
+            });
+            let held = index.map_or(Decimal::ZERO, |index| reports[index].signed_decimal_qty);
+            let remaining = held - signed;
+            let side = match remaining.cmp(&Decimal::ZERO) {
+                std::cmp::Ordering::Greater => PositionSide::Long,
+                std::cmp::Ordering::Less => PositionSide::Short,
+                std::cmp::Ordering::Equal => PositionSide::Flat,
+            };
+            let quantity = Quantity::from_decimal_dp(remaining.abs(), fill.last_qty.precision)
+                .expect("a position quantity fits the precision of its fills");
+            let instrument_id =
+                index.map_or(fill.instrument_id, |index| reports[index].instrument_id);
+            let report = PositionStatusReport::new(
+                fill.account_id,
+                instrument_id,
+                side,
+                quantity,
+                ts_init,
+                ts_init,
+                None,
+                None,
+                None,
+            );
+
+            match index {
+                Some(index) => reports[index] = report,
+                None => reports.push(report),
+            }
+        }
     }
 
     async fn gate_mass_terminal_reports(
@@ -2393,13 +2643,8 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
             .build()
             .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-        // Position reports load the instruments of positions, flat ones included, and order and
-        // fill reports resolve contracts through the loaded instruments: a fill resolved before
-        // its instrument loads is dropped as not loaded, or an order gets another venue's ID
-        let mut position_reports = self.generate_position_status_reports(&position_cmd).await?;
-        let report_client = self.report_client()?;
-        let (mut order_evidence, mut fill_evidence) = report_client
-            .generate_mass_evidence(&order_cmd, fill_cmd)
+        let (mut position_reports, mut order_evidence, mut fill_evidence) = self
+            .read_mass_evidence(&order_cmd, &fill_cmd, &position_cmd)
             .await?;
         parse::align_fill_instruments_to_orders(
             &order_evidence.reports,
@@ -2443,6 +2688,9 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
                 && fill_evidence.missing_commission_orders.is_empty(),
         );
 
+        if start.is_some() {
+            self.leave_currency_fills_to_stream(&mut order_reports, &mut fill_evidence.reports)?;
+        }
         parse::drop_exercise_order_reports(&mut order_reports, &fill_evidence);
         parse::align_fill_instruments_to_orders(
             &order_reports,
@@ -2462,6 +2710,8 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
             &fill_evidence,
             &self.instrument_provider,
         );
+        let queued_leg_fills = self.queued_combo_leg_fills(&fill_evidence)?;
+        self.exclude_from_position_reports(&mut position_reports, &queued_leg_fills, ts_now);
         let (leg_order_reports, leg_fill_reports) = Self::spread_leg_reconciliation_reports(
             &fill_evidence,
             |client_order_id| self.core.cache().order(client_order_id).is_some(),

@@ -99,6 +99,7 @@ impl IbReportContext {
             missing_instruments: fills.missing_instruments,
             missing_commission_orders: fills.missing_commission_orders,
             exercise_venue_order_ids: fills.exercise_venue_order_ids,
+            execution_ids: fills.execution_ids,
         };
         (orders, fills)
     }
@@ -534,17 +535,18 @@ impl IbReportClient {
         Ok(evidence.reports)
     }
 
-    /// Reads the order and fill evidence of a mass status together, as the executions can show
-    /// an order reference to be shared that the order lists carry once.
+    /// Reads the order lists and then the executions of a mass status, and identifies their
+    /// reports together, as the executions can show an order reference to be shared that the
+    /// order lists carry once.
     pub(super) async fn generate_mass_evidence(
         &self,
         order_cmd: &GenerateOrderStatusReports,
         fill_cmd: GenerateFillReports,
     ) -> anyhow::Result<(OrderEvidence, FillEvidence)> {
-        let ((orders, ib_orders), fills) = tokio::try_join!(
-            self.read_order_evidence(order_cmd, OrderReportMode::Startup),
-            self.read_fill_evidence(fill_cmd),
-        )?;
+        let (orders, ib_orders) = self
+            .read_order_evidence(order_cmd, OrderReportMode::Startup)
+            .await?;
+        let fills = self.read_fill_evidence(fill_cmd).await?;
         let (mut orders, fills) = self.identify_evidence(orders, fills);
         link_order_evidence(&mut orders, &ib_orders, order_cmd);
         Ok((orders, fills))
@@ -955,33 +957,51 @@ impl IbReportClient {
         Ok(self.context.identify_fills(evidence))
     }
 
+    /// Returns the execution IDs IB lists since `start`, or of the current day when `start` is
+    /// `None`.
+    pub(super) async fn read_execution_ids(
+        &self,
+        start: Option<UnixNanos>,
+    ) -> anyhow::Result<AHashSet<String>> {
+        let filter = self.execution_filter(start);
+        let rows = self
+            .retry_snapshot("executions", || self.read_executions(&filter))
+            .await?;
+        Ok(execution_ids(&rows))
+    }
+
+    fn execution_filter(&self, start: Option<UnixNanos>) -> ExecutionFilter {
+        InteractiveBrokersExecutionClient::execution_filter(
+            self.ib_account,
+            start,
+            get_atomic_clock_realtime().get_time_ns(),
+        )
+    }
+
+    async fn read_executions(&self, filter: &ExecutionFilter) -> anyhow::Result<Vec<Executions>> {
+        let timeout_dur = self.request_timeout;
+        let mut subscription =
+            tokio::time::timeout(timeout_dur, self.client.executions(filter.clone()))
+                .await
+                .context("Timeout requesting executions")??;
+        subscription
+            .collect_to_end_within(timeout_dur)
+            .await
+            .map_err(|e| match e {
+                ibapi::Error::Timeout => request_timeout_error("executions", timeout_dur),
+                e => anyhow::Error::from(e).context("Failed to read executions"),
+            })
+    }
+
     async fn read_fill_evidence(
         &self,
         cmd: GenerateFillReports,
     ) -> anyhow::Result<FillEvidence<Unidentified<FillReport>>> {
         let client = self.client.as_ref();
-
-        let filter = InteractiveBrokersExecutionClient::execution_filter(
-            self.ib_account,
-            cmd.start,
-            get_atomic_clock_realtime().get_time_ns(),
-        );
-
+        let filter = self.execution_filter(cmd.start);
         let timeout_dur = self.request_timeout;
         let deadline = tokio::time::Instant::now() + timeout_dur;
-        let read = || async {
-            let mut subscription =
-                tokio::time::timeout(timeout_dur, client.executions(filter.clone()))
-                    .await
-                    .context("Timeout requesting executions")??;
-            subscription
-                .collect_to_end_within(timeout_dur)
-                .await
-                .map_err(|e| match e {
-                    ibapi::Error::Timeout => request_timeout_error("executions", timeout_dur),
-                    e => anyhow::Error::from(e).context("Failed to read executions"),
-                })
-        };
+        let read = || self.read_executions(&filter);
         let mut rows = self.retry_snapshot("executions", read).await?;
         self.context
             .instrument_provider
@@ -1004,12 +1024,14 @@ impl IbReportClient {
         .await;
         let ts_init = get_atomic_clock_realtime().get_time_ns();
         let mut collector = FillReportCollector::new(&self.context, &cmd, ts_init);
+        let listed = execution_ids(&rows);
 
         for exec_result in rows {
             collector.push(Ok(exec_result));
         }
 
-        let evidence = collector.finish();
+        let mut evidence = collector.finish();
+        evidence.execution_ids = listed;
 
         Ok(evidence)
     }
@@ -1268,6 +1290,15 @@ impl IbReportClient {
         }
         result
     }
+}
+
+fn execution_ids(rows: &[Executions]) -> AHashSet<String> {
+    rows.iter()
+        .filter_map(|row| match row {
+            Executions::ExecutionData(data) => Some(data.execution.execution_id.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 const EXECUTION_COMMISSION_RETRY_DELAY: Duration = Duration::from_millis(100);

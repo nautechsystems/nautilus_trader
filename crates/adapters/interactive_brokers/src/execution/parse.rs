@@ -280,6 +280,8 @@ pub(crate) struct FillEvidence<F = FillReport> {
     /// Venue order IDs of the orders IB reports for option exercises, assignments, and lapses.
     /// Their executions are in `reports` under their own venue order IDs.
     pub(crate) exercise_venue_order_ids: AHashSet<VenueOrderId>,
+    /// The IDs of every execution IB listed, whether or not it became a fill report.
+    pub(crate) execution_ids: AHashSet<String>,
 }
 
 impl<F> Default for FillEvidence<F> {
@@ -291,6 +293,7 @@ impl<F> Default for FillEvidence<F> {
             missing_instruments: AHashSet::new(),
             missing_commission_orders: AHashSet::new(),
             exercise_venue_order_ids: AHashSet::new(),
+            execution_ids: AHashSet::new(),
         }
     }
 }
@@ -2138,6 +2141,7 @@ mod tests {
             missing_instruments: missing_instruments.into_iter().collect(),
             missing_commission_orders: AHashSet::new(),
             exercise_venue_order_ids: AHashSet::new(),
+            execution_ids: AHashSet::new(),
         };
 
         let avg_px_open = rebuild_avg_px_open(
