@@ -68,11 +68,7 @@ impl OrderMatchingEngine {
     pub fn process_order_book_delta(&mut self, delta: &OrderBookDelta) -> anyhow::Result<()> {
         log::debug!("Processing {delta}");
 
-        // Validate precision for Add and Update actions (Delete/Clear may have NULL_ORDER)
-        if matches!(delta.action, BookAction::Add | BookAction::Update) {
-            self.check_price_precision(delta.order.price.precision, "delta order price")?;
-            self.check_size_precision(delta.order.size.precision, "delta order size")?;
-        }
+        self.check_delta_precision(delta)?;
 
         // L1 books are driven by top-of-book data only, ignore deltas
         if self.book_type == BookType::L1_MBP {
@@ -83,30 +79,26 @@ impl OrderMatchingEngine {
         self.apply_book_delta(delta)?;
         self.observe_l2_touches(std::slice::from_ref(delta));
 
-        let is_snapshot = RecordFlag::F_SNAPSHOT.matches(delta.flags);
-        let is_last = RecordFlag::F_LAST.matches(delta.flags);
-        let is_clear = delta.action == BookAction::Clear;
-        let snapshot_complete = is_last && (is_snapshot || self.queue_snapshot_in_progress);
         if self.config.queue_position {
+            let is_snapshot = RecordFlag::F_SNAPSHOT.matches(delta.flags);
+            let is_last = RecordFlag::F_LAST.matches(delta.flags);
+            let snapshot_complete = is_last && (is_snapshot || self.queue_snapshot_in_progress);
+
+            // Keep the old queue estimate until the final snapshot delta
             if is_snapshot && !is_last {
-                // Snapshot deltas can arrive as a clear followed by multiple
-                // adds. Rebase only after the final delta so partial snapshots
-                // do not discard the old queue estimate.
                 self.queue_snapshot_in_progress = true;
             }
 
             if snapshot_complete {
                 self.queue_snapshot_in_progress = false;
+            }
+
+            if snapshot_complete || (delta.action == BookAction::Clear && !is_snapshot) {
                 self.rebase_queue_positions();
-            } else if is_clear && !is_snapshot {
-                self.rebase_queue_positions();
+                self.seed_tob_baseline();
             } else if !self.queue_snapshot_in_progress {
                 self.adjust_queue_for_delta(delta);
             }
-        }
-
-        if self.config.queue_position && (snapshot_complete || (is_clear && !is_snapshot)) {
-            self.seed_tob_baseline();
         }
 
         self.iterate(delta.ts_init, AggressorSide::NoAggressor);
@@ -150,12 +142,8 @@ impl OrderMatchingEngine {
     pub fn process_order_book_deltas(&mut self, deltas: &OrderBookDeltas) -> anyhow::Result<()> {
         log::debug!("Processing {deltas}");
 
-        // Validate precision for Add and Update actions (Delete/Clear may have NULL_ORDER)
         for delta in &deltas.deltas {
-            if matches!(delta.action, BookAction::Add | BookAction::Update) {
-                self.check_price_precision(delta.order.price.precision, "delta order price")?;
-                self.check_size_precision(delta.order.size.precision, "delta order size")?;
-            }
+            self.check_delta_precision(delta)?;
         }
 
         // L1 books are driven by top-of-book data only, ignore deltas
@@ -175,13 +163,13 @@ impl OrderMatchingEngine {
         result?;
         self.observe_l2_touches(&deltas.deltas);
 
-        let mut has_snapshot_or_clear = false;
-
         if self.config.queue_position {
             for delta in &deltas.deltas {
                 if RecordFlag::F_SNAPSHOT.matches(delta.flags) || delta.action == BookAction::Clear
                 {
-                    has_snapshot_or_clear = true;
+                    self.queue_snapshot_in_progress = false;
+                    self.rebase_queue_positions();
+                    self.seed_tob_baseline();
                     break;
                 }
 
@@ -189,13 +177,17 @@ impl OrderMatchingEngine {
             }
         }
 
-        if self.config.queue_position && has_snapshot_or_clear {
-            self.queue_snapshot_in_progress = false;
-            self.rebase_queue_positions();
-            self.seed_tob_baseline();
+        self.iterate(deltas.ts_init, AggressorSide::NoAggressor);
+        Ok(())
+    }
+
+    fn check_delta_precision(&self, delta: &OrderBookDelta) -> anyhow::Result<()> {
+        // Delete and clear can carry NULL_ORDER
+        if matches!(delta.action, BookAction::Add | BookAction::Update) {
+            self.check_price_precision(delta.order.price.precision, "delta order price")?;
+            self.check_size_precision(delta.order.size.precision, "delta order size")?;
         }
 
-        self.iterate(deltas.ts_init, AggressorSide::NoAggressor);
         Ok(())
     }
 
@@ -752,7 +744,7 @@ impl OrderMatchingEngine {
             fills[adjusted_len] = (price, adjusted_qty);
             adjusted_len += 1;
 
-            if order.order_type() == OrderType::MarketToLimit && order.filled_qty().is_zero() {
+            if Self::is_initial_market_to_limit(order) {
                 break;
             }
         }

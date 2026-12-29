@@ -26,15 +26,15 @@ use nautilus_common::{cache::Cache, clock::VirtualClock, messages::execution::Mo
 use nautilus_core::{UUID4, UnixNanos, correctness::CorrectnessError};
 use nautilus_model::{
     data::{
-        Bar, BarType, DEPTH10_LEN, IndexPriceUpdate, MarkPriceUpdate, OrderBookDelta,
-        OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick,
+        Bar, BarType, DEPTH10_LEN, IndexPriceUpdate, InstrumentClose, MarkPriceUpdate,
+        OrderBookDelta, OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick,
         option_chain::OptionGreeks,
         order::{BookOrder, OrderId},
     },
     enums::{
-        AccountType, AggressorSide, BookAction, BookType, ContingencyType, LiquiditySide, OmsType,
-        OptionKind, OrderSide, OrderStatus, OrderType, PositionSide, RecordFlag, SettlementType,
-        TimeInForce, TrailingOffsetType, TriggerType,
+        AccountType, AggressorSide, BookAction, BookType, ContingencyType, InstrumentCloseType,
+        LiquiditySide, OmsType, OptionKind, OrderSide, OrderStatus, OrderType, PositionSide,
+        RecordFlag, SettlementType, TimeInForce, TrailingOffsetType, TriggerType,
     },
     events::{OrderEventAny, OrderEventType, OrderReleased, order::spec::OrderPendingUpdateSpec},
     identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
@@ -716,13 +716,7 @@ fn test_position_sync_resizes_mixed_ouo_sibling(
     let handler_cache = cache.clone();
     engine.set_event_handler(Rc::new(move |event| {
         if delivery == 0 {
-            handler_cache.borrow_mut().update_order(&event).unwrap();
-            if let OrderEventAny::Filled(fill) = &event {
-                handler_cache
-                    .borrow_mut()
-                    .update_position_from_fill(position_id, fill)
-                    .unwrap();
-            }
+            apply_order_and_position_event(&handler_cache, position_id, &event);
         }
 
         events_handler.borrow_mut().push(event);
@@ -842,13 +836,7 @@ fn test_position_sync_resizes_mixed_ouo_sibling(
         if delivery == 2 {
             let end = events.borrow().len() - 1;
             for event in &events.borrow()[acknowledged..end] {
-                cache.borrow_mut().update_order(event).unwrap();
-                if let OrderEventAny::Filled(fill) = event {
-                    cache
-                        .borrow_mut()
-                        .update_position_from_fill(position_id, fill)
-                        .unwrap();
-                }
+                apply_order_and_position_event(&cache, position_id, event);
             }
 
             acknowledged = end;
@@ -864,13 +852,7 @@ fn test_position_sync_resizes_mixed_ouo_sibling(
 
     if delivery != 0 {
         for event in &events.borrow()[acknowledged..] {
-            cache.borrow_mut().update_order(event).unwrap();
-            if let OrderEventAny::Filled(fill) = event {
-                cache
-                    .borrow_mut()
-                    .update_position_from_fill(position_id, fill)
-                    .unwrap();
-            }
+            apply_order_and_position_event(&cache, position_id, event);
         }
     }
 
@@ -981,13 +963,7 @@ fn test_position_sync_handles_unacknowledged_sibling_acceptance(
             id != sibling_id && (!deferred || matches!(event, OrderEventAny::Accepted(_)));
 
         if applied {
-            handler_cache.borrow_mut().update_order(&event).unwrap();
-            if let OrderEventAny::Filled(fill) = &event {
-                handler_cache
-                    .borrow_mut()
-                    .update_position_from_fill(position_id, fill)
-                    .unwrap();
-            }
+            apply_order_and_position_event(&handler_cache, position_id, &event);
         }
 
         events_handler.borrow_mut().push((event, applied));
@@ -1086,13 +1062,7 @@ fn test_position_sync_handles_unacknowledged_sibling_acceptance(
 
     for (event, applied) in events.iter() {
         if !applied {
-            cache.borrow_mut().update_order(event).unwrap();
-            if let OrderEventAny::Filled(fill) = event {
-                cache
-                    .borrow_mut()
-                    .update_position_from_fill(position_id, fill)
-                    .unwrap();
-            }
+            apply_order_and_position_event(&cache, position_id, event);
         }
     }
 
@@ -1194,13 +1164,7 @@ fn test_position_sync_mixed_ouo_does_not_match_recursively(#[values(0, 1, 2)] de
     let handler_cache = cache.clone();
     engine.set_event_handler(Rc::new(move |event| {
         if delivery == 0 || matches!(event, OrderEventAny::Accepted(_)) {
-            handler_cache.borrow_mut().update_order(&event).unwrap();
-            if let OrderEventAny::Filled(fill) = &event {
-                handler_cache
-                    .borrow_mut()
-                    .update_position_from_fill(position_id, fill)
-                    .unwrap();
-            }
+            apply_order_and_position_event(&handler_cache, position_id, &event);
         }
 
         events_handler.borrow_mut().push(event);
@@ -1248,13 +1212,7 @@ fn test_position_sync_mixed_ouo_does_not_match_recursively(#[values(0, 1, 2)] de
 
     if delivery == 2 {
         for event in &events.borrow()[..5] {
-            cache.borrow_mut().update_order(event).unwrap();
-            if let OrderEventAny::Filled(fill) = event {
-                cache
-                    .borrow_mut()
-                    .update_position_from_fill(position_id, fill)
-                    .unwrap();
-            }
+            apply_order_and_position_event(&cache, position_id, event);
         }
 
         acknowledged = 5;
@@ -1389,13 +1347,7 @@ fn test_position_sync_mixed_ouo_does_not_match_recursively(#[values(0, 1, 2)] de
 
     if delivery != 0 {
         for event in &recorded[acknowledged..] {
-            cache.borrow_mut().update_order(event).unwrap();
-            if let OrderEventAny::Filled(fill) = event {
-                cache
-                    .borrow_mut()
-                    .update_position_from_fill(position_id, fill)
-                    .unwrap();
-            }
+            apply_order_and_position_event(&cache, position_id, event);
         }
     }
 
@@ -1494,13 +1446,7 @@ fn test_position_sync_includes_newly_activated_oto_child(#[values(false, true)] 
     let handler_cache = cache.clone();
     engine.set_event_handler(Rc::new(move |event| {
         if !deferred || matches!(event, OrderEventAny::Accepted(_)) {
-            handler_cache.borrow_mut().update_order(&event).unwrap();
-            if let OrderEventAny::Filled(fill) = &event {
-                handler_cache
-                    .borrow_mut()
-                    .update_position_from_fill(position_id, fill)
-                    .unwrap();
-            }
+            apply_order_and_position_event(&handler_cache, position_id, &event);
         }
 
         events_handler.borrow_mut().push(event);
@@ -1550,13 +1496,7 @@ fn test_position_sync_includes_newly_activated_oto_child(#[values(false, true)] 
                 continue;
             }
 
-            cache.borrow_mut().update_order(event).unwrap();
-            if let OrderEventAny::Filled(fill) = event {
-                cache
-                    .borrow_mut()
-                    .update_position_from_fill(position_id, fill)
-                    .unwrap();
-            }
+            apply_order_and_position_event(&cache, position_id, event);
         }
     }
 
@@ -1570,6 +1510,21 @@ fn test_position_sync_includes_newly_activated_oto_child(#[values(false, true)] 
     assert_eq!(child.quantity(), Quantity::from("2.000"));
     assert_eq!(child.filled_qty(), Quantity::from("0.000"));
     assert_eq!(child.leaves_qty(), Quantity::from("2.000"));
+}
+
+fn apply_order_and_position_event(
+    cache: &RefCell<Cache>,
+    position_id: PositionId,
+    event: &OrderEventAny,
+) {
+    cache.borrow_mut().update_order(event).unwrap();
+
+    if let OrderEventAny::Filled(fill) = event {
+        cache
+            .borrow_mut()
+            .update_position_from_fill(position_id, fill)
+            .unwrap();
+    }
 }
 
 #[rstest]
@@ -3224,6 +3179,72 @@ fn test_cancel_removes_queue_position() {
     assert!(!engine.queue_ahead_orders.contains_key(&client_order_id));
     assert!(!engine.queue_excess.contains_key(&client_order_id));
     assert!(!engine.queue_ids_by_price.contains_key(&price.raw()));
+}
+
+#[rstest]
+#[case(OrderType::StopMarket, "1505.00", "stop")]
+#[case(OrderType::StopLimit, "1505.00", "stop")]
+#[case(OrderType::MarketIfTouched, "1490.00", "trigger")]
+#[case(OrderType::LimitIfTouched, "1490.00", "trigger")]
+fn test_modify_rejects_trigger_at_market(
+    #[case] order_type: OrderType,
+    #[case] trigger: &str,
+    #[case] field: &str,
+) {
+    let (mut engine, events) = custom_book_engine(BookType::L2_MBP, false, false);
+    let account_id = AccountId::from("SIM-001");
+    let mut order = OrderTestBuilder::new(order_type)
+        .instrument_id(engine.instrument.id())
+        .side(OrderSide::Buy)
+        .trigger_price(Price::from(trigger))
+        .price(Price::from("1510.00"))
+        .quantity(Quantity::from("2.000"))
+        .submit(true)
+        .build();
+    process_cached_order(&mut engine, &mut order, account_id);
+    let command_id = UUID4::new();
+
+    let command = ModifyOrder::new(
+        order.trader_id(),
+        None,
+        order.strategy_id(),
+        order.instrument_id(),
+        order.client_order_id(),
+        order.venue_order_id(),
+        None,
+        None,
+        Some(Price::from("1501.00")),
+        command_id,
+        2.into(),
+        None,
+        None,
+    );
+
+    engine.process_modify(&command, account_id);
+
+    let events = events.borrow();
+
+    let [
+        OrderEventAny::Accepted(accepted),
+        OrderEventAny::ModifyRejected(rejected),
+    ] = events.as_slice()
+    else {
+        panic!("Expected acceptance then modify rejection, received {events:?}");
+    };
+
+    assert_eq!(rejected.trader_id, order.trader_id());
+    assert_eq!(rejected.strategy_id, order.strategy_id());
+    assert_eq!(rejected.instrument_id, order.instrument_id());
+    assert_eq!(rejected.client_order_id, order.client_order_id());
+    assert_eq!(rejected.venue_order_id, Some(accepted.venue_order_id));
+    assert_eq!(rejected.account_id, order.account_id());
+    assert_eq!(rejected.causation_id, Some(command_id));
+    assert_eq!(
+        rejected.reason.as_str(),
+        format!(
+            "{order_type} BUY order new {field} px of 1501.00 was in the market: bid=1499.00, ask=1501.00"
+        )
+    );
 }
 
 #[rstest]
@@ -5802,6 +5823,56 @@ fn test_market_to_limit_stops_after_first_book_level(#[values(false, true)] defe
     assert_eq!(cached.status(), OrderStatus::Filled);
     assert_eq!(cached.filled_qty(), Quantity::from("3.000"));
     assert!(!engine.core.order_exists(id));
+}
+
+#[rstest]
+#[case::expiration(true, TimeInForce::Gtc, "EXPIRATION_BINANCE_CLOSE")]
+#[case::liquidation(false, TimeInForce::Ioc, "LIQUIDATION_BINANCE_CLOSE")]
+fn test_position_close_order(
+    #[case] expired: bool,
+    #[case] time_in_force: TimeInForce,
+    #[case] tag: &str,
+) {
+    let (mut engine, events) = custom_book_engine(BookType::L2_MBP, false, false);
+    let (_, fill) = pending_position_fill(
+        &engine.instrument,
+        PositionId::from("CLOSE-POS"),
+        "CLOSE-OPEN",
+        OrderSide::Buy,
+        "2.000",
+    );
+    let position = Position::new(&engine.instrument, fill);
+    engine
+        .cache
+        .borrow_mut()
+        .add_position(&position, OmsType::Netting)
+        .unwrap();
+
+    if expired {
+        let close = InstrumentClose::new(
+            engine.instrument.id(),
+            Price::from("1500.00"),
+            InstrumentCloseType::ContractExpired,
+            2.into(),
+            2.into(),
+        );
+
+        engine.process_instrument_close(close);
+    } else {
+        engine.liquidate_open_positions(2.into(), false, engine.instrument.settlement_currency());
+    }
+
+    let events = events.borrow();
+
+    let Some(OrderEventAny::Filled(fill)) = events.last() else {
+        panic!("Expected a position close fill, received {events:?}");
+    };
+
+    let cache = engine.cache.borrow();
+    let order = cache.order(&fill.client_order_id).unwrap();
+    assert_eq!(order.time_in_force(), time_in_force);
+    assert!(order.is_reduce_only());
+    assert_eq!(order.tags().unwrap(), [tag]);
 }
 
 #[rstest]
