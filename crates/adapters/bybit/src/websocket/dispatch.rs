@@ -33,6 +33,7 @@ use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use arc_swap::ArcSwapOption;
 use dashmap::{DashMap, DashSet, mapref::entry::Entry};
+use indexmap::IndexMap;
 use nautilus_core::{UUID4, UnixNanos, time::AtomicTime};
 use nautilus_live::ExecutionEventEmitter;
 use nautilus_model::{
@@ -456,15 +457,7 @@ pub fn dispatch_ws_message(
         BybitWsMessage::AccountExecution(msg) => {
             let _guard = state.lock_order_lifecycle();
             let ts_init = clock.get_time_ns();
-
-            for exec in &msg.data {
-                let symbol = make_bybit_symbol(exec.symbol, exec.category);
-                let Some(instrument) = instruments.get(&symbol) else {
-                    log::warn!("No instrument for execution update: {symbol}");
-                    continue;
-                };
-                dispatch_execution_fill(exec, instrument, emitter, state, account_id, ts_init);
-            }
+            dispatch_execution_batch(&msg.data, instruments, account_id, ts_init, state, emitter);
         }
         BybitWsMessage::AccountExecutionFast(msg) => {
             let _guard = state.lock_order_lifecycle();
@@ -1117,23 +1110,75 @@ pub(crate) fn flush_pending_fast_executions(
     }
 }
 
+fn dispatch_execution_batch(
+    executions: &[BybitWsAccountExecution],
+    instruments: &AHashMap<Ustr, InstrumentAny>,
+    account_id: AccountId,
+    ts_init: UnixNanos,
+    state: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+) {
+    let mut delivered = AHashSet::new();
+    let mut terminal_orders = IndexMap::new();
+
+    for exec in executions {
+        let symbol = make_bybit_symbol(exec.symbol, exec.category);
+
+        let Some(instrument) = instruments.get(&symbol) else {
+            log::warn!("No instrument for execution update: {symbol}");
+            continue;
+        };
+
+        let deduplicate = executions.len() > 1 && exec.category != BybitProductType::Spot;
+        let execution_id = (exec.order_id, exec.exec_id.as_str());
+        if deduplicate && delivered.contains(&execution_id) {
+            continue;
+        }
+
+        let sent = dispatch_execution_fill(
+            exec,
+            instrument,
+            emitter,
+            state,
+            account_id,
+            ts_init,
+            &mut terminal_orders,
+        );
+
+        if sent && deduplicate {
+            delivered.insert(execution_id);
+        }
+    }
+
+    // A zero-leaves execution can precede other trades for the same order
+    for (client_order_id, repay_instrument) in terminal_orders {
+        if let Some(instrument) = repay_instrument {
+            enqueue_spot_repay(client_order_id, instrument, state);
+        }
+
+        cleanup_terminal(client_order_id, state);
+    }
+}
+
 /// Dispatches a single execution (fill) message.
 ///
 /// Tracked orders are parsed directly to [`OrderFilled`]. Untracked orders
 /// fall back to [`FillReport`] for reconciliation.
-fn dispatch_execution_fill(
+fn dispatch_execution_fill<'a>(
     exec: &BybitWsAccountExecution,
-    instrument: &InstrumentAny,
+    instrument: &'a InstrumentAny,
     emitter: &ExecutionEventEmitter,
     state: &WsDispatchState,
     account_id: AccountId,
     ts_init: UnixNanos,
-) {
-    if exec.category == BybitProductType::Spot
+    terminal_orders: &mut IndexMap<ClientOrderId, Option<&'a InstrumentAny>>,
+) -> bool {
+    let spot = exec.category == BybitProductType::Spot;
+    if spot
         && let Ok(trade_id) = TradeId::new_checked(exec.exec_id.as_str())
         && state.contains_execution(exec.order_id, trade_id)
     {
-        return;
+        return false;
     }
 
     if exec.exec_type == BybitExecType::Funding {
@@ -1143,7 +1188,7 @@ fn dispatch_execution_fill(
             exec.order_id,
             exec.exec_id,
         );
-        return;
+        return false;
     }
 
     if exec.exec_type.is_exchange_generated() {
@@ -1175,7 +1220,7 @@ fn dispatch_execution_fill(
             Err(e) => log::error!("Failed to parse fill report: {e}"),
         }
 
-        return;
+        return false;
     };
 
     let filled = match parse_order_filled(exec, instrument, &identity, emitter, account_id, ts_init)
@@ -1183,7 +1228,7 @@ fn dispatch_execution_fill(
         Ok(filled) => filled,
         Err(e) => {
             log::error!("Failed to parse OrderFilled for {client_order_id}: {e}");
-            return;
+            return false;
         }
     };
 
@@ -1204,59 +1249,36 @@ fn dispatch_execution_fill(
         state,
         emitter,
     ) else {
-        return;
+        return false;
     };
 
-    if exec.category == BybitProductType::Spot {
-        dispatch_spot_fill(filled, terminal, instrument, state, emitter);
-        return;
-    }
-
-    state.insert_filled(client_order_id);
-    state.triggered_orders.remove(&client_order_id);
-    emitter.send_order_event(OrderEventAny::Filled(filled));
-
-    if terminal {
-        cleanup_terminal(client_order_id, state);
-    }
-}
-
-/// Emits a tracked base-quantity Spot fill, then records it for replay detection and repayment.
-///
-/// A failed send records nothing, so a replay can still deliver the fill.
-fn dispatch_spot_fill(
-    filled: OrderFilled,
-    terminal: bool,
-    instrument: &InstrumentAny,
-    state: &WsDispatchState,
-    emitter: &ExecutionEventEmitter,
-) {
-    let client_order_id = filled.client_order_id;
     let execution_id = (filled.venue_order_id, filled.trade_id);
-    let is_buy = filled.order_side == OrderSide::Buy;
+    let repay = spot && filled.order_side == OrderSide::Buy;
     let last_qty = filled.last_qty;
     let commission = filled.commission;
 
     if let Err(e) = emitter.try_send_order_event(OrderEventAny::Filled(filled)) {
-        log::warn!("Failed to send Spot fill for {client_order_id}: {e}");
-        return;
+        log::warn!("Failed to send fill for {client_order_id}: {e}");
+        return false;
     }
 
-    state.order_execution_ids.insert(execution_id);
+    if spot {
+        state.order_execution_ids.insert(execution_id);
+    }
+
     state.insert_filled(client_order_id);
     state.triggered_orders.remove(&client_order_id);
 
-    if is_buy {
+    if repay {
         record_spot_repay_fill(client_order_id, last_qty, commission, instrument, state);
     }
 
     if terminal {
-        if is_buy {
-            enqueue_spot_repay(client_order_id, instrument, state);
-        }
-
-        cleanup_terminal(client_order_id, state);
+        let repay_instrument = repay.then_some(instrument);
+        terminal_orders.insert(client_order_id, repay_instrument);
     }
+
+    true
 }
 
 /// Dispatches a single fast-execution (fill) message.
@@ -2912,7 +2934,7 @@ mod tests {
     }
 
     #[rstest]
-    fn test_spot_orders_sharing_execution_id_each_fill_once() {
+    fn test_spot_orders_sharing_execution_id_each_fill_once(#[values(1, 3)] batch_size: usize) {
         let instrument = spot_instrument();
         let instruments = build_instruments(std::slice::from_ref(&instrument));
         let (emitter, mut rx) = create_emitter();
@@ -2938,15 +2960,14 @@ mod tests {
         }
 
         for _ in 0..2 {
-            for (client_order_id, venue_order_id, side, _, qty) in orders {
-                let msg = spot_execution_msg(
-                    client_order_id,
-                    venue_order_id,
-                    "shared-trade",
-                    side,
-                    qty,
-                    "0",
-                );
+            for batch in orders.chunks(batch_size) {
+                let mut messages = batch.iter().map(|(cid, venue_id, side, _, qty)| {
+                    spot_execution_msg(cid, venue_id, "shared-trade", side, qty, "0")
+                });
+
+                let mut msg = messages.next().unwrap();
+                msg.data.extend(messages.flat_map(|msg| msg.data));
+
                 dispatch_ws_message(
                     &BybitWsMessage::AccountExecution(msg),
                     test_account_id(),
@@ -3208,6 +3229,194 @@ mod tests {
             }
             other => panic!("Expected Filled event, found {other:?}"),
         }
+    }
+
+    #[rstest]
+    fn test_dispatch_terminal_execution_send_failure_allows_replay() {
+        let instruments = build_instruments(&[linear_instrument()]);
+        let (mut emitter, _) = create_emitter();
+        let state = WsDispatchState::default();
+        let mut msg: BybitWsAccountExecutionMsg =
+            serde_json::from_str(&load_test_json("ws_account_execution.json")).unwrap();
+        let cid = ClientOrderId::new(msg.data[0].order_link_id);
+        let trade_id = TradeId::from(msg.data[0].exec_id.as_str());
+        let mut other = msg.data[0].clone();
+        other.order_link_id = Ustr::from("other-order");
+        other.order_id = Ustr::from("other-venue");
+        let other_cid = ClientOrderId::new(other.order_link_id);
+        let mut malformed = msg.data[0].clone();
+        malformed.exec_fee = "invalid".to_string();
+        msg.data.insert(0, malformed);
+        msg.data.push(other);
+        let message = BybitWsMessage::AccountExecution(msg);
+
+        for id in [cid, other_cid] {
+            state.order_identities.insert(id, default_identity());
+            state.insert_accepted(id);
+        }
+
+        let dispatch = |emitter: &ExecutionEventEmitter| {
+            dispatch_ws_message(
+                &message,
+                test_account_id(),
+                &instruments,
+                get_atomic_clock_realtime(),
+                &state,
+                emitter,
+            );
+        };
+
+        dispatch(&emitter);
+        assert!(!state.order_was_terminal(cid));
+        assert!(!state.filled_orders.contains(&cid));
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        emitter.set_sender(tx);
+        dispatch(&emitter);
+
+        for id in [cid, other_cid] {
+            let ExecutionEvent::Order(OrderEventAny::Filled(fill)) = rx.try_recv().unwrap() else {
+                panic!("expected a tracked fill on replay");
+            };
+
+            assert_eq!(fill.client_order_id, id);
+            assert_eq!(fill.trade_id, trade_id);
+            assert!(state.order_was_terminal(id));
+        }
+
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case::terminal_first(true)]
+    #[case::terminal_last(false)]
+    fn test_dispatch_tracked_execution_batch(
+        #[case] terminal_first: bool,
+        #[values(false, true)] spot: bool,
+    ) {
+        let instrument = if spot {
+            spot_instrument()
+        } else {
+            linear_instrument()
+        };
+
+        let instruments = build_instruments(std::slice::from_ref(&instrument));
+        let (emitter, mut rx) = create_emitter();
+        let state = WsDispatchState::default();
+        let (repay_tx, mut repay_rx) = tokio::sync::mpsc::unbounded_channel();
+        state.set_repay_sender(repay_tx);
+
+        let mut msg: BybitWsAccountExecutionMsg =
+            serde_json::from_str(&load_test_json("ws_account_execution.json")).unwrap();
+        let terminal = &mut msg.data[0];
+        terminal.side = BybitOrderSide::Buy;
+        terminal.order_qty = "0.75".to_string();
+
+        if spot {
+            terminal.category = BybitProductType::Spot;
+            terminal.fee_currency = Ustr::from("BTC");
+            terminal.exec_fee = "0.000275".to_string();
+        }
+
+        let cid = ClientOrderId::new(terminal.order_link_id);
+        let venue_order_id = VenueOrderId::new(terminal.order_id);
+
+        let identity = OrderIdentity {
+            instrument_id: instrument.id(),
+            order_type: OrderType::Market,
+            ..default_identity()
+        };
+
+        let other = ClientOrderId::from("other-order");
+        state.order_identities.insert(cid, identity.clone());
+        state.order_identities.insert(other, identity.clone());
+
+        let mut order = OrderTestBuilder::new(identity.order_type)
+            .trader_id(emitter.trader_id())
+            .strategy_id(identity.strategy_id)
+            .instrument_id(instrument.id())
+            .client_order_id(cid)
+            .side(identity.order_side)
+            .quantity(Quantity::from("0.750"))
+            .build();
+        let submitted = TestOrderEventStubs::submitted(&order, test_account_id());
+        order.apply(submitted).unwrap();
+
+        let mut partial = terminal.clone();
+        partial.exec_id = "partial".to_string();
+        partial.exec_qty = "0.25".to_string();
+        partial.leaves_qty = "0.5".to_string();
+        partial.exec_fee = if spot { "0.0001375" } else { "13.18626375" }.to_string();
+        partial.exec_value = "23975.025".to_string();
+        msg.data.insert(usize::from(terminal_first), partial);
+        let duplicate = msg.data[0].clone();
+        msg.data.push(duplicate);
+
+        let dispatch = |msg| {
+            dispatch_ws_message(
+                &BybitWsMessage::AccountExecution(msg),
+                test_account_id(),
+                &instruments,
+                get_atomic_clock_realtime(),
+                &state,
+                &emitter,
+            );
+        };
+
+        dispatch(msg.clone());
+
+        let ExecutionEvent::Order(OrderEventAny::Accepted(accepted)) = rx.try_recv().unwrap()
+        else {
+            panic!("expected Accepted before batch fills");
+        };
+
+        order.apply(OrderEventAny::Accepted(accepted)).unwrap();
+
+        for exec in &msg.data[..2] {
+            let ExecutionEvent::Order(OrderEventAny::Filled(fill)) = rx.try_recv().unwrap() else {
+                panic!("expected tracked fill for {}", exec.exec_id);
+            };
+
+            assert_eq!(fill.trade_id, TradeId::from(exec.exec_id.as_str()));
+            assert_eq!(fill.client_order_id, cid);
+            assert_eq!(fill.venue_order_id, venue_order_id);
+            assert_eq!(fill.strategy_id, identity.strategy_id);
+            assert_eq!(fill.instrument_id, instrument.id());
+            assert_eq!(fill.last_qty, Quantity::from(exec.exec_qty.as_str()));
+            order.apply(OrderEventAny::Filled(fill)).unwrap();
+        }
+
+        if spot {
+            let repay = repay_rx.try_recv().unwrap();
+            assert_eq!(repay.coin, "BTC");
+            assert_eq!(repay.quantity, Quantity::from("0.75"));
+            assert_eq!(repay.base_fee, dec!(0.0004125));
+            assert_eq!(repay.repayment_precision, 8);
+        }
+
+        assert_eq!(order.status(), OrderStatus::Filled);
+        assert_eq!(order.filled_qty(), Quantity::from("0.750"));
+        assert!(rx.try_recv().is_err());
+        assert!(state.order_was_terminal(cid));
+        assert!(!state.order_identities.contains_key(&cid));
+        assert!(!state.order_venue_ids.contains_key(&cid));
+        assert!(!state.venue_order_ids.contains_key(&venue_order_id));
+        assert!(state.order_identities.contains_key(&other));
+        assert!(!state.order_was_terminal(other));
+
+        msg.data.truncate(1);
+        msg.data[0].exec_id = "late".to_string();
+        dispatch(msg);
+
+        let ExecutionEvent::Report(ExecutionReport::Fill(report)) = rx.try_recv().unwrap() else {
+            panic!("expected a recovery report for a late execution");
+        };
+
+        assert_eq!(report.client_order_id, Some(cid));
+        assert_eq!(report.venue_order_id, venue_order_id);
+        assert_eq!(report.trade_id, TradeId::from("late"));
+        assert!(rx.try_recv().is_err());
+        assert!(repay_rx.try_recv().is_err());
     }
 
     #[rstest]
