@@ -40064,6 +40064,10 @@ struct StartupVenue {
     orders: Vec<VenueOrder>,
     fills: Vec<VenueFill>,
     steps: Vec<FillStep>,
+    /// TWS holds the open orders for a precaution, as `ApiPending` without a permanent ID.
+    held: bool,
+    /// The message IDs of the requests TWS received.
+    requests: Arc<Mutex<Vec<i32>>>,
 }
 
 impl StartupVenue {
@@ -40151,7 +40155,10 @@ impl StartupVenue {
                 let mut row = Vec::new();
                 proto_varint_field(&mut row, 1, 7);
                 proto_varint_field(&mut row, 2, order.order_id as u64);
-                proto_varint_field(&mut row, 3, order.perm_id as u64);
+
+                if !self.held {
+                    proto_varint_field(&mut row, 3, order.perm_id as u64);
+                }
                 proto_bytes_field(&mut row, 5, order.action.as_bytes());
                 proto_bytes_field(&mut row, 6, order.quantity.to_string().as_bytes());
                 proto_bytes_field(&mut row, 8, b"LMT");
@@ -40178,7 +40185,12 @@ impl StartupVenue {
                     proto_bytes_field(&mut body, 3, &order_state);
                     proto_frame(301, &body)
                 } else {
-                    proto_bytes_field(&mut order_state, 1, b"Submitted");
+                    let status: &[u8] = if self.held {
+                        b"ApiPending"
+                    } else {
+                        b"Submitted"
+                    };
+                    proto_bytes_field(&mut order_state, 1, status);
                     proto_varint_field(&mut body, 1, order.order_id as u64);
                     proto_bytes_field(&mut body, 2, &order.contract.proto());
                     proto_bytes_field(&mut body, 3, &row);
@@ -40251,13 +40263,13 @@ impl StartupVenue {
 }
 
 // Serves `venue` until `done`, making its fills at their points and each fill sent on `live` as
-// it arrives, and returns the message IDs of the requests
+// it arrives
 async fn serve_startup_venue(
     listener: tokio::net::TcpListener,
     mut venue: StartupVenue,
     mut live: tokio::sync::mpsc::UnboundedReceiver<Vec<VenueFill>>,
     mut done: tokio::sync::oneshot::Receiver<()>,
-) -> Vec<i32> {
+) {
     use tokio::io::AsyncWriteExt;
 
     let (mut read, mut write) = accept_fake_tws(&listener).await.into_split();
@@ -40273,7 +40285,6 @@ async fn serve_startup_venue(
             }
         }
     });
-    let mut requests = Vec::new();
     let mut counts = AHashMap::<i32, usize>::new();
     let mut positions_requests = 0;
 
@@ -40294,7 +40305,7 @@ async fn serve_startup_venue(
             break;
         };
         let message_id = frame_message_id(&frame);
-        requests.push(message_id);
+        venue.requests.lock().push(message_id);
 
         if message_id == 261 {
             positions_requests += 1;
@@ -40323,7 +40334,6 @@ async fn serve_startup_venue(
         }
     }
     reader.abort();
-    requests
 }
 
 #[derive(Debug)]
@@ -41213,4 +41223,195 @@ async fn test_mass_status_publishes_each_cached_combo_leg_fill_once() {
             ),
         ]
     );
+}
+
+// The texts TWS gives with the precautions that hold an order
+const NO_MARKET_DATA: &str = "Requested market data is not subscribed.";
+const SIZE_LIMIT: &str = "The size value for the order exceeds the size limit";
+
+impl SubmittedList {
+    // TWS holds an order for a precaution: its status is `ApiPending` without a permanent ID, the
+    // notice names the precaution, and the order is listed so
+    async fn held_for_precaution(&self, order_id: i32, code: i32, message: &str) {
+        let mut update = create_test_order_status(order_id, "ApiPending");
+        update.client_id = 7;
+        update.perm_id = 0;
+        self.fixture
+            .handle_update(&OrderUpdate::OrderStatus(update))
+            .await
+            .unwrap();
+        self.rows.lock().open = vec![stock_order_frame_with_identity(
+            order_id,
+            0,
+            "ApiPending",
+            false,
+            7,
+            "DU123",
+            self.client_order_id(order_id).as_str(),
+        )];
+        self.notice(order_id, code, message);
+    }
+
+    // TWS discards a held order on a cancel that is not the adapter's, which ends it as canceled
+    async fn discarded_as_canceled(&mut self, order_id: i32) {
+        self.discarded(order_id).await;
+        self.accepted(order_id);
+        let OrderEventAny::Canceled(canceled) = self.fixture.events.next_order_event() else {
+            panic!("expected a canceled order");
+        };
+        assert_eq!(canceled.client_order_id, self.client_order_id(order_id));
+        self.fixture.events.assert_no_event();
+    }
+}
+
+#[rstest]
+#[case::no_market_data(354, NO_MARKET_DATA)]
+#[case::size_limit(383, SIZE_LIMIT)]
+#[tokio::test]
+async fn test_order_held_for_a_precaution_is_canceled_then_rejected(
+    #[case] code: i32,
+    #[case] message: &str,
+) {
+    let mut list = SubmittedList::submit(&[("O-HELD", None)]).await;
+
+    list.held_for_precaution(LIST_ENTRY_ID, code, message).await;
+    list.cancels(&[LIST_ENTRY_ID]).await;
+    list.idle().await;
+    // Not rejected before TWS confirms the cancel
+    list.fixture.events.assert_no_event();
+    list.discarded(LIST_ENTRY_ID).await;
+
+    let rejected = list.fixture.events.next_rejected();
+    assert_eq!(
+        (rejected.client_order_id, rejected.reason.as_str()),
+        (ClientOrderId::from("O-HELD"), message)
+    );
+    list.fixture.events.assert_no_event();
+}
+
+// The strategy cancels before the adapter learns that TWS holds the order
+#[rstest]
+#[tokio::test]
+async fn test_strategy_cancel_of_a_held_order_stands() {
+    let mut list = SubmittedList::submit(&[("O-HELD", None)]).await;
+    list.strategy_cancel(LIST_ENTRY_ID);
+
+    list.held_for_precaution(LIST_ENTRY_ID, 354, NO_MARKET_DATA)
+        .await;
+    list.idle().await;
+
+    list.discarded_as_canceled(LIST_ENTRY_ID).await;
+    assert!(list.cancels.lock().is_empty());
+}
+
+// A 354 can answer a data request that has the order's ID: TWS works the order, so the notice
+// is not about it
+#[rstest]
+#[case::accepted(true)]
+#[case::not_yet_accepted(false)]
+#[tokio::test]
+async fn test_market_data_notice_leaves_a_working_order(#[case] accepted: bool) {
+    let mut list = SubmittedList::submit(&[("O-WORKING", None)]).await;
+
+    if accepted {
+        list.status(LIST_ENTRY_ID, "Submitted", 0.0, "").await;
+        list.accepted(LIST_ENTRY_ID);
+    }
+    list.rows.lock().open = vec![list.open_row(LIST_ENTRY_ID, "Submitted")];
+    list.notice(LIST_ENTRY_ID, 354, NO_MARKET_DATA);
+    list.idle().await;
+
+    assert!(list.cancels.lock().is_empty());
+    list.fixture.events.assert_no_event();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_leg_held_for_a_precaution_cancels_its_bracket() {
+    let mut list = SubmittedList::submit(&BRACKET).await;
+    list.working().await;
+
+    list.held_for_precaution(LIST_STOP_ID, 383, SIZE_LIMIT)
+        .await;
+    list.cancels(&[LIST_STOP_ID]).await;
+    list.discarded(LIST_STOP_ID).await;
+
+    let rejected = list.fixture.events.next_rejected();
+    assert_eq!(
+        (rejected.client_order_id, rejected.reason.as_str()),
+        (ClientOrderId::from("O-STOP"), SIZE_LIMIT)
+    );
+    list.cancels(&[LIST_STOP_ID, LIST_ENTRY_ID]).await;
+}
+
+// After a restart no notice names a precaution, so the order TWS holds stays submitted
+#[tokio::test]
+async fn test_startup_leaves_a_submitted_order_tws_holds() {
+    let order = venue_order("O-HELD", VENUE_AAPL, "BUY", 1.0);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let run = StartupRun {
+        venue: StartupVenue {
+            orders: vec![order],
+            held: true,
+            requests: Arc::clone(&requests),
+            ..Default::default()
+        },
+        lookback_mins: None,
+        after_start: Vec::new(),
+    };
+
+    let (result, _, saved) = start_node_against(run, |cache, instruments| {
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instruments[0].id())
+            .client_order_id(ClientOrderId::from("O-HELD"))
+            .strategy_id(StrategyId::from("S-001"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1"))
+            .price(Price::from("2.50"))
+            .build();
+        let mut cache = cache.borrow_mut();
+        cache
+            .add_order(order.clone(), None, Some(ClientId::from("IB")), false)
+            .unwrap();
+        cache
+            .update_order(&TestOrderEventStubs::submitted(
+                &order,
+                AccountId::from("IB-DU123"),
+            ))
+            .unwrap();
+    })
+    .await;
+
+    result.unwrap();
+    let statuses: Vec<_> = saved
+        .orders
+        .iter()
+        .map(|order| (order.client_order_id(), order.status()))
+        .collect();
+    assert_eq!(
+        statuses,
+        vec![(ClientOrderId::from("O-HELD"), OrderStatus::Submitted)]
+    );
+    assert!(!requests.lock().contains(&CANCEL_ORDER_FRAME_ID));
+}
+
+// Someone transmits the order in TWS while the adapter's cancel is on its way
+#[rstest]
+#[tokio::test]
+async fn test_working_status_before_the_confirmed_cancel_of_a_held_order_stands() {
+    let mut list = SubmittedList::submit(&[("O-HELD", None)]).await;
+    list.held_for_precaution(LIST_ENTRY_ID, 354, NO_MARKET_DATA)
+        .await;
+    list.cancels(&[LIST_ENTRY_ID]).await;
+    list.idle().await;
+
+    list.status(LIST_ENTRY_ID, "Submitted", 0.0, "").await;
+    list.cancel_confirmed(LIST_ENTRY_ID, 0.0).await;
+
+    list.accepted(LIST_ENTRY_ID);
+    let OrderEventAny::Canceled(canceled) = list.fixture.events.next_order_event() else {
+        panic!("expected a canceled order");
+    };
+    assert_eq!(canceled.client_order_id, ClientOrderId::from("O-HELD"));
+    list.fixture.events.assert_no_event();
 }

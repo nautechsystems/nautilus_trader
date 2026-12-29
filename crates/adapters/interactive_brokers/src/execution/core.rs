@@ -475,8 +475,8 @@ pub(super) struct OrderTrackerState {
     pub(super) fills_held: AHashMap<IbOrderSelector, Vec<HeldFill>>,
     /// The IB order ID of each child of a linked list, with that of the list's entry.
     pub(super) list_entries: AHashMap<i32, i32>,
-    /// Orders being cancelled for a refused leg of their linked list, with the reason their
-    /// rejection names.
+    /// Orders the adapter cancels in order to reject them, for a refused leg of their linked
+    /// list or a precaution that holds them, with the reason their rejection names.
     pub(super) list_cancel_reasons: AHashMap<i32, Ustr>,
     /// Told when the entry of a refused list ends whether it shows a fill.
     pub(super) list_entry_ends: AHashMap<i32, tokio::sync::oneshot::Sender<bool>>,

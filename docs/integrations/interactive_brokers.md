@@ -10,7 +10,11 @@ then use the examples under [`examples/live/interactive_brokers`](https://github
 
 ## Connect to TWS or IB Gateway
 
-Enable socket API access in TWS or IB Gateway before starting a client. IB uses these default ports:
+Enable socket API access in TWS or IB Gateway before starting a client. To place orders, also turn on
+**Bypass Order Precautions for API Orders** (see
+[orders TWS holds for a precaution](#orders-tws-holds-for-a-precaution)).
+
+IB uses these default ports:
 
 | Application | Paper trading | Live trading |
 | ----------- | ------------- | ------------ |
@@ -656,6 +660,18 @@ permanent ID, the adapter warns and sends the cancel again, once. If it cannot s
 working row tries again. Check every other order TWS held in
 TWS: the cleanup cancels of a linked list leave no record, and an order published as cancelled that
 appears later is an external order.
+
+#### Orders TWS holds for a precaution
+
+**Bypass Order Precautions for API Orders** must be on in TWS. When it is off and TWS holds a new
+order with error 354 (no market data) or 383 (size limit), listed `ApiPending`, the execution client
+cancels the order. Once TWS confirms the cancel, it emits `OrderRejected` with TWS's text. The other
+orders of a bracket follow the rule for a refused child of
+[a linked list](#commands-and-order-attributes). A fill, a working status, or the strategy's own
+cancel that comes first stands.
+
+The client does not cancel an order that TWS holds in two cases: after a restart, no error names the
+precaution, so the order stays `SUBMITTED`; and TWS can open a window for it without sending an error.
 
 #### Orders TWS may never have created
 

@@ -54,6 +54,9 @@ const COMMISSION_REPORT_TIMEOUT: Duration = Duration::from_secs(5);
 struct CheckKind {
     /// Accept an unaccepted order IB lists working.
     accept_listed: bool,
+    /// A notice says TWS holds the new order for a precaution, which a listing of it as
+    /// `ApiPending` confirms.
+    precaution: bool,
     /// A terminal status started it, so it reads the completed orders for a while and runs
     /// whatever started a check of the order lately.
     terminal: bool,
@@ -2352,7 +2355,19 @@ impl ExecutionSession {
             return Ok(());
         };
 
-        log::warn!(
+        // TWS holds a new order for a precaution until someone transmits or discards it
+        let precaution = matches!(notice.code, 354 | 383)
+            && !order.transmitted()
+            && order.pending_modify.is_none()
+            && order.pending != Some(OrderRequest::Modify);
+        let level = if precaution {
+            // The listing warns once it shows the order held
+            log::Level::Info
+        } else {
+            log::Level::Warn
+        };
+        log::log!(
+            level,
             "IB notice for submitted order {client_order_id}; checking whether IB lists it: {notice}"
         );
         // Without IB's lists the notice rejects only an order TWS has not started to work, and
@@ -2371,6 +2386,7 @@ impl ExecutionSession {
             Duration::ZERO,
             None,
             CheckKind {
+                precaution,
                 refused,
                 ..CheckKind::default()
             },
@@ -3547,6 +3563,21 @@ impl ExecutionSession {
                 if kind.accept_listed {
                     self.accept_listed_order(ib_order_id, client_order_id, perm_id);
                 }
+
+                if kind.precaution
+                    && listed == Some(OrderStatusKind::ApiPending)
+                    && let Some(reason) = rejection_reason
+                {
+                    // Boxed, or the cancel's writes grow every future that checks an order
+                    Box::pin(self.handle_precaution_held_order(
+                        client,
+                        ib_order_id,
+                        client_order_id,
+                        reason,
+                        timeout_dur,
+                    ))
+                    .await;
+                }
                 return;
             }
             Ok(Ok(OrderLookup::Finished { order, status })) => {
@@ -3600,6 +3631,64 @@ impl ExecutionSession {
             ib_order_id,
             client_order_id,
         );
+    }
+
+    // TWS does not send an order it holds for a precaution until someone transmits it there. The
+    // adapter cancels it and rejects it with TWS's `reason` once TWS confirms the cancel. A fill,
+    // a working status, or the strategy's own cancel that comes first stands
+    async fn handle_precaution_held_order(
+        &self,
+        client: &Client,
+        order_id: i32,
+        client_order_id: ClientOrderId,
+        reason: Ustr,
+        timeout: Duration,
+    ) {
+        let held = |state: &OrderTrackerState| {
+            !state.shows_fill(order_id)
+                && state.active_orders.get(&order_id).is_some_and(|order| {
+                    order.client_order_id == client_order_id && !order.transmitted()
+                })
+        };
+        {
+            let Ok(mut state) = self.orders.lock() else {
+                log::error!("Order {client_order_id} precaution could not lock tracking");
+                return;
+            };
+            let cancel_pending = state
+                .active_orders
+                .get(&order_id)
+                .is_some_and(|order| order.pending_cancel || order.pending_cleanup_cancel);
+
+            if !held(&state) || cancel_pending {
+                return;
+            }
+
+            // The confirmed cancel of an order with a reason here rejects it with that reason
+            state.list_cancel_reasons.insert(order_id, reason);
+        }
+        log::warn!(
+            "TWS holds order {client_order_id} for a precaution and has not sent it, so it is canceled (turn on \"Bypass Order Precautions for API Orders\" in TWS, Global Configuration > API > Precautions): {reason}"
+        );
+        let ib_order_ids = self.tracked_ib_order_ids(&[order_id]);
+        let failed = self
+            .send_cleanup_cancels(client, &[order_id], &ib_order_ids, timeout, held)
+            .await;
+
+        if !failed.is_empty() {
+            log::error!(
+                "Order {client_order_id} is still held in TWS: transmit or discard it there"
+            );
+        }
+        // Without a cancel sent, the order is not rejected for this notice later
+        if let Ok(mut state) = self.orders.lock()
+            && state
+                .active_orders
+                .get(&order_id)
+                .is_some_and(|order| !order.pending_cleanup_cancel)
+        {
+            state.list_cancel_reasons.remove(&order_id);
+        }
     }
 
     // Records whether the last presence check of the order could read IB's lists, so a status
@@ -4469,6 +4558,23 @@ impl ExecutionSession {
                 && order.perm_id == 0
             {
                 order.perm_id = status.perm_id;
+            }
+        }
+
+        // TWS shows no order working while it holds it untransmitted, so a working status of a held
+        // order the adapter is cancelling in order to reject it shows someone transmitted it first
+        if acknowledgement == Some(OrderStatus::Accepted) {
+            let transmitted_first = {
+                let state = self.orders.lock()?;
+                state.list_cancel_reasons.contains_key(&status.order_id)
+                    && state
+                        .active_orders
+                        .get(&status.order_id)
+                        .is_some_and(|order| order.api_pending_seen)
+            };
+
+            if transmitted_first {
+                self.emit_order_accepted_if_needed(status.order_id, venue_order_id, ts_init)?;
             }
         }
 
