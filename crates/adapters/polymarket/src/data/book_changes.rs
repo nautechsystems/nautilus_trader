@@ -119,15 +119,21 @@ fn publish_price_change_quote(
     }
 
     let integrity = ctx.subscriptions.book_integrity.lock();
-    let last_tick = ctx.subscriptions.last_snapshot_ticks.get(&instrument_id);
-    let states = [integrity.get(&instrument_id), last_tick.as_deref()];
-    if states.into_iter().flatten().any(|state| {
+    let quote_mismatch = |state: &BookIntegrity| {
         state.quote_tick_mismatch(
             ts_event,
             change.best_bid.as_deref(),
             change.best_ask.as_deref(),
         )
-    }) {
+    };
+
+    if integrity.get(&instrument_id).is_some_and(quote_mismatch)
+        || ctx
+            .subscriptions
+            .last_snapshot_ticks
+            .get(&instrument_id)
+            .is_some_and(|state| quote_mismatch(&state))
+    {
         return;
     }
 
@@ -553,10 +559,12 @@ fn apply_book_changes(
 
         Some(grid.price_increment.as_decimal())
     } else {
-        let last_tick = ctx.subscriptions.last_snapshot_ticks.get(&instrument_id);
-        state
-            .reseed_tick(ts_event)
-            .or_else(|| last_tick?.reseed_tick(ts_event))
+        state.reseed_tick(ts_event).or_else(|| {
+            ctx.subscriptions
+                .last_snapshot_ticks
+                .get(&instrument_id)?
+                .reseed_tick(ts_event)
+        })
     };
 
     let mut parsed = Vec::with_capacity(changes.len());

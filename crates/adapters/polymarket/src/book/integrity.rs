@@ -209,10 +209,12 @@ impl BookIntegrity {
             .filter(|_| !publisher_changed)
             .max(self.withheld.unknown_epoch_timestamp);
 
+        // Keep the reseeded sequence floor for same-timestamp snapshots without blocking post-reconnect resets
         if self
             .snapshot_timestamp_floor()
             .is_some_and(|published| timestamp < published)
             || unpositioned.is_some_and(|withheld| timestamp <= withheld)
+            || (self.reseeded_at(timestamp) && self.is_stale_position(position))
         {
             return true;
         }
@@ -339,7 +341,7 @@ impl BookIntegrity {
     pub(crate) fn reseed_tick(&self, timestamp: UnixNanos) -> Option<Decimal> {
         self.expected_tick
             .filter(|expected| {
-                expected.phase == TickCheckPhase::Reseeded && timestamp == expected.ts_event
+                expected.phase == TickCheckPhase::Reseeded && timestamp <= expected.ts_event
             })
             .map(|expected| expected.tick)
     }
@@ -457,7 +459,10 @@ impl BookIntegrity {
     }
 }
 
-fn prices_off_grid<'a>(tick: Decimal, prices: impl IntoIterator<Item = &'a str>) -> bool {
+pub(crate) fn prices_off_grid<'a>(
+    tick: Decimal,
+    prices: impl IntoIterator<Item = &'a str>,
+) -> bool {
     prices
         .into_iter()
         .any(|price| parse_decimal_exact(price).map_or(true, |price| price_off_grid(price, tick)))
