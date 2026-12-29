@@ -75,7 +75,10 @@ use super::{
 use crate::{
     book::sync::{BookSyncTracker, spawn_recovery},
     common::{
-        consts::{KRAKEN_PAIR_DECIMALS_KEY, KRAKEN_QTY_DECIMALS_KEY, KRAKEN_VENUE},
+        consts::{
+            KRAKEN_PAIR_DECIMALS_KEY, KRAKEN_QTY_DECIMALS_KEY, KRAKEN_VENUE,
+            KRAKEN_WS_PRECISION_KEY,
+        },
         lookup_instrument_in_snapshot,
         parse::{ensure_supported_bar_price_type, normalize_spot_symbol},
     },
@@ -102,26 +105,44 @@ use crate::{
 const INSTRUMENT_RETRY_DELAY_INITIAL: Duration = Duration::from_millis(200);
 const INSTRUMENT_RETRY_DELAY_MAX: Duration = Duration::from_secs(5);
 
-/// Wire-precision overrides reported on the Kraken Spot v2 `instrument` channel.
+/// Last fully confirmed WebSocket wire-precision snapshot for a tokenized pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ConfirmedWsPrecision {
+    ws_display_price_precision: u8,
+    qty_precision: u8,
+    qty_increment: Option<Decimal>,
+    /// Connection epoch in which both scales were confirmed, or `None` after a new message
+    /// handler session invalidates the epoch while keeping the last valid scales for REST refresh.
+    epoch: Option<u64>,
+}
+
+/// Per-epoch accumulator for partial `instrument` updates before both scales are confirmed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StagedWsPrecision {
+    epoch: Option<u64>,
+    ws_display_price_precision: Option<u8>,
+    qty_precision: Option<u8>,
+    qty_increment: Option<Decimal>,
+}
+
+/// Wire-precision state reported on the Kraken Spot v2 `instrument` channel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct WsPairPrecision {
-    ws_display_price_precision: Option<u8>,
-    /// Connection epoch when `ws_display_price_precision` was last confirmed.
-    price_epoch: Option<u64>,
-    qty_precision: Option<u8>,
-    /// Connection epoch when `qty_precision` was last confirmed.
-    qty_epoch: Option<u64>,
-    qty_increment: Option<Decimal>,
-    /// Connection epoch when `qty_increment` was explicitly reported.
-    qty_increment_epoch: Option<u64>,
+    confirmed: Option<ConfirmedWsPrecision>,
+    staged: StagedWsPrecision,
 }
 
 impl WsPairPrecision {
     fn is_usable(&self, current_epoch: u64) -> bool {
-        self.price_epoch == Some(current_epoch)
-            && self.qty_epoch == Some(current_epoch)
-            && self.ws_display_price_precision.is_some()
-            && self.qty_precision.is_some()
+        self.confirmed
+            .is_some_and(|confirmed| confirmed.epoch == Some(current_epoch))
+    }
+
+    fn invalidate_epoch(&mut self) {
+        if let Some(confirmed) = &mut self.confirmed {
+            confirmed.epoch = None;
+        }
+        self.staged = StagedWsPrecision::default();
     }
 
     fn try_merge(
@@ -130,16 +151,14 @@ impl WsPairPrecision {
         current_epoch: u64,
         is_snapshot: bool,
     ) -> anyhow::Result<Self> {
-        let mut next = *self;
-
-        if is_snapshot {
-            // A snapshot is authoritative for the current connection epoch: require fresh
-            // confirmation for any omitted scale and drop any prior custom `qty_increment`.
-            next.price_epoch = None;
-            next.qty_epoch = None;
-            next.qty_increment = None;
-            next.qty_increment_epoch = None;
-        }
+        let mut staged = if is_snapshot || self.staged.epoch != Some(current_epoch) {
+            StagedWsPrecision {
+                epoch: Some(current_epoch),
+                ..Default::default()
+            }
+        } else {
+            self.staged
+        };
 
         if let Some(price_precision) = pair.ws_display_price_precision {
             if price_precision > FIXED_PRECISION {
@@ -148,8 +167,7 @@ impl WsPairPrecision {
                 );
             }
 
-            next.ws_display_price_precision = Some(price_precision);
-            next.price_epoch = Some(current_epoch);
+            staged.ws_display_price_precision = Some(price_precision);
         }
 
         if let Some(qty_precision) = pair.qty_precision {
@@ -159,8 +177,7 @@ impl WsPairPrecision {
                 );
             }
 
-            next.qty_precision = Some(qty_precision);
-            next.qty_epoch = Some(current_epoch);
+            staged.qty_precision = Some(qty_precision);
         }
 
         if let Some(qty_increment) = pair.qty_increment {
@@ -175,8 +192,7 @@ impl WsPairPrecision {
                 );
             }
 
-            if next.qty_epoch == Some(current_epoch)
-                && let Some(qty_precision) = next.qty_precision
+            if let Some(qty_precision) = staged.qty_precision
                 && normalized_scale > u32::from(qty_precision)
             {
                 anyhow::bail!(
@@ -184,11 +200,7 @@ impl WsPairPrecision {
                 );
             }
 
-            let check_precision = if next.qty_epoch == Some(current_epoch) {
-                next.qty_precision.unwrap_or(normalized_scale as u8)
-            } else {
-                normalized_scale as u8
-            };
+            let check_precision = staged.qty_precision.unwrap_or(normalized_scale as u8);
             let qty = Quantity::from_decimal_dp(qty_increment, check_precision)
                 .context("Invalid Kraken WS qty_increment")?;
 
@@ -198,20 +210,30 @@ impl WsPairPrecision {
                 );
             }
 
-            next.qty_increment = Some(qty_increment);
-            next.qty_increment_epoch = Some(current_epoch);
-        } else if let Some(qty_precision) = pair.qty_precision
-            && let Some(existing_inc) = next.qty_increment
-            && (next.qty_increment_epoch != Some(current_epoch)
-                || existing_inc.normalize().scale() > u32::from(qty_precision))
+            staged.qty_increment = Some(qty_increment);
+        } else if let (Some(qty_precision), Some(existing_inc)) =
+            (pair.qty_precision, staged.qty_increment)
+            && existing_inc.normalize().scale() > u32::from(qty_precision)
         {
-            // Drop any prior-epoch custom increment on a new-epoch qty update, or a same-epoch
-            // increment that a newly narrowed qty_precision makes unrepresentable.
-            next.qty_increment = None;
-            next.qty_increment_epoch = None;
+            // Clear a same-epoch increment only when a newly narrowed qty_precision makes it
+            // unrepresentable; valid same-epoch increments remain preserved across partial updates.
+            staged.qty_increment = None;
         }
 
-        Ok(next)
+        let confirmed = if let (Some(ws_display_price_precision), Some(qty_precision)) =
+            (staged.ws_display_price_precision, staged.qty_precision)
+        {
+            Some(ConfirmedWsPrecision {
+                ws_display_price_precision,
+                qty_precision,
+                qty_increment: staged.qty_increment,
+                epoch: Some(current_epoch),
+            })
+        } else {
+            self.confirmed
+        };
+
+        Ok(Self { confirmed, staged })
     }
 }
 
@@ -835,9 +857,7 @@ impl KrakenSpotDataClient {
         let stream = self.ws.stream().map_err(|e| anyhow::anyhow!("{e}"))?;
 
         for precision in self.ws_precisions.lock().values_mut() {
-            precision.price_epoch = None;
-            precision.qty_epoch = None;
-            precision.qty_increment_epoch = None;
+            precision.invalidate_epoch();
         }
         let data_sender = self.data_sender.clone();
         let instruments = self.instruments.clone();
@@ -1564,18 +1584,19 @@ impl KrakenSpotDataClient {
 
             match lookup_instrument_in_snapshot(&current, symbol.as_str()) {
                 Some(InstrumentAny::TokenizedAsset(cached_asset)) => {
-                    let base_asset = match updated_by_id.get(&cached_asset.id) {
-                        Some(InstrumentAny::TokenizedAsset(asset)) => asset,
-                        _ => cached_asset,
-                    };
+                    if candidate_precision.is_usable(current_epoch)
+                        && let Some(confirmed) = candidate_precision.confirmed
+                    {
+                        let base_asset = match updated_by_id.get(&cached_asset.id) {
+                            Some(InstrumentAny::TokenizedAsset(asset)) => asset,
+                            _ => cached_asset,
+                        };
 
-                    let mut candidate_asset = base_asset.clone();
+                        let mut candidate_asset = base_asset.clone();
 
-                    match apply_tokenized_precision(&mut candidate_asset, candidate_precision) {
-                        Ok(_) => {
-                            precisions.insert(symbol, candidate_precision);
-
-                            if candidate_precision.is_usable(current_epoch) {
+                        match apply_tokenized_precision(&mut candidate_asset, confirmed) {
+                            Ok(_) => {
+                                precisions.insert(symbol, candidate_precision);
                                 ready_symbols.insert(symbol);
 
                                 let candidate_any = InstrumentAny::TokenizedAsset(candidate_asset);
@@ -1599,13 +1620,15 @@ impl KrakenSpotDataClient {
                                     updated_by_id.shift_remove(&cached_asset.id);
                                 }
                             }
+                            Err(e) => {
+                                log::warn!(
+                                    "Rejecting WS precision update for {}: {e}",
+                                    cached_asset.id
+                                );
+                            }
                         }
-                        Err(e) => {
-                            log::warn!(
-                                "Rejecting WS precision update for {}: {e}",
-                                cached_asset.id
-                            );
-                        }
+                    } else {
+                        precisions.insert(symbol, candidate_precision);
                     }
                 }
                 None => {
@@ -1635,6 +1658,8 @@ impl KrakenSpotDataClient {
             if let Some(http) = context.http {
                 http.cache_instruments(&updated_instruments);
             }
+
+            rescale_buffered_ohlc(context.ohlc_buffer, &updated_instruments);
 
             for instrument in updated_instruments {
                 updated_ids.push(instrument.id());
@@ -2640,6 +2665,46 @@ impl L3Sink for DataEventSink<'_> {
     }
 }
 
+fn rescale_buffered_ohlc(ohlc_buffer: &OhlcBuffer, updated_instruments: &[InstrumentAny]) {
+    let mut buffer = ohlc_buffer.lock();
+    if buffer.is_empty() {
+        return;
+    }
+
+    for instrument in updated_instruments {
+        let ws_symbol = Ustr::from(&normalize_spot_symbol(instrument.id().symbol.as_str()));
+        let price_precision = instrument.price_precision();
+        let size_precision = instrument.size_precision();
+
+        for ((bar_symbol, _), (bar, _)) in buffer.iter_mut() {
+            if *bar_symbol != ws_symbol
+                || (bar.open.precision == price_precision && bar.volume.precision == size_precision)
+            {
+                continue;
+            }
+
+            if let (Ok(open), Ok(high), Ok(low), Ok(close), Ok(volume)) = (
+                Price::from_decimal_dp(bar.open.as_decimal(), price_precision),
+                Price::from_decimal_dp(bar.high.as_decimal(), price_precision),
+                Price::from_decimal_dp(bar.low.as_decimal(), price_precision),
+                Price::from_decimal_dp(bar.close.as_decimal(), price_precision),
+                Quantity::from_decimal_dp(bar.volume.as_decimal(), size_precision),
+            ) {
+                *bar = Bar::new(
+                    bar.bar_type,
+                    open,
+                    high,
+                    low,
+                    close,
+                    volume,
+                    bar.ts_event,
+                    bar.ts_init,
+                );
+            }
+        }
+    }
+}
+
 fn apply_ws_precisions(
     instruments: &mut [InstrumentAny],
     precisions: &AHashMap<Ustr, WsPairPrecision>,
@@ -2654,11 +2719,11 @@ fn apply_ws_precisions(
         };
 
         let symbol = Ustr::from(&normalize_spot_symbol(asset.id.symbol.as_str()));
-        let Some(&precision) = precisions.get(&symbol) else {
+        let Some(confirmed) = precisions.get(&symbol).and_then(|entry| entry.confirmed) else {
             continue;
         };
 
-        if let Err(e) = apply_tokenized_precision(asset, precision) {
+        if let Err(e) = apply_tokenized_precision(asset, confirmed) {
             log::warn!("Failed to apply WS precision for {}: {e}", asset.id);
         }
     }
@@ -2666,7 +2731,7 @@ fn apply_ws_precisions(
 
 fn apply_tokenized_precision(
     asset: &mut TokenizedAsset,
-    precision: WsPairPrecision,
+    precision: ConfirmedWsPrecision,
 ) -> anyhow::Result<bool> {
     let mut updated_info: IndexMap<String, serde_json::Value> = asset
         .info
@@ -2679,110 +2744,84 @@ fn apply_tokenized_precision(
     let tick_precision = u8::try_from(tick_decimal.scale())
         .context("Invalid tokenized asset price_increment scale")?;
 
-    let mut new_price_precision = asset.price_precision;
-    let mut new_price_increment = asset.price_increment;
-
     // Raise `asset.price_precision` to Kraken's WS display scale (never below the tick's own
     // precision) so published quotes, trades, bars, book deltas, and fills match the instrument
     // definition. Keep `price_increment` at the REST tick value (e.g. `0.01`), and record
     // `KRAKEN_PAIR_DECIMALS_KEY` when Kraken's display scale differs (for example if it drops
     // below the tick precision) so L2 checksums continue validating at the wire scale.
-    if let Some(ws_price_precision) = precision.ws_display_price_precision {
-        if ws_price_precision > FIXED_PRECISION {
-            anyhow::bail!(
-                "Kraken WS display price precision {ws_price_precision} for {} exceeds maximum {FIXED_PRECISION}",
-                asset.id
-            );
-        }
+    let ws_price_precision = precision.ws_display_price_precision;
+    if ws_price_precision > FIXED_PRECISION {
+        anyhow::bail!(
+            "Kraken WS display price precision {ws_price_precision} for {} exceeds maximum {FIXED_PRECISION}",
+            asset.id
+        );
+    }
 
-        new_price_precision = ws_price_precision.max(tick_precision);
-        new_price_increment = Price::from_decimal_dp(tick_decimal, new_price_precision)?;
+    let new_price_precision = ws_price_precision.max(tick_precision);
+    let new_price_increment = Price::from_decimal_dp(tick_decimal, new_price_precision)?;
 
-        if ws_price_precision == new_price_precision {
-            updated_info.shift_remove(KRAKEN_PAIR_DECIMALS_KEY);
-        } else {
-            updated_info.insert(
-                KRAKEN_PAIR_DECIMALS_KEY.to_string(),
-                serde_json::Value::from(u64::from(ws_price_precision)),
-            );
-        }
+    if ws_price_precision == new_price_precision {
+        updated_info.shift_remove(KRAKEN_PAIR_DECIMALS_KEY);
+    } else {
+        updated_info.insert(
+            KRAKEN_PAIR_DECIMALS_KEY.to_string(),
+            serde_json::Value::from(u64::from(ws_price_precision)),
+        );
     }
 
     // Keep `asset.size_precision` at least as fine as REST `lot_decimals` so existing
     // `TradesHistory` fills retain their exact quantities, while storing Kraken's WS quantity
     // wire scale under `KRAKEN_QTY_DECIMALS_KEY` for L2 checksums.
-    let mut new_size_precision = asset.size_precision;
-    let mut new_size_increment = asset.size_increment;
-
-    if let Some(qty_precision) = precision.qty_precision {
-        if qty_precision > FIXED_PRECISION {
-            anyhow::bail!(
-                "Kraken WS quantity precision {qty_precision} for {} exceeds maximum {FIXED_PRECISION}",
-                asset.id
-            );
-        }
-
-        new_size_precision = asset.size_precision.max(qty_precision);
-        let default_increment =
-            Decimal::try_new(1, u32::from(qty_precision)).context("Invalid WS qty_precision")?;
-        let candidate_increment = precision.qty_increment.unwrap_or(default_increment);
-        if candidate_increment <= Decimal::ZERO {
-            anyhow::bail!(
-                "Kraken WS qty_increment {candidate_increment} for {} must be positive",
-                asset.id
-            );
-        }
-
-        let normalized_scale = candidate_increment.normalize().scale();
-        if normalized_scale > u32::from(new_size_precision) {
-            anyhow::bail!(
-                "Kraken WS qty_increment {candidate_increment} for {} exceeds size_precision {new_size_precision}",
-                asset.id
-            );
-        }
-
-        new_size_increment = Quantity::from_decimal_dp(candidate_increment, new_size_precision)?;
-        if !new_size_increment.is_positive() {
-            anyhow::bail!(
-                "Kraken WS qty_increment {candidate_increment} for {} rounds to zero at precision {new_size_precision}",
-                asset.id
-            );
-        }
-
-        if qty_precision == new_size_precision {
-            updated_info.shift_remove(KRAKEN_QTY_DECIMALS_KEY);
-        } else {
-            updated_info.insert(
-                KRAKEN_QTY_DECIMALS_KEY.to_string(),
-                serde_json::Value::from(u64::from(qty_precision)),
-            );
-        }
-    } else if let Some(qty_increment) = precision.qty_increment {
-        if qty_increment <= Decimal::ZERO {
-            anyhow::bail!(
-                "Kraken WS qty_increment {qty_increment} for {} must be positive",
-                asset.id
-            );
-        }
-
-        let normalized_scale = qty_increment.normalize().scale();
-        if normalized_scale > u32::from(new_size_precision) {
-            anyhow::bail!(
-                "Kraken WS qty_increment {qty_increment} for {} exceeds size_precision {new_size_precision}",
-                asset.id
-            );
-        }
-
-        new_size_increment = Quantity::from_decimal_dp(qty_increment, new_size_precision)?;
-        if !new_size_increment.is_positive() {
-            anyhow::bail!(
-                "Kraken WS qty_increment {qty_increment} for {} rounds to zero at precision {new_size_precision}",
-                asset.id
-            );
-        }
+    let qty_precision = precision.qty_precision;
+    if qty_precision > FIXED_PRECISION {
+        anyhow::bail!(
+            "Kraken WS quantity precision {qty_precision} for {} exceeds maximum {FIXED_PRECISION}",
+            asset.id
+        );
     }
 
-    let new_info = (!updated_info.is_empty()).then(|| Params::new(updated_info));
+    let new_size_precision = asset.size_precision.max(qty_precision);
+    let default_increment =
+        Decimal::try_new(1, u32::from(qty_precision)).context("Invalid WS qty_precision")?;
+    let candidate_increment = precision.qty_increment.unwrap_or(default_increment);
+    if candidate_increment <= Decimal::ZERO {
+        anyhow::bail!(
+            "Kraken WS qty_increment {candidate_increment} for {} must be positive",
+            asset.id
+        );
+    }
+
+    let normalized_scale = candidate_increment.normalize().scale();
+    if normalized_scale > u32::from(new_size_precision) {
+        anyhow::bail!(
+            "Kraken WS qty_increment {candidate_increment} for {} exceeds size_precision {new_size_precision}",
+            asset.id
+        );
+    }
+
+    let new_size_increment = Quantity::from_decimal_dp(candidate_increment, new_size_precision)?;
+    if !new_size_increment.is_positive() {
+        anyhow::bail!(
+            "Kraken WS qty_increment {candidate_increment} for {} rounds to zero at precision {new_size_precision}",
+            asset.id
+        );
+    }
+
+    if qty_precision == new_size_precision {
+        updated_info.shift_remove(KRAKEN_QTY_DECIMALS_KEY);
+    } else {
+        updated_info.insert(
+            KRAKEN_QTY_DECIMALS_KEY.to_string(),
+            serde_json::Value::from(u64::from(qty_precision)),
+        );
+    }
+
+    updated_info.insert(
+        KRAKEN_WS_PRECISION_KEY.to_string(),
+        serde_json::Value::Bool(true),
+    );
+
+    let new_info = Some(Params::new(updated_info));
     let changed = asset.price_precision != new_price_precision
         || asset.price_increment != new_price_increment
         || asset.size_precision != new_size_precision
@@ -4918,5 +4957,131 @@ mod tests {
                 .and_then(Value::as_u64),
             Some(5)
         );
+    }
+
+    #[rstest]
+    fn test_tokenized_rest_refresh_ignores_unconfirmed_staged_epoch_and_rescales_buffered_ohlc() {
+        let mut harness = L2Harness::new(true);
+        let spyx = make_tokenized_spyx(Some(3));
+        let spyx_id = spyx.id();
+        harness.instruments.insert(spyx_id, spyx);
+
+        let spyx_symbol = Ustr::from("SPYx/USD");
+
+        // Epoch 0 confirms 5dp price and 6dp qty
+        assert!(
+            harness
+                .handle(KrakenSpotWsMessage::Instrument {
+                    pairs: vec![KrakenWsInstrumentPair {
+                        symbol: spyx_symbol,
+                        price_precision: Some(2),
+                        ws_display_price_precision: Some(5),
+                        qty_precision: Some(6),
+                        qty_increment: Some(dec!(0.000001)),
+                    }],
+                    is_snapshot: true,
+                })
+                .is_empty()
+        );
+        let DataEvent::Data(Data::Instrument(initial_inst)) =
+            harness.receiver.try_recv().expect("initial 5dp instrument")
+        else {
+            panic!("expected Data::Instrument");
+        };
+        assert_eq!(initial_inst.price_precision(), 5);
+        assert_eq!(
+            initial_inst
+                .info()
+                .and_then(|info| info.get(KRAKEN_WS_PRECISION_KEY))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+
+        // Buffer an in-progress 1m OHLC bar at 5dp
+        harness.handle(KrakenSpotWsMessage::Ohlc(vec![KrakenWsOhlcData {
+            symbol: spyx_symbol,
+            open: dec!(729.01000),
+            high: dec!(729.05123),
+            low: dec!(729.00000),
+            close: dec!(729.04058),
+            vwap: dec!(729.03000),
+            trades: 5,
+            volume: dec!(10.500000),
+            interval_begin: "2024-01-01T12:00:00Z".parse().unwrap(),
+            interval: 1,
+        }]));
+        assert!(harness.receiver.try_recv().is_err());
+
+        // Reconnect to epoch 1, then receive a single-field partial update (price=3, qty=None)
+        harness.handle(KrakenSpotWsMessage::Reconnected);
+        assert!(
+            harness
+                .handle(KrakenSpotWsMessage::Instrument {
+                    pairs: vec![KrakenWsInstrumentPair {
+                        symbol: spyx_symbol,
+                        price_precision: None,
+                        ws_display_price_precision: Some(3),
+                        qty_precision: None,
+                        qty_increment: None,
+                    }],
+                    is_snapshot: false,
+                })
+                .is_empty()
+        );
+        assert!(harness.receiver.try_recv().is_err());
+
+        // A concurrent REST refresh before epoch 1 confirms qty_precision must retain 5dp
+        // rather than leaking the unconfirmed staged 3dp scale
+        let mut rest_refresh = vec![make_tokenized_spyx(Some(3))];
+        {
+            let precisions = harness.ws_precisions.lock();
+            apply_ws_precisions(&mut rest_refresh, &precisions);
+        }
+        assert_eq!(rest_refresh[0].price_precision(), 5);
+
+        // Epoch 1 confirms both scales at 4dp: instrument updates and buffered OHLC bar rescales
+        assert!(
+            harness
+                .handle(KrakenSpotWsMessage::Instrument {
+                    pairs: vec![KrakenWsInstrumentPair {
+                        symbol: spyx_symbol,
+                        price_precision: Some(2),
+                        ws_display_price_precision: Some(4),
+                        qty_precision: Some(6),
+                        qty_increment: Some(dec!(0.000001)),
+                    }],
+                    is_snapshot: true,
+                })
+                .is_empty()
+        );
+        let DataEvent::Data(Data::Instrument(updated_4dp)) =
+            harness.receiver.try_recv().expect("updated 4dp instrument")
+        else {
+            panic!("expected Data::Instrument");
+        };
+        assert_eq!(updated_4dp.price_precision(), 4);
+
+        // Next 1m interval closes and flushes the previously buffered 12:00 bar at 4dp
+        harness.handle(KrakenSpotWsMessage::Ohlc(vec![KrakenWsOhlcData {
+            symbol: spyx_symbol,
+            open: dec!(729.0406),
+            high: dec!(729.0600),
+            low: dec!(729.0400),
+            close: dec!(729.0500),
+            vwap: dec!(729.0450),
+            trades: 2,
+            volume: dec!(3.000000),
+            interval_begin: "2024-01-01T12:01:00Z".parse().unwrap(),
+            interval: 1,
+        }]));
+        let DataEvent::Data(Data::Bar(closed_bar)) =
+            harness.receiver.try_recv().expect("closed 12:00 bar")
+        else {
+            panic!("expected Data::Bar");
+        };
+        assert_eq!(closed_bar.open.precision, 4);
+        assert_eq!(closed_bar.high, Price::from("729.0512"));
+        assert_eq!(closed_bar.close, Price::from("729.0406"));
+        assert_eq!(closed_bar.volume, Quantity::from("10.50000000"));
     }
 }

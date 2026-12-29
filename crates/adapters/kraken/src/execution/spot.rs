@@ -76,7 +76,7 @@ use crate::{
     common::{
         consts::{
             KRAKEN_PAIR_DECIMALS_KEY, KRAKEN_QTY_DECIMALS_KEY, KRAKEN_SPOT_POST_ONLY_ERROR,
-            KRAKEN_VENUE,
+            KRAKEN_VENUE, KRAKEN_WS_PRECISION_KEY,
         },
         enums::{KrakenOrderSide, KrakenOrderType, KrakenSpotTrigger, KrakenTimeInForce},
         order_params::{
@@ -123,6 +123,9 @@ pub struct KrakenSpotExecutionClient {
     session_tasks: TaskGroup,
     pending_tasks: TaskGroup,
     instruments: Arc<AtomicMap<InstrumentId, InstrumentAny>>,
+    /// Receipt timestamp (`ts_init`) of the latest WebSocket-confirmed precision applied per
+    /// tokenized instrument, tracked independently of REST `AssetPairs` refresh timestamps.
+    ws_precision_ts: Arc<AtomicMap<InstrumentId, UnixNanos>>,
     order_qty_cache: Arc<AtomicMap<String, Decimal>>,
     truncated_id_map: Arc<AtomicMap<String, ClientOrderId>>,
     ws_dispatch_state: Arc<WsDispatchState>,
@@ -239,6 +242,7 @@ impl KrakenSpotExecutionClient {
             session_tasks,
             pending_tasks,
             instruments: Arc::new(AtomicMap::new()),
+            ws_precision_ts: Arc::new(AtomicMap::new()),
             order_qty_cache: Arc::new(AtomicMap::new()),
             truncated_id_map: Arc::new(AtomicMap::new()),
             ws_dispatch_state,
@@ -1353,55 +1357,66 @@ struct ValidatedOrderPrices {
     wire_trigger_price: Option<Price>,
 }
 
-/// Preserves WebSocket-learned precision metadata on a cached [`TokenizedAsset`] when a raw REST
-/// `AssetPairs` snapshot arrives during execution client startup.
-fn preserve_tokenized_ws_precision(rest: &mut InstrumentAny, cached: &InstrumentAny) {
-    let (InstrumentAny::TokenizedAsset(rest_asset), InstrumentAny::TokenizedAsset(cached_asset)) =
-        (rest, cached)
+/// Returns whether `instrument` is a [`TokenizedAsset`] carrying WebSocket-confirmed precision.
+fn has_tokenized_ws_precision(instrument: &InstrumentAny) -> bool {
+    let InstrumentAny::TokenizedAsset(asset) = instrument else {
+        return false;
+    };
+
+    asset.info.as_ref().is_some_and(|info| {
+        info.get(KRAKEN_WS_PRECISION_KEY)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+            || info.contains_key(KRAKEN_QTY_DECIMALS_KEY)
+    })
+}
+
+/// Applies WebSocket-confirmed precision metadata from `ws_source` onto `rest` when both refer
+/// to the same [`TokenizedAsset`].
+fn preserve_tokenized_ws_precision(rest: &mut InstrumentAny, ws_source: &InstrumentAny) {
+    if !has_tokenized_ws_precision(ws_source) {
+        return;
+    }
+
+    let (InstrumentAny::TokenizedAsset(rest_asset), InstrumentAny::TokenizedAsset(ws_asset)) =
+        (rest, ws_source)
     else {
         return;
     };
 
-    if rest_asset.id != cached_asset.id {
+    if rest_asset.id != ws_asset.id {
         return;
     }
 
-    let cached_has_ws_price = cached_asset.price_precision > rest_asset.price_precision
-        || cached_asset
-            .info
-            .as_ref()
-            .is_some_and(|info| info.contains_key(KRAKEN_PAIR_DECIMALS_KEY));
-    let cached_has_ws_qty = cached_asset.size_precision > rest_asset.size_precision
-        || cached_asset.size_increment != rest_asset.size_increment
-        || cached_asset
-            .info
-            .as_ref()
-            .is_some_and(|info| info.contains_key(KRAKEN_QTY_DECIMALS_KEY));
-
-    if !cached_has_ws_price && !cached_has_ws_qty {
-        return;
+    let ws_price_scale = ws_asset
+        .info
+        .as_ref()
+        .and_then(|info| info.get(KRAKEN_PAIR_DECIMALS_KEY))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|scale| u8::try_from(scale).ok())
+        .unwrap_or(ws_asset.price_precision);
+    let tick_decimal = rest_asset.price_increment.as_decimal().normalize();
+    let tick_precision = u8::try_from(tick_decimal.scale()).unwrap_or(rest_asset.price_precision);
+    let effective_precision = ws_price_scale.max(tick_precision);
+    if let Ok(increment) = Price::from_decimal_dp(tick_decimal, effective_precision) {
+        rest_asset.price_precision = effective_precision;
+        rest_asset.price_increment = increment;
     }
 
-    if cached_has_ws_price {
-        let tick_decimal = rest_asset.price_increment.as_decimal().normalize();
-        let tick_precision =
-            u8::try_from(tick_decimal.scale()).unwrap_or(rest_asset.price_precision);
-        let effective_precision = cached_asset.price_precision.max(tick_precision);
-        if let Ok(increment) = Price::from_decimal_dp(tick_decimal, effective_precision) {
-            rest_asset.price_precision = effective_precision;
-            rest_asset.price_increment = increment;
-        }
-    }
-
-    if cached_has_ws_qty {
-        let effective_size_precision = rest_asset.size_precision.max(cached_asset.size_precision);
-        if let Ok(increment) = Quantity::from_decimal_dp(
-            cached_asset.size_increment.as_decimal(),
-            effective_size_precision,
-        ) {
-            rest_asset.size_precision = effective_size_precision;
-            rest_asset.size_increment = increment;
-        }
+    let ws_qty_scale = ws_asset
+        .info
+        .as_ref()
+        .and_then(|info| info.get(KRAKEN_QTY_DECIMALS_KEY))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|scale| u8::try_from(scale).ok())
+        .unwrap_or(ws_asset.size_precision);
+    let effective_size_precision = rest_asset.size_precision.max(ws_asset.size_precision);
+    if let Ok(increment) = Quantity::from_decimal_dp(
+        ws_asset.size_increment.as_decimal(),
+        effective_size_precision,
+    ) {
+        rest_asset.size_precision = effective_size_precision;
+        rest_asset.size_increment = increment;
     }
 
     let mut merged_info: indexmap::IndexMap<String, serde_json::Value> = rest_asset
@@ -1411,17 +1426,82 @@ fn preserve_tokenized_ws_precision(rest: &mut InstrumentAny, cached: &Instrument
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
 
-    for key in [KRAKEN_PAIR_DECIMALS_KEY, KRAKEN_QTY_DECIMALS_KEY] {
-        if let Some(value) = cached_asset.info.as_ref().and_then(|info| info.get(key)) {
-            merged_info.insert(key.to_string(), value.clone());
-        } else if (key == KRAKEN_PAIR_DECIMALS_KEY && cached_has_ws_price)
-            || (key == KRAKEN_QTY_DECIMALS_KEY && cached_has_ws_qty)
-        {
-            merged_info.shift_remove(key);
-        }
+    if ws_price_scale == rest_asset.price_precision {
+        merged_info.shift_remove(KRAKEN_PAIR_DECIMALS_KEY);
+    } else {
+        merged_info.insert(
+            KRAKEN_PAIR_DECIMALS_KEY.to_string(),
+            serde_json::Value::from(u64::from(ws_price_scale)),
+        );
     }
 
-    rest_asset.info = (!merged_info.is_empty()).then(|| Params::new(merged_info));
+    if ws_qty_scale == rest_asset.size_precision {
+        merged_info.shift_remove(KRAKEN_QTY_DECIMALS_KEY);
+    } else {
+        merged_info.insert(
+            KRAKEN_QTY_DECIMALS_KEY.to_string(),
+            serde_json::Value::from(u64::from(ws_qty_scale)),
+        );
+    }
+
+    merged_info.insert(
+        KRAKEN_WS_PRECISION_KEY.to_string(),
+        serde_json::Value::Bool(true),
+    );
+
+    rest_asset.info = Some(Params::new(merged_info));
+}
+
+/// Reconciles an existing Spot instrument (and its WebSocket precision timestamp, if any) with
+/// an `incoming` definition, returning `Some((reconciled, ws_precision_ts))` when either the
+/// REST definition or the WebSocket-confirmed tokenized precision advances.
+fn reconcile_spot_instrument(
+    existing: Option<(&InstrumentAny, Option<UnixNanos>)>,
+    incoming: &InstrumentAny,
+    incoming_ws_ts_override: Option<UnixNanos>,
+) -> Option<(InstrumentAny, Option<UnixNanos>)> {
+    let incoming_ws_ts = has_tokenized_ws_precision(incoming)
+        .then(|| incoming_ws_ts_override.unwrap_or_else(|| incoming.ts_init()));
+
+    let Some((prev, prev_ws_ts_override)) = existing else {
+        return Some((incoming.clone(), incoming_ws_ts));
+    };
+
+    let prev_ws_ts = has_tokenized_ws_precision(prev)
+        .then(|| prev_ws_ts_override.unwrap_or_else(|| prev.ts_init()));
+    let rest_newer = prev.ts_init() <= incoming.ts_init();
+
+    let (winning_ws, ws_from_incoming) = match (prev_ws_ts, incoming_ws_ts) {
+        (None, None) => (None, false),
+        (None, Some(i_ts)) => (Some((incoming, i_ts)), true),
+        (Some(p_ts), None) => (Some((prev, p_ts)), false),
+        (Some(p_ts), Some(i_ts)) => {
+            if i_ts >= p_ts {
+                (Some((incoming, i_ts)), true)
+            } else {
+                (Some((prev, p_ts)), false)
+            }
+        }
+    };
+
+    if !rest_newer && !ws_from_incoming {
+        return None;
+    }
+
+    let mut base = if rest_newer {
+        incoming.clone()
+    } else {
+        prev.clone()
+    };
+
+    let next_ws_ts = if let Some((donor, ts)) = winning_ws {
+        preserve_tokenized_ws_precision(&mut base, donor);
+        Some(ts)
+    } else {
+        None
+    };
+
+    Some((base, next_ws_ts))
 }
 
 type BatchOrderTuple = (
@@ -1553,10 +1633,11 @@ impl KrakenSpotExecutionClient {
 
         let http = self.http.clone();
         let instruments = Arc::clone(&self.instruments);
+        let ws_precision_ts = Arc::clone(&self.ws_precision_ts);
         self.instrument_subscription = Some(InstrumentSubscription::new(
             get_instruments_pattern(self.venue()),
             TypedHandler::from(move |instrument: &InstrumentAny| {
-                Self::apply_instrument(&http, &instruments, instrument.clone());
+                Self::apply_instrument(&http, &instruments, &ws_precision_ts, instrument);
             }),
         ));
     }
@@ -1564,22 +1645,40 @@ impl KrakenSpotExecutionClient {
     fn apply_instrument(
         http: &KrakenSpotHttpClient,
         instruments: &AtomicMap<InstrumentId, InstrumentAny>,
-        instrument: InstrumentAny,
+        ws_precision_ts: &AtomicMap<InstrumentId, UnixNanos>,
+        instrument: &InstrumentAny,
     ) {
         let id = instrument.id();
-        if id.venue == *KRAKEN_VENUE
-            && matches!(
+        if id.venue != *KRAKEN_VENUE
+            || !matches!(
                 instrument,
                 InstrumentAny::CurrencyPair(_) | InstrumentAny::TokenizedAsset(_)
             )
-            && instruments
-                .load()
-                .get(&id)
-                .is_none_or(|previous| previous.ts_init() <= instrument.ts_init())
         {
-            http.cache_instrument(instrument.clone());
-            instruments.insert(id, instrument);
+            return;
         }
+
+        let symbol = id.symbol.inner();
+        let existing = instruments
+            .load()
+            .get(&id)
+            .cloned()
+            .or_else(|| http.get_cached_instrument(&symbol));
+        let existing_ws_ts = ws_precision_ts.load().get(&id).copied();
+
+        let Some((reconciled, next_ws_ts)) = reconcile_spot_instrument(
+            existing.as_ref().map(|prev| (prev, existing_ws_ts)),
+            instrument,
+            None,
+        ) else {
+            return;
+        };
+
+        if let Some(ts) = next_ws_ts {
+            ws_precision_ts.insert(id, ts);
+        }
+        http.cache_instrument(reconciled.clone());
+        instruments.insert(id, reconciled);
     }
 }
 
@@ -1602,7 +1701,12 @@ impl ExecutionClient for KrakenSpotExecutionClient {
     }
 
     fn on_instrument(&mut self, instrument: InstrumentAny) {
-        Self::apply_instrument(&self.http, &self.instruments, instrument);
+        Self::apply_instrument(
+            &self.http,
+            &self.instruments,
+            &self.ws_precision_ts,
+            &instrument,
+        );
     }
 
     fn oms_type(&self) -> OmsType {
@@ -1693,42 +1797,58 @@ impl ExecutionClient for KrakenSpotExecutionClient {
                 .await
                 .context("Failed to load Kraken spot instruments")?;
             let current = self.instruments.load();
+            let http_cached = self.http.instruments_cache.load();
+            let recorded_ws_ts = self.ws_precision_ts.load();
             let cache = self.core.cache();
+            let mut ws_ts_updates = Vec::new();
             let accepted: Vec<_> = snapshot
                 .instruments
                 .iter()
                 .map(|instrument| {
-                    let cached = match (
-                        current.get(&instrument.id()),
-                        cache.instrument(&instrument.id()),
-                    ) {
-                        (Some(a), Some(b)) => {
-                            if b.ts_init() > a.ts_init() {
-                                Some(b)
-                            } else {
-                                Some(a)
-                            }
-                        }
-                        (Some(a), None) => Some(a),
-                        (None, Some(b)) => Some(b),
-                        (None, None) => None,
-                    };
+                    let id = instrument.id();
+                    let symbol = id.symbol.inner();
+                    let own_ws_ts = recorded_ws_ts.get(&id).copied();
+                    let mut state: Option<(InstrumentAny, Option<UnixNanos>)> = None;
 
-                    if let Some(cached) = cached {
-                        if cached.ts_init() > instrument.ts_init() {
-                            return cached.clone();
-                        }
+                    for (candidate, ws_ts_override) in [
+                        (current.get(&id), own_ws_ts),
+                        (http_cached.get(&symbol), own_ws_ts),
+                        (cache.instrument(&id), None),
+                        (Some(instrument), None),
+                    ] {
+                        let Some(candidate) = candidate else {
+                            continue;
+                        };
 
-                        let mut merged = instrument.clone();
-                        preserve_tokenized_ws_precision(&mut merged, cached);
-                        return merged;
+                        if let Some(next) = reconcile_spot_instrument(
+                            state.as_ref().map(|(inst, ts)| (inst, *ts)),
+                            candidate,
+                            ws_ts_override,
+                        ) {
+                            state = Some(next);
+                        }
                     }
 
-                    instrument.clone()
+                    let (merged, merged_ws_ts) =
+                        state.unwrap_or_else(|| (instrument.clone(), None));
+
+                    if let Some(ts) = merged_ws_ts {
+                        ws_ts_updates.push((id, ts));
+                    }
+
+                    merged
                 })
                 .collect();
 
             drop(cache);
+
+            if !ws_ts_updates.is_empty() {
+                self.ws_precision_ts.rcu(|m| {
+                    for &(id, ts) in &ws_ts_updates {
+                        m.insert(id, ts);
+                    }
+                });
+            }
             log::debug!("Loaded {} Spot instruments", accepted.len());
             self.http.cache_instrument_snapshot(&snapshot, &accepted);
             self.core.set_instruments_initialized();
@@ -1782,12 +1902,18 @@ impl ExecutionClient for KrakenSpotExecutionClient {
             self.ws_dispatch_state.begin_startup_read();
             self.spawn_message_handler()?;
 
+            let recorded_ws_ts = self.ws_precision_ts.load();
             self.instruments.rcu(|m| {
                 for instrument in self.http.instruments_cache.load().values() {
-                    if m.get(&instrument.id())
-                        .is_none_or(|prev| prev.ts_init() <= instrument.ts_init())
-                    {
-                        m.insert(instrument.id(), instrument.clone());
+                    let id = instrument.id();
+                    let prev_ws_ts = recorded_ws_ts.get(&id).copied();
+
+                    if let Some((reconciled, _)) = reconcile_spot_instrument(
+                        m.get(&id).map(|prev| (prev, prev_ws_ts)),
+                        instrument,
+                        prev_ws_ts,
+                    ) {
+                        m.insert(id, reconciled);
                     }
                 }
             });
@@ -2757,7 +2883,7 @@ mod tests {
         live::sender::EventSender,
         messages::{ExecutionEvent, execution::CancelOrder},
     };
-    use nautilus_core::{Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
+    use nautilus_core::{AtomicMap, Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
     use nautilus_live::ExecutionEventEmitter;
     use nautilus_model::{
         enums::{LiquiditySide, OrderSide, OrderStatus, OrderType, TimeInForce},
@@ -2771,6 +2897,7 @@ mod tests {
     };
     use rstest::rstest;
     use serde_json::json;
+    use ustr::Ustr;
 
     use super::{
         AccountType, ClientId, CommandFailure, ExecutionClientCore, KrakenSpotExecutionClient,
@@ -3840,6 +3967,186 @@ mod tests {
         .unwrap();
         assert_eq!(fill.last_px, Price::from("729.04123"));
         assert_eq!(fill.last_px.precision, 5);
+        assert_eq!(fill.last_qty, Quantity::from("0.12345678"));
+    }
+
+    #[rstest]
+    fn test_tokenized_execution_startup_race_merges_queued_ws_precision_onto_newer_rest() {
+        use indexmap::IndexMap;
+        use nautilus_model::{
+            enums::{AssetClass, CurrencyType},
+            instruments::{Instrument, tokenized_asset::TokenizedAsset},
+        };
+        use rust_decimal_macros::dec;
+        use serde_json::Value;
+
+        use super::{KRAKEN_PAIR_DECIMALS_KEY, KRAKEN_QTY_DECIMALS_KEY, KRAKEN_WS_PRECISION_KEY};
+        use crate::websocket::spot_v2::{
+            messages::KrakenWsExecutionData, parse::parse_ws_fill_report,
+        };
+
+        let make_raw_rest = |ts: u64, min_qty: &str| -> InstrumentAny {
+            let mut info = IndexMap::new();
+            info.insert(KRAKEN_PAIR_DECIMALS_KEY.to_string(), json!(3));
+            InstrumentAny::TokenizedAsset(
+                TokenizedAsset::builder()
+                    .instrument_id(InstrumentId::from("SPYx/USD.KRAKEN"))
+                    .raw_symbol(Symbol::new("SPYxUSD"))
+                    .asset_class(AssetClass::Equity)
+                    .base_currency(Currency::new("SPYx", 8, 0, "SPYx", CurrencyType::Crypto))
+                    .quote_currency(Currency::USD())
+                    .price_precision(2)
+                    .size_precision(8)
+                    .price_increment(Price::from("0.01"))
+                    .size_increment(Quantity::from("0.00000001"))
+                    .min_quantity(Quantity::from(min_qty))
+                    .info(Params::new(info))
+                    .ts_event(UnixNanos::new(ts))
+                    .ts_init(UnixNanos::new(ts))
+                    .build()
+                    .unwrap(),
+            )
+        };
+
+        let make_ws_confirmed = |ts: u64, price_dp: u8| -> InstrumentAny {
+            let mut info = IndexMap::new();
+            info.insert(KRAKEN_QTY_DECIMALS_KEY.to_string(), json!(6));
+            info.insert(KRAKEN_WS_PRECISION_KEY.to_string(), Value::Bool(true));
+            InstrumentAny::TokenizedAsset(
+                TokenizedAsset::builder()
+                    .instrument_id(InstrumentId::from("SPYx/USD.KRAKEN"))
+                    .raw_symbol(Symbol::new("SPYxUSD"))
+                    .asset_class(AssetClass::Equity)
+                    .base_currency(Currency::new("SPYx", 8, 0, "SPYx", CurrencyType::Crypto))
+                    .quote_currency(Currency::USD())
+                    .price_precision(price_dp)
+                    .size_precision(8)
+                    .price_increment(Price::from_decimal_dp(dec!(0.01), price_dp).unwrap())
+                    .size_increment(Quantity::from("0.00000100"))
+                    .min_quantity(Quantity::from("0.00100000"))
+                    .info(Params::new(info))
+                    .ts_event(UnixNanos::new(ts))
+                    .ts_init(UnixNanos::new(ts))
+                    .build()
+                    .unwrap(),
+            )
+        };
+
+        let http = KrakenSpotHttpClient::default();
+        let instruments = AtomicMap::new();
+        let ws_precision_ts = AtomicMap::new();
+        let spyx_id = InstrumentId::from("SPYx/USD.KRAKEN");
+        let spyx_symbol = Ustr::from("SPYx/USD");
+
+        // Execution startup caches raw REST 2-decimal SPYx at T2 = 110 (newer than queued WS T1)
+        let rest_t2 = make_raw_rest(110, "0.00200000");
+        http.cache_instrument(rest_t2.clone());
+        instruments.insert(spyx_id, rest_t2);
+
+        // flush_startup_events drains queued WS 5-decimal update from T1 = 105 (< 110)
+        let ws_5dp_t1 = make_ws_confirmed(105, 5);
+        KrakenSpotExecutionClient::apply_instrument(
+            &http,
+            &instruments,
+            &ws_precision_ts,
+            &ws_5dp_t1,
+        );
+
+        let after_t1 = instruments.load().get(&spyx_id).cloned().unwrap();
+        let http_after_t1 = http.get_cached_instrument(&spyx_symbol).unwrap();
+        assert_eq!(after_t1.price_precision(), 5);
+        assert_eq!(http_after_t1.price_precision(), 5);
+        assert_eq!(after_t1.price_increment(), Price::from("0.01"));
+        assert_eq!(after_t1.size_increment(), Quantity::from("0.00000100"));
+        assert_eq!(after_t1.min_quantity(), Some(Quantity::from("0.00200000")));
+        assert_eq!(after_t1.ts_init(), UnixNanos::new(110));
+        assert_eq!(
+            after_t1
+                .info()
+                .and_then(|info| info.get(KRAKEN_PAIR_DECIMALS_KEY)),
+            None
+        );
+        assert_eq!(
+            ws_precision_ts.load().get(&spyx_id).copied(),
+            Some(UnixNanos::new(105))
+        );
+
+        // A second queued WS update from T1b = 108 (still < 110, > 105) updates precision 5 -> 4
+        let ws_4dp_t1b = make_ws_confirmed(108, 4);
+        KrakenSpotExecutionClient::apply_instrument(
+            &http,
+            &instruments,
+            &ws_precision_ts,
+            &ws_4dp_t1b,
+        );
+
+        let after_t1b = instruments.load().get(&spyx_id).cloned().unwrap();
+        assert_eq!(after_t1b.price_precision(), 4);
+        assert_eq!(
+            http.get_cached_instrument(&spyx_symbol)
+                .unwrap()
+                .price_precision(),
+            4
+        );
+        assert_eq!(after_t1b.ts_init(), UnixNanos::new(110));
+        assert_eq!(
+            ws_precision_ts.load().get(&spyx_id).copied(),
+            Some(UnixNanos::new(108))
+        );
+
+        // Stale WS update (103 < 108) and stale raw REST (100 < 110) are ignored
+        KrakenSpotExecutionClient::apply_instrument(
+            &http,
+            &instruments,
+            &ws_precision_ts,
+            &make_ws_confirmed(103, 5),
+        );
+        KrakenSpotExecutionClient::apply_instrument(
+            &http,
+            &instruments,
+            &ws_precision_ts,
+            &make_raw_rest(100, "0.00100000"),
+        );
+        assert_eq!(
+            instruments.load().get(&spyx_id).unwrap().price_precision(),
+            4
+        );
+
+        // Newer raw REST snapshot (T3 = 200) updates REST fields while preserving 4dp WS precision
+        KrakenSpotExecutionClient::apply_instrument(
+            &http,
+            &instruments,
+            &ws_precision_ts,
+            &make_raw_rest(200, "0.00500000"),
+        );
+        let after_t3 = instruments.load().get(&spyx_id).cloned().unwrap();
+        assert_eq!(after_t3.price_precision(), 4);
+        assert_eq!(after_t3.min_quantity(), Some(Quantity::from("0.00500000")));
+        assert_eq!(after_t3.ts_init(), UnixNanos::new(200));
+
+        let exec: KrakenWsExecutionData = serde_json::from_value(json!({
+            "exec_type": "trade",
+            "order_id": "OEXEC-99999-BBBBB",
+            "exec_id": "TEXEC-99999-BBBBB",
+            "symbol": "SPYx/USD",
+            "side": "buy",
+            "order_type": "limit",
+            "order_status": "filled",
+            "last_qty": 0.12345678,
+            "last_price": 729.0412,
+            "liquidity_ind": "t",
+            "timestamp": "2024-01-01T00:00:02Z"
+        }))
+        .unwrap();
+        let fill = parse_ws_fill_report(
+            &exec,
+            &after_t3,
+            AccountId::from("KRAKEN-001"),
+            UnixNanos::new(1_700_000_000_000_000_000),
+        )
+        .unwrap();
+        assert_eq!(fill.last_px, Price::from("729.0412"));
+        assert_eq!(fill.last_px.precision, 4);
         assert_eq!(fill.last_qty, Quantity::from("0.12345678"));
     }
 }
