@@ -922,7 +922,11 @@ impl InteractiveBrokersExecutionClient {
     // once its spread and legs are, and startup reconciliation needs them in the cache, which the
     // data client fills from its own load set alone. Published here at connect, they reach the
     // cache before reconciliation runs.
-    pub(super) async fn publish_order_and_fill_instruments(&self, client: &Client) {
+    pub(super) async fn publish_order_and_fill_instruments(
+        &self,
+        client: &Client,
+        executions: &[Executions],
+    ) {
         let mut contracts = Vec::new();
         let timeout_dur = Duration::from_secs(self.config.request_timeout);
 
@@ -941,29 +945,6 @@ impl InteractiveBrokersExecutionClient {
                 }
             }
 
-            // Completed orders cover the current session only, while reconciliation reads
-            // fills as far back as IB serves executions
-            let now = get_atomic_clock_realtime().get_time_ns();
-            let start = now.saturating_sub(DurationNanos::from_days(MAX_EXECUTION_DAYS as u64));
-            let filter = Self::execution_filter(self.ib_account, Some(start), now);
-            let rows = client
-                .executions(filter)
-                .await?
-                .filter_data()
-                .collect::<Vec<_>>()
-                .await
-                .into_iter()
-                .collect::<Result<Vec<_>, _>>()?;
-            let (fills, unpaired) = parse::fill_matcher().pair_executions(rows);
-            contracts.extend(fills.iter().chain(&unpaired.fills).map(|fill| {
-                if parse::is_combo_execution(&fill.execution) {
-                    parse::combo_contract(fill)
-                } else {
-                    fill.execution.contract.clone()
-                }
-            }));
-            contracts.extend(unpaired.executions.into_iter().map(|data| data.contract));
-
             Ok::<_, anyhow::Error>(())
         })
         .await;
@@ -971,10 +952,22 @@ impl InteractiveBrokersExecutionClient {
         match queries {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                log::warn!("Failed to read IB orders and fills for combo instruments: {e:#}");
+                log::warn!("Failed to read IB orders for combo instruments: {e:#}");
             }
-            Err(_) => log::warn!("Timed out reading IB orders and fills for combo instruments"),
+            Err(_) => log::warn!("Timed out reading IB orders for combo instruments"),
         }
+
+        // Completed orders cover the current session only, while reconciliation reads fills as far
+        // back as IB serves executions
+        let (fills, unpaired) = parse::fill_matcher().pair_executions(executions.iter().cloned());
+        contracts.extend(fills.iter().chain(&unpaired.fills).map(|fill| {
+            if parse::is_combo_execution(&fill.execution) {
+                parse::combo_contract(fill)
+            } else {
+                fill.execution.contract.clone()
+            }
+        }));
+        contracts.extend(unpaired.executions.into_iter().map(|data| data.contract));
 
         // Reconciliation skips an order or fill whose instrument the cache does not hold, such
         // as another client's order on a contract the node never loaded; loading publishes it,

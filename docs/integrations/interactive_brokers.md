@@ -1494,6 +1494,12 @@ Mass status requests query three independent IB sources:
   of orders IB no longer lists, and reconciliation drops those fills for lack of an order report. Keep
   the lookback within that period, or rely on a persisted cache that holds the orders.
 
+  TWS can leave a request for the executions of earlier days without an end. Connect asks for the
+  last 7 days once. When TWS does not list them within `request_timeout`, or answers with an error,
+  the client reads the current day only and warns that fills of earlier days were not read. A mass
+  status whose lookback starts on an earlier day then fails, and startup with it: start the node
+  without a lookback, which reads the current day only.
+
   IB stamps an execution in UTC or with a time zone name. The adapter resolves IANA names, the main
   Windows time zone IDs, gateway names such as `BRT`, `SGT`, or `British Summer Time`, and the
   abbreviations `WEST`, `CEST`, `EEST`, `EDT`, `CDT`, `CST`, `MDT`, `PDT`, `PST`, `AKDT`, and
@@ -1530,16 +1536,19 @@ leaves it to the stream where the reports cannot give it to both the order and t
 
 - **Cached combo leg**: the fill is taken out of the leg's position report, see
   [Generic spreads](#generic-spreads).
-- **Currency pair with `reconciliation_lookback_mins` set**: the order is left out of the order and fill
-  reports when the stream delivered each of its fills that the cache lacks.
+- **Currency pair with `reconciliation_lookback_mins` set**: a cached order whose fills the cache lacks
+  is left out of the order and fill reports. The client publishes an `OrderFilled` event for each of
+  those fills that the stream did not deliver, such as one made while the node was down, and
+  `OrderCanceled` or `OrderExpired` when IB lists the order ended so. It does this when the stream
+  delivered each of the fills, or when the cached and missing fills add up to IB's filled quantity.
 
 The adapter reports no position for a forex pair. IB's `CASH` position rows are TWS's virtual FX
 position, which can differ from the account's cash and executions, and the currencies held are
 account balances. A forex position therefore comes from fills. With `reconciliation_lookback_mins`
-set, fills read at startup cannot open or add to a forex position (see
+set, fill reports read at startup cannot open or add to a forex position (see
 [bounded history safety](../concepts/execution/reconciliation_startup.md#bounded-history-safety)),
-so keep forex positions in a persisted cache. Without it, reconciliation rebuilds them from the
-fills IB returns, which reach back 7 days at most.
+so keep forex orders and positions in a persisted cache: a cached order gets its missing fills as
+events. Without a lookback, reconciliation rebuilds forex positions from the fills IB returns.
 
 Position updates do not create synthetic order status reports. If IB returns a position without
 matching order or fill history, the execution engine can adopt the position from the position report
@@ -1960,20 +1969,32 @@ be loaded is logged with the cause, and only its fills are skipped. Startup fill
 combo-level fills. For a combo order the cache does not hold, such as after a restart with an empty cache, the
 mass status also reports each leg as a filled order with its fills, under the client order ID, venue order ID,
 and trade ID the live path gives the leg fill. The leg positions then rebuild from those fills with their
-commissions. For a combo order the cache holds, a report cannot keep the order's strategy, so the execution client
-publishes an `OrderFilled` event for each leg fill that no cached position holds, open, closed, or archived.
-The event has the identity and commission the live path gives the leg fill, and the combo order's strategy:
+commissions.
 
-- **On connect**: the client reads the executions of the last 7 days when the cache holds a combo order.
-  These events apply before startup reconciliation, so the strategies start with the leg positions.
-- **In the mass status**: the client publishes the leg fills still missing, such as one made since the
-  connect. Their events apply after the node starts, and the leg position reports leave them out until then.
+For a combo order the cache holds, a report cannot keep the order's strategy, so the execution client
+publishes an `OrderFilled` event for each leg fill that no cached position holds, open, closed, or archived.
+The event has the identity and commission the live path gives the leg fill, and the combo order's strategy.
+
+The client does this on connect, so the events apply before startup reconciliation, and the strategies start
+with the leg positions. A missing fill does not prove that the position lacks it: an earlier correction, a
+purge, or a corrected execution can hold it. For each leg contract, the client therefore adds up:
+
+- the cached positions of all strategies of the account,
+- the fills the order update stream delivered that are not applied yet, and
+- the leg fills that no cached position holds.
+
+It publishes the leg fills of that contract only when the sum equals IB's position, with a contract IB lists no
+position for counting as flat. It reads the positions and the executions with no execution between them, as a
+mass status does. Otherwise it warns once, naming the contract, and reconciliation settles the position from
+IB's position report. A mass status publishes no leg fill: it leaves the delivered ones out of the leg position
+reports until their events apply.
 
 When an earlier start did not cache the combo order, its legs got orders of their own, which ended with the
 fills they had. A later leg fill then takes these leg IDs with the execution ID as a suffix.
 
-A position that the node no longer holds, such as a purged closed one, does not show its fills as applied.
-The client publishes such a fill again, and reconciliation offsets it against the position IB reports.
+Positions purged from the cache do not show their fills as applied. When the fills net to zero, such as an
+opening and a closing order, the sum still equals IB's position, so the client publishes them again and the
+realized PnL of that round trip counts twice.
 
 Startup skips orders whose security type is excluded by `filter_sec_types`. For other orders,
 startup fails if the adapter cannot resolve a listed order that could still be working. A later

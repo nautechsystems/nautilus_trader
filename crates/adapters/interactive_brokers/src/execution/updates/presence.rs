@@ -306,8 +306,9 @@ impl ExecutionSession {
                 return;
             }
 
-            // The confirmed cancel of an order with a reason here rejects it with that reason
-            state.list_cancel_reasons.insert(order_id, reason);
+            // The confirmed cancel of an order with a reason here rejects it with that reason, the
+            // first notice's
+            state.list_cancel_reasons.entry(order_id).or_insert(reason);
         }
         log::warn!(
             "TWS holds order {client_order_id} for a precaution and has not sent it, so it is canceled (turn on \"Bypass Order Precautions for API Orders\" in TWS, Global Configuration > API > Precautions): {reason}"

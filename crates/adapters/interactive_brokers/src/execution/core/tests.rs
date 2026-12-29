@@ -38,6 +38,7 @@ use nautilus_common::{
     clock::{Clock, VirtualClock},
     factories::{ClientConfig, DataClientFactory, ExecutionClientFactory},
     live::runner::{replace_data_event_sender, replace_exec_event_sender},
+    logging::{logger::LoggerConfig, writer::FileWriterConfig},
     messages::{data::SubscribeQuotes, execution::TradingCommand},
     msgbus::{
         self, TypedIntoHandler, publish_instrument,
@@ -888,7 +889,7 @@ fn execution_filter_uses_raw_ib_account_code() {
 // IB returns only the current UTC day's executions to a `time` filter, and none above 7 days;
 // a start before the window sends no time, since IB refuses the Unix epoch (error 10314)
 #[rstest]
-#[case::same_day("2026-11-24T00:00:00Z", Some(datetime!(2026-11-24 00:00:00 UTC)), 1)]
+#[case::same_day("2026-11-24T00:00:00Z", Some(datetime!(2026-11-24 00:00:00 UTC)), 0)]
 #[case::previous_day_before_midnight(
     "2026-11-23T23:59:59Z",
     Some(datetime!(2026-11-23 23:59:59 UTC)),
@@ -32434,7 +32435,10 @@ async fn test_connect_publishes_instruments_of_orders_on_unloaded_contracts() {
         .set_reported_instrument_sender(get_data_event_sender());
 
     let ib_client = client.ib_client.as_ref().unwrap().as_arc().clone();
-    client.publish_order_and_fill_instruments(&ib_client).await;
+    let executions = client.read_recent_executions().await.unwrap();
+    client
+        .publish_order_and_fill_instruments(&ib_client, &executions)
+        .await;
     ib_client.disconnect().await;
     done_tx.send(()).unwrap();
     server.await.unwrap();
@@ -40041,8 +40045,9 @@ impl VenueFill {
     }
 }
 
-// When the scripted TWS makes a fill, counted over the requests since the mass status began,
-// which the second positions request marks as the first one belongs to the connect
+// When the scripted TWS makes a fill, counted over the requests since the second positions
+// request, as the first one reads the contracts of the open positions. With a cached combo order
+// the second is the one that settles its leg fills at connect, else the mass status's first
 #[derive(Clone, Copy)]
 enum FillPoint {
     Before(i32, usize),
@@ -40054,6 +40059,15 @@ struct FillStep {
     at: FillPoint,
     fills: Vec<VenueFill>,
     streamed: bool,
+}
+
+// How TWS answers a request for the executions of earlier days
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum EarlierDays {
+    #[default]
+    Listed,
+    Unanswered,
+    Refused,
 }
 
 // TWS as the account of the startup tests stands: its positions, orders, and executions, and the
@@ -40068,6 +40082,15 @@ struct StartupVenue {
     held: bool,
     /// The message IDs of the requests TWS received.
     requests: Arc<Mutex<Vec<i32>>>,
+    /// Fills of earlier days, which TWS lists only for a request for those.
+    earlier_fills: Vec<VenueFill>,
+    earlier_days: EarlierDays,
+    /// The number of requests for the executions of earlier days TWS received.
+    earlier_requests: Arc<Mutex<usize>>,
+    /// The orders were cancelled with the fills they have.
+    canceled: bool,
+    /// Execution IDs TWS sends no commission report for.
+    uncommissioned: Vec<&'static str>,
 }
 
 impl StartupVenue {
@@ -40149,7 +40172,7 @@ impl StartupVenue {
         let mut frames: Vec<Vec<u8>> = self
             .orders
             .iter()
-            .filter(|order| (self.filled(order) >= order.quantity) == completed)
+            .filter(|order| (self.canceled || self.filled(order) >= order.quantity) == completed)
             .map(|order| {
                 let filled = self.filled(order);
                 let mut row = Vec::new();
@@ -40178,7 +40201,12 @@ impl StartupVenue {
                     let time = jiff::Timestamp::now()
                         .strftime("%Y%m%d %H:%M:%S UTC")
                         .to_string();
-                    proto_bytes_field(&mut order_state, 1, b"Filled");
+                    let status: &[u8] = if self.canceled {
+                        b"Cancelled"
+                    } else {
+                        b"Filled"
+                    };
+                    proto_bytes_field(&mut order_state, 1, status);
                     proto_bytes_field(&mut order_state, 29, time.as_bytes());
                     proto_bytes_field(&mut body, 1, &order.contract.proto());
                     proto_bytes_field(&mut body, 2, &row);
@@ -40214,12 +40242,42 @@ impl StartupVenue {
             299 => self.order_rows(true),
             REQUEST_EXECUTIONS => {
                 let request_id = proto_varint_value(&frame[5..]) as i64;
+                let earlier = executions_days(&frame[4..]) > 0;
+
+                if earlier {
+                    *self.earlier_requests.lock() += 1;
+
+                    match self.earlier_days {
+                        EarlierDays::Listed => {}
+                        EarlierDays::Unanswered => return Vec::new(),
+                        EarlierDays::Refused => {
+                            return vec![error_frame(
+                                request_id as i32,
+                                322,
+                                "Error processing request.",
+                            )];
+                        }
+                    }
+                }
+                let fills: Vec<_> = self
+                    .earlier_fills
+                    .iter()
+                    .filter(|_| earlier)
+                    .chain(&self.fills)
+                    .collect();
                 let mut end = Vec::new();
                 proto_varint_field(&mut end, 1, request_id as u64);
-                self.fills
+                fills
                     .iter()
                     .map(|fill| fill.execution_frame(request_id))
-                    .chain(self.fills.iter().filter_map(VenueFill::commission_frame))
+                    .chain(
+                        fills
+                            .iter()
+                            .filter(|fill| {
+                                !self.uncommissioned.contains(&fill.execution_id.as_str())
+                            })
+                            .filter_map(|fill| fill.commission_frame()),
+                    )
                     .chain(std::iter::once(proto_frame(255, &end)))
                     .collect()
             }
@@ -40260,6 +40318,50 @@ impl StartupVenue {
             _ => Vec::new(),
         }
     }
+}
+
+// The `lastNDays` of the filter in an executions request, 0 for the current day
+fn executions_days(request: &[u8]) -> u64 {
+    proto_field(request, 2).map_or(0, |(_, filter)| {
+        proto_field(filter, 8).map_or(0, |(days, _)| days)
+    })
+}
+
+// The value of a varint `field` of a protobuf message, or the bytes of a length-delimited one
+fn proto_field(mut message: &[u8], field: u64) -> Option<(u64, &[u8])> {
+    fn varint(message: &mut &[u8]) -> Option<u64> {
+        let mut value = 0;
+
+        for shift in (0..64).step_by(7) {
+            let (&byte, rest) = message.split_first()?;
+            *message = rest;
+            value |= u64::from(byte & 0x7f) << shift;
+
+            if byte & 0x80 == 0 {
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    while !message.is_empty() {
+        let tag = varint(&mut message)?;
+        let (value, bytes) = match tag & 7 {
+            0 => (varint(&mut message)?, &message[..0]),
+            1 => (0, message.split_off(..8)?),
+            2 => {
+                let length = usize::try_from(varint(&mut message)?).ok()?;
+                (0, message.split_off(..length)?)
+            }
+            5 => (0, message.split_off(..4)?),
+            _ => return None,
+        };
+
+        if tag >> 3 == field {
+            return Some((value, bytes));
+        }
+    }
+    None
 }
 
 // Serves `venue` until `done`, making its fills at their points and each fill sent on `live` as
@@ -40601,6 +40703,36 @@ impl SavedCache {
     }
 }
 
+// Where the startup nodes write their warnings, once a test captures them
+static STARTUP_LOG_DIRECTORY: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+// Has the startup nodes of this test write their warnings to the returned directory
+fn capture_startup_warnings() -> tempfile::TempDir {
+    let directory = tempfile::tempdir().unwrap();
+    STARTUP_LOG_DIRECTORY
+        .set(directory.path().to_path_buf())
+        .unwrap();
+    directory
+}
+
+// The warnings containing `text` that the startup nodes logged, in message order
+fn startup_warnings(logs: &tempfile::TempDir, text: &str) -> Vec<String> {
+    let mut warnings: Vec<_> = std::fs::read_dir(logs.path())
+        .unwrap()
+        .flat_map(|file| {
+            std::fs::read_to_string(file.unwrap().path())
+                .unwrap()
+                .lines()
+                .filter(|line| line.contains(text))
+                .filter_map(|line| line.split_once("[WARN] ")?.1.split_once(": "))
+                .map(|(_, message)| message.to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    warnings.sort();
+    warnings
+}
+
 // Starts a live node with the IB execution client against `run.venue`, on the cache `seed` fills
 // with the instruments of the tests, then stops it, which applies the events still queued
 async fn start_node_against(
@@ -40621,6 +40753,16 @@ async fn start_node_against(
         },
         delay_post_stop: Duration::from_millis(500),
         timeout_disconnection: Duration::from_secs(2),
+        logging: STARTUP_LOG_DIRECTORY
+            .get()
+            .map_or_else(Default::default, |directory| LoggerConfig {
+                fileout_level: log::LevelFilter::Warn,
+                file_config: Some(FileWriterConfig {
+                    directory: Some(directory.display().to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
         ..Default::default()
     };
     let mut node = LiveNodeBuilder::from_config(config)
@@ -41163,11 +41305,235 @@ async fn test_restart_applies_the_later_leg_fill_of_a_combo_placed_in_tws() {
     );
 }
 
-// A second mass status before the events apply, as with an order the client tracks, publishes no
-// leg fill again
+fn unpublished_leg_warning(contract_id: i32, instrument: &str, held: &str, ib: &str) -> String {
+    format!(
+        "Leg fills of {instrument} (contract ID {contract_id}) are not published: the cached \
+         positions, the queued fills, and these fills give {held}, but IB holds {ib}, so \
+         reconciliation settles the position"
+    )
+}
+
+// The long and short leg positions of `quantity`, as rows of TWS's positions reply
+fn leg_rows(quantity: f64) -> Vec<(VenueContract, f64)> {
+    vec![(VENUE_LONG_LEG, quantity), (VENUE_SHORT_LEG, -quantity)]
+}
+
+// An opening and a closing combo order with their fills, and the cache of the node after it
+// applied the opening fills
+async fn cached_open_combo() -> (Vec<VenueOrder>, [Vec<VenueFill>; 2], SavedCache) {
+    let orders = vec![
+        combo_order("O-OPEN", TEST_COMBO_PERM_ID, "BUY", 1.0),
+        combo_order("O-CLOSE", TEST_COMBO_PERM_ID + 1, "SELL", 1.0),
+    ];
+    let fills = [
+        VenueFill::combo(&orders[0], "E-OPEN", 1.0),
+        VenueFill::combo(&orders[1], "E-CLOSE", 1.0),
+    ];
+    let (_, saved) = restart_node_after(
+        &orders,
+        std::slice::from_ref(&fills[0]),
+        &saved_combo_orders(&orders),
+    )
+    .await;
+    (orders, fills, saved)
+}
+
+// A start that cannot read the closing fills of earlier days corrects the legs to flat, and the
+// next start, which lists them, must not apply them on top of the correction
+#[rstest]
+#[case::unanswered(EarlierDays::Unanswered)]
+#[case::refused(EarlierDays::Refused)]
+#[tokio::test]
+async fn test_leg_fill_over_a_correction_is_not_published(#[case] earlier_days: EarlierDays) {
+    let logs = capture_startup_warnings();
+    let (orders, fills, saved) = cached_open_combo().await;
+    let venue = |positions, earlier_days| StartupVenue {
+        positions,
+        orders: orders.clone(),
+        earlier_fills: fills.concat(),
+        earlier_days,
+        ..Default::default()
+    };
+    let run = |venue| StartupRun {
+        venue,
+        lookback_mins: None,
+        after_start: Vec::new(),
+    };
+
+    let (result, corrected, saved) =
+        start_node_against(run(venue(leg_rows(0.0), earlier_days)), |cache, _| {
+            saved.restore(cache);
+        })
+        .await;
+    result.unwrap();
+    // TWS lists no row for a contract that went flat before today
+    let (result, restarted, _) =
+        start_node_against(run(venue(Vec::new(), EarlierDays::Listed)), |cache, _| {
+            saved.restore(cache);
+        })
+        .await;
+
+    result.unwrap();
+    assert_eq!(
+        corrected.positions,
+        [
+            leg_positions("EXTERNAL", dec!(-1)),
+            leg_positions("S-001", dec!(1)),
+        ]
+        .into_iter()
+        .fold(Vec::new(), |mut all, positions| {
+            all.extend(positions);
+            all.sort();
+            all
+        })
+    );
+    assert_eq!(restarted.positions, corrected.positions);
+    assert_eq!(restarted.fills, corrected.fills);
+    assert_eq!(
+        startup_warnings(&logs, "Leg fills of "),
+        vec![
+            unpublished_leg_warning(12_345, "SPY C400.SMART", "-1", "0"),
+            unpublished_leg_warning(67_890, "SPY C410.SMART", "1", "0"),
+        ]
+    );
+}
+
+// A round trip made while the node was down leaves IB flat without a row, as the fills net to
+#[tokio::test]
+async fn test_round_trip_of_leg_fills_made_while_down_is_published() {
+    let orders = vec![
+        combo_order("O-OPEN", TEST_COMBO_PERM_ID, "BUY", 1.0),
+        combo_order("O-CLOSE", TEST_COMBO_PERM_ID + 1, "SELL", 1.0),
+    ];
+    let fills = [
+        VenueFill::combo(&orders[0], "E-OPEN", 1.0),
+        VenueFill::combo(&orders[1], "E-CLOSE", 1.0),
+    ];
+
+    let (state, saved) = restart_node_after(&orders, &fills, &saved_combo_orders(&orders)).await;
+
+    assert_eq!(state.positions, Vec::new());
+    assert_eq!(state.external_fills, Vec::<Vec<String>>::new());
+    assert_eq!(
+        state.fills,
+        order_fills(&[
+            ("O-CLOSE", &["E-CLOSE.01.01"]),
+            ("O-OPEN", &["E-OPEN.01.01"]),
+        ])
+    );
+    assert_eq!(
+        saved
+            .positions
+            .iter()
+            .map(|position| position.commissions())
+            .collect::<Vec<_>>(),
+        vec![vec![Money::from("1.60 USD")], vec![Money::from("1.60 USD")]]
+    );
+}
+
+// The cache purged the closed leg positions of an earlier start, and only the closing fill is
+// within the days TWS serves
+#[tokio::test]
+async fn test_closing_leg_fill_of_a_purged_position_is_not_published() {
+    let orders = vec![combo_order("O-CLOSE", TEST_COMBO_PERM_ID, "SELL", 1.0)];
+    let fills = VenueFill::combo(&orders[0], "E-CLOSE", 1.0);
+    let run = StartupRun {
+        venue: StartupVenue {
+            orders: orders.clone(),
+            fills,
+            ..Default::default()
+        },
+        lookback_mins: None,
+        after_start: Vec::new(),
+    };
+    let saved = saved_combo_orders(&orders);
+    let logs = capture_startup_warnings();
+
+    let (result, state, _) = start_node_against(run, |cache, _| saved.restore(cache)).await;
+
+    result.unwrap();
+    assert_eq!(state.positions, Vec::new());
+    assert_eq!(
+        startup_warnings(&logs, "Leg fills of "),
+        vec![
+            unpublished_leg_warning(12_345, "SPY C400.SMART", "-1", "0"),
+            unpublished_leg_warning(67_890, "SPY C410.SMART", "1", "0"),
+        ]
+    );
+}
+
+// TWS lists the correction of a leg execution the cached position holds under its first revision
+#[tokio::test]
+async fn test_corrected_leg_execution_is_not_published_again() {
+    let (orders, [opening, _], saved) = cached_open_combo().await;
+    let corrections = opening.iter().skip(1).map(|fill| VenueFill {
+        execution_id: fill.execution_id.replace(".01", ".02"),
+        ..fill.clone()
+    });
+    let run = StartupRun {
+        venue: StartupVenue {
+            positions: leg_rows(1.0),
+            orders: orders[..1].to_vec(),
+            fills: opening.iter().cloned().chain(corrections).collect(),
+            ..Default::default()
+        },
+        lookback_mins: None,
+        after_start: Vec::new(),
+    };
+
+    let (result, state, _) = start_node_against(run, |cache, _| saved.restore(cache)).await;
+
+    result.unwrap();
+    assert_eq!(state.positions, leg_positions("S-001", dec!(1)));
+    assert_eq!(state.external_fills, Vec::<Vec<String>>::new());
+}
+
+// A leg fill whose commission report TWS never sends is published with zero commission
+#[tokio::test]
+async fn test_leg_fill_without_a_commission_report_is_published_with_a_warning() {
+    let orders = vec![combo_order("O-COMBO", TEST_COMBO_PERM_ID, "BUY", 1.0)];
+    let run = StartupRun {
+        venue: StartupVenue {
+            positions: leg_rows(1.0),
+            orders: orders.clone(),
+            fills: VenueFill::combo(&orders[0], "E-COMBO", 1.0),
+            uncommissioned: vec!["E-COMBO.03.01"],
+            ..Default::default()
+        },
+        lookback_mins: None,
+        after_start: Vec::new(),
+    };
+    let saved = saved_combo_orders(&orders);
+    let logs = capture_startup_warnings();
+
+    let (result, state, saved) = start_node_against(run, |cache, _| saved.restore(cache)).await;
+
+    result.unwrap();
+    assert_eq!(state.positions, leg_positions("S-001", dec!(1)));
+    let mut commissions: Vec<_> = saved
+        .positions
+        .iter()
+        .map(|position| (position.instrument_id.to_string(), position.commissions()))
+        .collect();
+    commissions.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        commissions,
+        vec![
+            ("SPY C400.SMART".to_string(), vec![Money::from("0.00 USD")]),
+            ("SPY C410.SMART".to_string(), vec![Money::from("0.80 USD")]),
+        ]
+    );
+    assert!(
+        startup_warnings(&logs, "E-COMBO.03.01")
+            .iter()
+            .any(|warning| warning.contains("reporting it with zero commission"))
+    );
+}
+
+// The leg fill events a mass status sends itself are those of the connect, so it sends none
 #[rstest]
 #[tokio::test]
-async fn test_mass_status_publishes_each_cached_combo_leg_fill_once() {
+async fn test_mass_status_publishes_no_cached_combo_leg_fill() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
@@ -41189,39 +41555,162 @@ async fn test_mass_status_publishes_each_cached_combo_leg_fill_once() {
     track_query_combo_order(&client, spread_id);
 
     client.generate_mass_status(None).await.unwrap();
-    client.generate_mass_status(None).await.unwrap();
 
     done_tx.send(()).unwrap();
     server.await.unwrap();
-    let mut filled = Vec::new();
 
     while let Ok(event) = events.try_recv() {
-        if let ExecutionEvent::Order(OrderEventAny::Filled(fill)) = event {
-            filled.push((
-                fill.strategy_id,
-                fill.client_order_id.to_string(),
-                fill.order_side,
-                fill.last_qty,
-            ));
-        }
+        assert!(
+            !matches!(event, ExecutionEvent::Order(OrderEventAny::Filled(_))),
+            "a mass status published {event:?}"
+        );
     }
-    filled.sort_by(|a, b| a.1.cmp(&b.1));
+}
+
+// The order IB listed for a currency pair has one fill made before the start and one made during
+// it, which the order update stream delivers
+#[tokio::test]
+async fn test_startup_counts_a_currency_pair_order_with_mixed_fills_once() {
+    let order = venue_order("O-CASH", VENUE_EUR_USD, "BUY", 1000.0);
+    let run = StartupRun {
+        venue: StartupVenue {
+            orders: vec![order.clone()],
+            fills: vec![VenueFill::of(&order, "E-DOWN.01.01", 400.0)],
+            steps: vec![FillStep {
+                at: FillPoint::Before(261, 1),
+                fills: vec![VenueFill::of(&order, "E-CASH.01.01", 600.0)],
+                streamed: true,
+            }],
+            ..Default::default()
+        },
+        lookback_mins: Some(60),
+        after_start: Vec::new(),
+    };
+
+    let (result, state, _) = start_node_against(run, |cache, _| {
+        cache_working_order(cache, &order, InstrumentId::from("EUR/USD.IDEALPRO"));
+    })
+    .await;
+
+    result.unwrap();
     assert_eq!(
-        filled,
-        vec![
-            (
-                StrategyId::from("S-001"),
-                "O-COMBO-LEG-SPY C400".to_string(),
-                OrderSide::Buy,
-                Quantity::from(1),
-            ),
-            (
-                StrategyId::from("S-001"),
-                "O-COMBO-LEG-SPY C410".to_string(),
-                OrderSide::Sell,
-                Quantity::from(1),
-            ),
-        ]
+        state,
+        StartedState {
+            positions: open_positions(&[("EUR/USD.IDEALPRO", "S-001", dec!(1000))]),
+            fills: order_fills(&[("O-CASH", &["E-CASH.01.01", "E-DOWN.01.01"])]),
+            external_fills: Vec::new(),
+        }
+    );
+}
+
+#[rstest]
+#[case::filled(1000.0, false, OrderStatus::Filled)]
+#[case::partly_filled(1500.0, false, OrderStatus::PartiallyFilled)]
+#[case::cancelled_after_a_partial_fill(1500.0, true, OrderStatus::Canceled)]
+#[tokio::test]
+async fn test_startup_gives_a_currency_pair_position_the_fills_made_while_down(
+    #[case] quantity: f64,
+    #[case] canceled: bool,
+    #[case] status: OrderStatus,
+) {
+    let order = venue_order("O-CASH", VENUE_EUR_USD, "BUY", quantity);
+    let run = StartupRun {
+        venue: StartupVenue {
+            orders: vec![order.clone()],
+            fills: vec![VenueFill::of(&order, "E-DOWN.01.01", 1000.0)],
+            canceled,
+            ..Default::default()
+        },
+        lookback_mins: Some(60),
+        after_start: Vec::new(),
+    };
+
+    let (result, state, saved) = start_node_against(run, |cache, _| {
+        cache_working_order(cache, &order, InstrumentId::from("EUR/USD.IDEALPRO"));
+    })
+    .await;
+
+    result.unwrap();
+    assert_eq!(
+        state,
+        StartedState {
+            positions: open_positions(&[("EUR/USD.IDEALPRO", "S-001", dec!(1000))]),
+            fills: order_fills(&[("O-CASH", &["E-DOWN.01.01"])]),
+            external_fills: Vec::new(),
+        }
+    );
+    assert_eq!(
+        saved
+            .orders
+            .iter()
+            .map(|order| order.status())
+            .collect::<Vec<_>>(),
+        vec![status]
+    );
+}
+
+// The connect reads the executions of earlier days once, and a start without a lookback uses the
+// current day when TWS does not list them
+#[rstest]
+#[case::unanswered(EarlierDays::Unanswered)]
+#[case::refused(EarlierDays::Refused)]
+#[tokio::test]
+async fn test_connect_reads_executions_of_earlier_days_once(#[case] earlier_days: EarlierDays) {
+    let orders = vec![combo_order("O-COMBO", TEST_COMBO_PERM_ID, "BUY", 1.0)];
+    let requests = Arc::new(Mutex::new(0));
+    let run = StartupRun {
+        venue: StartupVenue {
+            positions: leg_rows(1.0),
+            orders: orders.clone(),
+            fills: VenueFill::combo(&orders[0], "E-COMBO", 1.0),
+            earlier_days,
+            earlier_requests: Arc::clone(&requests),
+            ..Default::default()
+        },
+        lookback_mins: None,
+        after_start: Vec::new(),
+    };
+    let saved = saved_combo_orders(&orders);
+    let logs = capture_startup_warnings();
+
+    let (result, state, _) = start_node_against(run, |cache, _| saved.restore(cache)).await;
+
+    result.unwrap();
+    assert_eq!(state.positions, leg_positions("S-001", dec!(1)));
+    assert_eq!(*requests.lock(), 1);
+    assert_eq!(startup_warnings(&logs, "earlier days").len(), 1);
+}
+
+#[rstest]
+#[case::unanswered(EarlierDays::Unanswered)]
+#[case::refused(EarlierDays::Refused)]
+#[tokio::test]
+async fn test_startup_with_a_lookback_fails_without_executions_of_earlier_days(
+    #[case] earlier_days: EarlierDays,
+) {
+    let order = venue_order("O-FILL", VENUE_AAPL, "BUY", 1.0);
+    let run = StartupRun {
+        venue: StartupVenue {
+            orders: vec![order.clone()],
+            earlier_days,
+            ..Default::default()
+        },
+        lookback_mins: Some(2 * 24 * 60),
+        after_start: Vec::new(),
+    };
+
+    let (result, _, _) = start_node_against(run, |cache, _| {
+        cache_working_order(cache, &order, equity_aapl().id());
+    })
+    .await;
+
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(
+        error.starts_with(
+            "Failed to get mass status from IB: TWS did not list the executions of earlier \
+             days, which a lookback needs; a start without a lookback reads the current day only: "
+        ),
+        "{error}"
     );
 }
 
@@ -41413,5 +41902,64 @@ async fn test_working_status_before_the_confirmed_cancel_of_a_held_order_stands(
         panic!("expected a canceled order");
     };
     assert_eq!(canceled.client_order_id, ClientOrderId::from("O-HELD"));
+    list.fixture.events.assert_no_event();
+}
+
+// A wait whose order update task ends before it answers returns
+#[tokio::test]
+async fn test_order_update_wait_returns_when_the_reader_ends() {
+    let sync = OrderUpdateSync::default();
+    let reader = sync.register();
+    let wait = sync.wait();
+    tokio::pin!(wait);
+    assert!(futures_util::poll!(&mut wait).is_pending());
+
+    drop(reader);
+
+    tokio::time::timeout(Duration::from_secs(10), wait)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), sync.wait())
+        .await
+        .unwrap();
+}
+
+#[rstest]
+fn test_streamed_executions_keep_the_latest_ten_thousand() {
+    let (client, _events, _cache) = create_test_execution_client();
+    let mut state = client.orders.lock().unwrap();
+
+    for index in 0..=10_000_u64 {
+        state
+            .streamed_executions
+            .insert(format!("E-{index}"), UnixNanos::from(index));
+    }
+
+    assert_eq!(state.streamed_executions.len(), 10_000);
+    assert!(!state.streamed_executions.contains_key(&"E-0".to_string()));
+    assert!(state.streamed_executions.contains_key(&"E-1".to_string()));
+}
+
+// The first notice's precaution stays the reason when a second one's check runs before the
+// cancel goes out
+#[rstest]
+#[tokio::test]
+async fn test_order_held_for_two_precautions_keeps_the_first_reason() {
+    let mut list = SubmittedList::submit(&[("O-HELD", None)]).await;
+    list.fixture
+        .session
+        .orders
+        .lock()
+        .unwrap()
+        .list_cancel_reasons
+        .insert(LIST_ENTRY_ID, Ustr::from(NO_MARKET_DATA));
+
+    list.held_for_precaution(LIST_ENTRY_ID, 383, SIZE_LIMIT)
+        .await;
+    list.cancels(&[LIST_ENTRY_ID]).await;
+    list.discarded(LIST_ENTRY_ID).await;
+
+    let rejected = list.fixture.events.next_rejected();
+    assert_eq!(rejected.reason.as_str(), NO_MARKET_DATA);
     list.fixture.events.assert_no_event();
 }

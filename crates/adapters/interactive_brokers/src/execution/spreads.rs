@@ -346,20 +346,14 @@ impl InteractiveBrokersExecutionClient {
         spread_instrument_id: &InstrumentId,
         instrument_id: &InstrumentId,
     ) -> InstrumentId {
-        let contract_id = |id: &InstrumentId| {
-            self.instrument_provider
-                .instrument_id_to_ib_contract(id)
-                .map(|contract| contract.contract_id)
-                .filter(|contract_id| *contract_id != 0)
-        };
-        let reported = contract_id(instrument_id);
+        let reported = self.contract_id(instrument_id);
 
         parse_spread_instrument_id_to_legs(spread_instrument_id)
             .ok()
             .and_then(|legs| {
                 legs.into_iter()
                     .map(|(leg_id, _)| leg_id)
-                    .find(|leg_id| reported.is_some() && contract_id(leg_id) == reported)
+                    .find(|leg_id| reported.is_some() && self.contract_id(leg_id) == reported)
             })
             .unwrap_or(*instrument_id)
     }

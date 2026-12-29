@@ -957,17 +957,45 @@ impl IbReportClient {
         Ok(self.context.identify_fills(evidence))
     }
 
+    /// Returns [`Self::generate_fill_evidence`] of executions read already. A second read for
+    /// missing commission reports covers the current day.
+    pub(super) async fn generate_fill_evidence_of(
+        &self,
+        rows: Vec<Executions>,
+        cmd: GenerateFillReports,
+    ) -> FillEvidence {
+        let deadline = tokio::time::Instant::now() + self.request_timeout;
+        let filter = self.execution_filter(None);
+        let evidence = self.fill_evidence_of(rows, &cmd, deadline, &filter).await;
+        self.context.identify_fills(evidence)
+    }
+
     /// Returns the execution IDs IB lists since `start`, or of the current day when `start` is
     /// `None`.
     pub(super) async fn read_execution_ids(
         &self,
         start: Option<UnixNanos>,
     ) -> anyhow::Result<AHashSet<String>> {
+        let mut rows = self.read_execution_rows(start).await;
+
+        if self.execution_filter(start).last_n_days > 0 {
+            rows = rows.context(
+                "TWS did not list the executions of earlier days, which a lookback needs; a start \
+                 without a lookback reads the current day only",
+            );
+        }
+        Ok(execution_ids(&rows?))
+    }
+
+    /// Returns the executions and commission reports IB lists since `start`, or of the current day
+    /// when `start` is `None`.
+    pub(super) async fn read_execution_rows(
+        &self,
+        start: Option<UnixNanos>,
+    ) -> anyhow::Result<Vec<Executions>> {
         let filter = self.execution_filter(start);
-        let rows = self
-            .retry_snapshot("executions", || self.read_executions(&filter))
-            .await?;
-        Ok(execution_ids(&rows))
+        self.retry_snapshot("executions", || self.read_executions(&filter))
+            .await
     }
 
     fn execution_filter(&self, start: Option<UnixNanos>) -> ExecutionFilter {
@@ -997,12 +1025,22 @@ impl IbReportClient {
         &self,
         cmd: GenerateFillReports,
     ) -> anyhow::Result<FillEvidence<Unidentified<FillReport>>> {
-        let client = self.client.as_ref();
         let filter = self.execution_filter(cmd.start);
+        let deadline = tokio::time::Instant::now() + self.request_timeout;
+        let rows = self.read_execution_rows(cmd.start).await?;
+        Ok(self.fill_evidence_of(rows, &cmd, deadline, &filter).await)
+    }
+
+    async fn fill_evidence_of(
+        &self,
+        mut rows: Vec<Executions>,
+        cmd: &GenerateFillReports,
+        deadline: tokio::time::Instant,
+        reread: &ExecutionFilter,
+    ) -> FillEvidence<Unidentified<FillReport>> {
+        let client = self.client.as_ref();
         let timeout_dur = self.request_timeout;
-        let deadline = tokio::time::Instant::now() + timeout_dur;
-        let read = || self.read_executions(&filter);
-        let mut rows = self.retry_snapshot("executions", read).await?;
+        let read = || self.read_executions(reread);
         self.context
             .instrument_provider
             .load_reported_contracts(
@@ -1018,12 +1056,12 @@ impl IbReportClient {
             self.context
                 .resolve_historical_execution_instrument_id(data)
                 .is_ok_and(|id| {
-                    matches!(IbReportContext::command_excludes(&cmd, data, id), Ok(false))
+                    matches!(IbReportContext::command_excludes(cmd, data, id), Ok(false))
                 })
         })
         .await;
         let ts_init = get_atomic_clock_realtime().get_time_ns();
-        let mut collector = FillReportCollector::new(&self.context, &cmd, ts_init);
+        let mut collector = FillReportCollector::new(&self.context, cmd, ts_init);
         let listed = execution_ids(&rows);
 
         for exec_result in rows {
@@ -1032,8 +1070,7 @@ impl IbReportClient {
 
         let mut evidence = collector.finish();
         evidence.execution_ids = listed;
-
-        Ok(evidence)
+        evidence
     }
 
     /// Inserts `report`, replacing an earlier report for the same account, instrument, and
@@ -1292,7 +1329,25 @@ impl IbReportClient {
     }
 }
 
-fn execution_ids(rows: &[Executions]) -> AHashSet<String> {
+/// Brings `rows` up to date with `latest`, whose executions and commission reports replace those
+/// of the same execution.
+pub(super) fn merge_executions(rows: &mut Vec<Executions>, latest: Vec<Executions>) {
+    let executions = execution_ids(&latest);
+    let commissions: AHashSet<_> = latest
+        .iter()
+        .filter_map(|row| match row {
+            Executions::CommissionAndFeesReport(report) => Some(report.execution_id.clone()),
+            _ => None,
+        })
+        .collect();
+    rows.retain(|row| match row {
+        Executions::ExecutionData(data) => !executions.contains(&data.execution.execution_id),
+        Executions::CommissionAndFeesReport(report) => !commissions.contains(&report.execution_id),
+    });
+    rows.extend(latest);
+}
+
+pub(super) fn execution_ids(rows: &[Executions]) -> AHashSet<String> {
     rows.iter()
         .filter_map(|row| match row {
             Executions::ExecutionData(data) => Some(data.execution.execution_id.clone()),

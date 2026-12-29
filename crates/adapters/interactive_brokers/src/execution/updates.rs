@@ -412,7 +412,7 @@ impl ExecutionSession {
             INACTIVE_NOTICE_CHECK_INTERVAL,
         );
         let mut executions_without_currency = AHashSet::new();
-        let mut sync_requests = self.orders.update_sync.requests.try_lock().ok();
+        let mut sync_requests = self.orders.update_sync.register();
 
         loop {
             tokio::select! {
@@ -423,7 +423,7 @@ impl ExecutionSession {
                         return outcome;
                     }
                 }
-                Some(handled) = async { sync_requests.as_mut()?.recv().await } => {
+                Some(handled) = sync_requests.recv() => {
                     // Every update received before the request is on the subscription by now.
                     // Without the task budget, a queued update never reads as not yet there
                     while let Some(item) = tokio::task::unconstrained(subscription.next()).now_or_never() {
