@@ -138,7 +138,6 @@ alloy-primitives = { version = "1.8.1", default-features = false, features = [
 ] }
 anyhow = "1.0.105"
 arc-swap = "1.9.5"
-arraydeque = "0.5.1"
 arrow = { version = "60.2.0", default-features = false, features = [
   "ipc",
   "ffi",
