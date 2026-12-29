@@ -29,7 +29,7 @@ mod reports;
 
 use std::{
     cell::{Cell, RefCell, RefMut},
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     fmt::{Debug, Display},
     rc::Rc,
     time::SystemTime,
@@ -81,7 +81,7 @@ use nautilus_model::{
     },
     identifiers::{
         AccountId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, PositionId, StrategyId,
-        TradeId, Venue, VenueOrderId,
+        TradeId, TraderId, Venue, VenueOrderId,
     },
     instruments::{Instrument, InstrumentAny},
     orderbook::own::{OwnBookOrder, OwnOrderBook, should_handle_own_book_order},
@@ -481,20 +481,7 @@ impl ExecutionEngine {
         strategy_id: StrategyId,
         ts_init: UnixNanos,
     ) {
-        let venue = instrument_id.venue;
-        // Prefer the cached origin over venue routing so tracking lands on the
-        // client whose stream materialized the order.
-        let client_id = self
-            .cache
-            .borrow()
-            .client_id(&client_order_id)
-            .copied()
-            .or_else(|| self.routing_map.get(&venue).copied())
-            .or(self.default_client_id);
-
-        if let Some(client_id) = client_id
-            && let Some(client) = self.clients.get(&client_id)
-        {
+        if let Some(client) = self.resolve_client_for_order(client_order_id, instrument_id.venue) {
             client.register_external_order(
                 client_order_id,
                 venue_order_id,
@@ -503,6 +490,21 @@ impl ExecutionEngine {
                 ts_init,
             );
         }
+    }
+
+    // Prefer cached origin over venue routing so tracking lands on the originating client
+    fn resolve_client_for_order(
+        &self,
+        client_order_id: ClientOrderId,
+        venue: Venue,
+    ) -> Option<&ExecutionClientAdapter> {
+        self.cache
+            .borrow()
+            .client_id(&client_order_id)
+            .copied()
+            .or_else(|| self.routing_map.get(&venue).copied())
+            .or(self.default_client_id)
+            .and_then(|client_id| self.clients.get(&client_id))
     }
 
     #[must_use]
@@ -808,18 +810,7 @@ impl ExecutionEngine {
 
     /// Stops the position snapshot timer if running.
     pub fn stop_snapshot_timer(&mut self) {
-        let timer_registered = self
-            .clock
-            .borrow()
-            .timer_names()
-            .contains(&TIMER_SNAPSHOT_POSITIONS);
-
-        if timer_registered {
-            log::info!("Canceling position snapshots timer");
-            self.clock
-                .borrow_mut()
-                .cancel_timer(TIMER_SNAPSHOT_POSITIONS);
-        }
+        self.cancel_timer_if_registered(TIMER_SNAPSHOT_POSITIONS, "position snapshots");
     }
 
     /// Starts the purge timers if configured.
@@ -909,23 +900,20 @@ impl ExecutionEngine {
 
     /// Stops the purge timers if running.
     pub fn stop_purge_timers(&mut self) {
-        let timer_names: Vec<String> = self
-            .clock
-            .borrow()
-            .timer_names()
-            .into_iter()
-            .map(String::from)
-            .collect();
-
         for (name, description) in [
-            (TIMER_PURGE_CLOSED_ORDERS, "closed orders"),
-            (TIMER_PURGE_CLOSED_POSITIONS, "closed positions"),
-            (TIMER_PURGE_ACCOUNT_EVENTS, "account events"),
+            (TIMER_PURGE_CLOSED_ORDERS, "purge closed orders"),
+            (TIMER_PURGE_CLOSED_POSITIONS, "purge closed positions"),
+            (TIMER_PURGE_ACCOUNT_EVENTS, "purge account events"),
         ] {
-            if timer_names.iter().any(|n| n == name) {
-                log::info!("Canceling purge {description} timer");
-                self.clock.borrow_mut().cancel_timer(name);
-            }
+            self.cancel_timer_if_registered(name, description);
+        }
+    }
+
+    fn cancel_timer_if_registered(&self, name: &str, description: &str) {
+        let timer_registered = self.clock.borrow().timer_names().contains(&name);
+        if timer_registered {
+            log::info!("Canceling {description} timer");
+            self.clock.borrow_mut().cancel_timer(name);
         }
     }
 
@@ -1399,15 +1387,7 @@ impl ExecutionEngine {
     }
 
     fn client_allows_reconciliation_overfill(&self, order: &OrderAny, report: &FillReport) -> bool {
-        let client_id = self
-            .cache
-            .borrow()
-            .client_id(&order.client_order_id())
-            .copied()
-            .or_else(|| self.routing_map.get(&order.instrument_id().venue).copied())
-            .or(self.default_client_id);
-        client_id
-            .and_then(|client_id| self.clients.get(&client_id))
+        self.resolve_client_for_order(order.client_order_id(), order.instrument_id().venue)
             .is_some_and(|client| client.allows_reconciliation_overfill(order, report))
     }
 
@@ -1447,23 +1427,26 @@ impl ExecutionEngine {
             .instrument(&report.instrument_id)
             .map(InstrumentAny::size_precision);
 
-        if report.venue_position_id.is_some() {
-            self.reconcile_position_report_hedging(report, &cache);
+        if let Some(venue_position_id) = report.venue_position_id {
+            self.reconcile_position_report_hedging(report, venue_position_id, &cache);
         } else {
             self.reconcile_position_report_netting(report, &cache, size_precision);
         }
     }
 
-    fn reconcile_position_report_hedging(&self, report: &PositionStatusReport, cache: &Cache) {
-        let venue_position_id = report.venue_position_id.as_ref().unwrap();
-
+    fn reconcile_position_report_hedging(
+        &self,
+        report: &PositionStatusReport,
+        venue_position_id: PositionId,
+        cache: &Cache,
+    ) {
         log::debug!(
             "Reconciling HEDGE position for {}, venue_position_id={}",
             report.instrument_id,
             venue_position_id
         );
 
-        let Some(position) = cache.position(venue_position_id) else {
+        let Some(position) = cache.position(&venue_position_id) else {
             if report.signed_decimal_qty == Decimal::ZERO {
                 return;
             }
@@ -1857,7 +1840,7 @@ impl ExecutionEngine {
                     };
                 }
 
-                if self.is_dispatched(client_order_id) {
+                if cache.is_order_dispatched(&client_order_id) {
                     return SubmissionValidationResult::Dispatched { client_order_id };
                 }
 
@@ -1866,8 +1849,9 @@ impl ExecutionEngine {
             TradingCommand::SubmitOrderList(cmd) => {
                 let cache = self.cache.borrow();
                 let client_order_ids = &cmd.order_list.client_order_ids;
+
                 let has_ineligible_order = client_order_ids.iter().any(|client_order_id| {
-                    self.is_dispatched(*client_order_id)
+                    cache.is_order_dispatched(client_order_id)
                         || cache
                             .order(client_order_id)
                             .is_some_and(|order| !Self::has_submittable_status(&order))
@@ -2065,27 +2049,18 @@ impl ExecutionEngine {
             self.create_order_state_snapshot(&order);
         }
 
-        let order_venue = order.instrument_id().venue;
-        let client_venue = client.venue();
-        if !client.handles_order_venue(order_venue) {
-            let client_id = client.client_id();
-            let reason = OrderDeniedReason::ClientVenueMismatch {
-                client_id,
-                order_venue,
-                client_venue,
-            }
-            .to_string();
+        if let Some(reason) = Self::check_client_order_venue(client, order.instrument_id().venue)
+            .or_else(|| {
+                self.check_position_id_against_oms(
+                    cmd.instrument_id,
+                    cmd.strategy_id,
+                    cmd.position_id,
+                    client,
+                )
+            })
+        {
+            let reason = reason.to_string();
             self.deny_order(&order, &reason);
-            return;
-        }
-
-        if let Some(reason) = self.check_position_id_against_oms(
-            cmd.instrument_id,
-            cmd.strategy_id,
-            cmd.position_id,
-            client,
-        ) {
-            self.deny_order(&order, &reason.to_string());
             return;
         }
 
@@ -2095,14 +2070,12 @@ impl ExecutionEngine {
             self.create_order_state_snapshot(&order);
         }
 
-        {
-            let cache = self.cache.borrow();
-            if cache.instrument(&instrument_id).is_none() {
-                log::error!(
-                    "Cannot handle submit order: no instrument found for {instrument_id}, {cmd}",
-                );
-                return;
-            }
+        let has_instrument = self.cache.borrow().instrument(&instrument_id).is_some();
+        if !has_instrument {
+            log::error!(
+                "Cannot handle submit order: no instrument found for {instrument_id}, {cmd}",
+            );
+            return;
         }
 
         let client_id = client.client_id();
@@ -2112,15 +2085,14 @@ impl ExecutionEngine {
             .claim_order_clients(&[(client_order_id, client_id)]);
 
         if let Err(e) = claim_result {
-            self.deny_order(
-                &order,
-                &OrderDeniedReason::ValidationFailed {
-                    detail: format!(
-                        "Failed to claim execution client {client_id} for {client_order_id}: {e}"
-                    ),
-                }
-                .to_string(),
-            );
+            let reason = OrderDeniedReason::ValidationFailed {
+                detail: format!(
+                    "Failed to claim execution client {client_id} for {client_order_id}: {e}"
+                ),
+            }
+            .to_string();
+
+            self.deny_order(&order, &reason);
             return;
         }
 
@@ -2131,13 +2103,12 @@ impl ExecutionEngine {
         log_info!("Submit {order}", color = LogColor::Blue);
 
         if let Err(e) = client.submit_order(cmd) {
-            self.deny_order(
-                &order,
-                &OrderDeniedReason::SubmitFailed {
-                    detail: e.to_string(),
-                }
-                .to_string(),
-            );
+            let reason = OrderDeniedReason::SubmitFailed {
+                detail: e.to_string(),
+            }
+            .to_string();
+
+            self.deny_order(&order, &reason);
             return;
         }
 
@@ -2147,115 +2118,24 @@ impl ExecutionEngine {
     }
 
     fn handle_submit_order_list(&self, client: &dyn ExecutionClient, cmd: SubmitOrderList) {
-        let mut orders = Vec::with_capacity(cmd.order_list.client_order_ids.len());
-        let mut added_client_order_ids = AHashSet::new();
+        let (orders, added_client_order_ids) = self.load_order_list_orders(&cmd);
+        self.snapshot_order_list_orders(&orders, &added_client_order_ids, true);
 
-        for client_order_id in &cmd.order_list.client_order_ids {
-            let cached_order = { self.cache.borrow().order_owned(client_order_id) };
-
-            if let Some(order) = cached_order {
-                orders.push(order);
-                continue;
-            }
-
-            let Some(order_init) = cmd
-                .order_inits
-                .iter()
-                .find(|init| init.client_order_id == *client_order_id)
-            else {
-                log::error!(
-                    "Cannot handle submit order list: order not found in cache and no initialization event for {client_order_id}, {cmd}"
-                );
-                continue;
-            };
-
-            let Some(order) = self.add_order_from_init(order_init, cmd.position_id, &cmd) else {
-                continue;
-            };
-
-            added_client_order_ids.insert(order.client_order_id());
-            orders.push(order);
-        }
-
-        if self.config.snapshot_orders {
-            for order in &orders {
-                if added_client_order_ids.contains(&order.client_order_id()) {
-                    self.create_order_state_snapshot(order);
-                }
-            }
-        }
-
-        if orders.len() != cmd.order_list.client_order_ids.len() {
-            let reason = OrderDeniedReason::OrderListIncomplete {
-                order_list_id: cmd.order_list.id,
-            }
-            .to_string();
-
-            self.deny_orders(&orders, &reason);
-            return;
-        }
-
-        let order_list_venue = cmd.instrument_id.venue;
-        let client_venue = client.venue();
-        if !client.handles_order_venue(order_list_venue) {
-            let client_id = client.client_id();
-            let reason = OrderDeniedReason::ClientVenueMismatch {
-                client_id,
-                order_venue: order_list_venue,
-                client_venue,
-            }
-            .to_string();
-
-            self.deny_orders(&orders, &reason);
-            return;
-        }
-
-        let is_uniform_instrument = orders
-            .iter()
-            .all(|o| o.instrument_id() == cmd.instrument_id);
-
-        if let Some(position_id) = cmd.position_id
-            && !is_uniform_instrument
-        {
-            let reason = OrderDeniedReason::InvalidPositionId {
-                position_id,
-                detail: "not valid for a mixed-instrument order list; a position belongs to a single instrument"
-                    .to_string(),
-            }
-            .to_string();
-
-            self.deny_orders(&orders, &reason);
-            return;
-        }
-
-        if let Some(reason) = self.check_position_id_against_oms(
-            cmd.instrument_id,
-            cmd.strategy_id,
-            cmd.position_id,
-            client,
-        ) {
+        if let Some(reason) = self.validate_order_list_submission(client, &cmd, &orders) {
             let reason = reason.to_string();
             self.deny_orders(&orders, &reason);
             return;
         }
 
-        if self.config.snapshot_orders {
-            for order in &orders {
-                if !added_client_order_ids.contains(&order.client_order_id()) {
-                    self.create_order_state_snapshot(order);
-                }
-            }
-        }
+        self.snapshot_order_list_orders(&orders, &added_client_order_ids, false);
 
-        {
-            let cache = self.cache.borrow();
-            if cache.instrument(&cmd.instrument_id).is_none() {
-                log::error!(
-                    "Cannot handle submit order list: no instrument found for {}, {cmd}",
-                    cmd.instrument_id,
-                );
-                return;
-            }
+        let has_instrument = self.cache.borrow().instrument(&cmd.instrument_id).is_some();
+        if !has_instrument {
+            log::error!(
+                "Cannot handle submit order list: no instrument found for {}, {cmd}",
+                cmd.instrument_id,
+            );
+            return;
         }
 
         let client_id = client.client_id();
@@ -2263,6 +2143,7 @@ impl ExecutionEngine {
             .iter()
             .map(|order| (order.client_order_id(), client_id))
             .collect::<Vec<_>>();
+
         let claim_result = self.cache.borrow_mut().claim_order_clients(&claims);
         if let Err(e) = claim_result {
             let reason = OrderDeniedReason::ValidationFailed {
@@ -2303,6 +2184,115 @@ impl ExecutionEngine {
         self.cache
             .borrow_mut()
             .mark_orders_dispatched(orders.iter().map(Order::client_order_id));
+    }
+
+    fn check_client_order_venue(
+        client: &dyn ExecutionClient,
+        order_venue: Venue,
+    ) -> Option<OrderDeniedReason> {
+        if client.handles_order_venue(order_venue) {
+            return None;
+        }
+
+        let client_id = client.client_id();
+        let client_venue = client.venue();
+        Some(OrderDeniedReason::ClientVenueMismatch {
+            client_id,
+            order_venue,
+            client_venue,
+        })
+    }
+
+    fn load_order_list_orders(
+        &self,
+        cmd: &SubmitOrderList,
+    ) -> (Vec<OrderAny>, AHashSet<ClientOrderId>) {
+        let mut orders = Vec::with_capacity(cmd.order_list.client_order_ids.len());
+        let mut added_client_order_ids = AHashSet::new();
+
+        for client_order_id in &cmd.order_list.client_order_ids {
+            let cached_order = { self.cache.borrow().order_owned(client_order_id) };
+
+            if let Some(order) = cached_order {
+                orders.push(order);
+                continue;
+            }
+
+            let Some(order_init) = cmd
+                .order_inits
+                .iter()
+                .find(|init| init.client_order_id == *client_order_id)
+            else {
+                log::error!(
+                    "Cannot handle submit order list: order not found in cache and no initialization event for {client_order_id}, {cmd}"
+                );
+                continue;
+            };
+
+            let Some(order) = self.add_order_from_init(order_init, cmd.position_id, cmd) else {
+                continue;
+            };
+
+            added_client_order_ids.insert(order.client_order_id());
+            orders.push(order);
+        }
+
+        (orders, added_client_order_ids)
+    }
+
+    fn validate_order_list_submission(
+        &self,
+        client: &dyn ExecutionClient,
+        cmd: &SubmitOrderList,
+        orders: &[OrderAny],
+    ) -> Option<OrderDeniedReason> {
+        if orders.len() != cmd.order_list.client_order_ids.len() {
+            return Some(OrderDeniedReason::OrderListIncomplete {
+                order_list_id: cmd.order_list.id,
+            });
+        }
+
+        if let Some(reason) = Self::check_client_order_venue(client, cmd.instrument_id.venue) {
+            return Some(reason);
+        }
+
+        let is_uniform_instrument = orders
+            .iter()
+            .all(|o| o.instrument_id() == cmd.instrument_id);
+
+        if let Some(position_id) = cmd.position_id
+            && !is_uniform_instrument
+        {
+            return Some(OrderDeniedReason::InvalidPositionId {
+                position_id,
+                detail: "not valid for a mixed-instrument order list; a position belongs to a single instrument"
+                    .to_string(),
+            });
+        }
+
+        self.check_position_id_against_oms(
+            cmd.instrument_id,
+            cmd.strategy_id,
+            cmd.position_id,
+            client,
+        )
+    }
+
+    fn snapshot_order_list_orders(
+        &self,
+        orders: &[OrderAny],
+        added_client_order_ids: &AHashSet<ClientOrderId>,
+        newly_added: bool,
+    ) {
+        if !self.config.snapshot_orders {
+            return;
+        }
+
+        for order in orders {
+            if added_client_order_ids.contains(&order.client_order_id()) == newly_added {
+                self.create_order_state_snapshot(order);
+            }
+        }
     }
 
     fn add_order_from_init(
@@ -2429,46 +2419,10 @@ impl ExecutionEngine {
         client_id: ClientId,
         account_id: AccountId,
     ) -> Vec<(ExecAlgorithmId, CancelOrder)> {
-        let mut claims = Vec::new();
-        let mut algorithm_orders = Vec::new();
+        let targets = self.collect_cancel_all_targets(command, client_id, account_id);
 
-        {
-            let cache = self.cache.borrow();
-            for order in cache.orders_active_local_refs(
-                None,
-                Some(&command.instrument_id),
-                None,
-                None,
-                command.order_side,
-            ) {
-                if order.account_id().is_some_and(|id| id != account_id) {
-                    continue;
-                }
-
-                let client_order_id = order.client_order_id();
-                let needs_claim = match cache.client_id(&client_order_id) {
-                    Some(id) if *id == client_id => false,
-                    None if command.client_id.is_none() => true,
-                    _ => continue,
-                };
-
-                if !order.is_emulated() && order.emulation_trigger().is_none() {
-                    let Some(exec_algorithm_id) = order.exec_algorithm_id() else {
-                        continue;
-                    };
-
-                    let candidate = (exec_algorithm_id, order.cloned(), needs_claim);
-                    algorithm_orders.push(candidate);
-                }
-
-                if needs_claim {
-                    claims.push((client_order_id, client_id));
-                }
-            }
-        }
-
-        let claims_succeeded = claims.is_empty()
-            || match self.cache.borrow_mut().claim_order_clients(&claims) {
+        let claims_succeeded = targets.claims.is_empty()
+            || match self.cache.borrow_mut().claim_order_clients(&targets.claims) {
                 Ok(()) => true,
                 Err(e) => {
                     log::error!(
@@ -2480,7 +2434,7 @@ impl ExecutionEngine {
         let correlation_id = command.correlation_id.or(Some(command.command_id));
         let mut algorithm_commands = Vec::new();
 
-        for (exec_algorithm_id, order, needs_claim) in algorithm_orders {
+        for (exec_algorithm_id, order, needs_claim) in targets.algorithm_orders {
             if needs_claim && !claims_succeeded {
                 continue;
             }
@@ -2505,9 +2459,57 @@ impl ExecutionEngine {
         algorithm_commands.sort_by_key(|(exec_algorithm_id, command)| {
             (*exec_algorithm_id, command.client_order_id)
         });
+
         algorithm_commands.dedup_by_key(|(_, command)| command.client_order_id);
 
         algorithm_commands
+    }
+
+    fn collect_cancel_all_targets(
+        &self,
+        command: &CancelAllOrders,
+        client_id: ClientId,
+        account_id: AccountId,
+    ) -> CancelAllTargets {
+        let mut claims = Vec::new();
+        let mut algorithm_orders = Vec::new();
+        let cache = self.cache.borrow();
+        for order in cache.orders_active_local_refs(
+            None,
+            Some(&command.instrument_id),
+            None,
+            None,
+            command.order_side,
+        ) {
+            if order.account_id().is_some_and(|id| id != account_id) {
+                continue;
+            }
+
+            let client_order_id = order.client_order_id();
+            let needs_claim = match cache.client_id(&client_order_id) {
+                Some(id) if *id == client_id => false,
+                None if command.client_id.is_none() => true,
+                _ => continue,
+            };
+
+            if !order.is_emulated() && order.emulation_trigger().is_none() {
+                let Some(exec_algorithm_id) = order.exec_algorithm_id() else {
+                    continue;
+                };
+
+                let candidate = (exec_algorithm_id, order.cloned(), needs_claim);
+                algorithm_orders.push(candidate);
+            }
+
+            if needs_claim {
+                claims.push((client_order_id, client_id));
+            }
+        }
+
+        CancelAllTargets {
+            claims,
+            algorithm_orders,
+        }
     }
 
     fn create_cancel_all_child(command: &CancelAllOrders, client_id: ClientId) -> CancelAllOrders {
@@ -2576,8 +2578,9 @@ impl ExecutionEngine {
             log::debug!("Creating order state snapshot for {order}");
         }
 
-        if self.cache.borrow().has_backing()
-            && let Err(e) = self.cache.borrow().snapshot_order_state(order)
+        let cache = self.cache.borrow();
+        if cache.has_backing()
+            && let Err(e) = cache.snapshot_order_state(order)
         {
             log::warn!("Failed to snapshot order state: {e}");
         }
@@ -2739,61 +2742,19 @@ impl ExecutionEngine {
             return true;
         }
 
-        let event_client_order_id = event.client_order_id();
-        let client_order_id = if self.cache.borrow().order_exists(&event_client_order_id) {
-            event_client_order_id
-        } else {
-            let leg_fill = match event {
-                OrderEventAny::Filled(fill) if self.is_leg_fill(fill) => Some(fill),
-                _ => None,
-            };
+        let client_order_id = match self.resolve_event_client_order_id(event) {
+            EventOrderResolution::Matched(client_order_id) => client_order_id,
+            EventOrderResolution::OrderlessLegFill => {
+                let OrderEventAny::Filled(fill) = event else {
+                    return false;
+                };
 
-            let cache = self.cache.borrow();
-
-            if leg_fill.is_none() {
-                log::warn!(
-                    "Order with {event_client_order_id} not found in the cache to apply {event}"
-                );
+                return self.handle_leg_fill_without_order(fill.clone());
             }
-
-            let Some(venue_order_id) = event.venue_order_id() else {
-                log::error!(
-                    "Cannot apply event to any order: {event_client_order_id} not found in the cache with no VenueOrderId"
-                );
-                return false;
-            };
-
-            let mapped_id = cache.client_order_id(&venue_order_id).copied();
-            if let Some(client_order_id) = mapped_id
-                && cache.order_exists(&client_order_id)
-            {
-                log::info!("Order with {client_order_id} was found in the cache");
-                client_order_id
-            } else {
-                if let Some(fill) = leg_fill {
-                    log::info!(
-                        "Processing leg fill without corresponding order: {} for instrument {}",
-                        fill.client_order_id,
-                        fill.instrument_id
-                    );
-                    drop(cache);
-                    return self.handle_leg_fill_without_order(fill.clone());
-                }
-
-                match mapped_id {
-                    Some(client_order_id) => log::error!(
-                        "Cannot apply event to any order: {client_order_id} and {venue_order_id} not found in cache",
-                    ),
-                    None => log::error!(
-                        "Cannot apply event to any order: {event_client_order_id} and {venue_order_id} not found in the cache",
-                    ),
-                }
-
-                return false;
-            }
+            EventOrderResolution::NotFound => return false,
         };
 
-        let event = if event_client_order_id == client_order_id {
+        let event = if event.client_order_id() == client_order_id {
             event.clone()
         } else {
             event.clone().with_client_order_id(client_order_id)
@@ -2810,6 +2771,61 @@ impl ExecutionEngine {
                 true
             }
         }
+    }
+
+    fn resolve_event_client_order_id(&self, event: &OrderEventAny) -> EventOrderResolution {
+        let event_client_order_id = event.client_order_id();
+        if self.cache.borrow().order_exists(&event_client_order_id) {
+            return EventOrderResolution::Matched(event_client_order_id);
+        }
+
+        let leg_fill = match event {
+            OrderEventAny::Filled(fill) if self.is_leg_fill(fill) => Some(fill),
+            _ => None,
+        };
+
+        let cache = self.cache.borrow();
+
+        if leg_fill.is_none() {
+            log::warn!(
+                "Order with {event_client_order_id} not found in the cache to apply {event}"
+            );
+        }
+
+        let Some(venue_order_id) = event.venue_order_id() else {
+            log::error!(
+                "Cannot apply event to any order: {event_client_order_id} not found in the cache with no VenueOrderId"
+            );
+            return EventOrderResolution::NotFound;
+        };
+
+        let mapped_id = cache.client_order_id(&venue_order_id).copied();
+        if let Some(client_order_id) = mapped_id
+            && cache.order_exists(&client_order_id)
+        {
+            log::info!("Order with {client_order_id} was found in the cache");
+            return EventOrderResolution::Matched(client_order_id);
+        }
+
+        if let Some(fill) = leg_fill {
+            log::info!(
+                "Processing leg fill without corresponding order: {} for instrument {}",
+                fill.client_order_id,
+                fill.instrument_id
+            );
+            return EventOrderResolution::OrderlessLegFill;
+        }
+
+        match mapped_id {
+            Some(client_order_id) => log::error!(
+                "Cannot apply event to any order: {client_order_id} and {venue_order_id} not found in cache",
+            ),
+            None => log::error!(
+                "Cannot apply event to any order: {event_client_order_id} and {venue_order_id} not found in the cache",
+            ),
+        }
+
+        EventOrderResolution::NotFound
     }
 
     fn apply_order_fill(
@@ -2989,40 +3005,12 @@ impl ExecutionEngine {
             return;
         }
 
-        let covering_fill_id = if let PositionApplication::Correction(id) = application {
-            Some(id)
-        } else if let PositionApplication::SnapshotCovered { replacement } = application {
-            let cache = self.cache.borrow();
-            fill.position_id
-                .as_ref()
-                .and_then(|id| cache.position_ref(id))
-                .filter(|position| {
-                    position.is_open()
-                        && position.account_id == fill.account_id
-                        && position.instrument_id == fill.instrument_id
-                })
-                .and_then(|position| {
-                    let opening = position.events.first()?;
-
-                    if let Some(replacement) = replacement {
-                        // The replacement timestamp immediately precedes the first fill it covers
-                        return (opening.venue_order_id == replacement
-                            && opening.ts_event < fill.ts_event)
-                            .then_some(opening.event_id);
-                    }
-
-                    if fill.ts_event < position.ts_opened
-                        && (is_lifecycle_replacement_fill(opening)
-                            || !is_synthetic_position_fill(&cache, opening))
-                    {
-                        return None;
-                    }
-
-                    snapshot_covering_fill(&cache, &position, fill.trade_id, fill.ts_event)
-                        .map(|snapshot| snapshot.event_id)
-                })
-        } else {
-            None
+        let covering_fill_id = match application {
+            PositionApplication::Correction(id) => Some(id),
+            PositionApplication::SnapshotCovered { replacement } => {
+                self.snapshot_covering_fill_id(fill, replacement)
+            }
+            PositionApplication::Apply | PositionApplication::Project => None,
         };
 
         let covering_fill_id = covering_fill_id.as_ref().map_or("", UUID4::as_str);
@@ -3030,6 +3018,40 @@ impl ExecutionEngine {
             Ustr::from(SNAPSHOT_COVERING_FILL_ID),
             Ustr::from(covering_fill_id),
         );
+    }
+
+    fn snapshot_covering_fill_id(
+        &self,
+        fill: &OrderFilled,
+        replacement: Option<VenueOrderId>,
+    ) -> Option<UUID4> {
+        let cache = self.cache.borrow();
+        let position_id = fill.position_id.as_ref()?;
+        let position = cache.position_ref(position_id)?;
+        if !position.is_open()
+            || position.account_id != fill.account_id
+            || position.instrument_id != fill.instrument_id
+        {
+            return None;
+        }
+
+        let opening = position.events.first()?;
+
+        if let Some(replacement) = replacement {
+            // The replacement timestamp immediately precedes the first fill it covers
+            return (opening.venue_order_id == replacement && opening.ts_event < fill.ts_event)
+                .then_some(opening.event_id);
+        }
+
+        if fill.ts_event < position.ts_opened
+            && (is_lifecycle_replacement_fill(opening)
+                || !is_synthetic_position_fill(&cache, opening))
+        {
+            return None;
+        }
+
+        snapshot_covering_fill(&cache, &position, fill.trade_id, fill.ts_event)
+            .map(|snapshot| snapshot.event_id)
     }
 
     fn apply_order_fill_void_positions(
@@ -3894,28 +3916,21 @@ impl ExecutionEngine {
 
         let (position, position_events) = if instrument.is_spread() {
             (None, Vec::new())
-        } else if restatement {
-            let position_events = self.restate_open_position_price(&fill);
-            let position_id = fill.position_id;
-            (
-                position_id.and_then(|position_id| {
-                    self.cache
-                        .borrow()
-                        .position(&position_id)
-                        .map(|position| position.clone_without_events())
-                }),
-                position_events,
-            )
         } else {
-            let position_events = self.handle_position_update(&instrument, fill.clone(), oms_type);
-            let position_id = fill.position_id.unwrap();
-            (
+            let position_events = if restatement {
+                self.restate_open_position_price(&fill)
+            } else {
+                self.handle_position_update(&instrument, fill.clone(), oms_type)
+            };
+
+            let position = fill.position_id.and_then(|position_id| {
                 self.cache
                     .borrow()
                     .position(&position_id)
-                    .map(|position| position.clone_without_events()),
-                position_events,
-            )
+                    .map(|position| position.clone_without_events())
+            });
+
+            (position, position_events)
         };
 
         if !position_events.is_empty() {
@@ -4043,192 +4058,13 @@ impl ExecutionEngine {
                 .map(|position| position.cloned())
                 .collect()
         };
-        let mut fragments = Vec::new();
 
-        for position in &positions {
-            for replay_event in &position.replay_events {
-                let PositionReplayEvent::Filled(fill) = replay_event else {
-                    continue;
-                };
-
-                if fill.client_order_id != event.client_order_id || fill.trade_id != event.trade_id
-                {
-                    continue;
-                }
-                let split_rank = if fill.event_id == source_event_id {
-                    0
-                } else if fill.causation_id == Some(source_event_id) {
-                    1
-                } else {
-                    continue;
-                };
-                fragments.push((position.id, split_rank, fill.last_qty, fill.commission));
-            }
-        }
-        anyhow::ensure!(
-            !fragments.is_empty(),
-            "no position fragments found for fill {}",
-            event.trade_id
-        );
-        fragments.sort_by_key(|(_, split_rank, _, _)| *split_rank);
-
-        let precision = fragments
-            .iter()
-            .map(|(_, _, qty, _)| qty.precision)
-            .chain(positions.iter().flat_map(|position| {
-                position
-                    .fill_voids
-                    .iter()
-                    .filter(|record| {
-                        (record.event.client_order_id, record.event.trade_id)
-                            == (event.client_order_id, event.trade_id)
-                    })
-                    .map(|record| record.voided_qty.precision)
-            }))
-            .chain([event.voided_qty.precision])
-            .max()
-            .unwrap_or(event.voided_qty.precision);
-
-        let mut allocations = IndexMap::<PositionId, (Quantity, Option<Money>)>::new();
-        let mut remaining_qty = rescale_fill_void_qty(event.voided_qty, precision)?;
-        for (position_id, _, quantity, _) in fragments.iter().rev() {
-            if remaining_qty.is_zero() {
-                break;
-            }
-
-            let quantity = rescale_fill_void_qty(*quantity, precision)?;
-            let removed = remaining_qty.min(quantity);
-            let allocation = allocations
-                .entry(*position_id)
-                .or_insert((Quantity::zero(precision), None));
-            allocation.0 = allocation
-                .0
-                .checked_add(removed)
-                .ok_or_else(|| anyhow::anyhow!("position fill void allocation overflow"))?;
-            remaining_qty = remaining_qty
-                .checked_sub(removed)
-                .ok_or_else(|| anyhow::anyhow!("position fill void quantity underflow"))?;
-        }
-        anyhow::ensure!(
-            remaining_qty.is_zero(),
-            "position fragments do not cover voided quantity for fill {}",
-            event.trade_id
-        );
-
-        if let Some(mut remaining_commission) = event.commission_voided {
-            for (position_id, _, _, commission) in fragments.iter().rev() {
-                if remaining_commission.is_zero() {
-                    break;
-                }
-                let Some(commission) = commission else {
-                    continue;
-                };
-                anyhow::ensure!(
-                    commission.currency == remaining_commission.currency,
-                    "position commission currency differs for fill {}",
-                    event.trade_id
-                );
-                let magnitude = remaining_commission.abs().min(commission.abs());
-
-                let removed = if remaining_commission.is_negative() {
-                    -magnitude
-                } else {
-                    magnitude
-                };
-
-                let allocation = allocations
-                    .entry(*position_id)
-                    .or_insert((Quantity::zero(precision), None));
-                allocation.1 = Some(allocation.1.map_or(Ok(removed), |commission| {
-                    commission
-                        .checked_add(removed)
-                        .ok_or_else(|| anyhow::anyhow!("position fill void commission overflow"))
-                })?);
-
-                remaining_commission = remaining_commission
-                    .checked_sub(removed)
-                    .ok_or_else(|| anyhow::anyhow!("position fill void commission underflow"))?;
-            }
-            anyhow::ensure!(
-                remaining_commission.is_zero(),
-                "position fragments do not cover voided commission for fill {}",
-                event.trade_id
-            );
-        }
-
-        let mut corrected_positions = Vec::new();
-
-        for (position_id, (voided_qty, commission_voided)) in allocations {
-            if voided_qty.is_zero() {
-                anyhow::bail!(
-                    "commission-only position correction requires authoritative reconciliation for fill {}",
-                    event.trade_id
-                );
-            }
-
-            let prior = positions
-                .iter()
-                .find(|position| position.id == position_id)
-                .ok_or_else(|| anyhow::anyhow!("position {position_id} is not cached"))?;
-            let mut position = prior.clone();
-
-            let previous = position
-                .fill_voids
-                .iter()
-                .rev()
-                .find(|record| {
-                    record.event.client_order_id == event.client_order_id
-                        && record.event.trade_id == event.trade_id
-                })
-                .map(|record| (record.voided_qty, record.commission_voided));
-            if previous == Some((voided_qty, commission_voided)) {
-                continue;
-            }
-
-            let prior_qty = previous.map_or(Quantity::zero(precision), |(qty, _)| qty);
-            let prior_qty = rescale_fill_void_qty(prior_qty, precision)?;
-            let corrected_qty = voided_qty
-                .checked_sub(prior_qty)
-                .ok_or_else(|| anyhow::anyhow!("stale position fill void quantity"))?;
-
-            // `events` holds the fills since the position was last flat, because `apply_fill`
-            // clears it when reopening from flat. A NETTING flip splits one fill across the
-            // closing and reopening cycles under the same trade, so compare quantities rather
-            // than presence: the correction reaches an earlier cycle once it exceeds what the
-            // current cycle originally held. Earlier corrections have already shrunk the
-            // fragments in `events` while `voided_qty` stays cumulative, so add back what this
-            // position already voided. Read this before `apply_fill_void`, whose rebuild
-            // re-derives `events` and can move that boundary.
-            let current_cycle_qty = position
-                .events
-                .iter()
-                .filter(|fill| {
-                    fill.client_order_id == event.client_order_id && fill.trade_id == event.trade_id
-                })
-                .try_fold(prior_qty, |total, fill| {
-                    let qty = rescale_fill_void_qty(fill.last_qty, precision)?;
-                    total
-                        .checked_add(qty)
-                        .ok_or_else(|| anyhow::anyhow!("position current cycle quantity overflow"))
-                })?;
-
-            let closed_cycles_pnl =
-                position.apply_fill_void(event.clone(), voided_qty, commission_voided)?;
-            let absorbed_prior_cycles = position::requires_snapshot_settlement(
-                prior,
-                &position,
-                voided_qty,
-                current_cycle_qty,
-                self.config.carry_replay_events_on_reopen,
-            );
-            corrected_positions.push(CorrectedPosition {
-                position,
-                corrected_qty,
-                absorbed_prior_cycles,
-                closed_cycles_pnl,
-            });
-        }
-        Ok(corrected_positions)
+        position::prepare_fill_void_positions(
+            &positions,
+            event,
+            source_event_id,
+            self.config.carry_replay_events_on_reopen,
+        )
     }
 
     fn create_fill_void_position_event(
@@ -4443,41 +4279,19 @@ impl ExecutionEngine {
             || (oms_type == OmsType::Hedging
                 && prior_position_id.is_some_and(|id| id.is_virtual()));
 
-        if let Some(position_id) = prior_position_id {
-            let prior_snapshot = {
-                let cache = self.cache.borrow();
-                let position = cache
-                    .position(&position_id)
-                    .ok_or_else(|| anyhow::anyhow!("position {position_id} is not cached"))?;
-
-                let duplicate = archive_prior
-                    && if carry_replay {
-                        position.has_replay_trade_id(fill.trade_id)
-                    } else {
-                        // Do not build an index for history that the reopen will discard.
-                        position.replay_events.iter().any(|event| {
-                            matches!(event, PositionReplayEvent::Filled(prior) if prior.trade_id == fill.trade_id)
-                        })
-                    };
-
-                if duplicate {
-                    log::warn!(
-                        "Ignoring duplicate fill {} for closed position {}; no position reopened (side={:?}, qty={}, px={})",
-                        fill.trade_id,
-                        position.id,
-                        fill.order_side,
-                        fill.last_qty,
-                        fill.last_px
-                    );
-                    return Ok(Vec::new());
-                }
-
-                archive_prior.then(|| position.clone_for_snapshot())
-            };
-
-            if let Some(position) = prior_snapshot {
-                self.reopen_position(&position, oms_type)?;
-            }
+        if let Some(position_id) = prior_position_id
+            && matches!(
+                self.prepare_prior_position_for_reopen(
+                    position_id,
+                    &fill,
+                    oms_type,
+                    archive_prior,
+                    carry_replay,
+                )?,
+                ReopenPreparation::DuplicateIgnored
+            )
+        {
+            return Ok(Vec::new());
         }
 
         let is_orderless_leg = self.is_leg_fill(&fill)
@@ -4518,6 +4332,52 @@ impl ExecutionEngine {
         let event = PositionOpened::create(&position, &fill, UUID4::new(), ts_init);
 
         Ok(vec![PositionEvent::PositionOpened(event)])
+    }
+
+    fn prepare_prior_position_for_reopen(
+        &self,
+        position_id: PositionId,
+        fill: &OrderFilled,
+        oms_type: OmsType,
+        archive_prior: bool,
+        carry_replay: bool,
+    ) -> anyhow::Result<ReopenPreparation> {
+        let prior_snapshot = {
+            let cache = self.cache.borrow();
+            let position = cache
+                .position(&position_id)
+                .ok_or_else(|| anyhow::anyhow!("position {position_id} is not cached"))?;
+
+            let duplicate = archive_prior
+                && if carry_replay {
+                    position.has_replay_trade_id(fill.trade_id)
+                } else {
+                    // Do not build an index for history that the reopen will discard.
+                    position.replay_events.iter().any(|event| {
+                        matches!(event, PositionReplayEvent::Filled(prior) if prior.trade_id == fill.trade_id)
+                    })
+                };
+
+            if duplicate {
+                log::warn!(
+                    "Ignoring duplicate fill {} for closed position {}; no position reopened (side={:?}, qty={}, px={})",
+                    fill.trade_id,
+                    position.id,
+                    fill.order_side,
+                    fill.last_qty,
+                    fill.last_px
+                );
+                return Ok(ReopenPreparation::DuplicateIgnored);
+            }
+
+            archive_prior.then(|| position.clone_for_snapshot())
+        };
+
+        if let Some(position) = prior_snapshot {
+            self.reopen_position(&position, oms_type)?;
+        }
+
+        Ok(ReopenPreparation::Proceed)
     }
 
     fn reopen_position(&self, position: &Position, oms_type: OmsType) -> anyhow::Result<()> {
@@ -4590,14 +4450,14 @@ impl ExecutionEngine {
             return Vec::new();
         };
 
-        let applicable = self
-            .cache
-            .borrow()
-            .position(&position_id)
-            .is_some_and(|position| position.accepts_price_restatement(fill));
+        {
+            let cache = self.cache.borrow();
 
-        if !applicable {
-            if let Some(position) = self.cache.borrow().position(&position_id) {
+            let Some(position) = cache.position(&position_id) else {
+                return Vec::new();
+            };
+
+            if !position.accepts_price_restatement(fill) {
                 log::warn!(
                     "Price restatement for {} trade_id={} was not applied to position {}: \
                      the trade is not an opening fill of the current cycle with a matching quantity",
@@ -4605,9 +4465,8 @@ impl ExecutionEngine {
                     fill.trade_id,
                     position.id,
                 );
+                return Vec::new();
             }
-
-            return Vec::new();
         }
 
         self.update_position_from_fill(position_id, fill)
@@ -4872,9 +4731,7 @@ impl ExecutionEngine {
         let cache = self.cache.borrow();
         let positions = cache.positions(None, None, None, None, None);
 
-        // Count positions per instrument_id using a HashMap
-        let mut counts: HashMap<StrategyId, usize> = HashMap::new();
-
+        let mut counts: AHashMap<StrategyId, usize> = AHashMap::new();
         for position in positions {
             *counts.entry(position.strategy_id).or_insert(0) += 1;
         }
@@ -4936,57 +4793,77 @@ impl ExecutionEngine {
     }
 
     fn deny_modify_command(&self, command: &ModifyOrder, reason: &str) {
-        let order = self.cache.borrow().order_owned(&command.client_order_id);
-        let ts_now = self.clock.borrow().timestamp_ns();
+        let denial = self.command_denial_metadata(
+            command.trader_id,
+            command.strategy_id,
+            command.instrument_id,
+            command.client_order_id,
+            command.venue_order_id,
+        );
 
         let mut event = OrderModifyDenied::new(
-            order.as_ref().map_or(command.trader_id, Order::trader_id),
-            order
-                .as_ref()
-                .map_or(command.strategy_id, Order::strategy_id),
-            order
-                .as_ref()
-                .map_or(command.instrument_id, Order::instrument_id),
+            denial.trader_id,
+            denial.strategy_id,
+            denial.instrument_id,
             command.client_order_id,
             reason.into(),
             UUID4::new(),
-            ts_now,
-            ts_now,
-            order
-                .as_ref()
-                .and_then(Order::venue_order_id)
-                .or(command.venue_order_id),
-            order.as_ref().and_then(Order::account_id),
+            denial.ts_now,
+            denial.ts_now,
+            denial.venue_order_id,
+            denial.account_id,
         );
         event.causation_id = Some(command.command_id);
         self.publish_command_denied(&OrderEventAny::ModifyDenied(event));
     }
 
     fn deny_cancel_command(&self, command: &CancelOrder, reason: &str) {
-        let order = self.cache.borrow().order_owned(&command.client_order_id);
-        let ts_now = self.clock.borrow().timestamp_ns();
+        let denial = self.command_denial_metadata(
+            command.trader_id,
+            command.strategy_id,
+            command.instrument_id,
+            command.client_order_id,
+            command.venue_order_id,
+        );
 
         let mut event = OrderCancelDenied::new(
-            order.as_ref().map_or(command.trader_id, Order::trader_id),
-            order
-                .as_ref()
-                .map_or(command.strategy_id, Order::strategy_id),
-            order
-                .as_ref()
-                .map_or(command.instrument_id, Order::instrument_id),
+            denial.trader_id,
+            denial.strategy_id,
+            denial.instrument_id,
             command.client_order_id,
             reason.into(),
             UUID4::new(),
-            ts_now,
-            ts_now,
-            order
-                .as_ref()
-                .and_then(Order::venue_order_id)
-                .or(command.venue_order_id),
-            order.as_ref().and_then(Order::account_id),
+            denial.ts_now,
+            denial.ts_now,
+            denial.venue_order_id,
+            denial.account_id,
         );
         event.causation_id = Some(command.command_id);
         self.publish_command_denied(&OrderEventAny::CancelDenied(event));
+    }
+
+    fn command_denial_metadata(
+        &self,
+        trader_id: TraderId,
+        strategy_id: StrategyId,
+        instrument_id: InstrumentId,
+        client_order_id: ClientOrderId,
+        venue_order_id: Option<VenueOrderId>,
+    ) -> CommandDenialMetadata {
+        let order = self.cache.borrow().order_owned(&client_order_id);
+        let ts_now = self.clock.borrow().timestamp_ns();
+
+        CommandDenialMetadata {
+            trader_id: order.as_ref().map_or(trader_id, Order::trader_id),
+            strategy_id: order.as_ref().map_or(strategy_id, Order::strategy_id),
+            instrument_id: order.as_ref().map_or(instrument_id, Order::instrument_id),
+            venue_order_id: order
+                .as_ref()
+                .and_then(Order::venue_order_id)
+                .or(venue_order_id),
+            account_id: order.as_ref().and_then(Order::account_id),
+            ts_now,
+        }
     }
 
     fn publish_command_denied(&self, event: &OrderEventAny) {
@@ -5068,11 +4945,6 @@ fn is_fill_price_restatement(order: &OrderAny, fill: &OrderFilled) -> bool {
     previous_fill(order, fill).is_some()
 }
 
-fn rescale_fill_void_qty(qty: Quantity, precision: u8) -> anyhow::Result<Quantity> {
-    qty.checked_rescale(precision)
-        .ok_or_else(|| anyhow::anyhow!("fill void quantity rescaling overflow or precision loss"))
-}
-
 #[derive(Clone, Copy)]
 enum PositionApplication {
     Apply,
@@ -5090,6 +4962,31 @@ impl PositionApplication {
             _ => id,
         }
     }
+}
+
+struct CancelAllTargets {
+    claims: Vec<(ClientOrderId, ClientId)>,
+    algorithm_orders: Vec<(ExecAlgorithmId, OrderAny, bool)>,
+}
+
+enum EventOrderResolution {
+    Matched(ClientOrderId),
+    OrderlessLegFill,
+    NotFound,
+}
+
+enum ReopenPreparation {
+    Proceed,
+    DuplicateIgnored,
+}
+
+struct CommandDenialMetadata {
+    trader_id: TraderId,
+    strategy_id: StrategyId,
+    instrument_id: InstrumentId,
+    venue_order_id: Option<VenueOrderId>,
+    account_id: Option<AccountId>,
+    ts_now: UnixNanos,
 }
 
 enum SubmissionValidationResult {
