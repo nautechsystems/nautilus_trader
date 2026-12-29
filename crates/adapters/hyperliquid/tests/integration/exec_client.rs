@@ -18666,6 +18666,394 @@ async fn test_generate_mass_status_reconstructs_filled_order_for_retained_fill()
     client.disconnect().await.unwrap();
 }
 
+fn filled_limit_fixture() -> (Value, Value) {
+    let mut fixture: Value =
+        serde_json::from_str(include_str!("../../test_data/http_filled_limit.json")).unwrap();
+    (fixture["history"].take(), fixture["fills"].take())
+}
+
+async fn filled_limit_mass_status(
+    history: Value,
+    fills: Value,
+    lookback_mins: Option<u64>,
+) -> (
+    HyperliquidExecutionClient,
+    Rc<RefCell<Cache>>,
+    ExecutionMassStatus,
+) {
+    let state = TestServerState::default();
+    *state.frontend_open_orders_response.lock().await = Some(json!([]));
+    *state.historical_orders_response.lock().await = Some(history);
+    *state.user_fills_response.lock().await = Some(fills);
+    let addr = start_mock_server(state).await;
+    let mut config = create_test_exec_config(addr);
+    config.perp_dexes = Some(Vec::new());
+    let (mut client, _rx, cache) = create_test_execution_client_from_config(config);
+    add_test_perp_instrument_to_cache(&cache);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.connect().await.unwrap();
+
+    let mass = client
+        .generate_mass_status(lookback_mins)
+        .await
+        .unwrap()
+        .unwrap();
+    client.disconnect().await.unwrap();
+    (client, cache, mass)
+}
+
+#[rstest]
+#[case::terminal("terminal")]
+#[case::working("working")]
+#[case::repeated_trade("duplicate")]
+#[case::mixed_case_cloid("mixed_case")]
+#[case::repeated_trade_clamp("duplicate_clamp")]
+#[case::repeated_trade_mixed_case("duplicate_mixed")]
+#[case::repeated_trade_without_cloid("duplicate_omitted")]
+#[case::canceled_remainder("remainder")]
+#[case::reduce_only_remainder("reduce_only_remainder")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_generate_mass_status_replays_filled_limit_once(
+    #[case] scenario: &str,
+    #[values(false, true)] capped: bool,
+) {
+    let (mut history, mut fills) = filled_limit_fixture();
+
+    match scenario {
+        "terminal" => {}
+        "working" => {
+            let mut working = history[0].clone();
+            history[0]["order"]["limitPx"] = json!("49999.0");
+            working["status"] = json!("open");
+            working["order"]["sz"] = working["order"]["origSz"].clone();
+            history.as_array_mut().unwrap().push(working);
+        }
+        "duplicate" => fills = json!([fills[0], fills[0]]),
+        "duplicate_omitted" => {
+            fills = json!([fills[0], fills[0]]);
+            fills[0]["cloid"] = Value::Null;
+        }
+        "duplicate_clamp" => {
+            history[0]["order"]["origSz"] = json!("0.00056");
+            fills = json!([fills[0], fills[0]]);
+        }
+        "mixed_case" | "duplicate_mixed" => {
+            history[0]["order"]["cloid"] = json!("0x000000000000000000000000000000ab");
+            fills[0]["cloid"] = json!("0x000000000000000000000000000000AB");
+
+            if scenario == "duplicate_mixed" {
+                fills = json!([fills[0], fills[0]]);
+                fills[1]["cloid"] = history[0]["order"]["cloid"].clone();
+            }
+        }
+        "remainder" | "reduce_only_remainder" => {
+            history[0]["order"]["origSz"] = json!("0.00056");
+            history[0]["order"]["sz"] = json!("0.00028");
+            history[0]["order"]["reduceOnly"] = json!(scenario == "reduce_only_remainder");
+        }
+        _ => unreachable!(),
+    }
+
+    if capped {
+        let retained = history.as_array().unwrap().len();
+        let template = historical_order("BTC", 0);
+        pad_to_venue_cap(&mut history, &template, &["order", "oid"]);
+        history.as_array_mut().unwrap().rotate_left(retained);
+    }
+
+    let (client, cache, mass) = filled_limit_mass_status(history, fills, None).await;
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let mut engine = ExecutionEngine::new(clock.clone(), cache.clone(), None);
+    engine.register_client(Box::new(client)).unwrap();
+    let engine = RefCell::new(engine);
+    let mut manager =
+        ExecutionManager::new(clock, cache.clone(), ExecutionManagerConfig::default()).unwrap();
+
+    let venue_order_id = VenueOrderId::from("200004");
+    let report = &mass.order_reports()[&venue_order_id];
+
+    let positions = || {
+        cache
+            .borrow()
+            .positions(None, None, None, None, None)
+            .iter()
+            .map(|p| {
+                (
+                    p.id,
+                    p.quantity,
+                    p.avg_px_open,
+                    p.events.len(),
+                    p.commissions(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let first = manager
+        .try_reconcile_execution_mass_status(&mass, &engine)
+        .unwrap();
+    let initial_positions = positions();
+    let replay = manager
+        .try_reconcile_execution_mass_status(&mass, &engine)
+        .unwrap();
+    let mut engine = engine.into_inner();
+    let fresh = engine
+        .generate_mass_status(&mass.client_id, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let refreshed = manager
+        .try_reconcile_execution_mass_status(&fresh, &RefCell::new(engine))
+        .unwrap();
+
+    assert_eq!(mass.reports_complete(), !capped);
+    assert_eq!(first.external_orders.len(), 1);
+    assert!(replay.external_orders.is_empty());
+    assert!(replay.events.is_empty());
+    assert!(refreshed.external_orders.is_empty());
+    assert!(refreshed.events.is_empty());
+    assert!(refreshed.unresolved_positions.is_empty());
+    assert_eq!(
+        initial_positions.len(),
+        usize::from(!capped && scenario == "remainder")
+    );
+    assert_eq!(positions(), initial_positions);
+    assert_eq!(report.price, Some(Price::from("50000.0")));
+    assert_eq!(report.avg_px, None);
+    assert_eq!(mass.fill_reports()[&venue_order_id].len(), 1);
+    let cache = cache.borrow();
+    assert_eq!(cache.orders_total_count(None, None, None, None, None), 1);
+    let order = cache
+        .order(cache.client_order_id(&venue_order_id).unwrap())
+        .unwrap();
+    assert_eq!(order.order_type(), OrderType::Limit);
+    let remainder = matches!(scenario, "remainder" | "reduce_only_remainder");
+    let status = if remainder {
+        OrderStatus::Canceled
+    } else {
+        OrderStatus::Filled
+    };
+
+    assert_eq!(report.order_status, status);
+    assert_eq!(order.status(), status);
+    assert_eq!(
+        order.quantity(),
+        Quantity::from(if remainder { "0.00056" } else { "0.00028" })
+    );
+    assert_eq!(order.price(), Some(Price::from("50000.0")));
+    assert_eq!(order.filled_qty(), Quantity::from("0.00028"));
+    assert_eq!(order.avg_px(), Some(dec!(50001)));
+
+    let [
+        OrderEventAny::Initialized(init),
+        OrderEventAny::Accepted(_),
+        OrderEventAny::Filled(fill),
+        rest @ ..,
+    ] = order.events_ref()
+    else {
+        panic!("Expected a single limit order and fill");
+    };
+
+    assert_eq!(init.price, Some(Price::from("50000.0")));
+    assert_eq!(init.time_in_force, TimeInForce::Ioc);
+    assert_eq!(init.reduce_only, scenario != "remainder");
+
+    if remainder {
+        assert!(matches!(rest, [OrderEventAny::Canceled(_)]));
+    } else {
+        assert!(rest.is_empty());
+    }
+
+    assert_eq!(fill.venue_order_id, venue_order_id);
+    assert_eq!(
+        fill.trade_id,
+        TradeId::from("54e5b6bbee83a181-0000000000030d44")
+    );
+    assert_eq!(fill.last_qty, Quantity::from("0.00028"));
+    assert_eq!(fill.last_px, Price::from("50001.0"));
+    assert_eq!(fill.commission, Some(Money::from("0.0063 USDC")));
+}
+
+#[rstest]
+#[case::shortfall("shortfall")]
+#[case::overfill("overfill")]
+#[case::repeated_trade("duplicate")]
+#[case::conflicting_fee("fee")]
+#[case::zero_execution_price("execution_price")]
+#[case::wrong_side("side")]
+#[case::wrong_id("cloid")]
+#[case::conflicting_ids("conflict")]
+#[case::zero("zero")]
+#[case::unrepresentable("overflow")]
+#[case::rounded("rounded")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_generate_mass_status_does_not_infer_trades_from_limit(#[case] mutation: &str) {
+    let (mut history, mut fills) = filled_limit_fixture();
+    let order = &mut history[0]["order"];
+    order["reduceOnly"] = json!(false);
+
+    match mutation {
+        "shortfall" | "duplicate" => order["origSz"] = json!("0.00056"),
+        "overfill" => {
+            order["reduceOnly"] = json!(true);
+            order["origSz"] = json!("0.00024");
+            order["sz"] = json!("0.00012");
+        }
+        "fee" => {}
+        "execution_price" => fills[0]["px"] = json!("0"),
+        "side" => order["side"] = json!("B"),
+        "conflict" => {
+            order["cloid"] = Value::Null;
+            order["origSz"] = json!("0.00056");
+        }
+        "cloid" => order["cloid"] = json!("0x00000000000000000000000000000005"),
+        "zero" => order["limitPx"] = json!("0"),
+        "overflow" => order["limitPx"] = json!("7000000000000000000000000"),
+        "rounded" => order["limitPx"] = json!("50000.00000001"),
+        _ => unreachable!(),
+    }
+
+    let two_fills = matches!(mutation, "duplicate" | "conflict" | "fee");
+    if two_fills {
+        let mut fill = fills[0].clone();
+        if mutation == "conflict" {
+            fill["cloid"] = json!("0x00000000000000000000000000000005");
+            fill["startPosition"] = json!("0.00056");
+            fill["tid"] = json!(5);
+        } else if mutation == "fee" {
+            fill["fee"] = json!("0.003");
+        }
+
+        fills.as_array_mut().unwrap().push(fill);
+    }
+
+    let (_client, cache, mass) = filled_limit_mass_status(history, fills, None).await;
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let mut engine = ExecutionEngine::new(clock, cache.clone(), None);
+    engine.reconcile_execution_mass_status(&mass);
+
+    let venue_order_id = VenueOrderId::from("200004");
+    assert_eq!(mass.order_reports()[&venue_order_id].price, None);
+    assert_eq!(
+        mass.fill_reports()[&venue_order_id].len(),
+        1 + usize::from(two_fills)
+    );
+    assert_eq!(
+        cache
+            .borrow()
+            .orders_total_count(None, None, None, None, None),
+        0
+    );
+    assert_eq!(
+        mass.reports_complete(),
+        !matches!(mutation, "zero" | "overflow" | "rounded")
+    );
+}
+
+#[rstest]
+#[case::full("Limit", None, OrderType::Limit, Some("50000.0"))]
+#[case::partial("Limit", Some(60), OrderType::Limit, None)]
+#[case::remainder("remainder", None, OrderType::Limit, Some("50000.0"))]
+#[case::partial_remainder("remainder", Some(60), OrderType::Limit, None)]
+#[case::inconsistent_remainder("inconsistent", Some(60), OrderType::Limit, None)]
+#[case::market("Market", None, OrderType::Market, None)]
+#[case::triggered("Stop Limit", None, OrderType::Market, None)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_generate_mass_status_prices_only_fully_covered_limits(
+    #[case] label: &str,
+    #[case] lookback_mins: Option<u64>,
+    #[case] expected_type: OrderType,
+    #[case] expected_price: Option<&str>,
+) {
+    let (mut history, mut fills) = filled_limit_fixture();
+    match label {
+        "remainder" => history[0]["order"]["sz"] = json!("0.00072"),
+        "inconsistent" => history[0]["order"]["sz"] = json!("0.00088"),
+        _ => history[0]["order"]["orderType"] = json!(label),
+    }
+
+    history[0]["order"]["origSz"] = json!("0.001");
+    let mut latest = fills[0].clone();
+    latest["time"] = json!(get_atomic_clock_realtime().get_time_ms());
+    latest["startPosition"] = json!("0.00012");
+    latest["sz"] = json!("0.00012");
+    latest["tid"] = json!(5);
+    fills[0]["sz"] = json!("0.00016");
+    fills.as_array_mut().unwrap().push(latest);
+
+    let (_, _, mass) = filled_limit_mass_status(history, fills, lookback_mins).await;
+    let oid = VenueOrderId::from("200004");
+    let report = &mass.order_reports()[&oid];
+
+    assert_eq!(
+        mass.fill_reports()[&oid].len(),
+        if lookback_mins.is_some() { 1 } else { 2 }
+    );
+
+    let expected_qty = if matches!(label, "remainder" | "inconsistent") && lookback_mins.is_some() {
+        "0.00012"
+    } else {
+        "0.00028"
+    };
+
+    assert_eq!(report.filled_qty, Quantity::from(expected_qty));
+    assert_eq!(report.order_type, expected_type);
+    assert_eq!(report.price, expected_price.map(Price::from));
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_generate_mass_status_leaves_cached_filled_limit_unpriced(
+    #[values(false, true)] indexed: bool,
+) {
+    let state = query_recovery_state().await;
+
+    let order = if indexed {
+        query_recovery_order()
+    } else {
+        query_recovery_submitted_order()
+    };
+
+    let id = order.client_order_id();
+    let cloid = Cloid::from_client_order_id(id).to_hex();
+    let mut history = historical_order("BTC", 900_029);
+    history["order"]["origSz"] = json!("0.001");
+    history["order"]["limitPx"] = json!("93000");
+    history["order"]["cloid"] = json!(cloid);
+    *state.historical_orders_response.lock().await = Some(json!([history]));
+    let (mut client, _rx, cache) = create_test_execution_client(start_mock_server(state).await);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+    cache
+        .borrow_mut()
+        .add_order(order, None, None, false)
+        .unwrap();
+    let oid = VenueOrderId::from("900029");
+
+    if indexed {
+        cache
+            .borrow_mut()
+            .add_venue_order_id(&id, &oid, false)
+            .unwrap();
+    }
+
+    client.connect().await.unwrap();
+    let mass = client.generate_mass_status(None).await.unwrap().unwrap();
+    client.disconnect().await.unwrap();
+    let report = &mass.order_reports()[&oid];
+
+    assert_eq!(
+        report.client_order_id,
+        Some(if indexed {
+            ClientOrderId::from(cloid)
+        } else {
+            id
+        })
+    );
+    assert_eq!(report.price, None);
+    assert_eq!(mass.fill_reports()[&oid].len(), 2);
+}
+
 // A reduce-only stop sized 0.002 that closed a 0.0015 position: the venue reports it `filled`
 // with nothing remaining, while its two fills total only 0.0015
 fn capped_stop_fill(sz: &str, time_ms: u64, tid: u64) -> Value {

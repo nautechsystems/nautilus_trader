@@ -56,7 +56,7 @@ use nautilus_model::{
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderList, any::OrderAny},
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
-    types::{AccountBalance, MarginBalance, Quantity},
+    types::{AccountBalance, MarginBalance, Price, Quantity},
 };
 use parking_lot::Mutex;
 use rust_decimal::Decimal;
@@ -3108,13 +3108,15 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
         // Per-order fill totals from the whole fill history, before any lookback trim, and only
         // when that history is complete
-        let fill_totals = (fill_sweep.complete && !fills_capped)
+        let mut fill_totals = (fill_sweep.complete && !fills_capped)
             .then(|| fill_totals_by_order(&fill_sweep.reports));
 
         let mut fill_reports = fill_sweep.reports;
         let position_reports = position_sweep.reports;
         let mut reports_complete =
             fill_sweep.complete && position_sweep.complete && !history_capped;
+        let filled_limits = (!fill_reports.is_empty())
+            .then(|| filled_limit_prices(&historical_orders.rows, &fill_reports, lookback_start));
 
         // Apply lookback filter to fills only (positions are current state,
         // and open orders must always be included for correct reconciliation)
@@ -3122,16 +3124,16 @@ impl ExecutionClient for HyperliquidExecutionClient {
             fill_reports.retain(|r| r.ts_event >= start);
         }
 
+        let has_fills = !fill_reports.is_empty();
         let historical_sweep = self
             .http_client
-            .mass_status_order_reports_from_response(
-                historical_orders.rows,
-                !fill_reports.is_empty(),
-            )
+            .mass_status_order_reports_from_response(historical_orders.rows, has_fills)
             .context("failed to generate historical order status reports")?;
         reports_complete &= historical_sweep.complete;
 
-        if !fill_reports.is_empty() {
+        let open_count = order_reports.len();
+
+        if has_fills {
             let filled_order_ids: ahash::AHashSet<_> = fill_reports
                 .iter()
                 .filter(|report| !report.is_settlement)
@@ -3147,9 +3149,6 @@ impl ExecutionClient for HyperliquidExecutionClient {
                     && !open_order_ids.contains(&report.venue_order_id)
             });
 
-            if let Some(fill_totals) = &fill_totals {
-                clamp_filled_reports_to_fills(&mut historical_reports, fill_totals);
-            }
             order_reports.extend(historical_reports);
         }
 
@@ -3169,6 +3168,22 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 report.client_order_id,
                 report.venue_order_id,
             );
+        }
+
+        let history = &mut order_reports[open_count..];
+
+        if let Some(prices) = filled_limits {
+            reports_complete &= restore_filled_limit_prices(
+                &self.core.cache(),
+                history,
+                &mut fill_reports,
+                &prices,
+                fill_totals.as_mut(),
+            );
+        }
+
+        if let Some(fill_totals) = &fill_totals {
+            clamp_filled_reports_to_fills(history, fill_totals);
         }
 
         let mut mass_status = ExecutionMassStatus::new(
@@ -3611,6 +3626,192 @@ async fn collect_reduce_only_cancel_fills(
             Ok(Vec::new())
         }
     }
+}
+
+fn filled_limit_prices(
+    history: &[HyperliquidOrderStatusEntry],
+    fills: &[FillReport],
+    start: Option<UnixNanos>,
+) -> AHashMap<u64, Option<(Decimal, Decimal)>> {
+    let mut prices = AHashMap::new();
+
+    for entry in history {
+        if OrderStatus::from(entry.status) != OrderStatus::Filled {
+            continue;
+        }
+
+        let order = &entry.order;
+        let price = (order.order_type.as_deref() == Some("Limit"))
+            .then(|| (order.limit_px, order.orig_sz.abs() - order.sz.abs()));
+        prices
+            .entry(order.oid)
+            .and_modify(|px| *px = None)
+            .or_insert(price);
+    }
+
+    if let Some(start) = start {
+        for fill in fills
+            .iter()
+            .filter(|fill| !fill.is_settlement && fill.ts_event < start)
+        {
+            prices.remove(&venue_oid(fill.venue_order_id));
+        }
+    }
+
+    prices
+}
+
+fn restore_filled_limit_prices(
+    cache: &Cache,
+    reports: &mut [OrderStatusReport],
+    fills: &mut Vec<FillReport>,
+    prices: &AHashMap<u64, Option<(Decimal, Decimal)>>,
+    mut fill_totals: Option<&mut AHashMap<(InstrumentId, VenueOrderId), Decimal>>,
+) -> bool {
+    let mut missing = AHashMap::new();
+
+    for report in reports {
+        if !matches!(
+            report.order_status,
+            OrderStatus::Filled | OrderStatus::Canceled
+        ) || report.order_type != OrderType::Limit
+            || report.price.is_some()
+            || cache.client_order_id(&report.venue_order_id).is_some()
+        {
+            continue;
+        }
+
+        let Some(&Some(price)) = prices.get(&venue_oid(report.venue_order_id)) else {
+            continue;
+        };
+
+        missing.insert(report.venue_order_id, (report, price, Vec::new()));
+    }
+
+    if missing.is_empty() {
+        return true;
+    }
+
+    for fill in fills.iter().filter(|fill| !fill.is_settlement) {
+        if let Some((_, _, group)) = missing.get_mut(&fill.venue_order_id) {
+            group.push(fill);
+        }
+    }
+
+    let mut complete = true;
+    let mut duplicates = AHashSet::new();
+
+    for (oid, (report, (limit_px, size_delta), fills)) in missing {
+        let full_qty = fill_totals
+            .as_mut()
+            .and_then(|totals| totals.get_mut(&(report.instrument_id, oid)));
+
+        match filled_limit_price(cache, report, &fills, limit_px, size_delta, full_qty) {
+            Ok(Some((price, repeated))) => {
+                report.price = Some(price);
+                duplicates.extend(repeated);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                log::warn!("Invalid limit price for order {oid}: {e}");
+                complete = false;
+            }
+        }
+    }
+
+    if !duplicates.is_empty() {
+        fills.retain(|fill| !duplicates.contains(&fill.report_id));
+    }
+
+    complete
+}
+
+fn filled_limit_price(
+    cache: &Cache,
+    report: &OrderStatusReport,
+    fills: &[&FillReport],
+    limit_px: Decimal,
+    size_delta: Decimal,
+    full_qty: Option<&mut Decimal>,
+) -> anyhow::Result<Option<(Price, Vec<UUID4>)>> {
+    // A standalone snapshot without its execution client can infer a missing trade at the limit
+    let mut seen: AHashMap<_, &FillReport> = AHashMap::new();
+    let mut total = Decimal::ZERO;
+    let mut retained = Decimal::ZERO;
+    let mut duplicates = Vec::new();
+    let mut client_order_id = report.client_order_id;
+
+    for fill in fills {
+        if fill.instrument_id != report.instrument_id
+            || Some(fill.order_side) != report.order_side
+            || fill.last_qty.is_zero()
+            || !fill.last_px.is_positive()
+            || fill
+                .client_order_id
+                .zip(client_order_id)
+                .is_some_and(|(id, known)| !same_cloid(id, known))
+        {
+            return Ok(None);
+        }
+
+        client_order_id = client_order_id.or(fill.client_order_id);
+        retained += fill.last_qty.as_decimal();
+
+        if let Some(previous) = seen.get(&fill.trade_id) {
+            if !same_fill_report(previous, fill) {
+                return Ok(None);
+            }
+
+            duplicates.push(fill.report_id);
+            continue;
+        }
+
+        seen.insert(fill.trade_id, *fill);
+        total += fill.last_qty.as_decimal();
+    }
+
+    let can_clamp = report.reduce_only
+        && report.order_status == OrderStatus::Filled
+        && full_qty.as_deref() == Some(&retained);
+
+    if fills.is_empty()
+        || total > size_delta
+        || (total < size_delta && !can_clamp)
+        || client_order_id.is_some_and(|id| cache.order_exists(&id))
+    {
+        return Ok(None);
+    }
+
+    let price = Price::from_decimal_dp(limit_px, fills[0].last_px.precision)?;
+    anyhow::ensure!(
+        price.is_positive() && price.as_decimal() == limit_px,
+        "invalid limitPx {limit_px}"
+    );
+
+    // The reduce-only clamp must count the same trades as position reconciliation
+    if let Some(qty) = full_qty {
+        *qty -= retained - total;
+    }
+
+    Ok(Some((price, duplicates)))
+}
+
+fn same_cloid(id: ClientOrderId, known: ClientOrderId) -> bool {
+    id == known
+        || Cloid::from_hex(id.as_str())
+            .is_ok_and(|value| Cloid::from_hex(known.as_str()) == Ok(value))
+}
+
+fn same_fill_report(previous: &FillReport, fill: &FillReport) -> bool {
+    // Both callers validate any supplied client order ID before comparing repeated trades
+    let comparable = FillReport {
+        client_order_id: previous.client_order_id,
+        report_id: previous.report_id,
+        ts_init: previous.ts_init,
+        ..fill.clone()
+    };
+
+    comparable == *previous
 }
 
 fn set_reduce_only_snapshot_filled_qty(
@@ -5121,9 +5322,7 @@ fn validate_query_order_fills(
 
         fill.client_order_id = Some(client_order_id);
         if let Some(previous) = unique.get(&fill.trade_id) {
-            fill.report_id = previous.report_id;
-            fill.ts_init = previous.ts_init;
-            if fill != *previous {
+            if !same_fill_report(previous, &fill) {
                 anyhow::bail!(
                     "conflicting duplicate trade {} for venue order {venue_order_id}",
                     fill.trade_id

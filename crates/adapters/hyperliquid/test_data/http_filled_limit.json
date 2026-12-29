@@ -1,0 +1,50 @@
+{
+  "source": {
+    "network": "Hyperliquid testnet",
+    "requests": ["historicalOrders", "userFills"],
+    "anonymized": ["identifiers", "hash", "timestamps", "prices", "sizes", "position", "fee", "closedPnl"]
+  },
+  "history": [
+    {
+      "order": {
+        "coin": "BTC",
+        "side": "A",
+        "limitPx": "50000.0",
+        "sz": "0.0",
+        "oid": 200004,
+        "timestamp": 1754000001000,
+        "origSz": "0.00028",
+        "reduceOnly": true,
+        "orderType": "Limit",
+        "tif": "Ioc",
+        "cloid": "0x00000000000000000000000000000004",
+        "isTrigger": false,
+        "triggerCondition": "N/A",
+        "triggerPx": "0.0",
+        "isPositionTpsl": false,
+        "children": []
+      },
+      "status": "filled",
+      "statusTimestamp": 1754000001000
+    }
+  ],
+  "fills": [
+    {
+      "coin": "BTC",
+      "px": "50001.0",
+      "sz": "0.00028",
+      "side": "A",
+      "time": 1754000001000,
+      "startPosition": "0.00028",
+      "dir": "Close Long",
+      "closedPnl": "0.00028",
+      "hash": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "oid": 200004,
+      "crossed": true,
+      "fee": "0.0063",
+      "tid": 4,
+      "feeToken": "USDC",
+      "cloid": "0x00000000000000000000000000000004"
+    }
+  ]
+}
