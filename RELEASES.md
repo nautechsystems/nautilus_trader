@@ -7,6 +7,7 @@ Released on TBD (UTC).
 - Added `DataActor` streaming data subscriptions and unsubscriptions without a native core
 - Added support for `Strategy` order, position, query, portfolio, and market exit calls without a native core
 - Added Python `SplitAlgorithm` and `TwapAlgorithm` for `add_exec_algorithm` on engines and nodes
+- Added `SplitAlgorithm` pacing and bounded retries for local rate limit denials of child orders
 - Added Python classes for the bundled example strategies, `DataTester`, and `ExecTester`
 - Added `StrategyConfig.cancel_algo_orders_on_start` to request cancellation of algorithm orders on start
 - Added `Strategy::submit_order_with` and `submit_order_list_with` builders for order submission options

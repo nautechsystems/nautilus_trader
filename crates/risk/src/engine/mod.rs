@@ -355,7 +355,8 @@ impl RiskEngine {
         clock: &Rc<RefCell<dyn Clock>>,
     ) -> OrderEventAny {
         let timestamp = clock.borrow().timestamp_ns();
-        OrderEventAny::Denied(OrderDenied::new(
+
+        let mut event = OrderDenied::new(
             submit_order.trader_id,
             submit_order.strategy_id,
             submit_order.instrument_id,
@@ -364,7 +365,10 @@ impl RiskEngine {
             UUID4::new(),
             timestamp,
             timestamp,
-        ))
+        );
+
+        event.causation_id = Some(submit_order.command_id);
+        OrderEventAny::Denied(event)
     }
 
     fn create_modify_denied(

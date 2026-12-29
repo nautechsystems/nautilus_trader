@@ -7252,6 +7252,7 @@ dependencies = [
  "blake3",
  "bon",
  "bytes",
+ "codspeed-criterion-compat",
  "indexmap 2.15.0",
  "jiff 0.2.46",
  "log",

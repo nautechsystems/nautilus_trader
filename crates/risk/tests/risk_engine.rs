@@ -7994,7 +7994,8 @@ fn test_submit_order_releases_reservation_of_order_denied_by_submit_throttler(
     let first_command = submit_order_command(&first);
 
     risk_engine.execute(first_command.clone());
-    risk_engine.execute(submit_order_command(&throttled));
+    let throttled_command = submit_order_command(&throttled);
+    risk_engine.execute(throttled_command.clone());
 
     // The execution engine applies the throttler's denial
     let throttler_denial = get_process_order_event_handler_messages(&process_order_event_handler)
@@ -8012,6 +8013,16 @@ fn test_submit_order_releases_reservation_of_order_denied_by_submit_throttler(
     let commands = get_execute_order_event_handler_messages(&execute_order_event_handler);
     assert_eq!(events.len(), 2);
     assert_eq!(events[0].client_order_id(), throttled.client_order_id());
+
+    let TradingCommand::SubmitOrder(submit) = throttled_command else {
+        panic!("expected submit order");
+    };
+
+    let OrderEventAny::Denied(denied) = &events[0] else {
+        panic!("expected order denial");
+    };
+
+    assert_eq!(denied.causation_id, Some(submit.command_id));
     assert_eq!(events[0].message(), Some(Ustr::from("RATE_LIMIT_EXCEEDED")));
     assert_eq!(events[1].client_order_id(), third.client_order_id());
     assert_eq!(
