@@ -77,7 +77,7 @@ use crate::{
             extract_error_message, extract_inner_error, extract_inner_errors,
             normalize_or_validate_wire_price, order_to_hyperliquid_request_with_optional_decimals,
             parse_outcome_symbol, time_in_force_to_hyperliquid_tif, validate_derived_price,
-            validate_order_time_in_force,
+            validate_direct_order_instructions, validate_order_time_in_force,
         },
     },
     config::HyperliquidBookFeed,
@@ -3113,7 +3113,7 @@ fn hyperliquid_order_kind(
     normalize_prices_enabled: bool,
     price_precision: Option<u8>,
 ) -> HyperliquidResult<HyperliquidExchangeOrderKind> {
-    validate_order_time_in_force(order_type, time_in_force, post_only)
+    validate_direct_order_instructions(order_type, time_in_force, post_only)
         .map_err(|e| HyperliquidError::bad_request(e.to_string()))?;
 
     match order_type {

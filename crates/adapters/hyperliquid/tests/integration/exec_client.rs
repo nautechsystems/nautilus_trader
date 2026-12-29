@@ -12594,6 +12594,169 @@ async fn test_raw_replace_unsupported_time_in_force_sends_no_request() {
 }
 
 #[rstest]
+#[case::market(OrderType::Market, None, json!({"limit": {"tif": "Ioc"}}))]
+#[case::stop_market(OrderType::StopMarket, Some("57000"), trigger_kind(true, "sl"))]
+#[case::market_if_touched(OrderType::MarketIfTouched, Some("57000"), trigger_kind(true, "tp"))]
+#[case::alo_limit(OrderType::Limit, None, json!({"limit": {"tif": "Alo"}}))]
+#[tokio::test]
+async fn test_raw_order_post_only(
+    #[case] order_type: OrderType,
+    #[case] trigger_price: Option<&str>,
+    #[case] kind: Value,
+    #[values(false, true)] websocket: bool,
+    #[values(false, true)] modify: bool,
+) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let mut signer = create_test_trade_signer(addr).await;
+    signer.set_include_builder_attribution(false);
+    let ws = connect_direct_submit_ws(addr, websocket).await;
+
+    let instrument_id = InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT);
+    let client_order_id = ClientOrderId::new("O-RAW-POST-ONLY");
+    let venue_order_id = modify.then(|| VenueOrderId::from("12345"));
+    let price = Price::from("56780.0");
+    let trigger_price = trigger_price.map(Price::from);
+    let quantity = Quantity::from("0.00023");
+    let is_limit = order_type == OrderType::Limit;
+    let unsupported_post_only = Some("bad request: UNSUPPORTED_POST_ONLY");
+
+    let cases = [
+        (
+            TimeInForce::Fok,
+            true,
+            Some("bad request: UNSUPPORTED_TIME_IN_FORCE: FOK"),
+        ),
+        (
+            TimeInForce::Ioc,
+            true,
+            if is_limit {
+                Some("bad request: UNSUPPORTED_TIME_IN_FORCE: IOC")
+            } else {
+                unsupported_post_only
+            },
+        ),
+        (
+            TimeInForce::Gtc,
+            true,
+            if is_limit {
+                None
+            } else {
+                unsupported_post_only
+            },
+        ),
+    ]
+    .into_iter()
+    .chain((!is_limit).then_some((TimeInForce::Gtc, false, None)));
+
+    for (time_in_force, post_only, expected_error) in cases {
+        let result = match (&ws, venue_order_id) {
+            (Some(ws), Some(oid)) => {
+                ws.modify_order(
+                    &signer,
+                    instrument_id,
+                    Some(oid),
+                    OrderSide::Sell,
+                    order_type,
+                    price,
+                    quantity,
+                    trigger_price,
+                    true,
+                    post_only,
+                    time_in_force,
+                    Some(client_order_id),
+                )
+                .await
+            }
+            (None, Some(oid)) => {
+                signer
+                    .modify_order(
+                        instrument_id,
+                        Some(oid),
+                        OrderSide::Sell,
+                        order_type,
+                        price,
+                        quantity,
+                        trigger_price,
+                        true,
+                        post_only,
+                        time_in_force,
+                        Some(client_order_id),
+                    )
+                    .await
+            }
+            (Some(ws), None) => ws
+                .submit_order(
+                    &signer,
+                    instrument_id,
+                    client_order_id,
+                    OrderSide::Sell,
+                    order_type,
+                    quantity,
+                    time_in_force,
+                    Some(price),
+                    trigger_price,
+                    post_only,
+                    true,
+                )
+                .await
+                .map(|_| ()),
+            (None, None) => signer
+                .submit_order(
+                    instrument_id,
+                    client_order_id,
+                    OrderSide::Sell,
+                    order_type,
+                    quantity,
+                    time_in_force,
+                    Some(price),
+                    trigger_price,
+                    post_only,
+                    true,
+                )
+                .await
+                .map(|_| ()),
+        };
+
+        let action = state.last_exchange_action.lock().await.take();
+        let error = result.err().map(|e| e.to_string());
+        assert_eq!(
+            error.as_deref(),
+            expected_error,
+            "{order_type} {time_in_force}"
+        );
+
+        if expected_error.is_some() {
+            assert_eq!(action, None);
+            assert_eq!(signer.cached_client_order_id_cloid(&client_order_id), None);
+        } else {
+            let order = json!({
+                "a": 0, "b": false, "p": "56780", "s": "0.00023", "r": true,
+                "t": kind,
+                "c": Cloid::from_client_order_id(client_order_id).to_hex(),
+            });
+
+            let expected_action = if modify {
+                json!({"type": "modify", "oid": 12345, "order": order})
+            } else {
+                json!({"type": "order", "grouping": "na", "orders": [order]})
+            };
+
+            assert_eq!(action, Some(expected_action));
+        }
+
+        assert_eq!(
+            *state.exchange_request_count.lock().await,
+            usize::from(expected_error.is_none())
+        );
+    }
+
+    if let Some(mut ws) = ws {
+        ws.disconnect().await.unwrap();
+    }
+}
+
+#[rstest]
 #[case::limit_gtc(OrderType::Limit, TimeInForce::Gtc, false, "56730", json!({"limit": {"tif": "Gtc"}}))]
 #[case::limit_ioc(OrderType::Limit, TimeInForce::Ioc, false, "56730", json!({"limit": {"tif": "Ioc"}}))]
 #[case::limit_post_only(OrderType::Limit, TimeInForce::Gtc, true, "56730", json!({"limit": {"tif": "Alo"}}))]

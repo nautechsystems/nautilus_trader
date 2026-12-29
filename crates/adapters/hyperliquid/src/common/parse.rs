@@ -536,6 +536,25 @@ pub(crate) fn validate_order_time_in_force(
     }
 }
 
+pub(crate) fn validate_direct_order_instructions(
+    order_type: OrderType,
+    time_in_force: TimeInForce,
+    is_post_only: bool,
+) -> Result<(), OrderDeniedReason> {
+    validate_order_time_in_force(order_type, time_in_force, is_post_only)?;
+
+    if is_post_only
+        && matches!(
+            order_type,
+            OrderType::Market | OrderType::StopMarket | OrderType::MarketIfTouched
+        )
+    {
+        return Err(OrderDeniedReason::unsupported_post_only());
+    }
+
+    Ok(())
+}
+
 fn determine_tpsl_type(
     order_type: OrderType,
     order_side: OrderSide,

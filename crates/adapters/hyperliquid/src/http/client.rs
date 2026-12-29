@@ -92,7 +92,8 @@ use crate::{
             outcome_token_from_nautilus_symbol, parse_combined_account_balances_and_margins,
             parse_outcome_nautilus_symbol, parse_outcome_symbol, parse_spot_account_balances,
             parse_trigger_order_type, parse_trigger_order_type_label,
-            time_in_force_to_hyperliquid_tif, validate_derived_price, validate_order_time_in_force,
+            time_in_force_to_hyperliquid_tif, validate_derived_price,
+            validate_direct_order_instructions, validate_order_time_in_force,
         },
     },
     data::{candle_to_bar, funding_entry_to_update},
@@ -2797,7 +2798,7 @@ impl HyperliquidHttpClient {
         time_in_force: TimeInForce,
         client_order_id: Option<ClientOrderId>,
     ) -> Result<()> {
-        validate_order_time_in_force(order_type, time_in_force, post_only)
+        validate_direct_order_instructions(order_type, time_in_force, post_only)
             .map_err(|e| Error::bad_request(e.to_string()))?;
         let symbol = instrument_id.symbol.inner();
         let asset_id = self.get_asset_index_for_symbol(symbol).ok_or_else(|| {
@@ -4487,7 +4488,7 @@ impl HyperliquidHttpClient {
         post_only: bool,
         reduce_only: bool,
     ) -> Result<OrderStatusReport> {
-        validate_order_time_in_force(order_type, time_in_force, post_only)
+        validate_direct_order_instructions(order_type, time_in_force, post_only)
             .map_err(|e| Error::bad_request(e.to_string()))?;
         let symbol = instrument_id.symbol.inner();
         let asset = self.get_asset_index_for_symbol(symbol).ok_or_else(|| {

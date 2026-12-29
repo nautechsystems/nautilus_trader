@@ -1603,6 +1603,11 @@ Unique fills received after closure still reconcile with their venue quantities 
 | `reduce_only`    | ✓          | ✓    | [Close-only orders](#reduce-only-fill-quantity).             |
 | `quote_quantity` | ✓          | ✓    | Quote amount converted to a base size from the cached quote. |
 
+During instruction validation, direct HTTP and WebSocket `submit_order` and `modify_order` return a
+bad-request error before sending a post-only `MARKET`, `STOP_MARKET`, or `MARKET_IF_TOUCHED` order or
+replacement. The reason is `UNSUPPORTED_POST_ONLY` for `GTC` or `IOC` and `UNSUPPORTED_TIME_IN_FORCE` for
+other time-in-force values.
+
 :::info
 Post-only `LIMIT` orders use Hyperliquid's ALO (Add-Liquidity-Only) lane. Orders that would match immediately
 are rejected and emit `OrderRejected`.
