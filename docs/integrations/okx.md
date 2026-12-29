@@ -1817,10 +1817,14 @@ the adapter sets the initial cursor based on the bar interval and the age of the
 
 - **By default**, the adapter sets the cursor 1 ms before the capped `end`, then moves it back if needed
   to keep a buffer of at least one bar or one minute behind the request time, whichever is longer.
-  For monthly bars, the adapter uses 30 days per month for this buffer.
 - **For one-second bars**, the adapter skips the buffer on all products if the capped `end` is less than
   60 seconds old at millisecond precision. It sets the cursor 1 ms before the last whole second at or
   before the capped `end` to include the latest eligible close.
+- **For monthly bars**, the adapter skips the buffer if the capped `end` is less than 30 days old
+  for `1M` or 90 days old for `3M` at millisecond precision. It sets the cursor to the last UTC+8
+  month or quarter boundary at or before the capped `end`. This keeps the latest eligible bar
+  on the first page even with `limit=1`. If the capped `end` is at or before the cutoff, the
+  adapter sets the cursor 1 ms before it.
 
 The newest bar's close price can still change until OKX confirms the candle.
 

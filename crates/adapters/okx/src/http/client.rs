@@ -4091,9 +4091,15 @@ impl OKXHttpClient {
         let cutoff_ms = now_ms.saturating_sub(slot_ms.max(60_000));
         let buffered_cursor = |ms: i64| ms.saturating_sub(1).min(cutoff_ms);
 
-        let mut before_ms = match (mode, end_ms) {
+        let recent_end = end.filter(|e| e.as_millisecond() > cutoff_ms);
+        let mut before_ms = match (mode, recent_end) {
+            (Mode::Backward, Some(end)) if is_month => {
+                let (_, open, _) = get_monthly_bar_bounds(end, &bar_type);
+                Some(open.as_millisecond())
+            }
             // For recent one-second bars, exclude opens at or after the last eligible close
-            (Mode::Backward, Some(ms)) if one_second && ms > cutoff_ms => {
+            (Mode::Backward, Some(end)) if one_second => {
+                let ms = end.as_millisecond();
                 Some((ms / slot_ms * slot_ms).saturating_sub(1))
             }
             (Mode::Backward, _) => end_ms.map(buffered_cursor),
@@ -8287,14 +8293,7 @@ fn parse_historical_candlestick(
     );
 
     bar.ts_init = if bar_type.spec().aggregation == BarAggregation::Month {
-        let time_zone = jiff::tz::TimeZone::fixed(jiff::tz::offset(8));
-        let (_, _, close) = get_time_bar_bounds(
-            bar.ts_event.to_datetime_utc(),
-            &bar_type,
-            None,
-            &time_zone,
-            None,
-        );
+        let (_, _, close) = get_monthly_bar_bounds(bar.ts_event.to_datetime_utc(), &bar_type);
         UnixNanos::from(close)
     } else {
         bar.ts_event
@@ -8305,6 +8304,14 @@ fn parse_historical_candlestick(
     i64::try_from(bar.ts_init.as_u64()).context("invalid candle close time")?;
 
     Ok(bar)
+}
+
+fn get_monthly_bar_bounds(
+    timestamp: Timestamp,
+    bar_type: &BarType,
+) -> (Timestamp, Timestamp, Timestamp) {
+    let time_zone = jiff::tz::TimeZone::fixed(jiff::tz::offset(8));
+    get_time_bar_bounds(timestamp, bar_type, None, &time_zone, None)
 }
 
 fn apply_post_only_rejection(order: &OKXOrderHistory, report: &mut OrderStatusReport) {
@@ -8500,10 +8507,12 @@ fn spot_position_base_currency(
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, collections::HashMap, time::Duration};
+    use std::{cell::Cell, collections::HashMap, sync::Arc, time::Duration};
 
     use anyhow::Context;
-    use nautilus_core::UnixNanos;
+    use axum::extract::Query;
+    use jiff::SignedDuration;
+    use nautilus_core::{AtomicTime, UnixNanos};
     use nautilus_model::{
         data::BarType,
         identifiers::{InstrumentId, Symbol},
@@ -8519,12 +8528,12 @@ mod tests {
     use serde::{Serialize, Serializer, ser::Error as _};
 
     use super::{
-        History, Method, OKX_GLOBAL_RATE_KEY, OKXEnvironment, OKXHistoryCoverage, OKXHttpClient,
-        OKXHttpError, OKXInstrument, OKXInstrumentDefinitionError, OKXInstrumentType,
-        OKXPlaceAlgoOrderAck, OKXRawHttpClient, Timestamp, Ustr, decode_algo_order_ack,
-        deserialize_okx_response, merge_event_series_definition, parse_instrument_any,
-        parse_retry_after, reconciliation_history_page_limit, resolve_okx_error_code,
-        resolve_okx_error_message,
+        GetCandlesticksParams, History, Method, OKX_GLOBAL_RATE_KEY, OKXEnvironment,
+        OKXHistoryCoverage, OKXHttpClient, OKXHttpError, OKXInstrument,
+        OKXInstrumentDefinitionError, OKXInstrumentType, OKXPlaceAlgoOrderAck, OKXRawHttpClient,
+        Timestamp, Ustr, decode_algo_order_ack, deserialize_okx_response,
+        merge_event_series_definition, parse_instrument_any, parse_retry_after,
+        reconciliation_history_page_limit, resolve_okx_error_code, resolve_okx_error_message,
     };
     use crate::{common::testing::load_test_json, http::models::OKXFeeRate};
 
@@ -9146,6 +9155,118 @@ mod tests {
             error.to_string(),
             format!("OKX historical candles do not support {price_type} bars")
         );
+    }
+
+    #[rstest]
+    #[case::february(
+        1,
+        "2024-12-31T16:00:00Z",
+        "2025-01-31T16:00:00Z",
+        "2025-02-28T16:00:00Z"
+    )]
+    #[case::leap(
+        1,
+        "2023-12-31T16:00:00Z",
+        "2024-01-31T16:00:00Z",
+        "2024-02-29T16:00:00Z"
+    )]
+    #[case::april(
+        1,
+        "2025-02-28T16:00:00Z",
+        "2025-03-31T16:00:00Z",
+        "2025-04-30T16:00:00Z"
+    )]
+    #[case::january(
+        1,
+        "2024-11-30T16:00:00Z",
+        "2024-12-31T16:00:00Z",
+        "2025-01-31T16:00:00Z"
+    )]
+    #[case::quarter(
+        3,
+        "2024-09-30T16:00:00Z",
+        "2024-12-31T16:00:00Z",
+        "2025-03-31T16:00:00Z"
+    )]
+    #[tokio::test]
+    async fn test_request_bars_monthly_recent_end_only(
+        #[case] step: usize,
+        #[case] previous: Timestamp,
+        #[case] open: Timestamp,
+        #[case] close: Timestamp,
+        #[values(
+            SignedDuration::from_nanos(-1),
+            SignedDuration::ZERO,
+            SignedDuration::from_nanos(1),
+            SignedDuration::from_hours(100 * 24)
+        )]
+        offset: SignedDuration,
+    ) {
+        let mut response: serde_json::Value =
+            serde_json::from_str(&load_test_json("http_get_candlesticks_full.json")).unwrap();
+        response["data"][0][0] = open.as_millisecond().to_string().into();
+        response["data"][1][0] = previous.as_millisecond().to_string().into();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let route = axum::routing::get(move |Query(params): Query<GetCandlesticksParams>| {
+            let mut page = response.clone();
+            let after = params.after_ms.unwrap();
+            let rows = page["data"].as_array_mut().unwrap();
+            rows.retain(|row| row[0].as_str().unwrap().parse::<i64>().unwrap() < after);
+            rows.truncate(params.limit.unwrap() as usize);
+            tx.send(params).unwrap();
+            async move { axum::Json(page) }
+        });
+
+        let router = axum::Router::new()
+            .route("/api/v5/market/candles", route.clone())
+            .route("/api/v5/market/history-candles", route);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let mut client = OKXHttpClient::new(
+            Some(format!("http://{addr}")),
+            60,
+            0,
+            1,
+            1,
+            OKXEnvironment::Live,
+            None,
+        )
+        .unwrap();
+        client.cache_instruments(&spot_instruments());
+        let now = close + SignedDuration::from_nanos(1);
+        let clock = AtomicTime::new(false, UnixNanos::from(now));
+        Arc::get_mut(&mut client.inner).unwrap().clock = Box::leak(Box::new(clock));
+
+        let bar_type = BarType::from(format!("BTC-USD.OKX-{step}-MONTH-LAST-EXTERNAL").as_str());
+        let end = close + offset;
+        let (bars, coverage) = client
+            .request_bars_with_coverage(bar_type, None, Some(end), Some(1))
+            .await
+            .unwrap();
+
+        let (expected_open, expected_close) = if offset.is_negative() {
+            (previous, open)
+        } else {
+            (open, close)
+        };
+
+        let params = rx.try_recv().unwrap();
+        assert_eq!(params.inst_id, "BTC-USD");
+        assert_eq!(params.bar, format!("{step}M"));
+        assert_eq!(params.after_ms, Some(expected_close.as_millisecond()));
+        assert_eq!(params.before_ms, None);
+        assert_eq!(params.limit, Some(1));
+        assert!(rx.is_empty());
+        assert_eq!(coverage, OKXHistoryCoverage::Unverified);
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars[0].bar_type, bar_type);
+        assert_eq!(bars[0].ts_event, UnixNanos::from(expected_open));
+        assert_eq!(bars[0].ts_init, UnixNanos::from(expected_close));
     }
 
     #[rstest]
