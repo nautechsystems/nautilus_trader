@@ -49,6 +49,13 @@ python = [
   "pyo3-stub-gen",
 ]
 high-precision = ["nautilus-model/high-precision"]
+simulation = [
+  "dep:madsim",
+  "nautilus-common/simulation",
+  "nautilus-core/simulation",
+  "nautilus-live/simulation",
+  "nautilus-network/simulation",
+]
 
 [package.metadata]
 cargo-fuzz = true
@@ -104,6 +111,9 @@ pyo3 = { workspace = true, optional = true }
 pyo3-async-runtimes = { workspace = true, optional = true }
 pyo3-stub-gen = { workspace = true, optional = true }
 serde_urlencoded = { workspace = true, optional = true }
+
+[target."cfg(madsim)".dependencies]
+madsim = { workspace = true, optional = true }
 
 [dev-dependencies]
 nautilus-live = { workspace = true, features = ["test-support"] }

@@ -1271,7 +1271,7 @@ impl FeedHandler {
 
         let delay = SUBSCRIBE_RETRY_BASE_BACKOFF.saturating_mul(1_u32 << (retry - 1));
         self.subscription_retries.push(Box::pin(async move {
-            tokio::time::sleep(delay).await;
+            time::sleep(delay).await;
             (topic, next_generation)
         }));
     }
@@ -1652,7 +1652,10 @@ impl FeedHandler {
                 msgs
             }
             LighterWsFrame::AccountAllTrades { ref trades, .. } => {
-                let mut msgs = self.handle_account_trades(trades.values().flatten(), ts_init);
+                let mut msgs = self.handle_account_trades(
+                    ordered_markets(trades).flat_map(|(_, trades)| trades),
+                    ts_init,
+                );
                 msgs.push(NautilusWsMessage::AccountStreamFirstFrame(
                     AccountStream::Trades,
                 ));
@@ -2195,9 +2198,8 @@ impl FeedHandler {
         ts_init: UnixNanos,
     ) -> Vec<NautilusWsMessage> {
         match payload {
-            super::messages::LighterMarketStatsPayload::All(stats) => stats
-                .values()
-                .flat_map(|stats| self.handle_one_market_stats(stats, timestamp, ts_init))
+            super::messages::LighterMarketStatsPayload::All(stats) => ordered_markets(stats)
+                .flat_map(|(_, stats)| self.handle_one_market_stats(stats, timestamp, ts_init))
                 .collect(),
             super::messages::LighterMarketStatsPayload::One(stats) => {
                 self.handle_one_market_stats(stats, timestamp, ts_init)
@@ -2245,9 +2247,10 @@ impl FeedHandler {
         ts_init: UnixNanos,
     ) -> Vec<NautilusWsMessage> {
         match payload {
-            super::messages::LighterSpotMarketStatsPayload::All(stats) => stats
-                .values()
-                .filter_map(|stats| self.handle_one_spot_market_stats(stats, timestamp, ts_init))
+            super::messages::LighterSpotMarketStatsPayload::All(stats) => ordered_markets(stats)
+                .filter_map(|(_, stats)| {
+                    self.handle_one_spot_market_stats(stats, timestamp, ts_init)
+                })
                 .collect(),
             super::messages::LighterSpotMarketStatsPayload::One(stats) => self
                 .handle_one_spot_market_stats(stats, timestamp, ts_init)
@@ -2285,9 +2288,8 @@ impl FeedHandler {
         timestamp_ms: u64,
     ) -> Vec<NautilusWsMessage> {
         match payload {
-            LighterBinaryOptionMarketStatsPayload::All(stats) => stats
-                .values()
-                .map(|stats| NautilusWsMessage::BinaryOptionMarketStats {
+            LighterBinaryOptionMarketStatsPayload::All(stats) => ordered_markets(stats)
+                .map(|(_, stats)| NautilusWsMessage::BinaryOptionMarketStats {
                     stats: Box::new(stats.clone()),
                     timestamp_ms,
                 })
@@ -2356,7 +2358,7 @@ impl FeedHandler {
     ) -> Vec<LighterOrder> {
         let mut collected = Vec::new();
 
-        for orders in orders_by_market.values() {
+        for (_, orders) in ordered_markets(orders_by_market) {
             for order in orders {
                 let is_bo_order = order
                     .market_kind
@@ -2525,7 +2527,7 @@ impl FeedHandler {
         let mut skipped_market_ids = Vec::new();
         let mut closed_market_ids = Vec::new();
 
-        for position in positions.values() {
+        for (_, position) in ordered_markets(positions) {
             if position.position.is_zero() {
                 if matches!(frame_type, PositionFrameType::Update) {
                     closed_market_ids.push(position.market_id);
@@ -2605,7 +2607,7 @@ impl FeedHandler {
         let mut skipped_market_ids = Vec::new();
         let mut closed_market_ids = Vec::new();
 
-        for (key, position) in map {
+        for (key, position) in ordered_markets(map) {
             if !self.process_bo_position_entry(
                 key,
                 position,
@@ -2793,6 +2795,12 @@ impl FeedHandler {
 enum PositionFrameType {
     Snapshot,
     Update,
+}
+
+fn ordered_markets<T>(markets: &AHashMap<Ustr, T>) -> impl Iterator<Item = (&Ustr, &T)> {
+    let mut entries: Vec<_> = markets.iter().collect();
+    entries.sort_unstable_by_key(|(key, _)| **key);
+    entries.into_iter()
 }
 
 fn raw_message(text: &str) -> Vec<NautilusWsMessage> {
@@ -3988,6 +3996,25 @@ mod tests {
             FeedHandler::new(signal, cmd_rx, raw_rx, out_tx, SubscriptionState::new(':'));
         let recovery = handler.book.recovery.entry(0).or_default().claim().unwrap();
         handler.book.expected.insert(0, (3, 9));
+        handler.book.initial.insert(
+            1,
+            PendingSnapshot {
+                deadline: None,
+                cancel: CancellationToken::new(),
+                gate: SnapshotGate::default(),
+            },
+        );
+
+        let (completion, mut completed) = tokio::sync::oneshot::channel();
+        handler.book.writes.insert(
+            2,
+            BookWrite {
+                cancel: CancellationToken::new(),
+                gate: SnapshotGate::default(),
+                completion,
+            },
+        );
+
         raw_tx
             .send((10, Message::Text(RECONNECTED.into())))
             .unwrap();
@@ -4009,7 +4036,11 @@ mod tests {
             BookRecoveryOutcome::Rejected(LighterWsError::Network(_))
         ));
         assert!(handler.book.expected.is_empty());
-        assert!(handler.book.writes.is_empty());
+        assert!(handler.book.initial.is_empty());
+        assert_eq!(
+            completed.try_recv().unwrap_err(),
+            tokio::sync::oneshot::error::TryRecvError::Closed
+        );
     }
 
     #[rstest]

@@ -2347,6 +2347,57 @@ inactive-order and fill replay in startup mass status.
 - [REST OpenAPI](https://raw.githubusercontent.com/elliottech/lighter-python/main/openapi.json)
 - [WebSocket reference](https://docs.lighter.xyz/api/websocket)
 
+## Deterministic simulation testing
+
+Run the Rust tests for the [adapter DST contract](../concepts/dst.md#adapter-dst-contract) from
+the repository root. The tests start local peers and supply synthetic credentials.
+
+```bash
+RUSTFLAGS="--cfg madsim -Dwarnings" MADSIM_TEST_SEED=42 cargo nextest run --locked \
+  -p nautilus-lighter --lib --test integration --no-default-features --features simulation \
+  --cargo-profile nextest -E 'test(dst::)' --retries 0
+```
+
+To compare runs in fresh processes, add `--no-capture` and run the command twice with the same
+seed. Compare the `DST_TRACE` and `DST_DOMAIN` lines for each integration test.
+
+### Custom simulations
+
+- Point `base_url_http` and `base_url_ws` at local `http://` and `ws://` peers.
+  Select `TransportBackend::Tungstenite`. The default client configurations select Sockudo.
+- With `simulation` and `cfg(madsim)`, the adapter ignores credential environment
+  variables. It accepts only account index `1234`, API key index `5`, and a key with every byte set
+  to `0x01` (40 bytes for Schnorr or 32 for ECDSA). Never fund these keys.
+- Run Schnorr signing inside Madsim so the signer can draw seeded nonces.
+
+### Tested scope
+
+The `check-dst-conventions` hook covers the adapter's Rust source except Python bindings and signing
+test fixtures. The tests use a simulated clock and scripted peers.
+
+- Market data tests check quotes, trades, book snapshots and deltas, gap recovery, resubscription,
+  instrument refresh, and shutdown.
+- Instrument requests retry after a transient error and report a correlated failure when the peer
+  closes every HTTP connection before responding.
+- History tests check the default time windows for candles and funding rates.
+- Private account tests check replay and balance ordering. Authenticated HTTP retries reuse the
+  original authorization header.
+- Perpetual order tests check startup, limit order rejection, acceptance, fills, duplicate trades,
+  stale updates, and repeated shutdown. The modify test submits three orders with consecutive
+  nonces, then modifies and cancels the first order using the next two nonces. While the modify
+  is pending, the client holds cancellations for the other two orders. It publishes the order
+  update first, then the cancellations in client order ID order.
+- If the peer disconnects before acknowledging a submission, the client looks up the original
+  transaction hash after reconnecting. A missing receipt leaves the order unresolved without
+  resubmission or rejection.
+- Binary option tests check market statistics ordering and the settlement refresh cooldown.
+
+### Limits
+
+These tests do not establish deterministic market or conditional orders, resolution of late
+receipts, engine reconciliation, or end-to-end binary option settlement. The comparison excludes
+live venue state, TCP, TLS, WebSocket handshake keys, and operating system scheduling.
+
 ## Contributing
 
 :::info

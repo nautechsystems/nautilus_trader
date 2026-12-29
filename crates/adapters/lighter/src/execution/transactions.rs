@@ -23,6 +23,7 @@ use std::{
 };
 
 use anyhow::Context;
+use nautilus_common::live::dst::{task, time};
 use nautilus_core::{
     UUID4, UnixNanos,
     time::{AtomicTime, get_atomic_clock_realtime},
@@ -284,8 +285,9 @@ impl NonceRefreshRetry {
 
             loop {
                 tokio::select! {
+                    biased;
                     () = self.cancellation_token.cancelled() => return,
-                    () = tokio::time::sleep(retry_delay) => {}
+                    () = time::sleep(retry_delay) => {}
                 }
 
                 if self.ws_client.connection_epoch() != connection_epoch
@@ -295,6 +297,7 @@ impl NonceRefreshRetry {
                 }
 
                 let _refresh_guard = tokio::select! {
+                    biased;
                     () = self.cancellation_token.cancelled() => return,
                     guard = self.submission_gate.write() => guard,
                 };
@@ -306,6 +309,7 @@ impl NonceRefreshRetry {
                 }
 
                 let result = tokio::select! {
+                    biased;
                     () = self.cancellation_token.cancelled() => return,
                     result = refresh_nonce_baseline(
                         &self.dispatch, &self.http_client, &credential, connection_epoch,
@@ -414,7 +418,7 @@ impl TxSendSequencer {
             }
 
             if changed.changed().await.is_err() {
-                tokio::task::yield_now().await;
+                task::yield_now().await;
             }
         }
     }
@@ -627,7 +631,7 @@ impl FanoutDispatchContext {
             .context("scheduled cancellation deadline overflows milliseconds")?;
         let cancellation = self.pending_tasks.cancellation_token().child_token();
         let _guard = cancellation.clone().drop_guard();
-        tokio::time::timeout(
+        time::timeout(
             SCHEDULED_CANCEL_REQUEST_TIMEOUT,
             self.send_cancel_all(
                 LighterCancelAllTimeInForce::Scheduled,
@@ -787,11 +791,11 @@ impl FanoutDispatchContext {
                     }
                 }
 
-                tokio::time::sleep(ACKED_ORDER_LOOKUP_DELAY).await;
+                time::sleep(ACKED_ORDER_LOOKUP_DELAY).await;
             }
         };
 
-        tokio::time::timeout(
+        time::timeout(
             if require_execution {
                 SCHEDULED_CANCEL_REQUEST_TIMEOUT
             } else {
@@ -879,7 +883,7 @@ impl FanoutDispatchContext {
                     }
                     Err(e) if should_retry_batch_signing(&e) => {
                         self.send_batch(std::mem::take(&mut batch)).await;
-                        tokio::time::sleep(retry_delay).await;
+                        time::sleep(retry_delay).await;
                         retry_delay = (retry_delay * 2).min(NONCE_REFRESH_RETRY_MAX_DELAY);
                         continue;
                     }
@@ -1628,7 +1632,7 @@ impl FanoutDispatchContext {
         // Release every signed reservation before waiting so nonce refresh can proceed.
         // Re-read pending delays on each poll so predecessor ACK extensions widen the wait.
         let mut max_batch_delay_ms = initial_max_delay_ms.min(MAX_TAKER_DELAY_MS);
-        let started_at = tokio::time::Instant::now();
+        let started_at = time::Instant::now();
 
         loop {
             let live_max_delay_ms = {
@@ -1662,7 +1666,7 @@ impl FanoutDispatchContext {
             }
 
             let remaining = ack_timeout.saturating_sub(elapsed);
-            tokio::time::sleep(remaining.min(Duration::from_millis(10))).await;
+            time::sleep(remaining.min(Duration::from_millis(10))).await;
         }
     }
 

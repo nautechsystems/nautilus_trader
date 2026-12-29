@@ -22,6 +22,7 @@ use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use nautilus_common::{
     cache::Cache,
+    live::dst::time,
     messages::{ExecutionReport, execution::GeneratePositionStatusReports},
 };
 use nautilus_core::UnixNanos;
@@ -60,7 +61,7 @@ use crate::{
 struct StartupTradeRecovery {
     cutoff: UnixNanos,
     history_start: Option<UnixNanos>,
-    deadline: tokio::time::Instant,
+    deadline: time::Instant,
     attempted: AHashSet<VenueOrderId>,
 }
 
@@ -354,7 +355,7 @@ impl LighterExecutionClient {
         orders: &[OrderStatusReport],
         fills: &mut FillSweep,
     ) -> bool {
-        if tokio::time::Instant::now() >= recovery.deadline {
+        if time::Instant::now() >= recovery.deadline {
             return false;
         }
 
@@ -417,8 +418,12 @@ impl LighterExecutionClient {
             }
         };
 
-        if tokio::time::timeout_at(deadline, lookup).await.is_err() {
-            log::warn!(target: LOG_TARGET, "Lighter startup trade lookup timed out");
+        tokio::select! {
+            biased;
+            () = lookup => {}
+            () = time::sleep_until(deadline) => {
+                log::warn!(target: LOG_TARGET, "Lighter startup trade lookup timed out");
+            }
         }
 
         true
@@ -494,7 +499,7 @@ impl LighterExecutionClient {
         let mut recovery = StartupTradeRecovery {
             cutoff: UnixNanos::from_seconds(cmd.ts_init.as_seconds()),
             history_start,
-            deadline: tokio::time::Instant::now() + TERMINAL_FILL_DELAY,
+            deadline: time::Instant::now() + TERMINAL_FILL_DELAY,
             attempted: AHashSet::new(),
         };
 
@@ -598,10 +603,14 @@ impl LighterExecutionClient {
 
             if let Some(instrument) = gap {
                 anyhow::ensure!(
-                    tokio::time::Instant::now() < recovery.deadline,
+                    time::Instant::now() < recovery.deadline,
                     "Lighter startup requires matching position and trade evidence for {instrument}",
                 );
-                let _ = tokio::time::timeout_at(recovery.deadline, notifier).await;
+                tokio::select! {
+                    biased;
+                    () = notifier => {}
+                    () = time::sleep_until(recovery.deadline) => {}
+                }
                 continue;
             }
 
@@ -1285,7 +1294,7 @@ impl LighterExecutionClient {
         scope: &AHashSet<InstrumentId>,
     ) -> Option<InstrumentId> {
         let cache = self.core.cache();
-        let mut check: AHashSet<_> = executed.keys().copied().collect();
+        let mut check: BTreeSet<_> = executed.keys().copied().collect();
 
         for position in initial.iter().chain(positions) {
             let id = position.instrument_id;

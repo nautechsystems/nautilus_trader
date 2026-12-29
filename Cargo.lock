@@ -6604,6 +6604,7 @@ dependencies = [
  "iai",
  "jiff 0.2.46",
  "log",
+ "madsim",
  "nautilus-common",
  "nautilus-core",
  "nautilus-execution",

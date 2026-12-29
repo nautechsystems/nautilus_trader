@@ -3222,15 +3222,31 @@ async fn test_reconnect_replays_authenticated_and_public_subscriptions() {
     let mut harness = ClientHarness::build(addr).await;
 
     let id = harness.instrument(PERP_MARKET_INDEX);
+    let second = harness.instrument(SECOND_MARKET_INDEX);
     let token = "schnorr-token-replay-test".to_string();
 
-    // First subscribe goes through normally; arm the drop AFTER it acks.
+    // Subscribe out of topic order so replaying in the original order would fail
+    harness
+        .client
+        .subscribe_trades(id)
+        .await
+        .expect("subscribe_trades");
+    harness
+        .client
+        .subscribe_quotes(second)
+        .await
+        .expect("subscribe second quotes");
+    harness
+        .client
+        .subscribe_quotes(id)
+        .await
+        .expect("subscribe_quotes");
     harness
         .client
         .subscribe_book(id)
         .await
         .expect("subscribe_book");
-    await_subscribe_count(&state, 1).await;
+    await_subscribe_count(&state, 4).await;
 
     state
         .drop_after_next_subscribe
@@ -3241,8 +3257,7 @@ async fn test_reconnect_replays_authenticated_and_public_subscriptions() {
         .await
         .expect("subscribe_account");
 
-    // The server records the second subscribe, acks it, then closes.
-    await_subscribe_count(&state, 2).await;
+    await_subscribe_count(&state, 5).await;
 
     // Drain events until Reconnected lands. The network layer reconnects
     // after `RECONNECT_BASE_BACKOFF` (250 ms) plus jitter, so a few seconds
@@ -3267,34 +3282,20 @@ async fn test_reconnect_replays_authenticated_and_public_subscriptions() {
         "first replacement connection must own epoch 1",
     );
 
-    // The spawn loop replays both topics from `subscription_args`. Order is
-    // non-deterministic (DashMap iter), so assert by content.
-    await_subscribe_count(&state, 4).await;
+    await_subscribe_count(&state, 10).await;
 
     let subs = state.subscribes().await;
-    let public_count = subs
-        .iter()
-        .filter(|s| s["channel"] == "order_book/0")
-        .count();
-    let account_subs: Vec<&Value> = subs
-        .iter()
-        .filter(|s| s["channel"] == "account_all/789")
-        .collect();
-
-    assert_eq!(public_count, 2, "public channel must replay on reconnect");
     assert_eq!(
-        account_subs.len(),
-        2,
-        "auth channel must replay on reconnect",
+        subs[5..],
+        [
+            json!({"type": "subscribe", "channel": "account_all/789", "auth": token}),
+            json!({"type": "subscribe", "channel": "order_book/0"}),
+            json!({"type": "subscribe", "channel": "ticker/0"}),
+            json!({"type": "subscribe", "channel": format!("ticker/{SECOND_MARKET_INDEX}")}),
+            json!({"type": "subscribe", "channel": "trade/0"}),
+        ],
+        "every topic must replay once in topic order with its auth token",
     );
-
-    for s in account_subs {
-        assert_eq!(
-            s["auth"].as_str(),
-            Some(token.as_str()),
-            "auth token must be carried on each replay",
-        );
-    }
 
     harness.client.disconnect().await.expect("disconnect");
 }

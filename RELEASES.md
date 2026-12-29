@@ -85,6 +85,7 @@ Released on TBD (UTC).
 - Replaced `ArrayDeque` with `VecDeque` in indicators and removed the `arraydeque` dependency
 - Optimized memory use when encoding small batches of records from JSON to Arrow
 - Improved test coverage for Hyperliquid compact `l2` depth-only stream recovery
+- Added deterministic simulation tests for Lighter market data and order execution
 - Standardized the location of OKX algo order acknowledgment models
 - Optimized queue position updates in L1 backtests with queue tracking enabled
 - Optimized `OrderBook::get_avg_px_for_quantity` when the `defi` feature is disabled

@@ -15,12 +15,9 @@
 
 //! Live data client for the Lighter adapter.
 
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
-    time::Duration,
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use ahash::{AHashMap, AHashSet};
@@ -30,7 +27,11 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 use nautilus_common::{
     cache::InstrumentLookupError,
     clients::{DataClient, execute_bar_subscriptions, execute_instrument_subscriptions},
-    live::{runner::get_data_event_sender, sender::EventSender},
+    live::{
+        dst::time::{self, Duration},
+        runner::get_data_event_sender,
+        sender::EventSender,
+    },
     messages::{
         DataEvent,
         data::{
@@ -695,13 +696,14 @@ impl LighterDataClient {
                             None => {
                                 log::debug!("Lighter WebSocket next_event returned None");
                                 tokio::select! {
+                                    biased;
                                     () = cancellation_token.cancelled() => {
                                         log::debug!(
                                             "Lighter WebSocket consumption loop cancelled"
                                         );
                                         break;
                                     }
-                                    () = tokio::time::sleep(tokio::time::Duration::from_secs(1)) => {}
+                                    () = time::sleep(Duration::from_secs(1)) => {}
                                 }
                             }
                         }
@@ -792,9 +794,10 @@ impl LighterDataClient {
 
         let future = async move {
             loop {
-                let sleep = tokio::time::sleep(interval);
+                let sleep = time::sleep(interval);
                 tokio::pin!(sleep);
                 tokio::select! {
+                    biased;
                     () = cancellation.cancelled() => {
                         log::debug!("Lighter instrument refresh task cancelled");
                         break;
@@ -2028,7 +2031,7 @@ async fn run_binary_option_window_loop(ctx: &BinaryOptionRefreshContext) {
         let next_delay = ctx.lifecycle.next_window_boundary_delay(now);
         match next_delay {
             Some(delay) => {
-                let sleep = tokio::time::sleep(delay);
+                let sleep = time::sleep(delay);
                 tokio::pin!(sleep);
                 tokio::select! {
                     biased;
@@ -2141,7 +2144,7 @@ async fn run_binary_option_refresh_loop(
                 guard,
             } => {
                 delayed_retries.push(async move {
-                    tokio::time::sleep(delay).await;
+                    time::sleep(delay).await;
                     (instrument_id, market_id, next_attempt, allow_retries, guard)
                 });
             }
@@ -4644,7 +4647,7 @@ mod tests {
 
         // Exhausting a cycle without confirmation enforces a cooldown instead of
         // immediately restarting another full retry cycle.
-        let now = std::time::Instant::now();
+        let now = time::Instant::now();
         lifecycle.finish_settlement_refresh_at(18_954, false, now);
         assert_eq!(lifecycle.try_begin_settlement_refresh_at(18_954, now), None);
         assert_eq!(

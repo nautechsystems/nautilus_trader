@@ -52,6 +52,7 @@ use nautilus_common::{
     clients::{ExecutionClient, ExecutionReportTask},
     enums::{LogColor, LogLevel},
     live::{
+        dst::time,
         runner::{get_exec_event_sender, try_get_data_event_sender, try_get_exec_event_sender},
         timer::LiveTimer,
     },
@@ -528,8 +529,8 @@ impl LighterExecutionClient {
             Duration::from_secs(((timeout_secs - SCHEDULED_CANCEL_MIN_DELAY_SECS) / 3).min(60));
 
         self.scheduled_cancel_handle.spawn(async move {
-            let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + refresh_interval, refresh_interval);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut interval = time::interval_at(time::Instant::now() + refresh_interval, refresh_interval);
+            interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
 
             loop {
                 tokio::select! {
@@ -901,7 +902,7 @@ impl LighterExecutionClient {
 
         let account_index = credential.account_index();
 
-        match tokio::time::timeout(
+        match time::timeout(
             ACCOUNT_SNAPSHOT_TIMEOUT,
             self.http_client.get_account_detail(account_index),
         )
@@ -1176,7 +1177,7 @@ impl LighterExecutionClient {
                             "Refreshing Lighter auth token immediately after reconnect: account_index={account_index}",
                         );
                     }
-                    () = tokio::time::sleep(next_refresh_delay) => {}
+                    () = time::sleep(next_refresh_delay) => {}
                 }
 
                 let outcome = refresh_auth_token_until_rotated(
@@ -1375,7 +1376,7 @@ where
     Subscribe: FnMut(LighterWsChannel, SecretString) -> SubscribeFuture,
     SubscribeFuture: Future<Output = Result<(), crate::websocket::error::LighterWsError>>,
 {
-    let retry_started = tokio::time::Instant::now();
+    let retry_started = time::Instant::now();
     let mut retry_delay = backoff.initial_delay.min(backoff.max_delay);
     let mut attempt = 1_u32;
 
@@ -1459,8 +1460,9 @@ async fn sleep_or_auth_token_refresh_cancelled(
     cancellation_token: &CancellationToken,
 ) -> bool {
     tokio::select! {
+        biased;
         () = cancellation_token.cancelled() => false,
-        () = tokio::time::sleep(duration) => true,
+        () = time::sleep(duration) => true,
     }
 }
 
@@ -1796,7 +1798,7 @@ impl ExecutionClient for LighterExecutionClient {
         if let Some(detail) = &account_detail {
             self.log_account_tier(detail);
 
-            let _ = tokio::time::timeout(
+            let _ = time::timeout(
                 REFERRAL_ATTRIBUTION_TIMEOUT,
                 self.apply_referral_attribution(detail),
             )
@@ -2943,7 +2945,7 @@ mod tests {
 
     use nautilus_common::{
         clients::ExecutionClient,
-        live::{get_runtime, runner::replace_exec_event_sender},
+        live::runner::replace_exec_event_sender,
         messages::ExecutionEvent,
         msgbus::{publish_instrument, switchboard::get_instrument_topic},
         testing::wait_until_async,
@@ -3713,7 +3715,8 @@ mod tests {
 
         client
             .ws_stream_handle
-            .insert(get_runtime().spawn(std::future::pending()));
+            .spawn(std::future::pending())
+            .expect("stream task spawn");
 
         client.begin_session_shutdown();
         client

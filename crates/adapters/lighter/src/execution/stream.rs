@@ -20,7 +20,7 @@ use std::{
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
-use nautilus_common::messages::ExecutionReport;
+use nautilus_common::{live::dst::time, messages::ExecutionReport};
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_live::ExecutionEventEmitter;
 use nautilus_model::{
@@ -775,13 +775,14 @@ impl LighterExecutionClient {
                             None => {
                                 log::debug!(target: LOG_TARGET, "Lighter execution next_event returned None");
                                 tokio::select! {
+                                    biased;
                                     () = cancellation_token.cancelled() => {
                                         log::debug!(
                                             target: LOG_TARGET, "Lighter execution consumption loop cancelled"
                                         );
                                         break;
                                     }
-                                    () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                                    () = time::sleep(Duration::from_secs(1)) => {}
                                 }
                             }
                         }
@@ -1069,7 +1070,7 @@ fn defer_owned_order(
         .filter(|terminal| terminal.requires_complete_fills())
     {
         if refresh_held_terminal(terminal, order) {
-            terminal.retry_at = tokio::time::Instant::now();
+            terminal.retry_at = time::Instant::now();
             terminal.attempts = 0;
             drop(terminals);
             release_terminal(cloid, false, dispatch, emitter, events);

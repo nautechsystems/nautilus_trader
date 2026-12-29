@@ -769,7 +769,7 @@ async fn handle_ws_upgrade(
 
 /// Build the typed `subscribed/account_all_*` payload the venue emits after
 /// each account subscribe ack. Returns `None` for non-account channels.
-fn account_subscribed_frame(channel: &str) -> Option<Value> {
+pub(super) fn account_subscribed_frame(channel: &str) -> Option<Value> {
     if channel.starts_with("account_tx:") {
         Some(json!({"type": "subscribed/account_tx", "channel": channel}))
     } else if channel.starts_with("account_all_orders:") {
@@ -1121,7 +1121,7 @@ async fn start_server() -> (SocketAddr, Arc<TestServerState>) {
     (addr, state)
 }
 
-fn build_config(addr: SocketAddr) -> LighterExecutionClientConfig {
+pub(super) fn build_config(addr: SocketAddr) -> LighterExecutionClientConfig {
     // Pin every credential field explicitly so a stray `LIGHTER_*` env var
     // cannot leak into a test.
     LighterExecutionClientConfig {
@@ -1282,7 +1282,7 @@ fn build_client_with(
     build_client_with_cache(config, cache)
 }
 
-fn build_client_with_data_rx(
+pub(super) fn build_client_with_data_rx(
     config: LighterExecutionClientConfig,
 ) -> (
     LighterExecutionClient,
@@ -1550,7 +1550,7 @@ async fn assert_local_order_denied_once(
     reason
 }
 
-fn make_limit_order(
+pub(super) fn make_limit_order(
     id: &str,
     side: OrderSide,
     qty: Quantity,
@@ -1672,7 +1672,7 @@ fn make_stop_market_order_with_tif(
     )
 }
 
-fn cache_order(cache: &Rc<RefCell<Cache>>, order: OrderAny) {
+pub(super) fn cache_order(cache: &Rc<RefCell<Cache>>, order: OrderAny) {
     cache
         .borrow_mut()
         .add_order(order, None, Some(client_id()), false)
@@ -1733,7 +1733,7 @@ fn cache_pending_cancel_order(
         .expect("apply OrderPendingCancel");
 }
 
-fn submit_command(order: &OrderAny) -> SubmitOrder {
+pub(super) fn submit_command(order: &OrderAny) -> SubmitOrder {
     SubmitOrder::from_order(
         order,
         order.trader_id(),
@@ -8417,7 +8417,7 @@ fn http_orders_payload(orders: &[Value], next_cursor: Option<&str>) -> Value {
     })
 }
 
-fn http_order_fixture(
+pub(super) fn http_order_fixture(
     order_id: &str,
     client_order_id: &str,
     status: &str,
@@ -8464,7 +8464,7 @@ fn http_order_fixture(
     })
 }
 
-fn http_trade_fixture(trade_id: i64, bid_client_id: i64) -> Value {
+pub(super) fn http_trade_fixture(trade_id: i64, bid_client_id: i64) -> Value {
     json!({
         "trade_id": trade_id,
         "trade_id_str": trade_id.to_string(),
@@ -13435,7 +13435,7 @@ async fn test_acknowledged_modify_failure_recovers_rejection(
     client.disconnect().await.unwrap();
 }
 
-fn modify_command(id: ClientOrderId, venue: VenueOrderId, price: &str) -> ModifyOrder {
+pub(super) fn modify_command(id: ClientOrderId, venue: VenueOrderId, price: &str) -> ModifyOrder {
     ModifyOrder::new(
         trader_id(),
         Some(client_id()),

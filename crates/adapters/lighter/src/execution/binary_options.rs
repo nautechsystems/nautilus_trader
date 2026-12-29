@@ -26,7 +26,7 @@ use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use dashmap::DashMap;
 use nautilus_common::{
-    live::{runner::try_get_data_event_sender, sender::EventSender},
+    live::{dst::time, runner::try_get_data_event_sender, sender::EventSender},
     messages::{
         DataEvent,
         execution::{GenerateOrderStatusReports, ModifyOrder},
@@ -146,7 +146,7 @@ impl LighterExecutionClient {
         };
 
         let data_sender = try_get_data_event_sender();
-        let result = tokio::time::timeout(
+        let result = time::timeout(
             BINARY_OPTIONS_STARTUP_RECOVERY_TIMEOUT,
             self.recover_account_binary_options_inner(
                 credential,
@@ -625,8 +625,9 @@ pub(super) fn spawn_binary_option_periodic_refresh(client: &LighterExecutionClie
     if let Err(e) = client.pending_tasks.spawn(async move {
         loop {
             tokio::select! {
+                biased;
                 () = cancellation_token.cancelled() => return,
-                () = tokio::time::sleep(BINARY_OPTION_REFRESH_INTERVAL) => {}
+                () = time::sleep(BINARY_OPTION_REFRESH_INTERVAL) => {}
             }
 
             if let Err(e) = refresh_binary_option_markets(

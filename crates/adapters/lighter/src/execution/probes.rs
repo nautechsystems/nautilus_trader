@@ -24,7 +24,7 @@ use std::{
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
-use nautilus_common::messages::execution::QueryOrder;
+use nautilus_common::{live::dst::time, messages::execution::QueryOrder};
 use nautilus_core::{
     UnixNanos,
     time::{AtomicTime, get_atomic_clock_realtime},
@@ -329,8 +329,9 @@ pub(super) async fn run_order_probe(
     let lookup_delay =
         ACKED_ORDER_LOOKUP_DELAY.saturating_add(Duration::from_millis(initial_delay_ms));
     tokio::select! {
+        biased;
         () = context.cancellation_token.cancelled() => return,
-        () = tokio::time::sleep(lookup_delay) => {}
+        () = time::sleep(lookup_delay) => {}
     }
 
     if let Some(pending) = action {
@@ -609,8 +610,9 @@ async fn probe_acked_action(
 
         if attempt < ACKED_ORDER_PROBE_ATTEMPTS {
             tokio::select! {
+                biased;
                 () = context.cancellation_token.cancelled() => return Ok(()),
-                () = tokio::time::sleep(ACKED_ORDER_LOOKUP_DELAY) => {}
+                () = time::sleep(ACKED_ORDER_LOOKUP_DELAY) => {}
             }
         }
     }
@@ -661,8 +663,9 @@ async fn await_acked_delayed_execution(tx_hash: &str, context: &AckedOrderProbeC
         }
 
         let cancelled = tokio::select! {
+            biased;
             () = context.cancellation_token.cancelled() => true,
-            () = tokio::time::sleep(Duration::from_millis(extra_ms)) => false,
+            () = time::sleep(Duration::from_millis(extra_ms)) => false,
         };
 
         if cancelled {
@@ -712,7 +715,7 @@ pub(super) async fn recover_terminal_modify(
             .dispatch
             .clear_terminal_modify_recovery_request(&cloid, pending);
 
-        let resolved = match tokio::time::timeout(
+        let resolved = match time::timeout(
             TERMINAL_RECOVERY_TIMEOUT,
             probe_acked_action_once(pending, context),
         )
@@ -1467,7 +1470,7 @@ pub(super) fn flush_modify_events(
             let terminal = terminals.entry(cloid).or_insert(PendingTerminal {
                 order,
                 event: None,
-                retry_at: tokio::time::Instant::now(),
+                retry_at: time::Instant::now(),
                 attempts: 0,
             });
 
@@ -1634,8 +1637,9 @@ async fn probe_acked_create(
 
         if attempt < ACKED_ORDER_PROBE_ATTEMPTS {
             tokio::select! {
+                biased;
                 () = context.cancellation_token.cancelled() => return Ok(()),
-                () = tokio::time::sleep(ACKED_ORDER_LOOKUP_DELAY) => {}
+                () = time::sleep(ACKED_ORDER_LOOKUP_DELAY) => {}
             }
         }
     }
@@ -2455,7 +2459,7 @@ pub(super) async fn query_unanswered_create(
 
     let filled = order.status == LighterOrderStatus::Filled;
     let trades = if filled {
-        let trades = tokio::time::timeout(
+        let trades = time::timeout(
             TERMINAL_RECOVERY_TIMEOUT,
             collect_order_trades(order.market_index, order.order_index, context),
         )

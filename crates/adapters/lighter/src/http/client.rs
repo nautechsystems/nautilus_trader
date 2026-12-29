@@ -557,7 +557,9 @@ impl LighterRawHttpClient {
     {
         let url = self.url(endpoint);
         let rate_limit_keys = Self::rate_limit_keys(endpoint);
-        self.retry_manager
+
+        let request = self
+            .retry_manager
             .invocation(
                 endpoint,
                 || {
@@ -585,8 +587,11 @@ impl LighterRawHttpClient {
                 |e| create_lighter_http_timeout_error(e.to_string()),
             )
             .retry_delay(&LighterHttpError::retry_after)
-            .execute()
-            .await
+            .execute();
+
+        #[cfg(all(feature = "simulation", madsim))]
+        let request = Box::pin(request);
+        request.await
     }
 
     // Single-shot: sendTx / sendTxBatch carry a signed nonce; transport-layer
@@ -1623,7 +1628,7 @@ impl LighterHttpClient {
         let market_id = self.market_index(instrument)?;
         let resolution = LighterCandleResolution::try_from(&bar_type)?;
         let interval_ms = resolution.interval_millis();
-        let now = Timestamp::now();
+        let now = self.clock.get_time_ns().to_datetime_utc();
 
         let Some(range) = HistoryRange::new(
             start,
@@ -1749,7 +1754,7 @@ impl LighterHttpClient {
         let market_id = self.market_index(instrument)?;
         let resolution = LighterFundingResolution::OneHour;
         let interval_ms = resolution.interval_millis();
-        let now = Timestamp::now();
+        let now = self.clock.get_time_ns().to_datetime_utc();
 
         let Some(range) = HistoryRange::new(
             start,
