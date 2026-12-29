@@ -34,10 +34,11 @@ use nautilus_live::{
     task::{TaskJoinOutcome, TaskSlot, finish_task},
 };
 use nautilus_model::{
-    enums::OrderType,
+    enums::{OrderStatus, OrderType},
     identifiers::{ClientOrderId, InstrumentId, VenueOrderId},
     instruments::Instrument,
     reports::OrderStatusReport,
+    types::Quantity,
 };
 use nautilus_network::websocket::TransportBackend;
 use parking_lot::{Mutex, RwLock};
@@ -326,6 +327,7 @@ async fn close_recovery_listen_key(ctx: &RecoveryCtx) -> anyhow::Result<()> {
 struct TrackedOrder {
     instrument_id: InstrumentId,
     order_type: OrderType,
+    quantity: Quantity,
     update: Option<OrderUpdate>,
     /// Report from the first open orders, used if the order's own query returns none.
     first_report: Option<OrderStatusReport>,
@@ -356,6 +358,7 @@ async fn request_open_order_snapshot(ctx: &RecoveryCtx) -> anyhow::Result<OpenOr
             let order = TrackedOrder {
                 instrument_id: entry.instrument_id,
                 order_type: entry.order_type,
+                quantity: entry.quantity,
                 update: state.current_order_update(entry.key()),
                 first_report: None,
             };
@@ -666,6 +669,22 @@ fn emit_recovered_reports(
 
     for mut report in reports {
         if let Some(client_order_id) = report.client_order_id {
+            if report.quantity.is_zero() {
+                // Binance reports a close-all algo order without a quantity, and the engine
+                // rejects every fill of an order updated to zero.
+                let identity = state.order_identities.get(&client_order_id);
+                let quantity = identity.map(|identity| identity.quantity).or_else(|| {
+                    let order = snapshot.tracked.get(&client_order_id);
+                    order.map(|order| order.quantity)
+                });
+
+                if report.order_status == OrderStatus::Filled {
+                    report.quantity = report.filled_qty;
+                } else if let Some(quantity) = quantity {
+                    report.quantity = quantity.max(report.filled_qty);
+                }
+            }
+
             if state.order_identities.contains_key(&client_order_id) {
                 state.insert_accepted(client_order_id);
             } else if snapshot.tracked.contains_key(&client_order_id)
@@ -770,7 +789,7 @@ mod tests {
     use nautilus_live::ExecutionEventEmitter;
     use nautilus_model::{
         accounts::MarginAccount,
-        enums::{AccountType, OrderSide, OrderStatus, OrderType},
+        enums::{AccountType, OrderSide},
         events::account::stubs::margin_account_state,
         identifiers::{
             AccountId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, TraderId,
@@ -778,7 +797,7 @@ mod tests {
         },
         instruments::stubs::crypto_perpetual_ethusdt,
         orders::{Order, OrderTestBuilder, stubs::TestOrderEventStubs},
-        types::{Currency, Price, Quantity},
+        types::{Currency, Price},
     };
     use rstest::rstest;
     use rust_decimal::Decimal;
@@ -1482,6 +1501,7 @@ mod tests {
         /// Answers to the first order queries, null for an unknown order.
         stale_orders: Vec<Value>,
         algo_orders: Vec<Value>,
+        open_algo: Value,
         stream: Vec<Value>,
         connected: AtomicBool,
         open_queried: AtomicBool,
@@ -1498,6 +1518,7 @@ mod tests {
                 orders: Vec::new(),
                 stale_orders: Vec::new(),
                 algo_orders: Vec::new(),
+                open_algo: json!([]),
                 stream: Vec::new(),
                 connected: AtomicBool::new(false),
                 open_queried: AtomicBool::new(false),
@@ -1534,7 +1555,7 @@ mod tests {
             "/fapi/v1/openOrders" => Some(venue.open_at_connect.clone()),
             "/fapi/v1/openAlgoOrders" => {
                 let fails = drained && venue.open_after_drain == Some(Value::Null);
-                (!fails).then(|| json!([]))
+                (!fails).then(|| venue.open_algo.clone())
             }
             "/fapi/v1/algoOrder" => find(
                 &venue.algo_orders,
@@ -1784,14 +1805,16 @@ mod tests {
             )
             .await;
             for update in updates {
-                yield if update["e"] == "TRADE_LITE" {
-                    BinanceFuturesWsStreamsMessage::TradeLite(Box::new(
+                yield match update["e"].as_str().unwrap() {
+                    "TRADE_LITE" => BinanceFuturesWsStreamsMessage::TradeLite(Box::new(
                         serde_json::from_value(update).unwrap(),
-                    ))
-                } else {
-                    BinanceFuturesWsStreamsMessage::OrderUpdate(Box::new(
+                    )),
+                    "ALGO_UPDATE" => BinanceFuturesWsStreamsMessage::AlgoUpdate(Box::new(
                         serde_json::from_value(update).unwrap(),
-                    ))
+                    )),
+                    _ => BinanceFuturesWsStreamsMessage::OrderUpdate(Box::new(
+                        serde_json::from_value(update).unwrap(),
+                    )),
                 };
             }
             venue.old_stream_drained.store(true, Ordering::SeqCst);
@@ -2377,6 +2400,153 @@ mod tests {
         let cache = cache.borrow();
         let order = cache.order(&ClientOrderId::from("O-1")).unwrap();
         assert_eq!(order.filled_qty(), Quantity::from("10.000"));
+        assert_eq!(order.status(), OrderStatus::Filled);
+    }
+
+    /// A close-all algo order, which Binance returns with a zero quantity.
+    fn close_all_order(status: &str, filled: &str, avg_price: &str) -> Value {
+        json!({
+            "algoId": 2,
+            "clientAlgoId": encode_broker_id(
+                &ClientOrderId::from("O-1"),
+                BINANCE_NAUTILUS_FUTURES_BROKER_ID,
+            ),
+            "algoType": "CONDITIONAL",
+            "orderType": "STOP_MARKET",
+            "symbol": "ETHUSDT",
+            "side": "BUY",
+            "positionSide": "BOTH",
+            "quantity": "0",
+            "closePosition": true,
+            "actualQty": filled,
+            "actualPrice": avg_price,
+            "algoStatus": status,
+            "triggerPrice": "2000",
+            "actualOrderId": if status == "NEW" { "" } else { "7" },
+        })
+    }
+
+    /// The matching-engine trade that fills a close-all order.
+    fn close_all_trade(filled: &str) -> Value {
+        let mut trade = stream_update("O-1", "TRADE", "FILLED", 1, (filled, filled));
+        trade["o"]["o"] = json!("MARKET");
+        trade["o"]["ot"] = json!("STOP_MARKET");
+        trade["o"]["q"] = json!(filled);
+        trade["o"]["cp"] = json!(true);
+        trade
+    }
+
+    #[rstest]
+    #[case::below_tracked_quantity("6", "2000", true, OrderStatus::Canceled)]
+    #[case::tracked_quantity("10", "2000", true, OrderStatus::Filled)]
+    #[case::above_tracked_quantity("12", "2000", true, OrderStatus::Filled)]
+    #[case::trade_lost_in_gap("10", "2000", false, OrderStatus::Filled)]
+    #[case::report_without_price("10", "0", true, OrderStatus::Filled)]
+    #[tokio::test]
+    async fn test_recovery_books_close_all_fill_when_matching_engine_lookup_fails(
+        #[case] filled: &str,
+        #[case] avg_price: &str,
+        #[case] trade_repeated: bool,
+        #[case] expected_status: OrderStatus,
+        #[values(false, true)] closed_by_old_stream: bool,
+        #[values(false, true)] use_trade_lite: bool,
+    ) {
+        let stream = if trade_repeated {
+            let mut trade_lite = stream_trade_lite("O-1", 1, filled);
+            trade_lite["q"] = json!(filled);
+            vec![trade_lite, close_all_trade(filled)]
+        } else {
+            Vec::new()
+        };
+        let stream_len = stream.len();
+        let order = close_all_order("FINISHED", filled, avg_price);
+        let finished = json!({
+            "e": "ALGO_UPDATE", "T": 3_000, "E": 3_000,
+            "o": {
+                "caid": order["clientAlgoId"], "aid": 2, "at": "CONDITIONAL", "o": "STOP_MARKET",
+                "s": "ETHUSDT", "S": "BUY", "ps": "BOTH", "f": "GTC", "q": "0", "X": "FINISHED",
+                "ai": "7", "ap": avg_price, "aq": filled, "act": "MARKET", "tp": "2000", "p": "0",
+                "wt": "CONTRACT_PRICE", "pm": "NONE", "cp": true, "pP": false, "R": true,
+                "tt": 0, "gtd": 0
+            }
+        });
+        let (venue, mut ctx, mut events, server) = start_gap_venue(GapVenue {
+            algo_orders: vec![order],
+            stream,
+            ..Default::default()
+        })
+        .await;
+        Arc::get_mut(&mut ctx.dispatch_ctx).unwrap().use_trade_lite = use_trade_lite;
+        track_order(&ctx, ClientOrderId::from("O-1"), OrderType::StopMarket);
+        let old_events = if closed_by_old_stream {
+            vec![finished]
+        } else {
+            Vec::new()
+        };
+        spawn_old_stream(&ctx, venue, old_events).await;
+
+        let events = recover_and_drain(&ctx, &mut events, stream_len).await;
+        server.abort();
+
+        let cache = apply_to_engine("O-1", Some(OrderType::StopMarket), &events);
+        let cache = cache.borrow();
+        let order = cache.order(&ClientOrderId::from("O-1")).unwrap();
+        let expected = Decimal::from_str(filled).unwrap();
+        assert_eq!(order.filled_qty().as_decimal(), expected);
+        assert_eq!(order.status(), expected_status);
+        let positions = cache.positions(None, None, None, None, None);
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].quantity.as_decimal(), expected);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_recovery_fills_close_all_order_when_child_has_no_quantity() {
+        let mut child = venue_order("O-1", "FILLED", "6", 3_000);
+        child["origQty"] = json!("0");
+        let (_venue, ctx, mut events, server) = start_gap_venue(GapVenue {
+            orders: vec![child],
+            algo_orders: vec![close_all_order("FINISHED", "6", "2000")],
+            stream: vec![close_all_trade("6")],
+            ..Default::default()
+        })
+        .await;
+        track_order(&ctx, ClientOrderId::from("O-1"), OrderType::StopMarket);
+
+        let events = recover_and_drain(&ctx, &mut events, 1).await;
+        server.abort();
+
+        let cache = apply_to_engine("O-1", Some(OrderType::StopMarket), &events);
+        let cache = cache.borrow();
+        let order = cache.order(&ClientOrderId::from("O-1")).unwrap();
+        assert_eq!(order.filled_qty(), Quantity::from("6.000"));
+        assert_eq!(order.status(), OrderStatus::Filled);
+    }
+
+    #[rstest]
+    #[case("6")]
+    #[case("10")]
+    #[case("12")]
+    #[tokio::test]
+    async fn test_recovery_keeps_open_close_all_order_fillable(#[case] filled: &str) {
+        let (_venue, ctx, mut events, server) = start_gap_venue(GapVenue {
+            open_algo: json!([close_all_order("NEW", "0", "0")]),
+            stream: vec![close_all_trade(filled)],
+            ..Default::default()
+        })
+        .await;
+        track_order(&ctx, ClientOrderId::from("O-1"), OrderType::StopMarket);
+
+        let events = recover_and_drain(&ctx, &mut events, 1).await;
+        server.abort();
+
+        let cache = apply_to_engine("O-1", Some(OrderType::StopMarket), &events);
+        let cache = cache.borrow();
+        let order = cache.order(&ClientOrderId::from("O-1")).unwrap();
+        assert_eq!(
+            order.filled_qty().as_decimal(),
+            Decimal::from_str(filled).unwrap()
+        );
         assert_eq!(order.status(), OrderStatus::Filled);
     }
 
