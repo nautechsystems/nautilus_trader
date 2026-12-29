@@ -1515,7 +1515,7 @@ adapter treats the change as a book epoch transition:
    prices must fit the new grid. If it reports a tick, that tick must match. Otherwise the
    snapshot must be no older than the tick change. When the adapter discards the baseline, including
    on reconnect or delta unsubscription, it checks the next snapshot against the same grid.
-   After reseeding, it still rejects off-grid frames at the replacement snapshot's venue timestamp
+   After reseeding, it still rejects off-grid frames that are no newer than the replacement snapshot
    until it publishes a newer book update.
 
 Trade ticks and the instrument update flow through unchanged. Quote handling follows
