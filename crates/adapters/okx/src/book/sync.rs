@@ -70,8 +70,11 @@ impl BookSyncTracker {
         cancel
     }
 
-    pub(crate) fn remove(&self, instrument_id: InstrumentId) {
-        self.books.lock().remove(&instrument_id);
+    pub(crate) fn remove(&self, instrument_id: InstrumentId) -> bool {
+        self.books
+            .lock()
+            .remove(&instrument_id)
+            .is_some_and(|book| book.is_send_pending())
     }
 
     pub(crate) fn clear(&self) {
@@ -611,7 +614,7 @@ mod tests {
             0 => {
                 assert!(tracker.record_snapshot(id, now));
             }
-            1 => tracker.remove(id),
+            1 => assert!(!tracker.remove(id)),
             2 => {
                 tracker.record_subscription(id, now, SnapshotGate::default());
             }
@@ -945,8 +948,9 @@ mod tests {
         channels.insert(instrument_id, OKXBookChannel::Book);
         tracker.record_subscription(instrument_id, now, SnapshotGate::default());
         let obsolete = tracker.claim_recovery(instrument_id).unwrap();
+
         match boundary {
-            0 => tracker.remove(instrument_id),
+            0 => assert!(!tracker.remove(instrument_id)),
             1 => {
                 obsolete.outcome.send_replace(BookRecoveryOutcome::Accepted);
                 tracker.reset_sequences(&channels, BookChannelScope::Public);

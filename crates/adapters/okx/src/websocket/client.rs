@@ -240,6 +240,7 @@ pub struct OKXWebSocketClient {
     handler_abort: Arc<Mutex<CancellationToken>>,
     subscriptions: Arc<DashMap<String, OKXSubscriptionArg>>,
     subscriptions_state: SubscriptionState,
+    replay_guard: Arc<Mutex<()>>,
     request_id_counter: Arc<AtomicU64>,
     instruments_cache: Arc<AtomicMap<Ustr, InstrumentAny>>,
     inst_id_code_cache: Arc<AtomicMap<Ustr, u64>>,
@@ -375,6 +376,7 @@ impl OKXWebSocketClient {
             handler_abort: Arc::new(Mutex::new(CancellationToken::new())),
             subscriptions,
             subscriptions_state,
+            replay_guard: Arc::new(Mutex::new(())),
             request_id_counter: Arc::new(AtomicU64::new(1)),
             instruments_cache: Arc::new(AtomicMap::new()),
             inst_id_code_cache: Arc::new(AtomicMap::new()),
@@ -806,7 +808,7 @@ impl OKXWebSocketClient {
             let subscriptions_state = self.subscriptions_state.clone();
             let clock = self.clock;
             let credential = self.credential.clone();
-            let cmd_tx_for_reconnect = cmd_tx.clone();
+            let replay_guard = Arc::clone(&self.replay_guard);
             let subscriptions = self.subscriptions.clone();
             let ws_client = Arc::clone(&ws_client);
             let auth_timeout_secs = self.auth_timeout_secs;
@@ -828,17 +830,12 @@ impl OKXWebSocketClient {
                 );
 
                 let resubscribe_all = || {
-                    subscriptions
-                        .retain(|topic, _| is_topic_subscribed(&subscriptions_state, topic));
-
-                    let args = subscription_args(&subscriptions, &subscriptions_state);
-                    for chunk in subscription_arg_batches(&args) {
-                        if let Err(e) = cmd_tx_for_reconnect.send(HandlerCommand::Subscribe {
-                            args: chunk.to_vec(),
-                        }) {
-                            log::error!("Failed to send resubscribe command: error={e}");
-                        }
-                    }
+                    replay_subscriptions(
+                        &subscriptions,
+                        &subscriptions_state,
+                        &replay_guard,
+                        &cmd_tx,
+                    );
                 };
 
                 loop {
@@ -1169,25 +1166,28 @@ impl OKXWebSocketClient {
         self.send_subscription(&sender, &args, false)
     }
 
+    fn subscription_sender(
+        &self,
+    ) -> Result<
+        tokio::sync::RwLockReadGuard<'_, tokio::sync::mpsc::UnboundedSender<HandlerCommand>>,
+        OKXWsError,
+    > {
+        // The data client serializes sender publication with its subscription commands
+        self.cmd_tx.try_read().map_err(|_| {
+            OKXWsError::HandlerUnavailable("WebSocket handler sender is being replaced".into())
+        })
+    }
+
     pub(crate) fn queue_quote_subscription(
         &self,
         instrument_id: InstrumentId,
         channel: OKXWsChannel,
         subscribe: bool,
     ) -> Result<(), OKXWsError> {
-        // The data client owns sender publication and serializes it with quote commands
-        let sender = self.cmd_tx.try_read().map_err(|_| {
-            OKXWsError::HandlerUnavailable("WebSocket handler sender is being replaced".into())
-        })?;
+        let sender = self.subscription_sender()?;
 
-        let args = [OKXSubscriptionArg {
-            channel,
-            inst_type: None,
-            inst_family: None,
-            inst_id: Some(instrument_id.symbol.inner()),
-        }];
-
-        self.send_subscription(&sender, &args, subscribe)
+        let arg = instrument_subscription_arg(instrument_id, channel);
+        self.send_subscription(&sender, &[arg], subscribe)
     }
 
     fn send_subscription(
@@ -1354,43 +1354,63 @@ impl OKXWebSocketClient {
             .await
     }
 
-    pub(crate) async fn subscribe_book_channel(
+    pub(crate) fn queue_book_subscription(
         &self,
         instrument_id: InstrumentId,
         channel: OKXBookChannel,
         cancel: CancellationToken,
         gate: SnapshotGate,
-    ) -> Result<(), OKXWsError> {
+    ) -> impl Future<Output = Result<(), OKXWsError>> + use<> {
         let (completion, receiver) = tokio::sync::oneshot::channel();
-        let sender = self.cmd_tx.read().await;
 
-        if cancel.is_cancelled() {
-            return Ok(());
+        let queued = self.subscription_sender().and_then(|sender| {
+            let _replay = self.replay_guard.lock();
+
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+
+            let subscription =
+                instrument_subscription_arg(instrument_id, ws_channel_for_book(channel));
+
+            self.record_subscriptions(std::slice::from_ref(&subscription));
+            sender
+                .send(HandlerCommand::SubscribeBook {
+                    subscription,
+                    cancel: cancel.clone(),
+                    gate,
+                    completion,
+                })
+                .map_err(|e| OKXWsError::HandlerUnavailable(e.to_string()))
+        });
+
+        async move {
+            queued?;
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => Ok(()),
+                result = receiver => result.map_err(|e| OKXWsError::HandlerUnavailable(e.to_string()))?,
+            }
+        }
+    }
+
+    pub(crate) fn queue_book_unsubscription(
+        &self,
+        instrument_id: InstrumentId,
+        channel: OKXWsChannel,
+        send_pending: bool,
+    ) -> Result<(), OKXWsError> {
+        let sender = self.subscription_sender()?;
+        let _replay = self.replay_guard.lock();
+        let arg = instrument_subscription_arg(instrument_id, channel);
+
+        // A rejected unsubscribe restores the topic, but a canceled initial send has nothing to replay
+        if send_pending {
+            self.subscriptions
+                .remove(&topic_from_subscription_arg(&arg));
         }
 
-        let subscription = OKXSubscriptionArg {
-            channel: ws_channel_for_book(channel),
-            inst_type: None,
-            inst_family: None,
-            inst_id: Some(instrument_id.symbol.inner()),
-        };
-
-        self.record_subscriptions(std::slice::from_ref(&subscription));
-        sender
-            .send(HandlerCommand::SubscribeBook {
-                subscription,
-                cancel: cancel.clone(),
-                gate,
-                completion,
-            })
-            .map_err(|e| OKXWsError::HandlerUnavailable(e.to_string()))?;
-
-        drop(sender);
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => Ok(()),
-            result = receiver => result.map_err(|e| OKXWsError::HandlerUnavailable(e.to_string()))?,
-        }
+        self.send_subscription(&sender, &[arg], false)
     }
 
     /// Requests a fresh snapshot by replacing the current incremental book subscription.
@@ -3536,6 +3556,38 @@ fn authentication_timestamp(now: UnixNanos) -> String {
     now.as_seconds().to_string()
 }
 
+fn instrument_subscription_arg(
+    instrument_id: InstrumentId,
+    channel: OKXWsChannel,
+) -> OKXSubscriptionArg {
+    OKXSubscriptionArg {
+        channel,
+        inst_type: None,
+        inst_family: None,
+        inst_id: Some(instrument_id.symbol.inner()),
+    }
+}
+
+fn replay_subscriptions(
+    subscriptions: &DashMap<String, OKXSubscriptionArg>,
+    subscriptions_state: &SubscriptionState,
+    replay_guard: &Mutex<()>,
+    sender: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
+) {
+    // Keep the replay snapshot and all its batches ordered with book commands
+    let _replay = replay_guard.lock();
+    subscriptions.retain(|topic, _| is_topic_subscribed(subscriptions_state, topic));
+
+    let args = subscription_args(subscriptions, subscriptions_state);
+    for chunk in subscription_arg_batches(&args) {
+        if let Err(e) = sender.send(HandlerCommand::Subscribe {
+            args: chunk.to_vec(),
+        }) {
+            log::error!("Failed to send resubscribe command: error={e}");
+        }
+    }
+}
+
 fn subscription_args(
     subscriptions: &DashMap<String, OKXSubscriptionArg>,
     subscriptions_state: &SubscriptionState,
@@ -3912,6 +3964,175 @@ mod tests {
         assert_eq!(args[0].inst_id, retained.inst_id);
         assert_eq!(args[0].inst_type, None);
         assert_eq!(args[0].inst_family, None);
+    }
+
+    #[tokio::test]
+    async fn book_commands_and_replay_are_serialized_at_handler_wake() {
+        use std::task::{Context, Wake, Waker};
+
+        struct SubscriptionWake(Arc<Mutex<()>>);
+
+        impl Wake for SubscriptionWake {
+            fn wake(self: Arc<Self>) {
+                assert!(self.0.is_locked());
+            }
+        }
+
+        let client = OKXWebSocketClient::default();
+        let (sender, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        *client.cmd_tx.write().await = sender.clone();
+        let id = InstrumentId::from("BTC-USDT.OKX");
+        let cancel = CancellationToken::new();
+        let waker = Waker::from(Arc::new(SubscriptionWake(Arc::clone(&client.replay_guard))));
+        let mut cx = Context::from_waker(&waker);
+
+        let replay = || {
+            replay_subscriptions(
+                &client.subscriptions,
+                &client.subscriptions_state,
+                &client.replay_guard,
+                &sender,
+            );
+        };
+
+        assert!(commands.poll_recv(&mut cx).is_pending());
+        let _send = client.queue_book_subscription(
+            id,
+            OKXBookChannel::Book,
+            cancel.clone(),
+            SnapshotGate::default(),
+        );
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            HandlerCommand::SubscribeBook { .. }
+        ));
+
+        assert!(commands.poll_recv(&mut cx).is_pending());
+        replay();
+
+        let HandlerCommand::Subscribe { args } = commands.try_recv().unwrap() else {
+            panic!("Expected replay");
+        };
+
+        assert_eq!(args.len(), 1);
+        assert_eq!(topic_from_subscription_arg(&args[0]), "Books:BTC-USDT");
+
+        assert!(commands.poll_recv(&mut cx).is_pending());
+        cancel.cancel();
+        client
+            .queue_book_unsubscription(id, OKXWsChannel::Books, true)
+            .unwrap();
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            HandlerCommand::Unsubscribe { .. }
+        ));
+
+        replay();
+        assert!(commands.is_empty());
+    }
+
+    #[rstest]
+    #[case::canceled(false, false)]
+    #[case::sent(true, false)]
+    #[case::renewed(false, true)]
+    #[tokio::test]
+    async fn failed_unsubscribe_replays_only_sent_or_renewed_books(
+        #[case] sent: bool,
+        #[case] renewed: bool,
+    ) {
+        use crate::book::sync::BookSyncTracker;
+
+        let client = OKXWebSocketClient::default();
+        let tracker = BookSyncTracker::default();
+        let id = InstrumentId::from("BTC-USDT.OKX");
+        let (cmd_tx, _queued) = tokio::sync::mpsc::unbounded_channel();
+        *client.cmd_tx.write().await = cmd_tx;
+
+        let subscribe = || {
+            let gate = SnapshotGate::default();
+            gate.lock().close();
+            let cancel = tracker.record_subscription(id, time::Instant::now(), gate.clone());
+            let send =
+                client.queue_book_subscription(id, OKXBookChannel::Book, cancel, gate.clone());
+            (gate, send)
+        };
+
+        // Delay the first unsubscribe error until the second cancellation is published
+        for confirmed in [false, sent] {
+            let (gate, send) = subscribe();
+            if confirmed {
+                gate.open();
+            }
+
+            let pending = tracker.remove(id);
+            client
+                .queue_book_unsubscription(id, OKXWsChannel::Books, pending)
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(3), send)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+
+        let _renewal = renewed.then(subscribe);
+        let (deliver, raw_rx) =
+            crate::websocket::handler::channel_timestamped_messages(client.clock);
+        let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let mut handler = OKXWsFeedHandler::new(
+            Arc::new(AtomicBool::new(false)),
+            cmd_rx,
+            raw_rx,
+            out_tx,
+            AuthTracker::new(),
+            false,
+            client.subscriptions_state.clone(),
+            client.subscriptions.clone(),
+            client.clock,
+        );
+
+        let rejection = serde_json::json!({
+            "event": "error",
+            "code": "60035",
+            "msg": "Unsubscribe failed, wrong URL or channel:books,instId:BTC-USDT doesn't exist. Please use the correct URL, channel and parameters referring to API document."
+        });
+        deliver(nautilus_network::Message::text(rejection.to_string()));
+        let event = tokio::time::timeout(Duration::from_secs(3), handler.next_inbound(false))
+            .await
+            .unwrap();
+        client.subscriptions_state.reset_after_reconnect();
+        let replay = subscription_args(&client.subscriptions, &client.subscriptions_state);
+
+        assert!(
+            matches!(event, Some(OKXWsInbound::Standard(OKXWsMessage::Error(error))) if error.code == "60035")
+        );
+        let topics = replay
+            .iter()
+            .map(topic_from_subscription_arg)
+            .collect::<Vec<_>>();
+
+        if sent || renewed {
+            assert_eq!(topics, ["Books:BTC-USDT"]);
+        } else {
+            assert!(topics.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_book_enqueue_keeps_replay_intent() {
+        let ws_client = OKXWebSocketClient::default();
+        let id = InstrumentId::from("BTC-USDT.OKX");
+        let cancel = CancellationToken::new();
+        let gate = SnapshotGate::default();
+        gate.lock().close();
+
+        let send =
+            ws_client.queue_book_subscription(id, OKXBookChannel::Book, cancel, gate.clone());
+
+        assert_eq!(ws_client.get_subscriptions(id), vec![OKXWsChannel::Books]);
+        assert!(matches!(send.await, Err(OKXWsError::HandlerUnavailable(_))));
+        assert!(gate.lock().is_closed());
     }
 
     #[tokio::test]

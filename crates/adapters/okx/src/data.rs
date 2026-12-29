@@ -102,7 +102,7 @@ use crate::{
         query::GetSpreadsParams,
     },
     websocket::{
-        client::OKXWebSocketClient,
+        client::{OKXWebSocketClient, ws_channel_for_book},
         enums::OKXWsChannel,
         error::OKXWsError,
         handler::SnapshotGate,
@@ -435,64 +435,34 @@ impl OKXDataClient {
     }
 
     fn unsubscribe_book_channel(&self, instrument_id: InstrumentId) -> anyhow::Result<()> {
-        if self.http_client.is_spread(instrument_id) {
-            let ws = self.business_ws()?.clone();
-            self.book_channels.remove(&instrument_id);
-            self.book_sync.remove(instrument_id);
-            self.spawn_ws(
-                async move {
-                    ws.unsubscribe_spread_book(instrument_id)
-                        .await
-                        .context("spread book unsubscribe")
-                },
-                "spread book unsubscribe",
-            );
+        let (ws_client, channel) = if self.http_client.is_spread(instrument_id) {
+            (self.business_ws()?, OKXWsChannel::SprdBooks5)
+        } else {
+            let ws_client = self.public_ws()?;
 
-            return Ok(());
-        }
-
-        let ws = self.public_ws()?.clone();
-        let channel = self.book_channels.get_cloned(&instrument_id);
-        self.book_channels.remove(&instrument_id);
-        self.book_sync.remove(instrument_id);
-
-        self.spawn_ws(
-            async move {
-                match channel {
-                    Some(OKXBookChannel::Books50L2Tbt) => ws
-                        .unsubscribe_book50_l2_tbt(instrument_id)
-                        .await
-                        .context("books50-l2-tbt unsubscribe")?,
-                    Some(OKXBookChannel::BookL2Tbt) => ws
-                        .unsubscribe_book_l2_tbt(instrument_id)
-                        .await
-                        .context("books-l2-tbt unsubscribe")?,
-                    Some(OKXBookChannel::Book) => ws
-                        .unsubscribe_book(instrument_id)
-                        .await
-                        .context("book unsubscribe")?,
-                    Some(OKXBookChannel::BooksRpi) => ws
-                        .unsubscribe_book_rpi(instrument_id)
-                        .await
-                        .context("books-rpi unsubscribe")?,
-                    Some(OKXBookChannel::SprdBooks5) => ws
-                        .unsubscribe_book(instrument_id)
-                        .await
-                        .context("book unsubscribe")?,
-                    None => {
-                        log::warn!(
-                            "Book channel not found for {instrument_id}; unsubscribing fallback channel"
-                        );
-                        ws.unsubscribe_book(instrument_id)
-                            .await
-                            .context("book fallback unsubscribe")?;
-                    }
+            let channel = match self.book_channels.get_cloned(&instrument_id) {
+                Some(OKXBookChannel::SprdBooks5) => OKXWsChannel::Books,
+                Some(channel) => ws_channel_for_book(channel),
+                None => {
+                    log::warn!(
+                        "Book channel not found for {instrument_id}; unsubscribing fallback channel"
+                    );
+                    OKXWsChannel::Books
                 }
+            };
 
-                Ok(())
-            },
-            "order book unsubscribe",
-        );
+            (ws_client, channel)
+        };
+
+        self.book_channels.remove(&instrument_id);
+        let send_pending = self.book_sync.remove(instrument_id);
+
+        if self.tasks.is_open()
+            && let Err(e) =
+                ws_client.queue_book_unsubscription(instrument_id, channel, send_pending)
+        {
+            log::error!("Failed to queue book unsubscribe for {instrument_id}: {e}");
+        }
 
         Ok(())
     }
@@ -510,7 +480,7 @@ impl OKXDataClient {
             return Ok(());
         }
 
-        let ws = if channel == OKXBookChannel::SprdBooks5 {
+        let ws_client = if channel == OKXBookChannel::SprdBooks5 {
             self.business_ws()?.clone()
         } else {
             self.public_ws()?.clone()
@@ -526,11 +496,10 @@ impl OKXDataClient {
         let guard = cancel.clone().drop_guard();
         let tracker = self.book_sync.clone();
         let timeout = Duration::from_secs(self.config.book_snapshot_timeout_secs);
+        let send = ws_client.queue_book_subscription(instrument_id, channel, cancel.clone(), gate);
         spawn_task(&spawner.clone(), async move {
             let _guard = guard;
-            let result = ws
-                .subscribe_book_channel(instrument_id, channel, cancel.clone(), gate)
-                .await;
+            let result = send.await;
 
             if cancel.is_cancelled() {
                 return;
@@ -552,7 +521,14 @@ impl OKXDataClient {
             }
 
             if let Some(recovery) = tracker.claim_subscription_recovery(instrument_id, &cancel) {
-                spawn_recovery_task(instrument_id, channel, recovery, ws, timeout, &spawner);
+                spawn_recovery_task(
+                    instrument_id,
+                    channel,
+                    recovery,
+                    ws_client,
+                    timeout,
+                    &spawner,
+                );
             }
         });
 
@@ -3418,7 +3394,7 @@ mod tests {
             models::OKXInstrument,
             testing::{LIVE_NODE_LOCK, load_test_json},
         },
-        websocket::{client::ws_channel_for_book, enums::OKXWsChannel, messages::OKXWsFrame},
+        websocket::{enums::OKXWsChannel, messages::OKXWsFrame},
     };
 
     #[rstest]
