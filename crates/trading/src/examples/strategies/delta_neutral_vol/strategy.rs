@@ -309,26 +309,20 @@ impl DeltaNeutralVol {
             Params::new([(key.clone(), json!(iv.to_string()))].into())
         });
 
-        let order = self.order().limit(
-            instrument_id,
-            OrderSide::Sell,
-            Quantity::from_decimal_dp(Decimal::from(contracts), 0)?,
-            price,
-            Some(tif),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+        let order = self
+            .order()
+            .limit()
+            .instrument_id(instrument_id)
+            .order_side(OrderSide::Sell)
+            .quantity(Quantity::from_decimal_dp(Decimal::from(contracts), 0)?)
+            .price(price)
+            .time_in_force(tif)
+            .call();
 
-        self.submit_order(order, None, Some(client_id), params)
+        self.submit_order_with(order)
+            .client_id(client_id)
+            .maybe_params(params)
+            .call()
     }
 
     fn check_rehedge(&mut self) -> anyhow::Result<()> {
@@ -382,22 +376,18 @@ impl DeltaNeutralVol {
             "Rehedging: portfolio_delta={delta:.4}, submitting {side:?} {hedge_quantity} on {hedge_id}",
         );
 
-        let order = self.order().market(
-            hedge_id,
-            side,
-            hedge_quantity,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+        let order = self
+            .order()
+            .market()
+            .instrument_id(hedge_id)
+            .order_side(side)
+            .quantity(hedge_quantity)
+            .call();
 
         self.hedge_pending = true;
 
-        if let Err(e) = self.submit_order(order, None, Some(self.config.client_id), None) {
+        let client_id = self.config.client_id;
+        if let Err(e) = self.submit_order_with(order).client_id(client_id).call() {
             self.hedge_pending = false;
             return Err(e);
         }

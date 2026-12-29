@@ -543,8 +543,8 @@ cancellations, expirations, and other terminal states.
 ### Order parameters
 
 Customize individual orders by supplying a `params` dictionary when calling
-`Strategy.submit_order` (Python) or setting `Params` on a `SubmitOrder`
-command (Rust). The Binance execution clients recognize:
+`Strategy.submit_order` (Python) or passing `Params` via `submit_order_with` (Rust). The Binance
+execution clients recognize:
 
 | Parameter        | Type   | Products          | Purpose                                          | Restrictions                                                                              |
 | ---------------- | ------ | ----------------- | ------------------------------------------------ | ----------------------------------------------------------------------------------------- |
@@ -639,7 +639,7 @@ that meet its trading rules.
 use nautilus_core::params::Params;
 
 let params = Params::new([("rpi".to_string(), true.into())].into());
-self.submit_order(order, None, None, Some(params))?;
+self.submit_order_with(order).params(params).call()?;
 ```
 
 ```python tab="Python"
@@ -686,8 +686,11 @@ minimum quantity, maximum quantity, and notional checks as an ordinary order. Pa
 position ID when submitting the order so the risk engine can verify that the exit reduces it.
 
 ```rust tab="Rust"
-let params = Params::from([("close_position", true.into())]);
-self.submit_order(order, Some(position.id), None, Some(params))?;
+let params = Params::new([("close_position".to_string(), true.into())].into());
+self.submit_order_with(order)
+    .position_id(position.id)
+    .params(params)
+    .call()?;
 ```
 
 ```python tab="Python"

@@ -32,7 +32,7 @@ use std::{
 };
 
 use ahash::AHashSet;
-pub use api::{OrderApi, PortfolioApi};
+pub use api::{OrderApi, PortfolioApi, SubmitOrderBuilder, SubmitOrderListBuilder};
 use binding::{
     StrategyBatchModifyBinding, StrategyBinding, StrategyCancelBinding,
     StrategyExternalOrderBinding, StrategyGtdBinding, StrategyIdentityBinding,
@@ -201,6 +201,18 @@ pub trait Strategy: DataActor {
         self.binding_submit_order(order, position_id, client_id, params)
     }
 
+    /// Returns a builder for submitting an order with optional routing and execution parameters.
+    ///
+    /// Calling `.call()` forwards to [`submit_order`](Self::submit_order). Because the builder
+    /// holds `&mut self`, bind any fields read from `self` into local variables before starting
+    /// the chain (or call [`submit_order`](Self::submit_order) directly).
+    fn submit_order_with(&mut self, order: OrderAny) -> SubmitOrderBuilder<'_, Self>
+    where
+        Self: StrategyBinding,
+    {
+        SubmitOrderBuilder::new(self, order)
+    }
+
     /// Submits an order list.
     ///
     /// The first order selects the execution algorithm for a native list.
@@ -221,6 +233,19 @@ pub trait Strategy: DataActor {
         Self: StrategyOrderListBinding,
     {
         self.binding_submit_order_list(orders, position_id, client_id, params)
+    }
+
+    /// Returns a builder for submitting an order list with optional routing and execution
+    /// parameters.
+    ///
+    /// Calling `.call()` forwards to [`submit_order_list`](Self::submit_order_list). Because the
+    /// builder holds `&mut self`, bind any fields read from `self` into local variables before
+    /// starting the chain (or call [`submit_order_list`](Self::submit_order_list) directly).
+    fn submit_order_list_with(&mut self, orders: Vec<OrderAny>) -> SubmitOrderListBuilder<'_, Self>
+    where
+        Self: StrategyOrderListBinding,
+    {
+        SubmitOrderListBuilder::new(self, orders)
     }
 
     /// Modifies an order.
@@ -2195,18 +2220,17 @@ where
             return Ok(());
         };
 
-        let order = core.order_factory().try_market(
-            position.instrument_id,
-            closing_side,
-            quantity,
-            time_in_force,
-            reduce_only.or(Some(true)),
-            quote_quantity,
-            None,
-            None,
-            tags,
-            None,
-        )?;
+        let order = core
+            .order_factory()
+            .try_market()
+            .instrument_id(position.instrument_id)
+            .order_side(closing_side)
+            .quantity(quantity)
+            .maybe_time_in_force(time_in_force)
+            .maybe_reduce_only(reduce_only.or(Some(true)))
+            .maybe_quote_quantity(quote_quantity)
+            .maybe_tags(tags)
+            .call()?;
 
         self.submit_order(order, Some(position.id), client_id, params)
     }
@@ -2270,18 +2294,17 @@ where
                 continue;
             };
 
-            let order = core.order_factory().try_market(
-                pos_instrument_id,
-                closing_side,
-                quantity,
-                time_in_force,
-                reduce_only.or(Some(true)),
-                quote_quantity,
-                None,
-                None,
-                tags.clone(),
-                None,
-            )?;
+            let order = core
+                .order_factory()
+                .try_market()
+                .instrument_id(pos_instrument_id)
+                .order_side(closing_side)
+                .quantity(quantity)
+                .maybe_time_in_force(time_in_force)
+                .maybe_reduce_only(reduce_only.or(Some(true)))
+                .maybe_quote_quantity(quote_quantity)
+                .maybe_tags(tags.clone())
+                .call()?;
 
             self.submit_order(order, Some(pos_id), client_id, params.clone())?;
         }
@@ -3291,7 +3314,7 @@ fn required_account_id(order: &OrderAny, operation: &str) -> anyhow::Result<Acco
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, rc::Rc, sync::Mutex};
+    use std::{cell::RefCell, fmt::Debug, rc::Rc, sync::Mutex};
 
     use nautilus_common::{
         actor::{
@@ -9226,24 +9249,16 @@ mod tests {
         );
 
         let limit = || {
-            strategy.order().limit(
-                InstrumentId::from("BTCUSDT.BINANCE"),
-                OrderSide::Buy,
-                Quantity::from(1),
-                Price::from("10000.00"),
-                Some(TimeInForce::Gtd),
-                Some(UnixNanos::from(1_000)),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
+            strategy
+                .order()
+                .limit()
+                .instrument_id(InstrumentId::from("BTCUSDT.BINANCE"))
+                .order_side(OrderSide::Buy)
+                .quantity(Quantity::from(1))
+                .price(Price::from("10000.00"))
+                .time_in_force(TimeInForce::Gtd)
+                .expire_time(UnixNanos::from(1_000))
+                .call()
         };
 
         let orders = vec![limit(), limit()];
@@ -9290,26 +9305,35 @@ mod tests {
         let initialized = portfolio.is_initialized();
         strategy
             .submit_order_list(
-                vec![strategy.order().market(
-                    InstrumentId::from("BTCUSDT.BINANCE"),
-                    OrderSide::Buy,
-                    Quantity::from(1),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                )],
+                vec![
+                    strategy
+                        .order()
+                        .market()
+                        .instrument_id(InstrumentId::from("BTCUSDT.BINANCE"))
+                        .order_side(OrderSide::Buy)
+                        .quantity(Quantity::from(1))
+                        .call(),
+                ],
                 None,
                 None,
                 None,
             )
             .unwrap();
+        strategy
+            .submit_order_list_with(vec![
+                strategy
+                    .order()
+                    .market()
+                    .instrument_id(InstrumentId::from("BTCUSDT.BINANCE"))
+                    .order_side(OrderSide::Buy)
+                    .quantity(Quantity::from(1))
+                    .call(),
+            ])
+            .call()
+            .unwrap();
 
         assert!(!initialized);
-        assert_eq!(messages.get_messages().len(), 1);
+        assert_eq!(messages.get_messages().len(), 2);
     }
 
     #[derive(Debug)]
@@ -10869,5 +10893,236 @@ mod tests {
             vec![Some(Quantity::from(200_000)), Some(Quantity::from(200_000))]
         );
         assert!(messages.get_messages().is_empty());
+    }
+
+    #[rstest]
+    fn test_write_rust_strategy_guide_example_submits_market_order() {
+        struct MyStrategy {
+            core: StrategyCore,
+            instrument_id: InstrumentId,
+            trade_size: Quantity,
+        }
+
+        impl MyStrategy {
+            fn new(instrument_id: InstrumentId) -> Self {
+                let config = StrategyConfig {
+                    strategy_id: Some(StrategyId::from("MY_STRAT-001")),
+                    order_id_tag: Some("001".to_string()),
+                    ..Default::default()
+                };
+
+                Self {
+                    core: StrategyCore::new(config),
+                    instrument_id,
+                    trade_size: Quantity::from("1.0"),
+                }
+            }
+        }
+
+        nautilus_strategy!(MyStrategy);
+
+        impl Debug for MyStrategy {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct(stringify!(MyStrategy)).finish()
+            }
+        }
+
+        impl DataActor for MyStrategy {
+            fn on_start(&mut self) -> anyhow::Result<()> {
+                self.subscribe_quotes(self.instrument_id, None, None);
+                Ok(())
+            }
+
+            fn on_quote(&mut self, _quote: &QuoteTick) -> anyhow::Result<()> {
+                let order = self
+                    .order()
+                    .market()
+                    .instrument_id(self.instrument_id)
+                    .order_side(OrderSide::Buy)
+                    .quantity(self.trade_size)
+                    .call();
+                self.submit_order_with(order).call()?;
+                Ok(())
+            }
+        }
+
+        let instrument = InstrumentAny::CurrencyPair(currency_pair_btcusdt());
+        let instrument_id = instrument.id();
+        let mut strategy = MyStrategy::new(instrument_id);
+
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        cache.borrow_mut().add_instrument(instrument).unwrap();
+
+        let portfolio = Rc::new(RefCell::new(Portfolio::new(
+            clock.clone(),
+            cache.clone(),
+            None,
+        )));
+
+        strategy
+            .core
+            .register(TraderId::from("TRADER-001"), clock, cache, portfolio)
+            .unwrap();
+        strategy.initialize().unwrap();
+
+        let (handler, messages): (_, TypedIntoMessageSavingHandler<TradingCommand>) =
+            get_typed_into_message_saving_handler(Some(Ustr::from("RiskEngine.queue_execute")));
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::risk_engine_queue_execute(),
+            handler,
+        );
+
+        let quote = QuoteTick::new(
+            instrument_id,
+            Price::from("50000.00"),
+            Price::from("50001.00"),
+            Quantity::from("1.000"),
+            Quantity::from("1.000"),
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+        );
+
+        strategy.on_quote(&quote).unwrap();
+
+        let commands = messages.get_messages();
+
+        let [TradingCommand::SubmitOrder(command)] = commands.as_slice() else {
+            panic!("Expected one SubmitOrder command, was {commands:?}");
+        };
+
+        assert_eq!(command.instrument_id, instrument_id);
+        assert_eq!(command.order_init.order_type, OrderType::Market);
+        assert_eq!(command.order_init.order_side, OrderSide::Buy);
+        assert_eq!(command.order_init.quantity, Quantity::from("1.0"));
+        assert_eq!(command.order_init.time_in_force, TimeInForce::Gtc);
+        assert!(!command.order_init.reduce_only);
+        assert!(!command.order_init.quote_quantity);
+        assert_eq!(command.position_id, None);
+        assert_eq!(command.client_id, None);
+        assert_eq!(command.params, None);
+    }
+
+    #[rstest]
+    fn test_submit_order_with_and_list_with_forward_to_overridden_hooks() {
+        type SubmittedOrderRecord = (
+            ClientOrderId,
+            Option<PositionId>,
+            Option<ClientId>,
+            Option<Params>,
+        );
+        type SubmittedListRecord = (
+            Vec<ClientOrderId>,
+            Option<PositionId>,
+            Option<ClientId>,
+            Option<Params>,
+        );
+
+        #[derive(Debug)]
+        struct SubmitOverrideStrategy {
+            core: StrategyCore,
+            orders: Vec<SubmittedOrderRecord>,
+            lists: Vec<SubmittedListRecord>,
+        }
+
+        impl DataActor for SubmitOverrideStrategy {}
+
+        nautilus_strategy!(SubmitOverrideStrategy, {
+            fn submit_order(
+                &mut self,
+                order: OrderAny,
+                position_id: Option<PositionId>,
+                client_id: Option<ClientId>,
+                params: Option<Params>,
+            ) -> anyhow::Result<()> {
+                self.orders
+                    .push((order.client_order_id(), position_id, client_id, params));
+                Ok(())
+            }
+
+            fn submit_order_list(
+                &mut self,
+                orders: Vec<OrderAny>,
+                position_id: Option<PositionId>,
+                client_id: Option<ClientId>,
+                params: Option<Params>,
+            ) -> anyhow::Result<()> {
+                let ids = orders.iter().map(Order::client_order_id).collect();
+                self.lists.push((ids, position_id, client_id, params));
+                Ok(())
+            }
+        });
+
+        let mut strategy = SubmitOverrideStrategy {
+            core: StrategyCore::new(StrategyConfig::default()),
+            orders: Vec::new(),
+            lists: Vec::new(),
+        };
+
+        let pos_id = PositionId::from("P-BUILDER-1");
+        let client_id = ClientId::from("EXEC-1");
+        let params = Params::new([("tag".to_string(), serde_json::json!("v1"))].into());
+        let order_1 = make_initialized_market_order("O-OVR-1");
+        let order_2 = make_initialized_market_order("O-OVR-2");
+        let order_3 = make_initialized_market_order("O-OVR-3");
+        let order_4 = make_initialized_market_order("O-OVR-4");
+        let order_5 = make_initialized_market_order("O-OVR-5");
+
+        strategy.submit_order_with(order_1.clone()).call().unwrap();
+        let builder = strategy
+            .submit_order_with(order_2.clone())
+            .position_id(pos_id)
+            .maybe_position_id(None)
+            .maybe_client_id(Some(client_id))
+            .maybe_params(Some(params.clone()));
+        assert!(format!("{builder:?}").contains("SubmitOrderBuilder"));
+        builder.call().unwrap();
+
+        strategy
+            .submit_order_list_with(vec![order_3.clone()])
+            .call()
+            .unwrap();
+        let list_builder = strategy
+            .submit_order_list_with(vec![order_4.clone()])
+            .maybe_position_id(Some(pos_id))
+            .client_id(client_id)
+            .maybe_client_id(None)
+            .params(params.clone())
+            .maybe_params(None);
+        assert!(format!("{list_builder:?}").contains("SubmitOrderListBuilder"));
+        list_builder.call().unwrap();
+        strategy
+            .submit_order_list_with(vec![order_5.clone()])
+            .position_id(pos_id)
+            .client_id(client_id)
+            .params(params.clone())
+            .call()
+            .unwrap();
+
+        assert_eq!(
+            strategy.orders,
+            vec![
+                (order_1.client_order_id(), None, None, None),
+                (
+                    order_2.client_order_id(),
+                    None,
+                    Some(client_id),
+                    Some(params.clone()),
+                ),
+            ]
+        );
+        assert_eq!(
+            strategy.lists,
+            vec![
+                (vec![order_3.client_order_id()], None, None, None),
+                (vec![order_4.client_order_id()], Some(pos_id), None, None),
+                (
+                    vec![order_5.client_order_id()],
+                    Some(pos_id),
+                    Some(client_id),
+                    Some(params),
+                ),
+            ]
+        );
     }
 }

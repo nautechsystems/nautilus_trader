@@ -26,18 +26,15 @@ use nautilus_model::{
 };
 use ustr::Ustr;
 
-let order = self.order().market(
-    InstrumentId::from("AUD/USD.IDEALPRO"),
-    OrderSide::Buy,
-    Quantity::from(100_000),
-    Some(TimeInForce::Ioc),          // optional (default GTC)
-    Some(false),                     // reduce_only (default false)
-    None,                            // quote_quantity (default false)
-    None,                            // exec_algorithm_id
-    None,                            // exec_algorithm_params
-    Some(vec![Ustr::from("ENTRY")]), // tags
-    None,                            // client_order_id (auto-generated if None)
-);
+let order = self
+    .order()
+    .market()
+    .instrument_id(InstrumentId::from("AUD/USD.IDEALPRO"))
+    .order_side(OrderSide::Buy)
+    .quantity(Quantity::from(100_000))
+    .time_in_force(TimeInForce::Ioc) // optional (default GTC)
+    .tags(vec![Ustr::from("ENTRY")]) // optional (default None)
+    .call();
 ```
 
 ```python tab="Python"

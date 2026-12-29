@@ -2403,24 +2403,15 @@ mod tests {
         let instrument_id = register_test_instrument(&client, &cache);
         let mut factory = test_order_factory();
         let valid = test_limit_order(&mut factory, instrument_id, "O-LIST-VALID");
-        let unsupported = factory.limit(
-            instrument_id,
-            OrderSide::Buy,
-            Quantity::from("0.1000"),
-            Price::from("2361.31"),
-            Some(TimeInForce::Gtc),
-            None,
-            Some(false),
-            Some(false),
-            None,
-            Some(Quantity::from("0.0500")),
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(ClientOrderId::from("O-LIST-ICEBERG")),
-        );
+        let unsupported = factory
+            .limit()
+            .instrument_id(instrument_id)
+            .order_side(OrderSide::Buy)
+            .quantity(Quantity::from("0.1000"))
+            .price(Price::from("2361.31"))
+            .display_qty(Quantity::from("0.0500"))
+            .client_order_id(ClientOrderId::from("O-LIST-ICEBERG"))
+            .call();
         let unsupported_index = client
             .dispatch
             .derive_client_order_index(&unsupported.client_order_id());
@@ -5007,24 +4998,14 @@ mod tests {
         let (client, cache, mut rx) = create_execution_client();
         let instrument_id = register_test_instrument(&client, &cache);
         let mut factory = test_order_factory();
-        let order = factory.stop_market(
-            instrument_id,
-            OrderSide::Sell,
-            Quantity::from("0.1000"),
-            Price::from("2300.00"), // trigger
-            None,
-            Some(TimeInForce::Gtc),
-            None,
-            Some(false),
-            Some(false),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(ClientOrderId::from("O-MODIFY-STOP-MARKET")),
-        );
+        let order = factory
+            .stop_market()
+            .instrument_id(instrument_id)
+            .order_side(OrderSide::Sell)
+            .quantity(Quantity::from("0.1000"))
+            .trigger_price(Price::from("2300.00"))
+            .client_order_id(ClientOrderId::from("O-MODIFY-STOP-MARKET"))
+            .call();
         let client_order_id = order.client_order_id();
         let venue_order_id = VenueOrderId::from("123");
         cache_order(&cache, order);
@@ -5093,24 +5074,14 @@ mod tests {
         let instrument_id = register_test_instrument(&client, &cache);
         let mut factory = test_order_factory();
         let order = if stop_market {
-            factory.stop_market(
-                instrument_id,
-                OrderSide::Sell,
-                Quantity::from("0.1000"),
-                Price::from("2300.00"),
-                None,
-                Some(TimeInForce::Gtc),
-                None,
-                Some(false),
-                Some(false),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(ClientOrderId::from("O-MODIFY-INVALID")),
-            )
+            factory
+                .stop_market()
+                .instrument_id(instrument_id)
+                .order_side(OrderSide::Sell)
+                .quantity(Quantity::from("0.1000"))
+                .trigger_price(Price::from("2300.00"))
+                .client_order_id(ClientOrderId::from("O-MODIFY-INVALID"))
+                .call()
         } else {
             test_limit_order(&mut factory, instrument_id, "O-MODIFY-INVALID")
         };
@@ -5208,18 +5179,14 @@ mod tests {
         client_order_id: &str,
         side: OrderSide,
     ) -> OrderAny {
-        factory.market(
-            instrument_id,
-            side,
-            Quantity::from("0.1000"),
-            Some(TimeInForce::Ioc),
-            Some(false),
-            Some(false),
-            None,
-            None,
-            None,
-            Some(ClientOrderId::from(client_order_id)),
-        )
+        factory
+            .market()
+            .instrument_id(instrument_id)
+            .order_side(side)
+            .quantity(Quantity::from("0.1000"))
+            .time_in_force(TimeInForce::Ioc)
+            .client_order_id(ClientOrderId::from(client_order_id))
+            .call()
     }
 
     fn add_test_quote(
@@ -5287,43 +5254,23 @@ mod tests {
         let instrument_id = register_test_instrument(&client, &cache);
         let mut factory = test_order_factory();
         let order = if stop_market {
-            factory.stop_market(
-                instrument_id,
-                OrderSide::Buy,
-                Quantity::from(quantity),
-                Price::from(price),
-                None,
-                Some(TimeInForce::Gtc),
-                None,
-                Some(false),
-                Some(false),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(ClientOrderId::from("O-SUBMIT-INVALID")),
-            )
+            factory
+                .stop_market()
+                .instrument_id(instrument_id)
+                .order_side(OrderSide::Buy)
+                .quantity(Quantity::from(quantity))
+                .trigger_price(Price::from(price))
+                .client_order_id(ClientOrderId::from("O-SUBMIT-INVALID"))
+                .call()
         } else {
-            factory.limit(
-                instrument_id,
-                OrderSide::Buy,
-                Quantity::from(quantity),
-                Price::from(price),
-                Some(TimeInForce::Gtc),
-                None,
-                Some(false),
-                Some(false),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(ClientOrderId::from("O-SUBMIT-INVALID")),
-            )
+            factory
+                .limit()
+                .instrument_id(instrument_id)
+                .order_side(OrderSide::Buy)
+                .quantity(Quantity::from(quantity))
+                .price(Price::from(price))
+                .client_order_id(ClientOrderId::from("O-SUBMIT-INVALID"))
+                .call()
         };
 
         cache_order(&cache, order.clone());

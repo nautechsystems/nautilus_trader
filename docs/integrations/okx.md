@@ -512,8 +512,9 @@ authoritative instrument and account rules. Use `rpi_px_round` or handle the ven
 
 ### RPI execution
 
-Pass RPI controls through the `submit_order`, `submit_order_list`, or `modify_order` command
-`params`. These controls work with HTTP and private WebSocket execution:
+Pass RPI controls through `params` on `submit_order_with` / `submit_order_list_with` (Rust),
+`submit_order` / `submit_order_list`, or `modify_order`. These controls work with HTTP and private
+WebSocket execution:
 
 | Parameter          | Type   | Operations                    | Behavior                                                        |
 | ------------------ | ------ | ----------------------------- | --------------------------------------------------------------- |
@@ -1161,21 +1162,21 @@ original client order ID for fills and cancellation.
 Use decimal strings for the chase values. In this example, the working price follows the best bid
 or ask with a 0.2% offset.
 
-```python
-self.submit_order(
-    order,
-    params={"chase_params": {"chase_type": "ratio", "chase_val": "0.002"}},
-)
-```
-
-```rust
+```rust tab="Rust"
 use nautilus_core::params::Params;
 use serde_json::json;
 
 let params: Params = serde_json::from_value(json!({
     "chase_params": {"chase_type": "ratio", "chase_val": "0.002"},
 }))?;
-self.submit_order(order, None, None, Some(params))?;
+self.submit_order_with(order).params(params).call()?;
+```
+
+```python tab="Python"
+self.submit_order(
+    order,
+    params={"chase_params": {"chase_type": "ratio", "chase_val": "0.002"}},
+)
 ```
 
 Set `chase_val` to `"0"` to follow the best bid or ask directly. The default `chase_type` is

@@ -226,32 +226,25 @@ sizes, submits capped FOK or IOC limit orders, and supports dry-run signal repor
 
 The `Strategy` trait provides order methods through the facade:
 
-| Method                | Action                                    |
-| --------------------- | ----------------------------------------- |
-| `submit_order`        | Submit a new order to the venue.          |
-| `submit_order_list`   | Submit a list of contingent orders.       |
-| `modify_order`        | Modify price, quantity, or trigger price. |
-| `cancel_order`        | Cancel a specific order.                  |
-| `cancel_orders`       | Cancel a filtered set of orders.          |
-| `cancel_all_orders`   | Cancel all orders for an instrument.      |
-| `close_position`      | Close a position with a market order.     |
-| `close_all_positions` | Close all open positions.                 |
+| Method                   | Action                                                                                    |
+| ------------------------ | ----------------------------------------------------------------------------------------- |
+| `submit_order`           | Submit a new order to the venue.                                                          |
+| `submit_order_with`      | Build a submission with `position_id`, `client_id`, or `params`; finalize with `.call()`. |
+| `submit_order_list`      | Submit a list of orders.                                                                  |
+| `submit_order_list_with` | Build a list submission with options; finalize with `.call()`.                            |
+| `modify_order`           | Modify price, quantity, or trigger price.                                                 |
+| `cancel_order`           | Cancel a specific order.                                                                  |
+| `cancel_orders`          | Cancel a filtered set of orders.                                                          |
+| `cancel_all_orders`      | Cancel all orders for an instrument.                                                      |
+| `close_position`         | Close a position with a market order.                                                     |
+| `close_all_positions`    | Close all open positions.                                                                 |
 
-The `OrderApi` (accessed through `self.order()`) builds orders and order lists:
+The `OrderApi` (accessed through `self.order()`) provides `bon` builders and direct methods:
 
-- `generate_client_order_id`
-- `generate_order_list_id`
-- `market`
-- `limit`
-- `stop_market`
-- `stop_limit`
-- `market_to_limit`
-- `market_if_touched`
-- `limit_if_touched`
-- `trailing_stop_market`
-- `trailing_stop_limit`
-- `bracket`
-- `create_list`
+- **Order and bracket builders (finalize with `.call()`)**: `market`, `limit`, `stop_market`,
+  `stop_limit`, `market_to_limit`, `market_if_touched`, `limit_if_touched`,
+  `trailing_stop_market`, `trailing_stop_limit`, and `bracket`.
+- **List and ID methods**: `create_list`, `generate_client_order_id`, and `generate_order_list_id`.
 
 ### Cache and clock access
 

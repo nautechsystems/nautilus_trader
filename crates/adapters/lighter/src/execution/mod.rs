@@ -4643,24 +4643,17 @@ mod fixtures {
         expire_time: Option<UnixNanos>,
         reduce_only: bool,
     ) -> OrderAny {
-        factory.limit(
-            instrument_id,
-            side,
-            Quantity::from("0.1000"),
-            Price::from("2361.31"),
-            Some(tif),
-            expire_time,
-            Some(false),
-            Some(reduce_only),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(ClientOrderId::from(client_order_id)),
-        )
+        factory
+            .limit()
+            .instrument_id(instrument_id)
+            .order_side(side)
+            .quantity(Quantity::from("0.1000"))
+            .price(Price::from("2361.31"))
+            .time_in_force(tif)
+            .maybe_expire_time(expire_time)
+            .reduce_only(reduce_only)
+            .client_order_id(ClientOrderId::from(client_order_id))
+            .call()
     }
 
     pub(super) fn cache_order(cache: &Rc<RefCell<Cache>>, order: OrderAny) {
