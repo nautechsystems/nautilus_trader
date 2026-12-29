@@ -451,16 +451,13 @@ impl BookIntegrity {
     fn tick_check_at(&self, timestamp: UnixNanos) -> Option<ExpectedTick> {
         self.expected_tick.filter(|expected| match expected.phase {
             TickCheckPhase::AwaitingSnapshot => true,
-            TickCheckPhase::Reseeded => timestamp == expected.ts_event,
+            TickCheckPhase::Reseeded => timestamp <= expected.ts_event,
             TickCheckPhase::Established => false,
         })
     }
 }
 
-pub(crate) fn prices_off_grid<'a>(
-    tick: Decimal,
-    prices: impl IntoIterator<Item = &'a str>,
-) -> bool {
+fn prices_off_grid<'a>(tick: Decimal, prices: impl IntoIterator<Item = &'a str>) -> bool {
     prices
         .into_iter()
         .any(|price| parse_decimal_exact(price).map_or(true, |price| price_off_grid(price, tick)))

@@ -21,7 +21,7 @@ use nautilus_common::{
     cache::InstrumentLookupError,
     live::dst::time::{Duration, Instant},
 };
-use nautilus_core::{AtomicMap, UnixNanos};
+use nautilus_core::AtomicMap;
 use nautilus_live::task::TaskSpawner;
 use nautilus_model::{
     data::QuoteTick,
@@ -56,7 +56,7 @@ pub(crate) struct DataSubscriptions {
     pub(super) token_meta: Arc<DashMap<Ustr, TokenMeta>>,
     pub(super) order_books: Arc<DashMap<InstrumentId, OrderBook>>,
     pub(super) last_quotes: Arc<DashMap<InstrumentId, QuoteTick>>,
-    pub(super) last_snapshot_ticks: Arc<DashMap<InstrumentId, UnixNanos>>,
+    pub(super) last_snapshot_ticks: Arc<DashMap<InstrumentId, BookIntegrity>>,
     pub(super) active_quote_subs: Arc<DashSet<InstrumentId>>,
     pub(super) active_delta_subs: Arc<DashSet<InstrumentId>>,
     pub(super) active_trade_subs: Arc<DashSet<InstrumentId>>,
@@ -105,12 +105,6 @@ impl DataSubscriptions {
         }
     }
 
-    pub(super) fn observe_tick(&self, id: InstrumentId, ts_event: UnixNanos) -> bool {
-        let mut last = self.last_snapshot_ticks.entry(id).or_default();
-        *last = ts_event.max(*last);
-        *last == ts_event
-    }
-
     pub(super) fn reset_tick_book(
         &self,
         id: InstrumentId,
@@ -121,6 +115,7 @@ impl DataSubscriptions {
         mut integrity: MutexGuard<'_, AHashMap<InstrumentId, BookIntegrity>>,
     ) {
         self.order_books.remove(&id);
+        self.last_snapshot_ticks.remove(&id);
 
         if let Some(previous) = integrity.remove(&id) {
             expected.preserve_sequence(previous);

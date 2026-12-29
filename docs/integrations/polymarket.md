@@ -1532,7 +1532,8 @@ Gamma refreshes keep its current tick while other market metadata can change. A 
 Gamma can report a tick late or early. Until a token gets a `tick_size_change` or a confirmed CLOB
 check, the latest accepted `book` snapshot that reports a tick corrects the cached one if the
 snapshot's prices fit. This includes quote-only and trade-only subscriptions. The adapter publishes
-the updated instrument, then reseeds an active book in full from the same snapshot.
+the updated instrument, then reseeds an active book in full from the same snapshot. It rejects
+off-grid `price_change` frames that are no newer than that snapshot.
 
 After either, even a `tick_size_change` that matches the current tick, snapshots no longer change the
 tick, because an older one could undo the change. A token that then misses another change while
