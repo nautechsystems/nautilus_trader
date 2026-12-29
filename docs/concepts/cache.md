@@ -199,6 +199,9 @@ the best-effort persistence policy, so their persistence failures are logged wit
 - Startup restores supported, successfully persisted general data, currencies, instruments,
   instrument closes, synthetics, accounts, orders, and positions. Postgres also restores previously
   stored Greeks and yield curves regardless of the write filter.
+- Startup restores the [closed cycles](positions.md#restarts) archived for each loaded position. For an
+  unreadable cycle or a gap in the archive, it logs an `ERROR` and continues with the readable cycles, so
+  historical realized PnL is incomplete. It cannot detect cycles missing from the end of the archive.
 - `Cache::add` rejects keys starting with `position_oms:`. The prefix is reserved for position OMS metadata.
 - Loading replaces Greeks and yield curves already in memory; Redis loads empty maps.
 - Instrument closes persist whenever a backing is configured, regardless of `save_market_data`:

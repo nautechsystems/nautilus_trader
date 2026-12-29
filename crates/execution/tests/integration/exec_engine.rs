@@ -27384,6 +27384,10 @@ fn run_netting_reopen(execution_engine: &mut ExecutionEngine) -> PositionId {
     let instrument = audusd_sim();
     let position_id = PositionId::new(format!("{}-{strategy_id}", instrument.id));
     setup_netting_snapshot_engine(execution_engine, &instrument);
+    let prior_snapshots = execution_engine
+        .cache()
+        .borrow()
+        .position_snapshot_count(&position_id);
 
     for (client_order_id, venue_order_id, trade_id, side) in [
         (
@@ -27429,7 +27433,10 @@ fn run_netting_reopen(execution_engine: &mut ExecutionEngine) -> PositionId {
     );
     assert_eq!(position.side, PositionSide::Long);
     assert_eq!(position.quantity, Quantity::from(100_000));
-    assert_eq!(cache.position_snapshot_count(&position_id), 1);
+    assert_eq!(
+        cache.position_snapshot_count(&position_id),
+        prior_snapshots + 1
+    );
 
     position_id
 }
@@ -27706,7 +27713,7 @@ fn test_prior_cycle_fill_void_rejected_without_carried_replay(
 }
 
 #[rstest]
-fn test_prior_cycle_fill_void_applied_with_carried_replay() {
+fn test_fill_void_reopening_archived_cycle_removes_only_its_snapshot() {
     let clock = Rc::new(RefCell::new(VirtualClock::new()));
     let cache = Rc::new(RefCell::new(Cache::default()));
     let config = ExecutionEngineConfig {
@@ -27714,8 +27721,84 @@ fn test_prior_cycle_fill_void_applied_with_carried_replay() {
         ..Default::default()
     };
     let mut execution_engine = ExecutionEngine::new(clock, cache, Some(config));
+    let position_id = run_netting_reopen(&mut execution_engine);
+    process_filled_order(
+        &mut execution_engine,
+        TraderId::test_default(),
+        StrategyId::test_default(),
+        &audusd_sim(),
+        "O-ARCHIVED-CLOSE",
+        "V-ARCHIVED-CLOSE",
+        "T-ARCHIVED-CLOSE",
+        OrderSide::Sell,
+        100_000,
+        position_id,
+    );
+    let voided = build_fill_void_from_cached_fill(
+        &execution_engine,
+        "O-ARCHIVED-CLOSE",
+        "T-ARCHIVED-CLOSE",
+        Quantity::from(100_000),
+    );
+
+    // An interrupted reopen leaves the closed cycle both archived and cached
+    let archived = {
+        let mut cache = execution_engine.cache().borrow_mut();
+        let closed = cache.position_owned(&position_id).unwrap();
+        cache.snapshot_position(&closed).unwrap();
+        cache.position_snapshot_bytes(&position_id).unwrap()
+    };
+
+    execution_engine.process(&voided);
+
+    let cache = execution_engine.cache().borrow();
+    let position = cache.position(&position_id).unwrap();
+    assert_eq!(archived.len(), 2);
+    assert_eq!(position.side, PositionSide::Long);
+    assert_eq!(position.quantity, Quantity::from(100_000));
+    assert_eq!(
+        cache.position_snapshot_bytes(&position_id),
+        Some(archived[..1].to_vec())
+    );
+}
+
+#[rstest]
+fn test_prior_cycle_fill_void_applied_with_carried_replay(
+    #[values(false, true)] restore_earlier_cycle: bool,
+) {
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let cache = Rc::new(RefCell::new(Cache::default()));
+
+    let config = ExecutionEngineConfig {
+        carry_replay_events_on_reopen: true,
+        ..Default::default()
+    };
+
+    let mut execution_engine = ExecutionEngine::new(clock.clone(), cache, Some(config));
+
+    if restore_earlier_cycle {
+        let earlier_cache = Rc::new(RefCell::new(Cache::default()));
+        let mut earlier_engine = ExecutionEngine::new(clock, Rc::clone(&earlier_cache), None);
+        let position_id = run_netting_reopen(&mut earlier_engine);
+        let blob_ref = format!("{}{position_id}/0", CacheSnapshotRef::POSITION_PREFIX);
+        let blob = earlier_cache
+            .borrow_mut()
+            .load_snapshot_blob(&blob_ref)
+            .unwrap()
+            .unwrap();
+        execution_engine
+            .cache()
+            .borrow_mut()
+            .restore_snapshot_blob(&blob_ref, blob)
+            .unwrap();
+    }
 
     let position_id = run_netting_reopen(&mut execution_engine);
+    let archived = execution_engine
+        .cache()
+        .borrow()
+        .position_snapshot_bytes(&position_id)
+        .unwrap();
     let voided = build_fill_void_from_cached_fill(
         &execution_engine,
         REOPEN_ENTRY_ORDER_ID,
@@ -27740,8 +27823,12 @@ fn test_prior_cycle_fill_void_applied_with_carried_replay() {
     assert_eq!(position.side, PositionSide::Long);
     assert_eq!(position.quantity, Quantity::from(60_000));
     assert_eq!(position.replay_events.len(), 3);
-    // The rebuild spans both cycles, so the archived cycle it absorbed is dropped
-    assert_eq!(cache.position_snapshot_count(&position_id), 0);
+    // The rebuild spans both logged cycles, so only a cycle from before the log stays archived
+    assert_eq!(archived.len(), 1 + usize::from(restore_earlier_cycle));
+    assert_eq!(
+        cache.position_snapshot_bytes(&position_id),
+        restore_earlier_cycle.then(|| archived[..1].to_vec())
+    );
 }
 
 #[rstest]

@@ -15,7 +15,7 @@
 
 //! Tests module for `Cache`.
 
-use std::{borrow::Cow, cell::RefCell, rc::Rc, sync::Arc};
+use std::{borrow::Cow, cell::RefCell, process::Command, rc::Rc, sync::Arc};
 
 use ahash::{AHashMap, AHashSet, RandomState};
 use bytes::Bytes;
@@ -90,10 +90,10 @@ use crate::defi::cache::IntegrityError;
 use crate::{
     cache::{
         ACCOUNT_NOT_FOUND, AccountLookupError, CURRENCY_NOT_FOUND, Cache, CacheApi, CacheConfig,
-        CacheView, CurrencyLookupError, INSTRUMENT_NOT_FOUND, InstrumentLookupError,
-        ORDER_BOOK_NOT_FOUND, ORDER_LIST_NOT_FOUND, ORDER_NOT_FOUND, OWN_ORDER_BOOK_NOT_FOUND,
-        OrderBookLookupError, OrderListLookupError, OrderLookupError, OrderRef,
-        OwnOrderBookLookupError, POSITION_NOT_FOUND, PositionLookupError,
+        CacheSnapshotRef, CacheView, CurrencyLookupError, INSTRUMENT_NOT_FOUND,
+        InstrumentLookupError, ORDER_BOOK_NOT_FOUND, ORDER_LIST_NOT_FOUND, ORDER_NOT_FOUND,
+        OWN_ORDER_BOOK_NOT_FOUND, OrderBookLookupError, OrderListLookupError, OrderLookupError,
+        OrderRef, OwnOrderBookLookupError, POSITION_NOT_FOUND, PositionLookupError,
         SYNTHETIC_INSTRUMENT_NOT_FOUND, SyntheticInstrumentLookupError, VenueOrderIdOwnershipError,
         database::{CacheDatabaseAdapter, CacheMap},
     },
@@ -17634,6 +17634,7 @@ fn test_load_snapshot_blob_loads_from_database_when_not_in_memory() {
     "cache://position-snapshots/P-1/not-a-number",
     "has invalid frame index"
 )]
+#[case::non_canonical_index("cache://position-snapshots/P-1/00", "has non-canonical frame index")]
 fn test_restore_position_snapshot_blob_rejects_malformed_refs(
     #[case] blob_ref: &str,
     #[case] expected: &str,
@@ -18159,6 +18160,82 @@ fn test_settle_position_snapshots_replaces_frames_and_keeps_durable_blobs(mut ca
 }
 
 #[rstest]
+#[case::closed_cycle(Some(Money::from("7.00 USD")), true)]
+#[case::closed_cycle_without_frame(Some(Money::from("7.00 USD")), false)]
+#[case::no_closed_cycle(None, true)]
+fn test_settle_position_snapshots_keeps_cycles_outside_replay(
+    #[case] closed_cycles_pnl: Option<Money>,
+    #[case] archive_replayed: bool,
+) {
+    let earlier = snapshot_test_position();
+    let position_id = earlier.id;
+    let (refs, database) = persisted_position_snapshots(&earlier, 2);
+    let mut cache = Cache::new(None, Some(Box::new(database)));
+    futures::executor::block_on(cache.reload()).unwrap();
+    // A base currency commission adds an adjustment that the replay log does not hold
+    let mut fill = snapshot_test_position().events[0].clone();
+    fill.commission = Some(Money::from("1.00 AUD"));
+    let position = Position::new(&InstrumentAny::CurrencyPair(audusd_sim()), fill);
+    if archive_replayed {
+        cache.snapshot_position(&position).unwrap();
+    }
+
+    for _ in 0..2 {
+        cache.settle_position_snapshots(&position, closed_cycles_pnl);
+    }
+
+    let settled: Vec<_> = cache
+        .position_snapshots(Some(&position_id), None)
+        .into_iter()
+        .skip(refs.len())
+        .map(|snapshot| snapshot.realized_pnl)
+        .collect();
+    let next = cache.snapshot_position_encoded(&position).unwrap();
+
+    assert_eq!(
+        cache.position_snapshot_bytes(&position_id).unwrap()[..2],
+        [refs[0].blob.to_vec(), refs[1].blob.to_vec()]
+    );
+    assert_eq!(position.adjustments.len(), 1);
+    assert_eq!(settled, Vec::from_iter(closed_cycles_pnl.map(Some)));
+    assert_eq!(next.blob_ref, position_snapshot_blob_ref(&position_id, 3));
+}
+
+#[rstest]
+#[case::next_cycle(false, 1, 0)]
+#[case::voided_close(true, 0, 1)]
+fn test_update_position_removes_archived_cycle_only_when_voided(
+    mut cache: Cache,
+    #[case] voided: bool,
+    #[case] expected_count: usize,
+    #[case] expected_revision: u64,
+) {
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+    let position_id = closed_position_in_cache(&mut cache, &instrument, "P-1");
+    let mut position = cache.position_owned(&position_id).unwrap();
+    cache.snapshot_position(&position).unwrap();
+
+    if voided {
+        let close = position.events[1].clone();
+        let correction = reversal_fill_void(&close, close.last_qty);
+        position
+            .apply_fill_void(correction, close.last_qty, None)
+            .unwrap();
+    } else {
+        position = snapshot_test_position();
+    }
+
+    cache.update_position(&position).unwrap();
+
+    assert!(position.is_open());
+    assert_eq!(cache.position_snapshot_count(&position_id), expected_count);
+    assert_eq!(
+        cache.position_snapshot_revision(&position_id),
+        expected_revision
+    );
+}
+
+#[rstest]
 fn test_restore_snapshot_blob_after_settling_to_nothing_requires_the_first_frame(mut cache: Cache) {
     let position = snapshot_test_position();
     let position_id = position.id;
@@ -18185,6 +18262,363 @@ fn test_restore_snapshot_blob_after_settling_to_nothing_requires_the_first_frame
         cache.position_snapshot_bytes(&position_id).unwrap(),
         vec![first_ref.blob.to_vec()],
     );
+}
+
+#[rstest]
+fn test_cache_load_restores_position_snapshots(
+    #[values(CacheLoad::Reload, CacheLoad::All, CacheLoad::Positions)] load: CacheLoad,
+    #[values(1, 2)] loads: usize,
+) {
+    let position = snapshot_test_position();
+    let position_id = position.id;
+    let (refs, database) = persisted_position_snapshots(&position, 11);
+    let mut cache = Cache::new(None, Some(Box::new(database)));
+    for _ in 0..loads {
+        load.run(&mut cache);
+    }
+
+    let restored = cache.position_snapshot_bytes(&position_id).unwrap();
+    let next = cache.snapshot_position_encoded(&position).unwrap();
+
+    let expected: Vec<_> = refs.iter().map(|frame| frame.blob.to_vec()).collect();
+    assert_eq!(restored, expected);
+    assert_eq!(
+        next.blob_ref,
+        position_snapshot_blob_ref(&position_id, refs.len())
+    );
+    assert_eq!(cache.position_snapshot_count(&position_id), refs.len() + 1);
+    assert_eq!(cache.position_snapshot_revision(&position_id), loads as u64);
+
+    for frame in &refs {
+        assert_eq!(cache.get(&frame.blob_ref).unwrap(), Some(&frame.blob));
+    }
+}
+
+#[rstest]
+#[case::missing(None)]
+#[case::unreadable(Some(Bytes::from_static(b"INVALID")))]
+fn test_reload_with_damaged_position_snapshot_keeps_remaining_frames(
+    #[case] damaged: Option<Bytes>,
+    #[values(0, 1)] index: usize,
+) {
+    let position = snapshot_test_position();
+    let position_id = position.id;
+    let (mut refs, mut database) = persisted_position_snapshots(&position, 3);
+    let damaged_ref = refs.remove(index).blob_ref;
+    match &damaged {
+        Some(blob) => database.general.insert(damaged_ref.clone(), blob.clone()),
+        None => database.general.remove(&damaged_ref),
+    };
+
+    let mut cache = Cache::new(None, Some(Box::new(database)));
+
+    futures::executor::block_on(cache.reload()).unwrap();
+
+    for frame in &refs {
+        cache
+            .restore_snapshot_blob(&frame.blob_ref, frame.blob.clone())
+            .unwrap();
+    }
+
+    let restored = cache.position_snapshot_bytes(&position_id).unwrap();
+    let next = cache.snapshot_position_encoded(&position).unwrap();
+
+    let expected: Vec<_> = refs.iter().map(|frame| frame.blob.to_vec()).collect();
+    assert_eq!(restored, expected);
+    assert_eq!(next.blob_ref, position_snapshot_blob_ref(&position_id, 3));
+    assert_eq!(cache.get(&damaged_ref).unwrap(), damaged.as_ref());
+
+    for frame in &refs {
+        assert_eq!(cache.get(&frame.blob_ref).unwrap(), Some(&frame.blob));
+    }
+}
+
+#[rstest]
+#[case::restored(false)]
+#[case::settled(true)]
+fn test_position_snapshot_after_archive_gap_follows_last_index(#[case] settle: bool) {
+    let position = snapshot_test_position();
+    let position_id = position.id;
+    let (refs, mut database) = persisted_position_snapshots(&position, 4);
+    for frame in &refs[1..3] {
+        database.general.remove(&frame.blob_ref);
+    }
+
+    let mut cache = Cache::new(None, Some(Box::new(database)));
+    futures::executor::block_on(cache.reload()).unwrap();
+
+    if settle {
+        cache.settle_position_snapshots(&position, Some(Money::from("7.00 USD")));
+    }
+
+    let next = cache.snapshot_position_encoded(&position).unwrap();
+
+    assert_eq!(next.blob_ref, position_snapshot_blob_ref(&position_id, 4));
+    assert_eq!(
+        cache.position_snapshot_bytes(&position_id).unwrap().last(),
+        Some(&next.blob.to_vec())
+    );
+}
+
+#[rstest]
+fn test_snapshot_blob_references_after_archive_gap_keep_persisted_index() {
+    let position = snapshot_test_position();
+    let (refs, mut database) = persisted_position_snapshots(&position, 3);
+    database.general.remove(&refs[0].blob_ref);
+    let mut cache = Cache::new(None, Some(Box::new(database)));
+    futures::executor::block_on(cache.reload()).unwrap();
+
+    let missing = cache.load_snapshot_blob(&refs[0].blob_ref).unwrap();
+    let conflict = cache
+        .restore_snapshot_blob(&refs[1].blob_ref, refs[2].blob.clone())
+        .unwrap_err();
+
+    assert_eq!(missing, None);
+    assert_eq!(
+        conflict.to_string(),
+        "position snapshot frame 1 for P-1 already exists with different bytes"
+    );
+    assert_eq!(cache.get(&refs[1].blob_ref).unwrap(), Some(&refs[1].blob));
+}
+
+#[rstest]
+fn test_cache_load_removes_position_snapshots_missing_from_database(
+    #[values(CacheLoad::Reload, CacheLoad::All, CacheLoad::Positions)] load: CacheLoad,
+) {
+    let position = snapshot_test_position();
+    let position_id = position.id;
+    let (refs, mut database) = persisted_position_snapshots(&position, 1);
+    database.general.remove(&refs[0].blob_ref);
+    let mut cache = Cache::new(None, Some(Box::new(database)));
+    cache
+        .restore_snapshot_blob(&refs[0].blob_ref, refs[0].blob.clone())
+        .unwrap();
+
+    load.run(&mut cache);
+
+    assert_eq!(cache.position_snapshot_bytes(&position_id), None);
+    assert_eq!(cache.get(&refs[0].blob_ref).unwrap(), None);
+    assert_eq!(cache.position_snapshot_revision(&position_id), 1);
+}
+
+#[rstest]
+fn test_reload_logs_damaged_position_snapshots() {
+    const CHILD: &str = "NAUTILUS_TEST_POSITION_SNAPSHOT_LOG_CHILD";
+
+    // The crate's logging tests also use the process-wide logger
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cache::tests::test_reload_logs_damaged_position_snapshots",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let diagnostics = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{diagnostics}");
+        assert_eq!(
+            diagnostics.lines().collect::<Vec<_>>(),
+            [
+                "Cannot restore position snapshot: position snapshot blob_ref \
+                cache://position-snapshots/P-1/INVALID has invalid frame index: \
+                invalid digit found in string",
+                "Cannot restore position snapshot 1 for P-1: expected value at line 1 column 1",
+                "Restored 2 of 3 position snapshots for P-1, \
+                historical realized PnL is incomplete",
+            ]
+        );
+        return;
+    }
+
+    let position = snapshot_test_position();
+    let (refs, mut database) = persisted_position_snapshots(&position, 3);
+    let invalid = Bytes::from_static(b"INVALID");
+    database
+        .general
+        .insert(refs[1].blob_ref.clone(), invalid.clone());
+    database.general.insert(
+        "cache://position-snapshots/P-1/INVALID".to_string(),
+        invalid,
+    );
+    let mut cache = Cache::new(None, Some(Box::new(database)));
+    log::set_logger(&ErrorLog).unwrap();
+    log::set_max_level(log::LevelFilter::Error);
+
+    futures::executor::block_on(cache.reload()).unwrap();
+}
+
+struct ErrorLog;
+
+impl log::Log for ErrorLog {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() == log::Level::Error
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            eprintln!("{}", record.args());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+#[rstest]
+#[case::filled(None)]
+#[case::fee_only(Some(false))]
+#[case::funding_only(Some(true))]
+fn test_snapshot_position_after_reload_skips_archived_cycle(#[case] voided_fee: Option<bool>) {
+    let closed_position = || {
+        if let Some(voided_fee) = voided_fee {
+            let mut position = snapshot_test_position();
+            let fill = position.events[0].clone();
+            let funding = funding_adjustment(&position, "-1.00 USD");
+            position.apply_adjustment(funding).unwrap();
+            let commission_voided = fill.commission.filter(|_| voided_fee);
+            let correction = reversal_fill_void(&fill, fill.last_qty);
+            position
+                .apply_fill_void(correction, fill.last_qty, commission_voided)
+                .unwrap();
+            position
+        } else {
+            let mut cache = Cache::default();
+            let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+            let position_id = closed_position_in_cache(&mut cache, &instrument, "P-1");
+            cache.position_owned(&position_id).unwrap()
+        }
+    };
+
+    let position = closed_position();
+    let next_cycle = closed_position();
+    let (refs, database) = persisted_position_snapshots(&position, 1);
+    let calls = Arc::clone(&database.database_calls);
+    let mut cache = Cache::new(None, Some(Box::new(database)));
+    futures::executor::block_on(cache.reload()).unwrap();
+    let reloaded = cache.position_owned(&position.id).unwrap();
+
+    cache.snapshot_position(&reloaded).unwrap();
+    let repeated = cache.snapshot_position_encoded(&reloaded).unwrap();
+    let count_repeated = cache.position_snapshot_count(&position.id);
+    let writes_repeated = calls.lock().metadata_writes.clone();
+    cache.snapshot_position(&next_cycle).unwrap();
+
+    assert_eq!(position.events.is_empty(), voided_fee.is_some());
+    assert_eq!(
+        position.fee_only_fill_id().is_some(),
+        voided_fee == Some(false)
+    );
+    assert_eq!(repeated, refs[0]);
+    assert_eq!(count_repeated, 1);
+    assert_eq!(writes_repeated, ["add", "add"]);
+    assert_eq!(next_cycle.realized_pnl, position.realized_pnl);
+    assert_eq!(cache.position_snapshot_count(&position.id), 2);
+}
+
+#[rstest]
+fn test_reload_with_only_unreadable_position_snapshot_restores_no_frames() {
+    let position = snapshot_test_position();
+    let position_id = position.id;
+    let (refs, mut database) = persisted_position_snapshots(&position, 1);
+    let mut other_position = snapshot_test_position();
+    other_position.id = PositionId::new("P-2");
+    let other = Cache::default()
+        .snapshot_position_encoded(&other_position)
+        .unwrap();
+    database
+        .general
+        .insert(refs[0].blob_ref.clone(), other.blob.clone());
+    database
+        .general
+        .insert("cache://position-snapshots/ /0".to_string(), other.blob);
+    let mut cache = Cache::new(None, Some(Box::new(database)));
+
+    futures::executor::block_on(cache.reload()).unwrap();
+    cache.build_index();
+
+    assert!(cache.position_exists(&position_id));
+    assert_eq!(cache.position_snapshot_bytes(&position_id), None);
+}
+
+#[rstest]
+fn test_reload_skips_position_snapshots_without_a_cached_position() {
+    let position = snapshot_test_position();
+    let position_id = position.id;
+    let (refs, mut database) = persisted_position_snapshots(&position, 1);
+    database.positions.clear();
+    let mut cache = Cache::new(None, Some(Box::new(database)));
+
+    futures::executor::block_on(cache.reload()).unwrap();
+
+    assert_eq!(cache.position_snapshot_bytes(&position_id), None);
+    assert_eq!(
+        cache.load_snapshot_blob(&refs[0].blob_ref).unwrap(),
+        Some(refs[0].blob.clone())
+    );
+}
+
+#[rstest]
+#[case::settled(false)]
+#[case::purged(true)]
+fn test_position_snapshot_after_removal_preserves_earlier_blobs(
+    mut cache: Cache,
+    #[case] purge: bool,
+) {
+    let position = snapshot_test_position();
+    let position_id = position.id;
+    let first = cache.snapshot_position_encoded(&position).unwrap();
+    let second = cache.snapshot_position_encoded(&position).unwrap();
+
+    if purge {
+        cache.purge_position(position_id, false).unwrap();
+    } else {
+        cache.settle_position_snapshots(&position, Some(Money::from("7.00 USD")));
+    }
+
+    let next = cache.snapshot_position_encoded(&position).unwrap();
+
+    assert_eq!(next.blob_ref, position_snapshot_blob_ref(&position_id, 2));
+    assert_eq!(cache.get(&first.blob_ref).unwrap(), Some(&first.blob));
+    assert_eq!(cache.get(&second.blob_ref).unwrap(), Some(&second.blob));
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CacheLoad {
+    Reload,
+    All,
+    Positions,
+}
+
+impl CacheLoad {
+    fn run(self, cache: &mut Cache) {
+        futures::executor::block_on(async {
+            match self {
+                Self::Reload => cache.reload().await,
+                Self::All => cache.cache_all().await,
+                Self::Positions => cache.cache_positions().await,
+            }
+        })
+        .unwrap();
+    }
+}
+
+fn persisted_position_snapshots(
+    position: &Position,
+    count: usize,
+) -> (Vec<CacheSnapshotRef>, SnapshotBlobTestDatabase) {
+    let mut source = Cache::default();
+    let refs: Vec<_> = (0..count)
+        .map(|_| source.snapshot_position_encoded(position).unwrap())
+        .collect();
+    let mut database =
+        SnapshotBlobTestDatabase::with_position_oms(position.clone(), OmsType::Netting);
+    database.general.extend(
+        refs.iter()
+            .map(|frame| (frame.blob_ref.clone(), frame.blob.clone())),
+    );
+
+    (refs, database)
 }
 
 fn position_snapshot_blob_ref(position_id: &PositionId, index: usize) -> String {
