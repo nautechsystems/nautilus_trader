@@ -34,6 +34,15 @@ pub(super) struct CheckKind {
     pub(super) refused: bool,
 }
 
+/// A refusal of the strategy's cancel that a presence check settles.
+#[derive(Clone, Copy)]
+pub(super) struct CancelRejection {
+    pub(super) reason: Ustr,
+    pub(super) ts_init: UnixNanos,
+    /// [`TrackedOrder::cancels_sent`] when the refusal was read.
+    pub(super) cancels_sent: u32,
+}
+
 /// How long after a presence check without a rejection reason started for an order another one
 /// is held back, as the repeated notices of one order, and the checks' own reads, can each
 /// start one. A policy.
@@ -52,7 +61,7 @@ impl ExecutionSession {
         rejection_reason: Option<Ustr>,
         rejection_notice: Option<Ustr>,
         completed_within: Duration,
-        cancel_rejection: Option<(Ustr, UnixNanos)>,
+        cancel_rejection: Option<CancelRejection>,
         kind: CheckKind,
     ) {
         // Only a check an advisory notice or a status that proves nothing started is held back:
@@ -106,7 +115,7 @@ impl ExecutionSession {
         rejection_reason: Option<Ustr>,
         rejection_notice: Option<Ustr>,
         completed_within: Duration,
-        cancel_rejection: Option<(Ustr, UnixNanos)>,
+        cancel_rejection: Option<CancelRejection>,
         kind: CheckKind,
     ) {
         let client = Arc::clone(&venue_ctx.client);
@@ -138,7 +147,7 @@ impl ExecutionSession {
         rejection_reason: Option<Ustr>,
         mut rejection_notice: Option<Ustr>,
         completed_within: Duration,
-        cancel_rejection: Option<(Ustr, UnixNanos)>,
+        cancel_rejection: Option<CancelRejection>,
         kind: CheckKind,
         timeout_dur: Duration,
     ) {
@@ -192,10 +201,10 @@ impl ExecutionSession {
 
                 // A cancel the notice left unsettled is refused once IB lists the order working
                 // and not cancelling
-                if let Some((reason, ts_init)) = cancel_rejection
+                if let Some(rejection) = cancel_rejection
                     && listed != Some(OrderStatusKind::PendingCancel)
                 {
-                    self.reject_strategy_cancel(ib_order_id, client_order_id, reason, ts_init);
+                    self.reject_strategy_cancel(ib_order_id, client_order_id, rejection);
                 } else {
                     log::debug!("Order {client_order_id} remains open at the venue after notice");
                 }
@@ -235,9 +244,9 @@ impl ExecutionSession {
             }
             Ok(Ok(OrderLookup::NotFound)) => {
                 if kind.cancel_refused
-                    && let Some((reason, ts_init)) = cancel_rejection
+                    && let Some(rejection) = cancel_rejection
                 {
-                    self.reject_strategy_cancel(ib_order_id, client_order_id, reason, ts_init);
+                    self.reject_strategy_cancel(ib_order_id, client_order_id, rejection);
                 }
                 None
             }
@@ -373,13 +382,13 @@ impl ExecutionSession {
         }
     }
 
-    // Rejects the strategy's cancel of an order, when it is still pending, and ends the request
+    // Rejects the strategy's cancel of an order, when the one the refusal answers is still
+    // pending, and ends the request
     pub(super) fn reject_strategy_cancel(
         &self,
         ib_order_id: i32,
         client_order_id: ClientOrderId,
-        reason: Ustr,
-        ts_init: UnixNanos,
+        rejection: CancelRejection,
     ) {
         let Ok(mut state) = self.orders.lock() else {
             log::error!("Order {client_order_id} cancel rejection could not lock tracking");
@@ -389,6 +398,7 @@ impl ExecutionSession {
         if !state.active_orders.get(&ib_order_id).is_some_and(|order| {
             order.client_order_id == client_order_id
                 && order.pending_cancel
+                && order.cancels_sent == rejection.cancels_sent
                 && !order.keeps_unconfirmed_cancel()
         }) {
             return;
@@ -397,9 +407,9 @@ impl ExecutionSession {
             &mut state,
             UnconfirmedEffect::EmitCancelRejected {
                 order_id: ib_order_id,
-                reason: reason.to_string(),
+                reason: rejection.reason.to_string(),
             },
-            ts_init,
+            rejection.ts_init,
         );
 
         if let Some(order) = state.active_orders.get_mut(&ib_order_id) {
@@ -413,10 +423,10 @@ impl ExecutionSession {
         &self,
         ib_order_id: i32,
         client_order_id: ClientOrderId,
-        cancel_rejection: Option<(Ustr, UnixNanos)>,
+        cancel_rejection: Option<CancelRejection>,
     ) {
-        if let Some((reason, ts_init)) = cancel_rejection {
-            self.reject_strategy_cancel(ib_order_id, client_order_id, reason, ts_init);
+        if let Some(rejection) = cancel_rejection {
+            self.reject_strategy_cancel(ib_order_id, client_order_id, rejection);
         }
     }
 
@@ -464,6 +474,8 @@ impl ExecutionSession {
             return;
         }
 
+        // The check took its reason while the order was unaccepted
+        let rejection_reason = rejection_reason.filter(|_| !tracked.acknowledged);
         let event = Self::absent_order_terminal_event(
             listed,
             rejection_reason,

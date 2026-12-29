@@ -32,7 +32,7 @@ use ibapi::{
 use parking_lot::MutexGuard;
 
 use self::{
-    presence::CheckKind,
+    presence::{CancelRejection, CheckKind},
     recovery::{OrderSnapshot, RecoveryState, recovery_socket_changed},
 };
 pub(super) use self::{

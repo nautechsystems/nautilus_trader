@@ -984,6 +984,10 @@ pub(super) struct TrackedOrder {
     pub(super) pending_cancel_ambiguous: bool,
     pub(super) pending_cleanup_cancel: bool,
     pub(super) pending_modify: Option<PendingModifyValues>,
+    /// Counts the strategy's cancels and modifies, so the refusal of an earlier one does not
+    /// reject a later one.
+    pub(super) cancels_sent: u32,
+    pub(super) modifies_sent: u32,
     /// Whether TWS reported the order `ApiPending`, held before it was sent to IB.
     pub(super) api_pending_seen: bool,
     /// Whether TWS answered a cancel with `ApiCancelled` and no permanent ID, after which it can
@@ -2320,6 +2324,8 @@ impl InteractiveBrokersExecutionClient {
                         pending_cancel_ambiguous: false,
                         pending_cleanup_cancel: false,
                         pending_modify: None,
+                        cancels_sent: 0,
+                        modifies_sent: 0,
                         api_pending_seen: false,
                         cancel_unconfirmed: false,
                         unconfirmed_cancel_rejected: false,
@@ -3986,8 +3992,6 @@ pub(super) fn log_unconfirmed(log: UnconfirmedLog) {
     }
 }
 
-// TWS holds every order of a linked submit but the last, and the last releases only its parent
-// and siblings, so only a parent followed by its children can go out linked
 // The quantity of `fill`, negative for a sell
 fn signed_fill_qty(fill: &FillReport) -> Decimal {
     if fill.order_side == OrderSide::Buy {
@@ -3997,6 +4001,8 @@ fn signed_fill_qty(fill: &FillReport) -> Decimal {
     }
 }
 
+// TWS holds every order of a linked submit but the last, and the last releases only its parent
+// and siblings, so only a parent followed by its children can go out linked
 pub(super) fn is_linked_order_list(orders: &[OrderAny]) -> bool {
     let Some((parent, children)) = orders.split_first() else {
         return false;
@@ -4682,6 +4688,7 @@ impl InteractiveBrokersExecutionClient {
         order.pending_cancel = true;
         order.pending_cancel_command_id = causation_id;
         order.pending_cancel_ambiguous = false;
+        order.cancels_sent += 1;
         Ok(Some((
             order.trader_id,
             order.strategy_id,

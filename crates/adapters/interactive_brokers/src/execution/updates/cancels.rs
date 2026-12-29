@@ -211,8 +211,9 @@ impl ExecutionSession {
         log::warn!("Cancel of order {client_order_id} rejected: {reason}");
     }
 
-    // Gives a strategy back its pending cancel of an order whose second cancel was not sent
-    fn reject_unsent_cancel(&self, order_id: i32, error: &str) {
+    // Gives a strategy back its pending cancel of an order whose second cancel was not sent,
+    // unless it has sent another since
+    fn reject_unsent_cancel(&self, order_id: i32, cancels_sent: u32, error: &str) {
         let Ok(mut state) = self.orders.lock() else {
             log::error!("Cannot reject the cancel of IB order ID {order_id}: order state lost");
             return;
@@ -220,7 +221,7 @@ impl ExecutionSession {
         let Some(order) = state
             .active_orders
             .get_mut(&order_id)
-            .filter(|order| order.pending_cancel)
+            .filter(|order| order.pending_cancel && order.cancels_sent == cancels_sent)
         else {
             return;
         };
@@ -238,6 +239,12 @@ impl ExecutionSession {
         let client = Arc::clone(&venue.client);
         let timeout_dur = Duration::from_secs(venue.request_timeout_secs);
         let session = self.clone();
+        let cancels_sent = self.orders.lock().ok().and_then(|state| {
+            state
+                .active_orders
+                .get(&order_id)
+                .map(|order| order.cancels_sent)
+        });
         let future = async move {
             let send = async {
                 client.wait_connected().await?;
@@ -255,7 +262,10 @@ impl ExecutionSession {
             };
             log::warn!("Cannot cancel IB order ID {order_id} again: {error}");
             drop(restored);
-            session.reject_unsent_cancel(order_id, &error);
+
+            if let Some(cancels_sent) = cancels_sent {
+                session.reject_unsent_cancel(order_id, cancels_sent, &error);
+            }
         };
 
         if let Err(e) = venue.tasks.spawn(future) {

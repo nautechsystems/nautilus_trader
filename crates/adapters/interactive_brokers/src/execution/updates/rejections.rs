@@ -32,20 +32,25 @@ struct RefusedList {
 }
 
 impl ExecutionSession {
-    pub(super) fn reject_tracked_order(
+    // Rejects an order its caller read as unaccepted, unless it was accepted or ended since, and
+    // returns whether it did
+    pub(in crate::execution) fn reject_tracked_order(
         &self,
         order_id: i32,
         client_order_id: ClientOrderId,
         reason: &str,
         ts_init: UnixNanos,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let mut state = self.orders.lock()?;
         if state.active_orders.get(&order_id).is_none_or(|order| {
-            order.client_order_id != client_order_id || order.terminal_pending.is_some()
+            order.client_order_id != client_order_id
+                || order.terminal_pending.is_some()
+                || order.acknowledged
         }) {
-            return Ok(());
+            return Ok(false);
         }
-        self.reject_and_evict(&mut state, order_id, reason, ts_init)
+        self.reject_and_evict(&mut state, order_id, reason, ts_init)?;
+        Ok(true)
     }
 
     // Emits `OrderRejected` for a tracked order, stops tracking it, and cancels the rest of its

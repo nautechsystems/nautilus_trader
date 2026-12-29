@@ -280,8 +280,12 @@ impl ExecutionSession {
                         "Order {client_order_id} reported Inactive; awaiting IB's rejection notice"
                     );
                     return Ok(());
-                } else {
-                    self.reject_tracked_order(status.order_id, client_order_id, reason, ts_init)?;
+                } else if self.reject_tracked_order(
+                    status.order_id,
+                    client_order_id,
+                    reason,
+                    ts_init,
+                )? {
                     log::warn!("Order {client_order_id} rejected: {reason}");
                 }
             }
@@ -493,13 +497,10 @@ impl ExecutionSession {
         let converted_avg_price = from_ib_price(avg_fill_price, price_magnifier);
         let avg_px = Price::new(converted_avg_price, instrument.price_precision());
 
-        let mut state = self.orders.lock()?;
-
-        let order = state.active_orders.get_mut(&order_id).with_context(|| {
-            format!("Tracked state not found for Interactive Brokers order {order_id}")
-        })?;
-
-        order.avg_px = Some(avg_px);
+        // A notice or a presence check can have closed the order since the status was read
+        if let Some(order) = self.orders.lock()?.order_mut(order_id) {
+            order.avg_px = Some(avg_px);
+        }
 
         Ok(())
     }

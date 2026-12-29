@@ -487,6 +487,9 @@ impl ExecutionSession {
         self.spawn_order_recovery(venue_ctx, recovery, current.socket, request);
     }
 
+    // TWS does not replay the order updates it sent while ibapi reconnected the transport or
+    // while no order update stream was bound, so one task queries IB for every active order, one
+    // order at a time
     fn spawn_order_recovery(
         &self,
         venue_ctx: &NoticeVenueContext,
@@ -764,7 +767,7 @@ impl ExecutionSession {
         }
     }
 
-    fn apply_recovered_order(
+    pub(in crate::execution) fn apply_recovered_order(
         &self,
         ib_order_id: i32,
         client_order_id: ClientOrderId,
@@ -786,11 +789,26 @@ impl ExecutionSession {
             self.spawn_cancel_again(ib_order_id, None);
         }
 
-        if acknowledged || report.filled_qty.is_positive() {
-            self.emit_order_accepted_if_needed(ib_order_id, report.venue_order_id, report.ts_init)?;
+        let mut state = self.orders.lock()?;
+        // The order ID can name another order by the time IB's lists are read
+        anyhow::ensure!(
+            state
+                .order(ib_order_id)
+                .is_some_and(|order| order.client_order_id == client_order_id),
+            "IB order tracking changed during recovery"
+        );
+
+        if (acknowledged || report.filled_qty.is_positive())
+            && let Some(order) = state.active_orders.get_mut(&ib_order_id)
+        {
+            self.emit_order_accepted_and_replay(
+                order,
+                report.venue_order_id,
+                report.ts_init,
+                report.ts_init,
+            )?;
         }
 
-        let mut state = self.orders.lock()?;
         if report.filled_qty.is_positive() {
             state.record_fill_seen(ib_order_id);
         }

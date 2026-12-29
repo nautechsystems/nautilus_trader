@@ -307,6 +307,8 @@ fn create_tracked_order_context(
         pending_cancel_ambiguous: false,
         pending_cleanup_cancel: false,
         pending_modify: None,
+        cancels_sent: 0,
+        modifies_sent: 0,
         api_pending_seen: false,
         cancel_unconfirmed: false,
         unconfirmed_cancel_rejected: false,
@@ -2206,6 +2208,7 @@ fn order_notice_refusing_partly_filled_modify_emits_modify_rejected(
 #[case::cancel_pending_order_working(true, "Submitted", true)]
 #[case::cancel_pending_order_cancelling(true, "PendingCancel", false)]
 #[case::only_modify_pending(false, "Submitted", false)]
+#[case::cancel_sent_again_during_the_check(true, "Submitted", false)]
 #[tokio::test]
 async fn order_notice_161_only_rejects_a_pending_cancel(
     #[case] pending_cancel: bool,
@@ -2268,6 +2271,25 @@ async fn order_notice_161_only_rejects_a_pending_cancel(
         .session
         .handle_order_notice(&notice, UnixNanos::new(47))
         .unwrap();
+    // A later cancel, sent after the notice and before IB's lists answer
+    let sent_again = pending_cancel && !cancel_rejected && listed_status == "Submitted";
+
+    if sent_again {
+        fixture
+            .orders()
+            .lock()
+            .unwrap()
+            .active_orders
+            .get_mut(&order_id)
+            .unwrap()
+            .pending_cancel = false;
+        InteractiveBrokersExecutionClient::track_pending_cancel(
+            client_order_id,
+            fixture.orders(),
+            None,
+        )
+        .unwrap();
+    }
     tokio::time::timeout(Duration::from_secs(10), async {
         while !tasks.all_finished() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -6167,10 +6189,14 @@ async fn cancel_not_sent_again_after_restart_goes_out_on_the_next_working_row(
 
 // The order works at TWS, so a second cancel that cannot be sent gives the strategy its order back
 #[rstest]
-#[case::strategy_cancel(false)]
-#[case::cleanup_cancel(true)]
+#[case::strategy_cancel(false, false)]
+#[case::cleanup_cancel(true, false)]
+#[case::strategy_cancels_again_during_the_send(false, true)]
 #[tokio::test]
-async fn second_cancel_that_cannot_be_sent_is_rejected(#[case] cleanup: bool) {
+async fn second_cancel_that_cannot_be_sent_is_rejected(
+    #[case] cleanup: bool,
+    #[case] cancels_again: bool,
+) {
     const ORDER_ID: i32 = 55;
     const PERM_ID: i64 = 5_001;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6202,6 +6228,24 @@ async fn second_cancel_that_cannot_be_sent_is_rejected(#[case] cleanup: bool) {
         .handle_update(&OrderUpdate::OrderStatus(working))
         .await
         .unwrap();
+
+    // A newer cancel, sent before the second one fails
+    if cancels_again {
+        fixture
+            .orders()
+            .lock()
+            .unwrap()
+            .active_orders
+            .get_mut(&ORDER_ID)
+            .unwrap()
+            .pending_cancel = false;
+        InteractiveBrokersExecutionClient::track_pending_cancel(
+            client_order_id,
+            fixture.orders(),
+            None,
+        )
+        .unwrap();
+    }
     tokio::time::timeout(Duration::from_secs(10), async {
         while !tasks.all_finished() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -6222,6 +6266,9 @@ async fn second_cancel_that_cannot_be_sent_is_rejected(#[case] cleanup: bool) {
             fixture.events.next_order_event(),
             OrderEventAny::PendingCancel(_)
         ));
+    }
+
+    if !cleanup && !cancels_again {
         let OrderEventAny::CancelRejected(event) = fixture.events.next_order_event() else {
             panic!("expected a cancel rejection");
         };
@@ -6239,9 +6286,10 @@ async fn second_cancel_that_cannot_be_sent_is_rejected(#[case] cleanup: bool) {
     assert_eq!(cancels, Vec::<i32>::new());
     let state = fixture.orders().lock().unwrap();
     let order = &state.active_orders[&ORDER_ID];
+    // The newer cancel stays pending
     assert_eq!(
         (order.pending_cancel, order.pending_cleanup_cancel),
-        (false, cleanup)
+        (cancels_again, cleanup)
     );
 }
 
@@ -41962,4 +42010,153 @@ async fn test_order_held_for_two_precautions_keeps_the_first_reason() {
     let rejected = list.fixture.events.next_rejected();
     assert_eq!(rejected.reason.as_str(), NO_MARKET_DATA);
     list.fixture.events.assert_no_event();
+}
+
+// The fixture of a tracked AAPL order IB has accepted, with its client order ID
+fn fixture_with_accepted_order(order_id: i32) -> (SessionFixture, ClientOrderId) {
+    let fixture = SessionFixture::new();
+    fixture
+        .provider()
+        .insert_test_instrument(InstrumentAny::from(equity_aapl()), 265_598, 1);
+    let client_order_id = ClientOrderId::from("O-ACCEPTED");
+    let mut order = create_tracked_order_context(client_order_id, equity_aapl().id);
+    order.set_accepted(true);
+    insert_tracked_order(fixture.orders(), order_id, order);
+    (fixture, client_order_id)
+}
+
+// A notice or status read before the order was accepted rejects nothing
+#[rstest]
+fn test_order_accepted_since_a_refusal_was_read_is_not_rejected() {
+    let (mut fixture, client_order_id) = fixture_with_accepted_order(55);
+
+    fixture
+        .session
+        .reject_tracked_order(55, client_order_id, "Order rejected", UnixNanos::new(1))
+        .unwrap();
+
+    fixture.events.assert_no_event();
+    assert!(
+        fixture
+            .orders()
+            .lock()
+            .unwrap()
+            .active_orders
+            .contains_key(&55)
+    );
+}
+
+// The presence check took the reason while the order was unaccepted
+#[rstest]
+fn test_order_accepted_during_a_presence_check_is_not_rejected() {
+    let (mut fixture, client_order_id) = fixture_with_accepted_order(55);
+
+    fixture.session.emit_inferred_terminal_event(
+        None,
+        Some(Ustr::from("Order rejected")),
+        None,
+        55,
+        client_order_id,
+    );
+
+    fixture.events.assert_no_event();
+    assert!(
+        fixture
+            .orders()
+            .lock()
+            .unwrap()
+            .active_orders
+            .contains_key(&55)
+    );
+}
+
+#[rstest]
+fn test_refusal_of_a_modify_leaves_a_later_modify_pending() {
+    let (mut fixture, _) = fixture_with_accepted_order(55);
+    let modify = PendingModifyValues {
+        total_quantity: Some(2.0),
+        limit_price: None,
+        aux_price: None,
+        trail_stop_price: None,
+        command_id: None,
+    };
+    let send_modify = || {
+        let mut state = fixture.orders().lock().unwrap();
+        let order = state.active_orders.get_mut(&55).unwrap();
+        order.open_request(OrderRequest::Modify);
+        order.modifies_sent += 1;
+        order.pending_modify = Some(modify);
+        order.clone()
+    };
+    let as_read = send_modify();
+    fixture.orders().lock().unwrap().take_pending_modify(55);
+    send_modify();
+
+    let consumed = fixture
+        .session
+        .emit_modify_rejected_if_pending(&as_read, 55, "Order rejected", UnixNanos::new(1))
+        .unwrap();
+
+    assert!(consumed);
+    fixture.events.assert_no_event();
+    assert_eq!(
+        fixture.orders().lock().unwrap().active_orders[&55].pending_modify,
+        Some(modify)
+    );
+}
+
+// A notice or check can close the order between a status's read of it and the price update
+#[rstest]
+fn test_average_price_of_a_closed_order_does_not_fail_its_status() {
+    let (fixture, client_order_id) = fixture_with_accepted_order(55);
+    fixture
+        .orders()
+        .lock()
+        .unwrap()
+        .evict_terminal(client_order_id, 55);
+
+    fixture
+        .session
+        .update_order_avg_price(55, &equity_aapl().id, 150.25, 1.0)
+        .unwrap();
+
+    assert_eq!(
+        fixture.orders().lock().unwrap().order(55).unwrap().avg_px,
+        Some(Price::from("150.25"))
+    );
+}
+
+// The order ID names another order by the time the recovery read its lists
+#[rstest]
+fn test_recovery_books_no_fill_on_an_order_id_of_another_order() {
+    let (mut fixture, _) = fixture_with_accepted_order(55);
+    let recovered = ClientOrderId::from("O-RECOVERED");
+    let report = OrderStatusReport::new(
+        fixture.session.account_id,
+        equity_aapl().id,
+        Some(recovered),
+        VenueOrderId::from("PERM-10"),
+        Some(OrderSide::Buy),
+        OrderType::Limit,
+        TimeInForce::Day,
+        OrderStatus::PartiallyFilled,
+        Quantity::from(2),
+        Quantity::from(1),
+        UnixNanos::new(1),
+        UnixNanos::new(1),
+        UnixNanos::new(1),
+        None,
+    );
+    let fill = mass_gate_fill_report(&fixture, "E-1", "1.00 USD");
+
+    let result = fixture
+        .session
+        .apply_recovered_order(55, recovered, true, &report, vec![fill]);
+
+    assert!(result.is_err());
+    fixture.events.assert_no_event();
+    assert_eq!(
+        fixture.orders().lock().unwrap().active_orders[&55].filled,
+        Decimal::ZERO
+    );
 }

@@ -104,6 +104,8 @@ impl TrackedOrder {
             pending_cancel_ambiguous: false,
             pending_cleanup_cancel: false,
             pending_modify: None,
+            cancels_sent: 0,
+            modifies_sent: 0,
             api_pending_seen: false,
             cancel_unconfirmed: false,
             unconfirmed_cancel_rejected: false,
@@ -486,6 +488,12 @@ impl OrderTrackerState {
         if let Some(sent) = self.cancel_when_worked.get_mut(&client_order_id) {
             *sent = false;
         }
+    }
+
+    // Whether the strategy sent a modify of the order after `read` was taken from it
+    pub(super) fn is_modified_since(&self, ib_order_id: i32, read: &TrackedOrder) -> bool {
+        self.order(ib_order_id)
+            .is_some_and(|order| order.modifies_sent != read.modifies_sent)
     }
 
     // Takes the pending modify of the order, returning it when one was pending
@@ -1415,6 +1423,8 @@ impl InteractiveBrokersExecutionClient {
                     pending_cancel_ambiguous: false,
                     pending_cleanup_cancel: false,
                     pending_modify: None,
+                    cancels_sent: 0,
+                    modifies_sent: 0,
                     api_pending_seen: false,
                     cancel_unconfirmed: false,
                     unconfirmed_cancel_rejected: false,
@@ -1465,6 +1475,8 @@ impl InteractiveBrokersExecutionClient {
                 pending_cancel_ambiguous: false,
                 pending_cleanup_cancel: false,
                 pending_modify: None,
+                cancels_sent: 0,
+                modifies_sent: 0,
                 api_pending_seen: false,
                 cancel_unconfirmed: false,
                 unconfirmed_cancel_rejected: false,

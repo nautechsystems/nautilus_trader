@@ -37,16 +37,13 @@ fn is_unknown_order_rejection(notice: &Notice, what_if: bool, terminal: bool) ->
 }
 
 impl ExecutionSession {
-    // TWS does not replay the order updates it sent while ibapi reconnected the transport or
-    // while no order update stream was bound, so one task queries IB for every active order, one
-    // order at a time
     // Rejects with a generic reason each unaccepted order IB reported Inactive whose rejection
     // notice has not arrived within `INACTIVE_NOTICE_TIMEOUT`.
     pub(in crate::execution) fn flush_inactive_orders_without_notice(
         &self,
         ts_init: UnixNanos,
     ) -> anyhow::Result<()> {
-        let expired: Vec<(i32, TrackedOrder)> = self
+        let expired: Vec<(i32, ClientOrderId)> = self
             .orders
             .lock()?
             .active_orders
@@ -58,19 +55,15 @@ impl ExecutionSession {
                         .inactive_since
                         .is_some_and(|since| since.elapsed() >= INACTIVE_NOTICE_TIMEOUT)
             })
-            .map(|(order_id, order)| (*order_id, order.clone()))
+            .map(|(order_id, order)| (*order_id, order.client_order_id))
             .collect();
 
-        for (order_id, order) in expired {
-            let mut state = self.orders.lock()?;
-            if state.is_terminal_order(order_id) {
-                continue;
+        for (order_id, client_order_id) in expired {
+            if self.reject_tracked_order(order_id, client_order_id, INACTIVE_REASON, ts_init)? {
+                log::warn!(
+                    "Order {client_order_id} rejected: {INACTIVE_REASON} (no rejection notice within {INACTIVE_NOTICE_TIMEOUT:?})"
+                );
             }
-            self.reject_and_evict(&mut state, order_id, INACTIVE_REASON, ts_init)?;
-            log::warn!(
-                "Order {} rejected: {INACTIVE_REASON} (no rejection notice within {INACTIVE_NOTICE_TIMEOUT:?})",
-                order.client_order_id
-            );
         }
 
         Ok(())
@@ -166,13 +159,13 @@ impl ExecutionSession {
             return Ok(());
         };
 
-        // The notice ends the request it settles, and the meaning it has for the order is read
-        // before it does
-        let meaning = self.note_routed_notice(notice, order_id)?;
-
-        let (order, what_if, terminal_client_order_id) = {
-            let state = self.orders.lock()?;
+        let (meaning, order, what_if, terminal_client_order_id) = {
+            let mut state = self.orders.lock()?;
+            // The notice ends the request it settles, and the meaning it has for the order is
+            // read before it does
+            let meaning = Self::note_routed_notice(&mut state, notice, order_id);
             (
+                meaning,
                 state
                     .active_orders
                     .get(&order_id)
@@ -240,14 +233,14 @@ impl ExecutionSession {
                 self.check_accepted_order_after_notice(notice, &order, order_id, false, ts_init);
             }
             OrderMeaning::Rejected { .. } => {
-                self.reject_tracked_order(
+                if self.reject_tracked_order(
                     order_id,
                     client_order_id,
                     notice.message.as_str(),
                     ts_init,
-                )?;
-
-                log::warn!("Order {} rejected: {}", client_order_id, notice.message);
+                )? {
+                    log::warn!("Order {} rejected: {}", client_order_id, notice.message);
+                }
             }
             OrderMeaning::Unsettled if Self::refuses_hidden_modify(notice, &order) => {
                 self.emit_modify_rejected_if_pending(
@@ -469,13 +462,14 @@ impl ExecutionSession {
             ) && notice.cancel_reply().is_none()))
         .then(|| Ustr::from(notice.message.as_str()));
         let Some(venue_ctx) = &self.venue else {
-            if reason.is_some() {
-                self.reject_tracked_order(
+            if reason.is_some()
+                && self.reject_tracked_order(
                     order_id,
                     client_order_id,
                     notice.message.as_str(),
                     ts_init,
-                )?;
+                )?
+            {
                 log::warn!("Order {} rejected: {}", client_order_id, notice.message);
             }
             return Ok(());
@@ -536,8 +530,11 @@ impl ExecutionSession {
         let client_order_id = order.client_order_id;
         let rejection_notice = (notice.category() == NoticeCategory::OrderRejection)
             .then(|| Ustr::from(notice.message.as_str()));
-        let cancel_rejection =
-            cancel_pending.then(|| (Ustr::from(notice.message.as_str()), ts_init));
+        let cancel_rejection = cancel_pending.then(|| CancelRejection {
+            reason: Ustr::from(notice.message.as_str()),
+            ts_init,
+            cancels_sent: order.cancels_sent,
+        });
         log::warn!(
             "IB notice for accepted order {client_order_id} left non-terminal (venue state uncertain): {notice}"
         );
@@ -559,8 +556,8 @@ impl ExecutionSession {
                     ..CheckKind::default()
                 },
             );
-        } else if let Some((reason, ts_init)) = cancel_rejection {
-            self.reject_strategy_cancel(order_id, client_order_id, reason, ts_init);
+        } else if let Some(rejection) = cancel_rejection {
+            self.reject_strategy_cancel(order_id, client_order_id, rejection);
         }
     }
 
@@ -642,32 +639,28 @@ impl ExecutionSession {
             return Ok(());
         }
 
-        self.reject_tracked_order(order_id, client_order_id, notice.message.as_str(), ts_init)?;
-
-        log::warn!("Order {} rejected: {}", client_order_id, notice.message);
+        if self.reject_tracked_order(order_id, client_order_id, notice.message.as_str(), ts_init)? {
+            log::warn!("Order {} rejected: {}", client_order_id, notice.message);
+        }
         Ok(())
     }
 
     // Ends the request a notice settles for the tracked order it names, and returns what the
     // notice means for the order, or `None` for an order that is untracked or a what-if analysis
     fn note_routed_notice(
-        &self,
+        state: &mut OrderTrackerState,
         notice: &Notice,
         order_id: i32,
-    ) -> anyhow::Result<Option<OrderMeaning>> {
-        let mut state = self.orders.lock()?;
-
+    ) -> Option<OrderMeaning> {
         if state.what_if_order_ids.contains(&order_id) {
-            return Ok(None);
+            return None;
         }
-        let Some(order) = state.active_orders.get_mut(&order_id) else {
-            return Ok(None);
-        };
+        let order = state.active_orders.get_mut(&order_id)?;
         let now = tokio::time::Instant::now();
         order.end_expired_modify(now);
         let meaning = order_meaning(OrderFrame::Notice(notice), &order.order_context(now));
         order.note_notice(meaning.as_ref());
-        Ok(meaning)
+        meaning
     }
 
     // Hands TWS's refusal of a cancel to the unconfirmed orders, which decide whose cancel it
@@ -803,14 +796,23 @@ impl ExecutionSession {
     }
 
     // Rejects the pending modify of an accepted order, returning whether one was pending.
-    pub(super) fn emit_modify_rejected_if_pending(
+    pub(in crate::execution) fn emit_modify_rejected_if_pending(
         &self,
         order: &TrackedOrder,
         order_id: i32,
         reason: &str,
         ts_init: UnixNanos,
     ) -> anyhow::Result<bool> {
-        let Some(pending) = self.orders.lock()?.take_pending_modify(order_id) else {
+        let pending = {
+            let mut state = self.orders.lock()?;
+            // The modify the refusal answers is settled, and the strategy sent another since
+            if state.is_modified_since(order_id, order) {
+                return Ok(order.pending_modify.is_some());
+            }
+            state.take_pending_modify(order_id)
+        };
+
+        let Some(pending) = pending else {
             return Ok(false);
         };
         self.send_modify_rejected(order, order_id, reason, ts_init, pending.command_id)?;
@@ -828,6 +830,10 @@ impl ExecutionSession {
     ) -> anyhow::Result<()> {
         let causation_id = {
             let mut state = self.orders.lock()?;
+            if state.is_modified_since(order_id, order) {
+                return Ok(());
+            }
+
             match state.take_pending_modify(order_id) {
                 Some(pending) => pending.command_id,
                 None => state

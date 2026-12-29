@@ -1378,6 +1378,7 @@ impl InteractiveBrokersExecutionClient {
         let trigger_in_aux = !is_trailing || ib_order.trailing_percent.is_none();
         order.instrument_id = cmd.instrument_id;
         order.open_request(OrderRequest::Modify);
+        order.modifies_sent += 1;
         order.pending_modify = Some(PendingModifyValues {
             total_quantity: cmd.quantity.map(|_| ib_order.total_quantity),
             limit_price: cmd.price.and(ib_order.limit_price),
