@@ -4205,8 +4205,22 @@ async fn entry_listed_cancelled_after_a_fill_keeps_the_other_legs() {
     list.cancels(&[LIST_ENTRY_ID]).await;
     list.rows.lock().completed = vec![list.row(LIST_ENTRY_ID, "Cancelled", true, 40.0, "")];
     list.status(LIST_ENTRY_ID, "Cancelled", 0.0, "").await;
+    // The listed end waits for the recovery of its executions, which shows none
+    let event = tokio::time::timeout(Duration::from_secs(30), list.fixture.events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) = event else {
+        panic!("Expected the entry canceled after its fill: {event:?}");
+    };
+    assert_eq!(
+        report.client_order_id,
+        Some(list.client_order_id(LIST_ENTRY_ID))
+    );
+    assert_eq!(report.order_status, OrderStatus::Canceled);
+    assert_eq!(report.filled_qty, Quantity::from(40));
+    assert!(fills.is_empty(), "{fills:?}");
     list.closed(LIST_ENTRY_ID).await;
-    list.canceled(LIST_ENTRY_ID);
     list.idle().await;
     assert_eq!(
         list_refusal_logs("O-STOP"),
@@ -17143,6 +17157,12 @@ async fn run_notice_cell(cell: &NoticeCell) -> CellOutcome {
         done_rx,
     ));
     let mut fixture = SessionFixture::with_account(7, "DU123");
+
+    if cell.completed_filled > 0.0 {
+        fixture
+            .provider()
+            .insert_test_instrument(equity_aapl().into(), 265_598, 1);
+    }
     fixture.cache(
         7200,
         ClientOrderId::from("O-CELL-7200"),
@@ -17291,7 +17311,8 @@ async fn run_notice_cell(cell: &NoticeCell) -> CellOutcome {
                 .unwrap(),
         }
     }
-    tokio::time::timeout(Duration::from_secs(10), async {
+    // The recovery of a listed fill waits for the executions for about 11 s
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !tasks.all_finished() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -17300,7 +17321,7 @@ async fn run_notice_cell(cell: &NoticeCell) -> CellOutcome {
     .unwrap();
     client.disconnect().await;
     done_tx.send(()).unwrap();
-    // Each presence check reads IB's open orders once
+    // Each presence check reads IB's open orders once, and so does the recovery of a listed fill
     let checks = server
         .await
         .unwrap()
@@ -18492,7 +18513,7 @@ async fn test_status_only_api_pending_counts_as_a_listed_row(
 // cancelled by the trader or the system (the notice override), and the row's own text names it
 // otherwise
 #[rstest]
-#[case::l15_filled(NoticeCell { accepted: true, last: Some("Submitted"), open: Open::Nothing, code: 201, message: "Order rejected - reason:Invalid Price", completed: Some("Filled"), completed_filled: 1.0, checks: 1, ..NO_CELL })]
+#[case::l15_filled(NoticeCell { accepted: true, last: Some("Submitted"), open: Open::Nothing, code: 201, message: "Order rejected - reason:Invalid Price", completed: Some("Filled"), completed_filled: 1.0, events: &["other"], tracked: false, checks: 2, ..NO_CELL })]
 #[case::l16_cancelled_by_trader(NoticeCell { accepted: true, last: Some("Submitted"), open: Open::Nothing, status: Some(("Cancelled", "", 0.0)), completed: Some("Cancelled"), completed_text: "Cancelled by Trader", events: &["canceled"], venues: &["PERM-9200"], tracked: false, checks: 1, ..NO_CELL })]
 #[case::l16_cancelled_by_system(NoticeCell { accepted: true, last: Some("Submitted"), open: Open::Nothing, status: Some(("Cancelled", "", 0.0)), completed: Some("Cancelled"), completed_text: "Cancelled by System:\nthe day order expired", events: &["canceled"], venues: &["PERM-9200"], tracked: false, checks: 1, ..NO_CELL })]
 #[case::l17_cancelled_by_trader_after_a_201(NoticeCell { accepted: true, last: Some("Submitted"), open: Open::Nothing, code: 201, message: "Order rejected - reason:Invalid Price", completed: Some("Cancelled"), completed_text: "Cancelled by Trader", events: &["rejected"], reasons: &["Order rejected - reason:Invalid Price"], tracked: false, checks: 1, ..NO_CELL })]
@@ -18502,7 +18523,7 @@ async fn test_status_only_api_pending_counts_as_a_listed_row(
 #[case::l18_rejected_by_system_after_a_cancelled_status(NoticeCell { accepted: true, last: Some("Submitted"), open: Open::Nothing, status: Some(("Cancelled", "", 0.0)), completed: Some("Cancelled"), completed_text: "Rejected by System:\nsize limit", events: &["canceled"], venues: &["PERM-9200"], tracked: false, checks: 1, ..NO_CELL })]
 #[case::l19_inactive_after_a_201(NoticeCell { accepted: true, last: Some("Submitted"), open: Open::Nothing, code: 201, message: "Order rejected - reason:Invalid Price", completed: Some("Inactive"), events: &["rejected"], reasons: &["Order rejected - reason:Invalid Price"], tracked: false, checks: 1, ..NO_CELL })]
 #[case::l19_inactive_with_nothing_filled(NoticeCell { open: Open::Cancel, status: Some(("Inactive", "", 0.0)), completed: Some("Inactive"), events: &["rejected"], reasons: &["IB reports Inactive after a venue notice"], tracked: false, checks: 1, ..NO_CELL })]
-#[case::l19_inactive_after_a_fill(NoticeCell { open: Open::Cancel, status: Some(("Inactive", "", 0.0)), completed: Some("Inactive"), completed_filled: 1.0, events: &["canceled"], venues: &["PERM-9200"], tracked: false, checks: 1, ..NO_CELL })]
+#[case::l19_inactive_after_a_fill(NoticeCell { open: Open::Cancel, status: Some(("Inactive", "", 0.0)), completed: Some("Inactive"), completed_filled: 1.0, events: &["other"], tracked: false, checks: 2, ..NO_CELL })]
 #[case::l19_cancelled_with_other_text(NoticeCell { accepted: true, last: Some("Submitted"), open: Open::Nothing, status: Some(("Cancelled", "", 0.0)), completed: Some("Cancelled"), completed_text: "Order expired", events: &["canceled"], venues: &["PERM-9200"], tracked: false, checks: 1, ..NO_CELL })]
 #[case::l19_filled_with_nothing_filled(NoticeCell { accepted: true, last: Some("Submitted"), open: Open::Nothing, code: 201, message: "Order rejected - reason:Invalid Price", completed: Some("Filled"), checks: 1, ..NO_CELL })]
 #[tokio::test]
@@ -38417,6 +38438,228 @@ async fn cancel_not_found_of_an_order_finished_while_disconnected_keeps_its_fill
             };
             (Some(client_order_id), Quantity::from(1), commissions)
         }),
+    );
+}
+
+// A finished cancelled listing that shows a fill the order has not booked ends it only with the
+// fills IB's executions show, though TWS refused no cancel of it
+#[rstest]
+#[case::presence_check(false)]
+#[case::unconfirmed_orders(true)]
+#[tokio::test]
+async fn cancelled_listing_of_a_partly_filled_order_recovers_its_fills(#[case] named: bool) {
+    const ORDER_ID: i32 = 55;
+    const PERM_ID: i64 = 106;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let completed = stock_order_frame_with_quantity(
+        ORDER_ID,
+        PERM_ID,
+        "Cancelled",
+        true,
+        NATIVE_CLIENT_ID,
+        "DU123",
+        "O-FINISHED",
+        "",
+        "20260924 12:02:04 UTC",
+        "2",
+        1.0,
+        None,
+    );
+    let server = tokio::spawn(serve_order_lists_venue(
+        listener,
+        Vec::new(),
+        vec![completed],
+        |request_id| {
+            stock_execution_frames(
+                request_id,
+                ORDER_ID as u64,
+                PERM_ID as u64,
+                "O-FINISHED",
+                NATIVE_CLIENT_ID as u64,
+                ("0001.106.01", b"1", b"1"),
+            )
+        },
+        done_rx,
+    ));
+    let client = Arc::new(
+        Client::connect(&address.to_string(), NATIVE_CLIENT_ID)
+            .await
+            .unwrap(),
+    );
+    let mut fixture = SessionFixture::with_account(NATIVE_CLIENT_ID, "DU123");
+    fixture
+        .provider()
+        .insert_test_instrument(equity_aapl().into(), 265_598, 1);
+    let client_order_id = ClientOrderId::from("O-FINISHED");
+    let mut order = create_tracked_order_context(client_order_id, equity_aapl().id);
+
+    if !named {
+        order.set_accepted(true);
+        order.perm_id = PERM_ID;
+        order.last_status = Some(create_test_order_status(ORDER_ID, "Submitted"));
+    }
+    insert_tracked_order(fixture.orders(), ORDER_ID, order);
+    let tasks = TaskGroup::new();
+    fixture.set_venue(&client, tasks.spawner().unwrap());
+
+    if named {
+        fixture
+            .session
+            .handle_order_notice(
+                &system_notice(1104, "Pending to create 1 orders: 55"),
+                UnixNanos::new(2),
+            )
+            .unwrap();
+    } else {
+        let status = IBOrderStatus {
+            perm_id: PERM_ID,
+            client_id: NATIVE_CLIENT_ID,
+            ..create_test_order_status(ORDER_ID, "Cancelled")
+        };
+        fixture
+            .session
+            .handle_order_status(&status, UnixNanos::new(2))
+            .await
+            .unwrap();
+    }
+    let session = fixture.session.clone();
+    let reader = Arc::clone(&client);
+    let unconfirmed = session.run_unconfirmed_orders(
+        move || {
+            let client = Arc::clone(&reader);
+            async move { updates::read_client_orders(&client, Duration::from_secs(30)).await }
+        },
+        |_| async { Ok(()) },
+        unconfirmed_link_up,
+    );
+    let event = tokio::select! {
+        () = unconfirmed => panic!("the unconfirmed orders task ended"),
+        event = tokio::time::timeout(Duration::from_secs(30), fixture.events.recv()) => {
+            event.unwrap().unwrap()
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !tasks.all_finished() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    client.disconnect().await;
+    done_tx.send(()).unwrap();
+    server.await.unwrap();
+
+    let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) = event else {
+        panic!("Expected the cancelled order with its fill: {event:?}");
+    };
+    assert_eq!(report.client_order_id, Some(client_order_id));
+    assert_eq!(report.order_status, OrderStatus::Canceled);
+    assert_eq!(report.filled_qty, Quantity::from(1));
+    let [fill] = fills.as_slice() else {
+        panic!("Expected one fill: {fills:?}");
+    };
+    assert_eq!(fill.trade_id, TradeId::from("0001.106.01"));
+    assert_eq!(fill.last_qty, Quantity::from(1));
+    fixture.events.assert_no_event();
+    assert!(
+        !fixture
+            .orders()
+            .lock()
+            .unwrap()
+            .active_orders
+            .contains_key(&ORDER_ID)
+    );
+}
+
+// A cancel with an unknown outcome ends a partly filled order that IB lists cancelled with the
+// fills its executions show, and as listed when they show none
+#[rstest]
+#[case::execution_listed(true, 1)]
+#[case::no_execution_listed(false, 0)]
+#[tokio::test]
+async fn test_ambiguous_cancel_recovers_the_fills_of_a_cancelled_listing(
+    #[case] listed: bool,
+    #[case] expected_fills: usize,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+
+    let server = tokio::spawn(serve_order_lists_venue(
+        listener,
+        Vec::new(),
+        vec![combo_completed_frame(
+            &combo_open_order_frame_with_quantities("Cancelled", 6, 4),
+        )],
+        move |request_id| {
+            if listed {
+                combo_fill_frames_with_quantity(request_id, None, false, true, b"4")
+            } else {
+                no_execution_frames(request_id)
+            }
+        },
+        done_rx,
+    ));
+    let (client, mut receiver, spread_id) = create_query_test_client(port).await;
+    track_query_combo_order(&client, spread_id);
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(spread_id)
+        .client_order_id(ClientOrderId::from("O-COMBO"))
+        .side(OrderSide::Buy)
+        .price(Price::from("2.25"))
+        .quantity(Quantity::from(6))
+        .build();
+    let tasks = TaskGroup::new();
+    let socket = client.ib_client.as_ref().unwrap().as_arc();
+    let spawner = tasks.spawner().unwrap();
+    let session = client.session(Some(NoticeVenueContext {
+        client: Arc::clone(socket),
+        request_timeout_secs: 2,
+        fetch_all_open_orders: true,
+        cancellation: spawner.cancellation_token(),
+        tasks: spawner,
+        recovery: Arc::default(),
+    }));
+
+    session
+        .resolve_ambiguous_cancel(
+            &order,
+            socket,
+            IbOrderSelector::PermId(TEST_COMBO_PERM_ID),
+            2,
+            "write failed",
+            UnixNanos::new(1),
+        )
+        .await
+        .unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(30), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    socket.disconnect().await;
+    done_tx.send(()).unwrap();
+    server.await.unwrap();
+
+    let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) = event else {
+        panic!("Expected the cancelled order: {event:?}");
+    };
+    assert_eq!(report.client_order_id, Some(ClientOrderId::from("O-COMBO")));
+    assert_eq!(report.order_status, OrderStatus::Canceled);
+    assert_eq!(report.filled_qty, Quantity::from(4));
+    assert_eq!(
+        fills.iter().map(|fill| fill.last_qty).collect::<Vec<_>>(),
+        vec![Quantity::from(4); expected_fills]
+    );
+    receiver.assert_no_event();
+    assert!(
+        !client
+            .orders
+            .lock()
+            .unwrap()
+            .active_orders
+            .contains_key(&QUERY_COMBO_ORDER_ID)
     );
 }
 

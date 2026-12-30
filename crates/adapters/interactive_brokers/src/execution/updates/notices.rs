@@ -448,12 +448,6 @@ impl ExecutionSession {
         }
         let client_order_id = order.client_order_id;
 
-        // TWS answers a cancel so for seconds after an order finished, also when no status
-        // showed the end
-        if matches!(notice.cancel_reply(), Some(CancelReply::InState { .. })) {
-            self.orders.lock()?.cancel_refused_order_ids.add(order_id);
-        }
-
         if order.acknowledged {
             self.check_accepted_order_after_notice(
                 notice,
@@ -674,7 +668,6 @@ impl ExecutionSession {
         {
             return Ok(());
         }
-        state.cancel_refused_order_ids.add(order_id);
         let order = &state.active_orders[&order_id];
 
         // TWS does not find an order it holds unsent, which it can still send

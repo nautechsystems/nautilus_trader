@@ -522,14 +522,7 @@ impl ExecutionSession {
     // Recovers the fills of each order of `order_ids` that a read lists as finished
     pub(super) fn recover_listed_fills_of(&self, order_ids: &[i32], records: &[ListedOrder]) {
         let reads = match self.orders.lock() {
-            Ok(state) => {
-                let refused: Vec<i32> = order_ids
-                    .iter()
-                    .copied()
-                    .filter(|id| state.cancel_refused_order_ids.contains(id))
-                    .collect();
-                self.order_reads(&state, &refused, records)
-            }
+            Ok(state) => self.order_reads(&state, order_ids, records),
             Err(e) => {
                 log::error!("IB unconfirmed orders cannot lock order tracking: {e}");
                 return;
@@ -561,11 +554,10 @@ impl ExecutionSession {
         }
     }
 
-    // TWS refuses the cancel of an order that finished while the node was disconnected, and sends
-    // no executions of it, so a finished listing that shows more than the booked fills ends such an
-    // order only with them. The recovery holds the listed end, which it then reports also when its
-    // reads fail
-    pub(super) fn recover_listed_fills(
+    // TWS can send no executions of a finished order, such as one that finished while the node was
+    // disconnected, so a finished listing that shows more than the booked fills ends it only with
+    // them. The recovery holds the listed end, which it then reports also when its reads fail
+    pub(in crate::execution) fn recover_listed_fills(
         &self,
         order_id: i32,
         data: &ibapi::orders::OrderData,
@@ -585,10 +577,6 @@ impl ExecutionSession {
 
         let tracked = {
             let mut state = self.orders.state.lock();
-
-            if !state.cancel_refused_order_ids.contains(&order_id) {
-                return;
-            }
 
             if let Some(order) = state.active_orders.get_mut(&order_id)
                 && order.perm_id == 0

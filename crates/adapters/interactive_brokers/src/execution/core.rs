@@ -497,7 +497,6 @@ pub(super) struct OrderTrackerState {
     pub(super) leg_fills_left_to_positions: FifoCache<String, 10_000>,
     /// IB order IDs of orders whose cancel TWS refused, which can have finished while the node was
     /// disconnected.
-    pub(super) cancel_refused_order_ids: FifoCache<i32, 1_000>,
     /// Execution IDs whose commission report came with the pending fee, so the warning for an
     /// execution that expires without a real report can say so.
     pub(super) pending_commission_reports: FifoCache<String, 1_000>,
@@ -865,7 +864,6 @@ impl OrderTracker {
                 awaiting_submission: AHashMap::new(),
                 what_if_order_ids: FifoCache::new(),
                 leg_fills_left_to_positions: FifoCache::new(),
-                cancel_refused_order_ids: FifoCache::new(),
                 pending_commission_reports: FifoCache::new(),
                 unconfirmed: UnconfirmedOrders::default(),
             })),
@@ -2092,6 +2090,24 @@ impl InteractiveBrokersExecutionClient {
         }
     }
 
+    // A session with venue access for the recovery of an order's fills from its executions, which
+    // runs on a session task
+    fn recovery_session(&self, client: &Arc<Client>) -> ExecutionSession {
+        self.session(
+            self.session_tasks
+                .spawner()
+                .ok()
+                .map(|tasks| NoticeVenueContext {
+                    client: Arc::clone(client),
+                    request_timeout_secs: self.config.request_timeout,
+                    fetch_all_open_orders: self.config.fetch_all_open_orders,
+                    cancellation: tasks.cancellation_token(),
+                    tasks,
+                    recovery: Arc::default(),
+                }),
+        )
+    }
+
     // Returns the record of `records` that `target` names, failing when an API order ID names
     // several permanent IDs
     pub(super) fn find_order_data(
@@ -3280,20 +3296,7 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
         let fetch_all_open_orders = self.config.fetch_all_open_orders;
         // Venue access only for the query's terminal recovery, which retries a failed
         // executions read on a session task
-        let recovery_session =
-            self.session(
-                self.session_tasks
-                    .spawner()
-                    .ok()
-                    .map(|tasks| NoticeVenueContext {
-                        client: client_clone.clone(),
-                        request_timeout_secs,
-                        fetch_all_open_orders,
-                        cancellation: tasks.cancellation_token(),
-                        tasks,
-                        recovery: Arc::default(),
-                    }),
-            );
+        let recovery_session = self.recovery_session(&client_clone);
 
         let future = async move {
             let timeout_dur = Duration::from_secs(request_timeout_secs);
@@ -3842,8 +3845,9 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
 
         let client = self.ib_client.as_ref().context("IB client not connected")?;
 
-        let session = self.session(None);
         let client_clone = client.as_arc().clone();
+        // A cancel with an unknown outcome can recover the fills of the order IB lists finished
+        let session = self.recovery_session(&client_clone);
         let request_timeout_secs = self.config.request_timeout;
         let fetch_all_open_orders = self.config.fetch_all_open_orders;
 
@@ -5350,17 +5354,38 @@ impl ExecutionSession {
                 );
                 return Ok(());
             }
-            OrderLookup::Finished { status, .. }
+            OrderLookup::Finished { order, status }
                 if matches!(
                     status.status,
                     OrderStatusKind::Cancelled | OrderStatusKind::ApiCancelled
                 ) =>
             {
-                return self.confirm_queried_order_canceled(
-                    target_order.client_order_id(),
-                    &status,
-                    ts_init,
-                );
+                let client_order_id = target_order.client_order_id();
+                let order_id = {
+                    let state = self.orders.lock()?;
+                    state
+                        .order_id_map
+                        .get(&client_order_id)
+                        .copied()
+                        .filter(|id| {
+                            state.active_orders.get(id).is_some_and(|tracked| {
+                                tracked.client_order_id == client_order_id
+                                    && (tracked.perm_id == 0 || tracked.perm_id == status.perm_id)
+                            })
+                        })
+                };
+
+                // A staged recovery ends the order, so the confirmation below leaves it
+                if let Some(order_id) = order_id {
+                    self.recover_listed_fills(
+                        order_id,
+                        &completed_order_data(order),
+                        true,
+                        &status.status,
+                        status.filled,
+                    );
+                }
+                return self.confirm_queried_order_canceled(client_order_id, &status, ts_init);
             }
             OrderLookup::Finished { status, .. } => Some(status.status),
             OrderLookup::NotFound => None,

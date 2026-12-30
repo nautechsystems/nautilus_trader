@@ -582,10 +582,12 @@ last status, as after a new connection.
 What TWS answers to a cancel of a finished order depends on the time since the order finished, not on the
 connection: 10148 with the state at first, 10147 later (see
 [Orders TWS may never have created](#orders-tws-may-never-have-created)). TWS sends no executions of an order
-that finished while the node was disconnected. When TWS refuses a cancel and IB lists the order finished with
-more filled than the adapter has booked, the adapter reads the order's executions and ends it with those
-fills. When the reads fail or show no execution, it still ends the order as IB listed it, with the listed
-filled quantity and no fill. The engine infers that fill only at a price: the limit price of a limit order, or
+that finished while the node was disconnected. When a presence query, a read for
+[orders TWS may never have created](#orders-tws-may-never-have-created), or the query after a cancel with an
+unknown outcome finds the order finished with more filled than the adapter has booked, the adapter reads the
+order's executions and ends it with those fills. When the reads fail or show no execution, it still ends the
+order as IB listed it, with the listed filled quantity and no fill. The engine infers that fill only at a
+price: the limit price of a limit order, or
 the average price an earlier status showed for the same quantity. Without one, as for a market or stop-market
 order, the engine books no fill, so a `Filled` order stays open and a `Canceled` one ends without it, and the
 adapter logs an error that names the order and the missing quantity: reconcile it.
@@ -621,7 +623,8 @@ every 5 seconds for an order. The queries of `Cancelled`, `ApiCancelled`, and `I
 query that can accept an order are not held back, and the first two read the completed orders for 3 seconds. A
 query started by a `PreSubmitted` or `Submitted` status accepts an unaccepted order IB lists working. A query
 started by a `Cancelled` or `ApiCancelled` status emits `OrderCanceled` when the completed orders list the
-order, whatever the completed text says. The 202 notice that follows a first `Cancelled` status cancels the
+order, whatever the completed text says, and one listed with more filled than booked ends with its executions
+instead. The 202 notice that follows a first `Cancelled` status cancels the
 order if the query did not: a held order's discard names no permanent ID, so the status's ID confirms the
 cancel. An unaccepted order reported `Inactive` with a cancel or modify pending is no longer rejected after 3
 seconds: it is rejected with the reason `IB reports Inactive after a venue notice` when the completed orders
