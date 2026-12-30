@@ -34,6 +34,7 @@ from nautilus_trader.model import TraderId
 from nautilus_trader.model import Venue
 from nautilus_trader.testkit.providers import TestDataProvider
 from nautilus_trader.testkit.providers import TestInstrumentProvider
+from nautilus_trader.trading import GridMarketMaker
 from nautilus_trader.trading import GridMarketMakerConfig
 
 
@@ -72,16 +73,17 @@ if __name__ == "__main__":
     )
     engine.add_data(quotes)
 
-    engine.add_builtin_strategy(
-        "GridMarketMaker",
-        GridMarketMakerConfig(
-            instrument_id=GBPUSD_SIM.id,
-            max_position=Quantity.from_int(1_500_000),
-            trade_size=Quantity.from_int(500_000),
-            num_levels=3,
-            grid_step_bps=5,
-            skew_factor=0.5,
-            requote_threshold_bps=2,
+    engine.add_strategy(
+        GridMarketMaker(
+            GridMarketMakerConfig(
+                instrument_id=GBPUSD_SIM.id,
+                max_position=Quantity.from_int(1_500_000),
+                trade_size=Quantity.from_int(500_000),
+                num_levels=3,
+                grid_step_bps=5,
+                skew_factor=0.5,
+                requote_threshold_bps=2,
+            ),
         ),
     )
     engine.run()

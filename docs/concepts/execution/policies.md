@@ -105,8 +105,8 @@ For an ineligible order:
   its lifecycle, and its later client events apply normally.
 
 The **dispatch record is process-local**: a reset clears it, and it is absent after a restart. After restart,
-a still-`INITIALIZED` dispatched order is treated like any other unrouted order. This continues until the
-client's events or a venue cancel or expiry report resolve it.
+a still-`INITIALIZED` dispatched order is treated like any other unrouted order until client events or a
+matching venue order report resolves it.
 
 For modify or cancel preparation, NautilusTrader emits the matching denial only when the
 failure is attributable to that command and proves it was not sent. Otherwise, it logs the failure
@@ -216,11 +216,13 @@ adapter reports provide the venue evidence used to align that state. Reconciliat
 reports in order-status, fill, and position phases so position checks build on the reconciled order
 and fill state.
 
-The node restores available cache state before actors and strategies start. When enabled, startup
-reconciliation also runs before they start. A venue order report with the original client order ID can
-update a restored `SUBMITTED` order with its venue identity and any reported fills. Startup success
-alone does not prove the venue returned complete history. An empty or unavailable mass status can
-leave the original order unresolved when components start. See
+The node restores available cache state and, when enabled, runs startup reconciliation before actors and
+strategies start. A matching venue order report with the original client order ID can update a restored
+`INITIALIZED` or `SUBMITTED` order with its venue identity and account, and apply reported fills once
+required fill reports are available.
+
+Startup success alone does not prove the venue returned complete history. An empty or unavailable mass
+status can leave the original order unresolved when components start. See
 [Failure handling](reconciliation.md#failure-handling) for the startup outcome of each mass-status response.
 
 The application decides when to submit new orders after restart. While a submission remains unresolved:
@@ -298,10 +300,11 @@ reports can still resolve the order.
 
 `RetainUnresolved` also keeps an already accepted order open when a pending cancel or update exhausts
 its in-flight retries. The order receives `OrderCancelRejected` or `OrderModifyRejected` with
-`reconciliation=true` and reason `INFLIGHT_TIMEOUT`, and returns to its status before the command.
+`reconciliation=true` and reason `INFLIGHT_TIMEOUT`, and returns to its status before the command,
+or to the `TRIGGERED` or `PARTIALLY_FILLED` status it reached while the command was pending.
 These rejections do not prove that the venue refused the command; later venue events and reports can
 still close or amend the order. Client-required retention does not change this rule. Already accepted
-orders continue to use the missing-order rules above.
+orders continue to use the missing-order rules above, which leave a `TRIGGERED` order open.
 
 Under `RetainUnresolved`, no order closes on a timeout alone. The remaining local resolutions are the
 missing-order rows. They require repeated omissions from the bulk query in full-history mode and a

@@ -59,6 +59,9 @@ We only support the latest version of NautilusTrader. If you are using an older
 version, it is possible that vulnerabilities may have been fixed in a later
 release.
 
+As an exception, the legacy v1 line on `develop_v1` receives critical security backports for
+approximately three months after the v2 cutover. See the [migration guide](MIGRATION_V2.md).
+
 ## Bug Bounty Program
 
 At this time, we do not have a formal bug bounty program. We
@@ -106,6 +109,10 @@ The sections below detail the controls at each layer of that lifecycle.
   pinned digest, not the bundled software release date or tag update time. For multi-architecture indexes,
   use the newest `created` timestamp among the target-platform images. Rebuilding an image restarts
   its cooldown.
+  Official Rust toolchain images (`public.ecr.aws/docker/library/rust`) are exempt so that stable Rust
+  releases can be adopted as soon as their images are published. Each minor release spends six weeks
+  in beta before it becomes stable, and patch releases carry only targeted fixes. That testing does
+  not cover the image build, which is an accepted trade-off. Pin these images by digest like any other.
 - **Wheel-only Python installs**: The `no-build-package` list in `[tool.uv]` enumerates every
   third-party package locked in `python/uv.lock` and forbids `uv` from building any of them from source.
   In normal operation uv prefers wheels, so the setting is a no-op; it kicks in only if a listed
@@ -257,6 +264,9 @@ gh attestation verify nautilus_trader-*.tar.gz \
   --cert-identity-regex "$IDENTITY" \
   --cert-oidc-issuer "$ISSUER"
 ```
+
+To verify a `develop` development wheel, add `develop` to the branch group in `IDENTITY`:
+`(master|nightly|develop)`.
 
 If a release finishes publication using retained build artifacts, its release notes include an additional
 verification command with `--predicate-type` for the publication recovery attestation. Use that command

@@ -514,7 +514,7 @@ fn decode_relayer_transaction(response: &HttpResponse) -> Result<RelayerTransact
 
     if body.is_empty() || body == "null" {
         return Err(Error::decode(
-            "Relayer submit response was empty; transaction outcome is unknown",
+            "Relayer response was empty; transaction outcome is unknown",
         ));
     }
 

@@ -37,7 +37,7 @@ impl OrderFilled {
     /// Creates a new `OrderFilled` instance.
     #[expect(clippy::too_many_arguments)]
     #[new]
-    #[pyo3(signature = (trader_id, strategy_id, instrument_id, client_order_id, venue_order_id, account_id, trade_id, order_side, order_type, last_qty, last_px, currency, liquidity_side, event_id, ts_event, ts_init, reconciliation, position_id=None, commission=None, info=None))]
+    #[pyo3(signature = (trader_id, strategy_id, instrument_id, client_order_id, venue_order_id, account_id, trade_id, order_side, order_type, last_qty, last_px, currency, liquidity_side, event_id, ts_event, ts_init, reconciliation, position_id=None, commission=None, info=None, causation_id=None))]
     fn py_new(
         trader_id: TraderId,
         strategy_id: StrategyId,
@@ -59,6 +59,7 @@ impl OrderFilled {
         position_id: Option<PositionId>,
         commission: Option<Money>,
         info: Option<IndexMap<String, String>>,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self::new(
             trader_id,
@@ -81,6 +82,7 @@ impl OrderFilled {
             position_id,
             commission,
             info.map(str_indexmap_to_ustr),
+            causation_id,
         )
     }
 

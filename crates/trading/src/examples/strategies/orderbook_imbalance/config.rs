@@ -98,8 +98,9 @@ impl OrderBookImbalanceConfig {
             !self.dry_run
                 || !(self.base.manage_stop
                     || self.base.manage_gtd_expiry
-                    || self.base.manage_contingent_orders),
-            "dry_run requires manage_stop, manage_gtd_expiry, and manage_contingent_orders=false"
+                    || self.base.manage_contingent_orders
+                    || self.base.cancel_algo_orders_on_start),
+            "dry_run requires manage_stop, manage_gtd_expiry, manage_contingent_orders, and cancel_algo_orders_on_start=false"
         );
         Ok(())
     }

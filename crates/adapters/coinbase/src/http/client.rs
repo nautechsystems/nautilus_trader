@@ -84,7 +84,7 @@ use crate::{
         parse::{
             parse_account_state, parse_cfm_account_state, parse_cfm_margin_balances,
             parse_cfm_position_status_report, parse_fill_report, parse_instrument,
-            parse_order_status_report,
+            parse_order_status_report, parse_order_status_report_with_times,
         },
         query::{
             CancelOrdersRequest, CreateOrderRequest, EditOrderRequest, FillListQuery, LimitFok,
@@ -1380,9 +1380,19 @@ impl CoinbaseHttpClient {
             client_order_id_filter: None,
         };
 
+        self.fetch_order_status_reports(account_id, &query, None)
+            .await
+    }
+
+    pub(crate) async fn fetch_order_status_reports(
+        &self,
+        account_id: AccountId,
+        query: &OrderListQuery,
+        fills_since: Option<UnixNanos>,
+    ) -> anyhow::Result<Vec<OrderStatusReport>> {
         let orders = self
             .inner
-            .fetch_all_orders(&query)
+            .fetch_all_orders(query)
             .await
             .map_err(|e| anyhow::anyhow!("Failed to fetch orders: {e}"))?;
 
@@ -1398,8 +1408,9 @@ impl CoinbaseHttpClient {
                 }
             };
 
-            match parse_order_status_report(order, &instrument, account_id, ts_init) {
-                Ok(report) => reports.push(report),
+            match parse_order_status_report_with_times(order, &instrument, account_id, ts_init) {
+                Ok((_, ts_fill, _)) if fills_since.is_some_and(|start| ts_fill < start) => {}
+                Ok((report, _, _)) => reports.push(report),
                 Err(e) => log::warn!("Failed to parse order {}: {e}", order.order_id),
             }
         }
@@ -1783,15 +1794,18 @@ pub fn map_order_side(side: OrderSide) -> CoinbaseOrderSide {
 /// Builds the Coinbase [`OrderConfiguration`] payload from Nautilus order
 /// parameters.
 ///
-/// Caller supplies the order type, side, quantity, optional price/trigger,
-/// time-in-force, optional expire time (required for GTD), `post_only`
-/// flag, and whether the quantity is denominated in the quote currency
-/// (only meaningful for MARKET orders).
+/// Maps `quantity` to `base_size` when `is_quote_quantity` is false. Only
+/// `MARKET` buys accept `is_quote_quantity = true`, which maps to `quote_size`.
 ///
 /// # Errors
 ///
-/// Returns an error if the requested combination is not supported by Coinbase (e.g. `STOP_MARKET`,
-/// IOC LIMIT, missing required field).
+/// Returns an error if:
+/// - The order type, time in force, or quantity unit is unsupported.
+/// - `reduce_only` is true.
+/// - `post_only` is true for any order other than `LIMIT` with `GTC` or `GTD`.
+/// - A `LIMIT` or `STOP_LIMIT` order lacks `price`.
+/// - A `STOP_LIMIT` order lacks `trigger_price`.
+/// - A `GTD` order lacks `expire_time`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_order_configuration(
     order_type: OrderType,
@@ -1820,6 +1834,11 @@ pub fn build_order_configuration(
             }
             other => anyhow::anyhow!("Unsupported order type for Coinbase: {other}"),
         })?;
+
+    anyhow::ensure!(
+        !is_quote_quantity || supports_quote_quantity(order_type, side),
+        "The Coinbase adapter supports quote quantity only for MARKET BUY orders"
+    );
 
     let qty = quantity.as_decimal();
 
@@ -1898,6 +1917,11 @@ pub fn build_order_configuration(
         }),
     };
 
+    anyhow::ensure!(
+        !post_only || kind.supports_post_only(),
+        "Post-only orders on Coinbase require LIMIT with GTC or GTD"
+    );
+
     Ok(configuration)
 }
 
@@ -1909,6 +1933,12 @@ pub(crate) enum OrderConfigurationKind {
     LimitFok,
     StopLimitGtc,
     StopLimitGtd,
+}
+
+impl OrderConfigurationKind {
+    pub(crate) const fn supports_post_only(&self) -> bool {
+        matches!(self, Self::LimitGtc | Self::LimitGtd)
+    }
 }
 
 pub(crate) const fn order_configuration_kind(
@@ -1928,6 +1958,10 @@ pub(crate) const fn order_configuration_kind(
         (OrderType::StopLimit, TimeInForce::Gtd) => Some(OrderConfigurationKind::StopLimitGtd),
         _ => None,
     }
+}
+
+pub(crate) const fn supports_quote_quantity(order_type: OrderType, side: OrderSide) -> bool {
+    matches!((order_type, side), (OrderType::Market, OrderSide::Buy))
 }
 
 #[cfg(test)]
@@ -2313,6 +2347,31 @@ mod tests {
             OrderConfiguration::LimitGtc(l) => assert!(l.limit_limit_gtc.post_only),
             other => panic!("expected LimitGtc, was {other:?}"),
         }
+    }
+
+    #[rstest]
+    #[case::missing_expiry(None, "GTD STOP_LIMIT requires expire_time")]
+    #[case::with_expiry(
+        Some(UnixNanos::from(1_800_000_000_000_000_000)),
+        "Post-only orders on Coinbase require LIMIT with GTC or GTD"
+    )]
+    fn test_build_order_configuration_stop_limit_gtd_post_only(
+        #[case] expire_time: Option<UnixNanos>,
+        #[case] message: &str,
+    ) {
+        let result = build_order_configuration(
+            OrderType::StopLimit,
+            OrderSide::Buy,
+            Quantity::from("1"),
+            Some(Price::from("100.00")),
+            Some(Price::from("99.00")),
+            TimeInForce::Gtd,
+            expire_time,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(result.unwrap_err().to_string(), message);
     }
 
     #[rstest]

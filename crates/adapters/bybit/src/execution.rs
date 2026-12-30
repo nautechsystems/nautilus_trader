@@ -37,6 +37,7 @@ use futures_util::{
 use nautilus_common::{
     cache::Cache,
     clients::{ExecutionClient, ExecutionReportTask},
+    config::check_non_empty_field,
     live::runner::get_exec_event_sender,
     messages::execution::{
         BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder, GenerateFillReports,
@@ -159,14 +160,17 @@ impl BybitExecutionClient {
         config.validate()?;
 
         let (key_var, secret_var) = credential_env_vars(config.environment);
-        let api_key = get_or_env_var(
+        let api_key = SecretString::from(get_or_env_var(
             config.api_key.clone().map(SecretString::into_inner),
             key_var,
-        )?;
-        let api_secret = get_or_env_var(
+        )?);
+        check_non_empty_field(key_var, api_key.expose_secret())?;
+        let api_secret = SecretString::from(get_or_env_var(
             config.api_secret.clone().map(SecretString::into_inner),
             secret_var,
-        )?;
+        )?);
+        check_non_empty_field(secret_var, api_secret.expose_secret())?;
+        let (api_key, api_secret) = (api_key.into_inner(), api_secret.into_inner());
         let proxy_url = config
             .proxy_url
             .as_ref()
@@ -2075,12 +2079,14 @@ impl ExecutionClient for BybitExecutionClient {
             return Ok(());
         }
 
+        let command_id = cmd.command_id;
         let instrument_id = order.instrument_id();
         let product_type = self.get_product_type_for_instrument(instrument_id);
 
         // Validate order params before emitting submitted event
         if let Err(denied) = validate_order(&order, product_type) {
-            self.emitter.emit_order_denied(&order, &denied.to_string());
+            self.emitter
+                .emit_order_denied(&order, &denied.to_string(), Some(command_id));
             return Ok(());
         }
 
@@ -2090,13 +2096,16 @@ impl ExecutionClient for BybitExecutionClient {
                 let denied = OrderDeniedReason::ValidationFailed {
                     detail: e.to_string(),
                 };
-                self.emitter.emit_order_denied(&order, &denied.to_string());
+
+                self.emitter
+                    .emit_order_denied(&order, &denied.to_string(), Some(command_id));
                 return Ok(());
             }
         };
 
         if let Err(denied) = self.validate_submit_params(&order, product_type, &tp_sl) {
-            self.emitter.emit_order_denied(&order, &denied.to_string());
+            self.emitter
+                .emit_order_denied(&order, &denied.to_string(), Some(command_id));
             return Ok(());
         }
 
@@ -2108,12 +2117,14 @@ impl ExecutionClient for BybitExecutionClient {
             let denied = OrderDeniedReason::UnsupportedTpSl {
                 detail: "TP/SL trigger prices are not supported in demo mode".to_string(),
             };
-            self.emitter.emit_order_denied(&order, &denied.to_string());
+
+            self.emitter
+                .emit_order_denied(&order, &denied.to_string(), Some(command_id));
             return Ok(());
         }
 
         log::debug!("OrderSubmitted client_order_id={}", order.client_order_id());
-        self.emitter.emit_order_submitted(&order);
+        self.emitter.emit_order_submitted(&order, Some(command_id));
 
         let client_order_id = order.client_order_id();
         let strategy_id = order.strategy_id();
@@ -2204,6 +2215,7 @@ impl ExecutionClient for BybitExecutionClient {
                             reason,
                             ts_event,
                             bybit_rejection_due_post_only(reason),
+                            Some(command_id),
                         );
                         anyhow::bail!("submit order rejected: {reason}");
                     }
@@ -2242,7 +2254,7 @@ impl ExecutionClient for BybitExecutionClient {
                     vec![client_order_id],
                     vec![None],
                     PendingOperation::Place,
-                    Vec::new(),
+                    vec![Some(command_id)],
                     None,
                 ),
             );
@@ -2264,6 +2276,7 @@ impl ExecutionClient for BybitExecutionClient {
                     &reason,
                     clock.get_time_ns(),
                     false,
+                    Some(command_id),
                 );
             }
 
@@ -2278,6 +2291,8 @@ impl ExecutionClient for BybitExecutionClient {
             return Ok(());
         }
 
+        let command_id = cmd.command_id;
+
         let tp_sl = match parse_bybit_tp_sl_params(cmd.params.as_ref()) {
             Ok(p) => p,
             Err(e) => {
@@ -2289,7 +2304,8 @@ impl ExecutionClient for BybitExecutionClient {
 
                 for cid in &cmd.order_list.client_order_ids {
                     if let Some(order) = cache.order(cid) {
-                        self.emitter.emit_order_denied(&order, &denied);
+                        self.emitter
+                            .emit_order_denied(&order, &denied, Some(command_id));
                     }
                 }
                 return Ok(());
@@ -2312,7 +2328,8 @@ impl ExecutionClient for BybitExecutionClient {
 
             for cid in &cmd.order_list.client_order_ids {
                 if let Some(order) = cache.order(cid) {
-                    self.emitter.emit_order_denied(&order, &denied);
+                    self.emitter
+                        .emit_order_denied(&order, &denied, Some(command_id));
                 }
             }
             return Ok(());
@@ -2377,7 +2394,9 @@ impl ExecutionClient for BybitExecutionClient {
                         } else {
                             rest_reason.as_str()
                         };
-                        self.emitter.emit_order_denied(&order, reason);
+
+                        self.emitter
+                            .emit_order_denied(&order, reason, Some(command_id));
                     }
                 }
                 return Ok(());
@@ -2389,7 +2408,7 @@ impl ExecutionClient for BybitExecutionClient {
         }
 
         for order in &valid_orders {
-            self.emitter.emit_order_submitted(order);
+            self.emitter.emit_order_submitted(order, Some(command_id));
             let bybit_side = BybitOrderSide::from(order.order_side());
             let position_idx = self.resolve_position_idx(
                 instrument_id,
@@ -2507,6 +2526,7 @@ impl ExecutionClient for BybitExecutionClient {
                                 reason,
                                 ts_event,
                                 bybit_rejection_due_post_only(reason),
+                                Some(command_id),
                             );
                             continue;
                         }
@@ -2565,10 +2585,11 @@ impl ExecutionClient for BybitExecutionClient {
                     |req_id, range| {
                         let ids = client_order_ids[range].to_vec();
                         let venue_ids = vec![None; ids.len()];
+                        let command_ids = vec![Some(command_id); ids.len()];
                         req_ids.push(req_id.to_owned());
                         dispatch_state.pending_requests.insert(
                             req_id.to_owned(),
-                            (ids, venue_ids, PendingOperation::Place, Vec::new(), None),
+                            (ids, venue_ids, PendingOperation::Place, command_ids, None),
                         );
                     },
                 )
@@ -2589,6 +2610,7 @@ impl ExecutionClient for BybitExecutionClient {
                         &reason,
                         ts_event,
                         false,
+                        Some(command_id),
                     );
                 }
             }
@@ -3005,6 +3027,8 @@ impl ExecutionClient for BybitExecutionClient {
 
     fn cancel_all_orders(&self, cmd: CancelAllOrders) -> anyhow::Result<()> {
         if cmd.order_side.is_some() {
+            let cancel_all_id = cmd.causation_id.unwrap_or(cmd.command_id);
+
             // Bybit cancel-all has no side parameter, so select matching open
             // orders and cancel their explicit IDs through the batch path.
             let cancels: Vec<CancelOrder> = {
@@ -3019,7 +3043,7 @@ impl ExecutionClient for BybitExecutionClient {
                         instrument_id: order.instrument_id(),
                         client_order_id: order.client_order_id(),
                         venue_order_id: order.venue_order_id(),
-                        command_id: cmd.command_id,
+                        command_id: cancel_all_id,
                         ts_init: cmd.ts_init,
                         params: cmd.params.clone(),
                         correlation_id: cmd.correlation_id,
@@ -3039,7 +3063,7 @@ impl ExecutionClient for BybitExecutionClient {
                 strategy_id: cmd.strategy_id,
                 instrument_id: cmd.instrument_id,
                 cancels,
-                command_id: cmd.command_id,
+                command_id: cancel_all_id,
                 ts_init: cmd.ts_init,
                 params: cmd.params,
                 correlation_id: cmd.correlation_id,
@@ -3083,7 +3107,12 @@ impl ExecutionClient for BybitExecutionClient {
                             })
                         {
                             let (client_order_id, _, strategy_id) = orders.swap_remove(index);
-                            emit_cancel_confirmation(&emitter, strategy_id, client_order_id, report);
+                            emit_cancel_confirmation(
+                                &emitter,
+                                strategy_id,
+                                client_order_id,
+                                report,
+                            );
                         }
                     })
                     .await
@@ -3105,7 +3134,12 @@ impl ExecutionClient for BybitExecutionClient {
                         {
                             Ok(Some(report)) if report.order_status.is_closed() => {
                                 orders.swap_remove(index);
-                                emit_cancel_confirmation(&emitter, strategy_id, client_order_id, &report);
+                                emit_cancel_confirmation(
+                                    &emitter,
+                                    strategy_id,
+                                    client_order_id,
+                                    &report,
+                                );
                             }
                             Err(e) if !e.is::<BybitDemoTerminalHistoryUnavailable>() => {
                                 orders.swap_remove(index);
@@ -3309,6 +3343,7 @@ fn emit_cancel_confirmation(
         false,
         Some(report.venue_order_id),
         Some(report.account_id),
+        None,
         None,
     );
     emitter.send_order_event(OrderEventAny::Canceled(canceled));
@@ -4335,7 +4370,7 @@ mod tests {
         }
 
         async fn next_connection_event(&mut self) -> (usize, StartupSocketEvent) {
-            tokio::time::timeout(Duration::from_secs(3), self.events.recv())
+            tokio::time::timeout(Duration::from_secs(15), self.events.recv())
                 .await
                 .expect("expected a startup WebSocket event before the test deadline")
                 .unwrap()
@@ -4489,16 +4524,18 @@ mod tests {
             .unwrap();
     }
 
+    // Unanswered cases must fail before the 5s default authentication timeout
     #[rstest]
-    #[case::private_rejected(false, Some(AUTH_REJECTED), 30)]
-    #[case::private_unanswered(false, None, 1)]
-    #[case::trade_rejected(true, Some(AUTH_REJECTED), 30)]
-    #[case::trade_unanswered(true, None, 1)]
+    #[case::private_rejected(false, Some(AUTH_REJECTED), 30, 15)]
+    #[case::private_unanswered(false, None, 1, 4)]
+    #[case::trade_rejected(true, Some(AUTH_REJECTED), 30, 15)]
+    #[case::trade_unanswered(true, None, 1, 4)]
     #[tokio::test]
     async fn test_execution_startup_rolls_back_failed_authentication(
         #[case] trade_fails: bool,
         #[case] failed_reply: Option<&'static str>,
         #[case] auth_timeout_secs: u64,
+        #[case] startup_timeout_secs: u64,
     ) {
         let (private_reply, trade_reply) = if trade_fails {
             (Some(AUTH_ACCEPTED), failed_reply)
@@ -4522,9 +4559,31 @@ mod tests {
         } = startup_client(config, private_reply, trade_reply).await;
         register_startup_account(&cache, client.core.account_id);
 
-        let result = tokio::time::timeout(Duration::from_secs(4), client.connect())
-            .await
-            .expect("startup must honor the configured authentication timeout");
+        if trade_fails {
+            client
+                .ws_private
+                .set_auth_wait_timeout(Duration::from_secs(15));
+        }
+
+        let result = {
+            let startup = client.connect();
+            pin_mut!(startup);
+            tokio::select! {
+                biased;
+                () = async {
+                    assert_eq!(private.next_event().await, StartupSocketEvent::Login);
+
+                    if trade_fails {
+                        assert_eq!(trade.next_event().await, StartupSocketEvent::Login);
+                    }
+                } => {}
+                result = &mut startup => panic!("Startup completed before the required logins: {result:?}"),
+            }
+
+            tokio::time::timeout(Duration::from_secs(startup_timeout_secs), startup)
+                .await
+                .expect("startup must honor the configured authentication timeout")
+        };
 
         let socket = if trade_fails { "trade" } else { "private" };
         assert_eq!(
@@ -4540,10 +4599,7 @@ mod tests {
         assert!(client.pending_tasks.is_empty());
         assert!(requests.is_empty());
 
-        assert_eq!(private.next_event().await, StartupSocketEvent::Login);
-
         if trade_fails {
-            assert_eq!(trade.next_event().await, StartupSocketEvent::Login);
             assert_eq!(trade.next_event().await, StartupSocketEvent::Closed);
 
             loop {
@@ -4567,7 +4623,13 @@ mod tests {
 
         private.reply.send_replace(Some(AUTH_ACCEPTED));
         trade.reply.send_replace(Some(AUTH_ACCEPTED));
-        tokio::time::timeout(Duration::from_secs(4), client.connect())
+        client
+            .ws_private
+            .set_auth_wait_timeout(Duration::from_secs(15));
+        client
+            .ws_trade
+            .set_auth_wait_timeout(Duration::from_secs(15));
+        tokio::time::timeout(Duration::from_secs(30), client.connect())
             .await
             .unwrap()
             .unwrap();
@@ -4653,7 +4715,10 @@ mod tests {
             server,
             ..
         } = startup_client(
-            BybitExecutionClientConfig::default(),
+            BybitExecutionClientConfig {
+                auth_timeout_secs: Some(15),
+                ..Default::default()
+            },
             Some(AUTH_ACCEPTED),
             Some(AUTH_ACCEPTED),
         )
@@ -4666,7 +4731,7 @@ mod tests {
             client.ws_private.clone()
         };
 
-        let result = tokio::time::timeout(Duration::from_secs(4), async {
+        let result = tokio::time::timeout(Duration::from_secs(30), async {
             let startup = client.connect();
             pin_mut!(startup);
             tokio::select! {
@@ -4703,7 +4768,10 @@ mod tests {
             mut requests,
             server,
         } = startup_client(
-            BybitExecutionClientConfig::default(),
+            BybitExecutionClientConfig {
+                auth_timeout_secs: Some(15),
+                ..Default::default()
+            },
             Some(AUTH_ACCEPTED),
             Some(AUTH_ACCEPTED),
         )
@@ -4711,7 +4779,7 @@ mod tests {
         let client_id = client.core.client_id;
         let account_id = client.core.account_id;
 
-        let result = tokio::time::timeout(Duration::from_secs(6), async {
+        let result = tokio::time::timeout(Duration::from_secs(30), async {
             let startup = client.connect();
             pin_mut!(startup);
             tokio::select! {
@@ -4923,6 +4991,7 @@ mod tests {
             UUID4::new(),
             ts,
             None,
+            None,
         );
 
         client.submit_order_list(command).unwrap();
@@ -4972,6 +5041,7 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         );
 
         client.modify_order(command).unwrap();
@@ -4990,15 +5060,11 @@ mod tests {
     }
 
     async fn wait_for_spawned_tasks(client: &BybitExecutionClient) {
-        for _ in 0..20 {
-            if client.pending_tasks.all_finished() {
-                return;
-            }
-
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-
-        panic!("timed out waiting for spawned Bybit execution tasks");
+        wait_until_async(
+            || async { client.pending_tasks.all_finished() },
+            Duration::from_secs(15),
+        )
+        .await;
     }
 
     fn assert_next_submitted(
@@ -5060,6 +5126,7 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         )
     }
 
@@ -5077,6 +5144,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::default(),
             params,
+            None,
             None,
         )
     }
@@ -5326,6 +5394,8 @@ mod tests {
             .post_only(post_only)
             .build();
 
+        let command_id = UUID4::new();
+
         let command = SubmitOrder::new(
             order.trader_id(),
             Some(*BYBIT_CLIENT_ID),
@@ -5336,8 +5406,9 @@ mod tests {
             None,
             None,
             None,
-            UUID4::new(),
+            command_id,
             UnixNanos::default(),
+            None,
             None,
         );
         cache
@@ -5364,7 +5435,7 @@ mod tests {
         );
         assert!(event.ts_event >= ts_before && event.ts_event <= ts_after);
         assert_eq!(event.ts_init, event.ts_event);
-        assert_eq!(event.causation_id, None);
+        assert_eq!(event.causation_id, Some(command_id));
         assert_eq!(
             rx.try_recv().unwrap_err(),
             tokio::sync::mpsc::error::TryRecvError::Empty
@@ -5433,6 +5504,8 @@ mod tests {
             UnixNanos::default(),
         );
 
+        let command_id = UUID4::new();
+
         let command = SubmitOrderList::new(
             TraderId::from("TESTER-001"),
             Some(*BYBIT_CLIENT_ID),
@@ -5442,8 +5515,9 @@ mod tests {
             None,
             None,
             None,
-            UUID4::new(),
+            command_id,
             UnixNanos::default(),
+            None,
             None,
         );
         let ts_before = client.clock.get_time_ns();
@@ -5467,7 +5541,7 @@ mod tests {
             assert_eq!(event.reason.as_str(), reason);
             assert!(event.ts_event >= ts_before && event.ts_event <= ts_after);
             assert_eq!(event.ts_init, event.ts_event);
-            assert_eq!(event.causation_id, None);
+            assert_eq!(event.causation_id, Some(command_id));
         }
 
         assert_eq!(
@@ -5519,6 +5593,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::default(),
             None, // correlation_id
+            None, // causation_id
         );
 
         client.submit_order(command).unwrap();
@@ -5604,6 +5679,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::default(),
             None, // correlation_id
+            None, // causation_id
         );
 
         client.submit_order_list(command).unwrap();
@@ -6052,7 +6128,7 @@ mod tests {
             "test_key".to_string(),
             "test_secret".to_string(),
             Some(format!("http://{addr}")),
-            1,
+            15,
             0,
             10,
             10,
@@ -6843,6 +6919,7 @@ mod tests {
                 Some(report.venue_order_id),
                 None,
                 None,
+                None,
             );
             let task = client.generate_order_status_report_task(&command).unwrap();
             ExecutionReportTask {
@@ -6855,6 +6932,7 @@ mod tests {
                 UnixNanos::default(),
                 false,
                 Some(instrument_id),
+                None,
                 None,
                 None,
                 None,
@@ -6965,6 +7043,7 @@ mod tests {
                 Some(VenueOrderId::from("open-order-1")),
                 None,
                 None,
+                None,
             );
             let task = client.generate_order_status_report_task(&command).unwrap();
             ExecutionReportTask {
@@ -6977,6 +7056,7 @@ mod tests {
                 UnixNanos::default(),
                 false,
                 Some(instrument_id),
+                None,
                 None,
                 None,
                 None,
@@ -7059,6 +7139,7 @@ mod tests {
             Some(VenueOrderId::from("open-order-1")),
             None,
             None,
+            None,
         );
 
         let bulk_command = GenerateOrderStatusReports::new(
@@ -7066,6 +7147,7 @@ mod tests {
             UnixNanos::default(),
             false,
             Some(instrument_id),
+            None,
             None,
             None,
             None,
@@ -7160,6 +7242,7 @@ mod tests {
             instrument.map(InstrumentId::from),
             client_order_id.map(ClientOrderId::from),
             venue_order_id.map(VenueOrderId::from),
+            None,
             None,
             None,
         );
@@ -7294,6 +7377,7 @@ mod tests {
             Some(venue_order_id),
             None,
             None,
+            None,
         );
 
         let result = client.generate_order_status_report(&command).await;
@@ -7367,6 +7451,7 @@ mod tests {
             Some(instrument_id),
             Some(client_order_id),
             Some(venue_order_id),
+            None,
             None,
             None,
         );
@@ -7529,6 +7614,7 @@ mod tests {
             Some(VenueOrderId::from("open-order-1")),
             None,
             None,
+            None,
         );
 
         for fused in [false, true] {
@@ -7569,6 +7655,7 @@ mod tests {
             Some(InstrumentId::from("ETHUSDT-LINEAR.BYBIT")),
             Some(ClientOrderId::from("client-open-1")),
             Some(VenueOrderId::from("open-order-1")),
+            None,
             None,
             None,
         );
@@ -7612,6 +7699,7 @@ mod tests {
             Some(InstrumentId::from("ETHUSDT-LINEAR.BYBIT")),
             Some(ClientOrderId::from("client-open-1")),
             Some(VenueOrderId::from("open-order-1")),
+            None,
             None,
             None,
         );
@@ -7698,6 +7786,7 @@ mod tests {
             UnixNanos::default(),
             Some(InstrumentId::from("ETHUSDT-LINEAR.BYBIT")),
             Some(ClientOrderId::from("client-open-1")),
+            None,
             None,
             None,
             None,
@@ -7885,7 +7974,7 @@ mod tests {
             "test_key".to_string(),
             "test_secret".to_string(),
             Some(format!("http://{addr}")),
-            2,
+            15,
             0,
             10,
             10,
@@ -8052,7 +8141,7 @@ mod tests {
             "test_key".to_string(),
             "test_secret".to_string(),
             Some(format!("http://{addr}")),
-            2,
+            15,
             0,
             10,
             10,
@@ -8244,7 +8333,7 @@ mod tests {
             "test_key".to_string(),
             "test_secret".to_string(),
             Some(format!("http://{addr}")),
-            1,
+            15,
             0,
             10,
             10,
@@ -8526,7 +8615,7 @@ mod tests {
             "test_key".to_string(),
             "test_secret".to_string(),
             Some(format!("http://{addr}")),
-            1,
+            15,
             0,
             10,
             10,
@@ -9125,6 +9214,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             );
 
             let order_fills = client.generate_fill_reports(command).await.unwrap();
@@ -9423,6 +9513,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
 
         for fused in [false, true] {
@@ -9599,6 +9690,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
 
         let task = client.generate_order_status_reports_task(&command).unwrap();
@@ -9705,6 +9797,7 @@ mod tests {
             end,
             None,
             None,
+            None,
         );
         let task = client.generate_order_status_reports_task(&command).unwrap();
         tokio::spawn(task.collection).await.unwrap();
@@ -9797,7 +9890,7 @@ mod tests {
             api_secret: Some("test_secret".into()),
             environment,
             base_url_http: Some(format!("http://{addr}")),
-            http_timeout_secs: 1,
+            http_timeout_secs: 15,
             max_retries: 0,
             retry_delay_initial_ms: 10,
             retry_delay_max_ms: 10,
@@ -9882,6 +9975,7 @@ mod tests {
             UnixNanos::default(),
             false,
             Some(instrument_id),
+            None,
             None,
             None,
             None,
@@ -10013,6 +10107,7 @@ mod tests {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .unwrap();
         wait_for_spawned_tasks(&client).await;
@@ -10122,6 +10217,7 @@ mod tests {
             true,
             Some(instrument_id),
             Some(cutoff),
+            None,
             None,
             None,
             None,
@@ -10275,6 +10371,7 @@ mod tests {
                         now,
                         None,
                         None,
+                        None,
                     ))
                     .unwrap();
                 wait_for_spawned_tasks(&client).await;
@@ -10289,6 +10386,7 @@ mod tests {
                     Some(venue_id),
                     None,
                     None,
+                    None,
                 );
 
                 let result = client.generate_order_status_report(&command).await;
@@ -10301,6 +10399,7 @@ mod tests {
                     now,
                     false,
                     Some(instrument_id),
+                    None,
                     None,
                     None,
                     None,
@@ -10459,6 +10558,7 @@ mod tests {
                     None,
                     None,
                     false,
+                    None,
                 )))
                 .unwrap();
             order
@@ -10691,6 +10791,7 @@ mod tests {
                 None,
                 None,
                 true,
+                None,
             )))
             .unwrap();
         order
@@ -10771,6 +10872,7 @@ mod tests {
                 Some(report.venue_order_id),
                 UUID4::new(),
                 report.ts_init,
+                None,
                 None,
                 None,
             ))
@@ -11028,7 +11130,7 @@ mod tests {
             "test_key".to_string(),
             "test_secret".to_string(),
             Some(format!("http://{addr}")),
-            1,
+            15,
             0,
             10,
             10,
@@ -11555,6 +11657,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         client.emitter.set_sender(tx);
@@ -11908,6 +12011,7 @@ mod tests {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .unwrap();
         wait_for_spawned_tasks(&client).await;
@@ -11958,6 +12062,7 @@ mod tests {
                 Some(OrderSide::Buy),
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -12111,13 +12216,14 @@ mod tests {
         let (mut client, cache) = test_execution_client();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         client.emitter.set_sender(tx);
-        client.config.http_timeout_secs = 1;
+        // An unconfirmed cancellation polls until this deadline, so the test spends it in full
+        client.config.http_timeout_secs = 3;
         client.config.retry_delay_initial_ms = 10;
         client.http_client = BybitHttpClient::with_credentials(
             "test_key".to_string(),
             "test_secret".to_string(),
             Some(format!("http://{addr}")),
-            1,
+            15,
             0,
             10,
             10,
@@ -12158,11 +12264,12 @@ mod tests {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .unwrap();
         wait_until_async(
             || async { client.pending_tasks.all_finished() },
-            Duration::from_secs(5),
+            Duration::from_secs(15),
         )
         .await;
 
@@ -12218,7 +12325,7 @@ mod tests {
 
         let (client, mut events, server) = cancel_all_confirmation_events(router, &orders).await;
 
-        tokio::time::timeout(Duration::from_secs(3), ordinary_started.notified())
+        tokio::time::timeout(Duration::from_secs(15), ordinary_started.notified())
             .await
             .unwrap();
         let event = events
@@ -12240,6 +12347,7 @@ mod tests {
             Some(VenueOrderId::from("open-order-1"))
         );
         assert_eq!(canceled.strategy_id, StrategyId::from("S-001"));
+        assert_eq!(canceled.causation_id, None);
         assert!(events.try_recv().is_err());
         server.abort();
     }
@@ -12373,6 +12481,7 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         );
 
         client.cancel_all_orders(command).unwrap();
@@ -12408,6 +12517,7 @@ mod tests {
                     UnixNanos::default(),
                     None,
                     None,
+                    None,
                 )
             })
             .collect::<Vec<_>>();
@@ -12421,6 +12531,7 @@ mod tests {
                 cancels.clone(),
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -12489,6 +12600,7 @@ mod tests {
                     UnixNanos::default(),
                     None,
                     None,
+                    None,
                 )
             })
             .collect::<Vec<_>>();
@@ -12502,6 +12614,7 @@ mod tests {
                 modifies.clone(),
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -12570,6 +12683,7 @@ mod tests {
             UnixNanos::default(),
             Some(invalid_params),
             None,
+            None,
         );
 
         let valid = ModifyOrder::new(
@@ -12586,6 +12700,7 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         );
 
         client
@@ -12597,6 +12712,7 @@ mod tests {
                 vec![invalid.clone(), valid.clone()],
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))

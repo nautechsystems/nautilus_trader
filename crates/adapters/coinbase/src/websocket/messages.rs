@@ -317,7 +317,7 @@ pub struct WsOrderUpdate {
     pub trigger_status: CoinbaseTriggerStatus,
     #[serde(default)]
     pub cancel_reason: String,
-    #[serde(default)]
+    #[serde(default, alias = "reject_Reason")]
     pub reject_reason: String,
     #[serde(default)]
     pub total_value_after_fees: String,

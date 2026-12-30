@@ -17,13 +17,15 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, Weak, atomic::Ordering},
     time::Duration,
 };
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use nautilus_common::live::dst::time;
-use nautilus_network::{RECONNECTED, transport::Message, websocket::WebSocketClient};
+use nautilus_network::{
+    RECONNECTED, error::SendError, transport::Message, websocket::WebSocketClient,
+};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -143,9 +145,9 @@ impl KalshiWsHandler {
         self.expire_pending();
 
         let closed = self.ws_client.is_closed();
-        if closed && report_disconnect {
+        if closed {
             // The disconnect command can arrive after the expiry drain sampled the queue
-            self.forward_disconnect();
+            self.forward_disconnect(report_disconnect);
         }
         closed
     }
@@ -155,7 +157,7 @@ impl KalshiWsHandler {
             pending.book_cancel.is_none() && pending.deadline <= time::Instant::now()
         }) {
             self.error("Kalshi WebSocket command acknowledgement timed out");
-            self.recover();
+            self.recover(None);
         }
     }
 
@@ -171,7 +173,9 @@ impl KalshiWsHandler {
 
         match command {
             HandlerCommand::Reconcile => self.reconcile().await,
-            HandlerCommand::Disconnected => self.forward_disconnect(),
+            HandlerCommand::Disconnected { report_disconnect } => {
+                self.forward_disconnect(report_disconnect);
+            }
             HandlerCommand::Snapshot { topic, markets } => self.snapshot(topic, markets).await,
             HandlerCommand::BookSnapshot {
                 topic,
@@ -187,13 +191,27 @@ impl KalshiWsHandler {
         }
     }
 
-    fn forward_disconnect(&self) {
+    fn forward_disconnect(&mut self, report_disconnect: bool) {
+        if self.cancellation.is_cancelled() || !self.owns_connection() {
+            return;
+        }
+
         // Stop and handler-initiated reconnect clear readiness before closing the socket
-        if !self.cancellation.is_cancelled()
-            && self.owns_connection()
-            && self.shared.ready.swap(false, Ordering::AcqRel)
-        {
+        if report_disconnect && self.shared.ready.swap(false, Ordering::AcqRel) {
             self.error("Kalshi WebSocket transport disconnected");
+        }
+
+        let state = self
+            .shared
+            .state
+            .lock()
+            .expect("client state lock is not poisoned");
+
+        if !self.ws_client.is_active() && state.disconnect_notify.upgrade().is_some() {
+            // The inactive writer cannot confirm its startup subscriptions
+            self.pending.retain(|_, pending| {
+                !matches!(pending.operation, KalshiOperation::Subscribe { .. })
+            });
         }
     }
 
@@ -315,20 +333,23 @@ impl KalshiWsHandler {
             },
         );
 
-        if !matches!(
-            time::timeout(
-                timeout,
-                self.ws_client
-                    .send_text_on_connection(wire, None, self.epoch)
-            )
-            .await,
-            Ok(Ok(()))
-        ) {
+        let result = time::timeout(
+            timeout,
+            self.ws_client
+                .send_text_on_connection(wire, None, self.epoch),
+        )
+        .await;
+
+        if !matches!(result, Ok(Ok(()))) {
             if self.owns_connection() {
                 self.error("Kalshi WebSocket command send failed");
             }
 
-            self.recover();
+            let send_error = match &result {
+                Ok(Err(e)) => Some(e),
+                _ => None,
+            };
+            self.recover(send_error);
             return false;
         }
 
@@ -488,7 +509,7 @@ impl KalshiWsHandler {
 
         let Some(active) = self.active.get(&topic) else {
             if self.blocked.contains_key(&topic) {
-                self.recover();
+                self.recover(None);
             }
 
             return Err(KalshiWsError::Client(
@@ -840,28 +861,29 @@ impl KalshiWsHandler {
             return false;
         }
 
-        // Ticker subscribe rejections that leave the connection intact spare healthy books
-        let ticker_rejection = !terminal
+        // A ticker or trade rejection must not gap healthy books when the connection stays up.
+        let scoped_subscribe_rejection = !terminal
             && !retry_replay
             && pending.is_some_and(|pending| {
                 matches!(
                     pending.operation,
                     KalshiOperation::Subscribe {
-                        channels: [super::messages::KalshiChannel::Ticker],
+                        channels: [super::messages::KalshiChannel::Ticker
+                            | super::messages::KalshiChannel::Trade,],
                         ..
                     }
                 )
             });
         let message = format!("Kalshi WebSocket protocol error {}", msg.code);
 
-        if ticker_rejection {
+        if scoped_subscribe_rejection {
             log::warn!("{message}");
         } else {
             self.error(&message);
         }
 
         if terminal {
-            self.recover();
+            self.recover(None);
             return true;
         }
 
@@ -873,20 +895,26 @@ impl KalshiWsHandler {
         self.shared.subscriptions.mark_failure(&pending.topic);
 
         if retry_replay {
-            self.recover();
+            self.recover(None);
         } else {
             self.blocked.insert(pending.topic, pending.desired);
         }
         true
     }
 
-    fn recover(&mut self) {
+    fn recover(&mut self, send_error: Option<&SendError>) {
         self.shared.ready.store(false, Ordering::Release);
         self.shared.auth.invalidate();
         self.pending.clear();
 
+        let state = self
+            .shared
+            .state
+            .lock()
+            .expect("client state lock is not poisoned");
+
         if self.owns_connection() {
-            let _ = self.ws_client.request_reconnect();
+            state.request_reconnect(&self.ws_client, send_error);
         }
     }
 
@@ -899,7 +927,7 @@ impl KalshiWsHandler {
     }
 
     fn publish_ready(&self) {
-        let state = self
+        let mut state = self
             .shared
             .state
             .lock()
@@ -917,6 +945,7 @@ impl KalshiWsHandler {
             });
 
         if ready && !self.shared.ready.swap(true, Ordering::AcqRel) {
+            state.disconnect_notify = Weak::new();
             let _ = self.shared.events.send(KalshiWsEvent::Ready {
                 generation: self.generation,
             });
@@ -937,7 +966,9 @@ impl KalshiWsHandler {
 
 pub(super) enum HandlerCommand {
     Reconcile,
-    Disconnected,
+    Disconnected {
+        report_disconnect: bool,
+    },
     Snapshot {
         topic: String,
         markets: Vec<String>,
@@ -1059,7 +1090,11 @@ mod expiry_tests {
                     .epoch_handler(Arc::new(|_, _| {}))
                     .state_sink(SocketStateSink::new(move |state| {
                         if state == SocketState::Disconnected {
-                            sender.send(HandlerCommand::Disconnected).unwrap();
+                            sender
+                                .send(HandlerCommand::Disconnected {
+                                    report_disconnect: true,
+                                })
+                                .unwrap();
                         }
                     }))
                     .connect()
@@ -1078,7 +1113,7 @@ mod expiry_tests {
             let before_close = handler.receiver.len();
             assert!(ws_client.request_reconnect());
             while !ws_client.is_closed() {
-                task::yield_now().await;
+                time::sleep(Duration::from_millis(1)).await;
             }
             assert_eq!(handler.receiver.len(), 1);
 
@@ -2265,6 +2300,103 @@ mod tests {
             assert!(handler.pending.is_empty());
             assert_eq!(handler.sequences.get(&7), Some(&4));
             assert!(handler.active.contains_key(&book_topic));
+            ws_client.disconnect().await;
+            peer.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejected_trade_fails_only_that_topic() {
+        time::timeout(Duration::from_secs(5), async {
+            let (listener, config) = peer_config().await;
+            let (commands_tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+
+            let peer = task::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws_client = accept_async(stream).await.unwrap();
+
+                while let Some(Ok(Message::Text(text))) = ws_client.next().await {
+                    commands_tx.send(text.to_string()).unwrap();
+                }
+            });
+            let (shared, mut events) = shared(config.clone());
+            shared.auth.succeed();
+            let (ws_client, receiver) = reconnected_transport(&config, 0).await;
+            ws_client.set_auth_tracker(shared.auth.clone(), false);
+            let mut handler = KalshiWsHandler::new(
+                shared,
+                Arc::clone(&ws_client),
+                receiver,
+                CancellationToken::new(),
+            );
+            let (book, book_topic) = confirmed_book(&mut handler);
+            handler.next_id = 2;
+            let trade = KalshiSubscription {
+                channel: KalshiChannel::Trade,
+                market_tickers: vec!["MARKET-A".into()],
+            };
+            let trade_topic = trade.topic();
+            handler.shared.subscriptions.add_reference(&trade_topic);
+            handler.shared.subscriptions.mark_subscribe(&trade_topic);
+            handler
+                .shared
+                .state
+                .lock()
+                .unwrap()
+                .desired
+                .insert(trade_topic.clone(), trade.clone());
+
+            handler.reconcile().await;
+            let wire = commands.recv().await.unwrap();
+            let command: serde_json::Value = serde_json::from_str(&wire).unwrap();
+            assert_eq!(command["cmd"], "subscribe");
+            assert_eq!(command["params"]["channels"], serde_json::json!(["trade"]));
+            assert!(command["params"].get("send_initial_snapshot").is_none());
+            let rejected_id = command["id"].as_u64().unwrap();
+            assert_eq!(
+                handler.pending.get(&rejected_id).unwrap().topic,
+                trade_topic
+            );
+
+            handler
+                .frame(0, protocol_error(rejected_id, None, 18))
+                .await;
+            assert_eq!(
+                events.try_recv().unwrap(),
+                KalshiWsEvent::Message {
+                    generation: 0,
+                    message: KalshiWsMessage::Error {
+                        id: Some(rejected_id),
+                        sid: None,
+                        msg: KalshiServerError {
+                            code: 18,
+                            msg: "Command timeout".into(),
+                        },
+                    },
+                }
+            );
+            assert!(events.try_recv().is_err());
+            assert!(handler.pending.is_empty());
+            assert_eq!(handler.blocked.len(), 1);
+            assert_eq!(handler.blocked.get(&trade_topic), Some(&Some(trade)));
+            assert_eq!(
+                handler.shared.subscriptions.pending_subscribe_topics(),
+                vec![trade_topic.clone()]
+            );
+            let mut topics = handler.shared.subscriptions.all_topics();
+            let mut expected = vec![book_topic.clone(), trade_topic];
+            topics.sort();
+            expected.sort();
+            assert_eq!(topics, expected);
+
+            let active_book = handler.active.get(&book_topic).unwrap();
+            assert_eq!(active_book.args, book);
+            assert_eq!(active_book.sid, 7);
+            assert_eq!(handler.sequences.get(&7), Some(&4));
+            assert!(handler.shared.auth.is_authenticated());
+            assert!(commands.try_recv().is_err());
             ws_client.disconnect().await;
             peer.await.unwrap();
         })

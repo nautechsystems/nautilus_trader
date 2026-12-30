@@ -91,11 +91,14 @@ The following adapters are maintained in the core repository:
 | Binance             | Data/Execution |
 | Blockchain          | Data           |
 | Bybit               | Data/Execution |
+| CoinAPI             | Data           |
 | Coinbase            | Data/Execution |
 | Databento           | Data           |
 | Deribit             | Data/Execution |
 | Derive              | Data/Execution |
 | dYdX                | Data/Execution |
+| FinFeed             | Data           |
+| GridNews            | Data           |
 | Hyperliquid         | Data/Execution |
 | Interactive Brokers | Data/Execution |
 | Kalshi              | Data/Execution |
@@ -103,7 +106,10 @@ The following adapters are maintained in the core repository:
 | Lighter             | Data/Execution |
 | OKX                 | Data/Execution |
 | Polymarket          | Data/Execution |
+| *Sandbox* \*        | Execution      |
 | Tardis              | Data           |
+
+\* Sandbox is a built-in adapter that simulates execution for paper trading. It does not connect to a venue.
 
 ## Community listings
 
@@ -154,4 +160,4 @@ Community adapters are externally maintained and are not supported by NautilusTr
 This document may be updated from time to time. Changes are tracked through the
 repository's version control history.
 
-Last updated: 2026-12-04
+Last updated: 2026-12-28

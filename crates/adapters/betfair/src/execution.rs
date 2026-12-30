@@ -987,6 +987,7 @@ impl BetfairExecutionClient {
                 None,
                 None,
                 false,
+                None,
             );
             context
                 .emitter
@@ -1012,6 +1013,7 @@ impl BetfairExecutionClient {
                 None,
                 None,
                 false,
+                None,
             );
             context
                 .emitter
@@ -1175,6 +1177,7 @@ impl BetfairExecutionClient {
                 report.ts_accepted,
                 context.ts_init,
                 false,
+                None,
             );
             context
                 .emitter
@@ -1243,6 +1246,7 @@ impl BetfairExecutionClient {
             Some(report.venue_order_id),
             Some(context.account_id),
             report.cancel_reason.as_deref().map(Ustr::from),
+            None,
         );
         context
             .emitter
@@ -1283,6 +1287,7 @@ impl BetfairExecutionClient {
             fill_report.venue_position_id,
             Some(fill_report.commission),
             None,
+            None,
         );
         let event_id = filled.event_id;
         context
@@ -1317,7 +1322,7 @@ impl BetfairExecutionClient {
                 allocation.trade_id,
             ));
 
-            let mut fill_voided = OrderFillVoided::new(
+            let fill_voided = OrderFillVoided::new(
                 context.emitter.trader_id(),
                 strategy_id,
                 context.instrument_id,
@@ -1341,9 +1346,9 @@ impl BetfairExecutionClient {
                 context.ts_init,
                 false,
                 false,
+                causation_id,
             );
 
-            fill_voided.causation_id = causation_id;
             causation_id = Some(fill_voided.event_id);
             context
                 .emitter
@@ -1373,7 +1378,7 @@ impl BetfairExecutionClient {
             return false;
         };
 
-        let mut voided = OrderFillVoided::new(
+        let voided = OrderFillVoided::new(
             context.emitter.trader_id(),
             strategy_id,
             context.instrument_id,
@@ -1397,9 +1402,9 @@ impl BetfairExecutionClient {
             context.ts_init,
             false,
             false,
+            causation_id,
         );
 
-        voided.causation_id = causation_id;
         context
             .emitter
             .send_order_event(OrderEventAny::FillVoided(voided));
@@ -2345,9 +2350,9 @@ impl ExecutionClient for BetfairExecutionClient {
         self.process_pending_resync();
 
         let order = self.core.get_order(&cmd.client_order_id)?;
-
         if let Err(reason) = validate_order(&order) {
-            self.emitter.emit_order_denied(&order, &reason.to_string());
+            self.emitter
+                .emit_order_denied(&order, &reason.to_string(), Some(cmd.command_id));
             return Ok(());
         }
 
@@ -2356,8 +2361,11 @@ impl ExecutionClient for BetfairExecutionClient {
                 "Halting submit for {} while the execution stream is unavailable or reconciling",
                 order.client_order_id(),
             );
-            self.emitter
-                .emit_order_denied(&order, &OrderDeniedReason::StreamReconciling.to_string());
+            self.emitter.emit_order_denied(
+                &order,
+                &OrderDeniedReason::StreamReconciling.to_string(),
+                Some(cmd.command_id),
+            );
             return Ok(());
         }
 
@@ -2380,7 +2388,8 @@ impl ExecutionClient for BetfairExecutionClient {
         if let Some(customer_order_ref) = collision {
             let reason = customer_order_ref_collision_reason(&customer_order_ref);
             log::warn!("Denying submit for {}: {reason}", order.client_order_id(),);
-            self.emitter.emit_order_denied(&order, &reason);
+            self.emitter
+                .emit_order_denied(&order, &reason, Some(cmd.command_id));
             return Ok(());
         }
 
@@ -2396,9 +2405,10 @@ impl ExecutionClient for BetfairExecutionClient {
 
         let client_order_id = order.client_order_id();
         let strategy_id = order.strategy_id();
+        let command_id = cmd.command_id;
 
         log::debug!("OrderSubmitted client_order_id={client_order_id}");
-        self.emitter.emit_order_submitted(&order);
+        self.emitter.emit_order_submitted(&order, Some(command_id));
 
         let http_client = Arc::clone(&self.http_client);
         let emitter = self.emitter.clone();
@@ -2432,6 +2442,7 @@ impl ExecutionClient for BetfairExecutionClient {
                                         &reason,
                                         ts_event,
                                         false,
+                                        Some(command_id),
                                     );
                                 },
                             );
@@ -2472,6 +2483,7 @@ impl ExecutionClient for BetfairExecutionClient {
                             &reason,
                             ts_event,
                             false,
+                            Some(command_id),
                         );
                     });
                 }
@@ -2484,7 +2496,14 @@ impl ExecutionClient for BetfairExecutionClient {
                             &ocm_state,
                             &client_order_id,
                             venue_order_id,
-                            || emitter.emit_order_accepted(&order, venue_order_id, ts_event),
+                            || {
+                                emitter.emit_order_accepted(
+                                    &order,
+                                    venue_order_id,
+                                    ts_event,
+                                    Some(command_id),
+                                );
+                            },
                         );
                     } else {
                         log::warn!(
@@ -2646,6 +2665,7 @@ impl ExecutionClient for BetfairExecutionClient {
                             Some(venue_order_id),
                             Some(emitter.account_id()),
                             None,
+                            Some(cmd.command_id),
                         );
                         emitter.send_order_event(OrderEventAny::Canceled(canceled));
                     }
@@ -2827,6 +2847,7 @@ impl ExecutionClient for BetfairExecutionClient {
                                         None,
                                         None,
                                         false,
+                                        Some(cmd.command_id),
                                     );
                                     emitter.send_order_event(OrderEventAny::Updated(updated));
                                 }
@@ -2877,6 +2898,7 @@ impl ExecutionClient for BetfairExecutionClient {
                                     Some(venue_order_id),
                                     Some(emitter.account_id()),
                                     None,
+                                    Some(cmd.command_id),
                                 );
                                 emitter.send_order_event(OrderEventAny::Canceled(canceled));
                             }
@@ -3121,6 +3143,7 @@ impl ExecutionClient for BetfairExecutionClient {
                                     None,
                                     None,
                                     false,
+                                    Some(cmd.command_id),
                                 );
                                 emitter.send_order_event(OrderEventAny::Updated(updated));
                             }
@@ -3207,7 +3230,7 @@ impl ExecutionClient for BetfairExecutionClient {
             };
 
             cancels.push(CancelOrderData {
-                command_id: cmd.command_id,
+                command_id: cmd.causation_id.unwrap_or(cmd.command_id),
                 strategy_id: order.strategy_id(),
                 instrument_id: order.instrument_id(),
                 client_order_id,
@@ -3279,12 +3302,14 @@ impl ExecutionClient for BetfairExecutionClient {
         self.process_pending_resync();
 
         let orders = self.core.get_orders_for_list(&cmd.order_list)?;
+        let command_id = cmd.command_id;
 
         if let Some(reason) = orders.iter().find_map(|order| validate_order(order).err()) {
             let reason = reason.to_string();
 
             for order in &orders {
-                self.emitter.emit_order_denied(order, &reason);
+                self.emitter
+                    .emit_order_denied(order, &reason, Some(command_id));
             }
 
             return Ok(());
@@ -3301,7 +3326,8 @@ impl ExecutionClient for BetfairExecutionClient {
 
             for client_order_id in &cmd.order_list.client_order_ids {
                 if let Ok(order) = self.core.get_order(client_order_id) {
-                    self.emitter.emit_order_denied(&order, &denied);
+                    self.emitter
+                        .emit_order_denied(&order, &denied, Some(command_id));
                 }
             }
             return Ok(());
@@ -3348,7 +3374,8 @@ impl ExecutionClient for BetfairExecutionClient {
                 "Denying order list leg {}: {reason}",
                 order.client_order_id(),
             );
-            self.emitter.emit_order_denied(&order, &reason);
+            self.emitter
+                .emit_order_denied(&order, &reason, Some(command_id));
         }
 
         if instructions.is_empty() {
@@ -3367,7 +3394,7 @@ impl ExecutionClient for BetfairExecutionClient {
 
         for (_, _, order) in &order_snapshots {
             log::debug!("OrderSubmitted client_order_id={}", order.client_order_id());
-            self.emitter.emit_order_submitted(order);
+            self.emitter.emit_order_submitted(order, Some(command_id));
         }
 
         let http_client = Arc::clone(&self.http_client);
@@ -3404,6 +3431,7 @@ impl ExecutionClient for BetfairExecutionClient {
                                             &reason,
                                             ts_event,
                                             false,
+                                            Some(command_id),
                                         );
                                     },
                                 );
@@ -3450,7 +3478,14 @@ impl ExecutionClient for BetfairExecutionClient {
                                 &ocm_state,
                                 client_oid,
                                 venue_order_id,
-                                || emitter.emit_order_accepted(order, venue_order_id, ts_event),
+                                || {
+                                    emitter.emit_order_accepted(
+                                        order,
+                                        venue_order_id,
+                                        ts_event,
+                                        Some(command_id),
+                                    );
+                                },
                             );
                         } else {
                             log::warn!(
@@ -3479,6 +3514,7 @@ impl ExecutionClient for BetfairExecutionClient {
                                     &reason,
                                     ts_event,
                                     false,
+                                    Some(command_id),
                                 );
                             },
                         );
@@ -4684,6 +4720,7 @@ fn resolve_ambiguous_replaces(
             true,
             Some(report.venue_order_id),
             Some(emitter.account_id()),
+            None,
         )));
     }
 
@@ -4964,6 +5001,7 @@ fn make_reconciled_update(
         None,
         None,
         false,
+        None,
     );
     OrderEventAny::Updated(updated)
 }
@@ -5816,6 +5854,7 @@ fn emit_replace_failure(
             Some(venue_order_id),
             Some(emitter.account_id()),
             None,
+            Some(causation_id),
         );
         emitter.send_order_event(OrderEventAny::Canceled(canceled));
     } else if !matches!(failure, CommandFailure::NotSent(_)) {
@@ -8359,6 +8398,7 @@ mod tests {
                 UUID4::new(),
                 UnixNanos::from(1),
                 UnixNanos::from(1),
+                None,
             )))
             .unwrap();
         order
@@ -8383,6 +8423,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )))
             .unwrap();
         order
@@ -8402,6 +8443,7 @@ mod tests {
                 None,
                 None,
                 false,
+                None,
             )))
             .unwrap();
         order
@@ -8423,6 +8465,7 @@ mod tests {
                 UnixNanos::from(4),
                 UnixNanos::from(4),
                 false,
+                None,
                 None,
                 None,
                 None,
@@ -8520,6 +8563,7 @@ mod tests {
                 UnixNanos::from(1),
                 UnixNanos::from(1),
                 false,
+                None,
             )))
             .unwrap();
         retained
@@ -8534,6 +8578,7 @@ mod tests {
                 false,
                 Some(venue_order_id),
                 Some(account_id),
+                None,
                 None,
             )))
             .unwrap();
@@ -8563,6 +8608,7 @@ mod tests {
                     UUID4::new(),
                     UnixNanos::from(index as u64 + 3),
                     UnixNanos::from(index as u64 + 3),
+                    None,
                 )))
                 .unwrap();
             cache
@@ -8639,6 +8685,7 @@ mod tests {
                 UnixNanos::from(1),
                 UnixNanos::from(1),
                 false,
+                None,
             )))
             .unwrap();
         order
@@ -8666,6 +8713,7 @@ mod tests {
                 UnixNanos::from(2),
                 false,
                 false,
+                None,
             )))
             .unwrap();
 
@@ -9515,6 +9563,7 @@ mod tests {
                     true,
                     Some(VenueOrderId::from(bet_id)),
                     Some(account_id),
+                    None,
                 )
             );
         }

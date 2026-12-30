@@ -795,6 +795,7 @@ mod tests {
             None,
             Some(report.commission),
             None,
+            None,
         );
 
         let was_emitted = Cell::new(false);
@@ -1338,6 +1339,7 @@ mod tests {
             false,
             None,
             Some(report.commission),
+            None,
             None,
         );
 

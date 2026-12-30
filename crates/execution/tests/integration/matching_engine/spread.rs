@@ -1332,6 +1332,10 @@ fn test_external_netting_spread_fill_leaves_oto_child_unbound(
     let child = cache.order_ref(&child_id).unwrap();
     assert_eq!(child.position_id(), None);
     assert_eq!(child.status(), OrderStatus::Accepted);
+    assert_eq!(
+        child.last_event().causation_id(),
+        Some(parent_fill.event_id)
+    );
 
     let (database, control) = FailNthAddOrderDatabase::create();
     control.set_orders([parent.clone(), child.clone()]);

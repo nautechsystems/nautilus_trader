@@ -307,18 +307,19 @@ pub struct GetTradesParams {
     #[serde(rename = "type")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pagination_type: Option<u8>,
-    /// Pagination: fetch records after this cursor (trade ID or timestamp).
+    /// Requests trades older than this trade ID or timestamp.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
-    /// Pagination: fetch records before this cursor (trade ID or timestamp).
+    /// Requests trades newer than this trade ID. OKX does not accept timestamps for `before`.
+    /// Without `after`, OKX returns the latest trades.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub before: Option<String>,
-    /// Maximum number of records to return (default 100, max 1000).
+    /// Trade count limit per page. The default and maximum are both 100.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
 }
 
-/// Parameters for the GET /api/v5/market/history-candles endpoint.
+/// Parameters for `GET /api/v5/market/candles` and `GET /api/v5/market/history-candles`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetCandlesticksParams {
@@ -326,15 +327,16 @@ pub struct GetCandlesticksParams {
     pub inst_id: String,
     /// Time interval, e.g. "1m", "5m", "1H".
     pub bar: String,
-    /// Pagination: fetch records after this timestamp (milliseconds).
+    /// Returns candles that open strictly before this timestamp in milliseconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(rename = "after")]
     pub after_ms: Option<i64>,
-    /// Pagination: fetch records before this timestamp (milliseconds).
+    /// With `after`, returns candles that open strictly after this timestamp in milliseconds.
+    /// Used alone, `before` returns the latest candles.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(rename = "before")]
     pub before_ms: Option<i64>,
-    /// Maximum number of records to return (default 100, max 300 for regular candles, max 100 for history).
+    /// Number of candles per request. Both endpoints default to 100 and allow up to 300.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
 }
@@ -429,8 +431,6 @@ impl GetCandlesticksParamsBuilder {
         }
 
         // ───────── Limit validation
-        // Note: Regular endpoint supports up to 300, history endpoint up to 100
-        // This validation is conservative for safety across both endpoints
         if let Some(limit) = limit
             && limit > 300
         {

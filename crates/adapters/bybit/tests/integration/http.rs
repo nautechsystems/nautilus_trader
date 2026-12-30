@@ -55,7 +55,7 @@ use nautilus_bybit::{
         query::{
             BybitFeeRateParams, BybitInstrumentsInfoParamsBuilder, BybitNativeTpSlParams,
             BybitPositionListParamsBuilder, BybitTransactionLogParamsBuilder,
-            BybitWalletBalanceParams, BybitWithdrawParamsBuilder,
+            BybitWalletBalanceParams, BybitWithdrawParams, BybitWithdrawParamsBuilder,
             BybitWithdrawalRecordsParamsBuilder,
         },
     },
@@ -6412,6 +6412,8 @@ struct WithdrawServerState {
     record_queries: Arc<tokio::sync::Mutex<Vec<String>>>,
     exhaust_quota: Arc<tokio::sync::Mutex<bool>>,
     repeat_cursor: Arc<tokio::sync::Mutex<bool>>,
+    hang: Arc<AtomicBool>,
+    received: Arc<tokio::sync::Notify>,
 }
 
 async fn handle_withdraw_create(
@@ -6427,6 +6429,11 @@ async fn handle_withdraw_create(
         .lock()
         .await
         .push(serde_json::from_slice(&body).unwrap());
+
+    if state.hang.load(Ordering::Relaxed) {
+        state.received.notify_one();
+        std::future::pending::<()>().await;
+    }
 
     let mut failures = state.failures_remaining.lock().await;
     if *failures > 0 {
@@ -6699,6 +6706,179 @@ async fn test_withdraw_without_request_id_cancels_while_waiting_for_quota() {
 
     assert!(matches!(result, Err(BybitHttpError::Canceled(_))));
     assert_eq!(state.bodies.lock().await.len(), 1);
+}
+
+fn withdraw_params() -> BybitWithdrawParams {
+    BybitWithdrawParamsBuilder::default()
+        .coin("USDT".to_string())
+        .address("0x99ced129603abc771c0dabe935c326ff6c86645d".to_string())
+        .amount("24".to_string())
+        .timestamp(1_700_000_000_000)
+        .account_type(BybitWithdrawAccountType::Fund)
+        .build()
+        .unwrap()
+}
+
+async fn start_unresponsive_server() -> (SocketAddr, Arc<tokio::sync::Notify>) {
+    let received = Arc::new(tokio::sync::Notify::new());
+    let notify = Arc::clone(&received);
+    let router = Router::new().fallback(move || {
+        let notify = Arc::clone(&notify);
+        async move {
+            notify.notify_one();
+            std::future::pending::<StatusCode>().await
+        }
+    });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (addr, received)
+}
+
+async fn wait_for_receipt(received: &tokio::sync::Notify) {
+    tokio::time::timeout(Duration::from_secs(10), received.notified())
+        .await
+        .expect("request did not reach the server");
+}
+
+#[rstest]
+#[case::short(20)]
+#[case::long(90)]
+#[case::beyond_retry_limit(240)]
+#[tokio::test]
+async fn test_unsigned_read_times_out_at_configured_timeout(#[case] timeout_secs: u64) {
+    let (addr, received) = start_unresponsive_server().await;
+    let client = BybitRawHttpClient::new(
+        Some(format!("http://{addr}")),
+        timeout_secs,
+        0,
+        1,
+        1,
+        5_000,
+        None,
+    )
+    .unwrap();
+    let timeout = Duration::from_secs(timeout_secs);
+
+    let start = tokio::time::Instant::now();
+
+    let request = tokio::spawn(async move { client.get_server_time().await });
+    wait_for_receipt(&received).await;
+    tokio::time::pause();
+    let result = request.await.unwrap();
+    let elapsed = start.elapsed();
+
+    assert!(matches!(result, Err(BybitHttpError::NetworkError(_))));
+    assert!(elapsed >= timeout, "{elapsed:?}");
+    assert!(elapsed < timeout + Duration::from_secs(5), "{elapsed:?}");
+}
+
+#[rstest]
+#[case::short(20)]
+#[case::long(90)]
+#[tokio::test]
+async fn test_signed_write_times_out_once_at_configured_timeout(#[case] timeout_secs: u64) {
+    let (addr, state) = start_withdraw_server(0).await;
+    state.hang.store(true, Ordering::Relaxed);
+    let client = BybitRawHttpClient::with_credentials(
+        "test_api_key".to_string(),
+        "test_api_secret".to_string(),
+        Some(format!("http://{addr}")),
+        timeout_secs,
+        1,
+        1,
+        1,
+        5_000,
+        None,
+    )
+    .unwrap();
+    let timeout = Duration::from_secs(timeout_secs);
+
+    let start = tokio::time::Instant::now();
+
+    let request = tokio::spawn(async move { client.withdraw(&withdraw_params()).await });
+    wait_for_receipt(&state.received).await;
+    tokio::time::pause();
+    let result = request.await.unwrap();
+    let elapsed = start.elapsed();
+
+    assert!(matches!(result, Err(BybitHttpError::NetworkError(_))));
+    assert!(elapsed >= timeout, "{elapsed:?}");
+    assert!(elapsed < timeout + Duration::from_secs(5), "{elapsed:?}");
+    assert_eq!(state.bodies.lock().await.len(), 1);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_retried_read_stops_at_overall_limit() {
+    let (addr, received) = start_unresponsive_server().await;
+    let client =
+        BybitRawHttpClient::new(Some(format!("http://{addr}")), 100, 1, 1, 1, 5_000, None).unwrap();
+
+    let start = tokio::time::Instant::now();
+
+    let request = tokio::spawn(async move { client.get_server_time().await });
+    wait_for_receipt(&received).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(100)).await;
+    tokio::time::resume();
+    wait_for_receipt(&received).await;
+    tokio::time::pause();
+    let error = request.await.unwrap().unwrap_err();
+    let elapsed = start.elapsed();
+
+    assert_eq!(
+        error.to_string(),
+        "Network error: Retry budget exceeded (2/2)"
+    );
+    assert!(elapsed >= Duration::from_mins(3), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(185), "{elapsed:?}");
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_quota_wait_does_not_shorten_write_with_short_timeout() {
+    let (addr, state) = start_withdraw_server(0).await;
+    *state.exhaust_quota.lock().await = true;
+    let client = BybitRawHttpClient::with_credentials(
+        "test_api_key".to_string(),
+        "test_api_secret".to_string(),
+        Some(format!("http://{addr}")),
+        10,
+        0,
+        1,
+        1,
+        5_000,
+        None,
+    )
+    .unwrap();
+    client.withdraw(&withdraw_params()).await.unwrap();
+    state.hang.store(true, Ordering::Relaxed);
+
+    // Leave about 40 of the 60 seconds until the quota resets
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(20)).await;
+    let params = withdraw_params();
+    let mut request = std::pin::pin!(client.withdraw(&params));
+    assert!(futures_util::poll!(&mut request).is_pending());
+    tokio::time::advance(Duration::from_secs(40)).await;
+    tokio::time::resume();
+
+    let start = tokio::time::Instant::now();
+    tokio::select! {
+        result = &mut request => panic!("write ended before the send: {result:?}"),
+        () = state.received.notified() => {}
+    }
+    tokio::time::pause();
+    let result = request.await;
+    let elapsed = start.elapsed();
+
+    assert!(matches!(result, Err(BybitHttpError::NetworkError(_))));
+    assert!(elapsed >= Duration::from_secs(10), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(15), "{elapsed:?}");
+    assert_eq!(state.bodies.lock().await.len(), 2);
 }
 
 #[rstest]

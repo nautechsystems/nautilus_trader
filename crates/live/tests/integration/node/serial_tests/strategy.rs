@@ -292,6 +292,7 @@ fn test_add_strategy_registers_configured_hedging_oms_type() {
         UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     );
 
     node.kernel()

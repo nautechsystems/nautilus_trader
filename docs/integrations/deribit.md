@@ -156,14 +156,20 @@ Examples:
 InstrumentId.from_str("BTC_USDC.DERIBIT")
 ```
 
+Deribit disallows `reduce_only` on both spot routes. See the
+[rules for all spot instruments](https://docs.deribit.com/articles/spot-trading-venues#what-applies-to-every-spot-instrument).
+To close a spot position, pass `reduce_only=False` to `close_position()` or `close_all_positions()`.
+For market exits in a strategy that trades only spot, set `market_exit_reduce_only=False`.
+See [Time in force](#time-in-force) for spot market order restrictions and `FOK` on spot `LIMIT` orders.
+
 When present, Deribit's `is_cbe_routed` and `is_csr` flags are copied into instrument `info`.
 A spot pair is treated as routed to Coinbase Exchange if either key exists.
 The adapter rejects these features locally for routed pairs:
 
 - Order types other than `MARKET`, `LIMIT`, and `STOP_LIMIT`.
-- Time in force other than `GTC`, `IOC`, and `FOK`.
+- Time in force other than `GTC`, `IOC`, and `FOK`, or `FOK` on `MARKET` orders.
 - Stop-limit triggers other than `LAST_PRICE` or `DEFAULT`.
-- Reduce-only and contingent orders, including brackets.
+- Contingent orders, including brackets.
 - Public trade and bar history requests and subscriptions.
 
 Post-only remains supported with `reject_post_only=true`. Order book data remains supported.
@@ -369,6 +375,28 @@ When partial rows are available, `on_historical_trades()` receives them before `
 reports `failure_reason`.
 See [Historical completion](../concepts/actors.md#historical-completion).
 
+### Instrument status
+
+The adapter maps the [documented Deribit instrument states](https://docs.deribit.com/subscriptions/market-data/instrumentstatekindcurrency)
+to `InstrumentStatus` events. The `is_trading` flag is true only for `TRADING`.
+
+| Deribit state | Market status action        | Meaning                                       |
+| ------------- | --------------------------- | --------------------------------------------- |
+| `open`        | `TRADING`                   | The order book accepts orders.                |
+| `settlement`  | `PAUSE`                     | Trading pauses during settlement or delivery. |
+| `delivered`   | `CLOSE`                     | The contract has expired and settled.         |
+| `inactive`    | `SUSPEND`                   | Deribit has deactivated the order book.       |
+| `locked`      | `HALT`                      | The order book accepts cancellations only.    |
+| `halted`      | `HALT`                      | An error has halted trading.                  |
+| `archivized`  | `NOT_AVAILABLE_FOR_TRADING` | Deribit has archived the expired instrument.  |
+
+After [daily settlement](https://support.deribit.com/hc/en-us/articles/29734325712413-Settlement)
+at 08:00 UTC, contracts that have not expired normally reopen.
+
+The adapter also accepts the legacy states `created` (`PRE_OPEN`), `started` (`TRADING`),
+`settled` and `closed` (`CLOSE`), and `terminated` (`NOT_AVAILABLE_FOR_TRADING`).
+For an unknown state, the adapter logs a warning and skips that notification.
+
 ### Notification coalescing
 
 Deribit documents a minimum 10 ms send interval for the channels below, with an immediate send
@@ -381,6 +409,15 @@ for the first change after a quiet period. See the [Deribit JSON-RPC changelog](
 
 The adapter receives fills as separate trade records on `user.trades.any.any.raw`, a channel
 outside the announced 10 ms rule.
+
+A fill can arrive before the first status of an order that this client did not submit. The adapter
+holds the fill until that status arrives, so that Nautilus creates the order before it applies the
+fill. Without a status, it releases the fill after about 500 ms, or earlier on a reconnect, a stop,
+or a cancellation of the order by this client. It does not hold a fill that Deribit marks as a
+liquidation of your side.
+
+If the status of such an order includes a fill that has not arrived yet, Nautilus infers the fill
+and can count it again when it arrives.
 
 Deribit documents a 100 ms send interval for routine raw ticker updates. Changes to the best bid,
 best ask, or instrument state can prompt an immediate send.
@@ -669,6 +706,10 @@ For the following cases, the adapter queues `OrderDenied` and returns `Ok(())` w
 
 - `UNSUPPORTED_ORDER_TYPE` for an unsupported order type.
 - `UNSUPPORTED_QUOTE_QUANTITY` for a quote quantity in unsupported units.
+- `UNSUPPORTED_REDUCE_ONLY` for a reduce-only spot order.
+- `UNSUPPORTED_TIME_IN_FORCE: FOK` for a spot market-style order with `FOK`.
+- `UNSUPPORTED_TIME_IN_FORCE: <value>` for a derivative market-style order with any value other than
+  `GTC` or `GTD`.
 - `VALIDATION_FAILED: Deribit does not support display_qty` for an explicit display quantity.
 
 For other validation or event-queue failures, the adapter returns an error without sending the order.
@@ -680,15 +721,17 @@ all venue requests for that list. If the first failure matches one of the cases 
 queues `OrderDenied` for each remaining member and returns `Ok(())` once all denials are queued.
 The offending member receives the specific reason and the other members receive `ORDER_LIST_DENIED`.
 
-Below are the order types, execution instructions, and time-in-force options supported on Deribit.
-Option combos accept only `LIMIT` orders. Routed spot pairs have the additional restrictions listed
-under [Spot](#spot).
-
 ### Order types
+
+- For **plain options**, only `MARKET` and `LIMIT` pass the adapter's local order type check.
+- For **option combos**, only `LIMIT` passes.
+
+Passing this check does not guarantee order type availability, acceptance, or execution on Deribit.
+See [Spot](#spot) for additional restrictions on routed pairs.
 
 | Nautilus order type    | Deribit order type | Supported | Notes                                   |
 | ---------------------- | ------------------ | --------- | --------------------------------------- |
-| `MARKET`               | `market`           | ✓         | Immediate execution at market price.    |
+| `MARKET`               | `market`           | ✓         | Executes against available liquidity.   |
 | `LIMIT`                | `limit`            | ✓         | Execution at specified price or better. |
 | `STOP_MARKET`          | `stop_market`      | ✓         | Conditional market order on trigger.    |
 | `STOP_LIMIT`           | `stop_limit`       | ✓         | Conditional limit order on trigger.     |
@@ -698,27 +741,68 @@ under [Spot](#spot).
 | `TRAILING_STOP_LIMIT`  | N/A                | -         | *Not supported by Deribit*.             |
 | `MARKET_TO_LIMIT`      | `market_limit`     | -         | *Not currently implemented*.            |
 
+### Option premium tick sizes
+
+For plain options, the adapter sets `price_increment` to the contract's base `tick_size`.
+It does not store Deribit's price-dependent `tick_size_steps` on the option or apply them to order prices.
+
+Check the premium before you submit or amend a limit order.
+
+1. Look up the contract by `instrument_name` and read the raw response from
+   [Deribit's `public/get_instrument`](https://docs.deribit.com/api-reference/market-data/public-get_instrument).
+1. Compare the premium with the `above_price` thresholds in `tick_size_steps`. Below the first threshold
+   or if there are no steps, use the base `tick_size`. Between thresholds or above the last one,
+   use the `tick_size` of the step with the highest threshold below the premium.
+1. Check that the premium is an exact multiple of that tick size.
+
+For example, if the base tick is `0.0001` BTC and the tick above `0.005` BTC is `0.0005` BTC,
+`0.0061` BTC fails the tick size check despite being a multiple of the base tick.
+The premium `0.0065` BTC passes because it equals 13 ticks of `0.0005` BTC.
+
 ### Execution instructions
 
 | Instruction      | Supported | Notes                                                                                   |
 | ---------------- | --------- | --------------------------------------------------------------------------------------- |
 | `post_only`      | ✓         | Order will be rejected if it would take liquidity. Uses `reject_post_only=true`.        |
-| `reduce_only`    | ✓         | Order can only reduce an existing position.                                             |
+| `reduce_only`    | ✓         | Derivatives only. The order can only reduce an existing position.                       |
 | `quote_quantity` | ✓         | USD-quoted inverse perpetuals, inverse dated futures, and inverse futures spreads only. |
 | `display_qty`    | -         | *Not currently implemented*. The adapter denies iceberg and other display instructions. |
 
 ### Time in force
 
-| Time in force | Supported | Notes                                                   |
-| ------------- | --------- | ------------------------------------------------------- |
-| `GTC`         | ✓         | Good till canceled (`good_til_cancelled`).              |
-| `GTD`         | ✓         | Derivatives only; expires at 8:00 UTC (`good_til_day`). |
-| `IOC`         | ✓         | Immediate or cancel (`immediate_or_cancel`).            |
-| `FOK`         | ✓         | Fill or kill (`fill_or_kill`).                          |
+| Time in force | Supported | Notes                                                                              |
+| ------------- | --------- | ---------------------------------------------------------------------------------- |
+| `GTC`         | ✓         | Good till canceled (`good_til_cancelled`).                                         |
+| `GTD`         | ✓         | Derivatives only; expires at 8:00 UTC (`good_til_day`).                            |
+| `IOC`         | ✓         | Immediate or cancel (`immediate_or_cancel`). Derivatives: limit-style orders only. |
+| `FOK`         | ✓         | Fill or kill (`fill_or_kill`). Limit-style orders only.                            |
 
-Deribit applies time in force to limit-style orders. The adapter omits `time_in_force`
-for `MARKET`, `STOP_MARKET`, and `MARKET_IF_TOUCHED` orders because Deribit rejects that
-parameter on market-style order types.
+The adapter sends `time_in_force` on limit-style orders (`LIMIT`, `STOP_LIMIT`, and `LIMIT_IF_TOUCHED`).
+
+[Deribit's JSON-RPC rules][spot-order-rules] list `fill_or_kill` for **spot `LIMIT` orders** on both routes.
+The adapter allows `FOK` on these orders and sends `time_in_force=fill_or_kill`.
+
+The venue can still reject the order. On December 29, 2026, Deribit Testnet rejected a routed
+`BTC_USDC` limit sell with `FOK` and no `post_only`. The response gave the
+[general rejection code `11030`](https://docs.deribit.com/articles/spot-trading-venues#errors-and-rejections)
+(`other_reject`) with `time_in_force` as the reason.
+
+Market-style orders (`MARKET`, `STOP_MARKET`, and `MARKET_IF_TOUCHED`) follow these rules:
+
+- **Derivatives with `GTC`**: the adapter omits the field and Deribit applies `good_til_cancelled`. If the
+  order cannot fill in full, the remainder can rest at the edge of Deribit's allowed price range.
+- **Derivatives with `GTD`**: the adapter sends `good_til_day` for `STOP_MARKET` and `MARKET_IF_TOUCHED`.
+  A Nautilus `MARKET` order cannot use `GTD`.
+- **Derivatives with any other value**: the adapter denies the order. Deribit refuses `immediate_or_cancel`
+  and `fill_or_kill` on these types. To use `IOC` or `FOK`, submit a `LIMIT` order.
+- **Spot**: the adapter omits `time_in_force` on orders that pass validation, including `IOC`. It denies
+  `FOK` locally because omitting the field would lose the fill-or-kill guarantee.
+
+For spot `MARKET` orders, Deribit accepts an omitted `time_in_force` on both routes. It also
+accepts `good_til_cancelled` on its own matching engine and `immediate_or_cancel` on the Coinbase
+route. See the [Deribit JSON-RPC spot order rules][spot-order-rules].
+
+[spot-order-rules]: https://docs.deribit.com/articles/spot-trading-venues#json-rpc
 
 :::note
 **GTD on Deribit**: Unlike other exchanges where GTD accepts an arbitrary expiry time,
@@ -825,6 +909,15 @@ The execution client subscribes to `user.orders`, `user.trades`, and `user.portf
 margin), not to Deribit's combined `user.changes` channel, so no position push reaches the adapter.
 Live position state is maintained by Nautilus from the fills on `user.trades`, and
 `private/get_positions` supplies the venue snapshot that reconciliation compares against.
+
+The execution client publishes portfolio changes per currency, including explicit zero balances.
+It clears a currency's account-wide margin entry when both margin requirements are zero and
+retains balances and live margins for other currencies. The HTTP account snapshot sets the
+account-wide margins at startup and replaces them on account queries. See
+[Margin scopes](../concepts/accounting.md#margin-scopes).
+
+The standalone Rust WebSocket client emits events for individual currencies. It filters portfolio
+notifications when both equity and cash balance are zero.
 
 #### Option expiry
 
@@ -1203,10 +1296,23 @@ be active or an in-scope non-flat position. Bulk order reads also fail when the 
 an in-scope order from an open orders endpoint or an in-scope history order that may be active.
 
 For in-scope orders and fills inside the request window, direct bulk reads fail when a closed order
-or fill has no cached instrument or the adapter cannot parse a closed history order. Bounded mass
-status keeps the other reports and marks history incomplete in those cases. Unbounded mass status
-logs missing historical instruments and fails on closed history parse errors.
-See [Bounded history safety](../concepts/execution/reconciliation.md#bounded-history-safety).
+or fill has no cached instrument or the adapter cannot parse a closed history order. Unbounded
+mass status logs missing historical instruments and fails on closed history parse errors.
+
+Bounded mass status uses and declares the same cutoff for closed orders and fills. It includes
+active orders regardless of age.
+
+- It keeps available reports and marks history incomplete if an in-window closed history order cannot be
+  parsed, an in-window closed order or fill lacks a cached instrument, or a fill lacks an order
+  report. It also marks history incomplete if the cutoff is at least 30 minutes old when report
+  collection ends because of Deribit's [recent closed-order retention](https://docs.deribit.com/articles/accessing-historical-trades-orders).
+- A fill parse error, including a commission conversion error, fails the request.
+- If a successful position snapshot omits an instrument in the order or fill reports, the adapter
+  emits an explicit flat report when the cache has an open position or the adapter skipped an
+  in-window historical row it could not parse or map. This rule excludes spot pairs and expired
+  options.
+
+See [Bounded history safety](../concepts/execution/reconciliation_startup.md#bounded-history-safety).
 
 The execution client waits up to 10 seconds after emitting the initial account snapshot for the
 account to appear in the engine cache. Connect fails if the account is still missing.

@@ -34,7 +34,7 @@ impl OrderModifyRejected {
     /// trading venue.
     #[expect(clippy::too_many_arguments)]
     #[new]
-    #[pyo3(signature = (trader_id, strategy_id, instrument_id, client_order_id, reason, event_id, ts_event, ts_init, reconciliation, venue_order_id=None, account_id=None))]
+    #[pyo3(signature = (trader_id, strategy_id, instrument_id, client_order_id, reason, event_id, ts_event, ts_init, reconciliation, venue_order_id=None, account_id=None, causation_id=None))]
     fn py_new(
         trader_id: TraderId,
         strategy_id: StrategyId,
@@ -47,6 +47,7 @@ impl OrderModifyRejected {
         reconciliation: bool,
         venue_order_id: Option<VenueOrderId>,
         account_id: Option<AccountId>,
+        causation_id: Option<UUID4>,
     ) -> PyResult<Self> {
         let reason = Ustr::from_str(reason).map_err(to_pyvalue_err)?;
         Ok(Self::new(
@@ -61,6 +62,7 @@ impl OrderModifyRejected {
             reconciliation,
             venue_order_id,
             account_id,
+            causation_id,
         ))
     }
 

@@ -25,11 +25,12 @@ use anyhow::Context;
 use arrow::{
     array::{Array, UInt32Array, UInt64Array},
     compute::{SortColumn, SortOptions, concat_batches, lexsort_to_indices, take_record_batch},
-    datatypes::{Metadata, Schema},
+    datatypes::{Metadata, Schema, SchemaRef},
     record_batch::RecordBatch,
 };
 #[cfg(feature = "cloud")]
 use nautilus_core::consts::NAUTILUS_USER_AGENT;
+use nautilus_model::data::NautilusRecordType;
 use nautilus_serialization::arrow::{
     KEY_IDENTIFIER, KEY_PRICE_PRECISION, KEY_SIZE_PRECISION, U64ColumnRef,
 };
@@ -58,9 +59,13 @@ use url::Url;
 use super::consolidation_state;
 pub(crate) use crate::common::paths::file_uri_to_native_path;
 pub use crate::common::paths::normalize_path_to_uri;
-use crate::common::storage::{
-    CatalogReadError, MAX_CATALOG_ARRAY_BYTES, MAX_CATALOG_DATA_BYTES, can_read_without_head,
-    check_object_size, get_bounded_object, get_object_range, get_object_tail, retain_catalog_batch,
+use crate::common::{
+    arrow::{extend_catalog_record_schema, reencode_catalog_record_batch},
+    storage::{
+        CatalogReadError, MAX_CATALOG_ARRAY_BYTES, MAX_CATALOG_DATA_BYTES, can_read_without_head,
+        check_object_size, get_bounded_object, get_object_range, get_object_tail,
+        retain_catalog_batch,
+    },
 };
 
 const MAX_PARQUET_FOOTER_BYTES: u64 = 16 * 1024 * 1024;
@@ -241,6 +246,7 @@ async fn write_batches_to_object_store_with_mode(
 ) -> anyhow::Result<()> {
     let buffer = encode_parquet_batches(
         batches,
+        None,
         path,
         compression,
         max_row_group_size,
@@ -261,8 +267,10 @@ async fn write_batches_to_object_store_with_mode(
     Ok(())
 }
 
-fn encode_parquet_batches(
+// Writes the batches under `schema` when set, or else under the schema of the first batch
+pub(crate) fn encode_parquet_batches(
     batches: &[RecordBatch],
+    schema: Option<SchemaRef>,
     path: &ObjectPath,
     compression: Option<Compression>,
     max_row_group_size: Option<usize>,
@@ -276,7 +284,7 @@ fn encode_parquet_batches(
     // Create a temporary buffer to write the parquet data
     let mut buffer = Vec::new();
 
-    let schema = first.schema();
+    let schema = schema.unwrap_or_else(|| first.schema());
     let sorting_columns = parquet_sorting_columns(schema.as_ref())?;
     let mut props_builder = WriterProperties::builder()
         .set_compression(compression.unwrap_or(Compression::ZSTD(ZstdLevel::default())))
@@ -435,13 +443,14 @@ pub async fn combine_parquet_files_from_object_store(
     deduplicate: Option<bool>,
 ) -> anyhow::Result<()> {
     let Some(merged) =
-        read_combined_batches(object_store.clone(), &file_paths, deduplicate).await?
+        read_combined_batches(object_store.clone(), &file_paths, None, deduplicate).await?
     else {
         return Ok(());
     };
 
     let buffer = encode_parquet_batches(
         &merged.batches,
+        None,
         new_file_path,
         compression,
         max_row_group_size,
@@ -462,13 +471,14 @@ pub async fn combine_parquet_files_from_object_store(
 pub(crate) async fn consolidate_parquet_files_from_object_store(
     object_store: Arc<dyn ObjectStore>,
     file_paths: Vec<ObjectPath>,
+    record_type: Option<NautilusRecordType>,
     new_file_path: &ObjectPath,
     compression: Option<Compression>,
     max_row_group_size: Option<usize>,
     deduplicate: Option<bool>,
 ) -> anyhow::Result<()> {
     let Some(merged) =
-        read_combined_batches(object_store.clone(), &file_paths, deduplicate).await?
+        read_combined_batches(object_store.clone(), &file_paths, record_type, deduplicate).await?
     else {
         return Ok(());
     };
@@ -477,6 +487,7 @@ pub(crate) async fn consolidate_parquet_files_from_object_store(
     let created_by = pending.created_by();
     let buffer = encode_parquet_batches(
         &merged.batches,
+        None,
         new_file_path,
         compression,
         max_row_group_size,
@@ -508,6 +519,7 @@ struct MergedParquet {
 async fn read_combined_batches(
     object_store: Arc<dyn ObjectStore>,
     file_paths: &[ObjectPath],
+    record_type: Option<NautilusRecordType>,
     deduplicate: Option<bool>,
 ) -> anyhow::Result<Option<MergedParquet>> {
     if file_paths.len() <= 1 {
@@ -540,8 +552,10 @@ async fn read_combined_batches(
         let candidate_schema = builder.schema().clone();
         schema_with_metadata = Some(
             if let (Some(schema), Some(source)) = (&schema_with_metadata, schema_source) {
+                let (schema, candidate_schema) =
+                    extend_record_schemas(record_type, schema, &candidate_schema);
                 let reconciled = reconcile_consolidation_schema_with_sources(
-                    schema,
+                    &schema,
                     source,
                     &field_metadata_sources,
                     &candidate_schema,
@@ -579,10 +593,17 @@ async fn read_combined_batches(
         }
     }
 
+    let schema = schema_with_metadata.expect("non-empty source files provide a schema");
+    all_batches = extend_record_batches(
+        record_type,
+        all_batches,
+        schema.fields().len(),
+        &mut remaining_arrays,
+    )?;
+
     // Re-apply the preserved schema metadata to all collected batches so that
     // write_batches_to_object_store (which uses batches[0].schema()) can encode
     // the correct Arrow schema metadata into the combined output file.
-    let schema = schema_with_metadata.expect("non-empty source files provide a schema");
     all_batches = all_batches
         .into_iter()
         .map(|b| RecordBatch::try_new(schema.clone(), b.columns().to_vec()))
@@ -600,6 +621,56 @@ async fn read_combined_batches(
         batches: batches_to_write,
         sources,
     }))
+}
+
+// Extends schemas only when their widths differ, so files that share an older shape merge as stored
+fn extend_record_schemas(
+    record_type: Option<NautilusRecordType>,
+    current: &Arc<Schema>,
+    candidate: &Arc<Schema>,
+) -> (Arc<Schema>, Arc<Schema>) {
+    match record_type {
+        Some(record_type) if current.fields().len() != candidate.fields().len() => (
+            extend_catalog_record_schema(record_type, current),
+            extend_catalog_record_schema(record_type, candidate),
+        ),
+        _ => (current.clone(), candidate.clone()),
+    }
+}
+
+// Re-encodes older batches instead of padding them with nulls, which SQL filters would skip
+fn extend_record_batches(
+    record_type: Option<NautilusRecordType>,
+    batches: Vec<RecordBatch>,
+    column_count: usize,
+    remaining_arrays: &mut usize,
+) -> anyhow::Result<Vec<RecordBatch>> {
+    let Some(record_type) = record_type else {
+        return Ok(batches);
+    };
+
+    let mut extended = Vec::with_capacity(batches.len());
+
+    for batch in batches {
+        if batch.num_columns() == column_count {
+            extended.push(batch);
+            continue;
+        }
+
+        // Decoding drops the source arrays before the encoder allocates their replacements
+        *remaining_arrays += batch.get_array_memory_size();
+
+        let batch = reencode_catalog_record_batch(record_type, batch)
+            .context("failed to re-encode Parquet consolidation batch")?;
+        retain_catalog_batch(
+            &mut extended,
+            batch,
+            remaining_arrays,
+            "Parquet consolidation transform",
+        )?;
+    }
+
+    Ok(extended)
 }
 
 fn sort_consolidation_batches(
@@ -1263,7 +1334,15 @@ mod tests {
         datatypes::{DataType, Field, Schema},
     };
     use futures::TryStreamExt;
-    use nautilus_serialization::arrow::{json_string_field, timestamp_data_type};
+    use nautilus_model::{
+        enums::{LiquiditySide, OrderSide},
+        identifiers::{AccountId, InstrumentId, TradeId, VenueOrderId},
+        reports::FillReport,
+        types::{Money, Price, Quantity},
+    };
+    use nautilus_serialization::arrow::{
+        EncodeToRecordBatch, json_string_field, timestamp_data_type,
+    };
     use object_store::GetRange;
     use parquet::file::{
         properties::ReaderProperties,
@@ -1281,6 +1360,7 @@ mod tests {
         let path = ObjectPath::from("data.parquet");
         let bytes = encode_parquet_batches(
             std::slice::from_ref(&batch),
+            None,
             &path,
             None,
             Some(1),
@@ -1351,6 +1431,53 @@ mod tests {
         ));
     }
 
+    #[rstest]
+    fn consolidation_charges_extended_batches_after_releasing_their_sources() {
+        let report = FillReport::new(
+            AccountId::from("SIM-001"),
+            InstrumentId::from("AUD/USD.SIM"),
+            VenueOrderId::from("V-1"),
+            TradeId::from("T-1"),
+            OrderSide::Buy,
+            Quantity::from("100"),
+            Price::from("0.80000"),
+            Money::from("1.25 USD"),
+            LiquiditySide::Taker,
+            None,
+            None,
+            11.into(),
+            22.into(),
+            None,
+        );
+
+        let current = FillReport::encode_batch(&report.metadata(), &[report]).unwrap();
+        let columns: Vec<_> = (0..current.num_columns() - 2).collect();
+        let older = current.project(&columns).unwrap();
+        let mut sufficient = current.get_array_memory_size() - older.get_array_memory_size();
+        let mut too_small = sufficient - 1;
+
+        let extend = |remaining: &mut usize| {
+            extend_record_batches(
+                Some(NautilusRecordType::FillReport),
+                vec![older.clone()],
+                current.num_columns(),
+                remaining,
+            )
+        };
+
+        let error = extend(&mut too_small).unwrap_err();
+        let extended = extend(&mut sufficient).unwrap();
+
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(CatalogReadError::DecodedSize {
+                kind: "Parquet consolidation transform"
+            })
+        ));
+        assert_eq!(sufficient, 0);
+        assert_eq!(extended, vec![current]);
+    }
+
     fn timestamped_batch(timestamps: Vec<u64>, values: Vec<i64>) -> RecordBatch {
         let timestamps: ArrayRef = Arc::new(UInt64Array::from(timestamps));
         let values: ArrayRef = Arc::new(Int64Array::from(values));
@@ -1386,6 +1513,7 @@ mod tests {
         let error = consolidate_parquet_files_from_object_store(
             store.clone(),
             vec![first.clone(), second.clone()],
+            None,
             &target,
             None,
             None,
@@ -1486,6 +1614,7 @@ mod tests {
         let error = consolidate_parquet_files_from_object_store(
             store.clone(),
             vec![first.clone(), second.clone()],
+            None,
             &target,
             None,
             None,

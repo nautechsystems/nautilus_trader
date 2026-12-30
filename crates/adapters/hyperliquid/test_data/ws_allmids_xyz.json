@@ -1,0 +1,11 @@
+{
+  "channel": "allMids",
+  "data": {
+    "dex": "xyz",
+    "mids": {
+      "xyz:NVDA": "212.925",
+      "xyz:TSLA": "250.0",
+      "xyz:XYZ100": "26482.5"
+    }
+  }
+}

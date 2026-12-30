@@ -1,0 +1,38 @@
+[
+  {
+    "jsonrpc": "2.0",
+    "method": "subscription",
+    "params": {
+      "channel": "instrument.state.future.BTC",
+      "data": {
+        "instrument_name": "BTC-PERPETUAL",
+        "state": "settlement",
+        "timestamp": 1797926400757
+      }
+    }
+  },
+  {
+    "jsonrpc": "2.0",
+    "method": "subscription",
+    "params": {
+      "channel": "instrument.state.future.BTC",
+      "data": {
+        "instrument_name": "BTC-PERPETUAL",
+        "state": "open",
+        "timestamp": 1797926433071
+      }
+    }
+  },
+  {
+    "jsonrpc": "2.0",
+    "method": "subscription",
+    "params": {
+      "channel": "instrument.state.future.BTC",
+      "data": {
+        "instrument_name": "BTC-22DEC26",
+        "state": "delivered",
+        "timestamp": 1797926432304
+      }
+    }
+  }
+]

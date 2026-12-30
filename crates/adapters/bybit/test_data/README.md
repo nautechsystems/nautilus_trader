@@ -1,5 +1,11 @@
 # Bybit Test Fixtures
 
+## Recent public trades
+
+The [recent linear trades fixture](http_get_trades_recent_linear_ordering.json) preserves four rows
+from a public Bybit Testnet `GET /v5/market/recent-trade?category=linear&symbol=BTCUSDT&limit=50`
+response captured on 2026-12-27. The first two rows share a trade timestamp.
+
 ## API key compliance permissions
 
 The [query response](http_get_user_query_api.json) and
@@ -46,6 +52,13 @@ on 2026-12-05 with an open ETHUSDT linear position and an open ETH option positi
 fixtures come from `GET /v5/position/list` with a symbol filter and clear the pagination cursor.
 The private `position` updates replace their envelope IDs. The REST rows and the option update
 preserve empty `positionIM` and `positionMM` values. The linear update preserves `"0"` for both.
+
+## Spot order without a trigger price
+
+[`ws_account_order_spot.json`](ws_account_order_spot.json) is a private `order` update from Bybit
+mainnet, captured on 2026-12-28 after an XRPUSDC limit order was accepted. The fixture replaces the
+envelope `id`, `orderId`, and `orderLinkId` and preserves the remaining venue values, including
+the `"0.0000"` in `triggerPrice`, `takeProfit`, and `stopLoss`.
 
 ## Unified account transaction log
 

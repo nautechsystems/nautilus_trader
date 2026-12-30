@@ -1389,6 +1389,7 @@ async fn test_orders_submit_order() {
             Price::from("50000.00"),
             false,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1479,6 +1480,7 @@ async fn test_orders_submit_order_sends_custom_params() {
             Price::from("50000.00"),
             false,
             Some(AxSelfTradeBehavior::CancelResting),
+            None,
         )
         .await
         .unwrap();
@@ -1534,6 +1536,7 @@ async fn test_orders_submit_channel_error_retains_context() {
             Price::from("1.10"),
             false,
             None,
+            None,
         )
         .await;
 
@@ -1588,6 +1591,7 @@ async fn test_orders_submit_order_missing_cached_instrument_returns_lookup_error
             TimeInForce::Gtc,
             Price::from("50000.00"),
             false,
+            None,
             None,
         )
         .await;

@@ -64,9 +64,9 @@ use ustr::Ustr;
 use zeroize::Zeroizing;
 
 use super::{
-    error::{DeriveWsError, Result},
+    error::{DeriveWsError, RequestResult, Result},
     handler::{
-        DeriveWsMessage, FeedHandler, HandlerCommand, orderbook_subscribe_params,
+        DeriveWsMessage, FeedHandler, HandlerCommand, PendingResponse, orderbook_subscribe_params,
         ticker_subscribe_params, trades_subscribe_params,
     },
     messages::{
@@ -145,8 +145,7 @@ impl Debug for DeriveWsCredentials {
 type WsRateLimiter = DeriveRateLimiter;
 
 const MAX_SESSION_RECOVERY_ATTEMPTS: u32 = 3;
-const SUBSCRIPTION_ACCEPTED_STATUSES: &[&str] = &["ok"];
-const SUBSCRIPTION_REPLAY_ACCEPTED_STATUSES: &[&str] = &["ok", "already subscribed"];
+pub(super) const SUBSCRIPTION_ACCEPTED_STATUSES: &[&str] = &["ok", "already subscribed"];
 pub(super) const UNAUTHENTICATED_CONNECTION_EPOCH: u64 = u64::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1390,40 +1389,24 @@ impl DeriveWebSocketSubscriptionHandle {
         }
 
         let cmd_tx = self.cmd_tx.read().await.clone();
-        let (response_tx, response_rx) = tokio::sync::oneshot::channel();
-        cmd_tx
-            .send(HandlerCommand::Request {
-                method,
-                params: SecretString::from(serde_json::to_string(&params)?),
-                connection_epoch: Some(epoch),
-                cancellation: Some(cancel.clone()),
-                response_tx,
-            })
-            .map_err(|_| DeriveWsError::NotConnected)?;
+        let mut response = PendingResponse::enqueue(
+            &cmd_tx,
+            method,
+            SecretString::from(serde_json::to_string(&params)?),
+            Some(epoch),
+            Some(cancel.clone()),
+        )?;
 
-        let result = tokio::select! {
+        let outcome = tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err(DeriveWsError::NotConnected),
-            () = generation.cancelled() => return Err(DeriveWsError::NotConnected),
-            result = time::timeout(self.request_timeout, response_rx) => result,
+            () = cancel.cancelled() => response.close().unwrap_or(Err(DeriveWsError::NotConnected)),
+            () = generation.cancelled() => response.close().unwrap_or(Err(DeriveWsError::NotConnected)),
+            result = response.wait(method, self.request_timeout) => result.map_err(DeriveWsError::from),
         };
-
-        let value = result
-            .map_err(|_| DeriveWsError::Timeout {
-                method: method.to_owned(),
-            })?
-            .map_err(|_| DeriveWsError::RequestCancelled {
-                method: method.to_owned(),
-            })??;
-
+        let value = outcome?;
         if method == methods::PUBLIC_SUBSCRIBE {
             let result: WsSubscribeResult = decode_default_result(&value)?;
-            subscription_outcome(
-                &params.channels,
-                &result,
-                SUBSCRIPTION_REPLAY_ACCEPTED_STATUSES,
-                &self.subscriptions,
-            )
+            subscription_outcome(&params.channels, &result, &self.subscriptions)
         } else {
             let result: WsUnsubscribeResult = decode_default_result(&value)?;
 
@@ -1553,12 +1536,7 @@ impl DeriveWebSocketSubscriptionHandle {
         )
         .await?;
 
-        subscription_outcome(
-            &params.channels,
-            &result,
-            SUBSCRIPTION_ACCEPTED_STATUSES,
-            &self.subscriptions,
-        )
+        subscription_outcome(&params.channels, &result, &self.subscriptions)
     }
 
     /// Unsubscribes from multiple channel topics in a single
@@ -1629,7 +1607,7 @@ impl DeriveWsExecutionHandle {
         trigger: Option<&DeriveCancelTriggerOrderParams>,
         epoch: u64,
         mut before_enqueue: impl FnMut(bool) -> BoundCancelAdmission<G>,
-    ) -> Result<Option<DeriveOrder>> {
+    ) -> RequestResult<Option<DeriveOrder>> {
         let mut trigger = trigger;
         loop {
             let (method, instrument, body) = match trigger {
@@ -1654,10 +1632,14 @@ impl DeriveWsExecutionHandle {
                 .await;
             let cmd_tx = self.cmd_tx.read().await.clone();
 
-            let response = match before_enqueue(trigger.is_some()) {
-                BoundCancelAdmission::Send(_guard) => {
-                    enqueue_request(&cmd_tx, method, SecretString::from(body), Some(epoch))?
-                }
+            let mut response = match before_enqueue(trigger.is_some()) {
+                BoundCancelAdmission::Send(_guard) => PendingResponse::enqueue(
+                    &cmd_tx,
+                    method,
+                    SecretString::from(body),
+                    Some(epoch),
+                    None,
+                )?,
                 BoundCancelAdmission::Activated => {
                     trigger = None;
                     continue;
@@ -1665,7 +1647,7 @@ impl DeriveWsExecutionHandle {
                 BoundCancelAdmission::Stop => return Ok(None),
             };
 
-            let response = await_response(response, method, self.request_timeout).await?;
+            let response = response.wait(method, self.request_timeout).await?;
             return if trigger.is_some() {
                 Ok(Some(serde_json::from_str(response.get())?))
             } else {
@@ -1698,6 +1680,7 @@ impl DeriveWsExecutionHandle {
         self.submit_order_after_rate_limit(params, reservation, || {})
             .await
             .map(|result| result.order)
+            .map_err(Into::into)
     }
 
     pub(crate) async fn submit_order_after_rate_limit(
@@ -1705,22 +1688,21 @@ impl DeriveWsExecutionHandle {
         params: &DeriveOrderParams,
         reservation: MatchingRateLimitReservation,
         before_enqueue: impl FnOnce(),
-    ) -> Result<DeriveOrderResult> {
+    ) -> RequestResult<DeriveOrderResult> {
         self.ensure_authenticated(methods::PRIVATE_ORDER)?;
         debug_assert_eq!(reservation.method, methods::PRIVATE_ORDER);
         let cmd_tx = self.cmd_tx.read().await.clone();
         self.ensure_authenticated(reservation.method)?;
         self.commit_matching_reservation(reservation)?;
         before_enqueue();
-        let result: DeriveOrderResult = send_request_typed_after_rate_limit(
+        send_request_typed_after_rate_limit(
             &self.rate_limiter,
             &cmd_tx,
             methods::PRIVATE_ORDER,
             params,
             self.request_timeout,
         )
-        .await?;
-        Ok(result)
+        .await
     }
 
     /// Submits a signed trigger order via `private/order`.
@@ -1742,13 +1724,14 @@ impl DeriveWsExecutionHandle {
         self.submit_trigger_order_after_rate_limit(params, reservation)
             .await
             .map(|result| result.order)
+            .map_err(Into::into)
     }
 
     pub(crate) async fn submit_trigger_order_after_rate_limit(
         &self,
         params: &DeriveTriggerOrderParams,
         reservation: MatchingRateLimitReservation,
-    ) -> Result<DeriveOrderResult> {
+    ) -> RequestResult<DeriveOrderResult> {
         self.submit_order_after_rate_limit(&params.order, reservation, || {})
             .await
     }
@@ -1764,24 +1747,21 @@ impl DeriveWsExecutionHandle {
         let reservation = self
             .reserve_matching_request(methods::PRIVATE_REPLACE, &params.order.instrument_name)
             .await?;
-        self.modify_order_after_rate_limit(params, reservation, || {})
-            .await
-            .and_then(|response| {
-                response
-                    .result
-                    .and_then(|result| {
-                        result.into_outcome(
-                            &params.order_id_to_cancel,
-                            &params.order.label,
-                            params.order.envelope.subaccount_id,
-                            params.order.instrument_name.as_str(),
-                        )
-                    })
-                    .map_err(|message| {
-                        DeriveWsError::Serde(<serde_json::Error as serde::de::Error>::custom(
-                            message,
-                        ))
-                    })
+        let response = self
+            .modify_order_after_rate_limit(params, reservation, || {})
+            .await?;
+        response
+            .result
+            .and_then(|result| {
+                result.into_outcome(
+                    &params.order_id_to_cancel,
+                    &params.order.label,
+                    params.order.envelope.subaccount_id,
+                    params.order.instrument_name.as_str(),
+                )
+            })
+            .map_err(|message| {
+                DeriveWsError::Serde(<serde_json::Error as serde::de::Error>::custom(message))
             })
     }
 
@@ -1790,7 +1770,7 @@ impl DeriveWsExecutionHandle {
         params: &DeriveReplaceParams,
         reservation: MatchingRateLimitReservation,
         before_enqueue: impl FnOnce(),
-    ) -> Result<DeriveReplaceResponse> {
+    ) -> RequestResult<DeriveReplaceResponse> {
         self.ensure_authenticated(methods::PRIVATE_REPLACE)?;
         debug_assert_eq!(reservation.method, methods::PRIVATE_REPLACE);
         let cmd_tx = self.cmd_tx.read().await.clone();
@@ -1814,6 +1794,15 @@ impl DeriveWsExecutionHandle {
     ///
     /// Returns an error if the venue rejects the request or the submission outcome is ambiguous.
     pub async fn cancel_order(&self, params: &DeriveCancelParams) -> Result<()> {
+        self.cancel_order_with_evidence(params)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub(crate) async fn cancel_order_with_evidence(
+        &self,
+        params: &DeriveCancelParams,
+    ) -> RequestResult<()> {
         self.require_authenticated(methods::PRIVATE_CANCEL).await?;
         let cmd_tx = self.cmd_tx.read().await.clone();
         let _: DeriveEmptyResult = send_request_for_instrument(
@@ -1837,6 +1826,15 @@ impl DeriveWsExecutionHandle {
         &self,
         params: &DeriveCancelByInstrumentParams,
     ) -> Result<DeriveCancelByInstrumentResult> {
+        self.cancel_by_instrument_with_evidence(params)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub(crate) async fn cancel_by_instrument_with_evidence(
+        &self,
+        params: &DeriveCancelByInstrumentParams,
+    ) -> RequestResult<DeriveCancelByInstrumentResult> {
         self.require_authenticated(methods::PRIVATE_CANCEL_BY_INSTRUMENT)
             .await?;
         let cmd_tx = self.cmd_tx.read().await.clone();
@@ -1878,7 +1876,7 @@ impl DeriveWsExecutionHandle {
         trigger: &DeriveCancelTriggerOrderParams,
         regular: &DeriveCancelParams,
         is_active: impl Fn() -> bool,
-    ) -> Result<Option<DeriveOrder>> {
+    ) -> RequestResult<Option<DeriveOrder>> {
         self.require_authenticated(methods::PRIVATE_CANCEL_TRIGGER_ORDER)
             .await?;
         self.rate_limiter
@@ -1887,7 +1885,10 @@ impl DeriveWsExecutionHandle {
         let cmd_tx = self.cmd_tx.read().await.clone();
 
         if is_active() {
-            return self.cancel_order(regular).await.map(|()| None);
+            return self
+                .cancel_order_with_evidence(regular)
+                .await
+                .map(|()| None);
         }
 
         self.ensure_authenticated(methods::PRIVATE_CANCEL_TRIGGER_ORDER)?;
@@ -1911,6 +1912,15 @@ impl DeriveWsExecutionHandle {
         &self,
         params: &DeriveCancelByLabelParams,
     ) -> Result<DeriveCancelByLabelResult> {
+        self.cancel_by_label_with_evidence(params)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub(crate) async fn cancel_by_label_with_evidence(
+        &self,
+        params: &DeriveCancelByLabelParams,
+    ) -> RequestResult<DeriveCancelByLabelResult> {
         self.require_authenticated(methods::PRIVATE_CANCEL_BY_LABEL)
             .await?;
         let cmd_tx = self.cmd_tx.read().await.clone();
@@ -2023,9 +2033,6 @@ impl DeriveWsExecutionHandle {
     }
 }
 
-// Awaits the venue's raw `result`, bounded by `timeout`. A dropped responder
-// (handler torn down on reconnect) surfaces as `RequestCancelled`, a timeout as
-// `Timeout`; both leave a state-changing write's outcome ambiguous.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RequestRateLimit {
     /// Pace the request now, against the class buckets plus the carried
@@ -2056,6 +2063,7 @@ where
         None,
     )
     .await
+    .map_err(Into::into)
 }
 
 // Awaits the venue's raw `result` for a matching write that carries an
@@ -2067,7 +2075,7 @@ async fn send_raw_for_instrument<P>(
     params: &P,
     timeout: Duration,
     instrument_name: Ustr,
-) -> Result<Box<RawValue>>
+) -> RequestResult<Box<RawValue>>
 where
     P: Serialize + ?Sized,
 {
@@ -2089,7 +2097,7 @@ async fn send_raw_after_rate_limit<P>(
     method: &'static str,
     params: &P,
     timeout: Duration,
-) -> Result<Box<RawValue>>
+) -> RequestResult<Box<RawValue>>
 where
     P: Serialize + ?Sized,
 {
@@ -2113,7 +2121,7 @@ async fn send_raw_with_rate_limit<P>(
     timeout: Duration,
     rate_limit: RequestRateLimit,
     connection_epoch: Option<u64>,
-) -> Result<Box<RawValue>>
+) -> RequestResult<Box<RawValue>>
 where
     P: Serialize + ?Sized,
 {
@@ -2128,47 +2136,8 @@ where
             .await;
     }
 
-    let response = enqueue_request(cmd_tx, method, params, connection_epoch)?;
-    await_response(response, method, timeout).await
-}
-
-fn enqueue_request(
-    cmd_tx: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
-    method: &'static str,
-    params: SecretString,
-    connection_epoch: Option<u64>,
-) -> Result<tokio::sync::oneshot::Receiver<Result<Box<RawValue>>>> {
-    let (response_tx, response_rx) = tokio::sync::oneshot::channel();
-    cmd_tx
-        .send(HandlerCommand::Request {
-            method,
-            params,
-            connection_epoch,
-            cancellation: None,
-            response_tx,
-        })
-        .map_err(|_| DeriveWsError::NotConnected)?;
-
-    Ok(response_rx)
-}
-
-async fn await_response(
-    response_rx: tokio::sync::oneshot::Receiver<Result<Box<RawValue>>>,
-    method: &'static str,
-    timeout: Duration,
-) -> Result<Box<RawValue>> {
-    // On timeout the handler's `pending` entry leaks until the next reconnect's
-    // `fail_pending` drains it; the later send to the dropped receiver is a
-    // no-op logged at debug.
-    match time::timeout(timeout, response_rx).await {
-        Ok(Ok(outcome)) => outcome,
-        Ok(Err(_)) => Err(DeriveWsError::RequestCancelled {
-            method: method.to_owned(),
-        }),
-        Err(_) => Err(DeriveWsError::Timeout {
-            method: method.to_owned(),
-        }),
-    }
+    let mut response = PendingResponse::enqueue(cmd_tx, method, params, connection_epoch, None)?;
+    response.wait(method, timeout).await
 }
 
 // Decodes the result, treating a null/absent `result` as `R::default()` (for
@@ -2197,7 +2166,7 @@ async fn send_request_for_instrument<P, R>(
     params: &P,
     timeout: Duration,
     instrument_name: Ustr,
-) -> Result<R>
+) -> RequestResult<R>
 where
     P: Serialize + ?Sized,
     R: Default + DeserializeOwned,
@@ -2211,7 +2180,7 @@ where
         instrument_name,
     )
     .await?;
-    decode_default_result(&value)
+    decode_default_result(&value).map_err(Into::into)
 }
 
 // Keep strict result decoding while reserving both matching buckets
@@ -2222,7 +2191,7 @@ async fn send_request_typed_for_instrument<P, R>(
     params: &P,
     timeout: Duration,
     instrument_name: Ustr,
-) -> Result<R>
+) -> RequestResult<R>
 where
     P: Serialize + ?Sized,
     R: DeserializeOwned,
@@ -2299,7 +2268,7 @@ async fn send_request_typed_after_rate_limit<P, R>(
     method: &'static str,
     params: &P,
     timeout: Duration,
-) -> Result<R>
+) -> RequestResult<R>
 where
     P: Serialize + ?Sized,
     R: DeserializeOwned,
@@ -2543,18 +2512,12 @@ async fn subscribe_via_handler(
     )
     .await?;
 
-    subscription_outcome(
-        &params.channels,
-        &result,
-        SUBSCRIPTION_REPLAY_ACCEPTED_STATUSES,
-        subscriptions,
-    )
+    subscription_outcome(&params.channels, &result, subscriptions)
 }
 
 fn subscription_outcome(
     requested: &[DeriveWsChannel],
     result: &WsSubscribeResult,
-    accepted_statuses: &[&str],
     subscriptions: &SubscriptionState,
 ) -> Result<()> {
     let mut failures = Vec::new();
@@ -2563,12 +2526,12 @@ fn subscription_outcome(
         let topic = channel.to_string();
         match result.status.get(channel) {
             Some(status)
-                if accepted_statuses.contains(&status.as_str())
+                if SUBSCRIPTION_ACCEPTED_STATUSES.contains(&status.as_str())
                     && result.channels.contains(channel) =>
             {
                 subscriptions.confirm_subscribe(&topic);
             }
-            Some(status) if accepted_statuses.contains(&status.as_str()) => {
+            Some(status) if SUBSCRIPTION_ACCEPTED_STATUSES.contains(&status.as_str()) => {
                 subscriptions.mark_failure(&topic);
                 failures.push(format!("{topic}: not subscribed"));
             }
@@ -2665,6 +2628,7 @@ mod tests {
             retry::{is_fatal_ws_error, is_write_outcome_ambiguous_ws},
         },
         http::{DeriveHttpClient, client::DeriveCredentials},
+        websocket::handler::RequestRegistration,
     };
 
     #[rstest]
@@ -2870,6 +2834,7 @@ mod tests {
             ),
             connection_epoch: None,
             cancellation: None,
+            registration: RequestRegistration::default(),
             response_tx,
         };
 
@@ -2977,6 +2942,7 @@ mod tests {
                     connection_epoch,
                     cancellation,
                     response_tx,
+                    ..
                 } = cmd_rx.recv().await.unwrap()
                 else {
                     panic!("expected book subscribe request");
@@ -3063,6 +3029,7 @@ mod tests {
                         connection_epoch,
                         cancellation,
                         response_tx,
+                        ..
                     } = cmd_rx.recv().await.unwrap()
                     else {
                         panic!("expected book replacement request");

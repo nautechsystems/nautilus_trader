@@ -56,6 +56,7 @@ from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import StrategyId
 from nautilus_trader.model import TraderId
+from nautilus_trader.trading import CompositeMarketMaker
 from nautilus_trader.trading import CompositeMarketMakerConfig
 
 
@@ -127,20 +128,21 @@ def main() -> None:
         )
         .build()
     )
-    node.add_builtin_strategy(
-        "CompositeMarketMaker",
-        CompositeMarketMakerConfig(
-            instrument_id=INSTRUMENT_ID,
-            signal_instrument_id=SIGNAL_INSTRUMENT_ID,
-            max_position=Quantity.from_str(MAX_POSITION),
-            strategy_id=STRATEGY_ID,
-            order_id_tag="001",
-            trade_size=Quantity.from_str(TRADE_SIZE),
-            half_spread_bps=HALF_SPREAD_BPS,
-            inventory_skew_factor=INVENTORY_SKEW_FACTOR,
-            signal_skew_factor=SIGNAL_SKEW_FACTOR,
-            requote_threshold_bps=REQUOTE_THRESHOLD_BPS,
-            on_cancel_resubmit=ON_CANCEL_RESUBMIT,
+    node.add_strategy(
+        CompositeMarketMaker(
+            CompositeMarketMakerConfig(
+                instrument_id=INSTRUMENT_ID,
+                signal_instrument_id=SIGNAL_INSTRUMENT_ID,
+                max_position=Quantity.from_str(MAX_POSITION),
+                strategy_id=STRATEGY_ID,
+                order_id_tag="001",
+                trade_size=Quantity.from_str(TRADE_SIZE),
+                half_spread_bps=HALF_SPREAD_BPS,
+                inventory_skew_factor=INVENTORY_SKEW_FACTOR,
+                signal_skew_factor=SIGNAL_SKEW_FACTOR,
+                requote_threshold_bps=REQUOTE_THRESHOLD_BPS,
+                on_cancel_resubmit=ON_CANCEL_RESUBMIT,
+            ),
         ),
     )
 

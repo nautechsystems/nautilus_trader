@@ -24,7 +24,7 @@ use std::{
     borrow::Borrow,
     collections::HashMap,
     env,
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroUsize},
     sync::{Arc, LazyLock},
     time::Duration,
 };
@@ -37,7 +37,7 @@ use nautilus_common::{
 };
 use nautilus_core::{
     AtomicMap, Params, UUID4, UnixNanos,
-    datetime::datetime_to_unix_nanos,
+    datetime::NANOSECONDS_IN_MILLISECOND,
     serialization::deserialize_decimal_from_str,
     string::secret::SecretString,
     time::{AtomicTime, get_atomic_clock_realtime},
@@ -87,11 +87,13 @@ use crate::{
         parse::{
             bar_type_to_interval, cache_alias_for_symbol, derive_trigger_limit_price,
             determine_order_list_grouping, extract_inner_error, format_outcome_nautilus_symbol,
-            normalize_or_validate_wire_price, order_to_hyperliquid_request_with_optional_decimals,
+            history_bounds_to_nanos, normalize_or_validate_wire_price,
+            order_to_hyperliquid_request_with_optional_decimals,
             outcome_token_from_nautilus_symbol, parse_combined_account_balances_and_margins,
             parse_outcome_nautilus_symbol, parse_outcome_symbol, parse_spot_account_balances,
             parse_trigger_order_type, parse_trigger_order_type_label,
-            time_in_force_to_hyperliquid_tif, validate_market_order_time_in_force,
+            time_in_force_to_hyperliquid_tif, validate_derived_price, validate_order_display_qty,
+            validate_order_instructions, validate_order_type_instructions,
         },
     },
     data::{candle_to_bar, funding_entry_to_update},
@@ -2796,7 +2798,7 @@ impl HyperliquidHttpClient {
         time_in_force: TimeInForce,
         client_order_id: Option<ClientOrderId>,
     ) -> Result<()> {
-        validate_market_order_time_in_force(order_type, time_in_force)
+        validate_order_type_instructions(order_type, time_in_force, post_only)
             .map_err(|e| Error::bad_request(e.to_string()))?;
         let symbol = instrument_id.symbol.inner();
         let asset_id = self.get_asset_index_for_symbol(symbol).ok_or_else(|| {
@@ -3087,17 +3089,8 @@ impl HyperliquidHttpClient {
         instrument_id: Option<InstrumentId>,
     ) -> Result<Vec<OrderStatusReport>> {
         let dexes = self.reconciliation_dexes(instrument_id);
-        let sweep = self
-            .request_order_status_reports_for_dexes(user, instrument_id, &dexes)
-            .await?;
-
-        if !sweep.complete {
-            return Err(Error::bad_request(
-                "Open-order snapshot incomplete: at least one venue row could not be decoded, resolved to an instrument, or converted into a report",
-            ));
-        }
-
-        Ok(sweep.reports)
+        self.request_order_status_reports_for_dexes(user, instrument_id, &dexes, false)
+            .await
     }
 
     pub(crate) async fn request_order_status_reports_for_dexes(
@@ -3105,7 +3098,8 @@ impl HyperliquidHttpClient {
         user: &str,
         instrument_id: Option<InstrumentId>,
         dexes: &[Option<Ustr>],
-    ) -> Result<ReportSweep<OrderStatusReport>> {
+        mass_status: bool,
+    ) -> Result<Vec<OrderStatusReport>> {
         if instrument_id.is_some_and(|id| !self.allows_instrument(id)) {
             return Err(Error::bad_request(
                 "Instrument outside execution product scope",
@@ -3116,10 +3110,7 @@ impl HyperliquidHttpClient {
             .account_id
             .ok_or_else(|| Error::bad_request("Account ID not set"))?;
 
-        let mut sweep = ReportSweep {
-            reports: Vec::new(),
-            complete: true,
-        };
+        let mut reports = Vec::new();
 
         let ts_init = self.clock.get_time_ns();
 
@@ -3130,22 +3121,27 @@ impl HyperliquidHttpClient {
             let orders: Vec<serde_json::Value> = serde_json::from_value(response)
                 .map_err(|e| Error::bad_request(format!("Failed to parse orders: {e}")))?;
 
+            // The default dex also returns Spot and Outcome orders. Periodic requests
+            // validate the entire response from each queried dex.
+            let filter_products =
+                mass_status && dex.is_none() && self.product_type_mask != Self::ALL_PRODUCT_TYPES;
             self.add_open_order_status_reports(
                 orders,
                 instrument_id,
                 account_id,
                 ts_init,
-                &mut sweep,
-            );
+                filter_products,
+                &mut reports,
+            )?;
         }
 
-        Ok(sweep)
+        Ok(reports)
     }
 
     pub(crate) fn add_snapshot_open_order_status_reports(
         &self,
         orders: Vec<serde_json::Value>,
-        sweep: &mut ReportSweep<OrderStatusReport>,
+        reports: &mut Vec<OrderStatusReport>,
     ) -> Result<()> {
         let account_id = self
             .account_id
@@ -3155,16 +3151,9 @@ impl HyperliquidHttpClient {
             None,
             account_id,
             self.clock.get_time_ns(),
-            sweep,
-        );
-
-        if !sweep.complete {
-            return Err(Error::bad_request(
-                "Hyperliquid reconciliation open-order snapshot contains an unusable active row",
-            ));
-        }
-
-        Ok(())
+            false,
+            reports,
+        )
     }
 
     fn add_open_order_status_reports(
@@ -3173,58 +3162,70 @@ impl HyperliquidHttpClient {
         instrument_id: Option<InstrumentId>,
         account_id: AccountId,
         ts_init: UnixNanos,
-        sweep: &mut ReportSweep<OrderStatusReport>,
-    ) {
+        filter_products: bool,
+        reports: &mut Vec<OrderStatusReport>,
+    ) -> Result<()> {
         for order_value in orders {
-            let order: WsBasicOrderData = match serde_json::from_value(order_value) {
-                Ok(order) => order,
-                Err(e) => {
-                    log::warn!("Failed to parse order: {e}");
-                    sweep.complete = false;
+            if filter_products {
+                let coin = order_value
+                    .get("coin")
+                    .and_then(Value::as_str)
+                    .filter(|coin| is_identifiable_coin(coin))
+                    .ok_or_else(|| {
+                        Error::bad_request("Open-order snapshot incomplete: unidentified coin")
+                    })?;
+
+                if !self.allows_product(self.product_type_for_venue_coin(&Ustr::from(coin))) {
                     continue;
                 }
-            };
+            }
+
+            let order: WsBasicOrderData = serde_json::from_value(order_value)
+                .map_err(|e| Error::bad_request(format!("Open-order snapshot incomplete: {e}")))?;
 
             let product_type = self.product_type_for_venue_coin(&order.coin);
             if !self.allows_product(product_type) {
                 continue;
             }
 
-            let instrument = match self.get_or_create_instrument(&order.coin, Some(product_type)) {
-                Some(instrument) => instrument,
-                // get_or_create_instrument warns with the coin
-                None => {
-                    sweep.complete = false;
-                    continue;
-                }
-            };
+            let instrument = self
+                .get_or_create_instrument(&order.coin, Some(product_type))
+                .ok_or_else(|| {
+                    Error::bad_request(format!(
+                        "Open-order snapshot incomplete: unresolved instrument {} for order {}",
+                        order.coin, order.oid
+                    ))
+                })?;
 
             if instrument_id.is_some_and(|filter_id| instrument.id() != filter_id) {
                 continue;
             }
 
-            match parse_order_status_report_from_basic(
+            let report = parse_order_status_report_from_basic(
                 &order,
                 &HyperliquidOrderStatusEnum::Open,
                 &instrument,
                 account_id,
                 ts_init,
-            ) {
-                Ok(report)
-                    if self.allows_perp_dex_for_symbol(report.instrument_id.symbol.as_str()) =>
-                {
-                    sweep.reports.push(report);
-                }
-                Ok(_) => log::warn!(
+            )
+            .map_err(|e| {
+                Error::bad_request(format!(
+                    "Open-order snapshot incomplete: failed to parse order {}: {e}",
+                    order.oid
+                ))
+            })?;
+
+            if self.allows_perp_dex_for_symbol(report.instrument_id.symbol.as_str()) {
+                reports.push(report);
+            } else {
+                log::warn!(
                     "Ignoring open order for {} outside perp_dexes scope",
                     order.coin
-                ),
-                Err(e) => {
-                    log::error!("Failed to parse order status report: {e}");
-                    sweep.complete = false;
-                }
+                );
             }
         }
+
+        Ok(())
     }
 
     /// Request historical order status reports for a user.
@@ -3260,6 +3261,76 @@ impl HyperliquidHttpClient {
         entries: Vec<HyperliquidOrderStatusEntry>,
         instrument_id: Option<InstrumentId>,
     ) -> Result<ReportSweep<OrderStatusReport>> {
+        self.parse_order_history(entries, instrument_id, |_| false)
+    }
+
+    pub(crate) fn mass_status_order_reports_from_response(
+        &self,
+        mut entries: Vec<HyperliquidOrderStatusEntry>,
+        has_fills: bool,
+    ) -> Result<ReportSweep<OrderStatusReport>> {
+        // A working row can supply trigger details for a terminal row in the same millisecond
+        let rank = |entry: &HyperliquidOrderStatusEntry| {
+            (
+                entry.status_timestamp,
+                historical_status_priority(entry.status.into()),
+            )
+        };
+
+        let mut active = AHashMap::new();
+
+        for entry in &entries {
+            if !OrderStatus::from(entry.status).is_closed() {
+                let latest = active
+                    .entry((entry.order.coin, entry.order.oid))
+                    .or_insert((0, 0));
+                *latest = rank(entry).max(*latest);
+            }
+        }
+
+        for entry in &entries {
+            if active.is_empty() {
+                break;
+            }
+
+            if !OrderStatus::from(entry.status).is_closed() {
+                continue;
+            }
+
+            let key = (entry.order.coin, entry.order.oid);
+            if active
+                .get(&key)
+                .is_some_and(|&(ts, _)| ts <= entry.status_timestamp)
+            {
+                active.remove(&key);
+            }
+        }
+
+        // Product filtering cannot exclude an active order without a recognizable coin
+        if let Some((_, oid)) = active.keys().find(|(coin, _)| !is_identifiable_coin(coin)) {
+            return Err(Error::bad_request(format!(
+                "unusable active order {oid}: unidentified coin"
+            )));
+        }
+
+        let is_active = |entry: &HyperliquidOrderStatusEntry| {
+            !OrderStatus::from(entry.status).is_closed()
+                && active.get(&(entry.order.coin, entry.order.oid)) == Some(&rank(entry))
+        };
+
+        if !has_fills {
+            entries.retain(is_active);
+        }
+
+        self.parse_order_history(entries, None, is_active)
+    }
+
+    fn parse_order_history(
+        &self,
+        entries: Vec<HyperliquidOrderStatusEntry>,
+        instrument_id: Option<InstrumentId>,
+        is_active: impl Fn(&HyperliquidOrderStatusEntry) -> bool,
+    ) -> Result<ReportSweep<OrderStatusReport>> {
         if instrument_id.is_some_and(|id| !self.allows_instrument(id)) {
             return Err(Error::bad_request(
                 "Instrument outside execution product scope",
@@ -3279,10 +3350,26 @@ impl HyperliquidHttpClient {
                 continue;
             }
 
+            let required = is_active(&entry);
+            if required {
+                crate::common::parse::millis_to_nanos(
+                    entry.order.timestamp.max(entry.status_timestamp),
+                )
+                .map_err(|e| {
+                    Error::bad_request(format!("unusable active order {}: {e}", entry.order.oid))
+                })?;
+            }
+
             let instrument =
                 match self.get_or_create_instrument(&entry.order.coin, Some(product_type)) {
                     // get_or_create_instrument warns with the coin
                     Some(instrument) => instrument,
+                    None if required => {
+                        return Err(Error::bad_request(format!(
+                            "unusable active order {}: unresolved instrument {}",
+                            entry.order.oid, entry.order.coin
+                        )));
+                    }
                     None => {
                         complete = false;
                         continue;
@@ -3334,6 +3421,12 @@ impl HyperliquidHttpClient {
                     report.order_type = historical_order_type;
                     report.ts_last = UnixNanos::from(entry.status_timestamp * 1_000_000);
                     reports.push(report);
+                }
+                Err(e) if required => {
+                    return Err(Error::bad_request(format!(
+                        "unusable active order {}: {e}",
+                        order.oid
+                    )));
                 }
                 Err(e) => {
                     log::error!("Failed to parse historical order status report: {e}");
@@ -3676,23 +3769,48 @@ impl HyperliquidHttpClient {
         fills: impl IntoIterator<Item = impl Borrow<HyperliquidFill>>,
         instrument_id: Option<InstrumentId>,
     ) -> Result<ReportSweep<FillReport>> {
-        self.parse_fill_history(fills, instrument_id, |_| false)
+        self.parse_fill_history(fills, instrument_id, |_, _| false)
     }
 
     pub(crate) fn mass_status_fill_reports_from_response(
         &self,
-        fills: HyperliquidFills,
+        fills: &[HyperliquidFill],
         orders: &[HyperliquidOrderStatusEntry],
         lookback_start: Option<UnixNanos>,
+        has_order: impl Fn(&HyperliquidFill, InstrumentId) -> bool,
     ) -> Result<ReportSweep<FillReport>> {
-        self.parse_fill_history(fills, None, |fill| {
-            fill.dir != HyperliquidFillDirection::Settlement
-                && lookback_start.is_none_or(|start| {
-                    crate::common::parse::millis_to_nanos(fill.time).is_ok_and(|ts| ts >= start)
+        let retained = |fill: &HyperliquidFill| {
+            lookback_start.is_none_or(|start| {
+                crate::common::parse::millis_to_nanos(fill.time).is_ok_and(|ts| ts >= start)
+            })
+        };
+
+        self.parse_fill_history(fills, None, |fill, instrument_id| {
+            if !retained(fill) {
+                return false;
+            }
+
+            let same_order =
+                |oid, coin, side| fill.oid == oid && fill.coin == coin && fill.side == side;
+
+            if fill.dir == HyperliquidFillDirection::Settlement
+                || orders.iter().any(|entry| {
+                    let order = &entry.order;
+                    same_order(order.oid, order.coin, order.side)
                 })
-                && orders
-                    .iter()
-                    .any(|entry| is_reduce_only_cancel_fill(entry, fill))
+                || has_order(fill, instrument_id)
+            {
+                return true;
+            }
+
+            // The manager can resolve a submitted order from a CLOID on another fill in the group
+            fills.iter().any(|other| {
+                same_order(other.oid, other.coin, other.side)
+                    && other.cloid.is_some()
+                    && other.dir != HyperliquidFillDirection::Settlement
+                    && retained(other)
+                    && has_order(other, instrument_id)
+            })
         })
     }
 
@@ -3700,7 +3818,7 @@ impl HyperliquidHttpClient {
         &self,
         fills: impl IntoIterator<Item = impl Borrow<HyperliquidFill>>,
         instrument_id: Option<InstrumentId>,
-        requires_commission: impl Fn(&HyperliquidFill) -> bool,
+        requires_commission: impl Fn(&HyperliquidFill, InstrumentId) -> bool,
     ) -> Result<ReportSweep<FillReport>> {
         if instrument_id.is_some_and(|id| !self.allows_instrument(id)) {
             return Err(Error::bad_request(
@@ -3744,7 +3862,7 @@ impl HyperliquidHttpClient {
             match parse_fill_report(fill, &instrument, account_id, ts_init) {
                 Ok(report) => reports.push(report),
                 Err(e) => {
-                    if requires_commission(fill)
+                    if requires_commission(fill, instrument.id())
                         && let Err(fee_error) =
                             parse_fill_commission(fill.fee, fill.fee_token.as_str(), &instrument)
                     {
@@ -4163,10 +4281,10 @@ impl HyperliquidHttpClient {
         Ok(ReportSweep { reports, complete })
     }
 
-    /// Request historical bars for an instrument.
+    /// Returns completed historical bars for an instrument.
     ///
-    /// Fetches candle data from the Hyperliquid API and converts it to Nautilus bars.
-    /// Incomplete bars (where `end_timestamp` >= current time) are filtered out.
+    /// The inclusive bounds apply to the exact close (`ts_init`), one millisecond
+    /// after Hyperliquid's inclusive candle end. The bar's `ts_event` labels the open.
     ///
     /// # Errors
     ///
@@ -4174,6 +4292,7 @@ impl HyperliquidHttpClient {
     /// - The instrument is not found in cache.
     /// - The aggregation source differs from `EXTERNAL` or the price type differs from `LAST`.
     /// - The bar interval is unsupported by Hyperliquid.
+    /// - A supplied bound cannot be expressed in unsigned 64-bit UNIX nanoseconds.
     /// - The API request fails.
     /// - Parsing fails.
     ///
@@ -4189,75 +4308,77 @@ impl HyperliquidHttpClient {
     ) -> Result<Vec<Bar>> {
         let interval =
             bar_type_to_interval(&bar_type).map_err(|e| Error::bad_request(e.to_string()))?;
+        let (start, end) = history_bounds_to_nanos(start, end)
+            .map_err(|e| Error::bad_request(format!("{e:#}")))?;
         let instrument = self.resolve_history_instrument(bar_type.instrument_id())?;
+        let limit = limit.filter(|&limit| limit > 0).map(|limit| limit as usize);
 
-        // Use raw_symbol which has the correct Hyperliquid API format:
-        // - Perps: base currency (e.g., "BTC")
-        // - Spot PURR: slash format (e.g., "PURR/USDC")
-        // - Spot others: @{index} format (e.g., "@107")
+        self.collect_bars(&instrument, bar_type, interval, start, end, limit)
+            .await
+    }
+
+    pub(crate) async fn collect_bars(
+        &self,
+        instrument: &InstrumentAny,
+        bar_type: BarType,
+        interval: HyperliquidBarInterval,
+        start: Option<UnixNanos>,
+        end: Option<UnixNanos>,
+        limit: Option<usize>,
+    ) -> Result<Vec<Bar>> {
         let coin = instrument.raw_symbol().inner();
-
         let price_precision = instrument.price_precision();
         let size_precision = instrument.size_precision();
 
-        // Hyperliquid uses millisecond timestamps
-        let now = jiff::Timestamp::now();
-        let end_time = end.unwrap_or(now).as_millisecond() as u64;
+        let now = UnixNanos::from(jiff::Timestamp::now());
+        let end_time = end.unwrap_or(now).as_millis();
         let start_time = start.map_or_else(
             || interval.default_start_time_ms(end_time),
-            |start| start.as_millisecond() as u64,
+            // The venue excludes a candle when startTime follows its final millisecond.
+            |start| {
+                start
+                    .as_u64()
+                    .div_ceil(NANOSECONDS_IN_MILLISECOND)
+                    .saturating_sub(1)
+            },
         );
 
         let candles = self
             .info_candle_snapshot(coin.as_str(), interval, start_time, end_time)
             .await?;
 
-        // Filter out incomplete bars where end_timestamp >= current time
-        let now_ms = now.as_millisecond() as u64;
-
-        let mut bars: Vec<Bar> = candles
+        let now_ms = now.as_millis();
+        let bars: Vec<Bar> = candles
             .iter()
             .filter(|candle| candle.end_timestamp < now_ms)
-            .enumerate()
-            .filter_map(|(i, candle)| {
+            .filter_map(|candle| {
                 candle_to_bar(candle, bar_type, price_precision, size_precision)
-                    .map_err(|e| {
-                        log::error!("Failed to convert candle {i} to bar: {candle:?} error: {e}");
-                        e
-                    })
+                    .inspect_err(|e| log::warn!("Failed to convert candle to bar: {e}"))
                     .ok()
             })
+            .filter(|bar| start.is_none_or(|start| start <= bar.ts_init))
+            .filter(|bar| end.is_none_or(|end| bar.ts_init <= end))
+            .take(limit.unwrap_or(usize::MAX))
             .collect();
 
-        // 0 means no limit
-        if let Some(limit) = limit
-            && limit > 0
-            && bars.len() > limit as usize
-        {
-            bars.truncate(limit as usize);
-        }
-
-        log::debug!(
-            "Received {} bars for {} (filtered {} incomplete)",
-            bars.len(),
-            bar_type,
-            candles.len() - bars.len()
-        );
+        log::debug!("Fetched {} bars for {bar_type}", bars.len());
         Ok(bars)
     }
 
     /// Requests the recent public trade snapshot for an instrument.
     ///
-    /// Filters the bounded `recentTrades` snapshot to the requested window and
-    /// returns the trades in ascending event time. A positive `limit` keeps the
+    /// Filters the bounded `recentTrades` snapshot to the inclusive request window
+    /// and returns the trades in ascending event time. A positive `limit` keeps the
     /// newest matching trades. A zero or omitted `limit` keeps all matching trades.
     ///
     /// Returns no trades if `recentTrades` responds with HTTP 422.
     ///
     /// # Errors
     ///
-    /// Returns an error if the instrument cannot be resolved or `recentTrades`
-    /// fails with an error other than HTTP 422.
+    /// Returns an error if:
+    /// - The instrument cannot be resolved.
+    /// - A supplied bound cannot be expressed in unsigned 64-bit UNIX nanoseconds.
+    /// - `recentTrades` fails with an error other than HTTP 422.
     pub async fn request_public_trades(
         &self,
         instrument_id: InstrumentId,
@@ -4265,6 +4386,8 @@ impl HyperliquidHttpClient {
         end: Option<jiff::Timestamp>,
         limit: Option<usize>,
     ) -> Result<Vec<HyperliquidPublicTrade>> {
+        let (start, end) = history_bounds_to_nanos(start, end)
+            .map_err(|e| Error::bad_request(format!("{e:#}")))?;
         let instrument = self.resolve_history_instrument(instrument_id)?;
 
         match self
@@ -4284,8 +4407,8 @@ impl HyperliquidHttpClient {
     pub(crate) async fn collect_public_trades(
         &self,
         instrument: &InstrumentAny,
-        start: Option<jiff::Timestamp>,
-        end: Option<jiff::Timestamp>,
+        start: Option<UnixNanos>,
+        end: Option<UnixNanos>,
         limit: Option<usize>,
     ) -> Result<Vec<HyperliquidPublicTrade>> {
         let instrument_id = instrument.id();
@@ -4307,8 +4430,8 @@ impl HyperliquidHttpClient {
 
         Ok(filter_recent_public_trades(
             trades,
-            datetime_to_unix_nanos(start),
-            datetime_to_unix_nanos(end),
+            start,
+            end,
             limit.filter(|limit| *limit > 0),
             instrument_id,
         ))
@@ -4345,13 +4468,18 @@ impl HyperliquidHttpClient {
     /// Requests funding rate history for a perpetual, paging past the venue's
     /// per-response cap.
     ///
-    /// With `start`, returns up to `limit` rows from `start` onward. Without it,
-    /// returns the most recent `limit` rows (default seven days).
+    /// Applies inclusive time bounds before the limit. With `start`, a positive
+    /// `limit` keeps the earliest matches, and a zero or omitted `limit` keeps all
+    /// matches. With no `start`, the request keeps the latest matches and uses a
+    /// limit of 168 when `limit` is zero or omitted.
     ///
     /// # Errors
     ///
-    /// Returns an error if the instrument is not a perpetual, `start` is not
-    /// before `end`, or a request fails.
+    /// Returns an error if:
+    /// - The instrument is not a perpetual.
+    /// - A supplied bound cannot be expressed in unsigned 64-bit UNIX nanoseconds.
+    /// - Both bounds are supplied and `start` is at or after `end`.
+    /// - The venue request fails.
     pub async fn request_funding_rates(
         &self,
         instrument: &InstrumentAny,
@@ -4359,6 +4487,24 @@ impl HyperliquidHttpClient {
         end: Option<jiff::Timestamp>,
         limit: Option<usize>,
     ) -> Result<Vec<FundingRateUpdate>> {
+        let (start, end) = history_bounds_to_nanos(start, end)
+            .map_err(|e| Error::bad_request(format!("{e:#}")))?;
+        let limit = limit.and_then(NonZeroUsize::new);
+        let mut funding_rates = Vec::new();
+        self.collect_funding_rates(instrument, start, end, limit, &mut funding_rates)
+            .await?;
+        retain_latest_funding_rates(&mut funding_rates, start, limit);
+        Ok(funding_rates)
+    }
+
+    pub(crate) async fn collect_funding_rates(
+        &self,
+        instrument: &InstrumentAny,
+        start: Option<UnixNanos>,
+        end: Option<UnixNanos>,
+        limit: Option<NonZeroUsize>,
+        funding_rates: &mut Vec<FundingRateUpdate>,
+    ) -> Result<()> {
         let instrument_id = instrument.id();
 
         if !matches!(instrument, InstrumentAny::CryptoPerpetual(_)) {
@@ -4372,38 +4518,38 @@ impl HyperliquidHttpClient {
         if let (Some(start), Some(end)) = (start, end)
             && start >= end
         {
+            let start = start.to_datetime_utc();
+            let end = end.to_datetime_utc();
             return Err(Error::bad_request(format!(
                 "invalid funding request range: start={start}, end={end}",
             )));
         }
 
-        let now = jiff::Timestamp::now();
+        let now = UnixNanos::from(jiff::Timestamp::now());
         let end = end.unwrap_or(now).min(now);
 
         if let Some(start) = start
             && start >= end
         {
-            return Ok(Vec::new());
+            return Ok(());
         }
 
-        let requested_limit = limit.filter(|n| *n > 0);
-        let target_limit = requested_limit.unwrap_or(DEFAULT_FUNDING_RATES_LIMIT);
-        let start_was_unspecified = start.is_none();
-        let end_ms = end.as_millisecond().max(0) as u64;
+        let forward_limit = limit
+            .filter(|_| start.is_some())
+            .map_or(usize::MAX, NonZeroUsize::get);
+        let end_ms = end.as_millis();
 
         let start_ms = start.map_or_else(
             || {
-                let lookback_rows = target_limit.saturating_add(1) as u64;
+                let lookback_rows = recent_funding_rates_limit(limit).saturating_add(1) as u64;
                 // Hyperliquid funding interval is 1h
                 end_ms.saturating_sub((60 * 60 * 1_000_u64).saturating_mul(lookback_rows))
             },
-            |dt| dt.as_millisecond().max(0) as u64,
+            |start| start.as_u64().div_ceil(NANOSECONDS_IN_MILLISECOND),
         );
 
-        let mut funding_rates = Vec::new();
         let mut cursor_ms = start_ms;
-
-        'pages: while cursor_ms <= end_ms {
+        while cursor_ms <= end_ms {
             let entries = self
                 .info_funding_history(coin.as_str(), cursor_ms, Some(end_ms))
                 .await?;
@@ -4417,24 +4563,13 @@ impl HyperliquidHttpClient {
                 .map(|entry| funding_entry_to_update(entry, instrument_id))
                 .collect();
             page.sort_by_key(|rate| rate.ts_event);
+            page.dedup_by_key(|rate| rate.ts_event);
+            let remaining = forward_limit - funding_rates.len();
+            funding_rates.extend(page.into_iter().take(remaining));
 
-            for update in page {
-                if funding_rates
-                    .last()
-                    .is_some_and(|last: &FundingRateUpdate| last.ts_event == update.ts_event)
-                {
-                    continue;
-                }
-                funding_rates.push(update);
-
-                if !start_was_unspecified
-                    && requested_limit.is_some_and(|limit| funding_rates.len() >= limit)
-                {
-                    break 'pages;
-                }
-            }
-
-            if entries.len() < HYPERLIQUID_FUNDING_HISTORY_MAX_LIMIT {
+            if funding_rates.len() == forward_limit
+                || entries.len() < HYPERLIQUID_FUNDING_HISTORY_MAX_LIMIT
+            {
                 break;
             }
 
@@ -4446,11 +4581,7 @@ impl HyperliquidHttpClient {
             cursor_ms = next_cursor_ms;
         }
 
-        if start_was_unspecified && funding_rates.len() > target_limit {
-            funding_rates = funding_rates.split_off(funding_rates.len() - target_limit);
-        }
-
-        Ok(funding_rates)
+        Ok(())
     }
 
     /// Submits an order to the exchange.
@@ -4473,7 +4604,7 @@ impl HyperliquidHttpClient {
         post_only: bool,
         reduce_only: bool,
     ) -> Result<OrderStatusReport> {
-        validate_market_order_time_in_force(order_type, time_in_force)
+        validate_order_type_instructions(order_type, time_in_force, post_only)
             .map_err(|e| Error::bad_request(e.to_string()))?;
         let symbol = instrument_id.symbol.inner();
         let asset = self.get_asset_index_for_symbol(symbol).ok_or_else(|| {
@@ -4499,14 +4630,20 @@ impl HyperliquidHttpClient {
                 OrderType::StopMarket | OrderType::MarketIfTouched
             ) =>
             {
-                trigger_price.map_or(Decimal::ZERO, |tp| {
-                    derive_trigger_limit_price(
-                        tp.as_decimal(),
-                        is_buy,
-                        price_precision.unwrap_or(2),
-                        self.market_order_slippage_bps,
-                    )
-                })
+                match trigger_price {
+                    Some(tp) => {
+                        let price = derive_trigger_limit_price(
+                            tp.as_decimal(),
+                            is_buy,
+                            price_precision.unwrap_or(2),
+                            self.market_order_slippage_bps,
+                        );
+                        validate_derived_price(order_type, price)
+                            .map_err(|e| Error::bad_request(e.to_string()))?;
+                        price
+                    }
+                    None => Decimal::ZERO,
+                }
             }
             None => return Err(Error::bad_request("Limit orders require a price")),
         };
@@ -4520,23 +4657,9 @@ impl HyperliquidHttpClient {
                 },
             },
             OrderType::Limit => {
-                let tif = if post_only {
-                    HyperliquidExchangeTif::Alo
-                } else {
-                    match time_in_force {
-                        TimeInForce::Gtc => HyperliquidExchangeTif::Gtc,
-                        TimeInForce::Ioc => HyperliquidExchangeTif::Ioc,
-                        TimeInForce::Fok
-                        | TimeInForce::Day
-                        | TimeInForce::Gtd
-                        | TimeInForce::AtTheOpen
-                        | TimeInForce::AtTheClose => {
-                            return Err(Error::bad_request(format!(
-                                "Time in force {time_in_force:?} not supported"
-                            )));
-                        }
-                    }
-                };
+                let tif = time_in_force_to_hyperliquid_tif(time_in_force, post_only)
+                    .map_err(|e| Error::bad_request(format!("{e}")))?;
+
                 HyperliquidExchangeOrderKind::Limit {
                     limit: HyperliquidExchangeLimitParams { tif },
                 }
@@ -4636,15 +4759,13 @@ impl HyperliquidHttpClient {
         Self::with_submitted_prices(report, &orders[0], price_precision)
     }
 
-    /// Submit an order using an `OrderAny` object.
-    ///
-    /// This is a convenience method that wraps `submit_order`.
+    /// Submit an `OrderAny` through [`submit_order`](Self::submit_order).
     ///
     /// # Errors
     ///
-    /// Returns an error if the quantity is quote-denominated: this raw path has no cached market
-    /// data for a quote-to-base conversion, so the order must be submitted through the execution
-    /// client instead.
+    /// Returns an error if the order specifies a display quantity or a quote-denominated quantity.
+    /// These checks run before sending. Only the execution client has the market data for
+    /// quote-to-base conversion. Also returns errors from [`submit_order`](Self::submit_order).
     pub async fn submit_order_from_order_any(&self, order: &OrderAny) -> Result<OrderStatusReport> {
         if order.is_quote_quantity() {
             return Err(Error::bad_request(
@@ -4652,6 +4773,9 @@ impl HyperliquidHttpClient {
                  for quote-to-base conversion",
             ));
         }
+
+        validate_order_display_qty(order.display_qty())
+            .map_err(|e| Error::bad_request(e.to_string()))?;
 
         self.submit_order(
             order.instrument_id(),
@@ -4724,10 +4848,10 @@ impl HyperliquidHttpClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if credentials are missing, order validation fails, serialization fails,
-    /// or the API returns an error. Also returns an error for any quote-denominated quantity:
-    /// this raw path has no cached market data for a quote-to-base conversion, so such orders
-    /// must be submitted through the execution client instead.
+    /// Returns an error if any order cannot be validated or converted before sending, including
+    /// orders with a display quantity, a post-only trigger limit, or a quote-denominated quantity.
+    /// Only the execution client has the market data for quote-to-base conversion.
+    /// Missing credentials, serialization failures, and API failures also return errors.
     pub async fn submit_orders(&self, orders: &[&OrderAny]) -> Result<Vec<OrderStatusReport>> {
         // Convert orders using asset indices from the cached map
         let mut hyperliquid_orders = Vec::with_capacity(orders.len());
@@ -4742,8 +4866,7 @@ impl HyperliquidHttpClient {
                 )));
             }
 
-            validate_market_order_time_in_force(order.order_type(), order.time_in_force())
-                .map_err(|e| Error::bad_request(e.to_string()))?;
+            validate_order_instructions(order).map_err(|e| Error::bad_request(e.to_string()))?;
             let instrument_id = order.instrument_id();
             let symbol = instrument_id.symbol.inner();
             let asset = self.get_asset_index_for_symbol(symbol).ok_or_else(|| {
@@ -4761,6 +4884,13 @@ impl HyperliquidHttpClient {
                 None,
             )
             .map_err(|e| Error::bad_request(format!("Failed to convert order: {e}")))?;
+
+            // A market order has a zero placeholder on this path
+            if order.order_type() != OrderType::Market {
+                validate_derived_price(order.order_type(), request.price)
+                    .map_err(|e| Error::bad_request(e.to_string()))?;
+            }
+
             client_order_ids.push(order.client_order_id());
             hyperliquid_orders.push(request);
         }
@@ -5161,6 +5291,21 @@ impl<T> ScopedHistoryResponse<T> {
     }
 }
 
+pub(crate) fn retain_latest_funding_rates(
+    funding_rates: &mut Vec<FundingRateUpdate>,
+    start: Option<UnixNanos>,
+    limit: Option<NonZeroUsize>,
+) {
+    if start.is_none() {
+        let limit = recent_funding_rates_limit(limit);
+        funding_rates.drain(..funding_rates.len().saturating_sub(limit));
+    }
+}
+
+fn recent_funding_rates_limit(limit: Option<NonZeroUsize>) -> usize {
+    limit.map_or(DEFAULT_FUNDING_RATES_LIMIT, NonZeroUsize::get)
+}
+
 #[derive(Deserialize)]
 struct QueryOrderFillFee {
     coin: Ustr,
@@ -5170,24 +5315,6 @@ struct QueryOrderFillFee {
     fee: Decimal,
     #[serde(rename = "feeToken")]
     fee_token: Ustr,
-}
-
-fn is_reduce_only_cancel_fill(entry: &HyperliquidOrderStatusEntry, fill: &HyperliquidFill) -> bool {
-    let order = &entry.order;
-    let status = OrderStatus::from(entry.status);
-    order.oid == fill.oid
-        && order.coin == fill.coin
-        && order.side == fill.side
-        && (order.reduce_only == Some(true)
-            || entry.status == HyperliquidOrderStatusEnum::ReduceOnlyCanceled)
-        && (status == OrderStatus::Canceled || status == OrderStatus::Filled && !order.sz.is_zero())
-        && order
-            .cloid
-            .as_deref()
-            .zip(fill.cloid.as_deref())
-            .is_none_or(|(a, b)| {
-                Cloid::from_hex(a).is_ok_and(|cloid| Cloid::from_hex(b).ok() == Some(cloid))
-            })
 }
 
 fn parse_cancel_fill_report(
@@ -7393,6 +7520,7 @@ mod tests {
             report.order_list_id,
             report.linked_order_ids.clone(),
             report.parent_order_id,
+            None,
             None,
             None,
             None,

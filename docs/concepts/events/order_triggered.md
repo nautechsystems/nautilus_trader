@@ -7,6 +7,10 @@ simulated matching engine, or reconciliation can report the trigger for a `StopL
 
 Typical transition: `ACCEPTED` -> `TRIGGERED`. Handler: `on_order_triggered`.
 
+If the first trigger arrives during `PENDING_CANCEL`, the order records it and stays `PENDING_CANCEL`.
+If the cancel is then rejected and no other command is pending, the order becomes `TRIGGERED`, or
+`PARTIALLY_FILLED` if it has fills.
+
 ## Fields
 
 Beyond the [common Python order event fields](index.md#common-python-order-event-fields),

@@ -27,7 +27,8 @@ use arrow::record_batch::RecordBatch;
 use nautilus_core::{ClosedInterval, UnixNanos, string::conversions::to_snake_case};
 use nautilus_model::data::{
     Bar, CustomData, Data, HasTsInit, IndexPriceUpdate, MarkPriceUpdate, NautilusDataType,
-    OrderBookDelta, OrderBookDepth, QuoteTick, TradeTick, close::InstrumentClose,
+    NautilusRecordType, OrderBookDelta, OrderBookDepth, QuoteTick, TradeTick,
+    close::InstrumentClose,
 };
 use nautilus_serialization::arrow::{
     DecodeTypedFromRecordBatch, EncodeToRecordBatch, catalog_identifier_from_metadata,
@@ -395,10 +396,15 @@ impl ParquetDataCatalog {
             .map(|(path, _)| self.to_object_path_parsed(path))
             .collect::<anyhow::Result<Vec<_>>>()?;
 
+        let (type_name, _) = self.extract_data_cls_and_identifier_from_path(directory.as_ref())?;
+        let record_type =
+            type_name.and_then(|type_name| type_name.parse::<NautilusRecordType>().ok());
+
         self.execute_async(|| async {
             consolidate_parquet_files_from_object_store(
                 self.object_store.clone(),
                 object_paths,
+                record_type,
                 &path,
                 Some(self.compression),
                 Some(self.max_row_group_size),

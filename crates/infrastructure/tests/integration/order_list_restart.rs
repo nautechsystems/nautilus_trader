@@ -167,16 +167,10 @@ fn order_factory(trader_id: TraderId, strategy_id: StrategyId) -> OrderFactory {
 }
 
 fn market_order(factory: &mut OrderFactory, instrument_id: InstrumentId) -> OrderAny {
-    factory.market(
-        instrument_id,
-        OrderSide::Buy,
-        Quantity::from("1.000"),
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-    )
+    factory
+        .market()
+        .instrument_id(instrument_id)
+        .order_side(OrderSide::Buy)
+        .quantity(Quantity::from("1.000"))
+        .call()
 }

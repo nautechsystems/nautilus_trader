@@ -59,6 +59,7 @@ pub struct GenerateOrderStatusReport {
 
 impl GenerateOrderStatusReport {
     #[must_use]
+    #[expect(clippy::too_many_arguments)]
     pub fn new(
         command_id: UUID4,
         ts_init: UnixNanos,
@@ -67,6 +68,7 @@ impl GenerateOrderStatusReport {
         venue_order_id: Option<VenueOrderId>,
         params: Option<Params>,
         correlation_id: Option<UUID4>,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self {
             command_id,
@@ -76,7 +78,7 @@ impl GenerateOrderStatusReport {
             venue_order_id,
             params,
             correlation_id,
-            causation_id: None,
+            causation_id,
         }
     }
 }
@@ -141,6 +143,7 @@ impl GenerateOrderStatusReports {
         end: Option<UnixNanos>,
         params: Option<Params>,
         correlation_id: Option<UUID4>,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self {
             command_id,
@@ -152,7 +155,7 @@ impl GenerateOrderStatusReports {
             params,
             log_receipt_level: LogLevel::Info,
             correlation_id,
-            causation_id: None,
+            causation_id,
         }
     }
 }
@@ -217,6 +220,7 @@ impl GenerateFillReports {
         end: Option<UnixNanos>,
         params: Option<Params>,
         correlation_id: Option<UUID4>,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self {
             command_id,
@@ -228,7 +232,7 @@ impl GenerateFillReports {
             params,
             log_receipt_level: LogLevel::Info,
             correlation_id,
-            causation_id: None,
+            causation_id,
         }
     }
 }
@@ -281,6 +285,7 @@ pub struct GeneratePositionStatusReports {
 
 impl GeneratePositionStatusReports {
     #[must_use]
+    #[expect(clippy::too_many_arguments)]
     pub fn new(
         command_id: UUID4,
         ts_init: UnixNanos,
@@ -289,6 +294,7 @@ impl GeneratePositionStatusReports {
         end: Option<UnixNanos>,
         params: Option<Params>,
         correlation_id: Option<UUID4>,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self {
             command_id,
@@ -299,7 +305,7 @@ impl GeneratePositionStatusReports {
             params,
             log_receipt_level: LogLevel::Info,
             correlation_id,
-            causation_id: None,
+            causation_id,
         }
     }
 }
@@ -337,6 +343,7 @@ pub struct GenerateExecutionMassStatus {
 
 impl GenerateExecutionMassStatus {
     #[must_use]
+    #[expect(clippy::too_many_arguments)]
     pub fn new(
         trader_id: TraderId,
         client_id: ClientId,
@@ -345,6 +352,7 @@ impl GenerateExecutionMassStatus {
         ts_init: UnixNanos,
         params: Option<Params>,
         correlation_id: Option<UUID4>,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self {
             trader_id,
@@ -354,7 +362,7 @@ impl GenerateExecutionMassStatus {
             ts_init,
             params,
             correlation_id,
-            causation_id: None,
+            causation_id,
         }
     }
 }
@@ -407,6 +415,7 @@ mod tests {
             Some(VenueOrderId::from("V-1")),
             Some(params()),
             Some(correlation_id()),
+            None,
         );
 
         assert_eq!(command.command_id, command_id());
@@ -437,6 +446,7 @@ mod tests {
             Some(UnixNanos::from(11)),
             Some(params()),
             Some(correlation_id()),
+            None,
         );
 
         assert_eq!(command.command_id, command_id());
@@ -469,6 +479,7 @@ mod tests {
             Some(UnixNanos::from(19)),
             Some(params()),
             Some(correlation_id()),
+            None,
         );
 
         assert_eq!(command.command_id, command_id());
@@ -500,6 +511,7 @@ mod tests {
             Some(UnixNanos::from(31)),
             Some(params()),
             Some(correlation_id()),
+            None,
         );
 
         assert_eq!(command.command_id, command_id());
@@ -530,6 +542,7 @@ mod tests {
             UnixNanos::from(37),
             Some(params()),
             Some(correlation_id()),
+            None,
         );
 
         assert_eq!(command.trader_id, TraderId::from("TESTER-001"));
@@ -573,6 +586,7 @@ mod tests {
             command_id(),
             UnixNanos::from(43),
             false,
+            None,
             None,
             None,
             None,

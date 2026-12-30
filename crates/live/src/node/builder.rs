@@ -580,7 +580,8 @@ impl LiveNodeBuilder {
             );
         }
 
-        let handle = LiveNodeHandle::new();
+        let handle =
+            LiveNodeHandle::with_trading_state(self.config.risk_engine.initial_trading_state);
         let runner = AsyncRunner::new();
         runner.bind_senders_for_node(handle.clone());
 

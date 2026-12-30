@@ -525,6 +525,7 @@ async fn test_report_task_recovery_uses_current_cache_after_collection(#[case] a
         Some(VenueOrderId::from(DEFAULT_ACCEPTED_ORDER_ID)),
         None,
         None,
+        None,
     );
 
     let task = client.generate_order_status_report_task(&command).unwrap();
@@ -633,6 +634,7 @@ async fn test_report_task_reads_instrument_update_during_collection(
         Some(instrument_id),
         terminal.then_some(order.client_order_id()),
         Some(VenueOrderId::from(DEFAULT_ACCEPTED_ORDER_ID)),
+        None,
         None,
         None,
     );
@@ -966,6 +968,7 @@ async fn test_exec_client_poly1271_uses_signer_for_api_auth() {
         AccountId::from("POLYMARKET-001"),
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -1971,6 +1974,7 @@ async fn test_generate_order_status_reports_accepts_raised_buy_qty(
         None,
         None,
         false,
+        None,
     ));
     order = cache.borrow_mut().update_order(&raised).unwrap();
     let filled = TestOrderEventStubs::filled(
@@ -4596,6 +4600,7 @@ async fn test_startup_cancel_replace_recovers_exposure_and_successor(#[case] ret
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     state.single_order_request_gate.enable();
@@ -4981,6 +4986,7 @@ async fn test_generate_mass_status_leaves_cached_closed_order_to_its_fills(#[cas
                 None,
                 None,
                 false,
+                None,
             )))
             .unwrap();
         cache
@@ -5343,6 +5349,7 @@ fn cache_replaced_order(
             None,
             None,
             false,
+            None,
         )))
         .unwrap();
 
@@ -8983,6 +8990,7 @@ async fn test_limit_submit_normalizes_signed_quantity_for_reporting(#[case] side
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .unwrap();
 
@@ -10210,6 +10218,7 @@ async fn test_stalled_submit_query_deduplicates_acceptance_before_cache_delivery
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -11840,6 +11849,7 @@ async fn test_cancel_order_before_replacement_preserves_pending_cancel_through_m
         UnixNanos::default(),
         false,
         order.venue_order_id(),
+        None,
     );
 
     order = cache
@@ -12951,6 +12961,7 @@ async fn test_modify_order_suppresses_old_leg_rest_cancel_during_replacement_sub
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .unwrap();
     wait_until_async(
@@ -13810,6 +13821,7 @@ async fn test_submit_market_order_denied_buy_without_quote_quantity() {
         UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     );
 
     client.submit_order(cmd).unwrap();
@@ -13870,6 +13882,7 @@ async fn test_submit_market_order_denied_sell_with_quote_quantity() {
         UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     );
 
     client.submit_order(cmd).unwrap();
@@ -14454,6 +14467,7 @@ async fn test_submit_market_buy_retries_balance_after_account_refresh() {
             client.account_id(),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -16033,6 +16047,7 @@ fn make_submit_cmd(order: &OrderAny, instrument_id: InstrumentId) -> SubmitOrder
         UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     )
 }
 
@@ -16064,6 +16079,7 @@ fn make_submit_order_list_cmd(instrument_id: InstrumentId, orders: &[OrderAny]) 
         UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     )
 }
 
@@ -16079,6 +16095,7 @@ fn make_cancel_cmd(client_order_id: &str, instrument_id: InstrumentId) -> Cancel
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     )
 }
 
@@ -16119,6 +16136,7 @@ fn make_cancel_all_cmd(
         order_side,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     )
@@ -16361,7 +16379,7 @@ fn seed_observed_fill(
 }
 
 fn mark_order_pending_update(cache: &Rc<RefCell<Cache>>, order: &mut OrderAny, command_id: UUID4) {
-    let mut pending_update = OrderPendingUpdate::new(
+    let pending_update = OrderPendingUpdate::new(
         order.trader_id(),
         order.strategy_id(),
         order.instrument_id(),
@@ -16373,9 +16391,9 @@ fn mark_order_pending_update(cache: &Rc<RefCell<Cache>>, order: &mut OrderAny, c
         false,
         order.venue_order_id(),
         None,
+        Some(command_id),
     );
 
-    pending_update.causation_id = Some(command_id);
     *order = cache
         .borrow_mut()
         .update_order(&OrderEventAny::PendingUpdate(pending_update))
@@ -17997,6 +18015,7 @@ async fn test_submit_order_malformed_success_response_remains_unknown() {
         UnixNanos::default(),
         UnixNanos::default(),
         false,
+        None,
         None,
     );
 
@@ -20358,6 +20377,7 @@ async fn test_submit_order_list_leaves_ambiguous_batch_orders_submitted(
             UnixNanos::default(),
             false,
             None,
+            None,
         );
 
         cache
@@ -21480,6 +21500,7 @@ async fn test_batch_cancel_orders_with_partial_failure() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.batch_cancel_orders(cmd).unwrap();
@@ -21658,6 +21679,7 @@ async fn test_batch_cancel_duplicate_targets_preserve_causes_when_busy() {
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .unwrap();
 
@@ -21784,6 +21806,7 @@ async fn test_cancel_rejected_while_cancellation_in_flight(#[case] conflict: Con
                     ],
                     UUID4::new(),
                     UnixNanos::default(),
+                    None,
                     None,
                     None,
                 ))
@@ -22634,6 +22657,7 @@ async fn test_group_cancel_preserves_unknown_suffix_after_tier_downgrade() {
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .unwrap();
     let mut rejected = HashSet::new();
@@ -22774,6 +22798,7 @@ async fn test_group_cancel_preserves_completed_chunks_on_later_failure(
                 cancels,
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -22974,6 +22999,7 @@ async fn test_group_cancel_orders_bounds_retries_and_result_processing(
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .unwrap();
 
@@ -23106,6 +23132,7 @@ async fn test_batch_cancel_orders_whole_http_failure_does_not_emit_cancel_reject
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     client.batch_cancel_orders(cmd).unwrap();
@@ -23176,6 +23203,7 @@ async fn test_stop_does_not_abort_shutdown_cancel_response(#[case] mode: Shutdow
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .unwrap(),
         ShutdownCancelMode::Batch => client
@@ -23187,6 +23215,7 @@ async fn test_stop_does_not_abort_shutdown_cancel_response(#[case] mode: Shutdow
                 vec![cancel],
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -23520,6 +23549,7 @@ fn mark_pending_cancel(cache: &Rc<RefCell<Cache>>, order: &mut OrderAny) {
         UnixNanos::default(),
         false,
         order.venue_order_id(),
+        None,
     );
 
     *order = cache
@@ -23566,6 +23596,7 @@ fn submit_and_pending_cancel(cache: &Rc<RefCell<Cache>>, order: &mut OrderAny) {
         UnixNanos::default(),
         false,
         None, // No venue_order_id yet
+        None,
     );
 
     *order = cache
@@ -23733,6 +23764,7 @@ async fn test_group_cancel_around_batch_submit_ack_is_not_lost(
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .unwrap(),
         ShutdownCancelMode::Batch => client
@@ -23747,6 +23779,7 @@ async fn test_group_cancel_around_batch_submit_ack_is_not_lost(
                     .collect(),
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -24420,6 +24453,7 @@ async fn test_cancel_order_deferred_explicit_structured_rejection_emits_cancel_r
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .unwrap();
     } else {
@@ -24623,6 +24657,7 @@ async fn test_query_order_does_not_block_within_runtime() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     // This must not panic with "Cannot start a runtime from within a runtime"
@@ -24657,6 +24692,7 @@ async fn test_query_order_requires_cached_client_order_authority() {
             )),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -24710,6 +24746,7 @@ async fn test_query_order_rejects_mismatched_returned_venue_order_id() {
             Some(VenueOrderId::from(requested_venue_order_id)),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -24773,6 +24810,7 @@ async fn test_query_order_rejects_mismatched_client_venue_pair_before_http() {
             Some(VenueOrderId::from(requested_venue_order_id)),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -24856,6 +24894,7 @@ async fn test_order_queries_use_registered_identity_after_delayed_submit() {
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -24963,6 +25002,7 @@ async fn test_query_order_excludes_unconfirmed_matched_quantity() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     client.query_order(cmd).unwrap();
@@ -25032,6 +25072,7 @@ async fn test_query_order_scopes_confirmed_rest_fills_by_venue_order() {
             Some(VenueOrderId::from(venue_order_id_str)),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -25114,6 +25155,7 @@ async fn test_query_order_does_not_emit_report_for_target_fill_contradiction(
             Some(VenueOrderId::from(venue_order_id_str)),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -25339,6 +25381,7 @@ async fn test_account_refresh_uses_own_order_reservations(#[case] fill_remaining
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .unwrap();
         let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
@@ -25389,6 +25432,7 @@ async fn test_account_refresh_uses_own_order_reservations(#[case] fill_remaining
             account_id,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -25463,6 +25507,7 @@ async fn test_query_account_does_not_block_within_runtime() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     // This must not panic with "Cannot start a runtime from within a runtime"
@@ -25582,6 +25627,7 @@ fn mark_pending(cache: &Rc<RefCell<Cache>>, order: &mut OrderAny, pending: Order
             UnixNanos::default(),
             false,
             order.venue_order_id(),
+            None,
         )),
         OrderStatus::PendingUpdate => OrderEventAny::PendingUpdate(OrderPendingUpdate::new(
             order.trader_id(),
@@ -25594,6 +25640,7 @@ fn mark_pending(cache: &Rc<RefCell<Cache>>, order: &mut OrderAny, pending: Order
             UnixNanos::default(),
             false,
             order.venue_order_id(),
+            None,
             None,
         )),
         _ => panic!("pending status required, was {pending:?}"),

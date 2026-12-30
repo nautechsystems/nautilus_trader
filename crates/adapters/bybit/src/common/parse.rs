@@ -209,9 +209,9 @@ use nautilus_model::{
         Bar, BarType, BookOrder, FundingRateUpdate, OrderBookDelta, OrderBookDeltas, TradeTick,
     },
     enums::{
-        AccountType, AggressorSide, AssetClass, BarAggregation, BookAction, ExerciseStyle,
-        LiquiditySide, OptionKind, OrderSide, OrderStatus, OrderType, PositionSide, PriceType,
-        RecordFlag, SettlementType, TimeInForce, TriggerType,
+        AccountType, AggregationSource, AggressorSide, AssetClass, BarAggregation, BookAction,
+        ExerciseStyle, LiquiditySide, OptionKind, OrderSide, OrderStatus, OrderType, PositionSide,
+        PriceType, RecordFlag, SettlementType, TimeInForce, TriggerType,
     },
     events::account::state::AccountState,
     identifiers::{
@@ -323,13 +323,31 @@ pub(crate) fn ensure_supported_historical_bar_price_type(bar_type: BarType) -> a
     Ok(())
 }
 
-pub(crate) fn ensure_supported_live_bar_price_type(bar_type: BarType) -> anyhow::Result<()> {
-    let price_type = bar_type.spec().price_type;
+pub(crate) fn live_bar_type_to_bybit_interval(
+    bar_type: BarType,
+    socket_product: Option<BybitProductType>,
+) -> anyhow::Result<BybitKlineInterval> {
+    let symbol = bar_type.instrument_id().symbol;
     anyhow::ensure!(
-        price_type == PriceType::Last,
-        "Invalid bar type: Bybit bars only support LAST price type, received {price_type}"
+        socket_product != Some(BybitProductType::Option)
+            && BybitProductType::from_suffix(symbol.as_str()) != Some(BybitProductType::Option),
+        "Bybit does not support kline/bar data for options"
     );
-    Ok(())
+
+    let spec = bar_type.spec();
+    anyhow::ensure!(
+        spec.price_type == PriceType::Last,
+        "Invalid bar type: Bybit bars only support LAST price type, received {}",
+        spec.price_type
+    );
+
+    let source = bar_type.aggregation_source();
+    anyhow::ensure!(
+        source == AggregationSource::External,
+        "Invalid bar type: Bybit bars only support EXTERNAL aggregation source, received {source}"
+    );
+
+    bar_spec_to_bybit_interval(spec.aggregation, spec.step.get() as u64)
 }
 
 /// Converts a Nautilus bar aggregation and step to a Bybit kline interval.
@@ -1084,12 +1102,62 @@ pub(crate) fn parse_book_level_with_precision(
     Ok((price, size))
 }
 
+// panics-doc-ok (transitive via BarSpecification::timedelta)
 /// Parses a kline entry into a [`Bar`].
+///
+/// If `ts_init` is `None`, it defaults to the interval close. When `timestamp_on_close`
+/// is `true`, `ts_event` marks the close. Otherwise it marks the open. A one-month
+/// kline closes at midnight UTC on the first day of the next month.
+///
+/// # Errors
+///
+/// Returns an error if the open time or OHLCV fields fail to parse, the close time
+/// overflows, or the high and low do not bound the prices.
+///
+/// # Panics
+///
+/// Panics if the aggregation is not time-based or the step overflows the interval arithmetic.
 pub fn parse_kline_bar(
     kline: &BybitKline,
     instrument: &InstrumentAny,
     bar_type: BarType,
     timestamp_on_close: bool,
+    ts_init: Option<UnixNanos>,
+) -> anyhow::Result<Bar> {
+    let ts_open = parse_millis_timestamp(&kline.start, "kline.start")?;
+    let spec = bar_type.spec();
+
+    let ts_close = if spec.aggregation == BarAggregation::Month && spec.step.get() == 1 {
+        let close_ms = BybitKlineInterval::Month1.bar_end_time_ms(ts_open.as_millis() as i64);
+        UnixNanos::from_millis_checked(close_ms)
+    } else {
+        let interval_ns = u64::try_from(spec.timedelta().as_nanos())
+            .context("bar interval overflowed the u64 range for nanoseconds")?;
+        ts_open
+            .as_u64()
+            .checked_add(interval_ns)
+            .map(UnixNanos::from)
+    }
+    .context("bar timestamp overflowed when adjusting to close time")?;
+
+    parse_kline_bar_with_timestamps(
+        kline,
+        instrument,
+        bar_type,
+        timestamp_on_close,
+        ts_open,
+        ts_close,
+        ts_init,
+    )
+}
+
+pub(crate) fn parse_kline_bar_with_timestamps(
+    kline: &BybitKline,
+    instrument: &InstrumentAny,
+    bar_type: BarType,
+    timestamp_on_close: bool,
+    ts_open: UnixNanos,
+    ts_close: UnixNanos,
     ts_init: Option<UnixNanos>,
 ) -> anyhow::Result<Bar> {
     let price_precision = instrument.price_precision();
@@ -1101,22 +1169,13 @@ pub fn parse_kline_bar(
     let close = parse_price_with_precision(&kline.close, price_precision, "kline.close")?;
     let volume = parse_quantity_with_precision(&kline.volume, size_precision, "kline.volume")?;
 
-    let ts_open = parse_millis_timestamp(&kline.start, "kline.start")?;
-    let interval_ns = bar_type.spec().timedelta().as_nanos();
-    let interval_ns = u64::try_from(interval_ns)
-        .context("bar interval overflowed the u64 range for nanoseconds")?;
-    let ts_close = ts_open
-        .as_u64()
-        .checked_add(interval_ns)
-        .map(UnixNanos::from)
-        .context("bar timestamp overflowed when adjusting to close time")?;
-
     let ts_event = if timestamp_on_close {
         ts_close
     } else {
         ts_open
     };
-    let ts_init = ts_init.unwrap_or(ts_close); // Received time or close time
+
+    let ts_init = ts_init.unwrap_or(ts_close);
 
     Bar::new_checked(bar_type, open, high, low, close, volume, ts_event, ts_init)
         .context("failed to construct Bar from Bybit kline entry")
@@ -1535,6 +1594,10 @@ pub(crate) fn parse_price_with_precision(
     })
 }
 
+pub(crate) fn is_price_unset(value: &str) -> bool {
+    value.is_empty() || parse_exact_decimal(value).is_ok_and(|price| price.is_zero())
+}
+
 pub(crate) fn parse_instrument_price(
     value: &str,
     instrument: &InstrumentAny,
@@ -1846,14 +1909,13 @@ pub fn parse_order_status_report(
         report = report.with_client_order_id(ClientOrderId::new(order.order_link_id));
     }
 
-    if !order.price.is_empty() && order.price != "0" {
+    if !is_price_unset(&order.price) {
         let price = parse_instrument_price(&order.price, instrument, "order.price")?;
         report = report.with_price(price);
     }
 
     if let Some(avg_price) = &order.avg_price
-        && !avg_price.is_empty()
-        && avg_price != "0"
+        && !is_price_unset(avg_price)
     {
         let avg_px = avg_price
             .parse::<Decimal>()
@@ -1861,7 +1923,7 @@ pub fn parse_order_status_report(
         report = report.with_avg_px(avg_px);
     }
 
-    if !order.trigger_price.is_empty() && order.trigger_price != "0" {
+    if !is_price_unset(&order.trigger_price) {
         let trigger_price =
             parse_instrument_price(&order.trigger_price, instrument, "order.triggerPrice")?;
         report = report.with_trigger_price(trigger_price);
@@ -3514,6 +3576,23 @@ mod tests {
         assert_eq!(bar.close, instrument.make_price(27455.0));
         assert_eq!(bar.volume, instrument.make_qty(123.45, None));
         assert_eq!(bar.ts_event, UnixNanos::new(1_709_891_679_000_000_000));
+        assert_eq!(bar.ts_init, TS);
+    }
+
+    #[rstest]
+    fn test_parse_monthly_kline() {
+        let instrument = linear_instrument();
+        let json = load_test_json("http_get_klines_linear.json");
+        let mut response: BybitKlinesResponse = serde_json::from_str(&json).unwrap();
+        let kline = &mut response.result.list[0];
+        kline.start = "1675209600000".to_string();
+        let bar_type = BarType::from("BTCUSDT-LINEAR.BYBIT-1-MONTH-LAST-EXTERNAL");
+
+        let bar = parse_kline_bar(kline, &instrument, bar_type, true, None).unwrap();
+
+        let close = UnixNanos::from_millis(1_677_628_800_000);
+        assert_eq!(bar.ts_event, close);
+        assert_eq!(bar.ts_init, close);
     }
 
     #[rstest]
@@ -4533,6 +4612,87 @@ mod tests {
         assert_eq!(report.price.unwrap(), Price::from_str("47500.0").unwrap());
         assert_eq!(report.trigger_type, Some(TriggerType::LastPrice));
         assert!(report.reduce_only);
+    }
+
+    #[rstest]
+    #[case::empty("", true)]
+    #[case::zero("0", true)]
+    #[case::padded_zero("0.0000", true)]
+    #[case::zero_beyond_decimal_scale("0.0000000000000000000000000000000000000000", true)]
+    #[case::smallest_spot_tick("0.0001", false)]
+    #[case::nonzero_beyond_decimal_scale("0.0000000000000000000000000000000000000001", false)]
+    #[case::invalid("0.0.0", false)]
+    fn test_is_price_unset(#[case] value: &str, #[case] expected: bool) {
+        assert_eq!(is_price_unset(value), expected);
+    }
+
+    #[rstest]
+    #[case::empty("")]
+    #[case::padded_zero("0.0000")]
+    fn test_parse_order_status_report_unset_prices(#[case] unset: &str) {
+        let instrument = linear_instrument();
+        let json = load_test_json("http_get_orders_realtime.json");
+        let mut response: BybitOpenOrdersResponse = serde_json::from_str(&json).unwrap();
+        let order = &mut response.result.list[0];
+        order.price = unset.to_string();
+        order.avg_price = Some(unset.to_string());
+        order.trigger_price = unset.to_string();
+        let account_id = AccountId::new("BYBIT-001");
+
+        let report = parse_order_status_report(order, &instrument, account_id, TS).unwrap();
+
+        assert_eq!(report.price, None);
+        assert_eq!(report.avg_px, None);
+        assert_eq!(report.trigger_price, None);
+        assert_eq!(report.trigger_type, None);
+    }
+
+    #[rstest]
+    fn test_parse_order_status_report_preserves_nonzero_prices() {
+        let instrument = linear_instrument();
+        let json = load_test_json("http_get_orders_realtime_tp_sl.json");
+        let mut response: BybitOpenOrdersResponse = serde_json::from_str(&json).unwrap();
+        let order = &mut response.result.list[1];
+        order.price = "0.3".to_string();
+        order.avg_price = Some("0.0001".to_string());
+        order.trigger_price = "0.2".to_string();
+        let account_id = AccountId::new("BYBIT-001");
+
+        let report = parse_order_status_report(order, &instrument, account_id, TS).unwrap();
+
+        assert_eq!(report.price.unwrap().as_decimal(), dec!(0.3));
+        assert_eq!(report.avg_px, Some(dec!(0.0001)));
+        assert_eq!(report.trigger_price.unwrap().as_decimal(), dec!(0.2));
+        assert_eq!(report.trigger_type, Some(TriggerType::LastPrice));
+    }
+
+    #[rstest]
+    #[case::price("0.0.0", "0", "0", "order.price")]
+    #[case::avg_price("0", "0.0.0", "0", "avg_price")]
+    #[case::trigger_price("0", "0", "0.0.0", "order.triggerPrice")]
+    fn test_parse_order_status_report_rejects_invalid_price(
+        #[case] price: &str,
+        #[case] avg_price: &str,
+        #[case] trigger_price: &str,
+        #[case] field: &str,
+    ) {
+        let instrument = linear_instrument();
+        let json = load_test_json("http_get_orders_realtime.json");
+        let mut response: BybitOpenOrdersResponse = serde_json::from_str(&json).unwrap();
+        let order = &mut response.result.list[0];
+        order.price = price.to_string();
+        order.avg_price = Some(avg_price.to_string());
+        order.trigger_price = trigger_price.to_string();
+        let account_id = AccountId::new("BYBIT-001");
+
+        let error = parse_order_status_report(order, &instrument, account_id, TS).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .starts_with(&format!("Failed to parse {field}='0.0.0'")),
+            "{error}"
+        );
     }
 
     #[rstest]

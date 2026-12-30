@@ -19,6 +19,7 @@ use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
 use indexmap::{IndexMap, IndexSet};
 use nautilus_common::cache::Cache;
+use nautilus_core::UUID4;
 use nautilus_model::{
     events::OrderUpdated,
     identifiers::{AccountId, ClientOrderId, InstrumentId},
@@ -61,12 +62,14 @@ pub enum OtoCommand {
         parent_instrument_id: InstrumentId,
         parent_order_id: ClientOrderId,
         parent_quantity: Option<Quantity>,
+        causation_id: Option<UUID4>,
     },
     /// Recounts the parent's child allowance after a full-trigger child fill.
     Resize {
         instrument_id: InstrumentId,
         parent_order_id: ClientOrderId,
         quantity: Quantity,
+        causation_id: Option<UUID4>,
     },
     /// Cancels a child ahead of all queued commands.
     ///
@@ -77,6 +80,7 @@ pub enum OtoCommand {
         client_order_id: ClientOrderId,
         cancel_contingencies: bool,
         excluded: Vec<ClientOrderId>,
+        causation_id: Option<UUID4>,
     },
 }
 
@@ -89,12 +93,36 @@ impl OtoCommand {
             | Self::Cancel { instrument_id, .. } => *instrument_id,
         }
     }
+
+    /// Returns the causation ID that triggered this command, if any.
+    #[must_use]
+    pub const fn causation_id(&self) -> Option<UUID4> {
+        match self {
+            Self::Release { causation_id, .. }
+            | Self::Resize { causation_id, .. }
+            | Self::Cancel { causation_id, .. } => *causation_id,
+        }
+    }
 }
 
 impl MatchingOrders {
     /// Removes the next command without holding a borrow during matching.
     pub fn pop_command(&self) -> Option<OtoCommand> {
         self.commands.borrow_mut().pop_front()
+    }
+
+    /// Returns whether a resize command is already queued for `parent_order_id`.
+    #[must_use]
+    pub fn has_pending_oto_resize(&self, parent_order_id: ClientOrderId) -> bool {
+        self.commands.borrow().iter().any(|command| {
+            matches!(
+                command,
+                OtoCommand::Resize {
+                    parent_order_id: queued_parent,
+                    ..
+                } if *queued_parent == parent_order_id
+            )
+        })
     }
 
     pub(super) fn reset(&self, instrument_id: InstrumentId, cache: &Cache) {
@@ -182,6 +210,7 @@ mod tests {
             parent_instrument_id: first,
             parent_order_id: first_id,
             parent_quantity: Some(Quantity::from("1.230")),
+            causation_id: None,
         });
 
         orders.commands.borrow_mut().push_back(OtoCommand::Cancel {
@@ -189,6 +218,7 @@ mod tests {
             client_order_id: second_id,
             cancel_contingencies: true,
             excluded: vec![first_id],
+            causation_id: None,
         });
 
         for (instrument_id, parent_order_id, quantity) in [
@@ -199,6 +229,7 @@ mod tests {
                 instrument_id,
                 parent_order_id,
                 quantity,
+                causation_id: None,
             });
         }
 
@@ -233,6 +264,7 @@ mod tests {
             client_order_id,
             cancel_contingencies,
             excluded,
+            ..
         } = orders.pop_command().unwrap()
         else {
             panic!("Expected remaining peer cancellation");
@@ -247,6 +279,7 @@ mod tests {
             instrument_id,
             parent_order_id,
             quantity,
+            ..
         } = orders.pop_command().unwrap()
         else {
             panic!("Expected remaining peer resize");

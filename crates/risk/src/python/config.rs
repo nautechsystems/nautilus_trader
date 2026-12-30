@@ -20,7 +20,10 @@ use std::{collections::HashMap, str::FromStr};
 use ahash::AHashMap;
 use nautilus_common::throttler::RateLimit;
 use nautilus_core::{DurationNanos, python::to_pyvalue_err};
-use nautilus_model::identifiers::{InstrumentId, Venue};
+use nautilus_model::{
+    enums::TradingState,
+    identifiers::{InstrumentId, Venue},
+};
 use pyo3::{Py, PyAny, PyResult, Python, prelude::PyAnyMethods, pymethods};
 use rust_decimal::Decimal;
 
@@ -106,6 +109,7 @@ impl RiskEngineConfig {
         max_notional_per_order = None,
         full_position_exit_venues = None,
         debug = None,
+        initial_trading_state = None,
     ))]
     fn py_new(
         bypass: Option<bool>,
@@ -114,6 +118,7 @@ impl RiskEngineConfig {
         max_notional_per_order: Option<HashMap<String, Py<PyAny>>>,
         full_position_exit_venues: Option<Vec<Venue>>,
         debug: Option<bool>,
+        initial_trading_state: Option<TradingState>,
     ) -> PyResult<Self> {
         let default = Self::default();
 
@@ -140,6 +145,7 @@ impl RiskEngineConfig {
             .max_notional_per_order(max_notional_per_order)
             .full_position_exit_venues(full_position_exit_venues)
             .debug(debug.unwrap_or(default.debug))
+            .initial_trading_state(initial_trading_state.unwrap_or(default.initial_trading_state))
             .build()
             .map_err(to_pyvalue_err)
     }
@@ -187,6 +193,12 @@ impl RiskEngineConfig {
     #[pyo3(name = "debug")]
     const fn py_debug(&self) -> bool {
         self.debug
+    }
+
+    #[getter]
+    #[pyo3(name = "initial_trading_state")]
+    const fn py_initial_trading_state(&self) -> TradingState {
+        self.initial_trading_state
     }
 
     fn __repr__(&self) -> String {

@@ -49,6 +49,7 @@ pub struct QueryAccount {
 impl QueryAccount {
     /// Creates a new [`QueryAccount`] instance.
     #[must_use]
+    #[expect(clippy::too_many_arguments)]
     pub const fn new(
         trader_id: TraderId,
         client_id: Option<ClientId>,
@@ -57,6 +58,7 @@ impl QueryAccount {
         ts_init: UnixNanos,
         params: Option<Params>,
         correlation_id: Option<UUID4>,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self {
             trader_id,
@@ -66,7 +68,7 @@ impl QueryAccount {
             ts_init,
             params,
             correlation_id,
-            causation_id: None,
+            causation_id,
         }
     }
 }
@@ -123,6 +125,7 @@ impl QueryOrder {
         ts_init: UnixNanos,
         params: Option<Params>,
         correlation_id: Option<UUID4>,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self {
             trader_id,
@@ -135,7 +138,7 @@ impl QueryOrder {
             ts_init,
             params,
             correlation_id,
-            causation_id: None,
+            causation_id,
         }
     }
 }

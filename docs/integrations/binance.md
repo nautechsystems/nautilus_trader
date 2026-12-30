@@ -543,8 +543,8 @@ cancellations, expirations, and other terminal states.
 ### Order parameters
 
 Customize individual orders by supplying a `params` dictionary when calling
-`Strategy.submit_order` (Python) or setting `Params` on a `SubmitOrder`
-command (Rust). The Binance execution clients recognize:
+`Strategy.submit_order` (Python) or passing `Params` via `submit_order_with` (Rust). The Binance
+execution clients recognize:
 
 | Parameter        | Type   | Products          | Purpose                                          | Restrictions                                                                              |
 | ---------------- | ------ | ----------------- | ------------------------------------------------ | ----------------------------------------------------------------------------------------- |
@@ -639,7 +639,7 @@ that meet its trading rules.
 use nautilus_core::params::Params;
 
 let params = Params::new([("rpi".to_string(), true.into())].into());
-self.submit_order(order, None, None, Some(params))?;
+self.submit_order_with(order).params(params).call()?;
 ```
 
 ```python tab="Python"
@@ -686,8 +686,11 @@ minimum quantity, maximum quantity, and notional checks as an ordinary order. Pa
 position ID when submitting the order so the risk engine can verify that the exit reduces it.
 
 ```rust tab="Rust"
-let params = Params::from([("close_position", true.into())]);
-self.submit_order(order, Some(position.id), None, Some(params))?;
+let params = Params::new([("close_position".to_string(), true.into())].into());
+self.submit_order_with(order)
+    .position_id(position.id)
+    .params(params)
+    .call()?;
 ```
 
 ```python tab="Python"
@@ -1475,15 +1478,38 @@ also use the request bucket alone. Portfolio Margin raw REST callers select whet
 quota. An OCO placement uses two units when order counting applies.
 Futures data and execution clients share the request bucket for matching configurations.
 
-The `/fapi/v1/fundingRate` and `/fapi/v1/fundingInfo` endpoints share a USD-M bucket of 500 requests
-per 5 minutes. `/futures/data/openInterestHist` has its own USD-M bucket of 1,000 requests per 5 minutes.
-These endpoints consume no global IP request weight.
-
-The local counters use the host clock to identify the UTC minute. Keep the host clock synchronized
+The minute quotas use the host clock to identify the UTC minute. Keep the host clock synchronized
 and monitor the venue's `X-MBX-USED-WEIGHT-*` and `X-MBX-ORDER-COUNT-*` headers.
 
 Large history requests may still need manual pacing. Order book snapshot requests also wait on a
 separate weight-aware budget. See [Snapshot pacing](#snapshot-pacing).
+
+### USD-M funding and open-interest quotas
+
+Binance sets two quotas per IP for
+[funding history](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/market-data#get-funding-rate-history)
+(`/fapi/v1/fundingRate`).
+
+- **500 requests per 5 minutes** shared with `/fapi/v1/fundingInfo` when you omit `limit`
+  (default 100) or set it to at most 200.
+- **100 requests per 5 minutes** in a separate quota when you set `limit` above 200 (maximum 1,000).
+
+The adapter counts each attempt it admits for a USD-M funding endpoint, including retries,
+toward the applicable quota in a rolling 5-minute window. Replacing all matching clients in the
+same process does not reset the window. A request can time out while waiting for capacity.
+
+Binance limits USD-M
+[open-interest history](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/market-data#open-interest-statistics)
+(`/futures/data/openInterestHist`) to 1,000 requests per 5 minutes per IP. The adapter's separate
+pacing bucket allows a burst of 1,000 requests and refills one request every 300 ms.
+
+Standard USD-M GETs to these three endpoints cost **zero local IP request weight**. For raw
+USD-M GETs, use the paths as shown and pass query parameters separately.
+
+- An inline query or a dot segment, as in `/fapi/v1/fundingRate?limit=201` or `/fapi/v1/./fundingInfo`,
+  costs one unit of local IP request weight. The funding quota still applies.
+- An inline query or a dot segment on `/futures/data/openInterestHist` costs one unit and bypasses
+  the separate open-interest pacing bucket.
 
 ### Shared REST backoff
 
@@ -1492,9 +1518,12 @@ failed quota. Reads, including book recovery snapshots, wait before signing and 
 fail locally as `RateLimitBlocked` before transmission when an applicable cooldown or local quota blocks them.
 Later responses cannot shorten the cooldown. Requests already in flight can still complete.
 
-- IP cooldowns and minute weight counts apply across clients in the same process with the same
-  environment, endpoint scope, and configured proxy. Spot, Futures, and Portfolio Margin have
-  separate scopes. USD-M and COIN-M share one Futures scope.
+- IP cooldowns, minute weight counts, and USD-M funding quotas apply across clients in the same
+  process with the same environment, endpoint scope, and configured proxy. Spot, Futures, and
+  Portfolio Margin have separate scopes. USD-M and COIN-M share one Futures scope.
+- Both products use the same Testnet host. A GET to an explicit USD-M funding path (`/fapi/v1/`)
+  through a raw COIN-M client counts toward the USD-M funding quota and costs one unit of shared
+  Futures IP request weight. COIN-M funding paths (`/dapi/v1/`) use neither USD-M funding quota.
 - Order-count cooldowns and minute order counts apply to placements and modifications that use
   order quota with the same API key, product family, environment, and endpoint scope, including
   through different proxies. A 429 with error `-1015` and a usable `Retry-After` header triggers an
@@ -1751,6 +1780,16 @@ Configs select one supported product with the `product_type` field and
 - `SPOT`
 - `USD_M` (USDT, USDC, or BNFCR collateral)
 - `COIN_M` (cryptocurrency collateral)
+
+Rust client constructors validate the configuration, then check the product before resolving
+credentials or setting up transport.
+
+- For Spot data and execution, set `config.product_type` to `BinanceProductType::Spot`.
+- For Futures data and execution, set `config.product_type` to `BinanceProductType::UsdM` or
+  `BinanceProductType::CoinM`. Only USD-M supports [`use_usdm_raw_trades`](#bars-and-historical-market-data).
+
+When calling `BinanceFuturesDataClient::new` directly, pass `config.product_type` as the
+`product_type` argument. The data client factory does this automatically.
 
 :::note
 Margin trading is not implemented. Other enum variants are rejected by the live clients and the

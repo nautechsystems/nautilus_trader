@@ -123,6 +123,7 @@ impl WsDispatchState {
         client_order_id: ClientOrderId,
         old_venue_order_id: VenueOrderId,
         instrument_id: InstrumentId,
+        command_id: Option<UUID4>,
     ) -> bool {
         if self.pending_commands.contains_key(&client_order_id)
             || self.replaced_venue_order_ids.contains(&old_venue_order_id)
@@ -136,6 +137,7 @@ impl WsDispatchState {
             PendingCommand::Modify {
                 old_venue_order_id,
                 instrument_id,
+                command_id,
                 cancel_ts: None,
                 replacement: None,
             },
@@ -248,6 +250,7 @@ impl WsDispatchState {
             None,
             None,
             false,
+            promotion.command_id,
         );
 
         emitter.send_order_event(OrderEventAny::Updated(updated));
@@ -285,7 +288,7 @@ impl WsDispatchState {
         expected_old_venue_order_id: VenueOrderId,
         cancellation_proven: bool,
         ts_event: UnixNanos,
-    ) -> Option<(VenueOrderId, Option<UnixNanos>)> {
+    ) -> Option<(VenueOrderId, Option<UnixNanos>, Option<UUID4>)> {
         let Some(PendingCommand::Modify {
             old_venue_order_id, ..
         }) = self.pending_commands.get(&client_order_id)
@@ -299,6 +302,7 @@ impl WsDispatchState {
 
         let PendingCommand::Modify {
             old_venue_order_id,
+            command_id,
             cancel_ts,
             ..
         } = self.pending_commands.remove(&client_order_id)?
@@ -318,12 +322,17 @@ impl WsDispatchState {
                 .insert(old_venue_order_id, cancel_ts);
         }
 
-        Some((old_venue_order_id, cancel_ts))
+        Some((old_venue_order_id, cancel_ts, command_id))
     }
 
     pub(crate) fn finish_unsubmitted_modifies(
         &mut self,
-    ) -> Vec<(ClientOrderId, VenueOrderId, Option<UnixNanos>)> {
+    ) -> Vec<(
+        ClientOrderId,
+        VenueOrderId,
+        Option<UnixNanos>,
+        Option<UUID4>,
+    )> {
         let terminal_cancel_reports = &self.terminal_cancel_reports;
         let closed_modify_venue_order_ids = &mut self.closed_modify_venue_order_ids;
         let mut finished = Vec::new();
@@ -332,6 +341,7 @@ impl WsDispatchState {
             .retain(|client_order_id, command| match command {
                 PendingCommand::Modify {
                     old_venue_order_id,
+                    command_id,
                     cancel_ts,
                     replacement: None,
                     ..
@@ -344,7 +354,12 @@ impl WsDispatchState {
                         closed_modify_venue_order_ids.insert(*old_venue_order_id, cancel_ts);
                     }
 
-                    finished.push((*client_order_id, *old_venue_order_id, cancel_ts));
+                    finished.push((
+                        *client_order_id,
+                        *old_venue_order_id,
+                        cancel_ts,
+                        *command_id,
+                    ));
                     false
                 }
                 _ => true,
@@ -362,12 +377,14 @@ impl WsDispatchState {
             .find_map(|(client_order_id, command)| match command {
                 PendingCommand::Modify {
                     old_venue_order_id,
+                    command_id,
                     replacement: Some(replacement),
                     ..
                 } if replacement.venue_order_id == venue_order_id => Some(ModifyPromotion {
                     client_order_id: *client_order_id,
                     old_venue_order_id: *old_venue_order_id,
                     venue_order_id,
+                    command_id: *command_id,
                     quantity: replacement.quantity,
                     leg_quantity: replacement.leg_quantity,
                     prior_filled: replacement.prior_filled,
@@ -383,12 +400,14 @@ impl WsDispatchState {
             .filter_map(|(client_order_id, command)| match command {
                 PendingCommand::Modify {
                     old_venue_order_id,
+                    command_id,
                     replacement: Some(replacement),
                     ..
                 } => Some(ModifyPromotion {
                     client_order_id: *client_order_id,
                     old_venue_order_id: *old_venue_order_id,
                     venue_order_id: replacement.venue_order_id,
+                    command_id: *command_id,
                     quantity: replacement.quantity,
                     leg_quantity: replacement.leg_quantity,
                     prior_filled: replacement.prior_filled,
@@ -584,11 +603,16 @@ impl WsDispatchState {
     }
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Copy enum stored in small in-flight command map"
+)]
 #[derive(Clone, Copy, Debug)]
 enum PendingCommand {
     Modify {
         old_venue_order_id: VenueOrderId,
         instrument_id: InstrumentId,
+        command_id: Option<UUID4>,
         cancel_ts: Option<UnixNanos>,
         replacement: Option<PendingModifyReplacement>,
     },
@@ -609,6 +633,7 @@ pub(crate) struct ModifyPromotion {
     pub(crate) client_order_id: ClientOrderId,
     pub(crate) old_venue_order_id: VenueOrderId,
     pub(crate) venue_order_id: VenueOrderId,
+    pub(crate) command_id: Option<UUID4>,
     pub(crate) quantity: Quantity,
     pub(crate) leg_quantity: Quantity,
     pub(crate) prior_filled: Quantity,
@@ -961,12 +986,14 @@ fn reject_modify_replacement(
         return;
     };
 
-    let Some((old_venue_order_id, cancel_ts)) = state.finish_modify_without_replacement(
-        promotion.client_order_id,
-        promotion.old_venue_order_id,
-        true,
-        ts_event,
-    ) else {
+    let Some((old_venue_order_id, cancel_ts, command_id)) = state
+        .finish_modify_without_replacement(
+            promotion.client_order_id,
+            promotion.old_venue_order_id,
+            true,
+            ts_event,
+        )
+    else {
         return;
     };
 
@@ -985,11 +1012,11 @@ fn reject_modify_replacement(
         Some(old_venue_order_id),
         &sanitize_error_text(reason),
         ts_event,
-        None,
+        command_id,
     );
 
     if let Some(cancel_ts) = cancel_ts {
-        emit_order_canceled(&context, old_venue_order_id, cancel_ts, ctx);
+        emit_order_canceled(&context, old_venue_order_id, cancel_ts, command_id, ctx);
     }
 }
 
@@ -1128,7 +1155,7 @@ fn emit_taker_terminal_status(
         log::debug!(
             "Closing terminal IOC order {venue_order_id} as Canceled (unfilled remainder={remainder})"
         );
-        emit_order_canceled(&context, venue_order_id, ts_event, ctx);
+        emit_order_canceled(&context, venue_order_id, ts_event, None, ctx);
     }
 }
 
@@ -1663,7 +1690,7 @@ fn reemit_terminal_cancel(
                         emit_order_expired(&context, venue_order_id, cancel_ts, ctx);
                     }
                     Some(OrderStatus::Canceled) if is_nex_trade_id(venue_trade_id) => {}
-                    _ => emit_order_canceled(&context, venue_order_id, cancel_ts, ctx),
+                    _ => emit_order_canceled(&context, venue_order_id, cancel_ts, None, ctx),
                 }
             }
             None => {
@@ -1833,7 +1860,7 @@ fn emit_tracked_order_status(
         }
         OrderStatus::Canceled if !ctx.fill_tracker.is_fully_filled(&venue_order_id) => {
             ensure_accepted(context, venue_order_id, ts_event, ctx);
-            emit_order_canceled(context, venue_order_id, ts_event, ctx);
+            emit_order_canceled(context, venue_order_id, ts_event, None, ctx);
         }
         OrderStatus::Expired => {
             ensure_accepted(context, venue_order_id, ts_event, ctx);
@@ -1878,6 +1905,7 @@ fn ensure_accepted(
         ts_event,
         ctx.clock.get_time_ns(),
         false,
+        None,
     );
 
     ctx.emitter
@@ -1933,6 +1961,7 @@ fn build_order_filled(
         fill.venue_position_id,
         Some(fill.commission),
         info,
+        None,
     )
 }
 
@@ -1947,7 +1976,7 @@ pub(crate) fn emit_void_for_applied_fill(
 ) {
     let ts_event = clock.get_time_ns();
 
-    let mut voided = OrderFillVoided::new(
+    let voided = OrderFillVoided::new(
         fill.trader_id,
         fill.strategy_id,
         fill.instrument_id,
@@ -1971,9 +2000,9 @@ pub(crate) fn emit_void_for_applied_fill(
         clock.get_time_ns(),
         false,
         false,
+        Some(fill.event_id),
     );
 
-    voided.causation_id = Some(fill.event_id);
     tracker.reverse_fill(&fill.venue_order_id, fill.last_qty);
     emitter.send_order_event(OrderEventAny::FillVoided(voided));
 }
@@ -2037,6 +2066,7 @@ fn emit_buy_overfill_update(
         None,
         None,
         false,
+        None,
     );
 
     ctx.emitter
@@ -2067,6 +2097,7 @@ fn emit_terminal_quantity_update(
         None,
         None,
         false,
+        None,
     );
 
     ctx.emitter
@@ -2077,6 +2108,7 @@ fn emit_order_canceled(
     context: &OrderContext,
     venue_order_id: VenueOrderId,
     ts_event: UnixNanos,
+    causation_id: Option<UUID4>,
     ctx: &WsDispatchContext<'_>,
 ) {
     let canceled = OrderCanceled::new(
@@ -2091,6 +2123,7 @@ fn emit_order_canceled(
         Some(venue_order_id),
         Some(ctx.account_id),
         None,
+        causation_id,
     );
 
     ctx.emitter
@@ -2114,6 +2147,7 @@ fn emit_order_expired(
         false,
         Some(venue_order_id),
         Some(ctx.account_id),
+        None,
     );
 
     ctx.emitter
@@ -2140,6 +2174,7 @@ fn emit_order_rejected(
         ctx.clock.get_time_ns(),
         false,
         is_post_only_crossing(&reason),
+        None,
     );
 
     ctx.emitter
@@ -4610,7 +4645,7 @@ mod tests {
 
         if replacement_promoted {
             let replacement_id = VenueOrderId::from("V-REPLACEMENT");
-            assert!(state.begin_modify(client_order_id, venue_order_id, instrument.id()));
+            assert!(state.begin_modify(client_order_id, venue_order_id, instrument.id(), None));
             assert!(state.set_modify_replacement(
                 client_order_id,
                 replacement_id,
@@ -5072,7 +5107,8 @@ mod tests {
             assert!(state.begin_modify(
                 client_order_id,
                 venue_order_id,
-                harness.fill.instrument_id
+                harness.fill.instrument_id,
+                None,
             ));
             assert!(state.confirm_modify_cancel(client_order_id, venue_order_id, ts_event));
 
@@ -5084,7 +5120,7 @@ mod tests {
                         true,
                         ts_event
                     ),
-                    Some((venue_order_id, Some(ts_event)))
+                    Some((venue_order_id, Some(ts_event), None))
                 );
             }
         } else {
@@ -5121,7 +5157,12 @@ mod tests {
         let mut state = WsDispatchState::default();
         let client_order_id = ClientOrderId::from("O-TERMINAL");
         let venue_order_id = harness.venue_order_id;
-        assert!(state.begin_modify(client_order_id, venue_order_id, harness.fill.instrument_id));
+        assert!(state.begin_modify(
+            client_order_id,
+            venue_order_id,
+            harness.fill.instrument_id,
+            None,
+        ));
         let order = UserWsMessage::Order(harness.resting_match_without_associations());
         harness.trade.status = PolymarketTradeStatus::Confirmed;
         let trade = UserWsMessage::Trade(harness.trade.clone());
@@ -5691,6 +5732,7 @@ mod tests {
             UnixNanos::from(1_u64),
             UnixNanos::from(1_u64),
             true,
+            None,
             None,
             None,
             None,
@@ -6665,7 +6707,7 @@ mod tests {
         };
 
         let mut state = WsDispatchState::default();
-        assert!(state.begin_modify(client_order_id, old_venue_order_id, instrument.id()));
+        assert!(state.begin_modify(client_order_id, old_venue_order_id, instrument.id(), None));
         assert!(state.set_modify_replacement(
             client_order_id,
             VenueOrderId::from("0xreplacement"),
@@ -6736,7 +6778,7 @@ mod tests {
 
         let mut state = WsDispatchState::default();
         let replacement_venue_order_id = VenueOrderId::from("0xreplacement");
-        assert!(state.begin_modify(client_order_id, old_venue_order_id, instrument.id()));
+        assert!(state.begin_modify(client_order_id, old_venue_order_id, instrument.id(), None));
         assert!(state.set_modify_replacement(
             client_order_id,
             replacement_venue_order_id,
@@ -6817,7 +6859,7 @@ mod tests {
         };
 
         let mut state = WsDispatchState::default();
-        assert!(state.begin_modify(client_order_id, old_venue_order_id, instrument.id()));
+        assert!(state.begin_modify(client_order_id, old_venue_order_id, instrument.id(), None));
         assert!(state.set_modify_replacement(
             client_order_id,
             replacement_venue_order_id,
@@ -6867,7 +6909,7 @@ mod tests {
         let old_id = VenueOrderId::from("V-MISSING-CONTEXT-OLD");
         let new_id = VenueOrderId::from("V-MISSING-CONTEXT-NEW");
         let mut state = WsDispatchState::default();
-        assert!(state.begin_modify(client_order_id, old_id, instrument_id));
+        assert!(state.begin_modify(client_order_id, old_id, instrument_id, None));
         assert!(state.set_modify_replacement(
             client_order_id,
             new_id,
@@ -6974,7 +7016,7 @@ mod tests {
         };
 
         let mut state = WsDispatchState::default();
-        assert!(state.begin_modify(client_order_id, old_venue_order_id, instrument.id()));
+        assert!(state.begin_modify(client_order_id, old_venue_order_id, instrument.id(), None));
         let cancel_ts = UnixNanos::from(123);
         assert!(state.confirm_modify_cancel(client_order_id, old_venue_order_id, cancel_ts,));
         assert!(state.set_modify_replacement(
@@ -7062,7 +7104,7 @@ mod tests {
         };
 
         let mut state = WsDispatchState::default();
-        assert!(state.begin_modify(client_order_id, old_venue_order_id, instrument.id()));
+        assert!(state.begin_modify(client_order_id, old_venue_order_id, instrument.id(), None));
         assert!(state.set_modify_replacement(
             client_order_id,
             replacement_venue_order_id,
@@ -7170,7 +7212,7 @@ mod tests {
 
         // The old venue order filled 20 of 120, so the replacement carries the other 100
         let mut state = WsDispatchState::default();
-        assert!(state.begin_modify(client_order_id, old_venue_order_id, instrument.id()));
+        assert!(state.begin_modify(client_order_id, old_venue_order_id, instrument.id(), None));
         assert!(state.set_modify_replacement(
             client_order_id,
             replacement_venue_order_id,
@@ -7222,7 +7264,7 @@ mod tests {
         let second_replacement_venue_order_id = VenueOrderId::from("0xmodify-generation-second");
         let mut state = WsDispatchState::default();
 
-        assert!(state.begin_modify(client_order_id, old_venue_order_id, instrument_id));
+        assert!(state.begin_modify(client_order_id, old_venue_order_id, instrument_id, None));
         assert!(state.set_modify_replacement(
             client_order_id,
             first_replacement_venue_order_id,
@@ -7240,6 +7282,7 @@ mod tests {
             client_order_id,
             first_replacement_venue_order_id,
             instrument_id,
+            None,
         ));
         assert!(state.set_modify_replacement(
             client_order_id,
@@ -7289,6 +7332,7 @@ mod tests {
             first_client_order_id,
             first_old_venue_order_id,
             instrument_id,
+            None,
         ));
         assert!(state.set_modify_replacement(
             first_client_order_id,
@@ -7302,6 +7346,7 @@ mod tests {
             second_client_order_id,
             second_old_venue_order_id,
             instrument_id,
+            None,
         ));
         assert!(state.set_modify_replacement(
             second_client_order_id,
@@ -7344,6 +7389,7 @@ mod tests {
             conflicting_client_order_id,
             VenueOrderId::from("0xmodify-conflict"),
             instrument_id,
+            None,
         ));
         assert!(!state.begin_cancels(&[
             (available_client_order_id, instrument_id),
@@ -7353,6 +7399,7 @@ mod tests {
             available_client_order_id,
             VenueOrderId::from("0xmodify-available"),
             instrument_id,
+            None,
         ));
     }
 
@@ -7379,11 +7426,13 @@ mod tests {
             pending_client_order_id,
             VenueOrderId::from("0xcancel-pending"),
             instrument_id,
+            None,
         ));
         assert!(!state.begin_modify(
             available_client_order_id,
             VenueOrderId::from("0xcancel-available"),
             instrument_id,
+            None,
         ));
 
         state.finish_cancels(&[pending_client_order_id, available_client_order_id]);
@@ -7391,6 +7440,7 @@ mod tests {
             modifying_client_order_id,
             VenueOrderId::from("0xmodify-pending"),
             instrument_id,
+            None,
         ));
         assert!(
             state
@@ -7404,6 +7454,7 @@ mod tests {
             unreserved_client_order_id,
             VenueOrderId::from("0xcancel-unreserved"),
             instrument_id,
+            None,
         ));
     }
 
@@ -7416,16 +7467,17 @@ mod tests {
         let mut state = WsDispatchState::default();
 
         assert!(state.begin_cancels(&[(client_order_id, instrument_id)]));
-        assert!(!state.begin_modify(client_order_id, venue_order_id, instrument_id));
+        assert!(!state.begin_modify(client_order_id, venue_order_id, instrument_id, None));
         assert!(state.begin_market_cancel(instrument_id));
         assert!(!state.begin_modify(
             other_client_order_id,
             VenueOrderId::from("0xmodify-market-cancel"),
             instrument_id,
+            None,
         ));
         state.finish_market_cancel(instrument_id);
         state.finish_cancels(&[client_order_id]);
-        assert!(state.begin_modify(client_order_id, venue_order_id, instrument_id));
+        assert!(state.begin_modify(client_order_id, venue_order_id, instrument_id, None));
         assert!(!state.begin_cancels(&[(client_order_id, instrument_id)]));
         assert!(!state.begin_market_cancel(instrument_id));
         assert!(state.set_modify_replacement(
@@ -7449,7 +7501,7 @@ mod tests {
                 .is_some()
         );
         assert!(state.begin_market_cancel(instrument_id));
-        assert!(!state.begin_modify(client_order_id, venue_order_id, instrument_id));
+        assert!(!state.begin_modify(client_order_id, venue_order_id, instrument_id, None));
         state.finish_market_cancel(instrument_id);
     }
 
@@ -7472,6 +7524,7 @@ mod tests {
             pending_client_order_id,
             pending_old_venue_order_id,
             instrument_id,
+            None,
         ));
         assert!(state.set_modify_replacement(
             pending_client_order_id,
@@ -7485,6 +7538,7 @@ mod tests {
             replaced_client_order_id,
             replaced_old_venue_order_id,
             instrument_id,
+            None,
         ));
         assert!(state.set_modify_replacement(
             replaced_client_order_id,
@@ -7499,7 +7553,12 @@ mod tests {
                 .claim_modify_replacement(replaced_new_venue_order_id)
                 .is_some()
         );
-        assert!(state.begin_modify(closed_client_order_id, closed_venue_order_id, instrument_id,));
+        assert!(state.begin_modify(
+            closed_client_order_id,
+            closed_venue_order_id,
+            instrument_id,
+            None,
+        ));
         assert!(
             state
                 .finish_modify_without_replacement(
@@ -7725,7 +7784,7 @@ mod tests {
         assert!(state.terminal_cancel_reports.get(&venue_order_id).is_some());
 
         let client_order_id = ClientOrderId::from("O-CANCEL-RESET");
-        assert!(state.begin_modify(client_order_id, venue_order_id, instrument_id));
+        assert!(state.begin_modify(client_order_id, venue_order_id, instrument_id, None));
         state.reset_session();
         assert!(
             state

@@ -179,8 +179,11 @@ impl BinanceFuturesDataClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if the client fails to initialize or if the product type
-    /// is not a futures type (`UsdM` or `CoinM`).
+    /// Returns an error if:
+    /// - The configuration is invalid.
+    /// - The product is neither [`BinanceProductType::UsdM`] nor [`BinanceProductType::CoinM`].
+    /// - The `product_type` argument differs from `config.product_type`.
+    /// - The HTTP client fails to initialize.
     pub fn new(
         client_id: ClientId,
         config: BinanceDataClientConfig,
@@ -196,6 +199,12 @@ impl BinanceFuturesDataClient {
                 );
             }
         }
+
+        anyhow::ensure!(
+            product_type == config.product_type,
+            "BinanceFuturesDataClient product type {product_type:?} does not match config.product_type {:?}",
+            config.product_type
+        );
 
         let clock = get_atomic_clock_realtime();
         let data_sender = get_data_event_sender();

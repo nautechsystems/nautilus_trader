@@ -81,7 +81,7 @@ use filter::{FilterSources, intersect_pair_or_many};
 use index::CacheIndex;
 use indexmap::IndexMap;
 use nautilus_core::{
-    SharedCell, UnixNanos,
+    SharedCell, UUID4, UnixNanos,
     correctness::{
         check_key_not_in_map, check_predicate_false, check_slice_not_empty, check_valid_string_utf8,
     },
@@ -169,6 +169,7 @@ pub struct Cache {
     order_lists: AHashMap<OrderListId, OrderList>,
     orders_algorithm_handed_off: AHashSet<ClientOrderId>,
     orders_dispatched: AHashSet<ClientOrderId>,
+    cancel_all_derived_commands: AHashSet<UUID4>,
     orders_purged: PurgedOrders,
     positions: AHashMap<PositionId, SharedCell<Position>>,
     position_snapshots: AHashMap<PositionId, Vec<PositionSnapshotFrame>>,
@@ -216,6 +217,10 @@ impl Debug for Cache {
                 &self.orders_algorithm_handed_off,
             )
             .field("orders_dispatched", &self.orders_dispatched)
+            .field(
+                "cancel_all_derived_commands",
+                &self.cancel_all_derived_commands,
+            )
             .field("order_lists", &self.order_lists)
             .field("positions", &self.positions)
             .field("position_snapshots", &self.position_snapshots)
@@ -296,6 +301,7 @@ impl Cache {
             order_lists: AHashMap::new(),
             orders_algorithm_handed_off: AHashSet::new(),
             orders_dispatched: AHashSet::new(),
+            cancel_all_derived_commands: AHashSet::new(),
             orders_purged: PurgedOrders::default(),
             positions: AHashMap::new(),
             position_snapshots: AHashMap::new(),
@@ -668,6 +674,11 @@ impl Cache {
     /// supplies its `ts_init`. These values and the member order can differ from the submitted
     /// list, for example when its members have different instruments.
     ///
+    /// For each loaded position with persisted archived cycles, the readable cycles replace any frames
+    /// held for it. They can include cycles superseded by a fill void, purge, or flush, because their
+    /// persisted entries remain. An unreadable cycle or a gap in the archive is logged as an error, and
+    /// leaves the position's historical realized PnL incomplete.
+    ///
     /// # Errors
     ///
     /// Returns an error if loading cache data fails or a loaded yield curve fails
@@ -710,7 +721,7 @@ impl Cache {
             self.clear_index();
             self.general = general;
         } else if self.database.is_some() {
-            self.replace_position_oms(general);
+            self.replace_position_entries(general);
         }
 
         #[cfg(feature = "defi")]
@@ -922,6 +933,8 @@ impl Cache {
 
     /// Clears and reloads positions and their OMS metadata from the database.
     ///
+    /// Restores archived position cycles as [`Self::cache_all`] does.
+    ///
     /// # Errors
     ///
     /// Returns an error if loading positions or their OMS metadata fails.
@@ -929,7 +942,7 @@ impl Cache {
         let positions = match &self.database {
             Some(db) => {
                 let (general, cache_map) = db.load_for_recovery(true).await?;
-                self.replace_position_oms(general);
+                self.replace_position_entries(general);
                 cache_map.positions
             }
             None => AHashMap::new(),
@@ -948,16 +961,20 @@ impl Cache {
             .map(|(id, position)| (id, SharedCell::new(position)))
             .collect();
         self.index_position_oms();
+        self.restore_position_snapshots();
     }
 
-    fn replace_position_oms(&mut self, persisted: AHashMap<String, Bytes>) {
-        self.general
-            .retain(|key, _| !key.starts_with(POSITION_OMS_KEY_PREFIX));
+    fn replace_position_entries(&mut self, persisted: AHashMap<String, Bytes>) {
+        let is_position_entry = |key: &str| {
+            key.starts_with(POSITION_OMS_KEY_PREFIX)
+                || key.starts_with(CacheSnapshotRef::POSITION_PREFIX)
+        };
 
+        self.general.retain(|key, _| !is_position_entry(key));
         self.general.extend(
             persisted
                 .into_iter()
-                .filter(|(key, _)| key.starts_with(POSITION_OMS_KEY_PREFIX)),
+                .filter(|(key, _)| is_position_entry(key)),
         );
     }
 
@@ -1966,6 +1983,7 @@ impl Cache {
         self.order_lists.clear();
         self.orders_algorithm_handed_off.clear();
         self.orders_dispatched.clear();
+        self.cancel_all_derived_commands.clear();
         self.orders_purged.clear();
         self.positions.clear();
         self.position_snapshots.clear();
@@ -4148,6 +4166,7 @@ impl Cache {
             self.index.position_pnl_bounds.clear();
         }
 
+        self.remove_corrected_position_snapshot(&position_cell.borrow(), position);
         *position_cell.borrow_mut() = position.clone();
         self.refresh_position_indexes(position);
 
@@ -5734,6 +5753,16 @@ impl Cache {
     #[must_use]
     pub fn is_order_dispatched(&self, client_order_id: &ClientOrderId) -> bool {
         self.orders_dispatched.contains(client_order_id)
+    }
+
+    /// Records a derived `CancelOrder` command emitted after venue `CancelAllOrders`.
+    pub fn mark_cancel_all_derived_command(&mut self, command_id: UUID4) {
+        self.cancel_all_derived_commands.insert(command_id);
+    }
+
+    /// Consumes and returns whether `command_id` was derived from venue `CancelAllOrders`.
+    pub fn take_cancel_all_derived_command(&mut self, command_id: &UUID4) -> bool {
+        self.cancel_all_derived_commands.remove(command_id)
     }
 
     /// Returns whether an order with the `client_order_id` exists.

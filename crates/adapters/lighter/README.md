@@ -47,6 +47,7 @@ Feature flags control code inclusion for Rust builds and Python bindings:
   [high-precision mode](https://nautilustrader.io/docs/nightly/getting_started/installation/#precision-mode)
   to use 128-bit value types.
 - `python`: Enables Python bindings from [PyO3](https://pyo3.rs).
+- `simulation`: Enables deterministic simulation with `cfg(madsim)`.
 
 Python bindings are intentionally narrow: configuration, enums, factory wiring, and the
 integrator revocation operation. Data and execution clients are consumed directly through the Rust
@@ -95,9 +96,10 @@ recorded in [`benches/BENCHMARKS.md`](benches/BENCHMARKS.md).
 
 ## Fuzzing
 
-Coverage-guided fuzz targets for the L2 signer live in [`fuzz/`](fuzz/README.md). They require the
-workspace-pinned `cargo-fuzz` binary and a Rust nightly toolchain; install them from the repository
-root with `make install-tools` and `rustup toolchain install nightly`.
+Coverage-guided fuzz targets for the L2 signer, REST and WebSocket parsers, execution and
+account-state parsers, and numeric converters require the workspace-pinned `cargo-fuzz` binary and a
+Rust nightly toolchain. See the [fuzz targets and setup guide](fuzz/README.md) for installation and
+run commands.
 
 ## Documentation
 

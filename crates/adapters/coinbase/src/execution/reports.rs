@@ -47,7 +47,7 @@ use crate::{
         models::{CfmPosition, Fill as CoinbaseFill, Order as CoinbaseOrder},
         parse::{
             CoinbaseFillCommissionError, parse_cfm_position_status_report, parse_fill_report,
-            parse_order_status_report, parse_rfc3339_timestamp,
+            parse_order_status_report_with_times, parse_rfc3339_timestamp,
         },
         query::{FillListQuery, OrderListQuery},
     },
@@ -157,22 +157,24 @@ impl CoinbaseExecutionClient {
             }
 
             let within_window = order_within_report_window(order, cmd, index < history_count);
-            let report = match self.order_report(order, &instruments, ts_init, startup_scope) {
-                Ok(Some(_)) if order.status == CoinbaseOrderStatus::Unknown => {
-                    anyhow::bail!("Coinbase order {} has unknown status", order.order_id);
-                }
-                Ok(Some(report)) => Some(report),
-                Ok(None) => continue,
-                Err(e) if order.status.is_terminal() => {
-                    if within_window {
-                        log::warn!("{e:#}");
-                        complete = false;
-                    }
 
-                    None
-                }
-                Err(e) => return Err(e),
-            };
+            let (report, ts_fill, edited) =
+                match self.order_report(order, &instruments, ts_init, startup_scope) {
+                    Ok(Some(_)) if order.status == CoinbaseOrderStatus::Unknown => {
+                        anyhow::bail!("Coinbase order {} has unknown status", order.order_id);
+                    }
+                    Ok(Some((report, ts_fill, edited))) => (Some(report), Some(ts_fill), edited),
+                    Ok(None) => continue,
+                    Err(e) if order.status.is_terminal() => {
+                        if within_window {
+                            log::warn!("{e:#}");
+                            complete = false;
+                        }
+
+                        (None, None, false)
+                    }
+                    Err(e) => return Err(e),
+                };
 
             merge_order_report(
                 &mut reports,
@@ -180,6 +182,8 @@ impl CoinbaseExecutionClient {
                 order.order_id.as_str(),
                 OrderReportEntry {
                     report,
+                    ts_fill,
+                    edited,
                     include_closed: within_window,
                     fills_required: order.number_of_fills,
                     fill_qty_remaining: None,
@@ -626,11 +630,13 @@ impl CoinbaseExecutionClient {
         };
 
         let within_window = order_within_report_window(&order, cmd, false);
-        Ok(report.map(|report| OrderReportEntry {
+        Ok(report.map(|(report, ts_fill, edited)| OrderReportEntry {
             include_closed: within_window,
             fills_required: order.number_of_fills,
             fill_qty_remaining: None,
             report: Some(report),
+            ts_fill: Some(ts_fill),
+            edited,
         }))
     }
 
@@ -644,6 +650,7 @@ impl CoinbaseExecutionClient {
             self.clock.get_time_ns(),
             None,
         )
+        .map(|report| report.map(|(report, _, _)| report))
         .inspect_err(|e| {
             if order.status.is_terminal() {
                 log::warn!("{e:#}");
@@ -657,7 +664,7 @@ impl CoinbaseExecutionClient {
         instruments: &AHashMap<String, InstrumentAny>,
         ts_init: UnixNanos,
         startup_scope: Option<&AHashSet<InstrumentId>>,
-    ) -> anyhow::Result<Option<OrderStatusReport>> {
+    ) -> anyhow::Result<Option<(OrderStatusReport, UnixNanos, bool)>> {
         let instrument = instruments.get(order.product_id.as_str());
 
         if self.skip_report_product(
@@ -677,13 +684,14 @@ impl CoinbaseExecutionClient {
             )
         })?;
 
-        let report = parse_order_status_report(order, instrument, self.core.account_id, ts_init)
-            .with_context(|| {
-                format!(
-                    "Failed to parse Coinbase order {} for {}",
-                    order.order_id, order.product_id
-                )
-            })?;
+        let report =
+            parse_order_status_report_with_times(order, instrument, self.core.account_id, ts_init)
+                .with_context(|| {
+                    format!(
+                        "Failed to parse Coinbase order {} for {}",
+                        order.order_id, order.product_id
+                    )
+                })?;
 
         Ok(Some(report))
     }
@@ -784,6 +792,8 @@ impl CoinbaseExecutionClient {
 
 struct OrderReportEntry {
     report: Option<OrderStatusReport>,
+    ts_fill: Option<UnixNanos>,
+    edited: bool,
     include_closed: bool,
     fills_required: u64,
     fill_qty_remaining: Option<Decimal>,
@@ -850,8 +860,9 @@ fn merge_order_report<'a>(
 
             // An absent report records a decoded terminal status whose row could not map.
             let replace = match (previous.report.as_ref(), incoming.report.as_ref()) {
-                (Some(previous), Some(report)) => {
-                    order_report_progress(report) > order_report_progress(previous)
+                (Some(current), Some(report)) => {
+                    order_report_progress(report, incoming.ts_fill, incoming.edited)
+                        > order_report_progress(current, previous.ts_fill, previous.edited)
                 }
                 (Some(previous), None) => !previous.order_status.is_closed(),
                 (None, Some(report)) => report.order_status.is_closed(),
@@ -860,6 +871,8 @@ fn merge_order_report<'a>(
 
             if replace {
                 previous.report = incoming.report;
+                previous.ts_fill = incoming.ts_fill;
+                previous.edited = incoming.edited;
             }
         }
         Entry::Vacant(entry) => {
@@ -956,15 +969,20 @@ fn retain_bounded_fills(
         })
 }
 
-fn order_report_progress(report: &OrderStatusReport) -> (bool, Quantity, Option<UnixNanos>, bool) {
+fn order_report_progress(
+    report: &OrderStatusReport,
+    ts_fill: Option<UnixNanos>,
+    edited: bool,
+) -> (bool, Quantity, Option<UnixNanos>, Option<UnixNanos>, bool) {
     // A confirmed terminal status supersedes working snapshots even when Coinbase omits
-    // last_fill_time. A creation-time fallback gives no evidence of a later fill.
-    let last_fill = (report.ts_last > report.ts_accepted).then_some(report.ts_last);
+    // last_fill_time. An accepted edit can predate ts_accepted when creation falls back to ts_init.
+    let last_update = (edited || report.ts_last > report.ts_accepted).then_some(report.ts_last);
 
     (
         report.order_status.is_closed(),
         report.filled_qty,
-        last_fill,
+        last_update,
+        ts_fill.filter(|ts| *ts > report.ts_accepted),
         report.order_status.is_inflight(),
     )
 }

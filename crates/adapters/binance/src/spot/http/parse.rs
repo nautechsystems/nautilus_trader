@@ -1202,8 +1202,7 @@ pub fn decode_exchange_info(buf: &[u8]) -> Result<BinanceExchangeInfoSbe, SbeDec
     // Skip exchange_filters group
     let (_exchange_filters_block_len, exchange_filters_count) = cursor.read_group_header()?;
     for _ in 0..exchange_filters_count {
-        // Each filter is a varString8
-        cursor.read_var_string8()?;
+        cursor.skip_var_data8()?;
     }
 
     // Decode symbols group
@@ -1409,27 +1408,35 @@ fn decode_notional_market_flag(cursor: &mut SbeCursor<'_>) -> Result<bool, SbeDe
 
 #[cfg(test)]
 pub(in crate::spot) mod tests {
+    use nautilus_core::UnixNanos;
+    use nautilus_model::{enums::MarketStatusAction, instruments::Instrument};
     use rstest::rstest;
 
     use super::*;
-    use crate::spot::sbe::spot::{
-        SBE_SCHEMA_VERSION, WriteBuf,
-        cancel_order_response_codec::CancelOrderResponseEncoder,
-        expiry_reason::ExpiryReason,
-        floor::Floor,
-        match_type::MatchType,
-        new_order_full_response_codec::{
-            NewOrderFullResponseEncoder,
-            encoder::{FillsEncoder, PreventedMatchesEncoder},
+    use crate::{
+        common::parse::parse_spot_instrument_sbe,
+        spot::sbe::spot::{
+            SBE_SCHEMA_VERSION, WriteBuf,
+            cancel_order_response_codec::CancelOrderResponseEncoder,
+            exchange_max_num_algo_orders_filter_codec::SBE_TEMPLATE_ID as EXCHANGE_MAX_NUM_ALGO_ORDERS_FILTER_TEMPLATE_ID,
+            exchange_max_num_orders_filter_codec::SBE_TEMPLATE_ID as EXCHANGE_MAX_NUM_ORDERS_FILTER_TEMPLATE_ID,
+            expiry_reason::ExpiryReason,
+            floor::Floor,
+            match_type::MatchType,
+            new_order_full_response_codec::{
+                NewOrderFullResponseEncoder,
+                encoder::{FillsEncoder, PreventedMatchesEncoder},
+            },
+            order_capacity::OrderCapacity,
+            order_response_codec::OrderResponseEncoder,
+            order_side::OrderSide,
+            order_status::OrderStatus,
+            order_type::OrderType,
+            orders_response_codec::{OrdersResponseEncoder, encoder::OrdersEncoder},
+            self_trade_prevention_mode::SelfTradePreventionMode,
+            symbol_status::SymbolStatus,
+            time_in_force::TimeInForce,
         },
-        order_capacity::OrderCapacity,
-        order_response_codec::OrderResponseEncoder,
-        order_side::OrderSide,
-        order_status::OrderStatus,
-        order_type::OrderType,
-        orders_response_codec::{OrdersResponseEncoder, encoder::OrdersEncoder},
-        self_trade_prevention_mode::SelfTradePreventionMode,
-        time_in_force::TimeInForce,
     };
 
     fn create_header(block_length: u16, template_id: u16, schema_id: u16, version: u16) -> [u8; 8] {
@@ -2657,90 +2664,165 @@ pub(in crate::spot) mod tests {
         );
     }
 
+    // Binance spot_3_5.xml and spot_3_6.xml include the SBE header in the messageData8 length
+    fn write_filter_header(buf: &mut Vec<u8>, block_length: u16, template_id: u16, version: u16) {
+        let header = create_header(block_length, template_id, SBE_SCHEMA_ID, version);
+        buf.push((header.len() + usize::from(block_length)) as u8);
+        buf.extend_from_slice(&header);
+    }
+
+    fn create_exchange_info_prefix(version: u16, filter_count: usize) -> Vec<u8> {
+        let mut buf = create_header(0, EXCHANGE_INFO_TEMPLATE_ID, SBE_SCHEMA_ID, version).to_vec();
+        buf.extend_from_slice(&create_group_header(11, 0));
+        buf.extend_from_slice(&create_group_header(0, filter_count as u32));
+
+        let filters = [
+            (EXCHANGE_MAX_NUM_ORDERS_FILTER_TEMPLATE_ID, 1_200_i64),
+            (EXCHANGE_MAX_NUM_ALGO_ORDERS_FILTER_TEMPLATE_ID, 200),
+        ];
+
+        for (template_id, limit) in &filters[..filter_count] {
+            write_filter_header(&mut buf, 8, *template_id, version);
+            buf.extend_from_slice(&limit.to_le_bytes());
+        }
+
+        buf
+    }
+
     #[rstest]
-    fn test_decode_exchange_info_multiple_symbols(#[values(19, 22, 25)] block_length: u16) {
-        let header = create_header(
-            0,
-            EXCHANGE_INFO_TEMPLATE_ID,
-            SBE_SCHEMA_ID,
-            SBE_SCHEMA_VERSION,
+    #[case::short_payload(0)]
+    #[case::overstated_length(1)]
+    fn test_decode_exchange_info_truncated_exchange_filter(
+        #[case] extra: u8,
+        #[values(5, 6)] version: u16,
+        #[values(1, 2)] filter_count: usize,
+    ) {
+        let mut buf = create_exchange_info_prefix(version, filter_count);
+        let length_offset = buf.len() - HEADER_LENGTH - size_of::<i64>() - 1;
+        buf[length_offset] += extra;
+        let expected = buf.len() + usize::from(extra);
+        buf.pop();
+
+        assert_eq!(
+            decode_exchange_info(&buf).unwrap_err(),
+            SbeDecodeError::BufferTooShort {
+                expected,
+                actual: buf.len()
+            },
         );
+    }
+
+    #[rstest]
+    #[case::spot_3_5(5, 19)]
+    #[case::spot_3_6(6, 22)]
+    #[case::extended(6, 25)]
+    fn test_decode_exchange_info_multiple_symbols(
+        #[case] version: u16,
+        #[case] block_length: u16,
+        #[values(0, 1, 2)] filter_count: usize,
+        #[values(SymbolStatus::Trading, SymbolStatus::Break)] eth_status: SymbolStatus,
+    ) {
+        let mut buf = create_exchange_info_prefix(version, filter_count);
         let padding = usize::from(block_length) - SYMBOL_BLOCK_LENGTH;
 
-        let mut buf = Vec::new();
-        buf.extend_from_slice(&header);
+        let rows = [
+            ("BTCUSDT", "BTC", false, SymbolStatus::Trading, -2_i8, -5_i8),
+            ("ETHUSDT", "ETH", true, eth_status, -3, -4),
+        ];
 
-        // Empty rate_limits group
-        buf.extend_from_slice(&create_group_header(11, 0));
-
-        // Empty exchange_filters group
-        buf.extend_from_slice(&create_group_header(0, 0));
-
-        // Symbols group: 2 symbols
         buf.extend_from_slice(&create_group_header(block_length, 2));
 
-        // Symbol 1: BTCUSDT
-        buf.push(0); // status
-        buf.push(8); // base_asset_precision
-        buf.push(8); // quote_asset_precision
-        buf.push(8); // base_commission_precision
-        buf.push(8); // quote_commission_precision
-        buf.extend_from_slice(&0b0000_0011_u16.to_le_bytes()); // order_types
-        buf.push(1); // iceberg_allowed
-        buf.push(1); // oco_allowed
-        buf.push(0); // oto_allowed
-        buf.push(1); // quote_order_qty_market_allowed
-        buf.push(1); // allow_trailing_stop
-        buf.push(1); // cancel_replace_allowed
-        buf.push(0); // amend_allowed
-        buf.push(1); // is_spot_trading_allowed
-        buf.push(0); // is_margin_trading_allowed
-        buf.push(0); // default_self_trade_prevention_mode
-        buf.push(0); // allowed_self_trade_prevention_modes
-        buf.push(0); // peg_instructions_allowed
-        buf.resize(buf.len() + padding, 0xff);
-        buf.extend_from_slice(&create_group_header(0, 0)); // No filters
-        buf.extend_from_slice(&create_group_header(0, 0)); // No permission sets
-        write_var_string(&mut buf, "BTCUSDT");
-        write_var_string(&mut buf, "BTC");
-        write_var_string(&mut buf, "USDT");
+        for (symbol, base, margin, status, price_exp, qty_exp) in rows {
+            buf.push(status.into());
+            buf.push(8); // base_asset_precision
+            buf.push(8); // quote_asset_precision
+            buf.push(8); // base_commission_precision
+            buf.push(8); // quote_commission_precision
+            buf.extend_from_slice(&0b0000_0011_u16.to_le_bytes()); // order_types
+            buf.push(1); // iceberg_allowed
+            buf.push(1); // oco_allowed
+            buf.push(0); // oto_allowed
+            buf.push(1); // quote_order_qty_market_allowed
+            buf.push(1); // allow_trailing_stop
+            buf.push(1); // cancel_replace_allowed
+            buf.push(0); // amend_allowed
+            buf.push(1); // is_spot_trading_allowed
+            buf.push(u8::from(margin));
+            buf.push(1); // default_self_trade_prevention_mode
+            buf.push(1); // allowed_self_trade_prevention_modes
+            buf.push(0); // peg_instructions_allowed
+            buf.resize(buf.len() + padding, 0xff);
+            buf.extend_from_slice(&create_group_header(0, 2));
 
-        // Symbol 2: ETHUSDT
-        buf.push(0); // status
-        buf.push(8); // base_asset_precision
-        buf.push(8); // quote_asset_precision
-        buf.push(8); // base_commission_precision
-        buf.push(8); // quote_commission_precision
-        buf.extend_from_slice(&0b0000_0011_u16.to_le_bytes()); // order_types
-        buf.push(1); // iceberg_allowed
-        buf.push(1); // oco_allowed
-        buf.push(0); // oto_allowed
-        buf.push(1); // quote_order_qty_market_allowed
-        buf.push(1); // allow_trailing_stop
-        buf.push(1); // cancel_replace_allowed
-        buf.push(0); // amend_allowed
-        buf.push(1); // is_spot_trading_allowed
-        buf.push(1); // is_margin_trading_allowed
-        buf.push(0); // default_self_trade_prevention_mode
-        buf.push(0); // allowed_self_trade_prevention_modes
-        buf.push(0); // peg_instructions_allowed
-        buf.resize(buf.len() + padding, 0xff);
-        buf.extend_from_slice(&create_group_header(0, 0)); // No filters
-        buf.extend_from_slice(&create_group_header(0, 0)); // No permission sets
-        write_var_string(&mut buf, "ETHUSDT");
-        write_var_string(&mut buf, "ETH");
-        write_var_string(&mut buf, "USDT");
+            for (template_id, exponent, values) in [
+                (PRICE_FILTER_TEMPLATE_ID, price_exp, [2_i64, 10_000_000, 1]),
+                (LOT_SIZE_FILTER_TEMPLATE_ID, qty_exp, [6, 900_000_000, 3]),
+            ] {
+                write_filter_header(&mut buf, 25, template_id, version);
+                buf.push(exponent as u8);
+
+                for value in values {
+                    buf.extend_from_slice(&value.to_le_bytes());
+                }
+            }
+
+            buf.extend_from_slice(&create_group_header(0, 0)); // No permission sets
+            write_var_string(&mut buf, symbol);
+            write_var_string(&mut buf, base);
+            write_var_string(&mut buf, "USDT");
+        }
+
+        buf.extend_from_slice(&create_group_header(0, 0)); // No SORs
 
         let info = decode_exchange_info(&buf).unwrap();
+        let ts = UnixNanos::from(1_700_000_000_000_000_000_u64);
 
         assert_eq!(info.symbols.len(), 2);
-        assert_eq!(info.symbols[0].symbol, "BTCUSDT");
-        assert_eq!(info.symbols[0].base_asset, "BTC");
-        assert!(!info.symbols[0].is_margin_trading_allowed);
 
-        assert_eq!(info.symbols[1].symbol, "ETHUSDT");
-        assert_eq!(info.symbols[1].base_asset, "ETH");
-        assert!(info.symbols[1].is_margin_trading_allowed);
+        for (symbol, (name, base, margin, status, price_exp, qty_exp)) in
+            info.symbols.iter().zip(rows)
+        {
+            assert_eq!(symbol.symbol, name);
+            assert_eq!(symbol.base_asset, base);
+            assert_eq!(symbol.quote_asset, "USDT");
+            assert_eq!(symbol.is_margin_trading_allowed, margin);
+            assert_eq!(symbol.status, u8::from(status));
+            assert_eq!(
+                symbol.filters.price_filter,
+                Some(BinancePriceFilterSbe {
+                    price_exponent: price_exp,
+                    min_price: 2,
+                    max_price: 10_000_000,
+                    tick_size: 1,
+                })
+            );
+            assert_eq!(
+                symbol.filters.lot_size_filter,
+                Some(BinanceLotSizeFilterSbe {
+                    qty_exponent: qty_exp,
+                    min_qty: 6,
+                    max_qty: 900_000_000,
+                    step_size: 3,
+                })
+            );
+            let action = MarketStatusAction::from(SymbolStatus::from(symbol.status));
+            let instrument = parse_spot_instrument_sbe(symbol, ts, ts);
+
+            if status == SymbolStatus::Break {
+                assert_eq!(action, MarketStatusAction::Pause);
+                assert_eq!(
+                    instrument.unwrap_err().to_string(),
+                    "Symbol 'ETHUSDT' is not trading (status: 3)"
+                );
+                continue;
+            }
+
+            let instrument = instrument.unwrap();
+            assert_eq!(action, MarketStatusAction::Trading);
+            assert_eq!(instrument.id().to_string(), format!("{name}.BINANCE"));
+            assert_eq!(instrument.price_precision(), price_exp.unsigned_abs());
+            assert_eq!(instrument.size_precision(), qty_exp.unsigned_abs());
+        }
     }
 
     #[rstest]

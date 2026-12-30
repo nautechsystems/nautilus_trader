@@ -56,6 +56,12 @@ pub type StopDependencies = Rc<dyn Fn(Option<ActorId>) -> anyhow::Result<()>>;
 /// [`DataActor`](nautilus_common::actor::DataActor). It does not deref to
 /// [`DataActorCore`]; normal strategy logic should use facade methods on the
 /// strategy value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingStrategyCommand {
+    Cancel,
+    Modify,
+}
+
 pub struct StrategyCore {
     pub(crate) actor: DataActorCore,
     /// The strategy configuration.
@@ -67,6 +73,7 @@ pub struct StrategyCore {
     pub(crate) portfolio: Option<Rc<RefCell<Portfolio>>>,
     pub(crate) gtd_timers: AHashMap<ClientOrderId, Ustr>,
     pub(crate) managed_time_event_last_id: Option<UUID4>,
+    pub(crate) pending_command_causation: Option<(PendingStrategyCommand, ClientOrderId, UUID4)>,
     pub(crate) is_exiting: bool,
     pub(crate) pending_stop: bool,
     pub(crate) market_exit_attempts: u64,
@@ -192,6 +199,7 @@ impl StrategyCore {
             portfolio: None,
             gtd_timers: AHashMap::new(),
             managed_time_event_last_id: None,
+            pending_command_causation: None,
             is_exiting: false,
             pending_stop: false,
             market_exit_attempts: 0,
@@ -418,6 +426,7 @@ impl StrategyCore {
         }
 
         self.managed_time_event_last_id = None;
+        self.pending_command_causation = None;
         self.reset_market_exit_state();
 
         if let Some(manager) = &mut self.order_manager {
@@ -928,36 +937,19 @@ mod tests {
         let core = registered_test_core();
         let orders = core.order();
 
-        let market = orders.market(
-            InstrumentId::from("BTCUSDT.BINANCE"),
-            OrderSide::Buy,
-            Quantity::from("1.0"),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
-        let limit = orders.limit(
-            InstrumentId::from("BTCUSDT.BINANCE"),
-            OrderSide::Sell,
-            Quantity::from("2.0"),
-            Price::from("100.00"),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+        let market = orders
+            .market()
+            .instrument_id(InstrumentId::from("BTCUSDT.BINANCE"))
+            .order_side(OrderSide::Buy)
+            .quantity(Quantity::from("1.0"))
+            .call();
+        let limit = orders
+            .limit()
+            .instrument_id(InstrumentId::from("BTCUSDT.BINANCE"))
+            .order_side(OrderSide::Sell)
+            .quantity(Quantity::from("2.0"))
+            .price(Price::from("100.00"))
+            .call();
 
         assert_eq!(market.order_type(), OrderType::Market);
         assert_eq!(
@@ -980,140 +972,105 @@ mod tests {
         let expire_time = UnixNanos::from(1_000);
         let display_qty = Quantity::from("0.5");
 
-        let stop_market = orders.stop_market(
-            instrument_id,
-            OrderSide::Buy,
-            Quantity::from("1.0"),
-            Price::from("99.00"),
-            Some(TriggerType::LastPrice),
-            Some(TimeInForce::Gtd),
-            Some(expire_time),
-            Some(true),
-            Some(false),
-            Some(display_qty),
-            Some(TriggerType::BidAsk),
-            Some(trigger_instrument_id),
-            None,
-            None,
-            None,
-            None,
-        );
-        let stop_limit = orders.stop_limit(
-            instrument_id,
-            OrderSide::Sell,
-            Quantity::from("1.1"),
-            Price::from("101.00"),
-            Price::from("100.50"),
-            Some(TriggerType::LastPrice),
-            Some(TimeInForce::Gtd),
-            Some(expire_time),
-            Some(true),
-            Some(false),
-            Some(false),
-            Some(display_qty),
-            Some(TriggerType::BidAsk),
-            Some(trigger_instrument_id),
-            None,
-            None,
-            None,
-            None,
-        );
-        let market_to_limit = orders.market_to_limit(
-            instrument_id,
-            OrderSide::Buy,
-            Quantity::from("1.2"),
-            Some(TimeInForce::Gtd),
-            Some(expire_time),
-            Some(true),
-            Some(false),
-            Some(display_qty),
-            None,
-            None,
-            None,
-            None,
-        );
-        let market_if_touched = orders.market_if_touched(
-            instrument_id,
-            OrderSide::Sell,
-            Quantity::from("1.3"),
-            Price::from("98.50"),
-            Some(TriggerType::LastPrice),
-            Some(TimeInForce::Gtd),
-            Some(expire_time),
-            Some(false),
-            Some(false),
-            Some(TriggerType::BidAsk),
-            Some(trigger_instrument_id),
-            None,
-            None,
-            None,
-            None,
-        );
-        let limit_if_touched = orders.limit_if_touched(
-            instrument_id,
-            OrderSide::Buy,
-            Quantity::from("1.4"),
-            Price::from("97.50"),
-            Price::from("97.00"),
-            Some(TriggerType::LastPrice),
-            Some(TimeInForce::Gtd),
-            Some(expire_time),
-            Some(true),
-            Some(false),
-            Some(false),
-            Some(display_qty),
-            Some(TriggerType::BidAsk),
-            Some(trigger_instrument_id),
-            None,
-            None,
-            None,
-            None,
-        );
-        let trailing_stop_market = orders.trailing_stop_market(
-            instrument_id,
-            OrderSide::Sell,
-            Quantity::from("1.5"),
-            Decimal::new(25, 2),
-            Some(TrailingOffsetType::Price),
-            Some(Price::from("105.00")),
-            Some(Price::from("104.50")),
-            Some(TriggerType::LastPrice),
-            Some(TimeInForce::Gtd),
-            Some(expire_time),
-            Some(false),
-            Some(false),
-            Some(display_qty),
-            Some(TriggerType::BidAsk),
-            Some(trigger_instrument_id),
-            None,
-            None,
-            None,
-            None,
-        );
-        let trailing_stop_limit = orders.trailing_stop_limit(
-            instrument_id,
-            OrderSide::Buy,
-            Quantity::from("1.6"),
-            Price::from("96.00"),
-            Decimal::new(10, 2),
-            Decimal::new(50, 2),
-            Some(TrailingOffsetType::Price),
-            Some(Price::from("97.00")),
-            Some(Price::from("96.50")),
-            Some(TriggerType::LastPrice),
-            Some(TimeInForce::Gtd),
-            Some(expire_time),
-            Some(true),
-            Some(false),
-            Some(false),
-            Some(display_qty),
-            Some(TriggerType::BidAsk),
-            Some(trigger_instrument_id),
-            None,
-            None,
-            None,
-            None,
-        );
+        let stop_market = orders
+            .stop_market()
+            .instrument_id(instrument_id)
+            .order_side(OrderSide::Buy)
+            .quantity(Quantity::from("1.0"))
+            .trigger_price(Price::from("99.00"))
+            .trigger_type(TriggerType::LastPrice)
+            .time_in_force(TimeInForce::Gtd)
+            .expire_time(expire_time)
+            .reduce_only(true)
+            .display_qty(display_qty)
+            .emulation_trigger(TriggerType::BidAsk)
+            .trigger_instrument_id(trigger_instrument_id)
+            .call();
+        let stop_limit = orders
+            .stop_limit()
+            .instrument_id(instrument_id)
+            .order_side(OrderSide::Sell)
+            .quantity(Quantity::from("1.1"))
+            .price(Price::from("101.00"))
+            .trigger_price(Price::from("100.50"))
+            .trigger_type(TriggerType::LastPrice)
+            .time_in_force(TimeInForce::Gtd)
+            .expire_time(expire_time)
+            .post_only(true)
+            .display_qty(display_qty)
+            .emulation_trigger(TriggerType::BidAsk)
+            .trigger_instrument_id(trigger_instrument_id)
+            .call();
+        let market_to_limit = orders
+            .market_to_limit()
+            .instrument_id(instrument_id)
+            .order_side(OrderSide::Buy)
+            .quantity(Quantity::from("1.2"))
+            .time_in_force(TimeInForce::Gtd)
+            .expire_time(expire_time)
+            .reduce_only(true)
+            .display_qty(display_qty)
+            .call();
+        let market_if_touched = orders
+            .market_if_touched()
+            .instrument_id(instrument_id)
+            .order_side(OrderSide::Sell)
+            .quantity(Quantity::from("1.3"))
+            .trigger_price(Price::from("98.50"))
+            .trigger_type(TriggerType::LastPrice)
+            .time_in_force(TimeInForce::Gtd)
+            .expire_time(expire_time)
+            .emulation_trigger(TriggerType::BidAsk)
+            .trigger_instrument_id(trigger_instrument_id)
+            .call();
+        let limit_if_touched = orders
+            .limit_if_touched()
+            .instrument_id(instrument_id)
+            .order_side(OrderSide::Buy)
+            .quantity(Quantity::from("1.4"))
+            .price(Price::from("97.50"))
+            .trigger_price(Price::from("97.00"))
+            .trigger_type(TriggerType::LastPrice)
+            .time_in_force(TimeInForce::Gtd)
+            .expire_time(expire_time)
+            .post_only(true)
+            .display_qty(display_qty)
+            .emulation_trigger(TriggerType::BidAsk)
+            .trigger_instrument_id(trigger_instrument_id)
+            .call();
+        let trailing_stop_market = orders
+            .trailing_stop_market()
+            .instrument_id(instrument_id)
+            .order_side(OrderSide::Sell)
+            .quantity(Quantity::from("1.5"))
+            .trailing_offset(Decimal::new(25, 2))
+            .activation_price(Price::from("105.00"))
+            .trigger_price(Price::from("104.50"))
+            .trigger_type(TriggerType::LastPrice)
+            .time_in_force(TimeInForce::Gtd)
+            .expire_time(expire_time)
+            .display_qty(display_qty)
+            .emulation_trigger(TriggerType::BidAsk)
+            .trigger_instrument_id(trigger_instrument_id)
+            .call();
+        let trailing_stop_limit = orders
+            .trailing_stop_limit()
+            .instrument_id(instrument_id)
+            .order_side(OrderSide::Buy)
+            .quantity(Quantity::from("1.6"))
+            .price(Price::from("96.00"))
+            .limit_offset(Decimal::new(10, 2))
+            .trailing_offset(Decimal::new(50, 2))
+            .activation_price(Price::from("97.00"))
+            .trigger_price(Price::from("96.50"))
+            .trigger_type(TriggerType::LastPrice)
+            .time_in_force(TimeInForce::Gtd)
+            .expire_time(expire_time)
+            .post_only(true)
+            .display_qty(display_qty)
+            .emulation_trigger(TriggerType::BidAsk)
+            .trigger_instrument_id(trigger_instrument_id)
+            .call();
         let mut list_orders = vec![market_to_limit.clone(), stop_limit.clone()];
         let order_list = orders.create_list(&mut list_orders, expire_time);
 

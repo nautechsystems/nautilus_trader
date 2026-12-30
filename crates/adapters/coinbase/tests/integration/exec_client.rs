@@ -73,14 +73,17 @@ use nautilus_live::{
 };
 use nautilus_model::{
     accounts::{AccountAny, CashAccount},
-    enums::{AccountType, OmsType, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
+    enums::{
+        AccountType, OmsType, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce,
+        TriggerType,
+    },
     events::{AccountState, OrderEventAny, OrderPendingCancel},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId,
         TradeId, TraderId, VenueOrderId,
     },
     instruments::{Instrument, InstrumentAny, stubs::currency_pair_btcusdt},
-    orders::{Order, OrderList, builder::OrderTestBuilder, stubs::TestOrderEventStubs},
+    orders::{Order, OrderAny, OrderList, builder::OrderTestBuilder, stubs::TestOrderEventStubs},
     position::Position,
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
@@ -1882,6 +1885,7 @@ fn make_cancel_order(
         UnixNanos::default(),
         None,
         None,
+        None,
     )
 }
 
@@ -2029,6 +2033,179 @@ async fn test_exec_submit_order_denies_unsupported_time_in_force(
 }
 
 #[rstest]
+#[case::market_gtc(OrderType::Market, OrderSide::Sell, TimeInForce::Gtc)]
+#[case::market_ioc(OrderType::Market, OrderSide::Sell, TimeInForce::Ioc)]
+#[case::market_fok(OrderType::Market, OrderSide::Sell, TimeInForce::Fok)]
+#[case::limit_buy_gtc(OrderType::Limit, OrderSide::Buy, TimeInForce::Gtc)]
+#[case::limit_buy_gtd(OrderType::Limit, OrderSide::Buy, TimeInForce::Gtd)]
+#[case::limit_buy_fok(OrderType::Limit, OrderSide::Buy, TimeInForce::Fok)]
+#[case::limit_sell_gtc(OrderType::Limit, OrderSide::Sell, TimeInForce::Gtc)]
+#[case::limit_sell_gtd(OrderType::Limit, OrderSide::Sell, TimeInForce::Gtd)]
+#[case::limit_sell_fok(OrderType::Limit, OrderSide::Sell, TimeInForce::Fok)]
+#[case::stop_limit_buy_gtc(OrderType::StopLimit, OrderSide::Buy, TimeInForce::Gtc)]
+#[case::stop_limit_buy_gtd(OrderType::StopLimit, OrderSide::Buy, TimeInForce::Gtd)]
+#[case::stop_limit_sell_gtc(OrderType::StopLimit, OrderSide::Sell, TimeInForce::Gtc)]
+#[case::stop_limit_sell_gtd(OrderType::StopLimit, OrderSide::Sell, TimeInForce::Gtd)]
+#[tokio::test]
+async fn test_submit_order_denies_unsupported_quote_qty(
+    #[case] order_type: OrderType,
+    #[case] side: OrderSide,
+    #[case] time_in_force: TimeInForce,
+) {
+    let order = order_builder(order_type, side, time_in_force, true).build();
+    assert_submit_order_denies_quote_qty(&order).await;
+}
+
+#[rstest]
+#[case::market_gtc(OrderType::Market, TimeInForce::Gtc)]
+#[case::market_ioc(OrderType::Market, TimeInForce::Ioc)]
+#[case::market_fok(OrderType::Market, TimeInForce::Fok)]
+#[case::limit_fok(OrderType::Limit, TimeInForce::Fok)]
+#[case::stop_limit_gtc(OrderType::StopLimit, TimeInForce::Gtc)]
+#[case::stop_limit_gtd(OrderType::StopLimit, TimeInForce::Gtd)]
+#[tokio::test]
+async fn test_submit_order_denies_unsupported_post_only(
+    #[case] order_type: OrderType,
+    #[case] time_in_force: TimeInForce,
+    #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
+) {
+    let order = order_builder(order_type, side, time_in_force, false)
+        .post_only(true)
+        .build();
+
+    if order_type != OrderType::Market {
+        assert_exec_submit_order_denied(&order, "UNSUPPORTED_POST_ONLY").await;
+    }
+
+    assert_http_submit_order_error(
+        &order,
+        true,
+        "Post-only orders on Coinbase require LIMIT with GTC or GTD",
+    )
+    .await;
+}
+
+#[rstest]
+#[case::limit_gtc(OrderType::Limit, TimeInForce::Gtc)]
+#[case::limit_gtd(OrderType::Limit, TimeInForce::Gtd)]
+#[case::limit_fok(OrderType::Limit, TimeInForce::Fok)]
+#[case::stop_limit_gtc(OrderType::StopLimit, TimeInForce::Gtc)]
+#[case::stop_limit_gtd(OrderType::StopLimit, TimeInForce::Gtd)]
+#[tokio::test]
+async fn test_exec_submit_order_denies_display_qty(
+    #[case] order_type: OrderType,
+    #[case] time_in_force: TimeInForce,
+    #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
+    #[values("0.00", "0.01", "0.02")] display_qty: &str,
+) {
+    let order = order_builder(order_type, side, time_in_force, false)
+        .display_qty(Quantity::from(display_qty))
+        .build();
+    assert_exec_submit_order_denied(
+        &order,
+        "VALIDATION_FAILED: Coinbase does not support display quantities",
+    )
+    .await;
+}
+
+#[rstest]
+#[case(TriggerType::MarkPrice)]
+#[case(TriggerType::IndexPrice)]
+#[case(TriggerType::BidAsk)]
+#[case(TriggerType::DoubleLast)]
+#[case(TriggerType::DoubleBidAsk)]
+#[case(TriggerType::LastOrBidAsk)]
+#[case(TriggerType::MidPoint)]
+#[tokio::test]
+async fn test_exec_submit_order_denies_unsupported_trigger_type(
+    #[case] trigger_type: TriggerType,
+    #[values(TimeInForce::Gtc, TimeInForce::Gtd)] time_in_force: TimeInForce,
+    #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
+) {
+    let order = order_builder(OrderType::StopLimit, side, time_in_force, false)
+        .trigger_type(trigger_type)
+        .build();
+    let reason =
+        format!("VALIDATION_FAILED: Coinbase does not support trigger type {trigger_type}");
+    assert_exec_submit_order_denied(&order, &reason).await;
+}
+
+#[tokio::test]
+async fn test_submit_order_denies_quote_qty_before_unsupported_instructions() {
+    let order = order_builder(OrderType::StopLimit, OrderSide::Buy, TimeInForce::Gtc, true)
+        .post_only(true)
+        .display_qty(Quantity::from("0.01"))
+        .trigger_type(TriggerType::MarkPrice)
+        .build();
+    assert_submit_order_denies_quote_qty(&order).await;
+}
+
+async fn assert_submit_order_denies_quote_qty(order: &OrderAny) {
+    assert_exec_submit_order_denied(order, "UNSUPPORTED_QUOTE_QUANTITY").await;
+    assert_http_submit_order_error(
+        order,
+        order.is_post_only(),
+        "The Coinbase adapter supports quote quantity only for MARKET BUY orders",
+    )
+    .await;
+}
+
+async fn assert_exec_submit_order_denied(order: &OrderAny, reason: &str) {
+    let state = TestState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) =
+        make_exec_client_with_events_and_cache(addr, AccountType::Cash);
+    client.start().unwrap();
+    let instrument = bootstrap_btc_usd_instrument(&create_http_client(addr)).await;
+    client.on_instrument(instrument);
+    submit_order(&client, &cache, order);
+    let event = rx.try_recv().expect("missing OrderDenied");
+
+    let ExecutionEvent::Order(OrderEventAny::Denied(denied)) = event else {
+        panic!("Expected OrderDenied, was {event:?}");
+    };
+
+    assert_eq!(denied.trader_id, order.trader_id());
+    assert_eq!(denied.strategy_id, order.strategy_id());
+    assert_eq!(denied.instrument_id, order.instrument_id());
+    assert_eq!(denied.client_order_id, order.client_order_id());
+    assert_eq!(denied.reason.as_str(), reason);
+    assert_eq!(
+        rx.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
+    assert!(state.requests_for("/orders").is_empty());
+}
+
+async fn assert_http_submit_order_error(order: &OrderAny, post_only: bool, message: &str) {
+    let state = TestState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let client = create_http_client(addr);
+    let result = client
+        .submit_order(
+            order.client_order_id(),
+            order.instrument_id(),
+            order.order_side(),
+            order.order_type(),
+            order.quantity(),
+            order.time_in_force(),
+            order.price(),
+            order.trigger_price(),
+            order.expire_time(),
+            post_only,
+            order.is_quote_quantity(),
+            None,
+            None,
+            false,
+            None,
+        )
+        .await;
+
+    assert_eq!(result.unwrap_err().to_string(), message);
+    assert!(state.requests_for("/orders").is_empty());
+}
+
+#[rstest]
 #[case::market_gtc(
     OrderType::Market,
     TimeInForce::Gtc,
@@ -2093,55 +2270,67 @@ async fn test_exec_submit_order_denies_unsupported_time_in_force(
 async fn test_exec_submit_order_transmits_supported_configuration(
     #[case] order_type: OrderType,
     #[case] time_in_force: TimeInForce,
-    #[case] expected_configuration: Value,
+    #[case] mut expected_configuration: Value,
+    #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
 ) {
+    if order_type == OrderType::StopLimit && side == OrderSide::Sell {
+        let key = match time_in_force {
+            TimeInForce::Gtc => "stop_limit_stop_limit_gtc",
+            TimeInForce::Gtd => "stop_limit_stop_limit_gtd",
+            _ => unreachable!(),
+        };
+
+        expected_configuration[key]["stop_direction"] = json!("STOP_DIRECTION_STOP_DOWN");
+    }
+
+    let mut builder = order_builder(order_type, side, time_in_force, false);
+    let order = builder.build();
+    assert_exec_submit_order_configuration(&order, &expected_configuration).await;
+
+    if order_type == OrderType::StopLimit {
+        let order = builder.trigger_type(TriggerType::LastPrice).build();
+        assert_exec_submit_order_configuration(&order, &expected_configuration).await;
+    } else if order_type == OrderType::Limit
+        && matches!(time_in_force, TimeInForce::Gtc | TimeInForce::Gtd)
+    {
+        let key = if time_in_force == TimeInForce::Gtc {
+            "limit_limit_gtc"
+        } else {
+            "limit_limit_gtd"
+        };
+
+        expected_configuration[key]["post_only"] = json!(false);
+        let order = builder.post_only(false).build();
+        assert_exec_submit_order_configuration(&order, &expected_configuration).await;
+    }
+}
+
+#[rstest]
+#[case::gtc(TimeInForce::Gtc, "market_market_ioc")]
+#[case::ioc(TimeInForce::Ioc, "market_market_ioc")]
+#[case::fok(TimeInForce::Fok, "market_market_fok")]
+#[tokio::test]
+async fn test_exec_submit_order_market_buy_with_quote_qty(
+    #[case] time_in_force: TimeInForce,
+    #[case] key: &str,
+) {
+    let expected = json!({key: {"quote_size": "123.45"}});
+    let order = order_builder(OrderType::Market, OrderSide::Buy, time_in_force, true).build();
+    assert_exec_submit_order_configuration(&order, &expected).await;
+}
+
+async fn assert_exec_submit_order_configuration(order: &OrderAny, expected_configuration: &Value) {
     let state = TestState::default();
-    state.enqueue(
-        "/orders",
-        create_order_success_response("venue-accepted", "O-SUPPORTED-TIF"),
-    );
+    let mut response = create_order_success_response("venue-accepted", "O-SUPPORTED-TIF");
+    response["success_response"]["side"] = order.order_side().to_string().into();
+    state.enqueue("/orders", response);
     let addr = start_mock_server(state.clone()).await;
     let (mut client, mut rx, cache) =
         make_exec_client_with_events_and_cache(addr, AccountType::Cash);
     client.start().unwrap();
     let instrument = bootstrap_btc_usd_instrument(&create_http_client(addr)).await;
     client.on_instrument(instrument);
-    let mut builder = OrderTestBuilder::new(order_type);
-    builder
-        .trader_id(TraderId::from("TRADER-001"))
-        .strategy_id(StrategyId::from("S-SUPPORTED-TIF"))
-        .instrument_id(btc_usd_instrument_id())
-        .client_order_id(ClientOrderId::from("O-SUPPORTED-TIF"))
-        .side(OrderSide::Buy)
-        .quantity(Quantity::from("0.02"))
-        .price(Price::from("49000.00"))
-        .trigger_price(Price::from("49100.00"))
-        .time_in_force(time_in_force)
-        .post_only(matches!(
-            (order_type, time_in_force),
-            (OrderType::Limit, TimeInForce::Gtc | TimeInForce::Gtd)
-        ));
-
-    if time_in_force == TimeInForce::Gtd {
-        builder.expire_time(UnixNanos::from(1_800_000_000_000_000_000));
-    }
-
-    let order = builder.build();
-    cache
-        .borrow_mut()
-        .add_order(order.clone(), None, Some(*COINBASE_CLIENT_ID), false)
-        .unwrap();
-
-    client
-        .submit_order(SubmitOrder::from_order(
-            &order,
-            order.trader_id(),
-            Some(*COINBASE_CLIENT_ID),
-            None,
-            UUID4::new(),
-            UnixNanos::default(),
-        ))
-        .unwrap();
+    submit_order(&client, &cache, order);
 
     let event = rx.try_recv().expect("missing OrderSubmitted");
 
@@ -2164,7 +2353,57 @@ async fn test_exec_submit_order_transmits_supported_configuration(
     assert_eq!(accepted.venue_order_id, VenueOrderId::new("venue-accepted"));
     assert_eq!(requests.len(), 1);
     let body = requests[0].body.as_ref().expect("POST body captured");
-    assert_eq!(body["order_configuration"], expected_configuration);
+    assert_eq!(body["side"], order.order_side().to_string());
+    assert_eq!(&body["order_configuration"], expected_configuration);
+}
+
+fn order_builder(
+    order_type: OrderType,
+    side: OrderSide,
+    time_in_force: TimeInForce,
+    is_quote_quantity: bool,
+) -> OrderTestBuilder {
+    let quantity = if is_quote_quantity { "123.45" } else { "0.02" };
+    let mut builder = OrderTestBuilder::new(order_type);
+    builder
+        .trader_id(TraderId::from("TRADER-001"))
+        .strategy_id(StrategyId::from("S-SUPPORTED-TIF"))
+        .instrument_id(btc_usd_instrument_id())
+        .client_order_id(ClientOrderId::from("O-SUPPORTED-TIF"))
+        .side(side)
+        .quantity(Quantity::from(quantity))
+        .quote_quantity(is_quote_quantity)
+        .price(Price::from("49000.00"))
+        .trigger_price(Price::from("49100.00"))
+        .time_in_force(time_in_force)
+        .post_only(matches!(
+            (order_type, time_in_force),
+            (OrderType::Limit, TimeInForce::Gtc | TimeInForce::Gtd)
+        ));
+
+    if time_in_force == TimeInForce::Gtd {
+        builder.expire_time(UnixNanos::from(1_800_000_000_000_000_000));
+    }
+
+    builder
+}
+
+fn submit_order(client: &CoinbaseExecutionClient, cache: &RefCell<Cache>, order: &OrderAny) {
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, Some(*COINBASE_CLIENT_ID), false)
+        .unwrap();
+
+    client
+        .submit_order(SubmitOrder::from_order(
+            order,
+            order.trader_id(),
+            Some(*COINBASE_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+        ))
+        .unwrap();
 }
 
 #[rstest]
@@ -2326,6 +2565,7 @@ async fn test_exec_submit_order_list_denies_all_orders() {
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
     );
 
@@ -2707,6 +2947,7 @@ async fn test_exec_modify_order_http_failure_does_not_emit_modify_rejected() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     client.modify_order(cmd).unwrap();
@@ -2769,6 +3010,7 @@ async fn test_exec_batch_cancel_partial_failure_uses_child_cancel_identity() {
         cancels,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -2840,7 +3082,7 @@ async fn test_batch_cancel_repeated_target_resolves_each_command(#[values(1, 2)]
 
     let causes: Vec<_> = cancels.iter().map(|cmd| cmd.command_id).collect();
     for cause in &causes {
-        let mut pending = OrderPendingCancel::new(
+        let pending = OrderPendingCancel::new(
             order.trader_id(),
             order.strategy_id(),
             order.instrument_id(),
@@ -2851,8 +3093,9 @@ async fn test_batch_cancel_repeated_target_resolves_each_command(#[values(1, 2)]
             1.into(),
             false,
             Some(venue),
+            Some(*cause),
         );
-        pending.causation_id = Some(*cause);
+
         order.apply(OrderEventAny::PendingCancel(pending)).unwrap();
     }
 
@@ -2865,6 +3108,7 @@ async fn test_batch_cancel_repeated_target_resolves_each_command(#[values(1, 2)]
             cancels,
             UUID4::new(),
             0.into(),
+            None,
             None,
             None,
         ))
@@ -2954,6 +3198,7 @@ async fn test_exec_batch_cancel_http_failure_does_not_emit_cancel_rejected() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     client.batch_cancel_orders(cmd).unwrap();
@@ -2992,6 +3237,7 @@ async fn test_exec_batch_cancel_without_venue_id_does_not_emit_cancel_rejected()
         )],
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -3037,6 +3283,7 @@ async fn test_exec_cancel_all_http_failure_does_not_emit_cancel_rejected() {
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );

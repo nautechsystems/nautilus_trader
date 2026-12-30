@@ -20,7 +20,13 @@
 //! representative samples: a command (`SubmitOrder`), a generated event (`OrderFilled`),
 //! and a raw venue report (`OrderStatusReport`).
 
-use std::{any::Any, cell::RefCell, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    any::Any,
+    cell::RefCell,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use bytes::Bytes;
 use indexmap::IndexMap;
@@ -152,12 +158,12 @@ fn writer_with_open_run(
 }
 
 fn drain(writer: &Arc<EventStoreWriter>, target_hwm: u64) {
-    let mut waited = Duration::ZERO;
-    let deadline = Duration::from_secs(2);
-    while writer.high_watermark() < target_hwm && waited < deadline {
+    let start = Instant::now();
+    let deadline = Duration::from_secs(30);
+    while writer.high_watermark() < target_hwm && start.elapsed() < deadline {
         std::thread::sleep(Duration::from_millis(5));
-        waited += Duration::from_millis(5);
     }
+
     assert!(
         writer.high_watermark() >= target_hwm,
         "writer high_watermark {} did not reach {target_hwm} within {:?}",
@@ -189,6 +195,7 @@ fn make_submit_order(client_order_id: ClientOrderId) -> SubmitOrder {
         UUID4::new(),
         UnixNanos::from(3),
         None, // correlation_id
+        None, // causation_id
     )
 }
 

@@ -4204,6 +4204,7 @@ mod tests {
                 UUID4::new(),
                 clock.borrow().timestamp_ns(),
                 None,
+                None,
             );
             get_actor_unchecked::<TestExecutionAlgorithm>(&exec_algorithm_id.inner())
                 .execute(TradingCommand::SubmitOrder(submit))

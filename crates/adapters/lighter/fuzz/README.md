@@ -1,8 +1,8 @@
-# Lighter signing fuzz targets
+# Lighter Fuzz Targets
 
-Coverage-guided fuzz targets for the cryptographic primitives, L2 transaction hash pipeline, and
-auth-token hash. Run them whenever the signing surface changes, especially before relying on the
-signer against a live venue.
+Coverage-guided fuzz targets for Lighter signing, wire decoding, report parsing, and numeric
+conversion. Run them when the signing surface, wire models, or parsers change, especially before
+relying on the adapter against a live venue.
 
 The ordinary targets are binary targets of `nautilus-lighter` behind its `fuzz` feature. The
 workspace pins `libfuzzer-sys`, and `nautilus-live` owns the shared libFuzzer integration. The
@@ -23,15 +23,19 @@ rustup toolchain install nightly
 
 ## Adapter targets
 
-| Target                    | What it stresses                                                             |
-| ------------------------- | ---------------------------------------------------------------------------- |
-| `fuzz-verify`             | `PublicKey::verify` against arbitrary `(pk, msg, sig)` byte triples.         |
-| `fuzz-point-decode`       | `Point::decode` panic-freedom and decode/encode/decode round trip.           |
-| `fuzz-signature-codec`    | `Signature::from_le_bytes_reduce` canonicality and codec idempotence.        |
-| `fuzz-hash-no-pad`        | `hash_n_to_m_no_pad` panic-freedom, output length, and determinism.          |
-| `fuzz-auth-message`       | `hash_auth_message` panic-freedom over arbitrary UTF-8.                      |
-| `fuzz-compute-tx-hash`    | `compute_tx_hash` over arbitrary `CreateOrderTxInfo` body fields.            |
-| `fuzz-scalar-mul-ct-diff` | `scalar_mul_ct` vs `scalar_mul` differential on every `(scalar, base)` pair. |
+| Target                    | What it stresses                                                                                               |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `fuzz-verify`             | `PublicKey::verify` against arbitrary `(pk, msg, sig)` byte triples.                                           |
+| `fuzz-point-decode`       | `Point::decode` panic-freedom and decode/encode/decode round trip.                                             |
+| `fuzz-signature-codec`    | `Signature::from_le_bytes_reduce` canonicality and codec idempotence.                                          |
+| `fuzz-hash-no-pad`        | `hash_n_to_m_no_pad` panic-freedom, output length, and determinism.                                            |
+| `fuzz-auth-message`       | `hash_auth_message` panic-freedom over arbitrary UTF-8.                                                        |
+| `fuzz-compute-tx-hash`    | `compute_tx_hash` over arbitrary `CreateOrderTxInfo` body fields.                                              |
+| `fuzz-scalar-mul-ct-diff` | `scalar_mul_ct` vs `scalar_mul` differential on every `(scalar, base)` pair.                                   |
+| `fuzz-ws-decode`          | `LighterWsFrame` streaming parsers and `LighterBinaryOptionMarketStatsFrame` JSON round trips.                 |
+| `fuzz-rest-decode`        | REST decode, instrument discovery and registry, snapshots, trades, bars, funding, and orders.                  |
+| `fuzz-exec-report`        | Order, fill, and perpetual/binary option position reports, plus balance, margin, and account-state conversion. |
+| `fuzz-numeric-parse`      | Tick and decimal price/quantity bounds, funding-rate sign, and timestamp scaling round trips.                  |
 
 Direct adapter-target runs disable the workspace's fat-LTO release setting because it is
 incompatible with sanitizer-coverage linking. The shared runner sets this environment override
@@ -65,6 +69,28 @@ scripts/fuzz-adapter.sh lighter 600 scalar
 
 Corpora accumulate under `crates/adapters/lighter/corpus/<target>/`. Crash artifacts land under
 `crates/adapters/lighter/artifacts/<target>/`.
+
+## Seeds
+
+The JSON targets (`fuzz-ws-decode`, `fuzz-rest-decode`, and `fuzz-exec-report`) benefit from
+captured payloads in `crates/adapters/lighter/test_data/`. Pass the target corpus directory first
+so libFuzzer writes new inputs there, and `test_data/` second as a read-only seed directory:
+
+```bash
+mkdir -p crates/adapters/lighter/corpus/fuzz-ws-decode
+CARGO_PROFILE_RELEASE_LTO=false cargo +nightly fuzz run fuzz-ws-decode \
+  crates/adapters/lighter/corpus/fuzz-ws-decode \
+  crates/adapters/lighter/test_data \
+  --fuzz-dir crates/adapters/lighter \
+  --features fuzz \
+  -- \
+  -max_total_time=60
+```
+
+`fuzz-ws-decode`, `fuzz-rest-decode`, and `fuzz-exec-report` deserialize venue channels and symbols
+into process-wide `Ustr` storage, so run long sessions in bounded, recycled worker slices (for
+example via `scripts/fuzz-adapter.sh lighter` or `-max_total_time=...`). `fuzz-numeric-parse` and
+the signing targets unpack bytes directly and need no JSON seeds.
 
 ## Pornin differential targets
 

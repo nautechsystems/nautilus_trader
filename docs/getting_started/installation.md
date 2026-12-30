@@ -27,7 +27,7 @@ Continuous CI coverage comes from the GitHub Actions runners we build on:
 
 On Linux, check glibc with `ldd --version`. The supported Ubuntu baseline uses glibc 2.35.
 The wheel's `manylinux` tag gives its minimum glibc version. For example, the
-[2.0.0rc11 Linux wheels](https://pypi.org/project/nautilus-trader/2.0.0rc11/#files)
+[2.0.0rc12 Linux wheels](https://pypi.org/project/nautilus-trader/2.0.0rc12/#files)
 use `manylinux_2_34` for glibc 2.34 or newer.
 
 For PyPI binary wheels, use Python 3.13-3.15. Install [nautilus_trader](https://pypi.org/project/nautilus_trader/)
@@ -81,6 +81,8 @@ Build from source when you need local Rust changes, a debug build, or a platform
 To install the latest compatible stable 1.x wheel, select 1.x explicitly.
 [Version 1.231.0](https://pypi.org/project/nautilus-trader/1.231.0/) supports Python 3.12-3.14.
 On Python 3.15, omitting `--pre` alone can still select a 2.x release candidate.
+The 1.231.0 macOS wheels need macOS 26 or later. On macOS 15 with Python 3.12-3.14, the following
+command selects 1.230.0.
 
 ```bash
 uv pip install -U --prerelease disallow --only-binary nautilus-trader "nautilus_trader<2"
@@ -120,10 +122,10 @@ uv pip install -U --prerelease disallow "nautilus_trader<2" --extra-index-url=ht
 
 :::tip
 To install a specific 2.x release candidate, omit `--prerelease disallow` and pin the version.
-This example installs `2.0.0rc11`.
+This example installs `2.0.0rc12`.
 
 ```bash
-uv pip install -U "nautilus_trader==2.0.0rc11" --extra-index-url=https://packages.nautechsystems.io/simple
+uv pip install -U "nautilus_trader==2.0.0rc12" --extra-index-url=https://packages.nautechsystems.io/simple
 ```
 
 :::
@@ -152,12 +154,15 @@ We do not recommend using development wheels in production environments, such as
 controlling real capital.
 :::
 
-Use `--pre` to include development wheels and release candidates. The following command
-installs the highest compatible version, which can be a release candidate.
+To install a development wheel, replace `<version>` with its complete version from the
+[available versions](#available-versions):
 
 ```bash
-uv pip install -U --pre nautilus_trader --index-url=https://packages.nautechsystems.io/simple
+uv pip install -U "nautilus_trader==<version>" --index-url=https://packages.nautechsystems.io/simple
 ```
+
+The `--pre` flag alone installs the highest compatible version. That version can be a release candidate,
+because `2.0.0rcN` sorts above `2.0.0aYYYYMMDD` and `2.0.0.devYYYYMMDD+run`.
 
 The installed import name is still `nautilus_trader`. Run this command outside the checkout's
 `python/` directory and its subdirectories to avoid the [uv version filter](#uv-resolves-an-older-version-inside-the-repository).

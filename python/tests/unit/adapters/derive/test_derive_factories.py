@@ -17,6 +17,7 @@ Test derive factories behavior.
 """
 
 from decimal import Decimal
+from typing import Any
 
 import pytest
 from unit.adapters.example_modules import load_example_module
@@ -32,6 +33,8 @@ from nautilus_trader.live import LiveNode
 from nautilus_trader.live import LiveRiskEngineConfig
 from nautilus_trader.model import AccountId
 from nautilus_trader.model import TraderId
+from nautilus_trader.testkit import ExecTester
+from nautilus_trader.testkit import ExecTesterConfig
 
 
 SMOKE_WALLET_ADDRESS = "0x0000000000000000000000000000000000000001"
@@ -116,28 +119,23 @@ def test_derive_exec_tester_runs_live_orders(monkeypatch: pytest.MonkeyPatch) ->
     """
     captured: dict[str, object] = {}
 
-    class CapturingExecTesterConfig:
+    def capture_exec_tester_config(**kwargs: Any) -> ExecTesterConfig:
         """
-        Collect capturing exec tester config tests.
+        Capture exec tester config.
         """
-
-        def __init__(self, **kwargs: object) -> None:
-            """
-            Initialize the instance.
-            """
-            captured["exec_tester_kwargs"] = kwargs
+        captured["exec_tester_kwargs"] = kwargs
+        return ExecTesterConfig(**kwargs)
 
     class CapturingNode:
         """
         Collect capturing node tests.
         """
 
-        def add_builtin_strategy(self, type_name: str, config: object) -> None:
+        def add_strategy(self, strategy: object) -> None:
             """
-            Add builtin strategy.
+            Add strategy.
             """
-            captured["strategy_type_name"] = type_name
-            captured["strategy_config"] = config
+            captured["strategy"] = strategy
 
         def run(self) -> None:
             """
@@ -197,12 +195,12 @@ def test_derive_exec_tester_runs_live_orders(monkeypatch: pytest.MonkeyPatch) ->
             captured["builder_args"] = (name, trader_id, environment)
             return CapturingBuilder()
 
-    monkeypatch.setattr(derive_exec_tester, "ExecTesterConfig", CapturingExecTesterConfig)
+    monkeypatch.setattr(derive_exec_tester, "ExecTesterConfig", capture_exec_tester_config)
     monkeypatch.setattr(derive_exec_tester, "LiveNode", CapturingLiveNode)
 
     derive_exec_tester.main()
 
-    assert captured["strategy_type_name"] == "ExecTester"
+    assert isinstance(captured["strategy"], ExecTester)
     kwargs = captured["exec_tester_kwargs"]
     assert isinstance(kwargs, dict)
     assert kwargs["enable_limit_buys"] is True

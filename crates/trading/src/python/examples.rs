@@ -13,10 +13,15 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Python bindings for the example strategy and actor configs.
+//! Python bindings for the example strategies and their configs.
 
-use nautilus_common::python::config_error_to_pyvalue_err;
+use std::fmt::Debug;
+
+use nautilus_common::{
+    actor::DataActorNative, component::Component, python::config_error_to_pyvalue_err,
+};
 use nautilus_core::python::to_pyvalue_err;
+use nautilus_indicators::average::ema::ExponentialMovingAverage;
 use nautilus_model::{
     data::BarType,
     enums::{BookType, TimeInForce},
@@ -26,10 +31,140 @@ use nautilus_model::{
 use pyo3::prelude::*;
 use rust_decimal::Decimal;
 
-use crate::examples::strategies::{
-    CompositeMarketMakerConfig, DeltaNeutralVolConfig, EmaCrossConfig, GridMarketMakerConfig,
-    HurstVpinDirectionalConfig, OrderBookImbalanceConfig,
+use crate::{
+    examples::strategies::{
+        CompositeMarketMaker, CompositeMarketMakerConfig, DeltaNeutralVol, DeltaNeutralVolConfig,
+        EmaCross, EmaCrossConfig, GridMarketMaker, GridMarketMakerConfig, HurstVpinDirectional,
+        HurstVpinDirectionalConfig, OrderBookImbalance, OrderBookImbalanceConfig,
+    },
+    native_component_class,
+    python::strategy::check_strategy_config,
+    strategy::{Strategy, StrategyNative},
 };
+
+native_component_class!(
+    /// Example composite market making strategy, which runs in Rust.
+    PyCompositeMarketMaker,
+    "CompositeMarketMaker",
+    "nautilus_trader.trading",
+    CompositeMarketMakerConfig,
+    CompositeMarketMaker,
+    |config: CompositeMarketMakerConfig| {
+        check_strategy_config(&config.base)?;
+        Ok(CompositeMarketMaker::new(config))
+    },
+);
+
+native_component_class!(
+    /// Example delta-neutral volatility strategy, which runs in Rust.
+    PyDeltaNeutralVol,
+    "DeltaNeutralVol",
+    "nautilus_trader.trading",
+    DeltaNeutralVolConfig,
+    DeltaNeutralVol,
+    |config: DeltaNeutralVolConfig| {
+        check_strategy_config(&config.base)?;
+        Ok(DeltaNeutralVol::new(config))
+    },
+);
+
+native_component_class!(
+    /// Example dual-EMA crossover strategy, which runs in Rust.
+    PyEmaCross,
+    "EmaCross",
+    "nautilus_trader.trading",
+    EmaCrossConfig,
+    EmaCross,
+    |config: EmaCrossConfig| {
+        check_strategy_config(&config.base)?;
+
+        for period in [config.fast_period, config.slow_period] {
+            ExponentialMovingAverage::new_checked(period, None).map_err(to_pyvalue_err)?;
+        }
+        Ok(EmaCross::from_config(config))
+    },
+);
+
+native_component_class!(
+    /// Example grid market making strategy, which runs in Rust.
+    PyGridMarketMaker,
+    "GridMarketMaker",
+    "nautilus_trader.trading",
+    GridMarketMakerConfig,
+    GridMarketMaker,
+    |config: GridMarketMakerConfig| {
+        check_strategy_config(&config.base)?;
+        Ok(GridMarketMaker::new(config))
+    },
+);
+
+native_component_class!(
+    /// Example directional strategy using Hurst and VPIN signals, which runs in Rust.
+    PyHurstVpinDirectional,
+    "HurstVpinDirectional",
+    "nautilus_trader.trading",
+    HurstVpinDirectionalConfig,
+    HurstVpinDirectional,
+    |config| HurstVpinDirectional::new_checked(config).map_err(config_error_to_pyvalue_err),
+);
+
+native_component_class!(
+    /// Example order book imbalance strategy, which runs in Rust.
+    PyOrderBookImbalance,
+    "OrderBookImbalance",
+    "nautilus_trader.trading",
+    OrderBookImbalanceConfig,
+    OrderBookImbalance,
+    |config| OrderBookImbalance::from_config(config).map_err(to_pyvalue_err),
+);
+
+/// Registers Rust strategies which Python constructs.
+pub trait NativeStrategyHost {
+    /// Adds a Rust strategy to the host.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the host rejects the strategy.
+    fn add_native_strategy<T>(&mut self, strategy: T) -> anyhow::Result<()>
+    where
+        T: Strategy + StrategyNative + DataActorNative + Component + Debug + 'static;
+}
+
+/// Registers `strategy` with `host` if it is an instance of an example strategy class.
+///
+/// Returns whether `strategy` is such an instance.
+///
+/// # Errors
+///
+/// Returns an error if the instance is already registered or the host rejects the strategy.
+pub fn add_example_strategy(
+    host: &mut impl NativeStrategyHost,
+    strategy: &Bound<'_, PyAny>,
+) -> PyResult<bool> {
+    macro_rules! add_first_match {
+        ($($class:ty),+ $(,)?) => {
+            $(
+                if let Ok(strategy) = strategy.cast::<$class>() {
+                    strategy
+                        .try_borrow_mut()?
+                        .register(|strategy| host.add_native_strategy(strategy))?;
+                    return Ok(true);
+                }
+            )+
+        };
+    }
+
+    add_first_match!(
+        PyCompositeMarketMaker,
+        PyDeltaNeutralVol,
+        PyEmaCross,
+        PyGridMarketMaker,
+        PyHurstVpinDirectional,
+        PyOrderBookImbalance,
+    );
+
+    Ok(false)
+}
 
 macro_rules! impl_strategy_config_base_getters {
     ($type:ty) => {

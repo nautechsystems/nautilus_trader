@@ -169,9 +169,18 @@ impl BinanceSpotDataClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if the client fails to initialize.
+    /// Returns an error if:
+    /// - The configuration is invalid.
+    /// - The configured product differs from [`BinanceProductType::Spot`].
+    /// - The HTTP or SBE WebSocket client fails to initialize.
     pub fn new(client_id: ClientId, config: BinanceDataClientConfig) -> anyhow::Result<Self> {
         config.validate()?;
+        let product_type = config.product_type;
+        anyhow::ensure!(
+            product_type == BinanceProductType::Spot,
+            "BinanceSpotDataClient requires Spot product type, was {product_type:?}"
+        );
+
         let clock = get_atomic_clock_realtime();
         let spot_market_data_mode = config.spot_market_data_mode;
         let base_url_http = config.base_url_http.clone().or_else(|| {

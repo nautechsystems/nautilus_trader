@@ -44,12 +44,12 @@ use jiff::Timestamp;
 use nautilus_bybit::{
     common::{
         consts::{BYBIT_CLIENT_ID, BYBIT_VENUE},
-        enums::{BybitEnvironment, BybitProductType},
+        enums::{BybitEnvironment, BybitKlineInterval, BybitProductType},
     },
     config::BybitDataClientConfig,
     data::BybitDataClient,
     data_types::BybitLiquidation,
-    http::client::BybitHttpClient,
+    http::{client::BybitHttpClient, query::BybitKlinesParams},
 };
 use nautilus_common::{
     clients::DataClient,
@@ -61,9 +61,9 @@ use nautilus_common::{
             RequestInstrument, RequestInstruments, RequestOptionChainReferencePrice, RequestTrades,
             SubscribeBars, SubscribeBookDeltas, SubscribeCustomData, SubscribeInstrument,
             SubscribeInstrumentStatus, SubscribeInstruments, SubscribeMarkPrices,
-            SubscribeOptionGreeks, SubscribeQuotes, SubscribeTrades, UnsubscribeBookDeltas,
-            UnsubscribeCustomData, UnsubscribeMarkPrices, UnsubscribeOptionGreeks,
-            UnsubscribeQuotes, UnsubscribeTrades,
+            SubscribeOptionGreeks, SubscribeQuotes, SubscribeTrades, SubscriptionError,
+            UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeCustomData, UnsubscribeMarkPrices,
+            UnsubscribeOptionGreeks, UnsubscribeQuotes, UnsubscribeTrades,
         },
         system::SocketState,
     },
@@ -107,6 +107,7 @@ struct TestServerState {
     ticker_response: Arc<tokio::sync::Mutex<Option<Value>>>,
     book_queries: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
     stream_updates: Arc<tokio::sync::Mutex<Vec<Value>>>,
+    subscription_frames: Arc<tokio::sync::Mutex<HashMap<&'static str, Vec<Value>>>>,
     book_snapshot_drops: Arc<AtomicUsize>,
     liquidation_frame: Arc<tokio::sync::Mutex<Option<Value>>>,
     instrument_error_categories: Arc<tokio::sync::Mutex<Vec<String>>>,
@@ -142,6 +143,7 @@ impl Default for TestServerState {
             ticker_response: Arc::new(tokio::sync::Mutex::new(None)),
             book_queries: Arc::default(),
             stream_updates: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            subscription_frames: Arc::default(),
             book_snapshot_drops: Arc::new(AtomicUsize::new(0)),
             liquidation_frame: Arc::new(tokio::sync::Mutex::new(None)),
             instrument_error_categories: Arc::default(),
@@ -460,78 +462,12 @@ async fn handle_socket(
                         }
 
                         if let Some(topics) = args
-                            && let Some(first_topic) = topics.first().and_then(|t| t.as_str())
+                            && let Some(first_topic) = topics.first().and_then(Value::as_str)
+                            && send_subscription_frames(&mut socket, &state, first_topic)
+                                .await
+                                .is_err()
                         {
-                            if first_topic.contains("publicTrade") {
-                                let trade_msg = load_test_data("ws_public_trade.json");
-
-                                if socket
-                                    .send(Message::Text(trade_msg.to_string().into()))
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            } else if first_topic.contains("orderbook") {
-                                // Answers the subscribe without its snapshot
-                                if state
-                                    .book_snapshot_drops
-                                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |drops| {
-                                        drops.checked_sub(1)
-                                    })
-                                    .is_ok()
-                                {
-                                    continue;
-                                }
-
-                                let mut orderbook_msg =
-                                    load_test_data("ws_orderbook_snapshot.json");
-                                orderbook_msg["topic"] = first_topic.into();
-                                orderbook_msg["data"]["s"] =
-                                    first_topic.rsplit('.').next().unwrap().into();
-
-                                if socket
-                                    .send(Message::Text(orderbook_msg.to_string().into()))
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            } else if first_topic == "tickers.BTCUSDT" {
-                                let ticker_msg = load_test_data("ws_ticker_linear.json");
-
-                                if socket
-                                    .send(Message::Text(ticker_msg.to_string().into()))
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            } else if first_topic.contains("kline") {
-                                let mut kline_msg = load_test_data("ws_kline.json");
-                                kline_msg["data"][0]["confirm"] = json!(true);
-
-                                if socket
-                                    .send(Message::Text(kline_msg.to_string().into()))
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            } else if first_topic.starts_with("allLiquidation") {
-                                let liquidation_msg =
-                                    state.liquidation_frame.lock().await.clone().unwrap_or_else(
-                                        || load_test_data("ws_all_liquidation.json"),
-                                    );
-
-                                if socket
-                                    .send(Message::Text(liquidation_msg.to_string().into()))
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            }
+                            break;
                         }
                     }
                     Some("unsubscribe") => {
@@ -606,6 +542,58 @@ fn create_test_router(state: TestServerState) -> Router {
         .route("/v5/public/option", get(handle_websocket))
         .layer(from_fn_with_state(state.clone(), intercept_market_request))
         .with_state(state)
+}
+
+async fn send_subscription_frames(
+    socket: &mut WebSocket,
+    state: &TestServerState,
+    topic: &str,
+) -> Result<(), axum::Error> {
+    let frames = state.subscription_frames.lock().await.get(topic).cloned();
+    if let Some(frames) = frames {
+        for frame in frames {
+            socket.send(Message::Text(frame.to_string().into())).await?;
+        }
+
+        return Ok(());
+    }
+
+    let frame = if topic.contains("publicTrade") {
+        load_test_data("ws_public_trade.json")
+    } else if topic.contains("orderbook") {
+        // Answers the subscribe without its snapshot
+        if state
+            .book_snapshot_drops
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |drops| {
+                drops.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Ok(());
+        }
+
+        let mut orderbook = load_test_data("ws_orderbook_snapshot.json");
+        orderbook["topic"] = topic.into();
+        orderbook["data"]["s"] = topic.rsplit('.').next().unwrap().into();
+        orderbook
+    } else if topic == "tickers.BTCUSDT" {
+        load_test_data("ws_ticker_linear.json")
+    } else if topic.contains("kline") {
+        let mut kline = load_test_data("ws_kline.json");
+        kline["data"][0]["confirm"] = json!(true);
+        kline
+    } else if topic.starts_with("allLiquidation") {
+        state
+            .liquidation_frame
+            .lock()
+            .await
+            .clone()
+            .unwrap_or_else(|| load_test_data("ws_all_liquidation.json"))
+    } else {
+        return Ok(());
+    };
+
+    socket.send(Message::Text(frame.to_string().into())).await
 }
 
 async fn start_test_server()
@@ -1406,32 +1394,92 @@ async fn test_request_instruments_empty_catalog_succeeds() {
     assert_no_instrument_publication(&mut rx);
 }
 
+fn mixed_recent_trades() -> Value {
+    let mut trades = load_test_data("http_get_trades_recent_linear_ordering.json");
+    let list = trades["result"]["list"].as_array_mut().unwrap();
+    list.swap(1, 3);
+    trades
+}
+
+fn assert_recent_trades(trades: &[TradeTick], instrument_id: InstrumentId) {
+    let expected = [
+        (
+            "77017da2-3842-5491-aebc-fcba7f621aed",
+            1_798_413_351_289_000_000,
+            "49076.1",
+            "0.014",
+            AggressorSide::Buy,
+        ),
+        (
+            "962d0cb8-3d36-524b-879b-771bbe6640be",
+            1_798_413_356_415_000_000,
+            "48750.0",
+            "0.023",
+            AggressorSide::Sell,
+        ),
+        (
+            "d530a4d2-898d-5d6b-a489-b3978f181472",
+            1_798_413_361_515_000_000,
+            "49500.0",
+            "0.012",
+            AggressorSide::Buy,
+        ),
+        (
+            "25972f41-07b6-57e4-96e8-7bde9c8c1ac4",
+            1_798_413_361_515_000_000,
+            "49386.8",
+            "0.001",
+            AggressorSide::Buy,
+        ),
+    ]
+    .map(|(id, timestamp, price, size, side)| {
+        let timestamp = UnixNanos::new(timestamp);
+
+        TradeTick::new(
+            instrument_id,
+            Price::from(price),
+            Quantity::from(size),
+            side,
+            TradeId::new(id),
+            timestamp,
+            timestamp,
+        )
+    });
+
+    assert_eq!(trades, expected);
+
+    for (trade, expected) in trades.iter().zip(expected) {
+        assert_eq!(trade.price.precision, expected.price.precision);
+        assert_eq!(trade.size.precision, expected.size.precision);
+    }
+}
+
 fn recent_trades_with_missing_price() -> Value {
-    let mut trades = load_test_data("http_get_trades_recent.json");
+    let mut trades = mixed_recent_trades();
     let list = trades["result"]["list"]
         .as_array_mut()
         .expect("recent-trade list");
     let mut bad = list[0].clone();
     bad.as_object_mut().expect("recent trade").remove("price");
     bad["execId"] = json!("missing-price");
-    list.push(bad);
+    list.insert(2, bad);
     trades
 }
 
 fn recent_trades_with_unparsed_row() -> Value {
-    let mut trades = load_test_data("http_get_trades_recent.json");
+    let mut trades = mixed_recent_trades();
     let list = trades["result"]["list"]
         .as_array_mut()
         .expect("recent-trade list");
     let mut bad = list[0].clone();
     bad["execId"] = json!("bad-trade");
     bad["price"] = json!("not_a_price");
-    list.push(bad);
+    list.insert(2, bad);
     trades
 }
 
 fn recent_trades_with_wrong_symbol() -> Value {
-    let mut trades = load_test_data("http_get_trades_recent.json");
+    let mut trades = mixed_recent_trades();
     let list = trades["result"]["list"].as_array_mut().unwrap();
     let mut wrong = list[0].clone();
     wrong["execId"] = json!("foreign-trade");
@@ -1558,19 +1606,7 @@ async fn test_data_client_trade_parse_failure_retains_valid_rows(
         assert_eq!(response.correlation_id, request_id);
         assert_eq!(response.client_id, *BYBIT_CLIENT_ID);
         assert_eq!(response.instrument_ids, [instrument_id]);
-        let timestamp = UnixNanos::from(1_709_891_679_000_000_000);
-        assert_eq!(
-            response.data.as_ref(),
-            [TradeTick::new(
-                instrument_id,
-                Price::from("27450.50"),
-                Quantity::from("0.005"),
-                AggressorSide::Buy,
-                TradeId::new("a905d5c3-1ed0-4f37-83e4-9c73a2fe2f01"),
-                timestamp,
-                timestamp,
-            )],
-        );
+        assert_recent_trades(&response.data, instrument_id);
     }
 }
 
@@ -2035,6 +2071,7 @@ async fn test_data_client_trade_http_error_completes_once(
 #[tokio::test(flavor = "multi_thread")]
 async fn test_ranged_trade_request_echoes_bounds_without_ignoring_ranged_endpoint() {
     let (addr, state) = start_test_server().await.unwrap();
+    *state.trade_response.lock().await = Some((StatusCode::OK, mixed_recent_trades()));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     set_data_event_sender(tx);
     let mut client = BybitDataClient::new(*BYBIT_CLIENT_ID, create_test_config(addr)).unwrap();
@@ -2088,7 +2125,7 @@ async fn test_ranged_trade_request_echoes_bounds_without_ignoring_ranged_endpoin
         event.instrument_ids,
         vec![InstrumentId::from("BTCUSDT-LINEAR.BYBIT")]
     );
-    assert_eq!(event.data.len(), 1);
+    assert_recent_trades(&event.data, InstrumentId::from("BTCUSDT-LINEAR.BYBIT"));
     assert_eq!(event.start, datetime_to_unix_nanos(Some(start)));
     assert_eq!(event.end, datetime_to_unix_nanos(Some(end)));
     client.disconnect().await.unwrap();
@@ -2190,8 +2227,8 @@ async fn test_data_client_resubscribes_after_stop(#[case] rejected_after_stop: b
 
     let subscribe = |client: &mut BybitDataClient| {
         client.subscribe_book_deltas(book.clone()).unwrap();
-        client.subscribe_mark_prices(mark.clone()).unwrap();
         client.subscribe(liquidations.clone()).unwrap();
+        client.subscribe_mark_prices(mark.clone())
     };
 
     let topics = [
@@ -2207,7 +2244,7 @@ async fn test_data_client_resubscribes_after_stop(#[case] rejected_after_stop: b
     let fresh_socket = if rejected_after_stop {
         2
     } else {
-        subscribe(&mut client);
+        subscribe(&mut client).unwrap();
         wait_until_async(
             || async {
                 let mut observed = state.subscription_events.lock().await.clone();
@@ -2239,7 +2276,10 @@ async fn test_data_client_resubscribes_after_stop(#[case] rejected_after_stop: b
     assert!(client.is_disconnected());
 
     if rejected_after_stop {
-        subscribe(&mut client);
+        assert_eq!(
+            subscribe(&mut client).unwrap_err().to_string(),
+            "Bybit data command task admission is closed"
+        );
     }
 
     wait_for_socket_registrations(&state, &[]).await;
@@ -2627,6 +2667,427 @@ async fn test_data_client_subscribe_trades() {
         matches!(event, DataEvent::Data(Data::Trade(_))),
         "Expected Trade event, was: {event:?}"
     );
+
+    client.disconnect().await.unwrap();
+}
+
+#[derive(Clone, Copy)]
+enum MarketSessionEnd {
+    Stop,
+    Disconnect,
+    Reset,
+}
+
+async fn restart_market_session(
+    client: &mut BybitDataClient,
+    state: &TestServerState,
+    end: MarketSessionEnd,
+) {
+    match end {
+        MarketSessionEnd::Stop => client.stop().unwrap(),
+        MarketSessionEnd::Disconnect => client.disconnect().await.unwrap(),
+        MarketSessionEnd::Reset => client.reset().unwrap(),
+    }
+
+    assert!(!client.is_connected());
+    wait_for_socket_registrations(state, &[]).await;
+    state.subscriptions.lock().await.clear();
+    state.subscription_events.lock().await.clear();
+
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    wait_for_socket_registrations(state, &[2]).await;
+    assert!(state.subscription_events.lock().await.is_empty());
+}
+
+async fn reconnect_market_session(
+    registry: &SocketReconnectRegistry,
+    state: &TestServerState,
+    endpoint: &str,
+    socket_id: usize,
+) {
+    state.upgrade_gate.send_replace(false);
+    let handle = registry
+        .handle(*BYBIT_CLIENT_ID, Ustr::from(endpoint))
+        .unwrap();
+    assert_eq!(
+        handle.request_reconnect(),
+        SocketReconnectRequestOutcome::Accepted
+    );
+    state.subscriptions.lock().await.clear();
+    state.subscription_events.lock().await.clear();
+    state.upgrade_gate.send_replace(true);
+    wait_for_socket_registrations(state, &[socket_id]).await;
+}
+
+async fn assert_market_subscription(state: &TestServerState, topic: &str) {
+    wait_for_server_topics(state, &[topic]).await;
+    assert_eq!(
+        *state.subscription_events.lock().await,
+        [(topic.to_string(), true)]
+    );
+}
+
+async fn next_market_event(rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>) -> Data {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let DataEvent::Data(data @ (Data::Trade(_) | Data::Bar(_))) =
+                rx.recv().await.unwrap()
+            {
+                return data;
+            }
+        }
+    })
+    .await
+    .expect("timeout waiting for trade or bar")
+}
+
+fn mixed_option_trade_frame(topic: &str) -> Value {
+    let base = load_test_data("ws_public_trade.json");
+    let mut first_row = base["data"][0].clone();
+    first_row["s"] = json!("ETH-26JUN26-16000-P");
+    first_row["p"] = json!("12.4");
+    first_row["v"] = json!("2");
+    first_row["i"] = json!("first-contract");
+    let mut second_row = first_row.clone();
+    second_row["s"] = json!("ETH-26JUN26-16500-P");
+    second_row["p"] = json!("15.1");
+    second_row["v"] = json!("3");
+    second_row["S"] = json!("Sell");
+    second_row["i"] = json!("second-contract");
+    second_row["T"] = json!(1_709_891_679_001_u64);
+    let mut mixed = base;
+    mixed["topic"] = json!(topic);
+    mixed["data"] = json!([first_row, second_row]);
+    mixed
+}
+
+#[rstest]
+#[case::stop(MarketSessionEnd::Stop)]
+#[case::disconnect(MarketSessionEnd::Disconnect)]
+#[case::reset(MarketSessionEnd::Reset)]
+#[tokio::test]
+async fn test_option_trade_replacement_after_fresh_session(#[case] end: MarketSessionEnd) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    state.new_option_listed.store(true, Ordering::Relaxed);
+    let mut config = create_test_config(addr);
+    config.product_types = vec![BybitProductType::Option];
+    config.base_url_ws_public = Some(format!("ws://{addr}/v5/public/option"));
+    let registry = SocketReconnectRegistry::default();
+    let mut client = registry
+        .scope(|| BybitDataClient::new(*BYBIT_CLIENT_ID, config))
+        .unwrap();
+    let first = InstrumentId::from("ETH-26JUN26-16000-P-OPTION.BYBIT");
+    let second = InstrumentId::from("ETH-26JUN26-16500-P-OPTION.BYBIT");
+    let topic = "publicTrade.ETH";
+
+    let subscribe = |instrument_id| {
+        SubscribeTrades::new(
+            instrument_id,
+            Some(*BYBIT_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        )
+    };
+
+    let mixed = mixed_option_trade_frame(topic);
+    state
+        .subscription_frames
+        .lock()
+        .await
+        .insert(topic, vec![mixed]);
+
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    client.subscribe_trades(subscribe(first)).unwrap();
+
+    let Data::Trade(tick) = next_market_event(&mut rx).await else {
+        panic!("expected trade for the first contract");
+    };
+
+    assert_eq!(
+        tick,
+        TradeTick::new(
+            first,
+            Price::from("12.4"),
+            Quantity::from("2"),
+            AggressorSide::Buy,
+            TradeId::from("first-contract"),
+            UnixNanos::new(1_709_891_679_000_000_000),
+            tick.ts_init,
+        )
+    );
+    assert_market_subscription(&state, topic).await;
+
+    restart_market_session(&mut client, &state, end).await;
+    client.subscribe_trades(subscribe(second)).unwrap();
+
+    for (reconnect, trade_id, timestamp) in [
+        (false, "second-contract", 1_709_891_679_001_u64),
+        (true, "replayed-contract", 1_709_891_679_002),
+    ] {
+        if reconnect {
+            {
+                let mut frames = state.subscription_frames.lock().await;
+                let row = &mut frames.get_mut(topic).unwrap()[0]["data"][1];
+                row["i"] = json!(trade_id);
+                row["T"] = json!(timestamp);
+            }
+
+            reconnect_market_session(&registry, &state, "bybit-option-data-streams", 3).await;
+        }
+
+        let Data::Trade(tick) = next_market_event(&mut rx).await else {
+            panic!("expected trade for the second contract");
+        };
+
+        assert_eq!(
+            tick,
+            TradeTick::new(
+                second,
+                Price::from("15.1"),
+                Quantity::from("3"),
+                AggressorSide::Sell,
+                TradeId::from(trade_id),
+                UnixNanos::new(timestamp * 1_000_000),
+                tick.ts_init,
+            )
+        );
+        assert_market_subscription(&state, topic).await;
+    }
+
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_option_trade_release_filters_mixed_contracts_on_replay() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    state.new_option_listed.store(true, Ordering::Relaxed);
+    let mut config = create_test_config(addr);
+    config.product_types = vec![BybitProductType::Option];
+    config.base_url_ws_public = Some(format!("ws://{addr}/v5/public/option"));
+    let registry = SocketReconnectRegistry::default();
+    let mut client = registry
+        .scope(|| BybitDataClient::new(*BYBIT_CLIENT_ID, config))
+        .unwrap();
+    let first = InstrumentId::from("ETH-26JUN26-16000-P-OPTION.BYBIT");
+    let second = InstrumentId::from("ETH-26JUN26-16500-P-OPTION.BYBIT");
+    let topic = "publicTrade.ETH";
+
+    let subscribe = SubscribeTrades::new(
+        [first, second],
+        Some(*BYBIT_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    let release = UnsubscribeTrades::new(
+        first,
+        Some(*BYBIT_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    client.subscribe_trades(subscribe).unwrap();
+    assert_market_subscription(&state, topic).await;
+
+    let mixed = mixed_option_trade_frame(topic);
+    state.stream_updates.lock().await.push(mixed.clone());
+
+    for (id, price, qty, side, trade_id, timestamp) in [
+        (
+            first,
+            "12.4",
+            "2",
+            AggressorSide::Buy,
+            "first-contract",
+            1_709_891_679_000,
+        ),
+        (
+            second,
+            "15.1",
+            "3",
+            AggressorSide::Sell,
+            "second-contract",
+            1_709_891_679_001,
+        ),
+    ] {
+        let Data::Trade(tick) = next_market_event(&mut rx).await else {
+            panic!("Expected a mixed frame trade for {id}");
+        };
+
+        assert_eq!(
+            tick,
+            TradeTick::new(
+                id,
+                Price::from(price),
+                Quantity::from(qty),
+                side,
+                TradeId::from(trade_id),
+                UnixNanos::new(timestamp * 1_000_000),
+                tick.ts_init,
+            ),
+        );
+    }
+
+    client.unsubscribe_trades(&release).unwrap();
+    let mut replay = mixed;
+    replay["data"][1]["i"] = json!("replayed-contract");
+    replay["data"][1]["T"] = json!(1_709_891_679_002_u64);
+    state
+        .subscription_frames
+        .lock()
+        .await
+        .insert(topic, vec![replay]);
+    reconnect_market_session(&registry, &state, "bybit-option-data-streams", 2).await;
+
+    let Data::Trade(tick) = next_market_event(&mut rx).await else {
+        panic!("Expected a replayed trade for the surviving contract");
+    };
+
+    assert_eq!(
+        tick,
+        TradeTick::new(
+            second,
+            Price::from("15.1"),
+            Quantity::from("3"),
+            AggressorSide::Sell,
+            TradeId::from("replayed-contract"),
+            UnixNanos::new(1_709_891_679_002_000_000),
+            tick.ts_init,
+        ),
+    );
+    assert_market_subscription(&state, topic).await;
+
+    client
+        .unsubscribe_trades(&release.with_instrument_ids(second))
+        .unwrap();
+    wait_for_server_topics(&state, &[]).await;
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::stop(MarketSessionEnd::Stop)]
+#[case::disconnect(MarketSessionEnd::Disconnect)]
+#[case::reset(MarketSessionEnd::Reset)]
+#[tokio::test]
+async fn test_kline_replacement_after_fresh_session(#[case] end: MarketSessionEnd) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let registry = SocketReconnectRegistry::default();
+    let mut client = registry
+        .scope(|| BybitDataClient::new(*BYBIT_CLIENT_ID, create_test_config(addr)))
+        .unwrap();
+    let first = BarType::from("BTCUSDT-LINEAR.BYBIT-5-MINUTE-LAST-EXTERNAL");
+    let second = BarType::from("BTCUSDT-LINEAR.BYBIT-1-MINUTE-LAST-EXTERNAL");
+
+    let subscribe = |bar_type| {
+        SubscribeBars::new(
+            bar_type,
+            Some(*BYBIT_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        )
+    };
+
+    let first_topic = "kline.5.BTCUSDT";
+    let second_topic = "kline.1.BTCUSDT";
+    let mut old_interval = load_test_data("ws_kline.json");
+    old_interval["data"][0]["confirm"] = json!(true);
+    let mut open = old_interval.clone();
+    open["topic"] = json!(second_topic);
+    open["data"][0]["interval"] = json!("1");
+    open["data"][0]["end"] = json!(1_672_324_859_999_u64);
+    open["data"][0]["timestamp"] = json!(1_672_324_858_999_u64);
+    open["ts"] = json!(1_672_324_858_999_u64);
+    open["data"][0]["confirm"] = json!(false);
+    let mut confirmed = open.clone();
+    confirmed["data"][0]["close"] = json!("16672.5");
+    confirmed["data"][0]["confirm"] = json!(true);
+    *state.subscription_frames.lock().await = HashMap::from([
+        (first_topic, vec![old_interval.clone()]),
+        // A late closed bar for the retired topic must be filtered before the new interval emits
+        (second_topic, vec![old_interval, open, confirmed]),
+    ]);
+
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    client.subscribe_bars(subscribe(first)).unwrap();
+
+    let Data::Bar(bar) = next_market_event(&mut rx).await else {
+        panic!("expected a confirmed five-minute bar");
+    };
+
+    assert_eq!(
+        bar,
+        Bar::new(
+            first,
+            Price::from("16649.5"),
+            Price::from("16677.0"),
+            Price::from("16608.0"),
+            Price::from("16677.0"),
+            Quantity::from("2.081"),
+            UnixNanos::new(1_672_325_100_000_000_000),
+            bar.ts_init,
+        )
+    );
+    assert_market_subscription(&state, first_topic).await;
+
+    restart_market_session(&mut client, &state, end).await;
+    client.subscribe_bars(subscribe(second)).unwrap();
+
+    for (reconnect, start) in [(false, 1_672_324_800_000_u64), (true, 1_672_324_860_000)] {
+        if reconnect {
+            {
+                let mut frames = state.subscription_frames.lock().await;
+                let frame = frames.get_mut(second_topic).unwrap().last_mut().unwrap();
+                frame["ts"] = json!(start + 59_999);
+                frame["data"][0]["start"] = json!(start);
+                frame["data"][0]["end"] = json!(start + 59_999);
+                frame["data"][0]["timestamp"] = json!(start + 58_999);
+            }
+
+            reconnect_market_session(&registry, &state, "bybit-linear-data-streams", 3).await;
+        }
+
+        let Data::Bar(bar) = next_market_event(&mut rx).await else {
+            panic!("expected a confirmed one-minute bar");
+        };
+
+        assert_eq!(
+            bar,
+            Bar::new(
+                second,
+                Price::from("16649.5"),
+                Price::from("16677.0"),
+                Price::from("16608.0"),
+                Price::from("16672.5"),
+                Quantity::from("2.081"),
+                UnixNanos::new((start + 60_000) * 1_000_000),
+                bar.ts_init,
+            )
+        );
+        assert_market_subscription(&state, second_topic).await;
+    }
 
     client.disconnect().await.unwrap();
 }
@@ -3968,6 +4429,85 @@ async fn test_data_client_live_bar_timestamp(#[case] on_close: bool, #[case] exp
 }
 
 #[rstest]
+#[tokio::test]
+async fn test_live_bar_batches_only_dispatch_accepted_members() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    set_data_event_sender(tx);
+    let mut client = BybitDataClient::new(*BYBIT_CLIENT_ID, create_test_config(addr)).unwrap();
+    client.connect().await.unwrap();
+
+    let first = BarType::from("BTCUSDT-LINEAR.BYBIT-1-MINUTE-LAST-EXTERNAL");
+    let unsupported = BarType::from("BTCUSDT-LINEAR.BYBIT-2-MINUTE-LAST-EXTERNAL");
+    let last = BarType::from("BTCUSDT-LINEAR.BYBIT-3-MINUTE-LAST-EXTERNAL");
+    let retained = BarType::from("BTCUSDT-LINEAR.BYBIT-5-MINUTE-LAST-EXTERNAL");
+    let internal = BarType::from("BTCUSDT-LINEAR.BYBIT-5-MINUTE-LAST-INTERNAL");
+
+    let command = SubscribeBars::new(
+        [first, unsupported, retained, last],
+        Some(*BYBIT_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    let unsubscribe = UnsubscribeBars::new(
+        [first, internal, last],
+        Some(*BYBIT_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    let error = client
+        .subscribe_bars(command)
+        .unwrap_err()
+        .downcast::<SubscriptionError>()
+        .unwrap();
+    assert_eq!(
+        error.source.to_string(),
+        "Bybit only supports minute intervals 1, 3, 5, 15, 30 (use HOUR for >= 60)"
+    );
+    assert_eq!(error.bar_types_accepted, [first, retained, last]);
+    assert_eq!(error.instrument_ids_accepted, []);
+
+    let retained_topic = "kline.5.BTCUSDT";
+    let expected_topics = ["kline.1.BTCUSDT", "kline.3.BTCUSDT", retained_topic];
+    wait_until_async(
+        || async {
+            let mut topics = state.subscriptions.lock().await.clone();
+            topics.sort_unstable();
+            topics == expected_topics
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let error = client
+        .unsubscribe_bars(&unsubscribe)
+        .unwrap_err()
+        .downcast::<SubscriptionError>()
+        .unwrap();
+    assert_eq!(
+        error.source.to_string(),
+        "Invalid bar type: Bybit bars only support EXTERNAL aggregation source, received INTERNAL"
+    );
+    assert_eq!(error.bar_types_accepted, [first, last]);
+    assert_eq!(error.instrument_ids_accepted, []);
+    wait_for_server_topics(&state, &[retained_topic]).await;
+
+    client
+        .unsubscribe_bars(&unsubscribe.with_bar_types(retained))
+        .unwrap();
+    wait_for_server_topics(&state, &[]).await;
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
 #[case::page(None, None, "10001")]
 #[case::row(Some(json!("bad-close")), None, "kline.close")]
 #[case::undecodable_row(Some(json!(false)), None, "invalid type: boolean")]
@@ -4417,6 +4957,288 @@ async fn test_request_bars_rejects_unsupported_price_before_admission_and_http(
         tokio::sync::mpsc::error::TryRecvError::Empty
     );
     assert_no_instrument_publication(&mut rx);
+}
+
+#[rstest]
+#[case::all(None, None, None, 0..4)]
+#[case::limit(None, None, Some(2), 2..4)]
+#[case::end(None, Some(0), None, 0..3)]
+#[case::end_limit(None, Some(0), Some(1), 2..3)]
+#[case::start(Some(0), None, None, 1..4)]
+#[case::start_limit(Some(0), None, Some(2), 2..4)]
+#[case::bounded(Some(0), Some(0), None, 1..3)]
+#[case::bounded_limit(Some(0), Some(0), Some(1), 2..3)]
+#[case::just_outside(Some(-1), Some(1), None, 1..3)]
+#[case::just_inside(Some(1), Some(-1), None, 2..2)]
+#[tokio::test]
+async fn test_request_bars_inclusive_close_bounds(
+    #[case] start_offset_ns: Option<i128>,
+    #[case] end_offset_ns: Option<i128>,
+    #[case] limit: Option<usize>,
+    #[case] expected: std::ops::Range<usize>,
+) {
+    let opens = [
+        1_798_517_880_000,
+        1_798_517_940_000,
+        1_798_518_000_000,
+        1_798_518_060_000,
+    ];
+
+    let start = start_offset_ns
+        .map(|delta| Timestamp::from_nanosecond(1_798_518_000_000_000_000 + delta).unwrap());
+    let end = end_offset_ns
+        .map(|delta| Timestamp::from_nanosecond(1_798_518_060_000_000_000 + delta).unwrap());
+    let bar_type = BarType::from("BTCUSDT-LINEAR.BYBIT-1-MINUTE-LAST-EXTERNAL");
+    let (bars, queries) = request_bar_pages(bar_type, start, end, limit, false, &[&opens]).await;
+
+    let query = &queries[0];
+    assert_eq!(
+        queries.len(),
+        if start.is_none() && limit.is_none() {
+            2
+        } else {
+            1
+        }
+    );
+    assert_eq!(query.interval, BybitKlineInterval::Minute1);
+    assert_eq!(
+        query.start,
+        start_offset_ns.map(|ns| 1_798_517_940_000 - i64::from(ns < 0))
+    );
+    assert_eq!(
+        query.end,
+        end_offset_ns.map(|ns| 1_798_518_000_000 - i64::from(ns < 0))
+    );
+    assert_eq!(bars.len(), expected.len());
+
+    for (bar, &open) in bars.iter().zip(&opens[expected]) {
+        assert_eq!(bar.ts_event, UnixNanos::from_millis(open as u64));
+        assert_eq!(bar.ts_init, UnixNanos::from_millis((open + 60_000) as u64));
+    }
+}
+
+#[tokio::test]
+async fn test_request_bars_before_first_close() {
+    let bar_type = BarType::from("BTCUSDT-LINEAR.BYBIT-1-MINUTE-LAST-EXTERNAL");
+    let end = Timestamp::from_millisecond(59_999).unwrap();
+
+    let (bars, queries) = request_bar_pages(bar_type, None, Some(end), None, true, &[]).await;
+
+    assert!(bars.is_empty());
+    assert!(queries.is_empty());
+}
+
+#[tokio::test]
+async fn test_request_bars_preserves_open_bounds() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let http =
+        BybitHttpClient::new(Some(format!("http://{addr}")), 2, 0, 1, 1, 5_000, None).unwrap();
+    let instruments = http
+        .request_instruments(BybitProductType::Linear, Some("BTCUSDT".to_string()), None)
+        .await
+        .unwrap();
+    http.cache_instruments(&instruments);
+
+    let (arrivals, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let (_release_tx, release) = tokio::sync::watch::channel(true);
+    *state.market_gate.lock().await = Some(MarketGate {
+        arrivals,
+        release,
+        query: Some("interval="),
+    });
+
+    let bar_type = BarType::from("BTCUSDT-LINEAR.BYBIT-5-MINUTE-LAST-EXTERNAL");
+    let start = Timestamp::from_millisecond(1_709_891_600_000).unwrap();
+    let end = Timestamp::from_millisecond(1_709_891_679_000).unwrap();
+    let bars = http
+        .request_bars(
+            BybitProductType::Linear,
+            bar_type,
+            Some(start),
+            Some(end),
+            Some(1),
+            false,
+        )
+        .await
+        .unwrap();
+    let uri = requests.try_recv().unwrap();
+    let Query(query) = Query::<BybitKlinesParams>::try_from_uri(&uri).unwrap();
+
+    assert_eq!(query.start, Some(start.as_millisecond()));
+    assert_eq!(query.end, Some(end.as_millisecond()));
+    assert_eq!(bars.len(), 1);
+    assert_eq!(bars[0].ts_event, UnixNanos::from(end));
+    assert_eq!(bars[0].ts_init, UnixNanos::from_millis(1_709_891_979_000));
+}
+
+#[rstest]
+#[case::page(1_000)]
+#[case::next_page(1_001)]
+#[tokio::test]
+async fn test_request_bars_paginates_by_eligible_closes(#[case] limit: usize) {
+    let end_ms = 1_798_518_060_000;
+    let end = Timestamp::from_millisecond(end_ms).unwrap();
+    let opens: Vec<_> = (0..=1_002).rev().map(|i| end_ms - i * 60_000).collect();
+    let start = Timestamp::from_millisecond(opens[opens.len() - limit]).unwrap();
+    let bar_type = BarType::from("BTCUSDT-LINEAR.BYBIT-1-MINUTE-LAST-EXTERNAL");
+    let (bars, queries) = request_bar_pages(
+        bar_type,
+        Some(start),
+        Some(end),
+        Some(limit),
+        true,
+        &[&opens[3..], &opens[..3]],
+    )
+    .await;
+
+    assert_eq!(queries.len(), 2);
+    assert_eq!(queries[0].start, Some(start.as_millisecond() - 60_000));
+    assert_eq!(queries[1].start, queries[0].start);
+    assert_eq!(queries[0].end, Some(end_ms - 60_000));
+    assert_eq!(queries[1].end, Some(opens[3] - 1));
+    assert_eq!(bars.len(), limit);
+
+    for (bar, &close) in bars.iter().zip(&opens[opens.len() - limit..]) {
+        assert_eq!(bar.ts_event, UnixNanos::from_millis(close as u64));
+        assert_eq!(bar.ts_init, bar.ts_event);
+    }
+}
+
+#[rstest]
+#[case::open(false)]
+#[case::close(true)]
+#[tokio::test]
+async fn test_request_bars_calendar_months(#[case] on_close: bool) {
+    let boundaries = [
+        1_701_388_800_000,
+        1_704_067_200_000,
+        1_706_745_600_000,
+        1_709_251_200_000,
+        1_711_929_600_000,
+        1_714_521_600_000,
+    ];
+
+    let start = Timestamp::from_millisecond(boundaries[1]).unwrap();
+    let end = Timestamp::from_millisecond(boundaries[5]).unwrap();
+    let bar_type = BarType::from("BTCUSDT-LINEAR.BYBIT-1-MONTH-LAST-EXTERNAL");
+    let (bars, queries) = request_bar_pages(
+        bar_type,
+        Some(start),
+        Some(end),
+        None,
+        on_close,
+        &[&boundaries],
+    )
+    .await;
+
+    assert_eq!(queries.len(), 1);
+    assert_eq!(queries[0].interval, BybitKlineInterval::Month1);
+    assert_eq!(queries[0].start, Some(boundaries[0]));
+    assert_eq!(queries[0].end, Some(boundaries[5] - 1));
+    assert_eq!(bars.len(), 5);
+
+    for (bar, window) in bars.iter().zip(boundaries.windows(2)) {
+        assert_eq!(
+            bar.ts_event,
+            UnixNanos::from_millis(window[usize::from(on_close)] as u64)
+        );
+        assert_eq!(bar.ts_init, UnixNanos::from_millis(window[1] as u64));
+    }
+}
+
+async fn request_bar_pages(
+    bar_type: BarType,
+    start: Option<Timestamp>,
+    end: Option<Timestamp>,
+    limit: Option<usize>,
+    on_close: bool,
+    pages: &[&[i64]],
+) -> (Vec<Bar>, Vec<BybitKlinesParams>) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let mut config = create_test_config(addr);
+    config.bars_timestamp_on_close = on_close;
+    let mut client = BybitDataClient::new(*BYBIT_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+
+    while rx.try_recv().is_ok() {}
+
+    let (arrivals, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let (_release_tx, release) = tokio::sync::watch::channel(true);
+    *state.market_gate.lock().await = Some(MarketGate {
+        arrivals,
+        release,
+        query: Some("interval="),
+    });
+
+    let mut responses = VecDeque::new();
+
+    for opens in pages.iter().copied().chain([&[][..]]) {
+        let mut page = load_test_data("http_get_klines_linear.json");
+        let row = page["result"]["list"][0].clone();
+        page["result"]["list"] = opens
+            .iter()
+            .rev()
+            .map(|open| {
+                let mut kline = row.clone();
+                kline[0] = json!(open.to_string());
+                kline
+            })
+            .collect();
+
+        responses.push_back(page);
+    }
+
+    state
+        .market_responses
+        .lock()
+        .await
+        .insert("/v5/market/kline", responses);
+
+    let request_id = UUID4::new();
+    let params = Params::new([("source".to_string(), json!("klines"))].into());
+    client
+        .request_bars(RequestBars::new(
+            bar_type,
+            start,
+            end,
+            limit.and_then(NonZeroUsize::new),
+            Some(*BYBIT_CLIENT_ID),
+            request_id,
+            UnixNanos::default(),
+            Some(params.clone()),
+        ))
+        .unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap();
+    client.disconnect().await.unwrap();
+
+    let Some(DataEvent::Response(DataResponse::Bars(response))) = event else {
+        panic!("expected a bar response, received {event:?}");
+    };
+
+    assert_eq!(response.correlation_id, request_id);
+    assert_eq!(response.client_id, *BYBIT_CLIENT_ID);
+    assert_eq!(response.bar_type, bar_type);
+    assert_eq!(response.start, datetime_to_unix_nanos(start));
+    assert_eq!(response.end, datetime_to_unix_nanos(end));
+    assert_eq!(response.params, Some(params));
+    assert_no_instrument_publication(&mut rx);
+
+    let mut queries = Vec::new();
+
+    while let Ok(uri) = requests.try_recv() {
+        assert_eq!(uri.path(), "/v5/market/kline");
+        let Query(query) = Query::<BybitKlinesParams>::try_from_uri(&uri).unwrap();
+        assert_eq!(query.category, BybitProductType::Linear);
+        assert_eq!(query.symbol, "BTCUSDT");
+        assert_eq!(query.limit, Some(1_000));
+        queries.push(query);
+    }
+
+    (response.data.to_vec(), queries)
 }
 
 #[rstest]

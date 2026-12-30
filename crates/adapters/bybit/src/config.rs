@@ -17,7 +17,9 @@
 
 use std::{collections::HashMap, fmt::Debug};
 
-use nautilus_common::config::{ConfigError, ConfigResult, check_unique_values};
+use nautilus_common::config::{
+    ConfigError, ConfigResult, check_non_empty_field, check_range, check_unique_values,
+};
 #[cfg(test)]
 use nautilus_core::string::secret::REDACTED;
 use nautilus_core::string::secret::SecretString;
@@ -219,14 +221,23 @@ impl BybitDataClientConfig {
         Self::default()
     }
 
-    /// Validates product selections and endpoint overrides.
+    /// Validates product selections, transport settings, and endpoint overrides.
     ///
     /// # Errors
     ///
-    /// Returns an error if `product_types` repeats a value or an official endpoint in use
-    /// conflicts with the environment, transport, WebSocket route, or product selection.
+    /// Returns an error if:
+    /// - `product_types` repeats a value.
+    /// - `http_timeout_secs`, `retry_delay_initial_ms`, or `heartbeat_interval_secs` is zero.
+    /// - `retry_delay_max_ms` is below `retry_delay_initial_ms`.
+    /// - `proxy_url` or an endpoint override in use is blank.
+    /// - An official endpoint in use conflicts with the environment, transport, WebSocket route,
+    ///   or product selection.
     pub fn validate(&self) -> ConfigResult<()> {
         check_unique_values("product_types", &self.product_types)?;
+        validate_http_timeout(self.http_timeout_secs)?;
+        validate_retry_delays(self.retry_delay_initial_ms, self.retry_delay_max_ms)?;
+        validate_heartbeat_interval(self.heartbeat_interval_secs)?;
+        validate_proxy_url(self.proxy_url.as_ref())?;
         validate_endpoint(
             self.base_url_http.as_deref(),
             self.environment,
@@ -471,15 +482,21 @@ impl BybitExecutionClientConfig {
         Self::default()
     }
 
-    /// Validates product types, reconciliation scope, execution streams, and endpoint overrides.
+    /// Validates product types, transport settings, reconciliation scope, execution streams, and
+    /// endpoint overrides.
     ///
     /// # Errors
     ///
     /// Returns an error if:
+    /// - `api_key` or `api_secret` is set to a blank value.
     /// - `product_types` repeats a value.
+    /// - `http_timeout_secs`, `retry_delay_initial_ms`, `heartbeat_interval_secs`,
+    ///   `auth_timeout_secs`, or `recv_window_ms` is zero.
+    /// - `retry_delay_max_ms` is below `retry_delay_initial_ms`.
     /// - Fast execution is enabled in Demo mode.
     /// - Fast execution is enabled with the Option product type.
     /// - `load_ids` contains duplicate or invalid instruments.
+    /// - `proxy_url` or an endpoint override in use is blank.
     /// - An official endpoint in use conflicts with the environment, transport, or WebSocket route.
     pub fn validate(&self) -> ConfigResult<()> {
         if self.use_ws_execution_fast && self.environment == BybitEnvironment::Demo {
@@ -497,6 +514,7 @@ impl BybitExecutionClientConfig {
         }
 
         check_unique_values("product_types", &self.product_types)?;
+        self.validate_transport()?;
 
         if let Some(load_ids) = &self.load_ids {
             check_unique_values("load_ids", load_ids)?;
@@ -531,6 +549,31 @@ impl BybitExecutionClientConfig {
         }
 
         self.validate_endpoints()
+    }
+
+    fn validate_transport(&self) -> ConfigResult<()> {
+        if let Some(api_key) = &self.api_key {
+            check_non_empty_field("api_key", api_key.expose_secret())?;
+        }
+
+        if let Some(api_secret) = &self.api_secret {
+            check_non_empty_field("api_secret", api_secret.expose_secret())?;
+        }
+
+        validate_http_timeout(self.http_timeout_secs)?;
+        validate_retry_delays(self.retry_delay_initial_ms, self.retry_delay_max_ms)?;
+        validate_heartbeat_interval(self.heartbeat_interval_secs)?;
+        validate_proxy_url(self.proxy_url.as_ref())?;
+        check_range(
+            "auth_timeout_secs",
+            self.auth_timeout_secs != Some(0),
+            "must be positive",
+        )?;
+        check_range(
+            "recv_window_ms",
+            self.recv_window_ms > 0,
+            "must be positive",
+        )
     }
 
     fn validate_endpoints(&self) -> ConfigResult<()> {
@@ -587,6 +630,31 @@ impl BybitExecutionClientConfig {
     }
 }
 
+fn validate_http_timeout(secs: u64) -> ConfigResult<()> {
+    check_range("http_timeout_secs", secs > 0, "must be positive")
+}
+
+fn validate_retry_delays(initial_ms: u64, max_ms: u64) -> ConfigResult<()> {
+    check_range("retry_delay_initial_ms", initial_ms > 0, "must be positive")?;
+    check_range(
+        "retry_delay_max_ms",
+        max_ms >= initial_ms,
+        "must be >= retry_delay_initial_ms",
+    )
+}
+
+fn validate_heartbeat_interval(secs: u64) -> ConfigResult<()> {
+    check_range("heartbeat_interval_secs", secs > 0, "must be positive")
+}
+
+fn validate_proxy_url(proxy_url: Option<&SecretString>) -> ConfigResult<()> {
+    let Some(proxy_url) = proxy_url else {
+        return Ok(());
+    };
+
+    check_non_empty_field("proxy_url", proxy_url.expose_secret())
+}
+
 #[derive(Clone, Copy)]
 enum Endpoint<'a> {
     Http,
@@ -595,12 +663,29 @@ enum Endpoint<'a> {
     Trade,
 }
 
+impl Endpoint<'_> {
+    const fn field(self) -> &'static str {
+        match self {
+            Self::Http => "base_url_http",
+            Self::Public(_) => "base_url_ws_public",
+            Self::Private => "base_url_ws_private",
+            Self::Trade => "base_url_ws_trade",
+        }
+    }
+}
+
 fn validate_endpoint(
     value: Option<&str>,
     environment: BybitEnvironment,
     endpoint: Endpoint<'_>,
 ) -> ConfigResult<()> {
-    let Some(url) = value.and_then(|value| Url::parse(value).ok()) else {
+    let Some(value) = value else {
+        return Ok(());
+    };
+
+    check_non_empty_field(endpoint.field(), value)?;
+
+    let Ok(url) = Url::parse(value) else {
         return Ok(());
     };
 
@@ -621,12 +706,7 @@ fn validate_official_endpoint(
         return Ok(());
     };
 
-    let field = match endpoint {
-        Endpoint::Http => "base_url_http",
-        Endpoint::Public(_) => "base_url_ws_public",
-        Endpoint::Private => "base_url_ws_private",
-        Endpoint::Trade => "base_url_ws_trade",
-    };
+    let field = endpoint.field();
 
     let expected_environment = match endpoint {
         Endpoint::Public(_) if environment == BybitEnvironment::Demo && host == STREAM_MAINNET => {
@@ -922,14 +1002,16 @@ mod tests {
     }
 
     #[rstest]
-    fn test_execution_config_demo_ignores_trade_endpoint() {
+    #[case::other_environment("wss://stream-testnet.bybit.com/v5/trade")]
+    #[case::blank("")]
+    fn test_execution_config_demo_ignores_trade_endpoint(#[case] trade_url: &str) {
         let config = BybitExecutionClientConfig {
             environment: BybitEnvironment::Demo,
             base_url_http: Some("https://api-demo.bybit.com".to_owned()),
             base_url_ws_private: Some(
                 "wss://stream-demo.bybit.com/v5/private?max_active_time=1m".to_owned(),
             ),
-            base_url_ws_trade: Some("wss://stream-testnet.bybit.com/v5/trade".to_owned()),
+            base_url_ws_trade: Some(trade_url.to_owned()),
             ..Default::default()
         };
 
@@ -939,6 +1021,89 @@ mod tests {
             config.ws_private_url(),
             "wss://stream-demo.bybit.com/v5/private?max_active_time=1m"
         );
+    }
+
+    #[rstest]
+    #[case::zero_http_timeout(|c: &mut BybitDataClientConfig| c.http_timeout_secs = 0, ConfigError::range("http_timeout_secs", "must be positive"))]
+    #[case::zero_retry_delay(|c: &mut BybitDataClientConfig| c.retry_delay_initial_ms = 0, ConfigError::range("retry_delay_initial_ms", "must be positive"))]
+    #[case::reversed_retry_delays(|c: &mut BybitDataClientConfig| c.retry_delay_max_ms = 999, ConfigError::range("retry_delay_max_ms", "must be >= retry_delay_initial_ms"))]
+    #[case::zero_heartbeat(|c: &mut BybitDataClientConfig| c.heartbeat_interval_secs = 0, ConfigError::range("heartbeat_interval_secs", "must be positive"))]
+    #[case::blank_proxy(|c: &mut BybitDataClientConfig| c.proxy_url = Some(" ".into()), ConfigError::empty_field("proxy_url"))]
+    #[case::empty_http(|c: &mut BybitDataClientConfig| c.base_url_http = Some(String::new()), ConfigError::empty_field("base_url_http"))]
+    #[case::blank_ws_public(|c: &mut BybitDataClientConfig| c.base_url_ws_public = Some(" ".to_owned()), ConfigError::empty_field("base_url_ws_public"))]
+    fn test_data_config_rejects_invalid_transport_settings(
+        #[case] update: fn(&mut BybitDataClientConfig),
+        #[case] expected: ConfigError,
+    ) {
+        let mut config = BybitDataClientConfig::default();
+        update(&mut config);
+
+        assert_eq!(config.validate(), Err(expected));
+    }
+
+    #[rstest]
+    #[case::zero_http_timeout(|c: &mut BybitExecutionClientConfig| c.http_timeout_secs = 0, ConfigError::range("http_timeout_secs", "must be positive"))]
+    #[case::zero_retry_delay(|c: &mut BybitExecutionClientConfig| c.retry_delay_initial_ms = 0, ConfigError::range("retry_delay_initial_ms", "must be positive"))]
+    #[case::reversed_retry_delays(|c: &mut BybitExecutionClientConfig| c.retry_delay_max_ms = 999, ConfigError::range("retry_delay_max_ms", "must be >= retry_delay_initial_ms"))]
+    #[case::zero_heartbeat(|c: &mut BybitExecutionClientConfig| c.heartbeat_interval_secs = 0, ConfigError::range("heartbeat_interval_secs", "must be positive"))]
+    #[case::zero_auth_timeout(|c: &mut BybitExecutionClientConfig| c.auth_timeout_secs = Some(0), ConfigError::range("auth_timeout_secs", "must be positive"))]
+    #[case::zero_recv_window(|c: &mut BybitExecutionClientConfig| c.recv_window_ms = 0, ConfigError::range("recv_window_ms", "must be positive"))]
+    #[case::blank_proxy(|c: &mut BybitExecutionClientConfig| c.proxy_url = Some("".into()), ConfigError::empty_field("proxy_url"))]
+    #[case::empty_http(|c: &mut BybitExecutionClientConfig| c.base_url_http = Some(String::new()), ConfigError::empty_field("base_url_http"))]
+    #[case::blank_ws_private(|c: &mut BybitExecutionClientConfig| c.base_url_ws_private = Some(" ".to_owned()), ConfigError::empty_field("base_url_ws_private"))]
+    #[case::blank_ws_trade(|c: &mut BybitExecutionClientConfig| c.base_url_ws_trade = Some("\t".to_owned()), ConfigError::empty_field("base_url_ws_trade"))]
+    #[case::empty_api_key(|c: &mut BybitExecutionClientConfig| c.api_key = Some("".into()), ConfigError::empty_field("api_key"))]
+    #[case::blank_api_secret(|c: &mut BybitExecutionClientConfig| c.api_secret = Some(" ".into()), ConfigError::empty_field("api_secret"))]
+    fn test_execution_config_rejects_invalid_transport_settings(
+        #[case] update: fn(&mut BybitExecutionClientConfig),
+        #[case] expected: ConfigError,
+    ) {
+        let mut config = BybitExecutionClientConfig::default();
+        update(&mut config);
+
+        assert_eq!(config.validate(), Err(expected));
+    }
+
+    #[rstest]
+    fn test_config_accepts_smallest_transport_settings() {
+        let data = BybitDataClientConfig {
+            http_timeout_secs: 1,
+            max_retries: 0,
+            retry_delay_initial_ms: 1,
+            retry_delay_max_ms: 1,
+            heartbeat_interval_secs: 1,
+            ..Default::default()
+        };
+
+        let execution = BybitExecutionClientConfig {
+            http_timeout_secs: 1,
+            max_retries: 0,
+            retry_delay_initial_ms: 1,
+            retry_delay_max_ms: 1,
+            heartbeat_interval_secs: 1,
+            auth_timeout_secs: Some(1),
+            recv_window_ms: 1,
+            ..Default::default()
+        };
+
+        assert_eq!(data.validate(), Ok(()));
+        assert_eq!(execution.validate(), Ok(()));
+    }
+
+    #[rstest]
+    fn test_data_config_accepts_disabled_and_unused_settings() {
+        let config = BybitDataClientConfig {
+            api_key: Some("".into()),
+            api_secret: Some("".into()),
+            base_url_ws_private: Some(String::new()),
+            recv_window_ms: 0,
+            update_instruments_interval_mins: Some(0),
+            instrument_poll_interval_secs: Some(0),
+            book_snapshot_timeout_secs: 0,
+            ..Default::default()
+        };
+
+        assert_eq!(config.validate(), Ok(()));
     }
 
     #[rstest]

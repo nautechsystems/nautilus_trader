@@ -1227,7 +1227,10 @@ impl SpotDispatchState {
             return false;
         }
 
-        *attempt.canceled_at.lock() = Some(ts_event);
+        let causation_id = (attempt.cancel_id.as_deref() == Some(cancel_id))
+            .then_some(attempt.command_id)
+            .flatten();
+        *attempt.canceled_at.lock() = Some((ts_event, causation_id));
         true
     }
 
@@ -1340,7 +1343,7 @@ impl SpotDispatchState {
             list.venue_order_id != venue_order_id
         });
 
-        let mut updated = OrderUpdated::new(
+        let updated = OrderUpdated::new(
             emitter.trader_id(),
             attempt.strategy_id,
             attempt.instrument_id,
@@ -1356,9 +1359,9 @@ impl SpotDispatchState {
             terms.trigger_price,
             None,
             false,
+            attempt.command_id,
         );
 
-        updated.causation_id = attempt.command_id;
         emitter.send_order_event(OrderEventAny::Updated(updated));
     }
 
@@ -1787,7 +1790,7 @@ pub(super) struct ReplacementAttempt {
     command_id: Option<UUID4>,
     venue_order_id: VenueOrderId,
     cancel_id: Option<String>,
-    canceled_at: Mutex<Option<UnixNanos>>,
+    canceled_at: Mutex<Option<(UnixNanos, Option<UUID4>)>>,
     placement: Mutex<Option<ReplacementPlacement>>,
     interrupted: AtomicBool,
     resolved: AtomicBool,
@@ -1944,12 +1947,13 @@ impl SpotReportClient {
             return false;
         };
 
-        if let Some(ts_event) = *attempt.canceled_at.lock() {
+        if let Some((ts_event, causation_id)) = *attempt.canceled_at.lock() {
             self.dispatch_state.attempts.remove(&cid);
             *attempt.placement.lock() = None;
             attempt.finished.close();
+
             if !self.dispatch_state.is_terminal(&cid) {
-                self.close_replacement_predecessor(cid, &attempt, ts_event);
+                self.close_replacement_predecessor(cid, &attempt, ts_event, causation_id);
             }
         }
 
@@ -2111,22 +2115,27 @@ impl SpotReportClient {
         cid: ClientOrderId,
         attempt: &ReplacementAttempt,
         ts_event: UnixNanos,
+        causation_id: Option<UUID4>,
     ) {
-        let canceled = self.dispatch_state.reject_replace(cid).unwrap_or_else(|| {
-            OrderCanceled::new(
-                self.emitter.trader_id(),
-                attempt.strategy_id,
-                attempt.instrument_id,
-                cid,
-                UUID4::new(),
-                ts_event,
-                self.clock.get_time_ns(),
-                false,
-                Some(attempt.venue_order_id),
-                Some(self.emitter.account_id()),
-                None,
-            )
-        });
+        let canceled = self
+            .dispatch_state
+            .reject_replace(cid, causation_id)
+            .unwrap_or_else(|| {
+                OrderCanceled::new(
+                    self.emitter.trader_id(),
+                    attempt.strategy_id,
+                    attempt.instrument_id,
+                    cid,
+                    UUID4::new(),
+                    ts_event,
+                    self.clock.get_time_ns(),
+                    false,
+                    Some(attempt.venue_order_id),
+                    Some(self.emitter.account_id()),
+                    None,
+                    causation_id,
+                )
+            });
 
         self.dispatch_state.cleanup_terminal(cid);
         self.emitter
@@ -2274,7 +2283,7 @@ impl ReplaceOrder {
             "Spot replacement cancel time",
             ts_init,
         );
-        *attempt.canceled_at.lock() = Some(ts_event);
+        *attempt.canceled_at.lock() = Some((ts_event, attempt.command_id));
 
         let fills = match prior_fills.add_executed(
             self.size_precision,
@@ -2428,7 +2437,11 @@ impl ReplaceOrder {
             let executed = prior_fills.add_order(&response, self.size_precision)?;
             let canceled = response.status == SbeOrderStatus::Canceled;
             if canceled {
-                *attempt.canceled_at.lock() = Some(ts_event);
+                let causation_id = (Some(response.client_order_id.as_str())
+                    == attempt.cancel_id.as_deref())
+                .then_some(attempt.command_id)
+                .flatten();
+                *attempt.canceled_at.lock() = Some((ts_event, causation_id));
             } else {
                 anyhow::ensure!(
                     executed.quantity == self.order.quantity(),
@@ -2644,6 +2657,7 @@ impl ReplaceOrder {
                     self.client.account_id,
                     &self.client.dispatch_state,
                     at,
+                    None,
                 )
             };
 
@@ -2905,7 +2919,7 @@ impl ReplaceOrder {
             return;
         }
 
-        if let Some(ts_event) = *attempt.canceled_at.lock() {
+        if let Some((ts_event, causation_id)) = *attempt.canceled_at.lock() {
             if let Some(failure) = failure {
                 log::warn!(
                     "Spot replacement unavailable for {cid} after cancellation: {failure:?}"
@@ -2913,7 +2927,7 @@ impl ReplaceOrder {
             }
 
             self.client
-                .close_replacement_predecessor(cid, attempt, ts_event);
+                .close_replacement_predecessor(cid, attempt, ts_event, causation_id);
         } else if let Some(failure) = failure
             && !attempt.resolved.load(Ordering::Relaxed)
         {
@@ -3150,7 +3164,7 @@ pub(super) fn emit_modify_failure(
 ) {
     let event = match failure {
         CommandFailure::NotSent(reason) => {
-            let mut event = OrderModifyDenied::new(
+            let event = OrderModifyDenied::new(
                 emitter.trader_id(),
                 command.strategy_id,
                 command.instrument_id,
@@ -3161,13 +3175,13 @@ pub(super) fn emit_modify_failure(
                 ts_init,
                 command.venue_order_id,
                 Some(emitter.account_id()),
+                Some(command.command_id),
             );
 
-            event.causation_id = Some(command.command_id);
             OrderEventAny::ModifyDenied(event)
         }
         CommandFailure::VenueRejected(reason) => {
-            let mut event = OrderModifyRejected::new(
+            let event = OrderModifyRejected::new(
                 emitter.trader_id(),
                 command.strategy_id,
                 command.instrument_id,
@@ -3179,9 +3193,9 @@ pub(super) fn emit_modify_failure(
                 false,
                 command.venue_order_id,
                 Some(emitter.account_id()),
+                Some(command.command_id),
             );
 
-            event.causation_id = Some(command.command_id);
             OrderEventAny::ModifyRejected(event)
         }
         CommandFailure::Ambiguous(reason) => {
@@ -3479,6 +3493,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         );
 
         let evidence = DeferredCancellation {
@@ -3636,13 +3651,14 @@ mod tests {
             clock.get_time_ns(),
             None,
             None,
+            None,
         );
 
         let state = Arc::new(SpotDispatchState::default());
         let client = super::super::tests::test_report_client(http, &emitter, state.clone());
         let finish = state.register_replacement(&command, predecessor).unwrap();
         let canceled_at = clock.get_time_ns();
-        *finish.attempt.canceled_at.lock() = Some(canceled_at);
+        *finish.attempt.canceled_at.lock() = Some((canceled_at, finish.attempt.command_id));
         *finish.attempt.placement.lock() = Some(ReplacementPlacement {
             previous_orders: vec![predecessor],
             request: Some((
@@ -3782,6 +3798,7 @@ mod tests {
             None,
             UUID4::new(),
             ts_init,
+            None,
             None,
             None,
         );

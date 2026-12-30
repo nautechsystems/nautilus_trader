@@ -67,6 +67,7 @@ from nautilus_trader.model import Venue
 from nautilus_trader.risk import RiskEngineConfig
 from nautilus_trader.trading import ExecutionAlgorithmConfig
 from nautilus_trader.trading import ImportableStrategyConfig
+from nautilus_trader.trading import TwapAlgorithm
 from tests.providers import TestDataProvider
 from tests.providers import TestInstrumentProvider
 
@@ -654,9 +655,8 @@ class TestBacktestAcceptanceTestsBTCUSDTEmaCrossTWAP:
         )
         self.engine.add_data(bars)
 
-        self.engine.add_native_exec_algorithm(
-            "TwapAlgorithm",
-            ExecutionAlgorithmConfig(exec_algorithm_id=ExecAlgorithmId("TWAP")),
+        self.engine.add_exec_algorithm(
+            TwapAlgorithm(ExecutionAlgorithmConfig(exec_algorithm_id=ExecAlgorithmId("TWAP"))),
         )
         self.engine.add_strategy_from_config(
             ImportableStrategyConfig(

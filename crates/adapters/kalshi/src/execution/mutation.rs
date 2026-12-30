@@ -145,7 +145,7 @@ impl Mutation {
                     || current.strategy_id().is_external())
                 && current.order_side() == self.order.order_side()
                 && current.venue_order_id() == self.order.venue_order_id()
-                && (matches!(&self.command, Command::Cancel(_))
+                && (matches!(&self.command, Command::Cancel(..))
                     || current.quantity() == self.order.quantity()
                         && current.price() == self.order.price()
                         && current.filled_qty() == self.order.filled_qty()),
@@ -388,21 +388,30 @@ impl Drop for Mutation {
 #[derive(Clone, Debug)]
 pub(super) enum Command {
     Modify(ModifyOrder),
-    Cancel(CancelOrder),
+    Cancel(CancelOrder, Option<UUID4>),
 }
 
 impl Command {
     pub(super) fn id(&self) -> UUID4 {
         match self {
             Self::Modify(cmd) => cmd.command_id,
-            Self::Cancel(cmd) => cmd.command_id,
+            Self::Cancel(cmd, _) => cmd.command_id,
+        }
+    }
+
+    pub(super) fn causation_id(&self) -> UUID4 {
+        match self {
+            Self::Modify(cmd) => cmd.command_id,
+            Self::Cancel(cmd, outcome_causation_id) => {
+                outcome_causation_id.unwrap_or(cmd.command_id)
+            }
         }
     }
 
     pub(super) fn client_order_id(&self) -> ClientOrderId {
         match self {
             Self::Modify(cmd) => cmd.client_order_id,
-            Self::Cancel(cmd) => cmd.client_order_id,
+            Self::Cancel(cmd, _) => cmd.client_order_id,
         }
     }
 
@@ -444,7 +453,7 @@ impl Command {
 
         match self {
             Self::Modify(cmd) => {
-                let mut event = OrderModifyRejected::new(
+                let event = OrderModifyRejected::new(
                     order.trader_id(),
                     order.strategy_id(),
                     order.instrument_id(),
@@ -456,9 +465,8 @@ impl Command {
                     false,
                     order.venue_order_id(),
                     Some(emitter.account_id()),
+                    Some(cmd.command_id),
                 );
-
-                event.causation_id = Some(cmd.command_id);
 
                 if denied {
                     OrderEventAny::ModifyDenied(OrderModifyDenied {
@@ -478,8 +486,8 @@ impl Command {
                     OrderEventAny::ModifyRejected(event)
                 }
             }
-            Self::Cancel(cmd) => {
-                let mut event = OrderCancelRejected::new(
+            Self::Cancel(_, _) => {
+                let event = OrderCancelRejected::new(
                     order.trader_id(),
                     order.strategy_id(),
                     order.instrument_id(),
@@ -491,9 +499,8 @@ impl Command {
                     false,
                     order.venue_order_id(),
                     Some(emitter.account_id()),
+                    Some(self.causation_id()),
                 );
-
-                event.causation_id = Some(cmd.command_id);
 
                 if denied {
                     OrderEventAny::CancelDenied(OrderCancelDenied {
@@ -520,6 +527,7 @@ impl Command {
 #[derive(Debug)]
 pub(super) struct PendingMutation {
     pub(super) command_id: UUID4,
+    pub(super) causation_id: UUID4,
     pub(super) started: UnixNanos,
     pub(super) dispatched: bool,
     pub(super) acknowledgement: Option<Acknowledgement>,
@@ -527,6 +535,23 @@ pub(super) struct PendingMutation {
 }
 
 impl PendingMutation {
+    pub(super) fn matches_update(&self, quantity: Quantity, price: Price) -> bool {
+        self.dispatched
+            && self.terms.is_some_and(|(target_qty, target_price)| {
+                price == target_price
+                    && (quantity == target_qty
+                        || self
+                            .acknowledgement
+                            .as_ref()
+                            .is_some_and(|ack| ack.remaining.is_some())
+                            && quantity >= target_qty)
+            })
+    }
+
+    pub(super) fn matches_cancel(&self) -> bool {
+        self.dispatched && self.terms.is_none()
+    }
+
     pub(super) fn covered(&self, order: &OrderAny, source_ts: UnixNanos) -> bool {
         if order.is_closed() {
             return true;
@@ -596,7 +621,7 @@ fn prepare(
     );
 
     let Command::Modify(cmd) = command else {
-        let Command::Cancel(cmd) = command else {
+        let Command::Cancel(cmd, _) = command else {
             unreachable!()
         };
 
@@ -661,6 +686,7 @@ fn prepare(
         None,
         None,
         false,
+        Some(cmd.command_id),
     );
 
     target.apply(OrderEventAny::Updated(event))?;
@@ -729,6 +755,7 @@ mod tests {
                 UnixNanos::from(2),
                 UnixNanos::from(2),
                 false,
+                None,
             )))
             .unwrap();
         order
@@ -753,6 +780,7 @@ mod tests {
                 None,
                 Some(Money::zero(Currency::USD())),
                 None,
+                None,
             )))
             .unwrap();
 
@@ -768,6 +796,7 @@ mod tests {
             None,
             UUID4::new(),
             UnixNanos::from(4),
+            None,
             None,
             None,
         );
@@ -839,8 +868,11 @@ mod tests {
             .price(Price::from(price))
             .build();
 
+        let command_id = UUID4::new();
+
         let pending = PendingMutation {
-            command_id: UUID4::new(),
+            command_id,
+            causation_id: command_id,
             started: UnixNanos::from(100),
             dispatched: true,
             acknowledgement: acknowledged.map(|ts| Acknowledgement {
@@ -870,6 +902,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::from(1),
             UnixNanos::from(1),
+            None,
         );
 
         order.apply(OrderEventAny::Submitted(submitted)).unwrap();
@@ -885,6 +918,7 @@ mod tests {
             UnixNanos::from(2),
             UnixNanos::from(2),
             false,
+            None,
         );
 
         order.apply(OrderEventAny::Accepted(accepted)).unwrap();
@@ -905,6 +939,7 @@ mod tests {
             UnixNanos::from(3),
             None,
             None,
+            None,
         );
 
         {
@@ -914,6 +949,7 @@ mod tests {
                 id,
                 PendingMutation {
                     command_id: command.command_id,
+                    causation_id: command.command_id,
                     started: UnixNanos::from(3),
                     dispatched: false,
                     acknowledgement: None,

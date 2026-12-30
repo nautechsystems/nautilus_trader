@@ -756,7 +756,7 @@ fn test_partial_subscription_logs_only_failed_members(
     let outcome = if bars {
         MockSubscribeFailure::BarsPartial([first_bar, first_bar, foreign_bar])
     } else {
-        MockSubscribeFailure::MarkPricesPartial([first, first, foreign])
+        MockSubscribeFailure::InstrumentsPartial([first, first, foreign])
     };
 
     let mut client =

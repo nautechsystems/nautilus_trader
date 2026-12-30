@@ -1346,18 +1346,25 @@ fn replay_command(
 
 #[cfg(test)]
 mod tests {
-    use futures_util::StreamExt;
+    use futures_util::{SinkExt, StreamExt};
     use nautilus_common::live::dst::time::Instant;
+    use nautilus_core::UnixNanos;
     use nautilus_live::task::TaskGroup;
+    use nautilus_model::enums::BookAction;
     use nautilus_network::websocket::SubscriptionState;
     use nautilus_testkit::connection::race_command_with_publication;
     use rstest::rstest;
+    use tokio_tungstenite::tungstenite::Message;
 
     use super::*;
-    use crate::book::{
-        BookSequenceOutcome,
-        recovery::{spawn_recovery_monitor, spawn_recovery_task},
-        sync::BookSyncTracker,
+    use crate::{
+        book::{
+            BookSequenceOutcome,
+            recovery::{spawn_recovery_monitor, spawn_recovery_task},
+            sync::BookSyncTracker,
+        },
+        common::testing::load_test_fixture,
+        http::{models::ProductsResponse, parse::parse_instrument},
     };
 
     #[rstest]
@@ -1600,6 +1607,73 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unsubscribe_invalidates_queued_alias_replacement_snapshot() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("ws://{addr}");
+        let mut ws_client = CoinbaseWebSocketClient::new(&url, TransportBackend::default(), None)
+            .with_market_data_routing();
+        let product = Ustr::from("BTC-USD");
+        let alias = InstrumentId::from("BTC-USDC.COINBASE");
+        let products: ProductsResponse =
+            serde_json::from_str(&load_test_fixture("http_products.json")).unwrap();
+        let requested = products
+            .products
+            .iter()
+            .find(|p| p.product_id == alias.symbol.inner())
+            .unwrap();
+        let instrument = parse_instrument(requested, UnixNanos::default()).unwrap();
+        ws_client.cache_instrument(instrument);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let accept = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                tokio_tungstenite::accept_async(stream).await.unwrap()
+            };
+
+            let (connected, mut socket) = tokio::join!(ws_client.connect(), accept);
+            connected.unwrap();
+            let mut output = ws_client.take_data_rx().unwrap();
+            let initial = ws_client
+                .subscribe_book(
+                    product,
+                    alias.symbol.inner(),
+                    CancellationToken::new(),
+                    SnapshotGate::default(),
+                )
+                .unwrap()
+                .unwrap();
+            initial.await.unwrap().unwrap();
+            ws_client
+                .resubscribe_book(product, CancellationToken::new(), SnapshotGate::default())
+                .await
+                .unwrap();
+
+            let snapshot = load_test_fixture("ws_l2_data_snapshot.json");
+            socket.send(Message::Text(snapshot.into())).await.unwrap();
+
+            let FeedOutput::Book {
+                deltas,
+                publication,
+            } = output.recv().await.unwrap()
+            else {
+                panic!("Expected a guarded replacement snapshot");
+            };
+
+            assert_eq!(deltas.instrument_id, alias);
+            assert_eq!(deltas.deltas[0].action, BookAction::Clear);
+            assert!(publication.is_current());
+
+            ws_client.unsubscribe_book(product, || {}).unwrap();
+            assert!(!publication.is_current());
+            assert!(!ws_client.subscription_aliases().contains_key(&product));
+            ws_client.disconnect().await.unwrap();
+        })
+        .await
+        .expect("alias replacement deadline");
     }
 
     #[tokio::test]

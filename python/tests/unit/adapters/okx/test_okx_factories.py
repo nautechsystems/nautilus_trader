@@ -16,6 +16,8 @@
 Test okx factories behavior.
 """
 
+from typing import Any
+
 import pytest
 from unit.adapters.example_modules import load_example_module
 
@@ -31,6 +33,8 @@ from nautilus_trader.live import LiveNode
 from nautilus_trader.live import LiveRiskEngineConfig
 from nautilus_trader.model import AccountId
 from nautilus_trader.model import TraderId
+from nautilus_trader.testkit import ExecTester
+from nautilus_trader.testkit import ExecTesterConfig
 
 
 SMOKE_API_KEY = "test_key"
@@ -167,28 +171,23 @@ def test_okx_exec_tester_registers_exec_tester_strategy(
     """
     captured: dict[str, object] = {}
 
-    class CapturingExecTesterConfig:
+    def capture_exec_tester_config(**kwargs: Any) -> ExecTesterConfig:
         """
-        Collect capturing exec tester config tests.
+        Capture exec tester config.
         """
-
-        def __init__(self, **kwargs: object) -> None:
-            """
-            Initialize the instance.
-            """
-            captured["exec_tester_kwargs"] = kwargs
+        captured["exec_tester_kwargs"] = kwargs
+        return ExecTesterConfig(**kwargs)
 
     class CapturingNode:
         """
         Collect capturing node tests.
         """
 
-        def add_builtin_strategy(self, type_name: str, config: object) -> None:
+        def add_strategy(self, strategy: object) -> None:
             """
-            Add builtin strategy.
+            Add strategy.
             """
-            captured["strategy_type_name"] = type_name
-            captured["strategy_config"] = config
+            captured["strategy"] = strategy
 
         def run(self) -> None:
             """
@@ -248,12 +247,12 @@ def test_okx_exec_tester_registers_exec_tester_strategy(
             captured["builder_args"] = (name, trader_id, environment)
             return CapturingBuilder()
 
-    monkeypatch.setattr(okx_exec_tester, "ExecTesterConfig", CapturingExecTesterConfig)
+    monkeypatch.setattr(okx_exec_tester, "ExecTesterConfig", capture_exec_tester_config)
     monkeypatch.setattr(okx_exec_tester, "LiveNode", CapturingLiveNode)
 
     okx_exec_tester.main()
 
-    assert captured["strategy_type_name"] == "ExecTester"
+    assert isinstance(captured["strategy"], ExecTester)
     assert captured["node_ran"] is True
     kwargs = captured["exec_tester_kwargs"]
     assert isinstance(kwargs, dict)

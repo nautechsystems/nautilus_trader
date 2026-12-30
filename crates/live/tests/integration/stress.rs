@@ -191,6 +191,7 @@ fn sample_cancel(seq: u64, ts_init: UnixNanos) -> CancelOrder {
         ts_init,
         None,
         None, // correlation_id
+        None, // causation_id
     )
 }
 

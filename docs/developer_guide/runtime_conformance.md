@@ -27,7 +27,8 @@ distinguish venue evidence from local policy resolution. In the Rust live execut
   generates `OrderCanceled` with reason `INFLIGHT_TIMEOUT` unless the order was never accepted and
   requires retention. Under `SubmissionRecoveryPolicy::RetainUnresolved`, the manager generates
   `OrderCancelRejected` or `OrderModifyRejected` with reason `INFLIGHT_TIMEOUT` for an accepted order,
-  which restores its status from before the command.
+  which restores its status from before the command, or the `TRIGGERED` or `PARTIALLY_FILLED` status it
+  reached while the command was pending.
 
 These events carry `reconciliation=true`. The manager retains unacknowledged orders under
 `SubmissionRecoveryPolicy::RetainUnresolved` or when the order's client returns `true` from

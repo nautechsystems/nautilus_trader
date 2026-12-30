@@ -2210,6 +2210,7 @@ pub enum TimeInForce {
     Clone,
     Copy,
     Debug,
+    Default,
     PartialEq,
     Eq,
     PartialOrd,
@@ -2240,6 +2241,7 @@ pub enum TimeInForce {
 )]
 pub enum TradingState {
     /// Normal trading operations.
+    #[default]
     Active = 1,
     /// Only cancels, queries, and eligible reduce-only submissions are permitted.
     Reducing = 2,

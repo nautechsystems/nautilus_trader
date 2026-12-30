@@ -336,25 +336,18 @@ impl DataActor for GridMarketMaker {
         };
 
         for (side, price) in grid {
-            let order = self.order().limit(
-                instrument_id,
-                side,
-                trade_size,
-                price,
-                tif,
-                expire_time,
-                Some(true), // post_only
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            );
-            self.submit_order(order, None, None, None)?;
+            let order = self
+                .order()
+                .limit()
+                .instrument_id(instrument_id)
+                .order_side(side)
+                .quantity(trade_size)
+                .price(price)
+                .maybe_time_in_force(tif)
+                .maybe_expire_time(expire_time)
+                .post_only(true)
+                .call();
+            self.submit_order_with(order).call()?;
         }
 
         self.last_quoted_mid = Some(mid);

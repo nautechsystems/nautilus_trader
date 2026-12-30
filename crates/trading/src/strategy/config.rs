@@ -101,6 +101,11 @@ pub struct StrategyConfig {
     #[serde(default = "default_true")]
     #[builder(default = true)]
     pub market_exit_reduce_only: bool,
+    /// If the strategy should request cancellation of its working execution algorithm orders on
+    /// start. The strategy does not wait for the venue to confirm the cancellations.
+    #[serde(default = "default_false")]
+    #[builder(default)]
+    pub cancel_algo_orders_on_start: bool,
     /// If events should be logged by the strategy.
     /// If False, then only warning events and above are logged.
     #[serde(default = "default_true")]
@@ -392,6 +397,7 @@ mod tests {
         assert_eq!(config.market_exit_max_attempts, 100);
         assert_eq!(config.market_exit_time_in_force, TimeInForce::Gtc);
         assert!(config.market_exit_reduce_only);
+        assert!(!config.cancel_algo_orders_on_start);
         assert!(config.log_events);
         assert!(config.log_commands);
         assert!(config.log_rejected_due_post_only_as_warning);
@@ -406,6 +412,18 @@ mod tests {
         };
 
         assert_eq!(config.strategy_id, Some(strategy_id));
+    }
+
+    #[rstest]
+    #[case("{}", false)]
+    #[case(r#"{"cancel_algo_orders_on_start": true}"#, true)]
+    fn test_strategy_config_deserializes_cancel_algo_orders_on_start(
+        #[case] json: &str,
+        #[case] expected: bool,
+    ) {
+        let config: StrategyConfig = serde_json::from_str(json).unwrap();
+
+        assert_eq!(config.cancel_algo_orders_on_start, expected);
     }
 
     #[rstest]

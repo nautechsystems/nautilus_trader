@@ -88,6 +88,7 @@ impl OrderAccepted {
         ts_event: UnixNanos,
         ts_init: UnixNanos,
         reconciliation: bool,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self {
             trader_id,
@@ -100,7 +101,7 @@ impl OrderAccepted {
             ts_event,
             ts_init,
             reconciliation,
-            causation_id: None,
+            causation_id,
         }
     }
 }
@@ -337,6 +338,7 @@ mod tests {
             UnixNanos::from(1_000_000_000),
             UnixNanos::from(2_000_000_000),
             false,
+            None,
         )
     }
 

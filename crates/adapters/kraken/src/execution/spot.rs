@@ -515,7 +515,8 @@ impl KrakenSpotExecutionClient {
         }
 
         if let Err(reason) = validate_order(order, self.config.spot_account_type) {
-            self.emitter.emit_order_denied(order, &reason);
+            self.emitter
+                .emit_order_denied(order, &reason, Some(command.command_id));
             return;
         }
 
@@ -527,7 +528,8 @@ impl KrakenSpotExecutionClient {
         ) {
             Ok(prices) => prices,
             Err(reason) => {
-                self.emitter.emit_order_denied(order, &reason);
+                self.emitter
+                    .emit_order_denied(order, &reason, Some(command.command_id));
                 return;
             }
         };
@@ -536,7 +538,8 @@ impl KrakenSpotExecutionClient {
 
         log::debug!("OrderSubmitted: client_order_id={client_order_id}");
         self.register_order_identity(order);
-        self.emitter.emit_order_submitted(order);
+        self.emitter
+            .emit_order_submitted(order, Some(command.command_id));
 
         let kraken_cl_ord_id = truncate_cl_ord_id(&client_order_id);
         if kraken_cl_ord_id != client_order_id.as_str() {
@@ -558,7 +561,7 @@ impl KrakenSpotExecutionClient {
             }
         }
 
-        self.submit_via_rest(order, prices, task_name, leverage);
+        self.submit_via_rest(order, prices, command.command_id, task_name, leverage);
     }
 
     /// Returns the function that links a submitted order to the venue order ID of its REST reply.
@@ -590,6 +593,7 @@ impl KrakenSpotExecutionClient {
         &self,
         order: &OrderAny,
         prices: ValidatedOrderPrices,
+        command_id: UUID4,
         task_name: &'static str,
         leverage: Option<u16>,
     ) {
@@ -667,6 +671,7 @@ impl KrakenSpotExecutionClient {
                             &error_msg,
                             ts_event,
                             due_post_only,
+                            Some(command_id),
                         );
                     }
                 },
@@ -699,6 +704,7 @@ impl KrakenSpotExecutionClient {
 
         let identity = PendingRequest {
             operation: PendingOperation::Submit,
+            command_id: Some(command.command_id),
             client_order_ids: vec![command.client_order_id],
             venue_order_ids: vec![None],
             ts_sent_ns: 0,
@@ -776,6 +782,7 @@ impl KrakenSpotExecutionClient {
 
         let identity = PendingRequest {
             operation: PendingOperation::Cancel,
+            command_id: Some(cmd.command_id),
             client_order_ids: vec![cmd.client_order_id],
             venue_order_ids: vec![cmd.venue_order_id],
             ts_sent_ns: 0,
@@ -1041,6 +1048,7 @@ impl KrakenSpotExecutionClient {
 
         let identity = PendingRequest {
             operation: PendingOperation::Amend,
+            command_id: Some(cmd.command_id),
             client_order_ids: vec![cmd.client_order_id],
             venue_order_ids: vec![cmd.venue_order_id],
             ts_sent_ns: 0,
@@ -1250,6 +1258,7 @@ impl KrakenSpotExecutionClient {
         &self,
         order_tuples: Vec<BatchOrderTuple>,
         order_meta: Vec<(StrategyId, InstrumentId, ClientOrderId)>,
+        command_id: UUID4,
     ) {
         let http = self.http.clone();
         let emitter = self.emitter.clone();
@@ -1291,6 +1300,7 @@ impl KrakenSpotExecutionClient {
                             &format!("submit_order_list batch item rejected: {reason}"),
                             ts_event,
                             due_post_only,
+                            Some(command_id),
                         );
                     }
                 });
@@ -1305,6 +1315,7 @@ impl KrakenSpotExecutionClient {
     fn batch_add_via_ws(
         &self,
         orders: &[(OrderAny, ValidatedOrderPrices)],
+        command_id: UUID4,
         leverage: Option<u16>,
     ) -> anyhow::Result<()> {
         let token = self
@@ -1335,6 +1346,7 @@ impl KrakenSpotExecutionClient {
 
         let identity = PendingRequest {
             operation: PendingOperation::BatchAdd,
+            command_id: Some(command_id),
             client_order_ids,
             venue_order_ids,
             ts_sent_ns: 0,
@@ -2248,7 +2260,8 @@ impl ExecutionClient for KrakenSpotExecutionClient {
         let leverage = match resolve_leverage(cmd.params.as_ref(), self.config.default_leverage) {
             Ok(lev) => lev,
             Err(reason) => {
-                self.emitter.emit_order_denied(&order, &reason);
+                self.emitter
+                    .emit_order_denied(&order, &reason, Some(cmd.command_id));
                 return Ok(());
             }
         };
@@ -2271,7 +2284,8 @@ impl ExecutionClient for KrakenSpotExecutionClient {
             Ok(lev) => lev,
             Err(reason) => {
                 for order in &orders {
-                    self.emitter.emit_order_denied(order, &reason);
+                    self.emitter
+                        .emit_order_denied(order, &reason, Some(cmd.command_id));
                 }
 
                 return Ok(());
@@ -2292,7 +2306,8 @@ impl ExecutionClient for KrakenSpotExecutionClient {
             }
 
             if let Err(reason) = validate_order(order, self.config.spot_account_type) {
-                self.emitter.emit_order_denied(order, &reason);
+                self.emitter
+                    .emit_order_denied(order, &reason, Some(cmd.command_id));
                 continue;
             }
 
@@ -2304,7 +2319,8 @@ impl ExecutionClient for KrakenSpotExecutionClient {
             ) {
                 Ok(prices) => prices,
                 Err(reason) => {
-                    self.emitter.emit_order_denied(order, &reason);
+                    self.emitter
+                        .emit_order_denied(order, &reason, Some(cmd.command_id));
                     continue;
                 }
             };
@@ -2313,7 +2329,8 @@ impl ExecutionClient for KrakenSpotExecutionClient {
             let kraken_cl_ord_id = truncate_cl_ord_id(&client_order_id);
 
             self.register_order_identity(order);
-            self.emitter.emit_order_submitted(order);
+            self.emitter
+                .emit_order_submitted(order, Some(cmd.command_id));
 
             if kraken_cl_ord_id != client_order_id.as_str() {
                 self.truncated_id_map
@@ -2361,7 +2378,7 @@ impl ExecutionClient for KrakenSpotExecutionClient {
                     cmd.order_list.id,
                 );
             } else if symbols_match {
-                match self.batch_add_via_ws(&prepared_orders, leverage) {
+                match self.batch_add_via_ws(&prepared_orders, cmd.command_id, leverage) {
                     Ok(()) => return Ok(()),
                     Err(e) => log::warn!("Kraken WS batch_add fallback to REST: {e}"),
                 }
@@ -2373,7 +2390,7 @@ impl ExecutionClient for KrakenSpotExecutionClient {
             }
         }
 
-        self.batch_add_via_rest(order_tuples, order_meta);
+        self.batch_add_via_rest(order_tuples, order_meta, cmd.command_id);
 
         Ok(())
     }
@@ -2404,7 +2421,8 @@ impl ExecutionClient for KrakenSpotExecutionClient {
         let cancels: Vec<CancelOrder> = {
             let cache = self.core.cache();
             let ts_init = self.clock.get_time_ns();
-            let correlation_id = cmd.correlation_id.or(Some(cmd.command_id));
+            let cancel_all_command_id = cmd.causation_id.unwrap_or(cmd.command_id);
+            let correlation_id = cmd.correlation_id.or(Some(cancel_all_command_id));
 
             // In-flight orders are included because the venue can have accepted an order the
             // cache still records as `Submitted`. The venue-wide cancellation this replaced
@@ -2426,10 +2444,11 @@ impl ExecutionClient for KrakenSpotExecutionClient {
                         order.instrument_id(),
                         order.client_order_id(),
                         order.venue_order_id(),
-                        UUID4::new(),
+                        cancel_all_command_id,
                         ts_init,
                         cmd.params.clone(),
                         correlation_id,
+                        cmd.causation_id,
                     )
                 })
                 .collect()
@@ -3160,6 +3179,7 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         );
 
         let result = batch_cancel_item_for_spot(&http, &cancel);
@@ -3593,6 +3613,7 @@ mod tests {
             UUID4::new(),
             ts,
             None,
+            None,
         );
         client.submit_order(bad_limit_cmd).unwrap();
 
@@ -3655,6 +3676,7 @@ mod tests {
             None,
             UUID4::new(),
             ts,
+            None,
             None,
         );
         client.submit_order(bad_stop_cmd).unwrap();
@@ -3760,6 +3782,7 @@ mod tests {
             UUID4::new(),
             ts,
             None,
+            None,
         );
         client.submit_order_list(batch_cmd).unwrap();
 
@@ -3801,6 +3824,7 @@ mod tests {
             ts,
             None,
             None,
+            None,
         );
         client.modify_order(bad_mod_px).unwrap();
 
@@ -3828,6 +3852,7 @@ mod tests {
             Some(Price::from("728.50100")),
             UUID4::new(),
             ts,
+            None,
             None,
             None,
         );
@@ -3858,6 +3883,7 @@ mod tests {
             Some(Price::from("728.50000")),
             UUID4::new(),
             ts,
+            None,
             None,
             None,
         );

@@ -43,6 +43,7 @@ pub struct OrderEmulatedSpec {
     pub ts_event: UnixNanos,
     #[builder(default = UnixNanos::default())]
     pub ts_init: UnixNanos,
+    pub causation_id: Option<UUID4>,
 }
 
 impl<S: order_emulated_spec_builder::IsComplete> OrderEmulatedSpecBuilder<S> {
@@ -59,6 +60,7 @@ impl<S: order_emulated_spec_builder::IsComplete> OrderEmulatedSpecBuilder<S> {
             spec.event_id,
             spec.ts_event,
             spec.ts_init,
+            spec.causation_id,
         )
     }
 }

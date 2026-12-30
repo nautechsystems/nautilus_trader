@@ -93,8 +93,11 @@ make build
 
 CI publishes development wheels on successful `develop` and `nightly` builds.
 
+To install one, replace `<version>` with its complete version from the
+[package index](https://packages.nautechsystems.io/simple/nautilus-trader/index.html):
+
 ```bash
-uv pip install --pre --index-url=https://packages.nautechsystems.io/simple/ nautilus-trader
+uv pip install "nautilus_trader==<version>" --index-url=https://packages.nautechsystems.io/simple
 ```
 
 | Platform           | Python    | Develop | Nightly |
@@ -106,9 +109,10 @@ uv pip install --pre --index-url=https://packages.nautechsystems.io/simple/ naut
 
 The nightly merge builds and tests wheels on every listed platform.
 
-The `--pre` flag is required because wheels are tagged as pre-release builds. Run this command
-outside the NautilusTrader source checkout so the repository's `exclude-newer` uv policy does not
-filter out newly published wheels. The installed package imports as `nautilus_trader`.
+The `--pre` flag alone can install a release candidate instead, because `2.0.0rcN` sorts above
+`2.0.0aYYYYMMDD` and `2.0.0.devYYYYMMDD+run`. Run this command outside the NautilusTrader source
+checkout so the repository's `exclude-newer` uv policy does not filter out newly published wheels. The
+installed package imports as `nautilus_trader`.
 
 Build from source inside a checkout, when a wheel is not available for your platform, or when you
 need local Rust changes:

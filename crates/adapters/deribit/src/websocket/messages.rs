@@ -31,6 +31,7 @@ use nautilus_model::{
         Data, FundingRateUpdate, InstrumentStatus, OrderBookDeltas, greeks::OptionGreekValues,
         option_chain::OptionGreeks,
     },
+    enums::MarketStatusAction,
     events::{
         AccountState, OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled,
         OrderExpired, OrderFilled, OrderModifyDenied, OrderModifyRejected, OrderRejected,
@@ -430,6 +431,58 @@ pub struct DeribitInstrumentStateMsg {
     pub timestamp: u64,
 }
 
+#[derive(Debug, Deserialize)]
+pub(super) struct DeribitInstrumentLifecycleMsg {
+    pub(super) instrument_name: Ustr,
+    pub(super) state: DeribitInstrumentLifecycleState,
+    pub(super) timestamp: i64,
+}
+
+#[derive(Debug, strum::Display, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub(super) enum DeribitInstrumentLifecycleState {
+    Open,
+    Settlement,
+    Delivered,
+    Inactive,
+    Locked,
+    Halted,
+    Archivized,
+    Created,
+    Started,
+    Settled,
+    Closed,
+    Terminated,
+    #[serde(other)]
+    Unknown,
+}
+
+impl TryFrom<DeribitInstrumentLifecycleState> for MarketStatusAction {
+    type Error = DeribitInstrumentLifecycleState;
+
+    fn try_from(state: DeribitInstrumentLifecycleState) -> Result<Self, Self::Error> {
+        Ok(match state {
+            DeribitInstrumentLifecycleState::Open => Self::Trading,
+            DeribitInstrumentLifecycleState::Settlement => Self::Pause,
+            DeribitInstrumentLifecycleState::Delivered => Self::Close,
+            DeribitInstrumentLifecycleState::Inactive => Self::Suspend,
+            DeribitInstrumentLifecycleState::Locked | DeribitInstrumentLifecycleState::Halted => {
+                Self::Halt
+            }
+            DeribitInstrumentLifecycleState::Archivized => Self::NotAvailableForTrading,
+            DeribitInstrumentLifecycleState::Created => DeribitInstrumentState::Created.into(),
+            DeribitInstrumentLifecycleState::Started => DeribitInstrumentState::Started.into(),
+            DeribitInstrumentLifecycleState::Settled => DeribitInstrumentState::Settled.into(),
+            DeribitInstrumentLifecycleState::Closed => DeribitInstrumentState::Closed.into(),
+            DeribitInstrumentLifecycleState::Terminated => {
+                DeribitInstrumentState::Terminated.into()
+            }
+            DeribitInstrumentLifecycleState::Unknown => return Err(state),
+        })
+    }
+}
+
 /// Deribit perpetual interest rate message.
 ///
 /// Sent via the `perpetual.{instrument_name}.{interval}` channel.
@@ -810,16 +863,16 @@ pub struct DeribitUserTradeMsg {
 pub struct DeribitPortfolioMsg {
     /// Currency code (e.g., "BTC", "ETH", "USDC", "USDT").
     pub currency: String,
-    /// Account equity (balance + unrealized PnL). Used for zero-balance filtering.
+    /// Account equity in this currency. Supplies `AccountBalance.total` in cross-collateral mode.
     #[serde(deserialize_with = "deserialize_decimal_token_borrowed")]
     pub equity: Decimal,
-    /// Account balance. Used for zero-balance filtering.
+    /// Cash balance in this currency, excluding open futures PnL and options mark value.
     #[serde(deserialize_with = "deserialize_decimal_token_borrowed")]
     pub balance: Decimal,
-    /// Available funds for trading. Maps to AccountBalance.free.
+    /// Funds available for trading. Supplies `AccountBalance.free` in segregated mode.
     #[serde(deserialize_with = "deserialize_decimal_token_borrowed")]
     pub available_funds: Decimal,
-    /// Margin balance. Maps to AccountBalance.total.
+    /// Margin balance. Supplies `AccountBalance.total` in segregated mode.
     #[serde(deserialize_with = "deserialize_decimal_token_borrowed")]
     pub margin_balance: Decimal,
     /// Initial margin requirement. Maps to MarginBalance.initial.
@@ -834,7 +887,7 @@ pub struct DeribitPortfolioMsg {
     /// Whether cross-collateral is enabled for this currency
     #[serde(default)]
     pub cross_collateral_enabled: Option<bool>,
-    /// Available withdrawal funds (per-currency withdrawable amount)
+    /// Withdrawable funds. Supplies `AccountBalance.free` in cross-collateral mode.
     #[serde(
         default,
         deserialize_with = "deserialize_optional_decimal_token_borrowed"

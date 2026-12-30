@@ -780,13 +780,13 @@ impl PolymarketExecutionClient {
                         report.ts_last,
                     );
 
-                if let Some((old_venue_order_id, cancel_ts)) = finish {
+                if let Some((old_venue_order_id, cancel_ts, command_id)) = finish {
                     self.emitter.emit_order_modify_rejected(
                         &cached_order,
                         Some(old_venue_order_id),
                         "Replacement order rejected during reconciliation",
                         report.ts_last,
-                        None,
+                        command_id,
                     );
 
                     if let Some(cancel_ts) = cancel_ts {
@@ -794,6 +794,7 @@ impl PolymarketExecutionClient {
                             &cached_order,
                             Some(old_venue_order_id),
                             cancel_ts,
+                            command_id,
                         );
                     }
 
@@ -2031,7 +2032,12 @@ mod tests {
 
         {
             let mut state = client.ws_dispatch_state.lock();
-            assert!(state.begin_modify(client_order_id, VenueOrderId::from("OLD"), instrument_id));
+            assert!(state.begin_modify(
+                client_order_id,
+                VenueOrderId::from("OLD"),
+                instrument_id,
+                None,
+            ));
             assert!(state.set_modify_replacement(
                 client_order_id,
                 VenueOrderId::from("NEW"),

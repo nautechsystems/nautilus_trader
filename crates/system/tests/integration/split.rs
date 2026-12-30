@@ -43,6 +43,7 @@ use nautilus_common::{
         SyncTradingCommandSender, drain_trading_cmd_queue, replace_exec_cmd_sender,
         trading_cmd_queue_is_empty,
     },
+    throttler::RateLimit,
 };
 use nautilus_core::{DurationNanos, UUID4, UnixNanos};
 use nautilus_execution::engine::{
@@ -51,7 +52,10 @@ use nautilus_execution::engine::{
 use nautilus_model::{
     accounts::{AccountAny, MarginAccount},
     enums::{AccountType, OmsType, OrderSide, OrderStatus, OrderType, TimeInForce, TriggerType},
-    events::{AccountState, OrderEventAny, OrderSubmitted, order::spec::OrderCancelRejectedSpec},
+    events::{
+        AccountState, OrderDenied, OrderEventAny, OrderSubmitted,
+        order::spec::OrderCancelRejectedSpec,
+    },
     identifiers::{
         AccountId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, StrategyId, TraderId,
         VenueOrderId,
@@ -80,6 +84,7 @@ use rstest::rstest;
 #[derive(Debug)]
 struct TestStrategy {
     core: StrategyCore,
+    denials: Vec<OrderDenied>,
     startup_order: Option<(OrderAny, ClientId)>,
     modify_on_submit: Option<(ClientOrderId, Price)>,
 }
@@ -99,6 +104,10 @@ impl DataActor for TestStrategy {
 }
 
 nautilus_strategy!(TestStrategy, {
+    fn on_order_denied(&mut self, event: OrderDenied) {
+        self.denials.push(event);
+    }
+
     fn on_order_submitted(&mut self, _event: OrderSubmitted) {
         if let Some((id, price)) = self.modify_on_submit.take() {
             self.modify_order(id, None, Some(price), None, None, None)
@@ -160,6 +169,7 @@ impl SplitFixture {
             .unwrap();
         trader
             .add_strategy(TestStrategy {
+                denials: Vec::new(),
                 startup_order: None,
                 modify_on_submit: None,
                 core: StrategyCore::new(StrategyConfig {
@@ -184,6 +194,20 @@ impl SplitFixture {
         &self,
         external_client: ClientId,
         bypass_risk: bool,
+    ) -> (Rc<RefCell<RiskEngine>>, ExecutionEngine) {
+        self.engines_with_risk(
+            external_client,
+            RiskEngineConfig {
+                bypass: bypass_risk,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn engines_with_risk(
+        &self,
+        external_client: ClientId,
+        config: RiskEngineConfig,
     ) -> (Rc<RefCell<RiskEngine>>, ExecutionEngine) {
         let account = MarginAccount::new(
             AccountState::new(
@@ -221,10 +245,7 @@ impl SplitFixture {
         );
 
         let risk_engine = Rc::new(RefCell::new(RiskEngine::new(
-            RiskEngineConfig {
-                bypass: bypass_risk,
-                ..Default::default()
-            },
+            config,
             portfolio,
             clock,
             self.cache.clone(),
@@ -1100,6 +1121,7 @@ fn test_split_direct_cancel_forwards_dispatched_child_to_owner() {
         0.into(),
         None,
         None,
+        None,
     );
 
     msgbus::send_any(
@@ -1275,6 +1297,161 @@ fn test_split_managed_gtd_expires_children_after_primary_fill(
     assert_eq!(ids, [first, second]);
 }
 
+#[rstest]
+#[case::success(false, "3")]
+#[case::exhausted(true, "3")]
+#[case::timeout(false, "1")]
+fn test_split_competing_submissions(
+    #[values(false, true)] queued: bool,
+    #[case] compete_again: bool,
+    #[case] elapsed: &str,
+) {
+    let fixture = SplitFixture::new(1, 1, Some(1_000));
+    let _queued = queued.then(QueuedCallbackScope::enter);
+    let client = ClientId::from("SPLIT-RECORDER");
+
+    let (risk, execution) = fixture.engines_with_risk(
+        client,
+        RiskEngineConfig {
+            max_order_submit: RateLimit::new(1, DurationNanos::from_secs(1)),
+            ..Default::default()
+        },
+    );
+
+    let execution = Rc::new(RefCell::new(execution));
+    ExecutionEngine::register_msgbus_handlers(&execution);
+    let (handler, forwarded) = get_typed_into_message_saving_handler(None);
+    msgbus::register_trading_command_endpoint(
+        MessagingSwitchboard::exec_engine_queue_execute(),
+        handler,
+    );
+
+    let compete = |name: &str| {
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .strategy_id(fixture.strategy_id)
+            .instrument_id(fixture.instrument_id)
+            .client_order_id(ClientOrderId::new(name))
+            .side(OrderSide::Buy)
+            .quantity(quantity(500))
+            .price(Price::from("1900.00"))
+            .build();
+        fixture.submit(order, Some(client)).unwrap();
+        drain_trading_cmd_queue();
+    };
+
+    let primary = fixture
+        .order_builder(OrderType::Limit, 1_500, None)
+        .exec_algorithm_params(
+            [
+                ("min_interval_secs".into(), "1".into()),
+                ("max_retries".into(), "1".into()),
+                ("retry_delay_secs".into(), "1".into()),
+                ("retry_max_elapsed_secs".into(), elapsed.into()),
+            ]
+            .into(),
+        )
+        .build();
+    let id = primary.client_order_id();
+    let clock = get_actor_unchecked::<SplitAlgorithm>(&"SPLIT".into()).clock_rc();
+    let risk_clock = risk.borrow().clock().clone();
+    let start = clock.borrow().timestamp_ns();
+    let second = start + DurationNanos::from_secs(1);
+    compete("O-COMPETE-1");
+    fixture.submit(primary, Some(client)).unwrap();
+    drain_trading_cmd_queue();
+    assert_eq!(drain_callbacks(32), Ok(false));
+    assert_eq!(forwarded.get_messages().len(), 1);
+    assert_eq!(
+        fixture.cache.borrow().order(&id).unwrap().quantity(),
+        quantity(1_500)
+    );
+    risk_clock
+        .borrow_mut()
+        .as_any_mut()
+        .downcast_mut::<VirtualClock>()
+        .unwrap()
+        .advance_time(second, true);
+
+    if compete_again {
+        compete("O-COMPETE-2");
+    }
+
+    assert_eq!(dispatch_component_time_events(&clock, second), 1);
+    drain_trading_cmd_queue();
+    assert_eq!(drain_callbacks(32), Ok(false));
+    let retry_id = ClientOrderId::from("O-SPLIT-PRIMARY-E2");
+    let timeout = elapsed == "1";
+    let success = !compete_again && !timeout;
+    if success {
+        let child = fixture.cache.borrow().order_owned(&retry_id).unwrap();
+        fixture.apply(&TestOrderEventStubs::submitted(
+            &child,
+            AccountId::from("BINANCE-001"),
+        ));
+        assert_eq!(drain_callbacks(32), Ok(false));
+    }
+
+    let third = second + DurationNanos::from_secs(1);
+    risk_clock
+        .borrow_mut()
+        .as_any_mut()
+        .downcast_mut::<VirtualClock>()
+        .unwrap()
+        .advance_time(third, true);
+    assert_eq!(
+        dispatch_component_time_events(&clock, third),
+        usize::from(success)
+    );
+    drain_trading_cmd_queue();
+    assert_eq!(drain_callbacks(32), Ok(false));
+    let events = get_actor_unchecked::<TestStrategy>(&fixture.strategy_id.inner())
+        .denials
+        .clone();
+    let mut actual: Vec<_> = events
+        .iter()
+        .map(|e| (e.client_order_id, e.reason.as_str()))
+        .collect();
+    actual.sort_unstable();
+    let mut expected = vec![(
+        ClientOrderId::from("O-SPLIT-PRIMARY-E1"),
+        "RATE_LIMIT_EXCEEDED",
+    )];
+
+    if compete_again {
+        expected.push((retry_id, "RATE_LIMIT_EXCEEDED"));
+    }
+
+    if !success {
+        expected.push((id, "RATE_LIMIT_RETRY_EXHAUSTED"));
+    }
+
+    expected.sort_unstable();
+    assert_eq!(actual, expected);
+
+    let sent: Vec<_> = forwarded
+        .get_messages()
+        .iter()
+        .map(|command| {
+            let TradingCommand::SubmitOrder(cmd) = command else {
+                panic!("expected submit")
+            };
+
+            (cmd.client_order_id, cmd.order_init.quantity)
+        })
+        .collect();
+
+    let mut expected = vec![(ClientOrderId::from("O-COMPETE-1"), quantity(500))];
+    if compete_again {
+        expected.push((ClientOrderId::from("O-COMPETE-2"), quantity(500)));
+    } else if success {
+        expected.extend([(retry_id, quantity(1_000)), (id, quantity(500))]);
+    }
+
+    assert_eq!(sent, expected);
+    assert_eq!(risk.borrow().command_count(), if timeout { 2 } else { 4 });
+    assert_eq!(clock.borrow().timer_count(), 0);
+}
+
 fn dispatch_component_time_events(clock: &Rc<RefCell<dyn Clock>>, deadline: UnixNanos) -> usize {
     let handlers = {
         let mut clock = clock.borrow_mut();
@@ -1299,6 +1476,67 @@ proptest! {
         rng_seed: RngSeed::Fixed(0x5_504c_4954),
         ..ProptestConfig::default()
     })]
+
+    #[rstest]
+    fn prop_split_retry_conserves_quantity(
+        total in 101_u32..=700,
+        denials in prop::collection::vec(any::<bool>(), 1..=16),
+        queued in any::<bool>(),
+    ) {
+        let fixture = SplitFixture::new(1, 1, Some(100));
+        let _queued = queued.then(QueuedCallbackScope::enter);
+        let (handler, submissions) = get_typed_into_message_saving_handler(None);
+        msgbus::register_trading_command_endpoint(MessagingSwitchboard::risk_engine_queue_execute(), handler);
+        let clock = get_actor_unchecked::<SplitAlgorithm>(&"SPLIT".into()).clock_rc();
+        let order = fixture.order_builder(OrderType::Limit, total, None)
+            .exec_algorithm_params([
+                ("max_retries".into(), "2".into()),
+                ("retry_delay_secs".into(), "1".into()),
+                ("retry_max_elapsed_secs".into(), "20".into()),
+            ].into()).build();
+        let id = order.client_order_id();
+        fixture.submit(order, None).unwrap();
+        let mut sent = 0;
+        let mut retries = 0;
+        let mut ids = HashSet::new();
+        for (i, refuse) in denials.into_iter().chain(std::iter::repeat_n(false, 7)).enumerate() {
+            assert_eq!(drain_callbacks(32), Ok(false));
+            let messages = submissions.get_messages();
+            prop_assert_eq!(messages.len(), i + 1);
+            let TradingCommand::SubmitOrder(cmd) = &messages[i] else {panic!("expected submit")};
+            let child_id = cmd.client_order_id;
+            prop_assert!(ids.insert(child_id));
+            let remaining = total - sent;
+            prop_assert_eq!(cmd.order_init.quantity, quantity(remaining.min(100)));
+            prop_assert_eq!(child_id == id, remaining <= 100);
+            if child_id == id {
+                break;
+            }
+            let now = clock.borrow().timestamp_ns();
+            if refuse {
+                let event = OrderDenied::new(cmd.trader_id, cmd.strategy_id, cmd.instrument_id,
+                    child_id, "RATE_LIMIT_EXCEEDED".into(), UUID4::new(), now, now, Some(cmd.command_id));
+                fixture.apply(&OrderEventAny::Denied(event));
+                retries += 1;
+            } else {
+                let child = fixture.cache.borrow().order_owned(&child_id).unwrap();
+                fixture.apply(&TestOrderEventStubs::submitted(&child, AccountId::from("BINANCE-001")));
+                retries = 0;
+                sent += 100;
+            }
+            assert_eq!(drain_callbacks(32), Ok(false));
+            let primary = fixture.cache.borrow().order_owned(&id).unwrap();
+            prop_assert_eq!(primary.quantity(), quantity(total - sent));
+            if retries > 2 {
+                prop_assert_eq!(primary.status(), OrderStatus::Denied);
+                prop_assert_eq!(primary.last_event().message().unwrap().as_str(), "RATE_LIMIT_RETRY_EXHAUSTED");
+                break;
+            }
+            let delay = if refuse {1_000_000_000} else {1};
+            prop_assert_eq!(dispatch_component_time_events(&clock, now + DurationNanos::new(delay)), 1);
+        }
+        prop_assert_eq!(clock.borrow().timer_count(), 0);
+    }
 
     #[rstest]
     fn prop_split_dispatch_matches_partition_oracle(

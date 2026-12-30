@@ -418,6 +418,7 @@ async fn test_position_report_acceptance_delivers_fill_after_deadline() {
         None,
         None,
         None,
+        None,
     );
 
     let replay = replay_client.fill_report_task(&command);
@@ -602,6 +603,7 @@ async fn test_targeted_report_acceptance_delivers_fill_after_deadline() {
         None,
         None,
         None,
+        None,
     );
 
     let replay = replay_client.fill_report_task(&command);
@@ -639,7 +641,10 @@ async fn test_targeted_report_acceptance_delivers_fill_after_deadline() {
 #[case::fill_timeout(false, false)]
 #[case::shutdown(true, false)]
 #[case::fill_error(false, true)]
-#[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
+#[cfg_attr(
+    not(all(feature = "simulation", madsim)),
+    tokio::test(start_paused = true)
+)]
 #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
 async fn test_targeted_report_acceptance_carries_status_across_fill_failure(
     #[case] shutdown: bool,

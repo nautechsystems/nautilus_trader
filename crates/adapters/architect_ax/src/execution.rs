@@ -325,6 +325,7 @@ impl AxExecutionClient {
         };
 
         let order_init = cmd.order_init.clone();
+        let command_id = cmd.command_id;
         let ws_orders = self.ws_orders.clone();
         let caches = ws_orders.caches().clone();
         let emitter = self.emitter.clone();
@@ -405,6 +406,7 @@ impl AxExecutionClient {
                             &reason,
                             clock.get_time_ns(),
                             false,
+                            Some(command_id),
                         );
                         return Ok(());
                     }
@@ -428,6 +430,7 @@ impl AxExecutionClient {
                     price,
                     submit_post_only,
                     self_trade,
+                    Some(command_id),
                 )
                 .await;
             caches.cancel_tracking.lock().submissions.remove(&client_order_id);
@@ -443,6 +446,7 @@ impl AxExecutionClient {
                             &reason,
                             clock.get_time_ns(),
                             false,
+                            Some(command_id),
                         );
 
                         discard_pending_cancels(&caches, client_order_id);
@@ -896,6 +900,8 @@ impl ExecutionClient for AxExecutionClient {
         let mut unresolved: Vec<_> = {
             let mut tracking = caches.cancel_tracking.lock();
             tracking.submissions.clear();
+            tracking.direct_cancels.clear();
+            tracking.ambiguous_cancel_rejections.clear();
             tracking.intents.values().copied().collect()
         };
 
@@ -1086,13 +1092,15 @@ impl ExecutionClient for AxExecutionClient {
             {
                 Ok(self_trade) => self_trade,
                 Err(e) => {
-                    self.emitter.emit_order_denied(&order, &e.to_string());
+                    self.emitter
+                        .emit_order_denied(&order, &e.to_string(), Some(cmd.command_id));
                     return Ok(());
                 }
             };
 
             log::debug!("OrderSubmitted client_order_id={}", order.client_order_id());
-            self.emitter.emit_order_submitted(&order);
+            self.emitter
+                .emit_order_submitted(&order, Some(cmd.command_id));
 
             self_trade
         };
@@ -1117,9 +1125,10 @@ impl ExecutionClient for AxExecutionClient {
                 cmd.exec_algorithm_id,
                 cmd.position_id,
                 cmd.params.clone(),
-                UUID4::new(),
+                cmd.command_id,
                 cmd.ts_init,
                 cmd.correlation_id,
+                None,
             );
             self.submit_order(submit_cmd)?;
         }
@@ -1311,6 +1320,8 @@ impl ExecutionClient for AxExecutionClient {
     }
 
     fn cancel_all_orders(&self, cmd: CancelAllOrders) -> anyhow::Result<()> {
+        let cancel_all_command_id = cmd.causation_id.unwrap_or(cmd.command_id);
+
         if cmd.order_side.is_some() {
             // AX cancel-all has no side parameter, so select matching open
             // orders and cancel their explicit IDs through the batch path.
@@ -1326,7 +1337,7 @@ impl ExecutionClient for AxExecutionClient {
                         instrument_id: order.instrument_id(),
                         client_order_id: order.client_order_id(),
                         venue_order_id: order.venue_order_id(),
-                        command_id: cmd.command_id,
+                        command_id: cancel_all_command_id,
                         ts_init: cmd.ts_init,
                         params: cmd.params.clone(),
                         correlation_id: cmd.correlation_id,
@@ -1358,6 +1369,7 @@ impl ExecutionClient for AxExecutionClient {
         let emitter = self.emitter.clone();
         let clock = self.clock;
         let instrument_id = cmd.instrument_id;
+        let command_id = cancel_all_command_id;
         let account_id = self.core.account_id;
         let trader_id = self.core.trader_id;
 
@@ -1396,6 +1408,7 @@ impl ExecutionClient for AxExecutionClient {
                             *venue_order_id,
                             Some(account_id),
                             None,
+                            Some(command_id),
                         );
                         emitter.send_order_event(OrderEventAny::Canceled(event));
 
@@ -1597,6 +1610,7 @@ impl ExecutionClient for AxExecutionClient {
             None, // end
             None, // params
             None, // correlation_id
+            None, // causation_id
         );
 
         let mut fill_cmd = GenerateFillReports::new(
@@ -1608,6 +1622,7 @@ impl ExecutionClient for AxExecutionClient {
             Some(ts_now), // end
             None,         // params
             None,         // correlation_id
+            None,         // causation_id
         );
 
         fill_cmd.log_receipt_level = LogLevel::Off;
@@ -1620,6 +1635,7 @@ impl ExecutionClient for AxExecutionClient {
             None, // end
             None, // params
             None, // correlation_id
+            None, // causation_id
         );
 
         position_cmd.log_receipt_level = LogLevel::Off;
@@ -2090,6 +2106,7 @@ fn dispatch_ws_message(
         AxOrdersWsMessage::PlaceOrderError {
             client_order_id,
             reason,
+            command_id,
         } => {
             let Some(metadata) = caches.orders_metadata.get(&client_order_id) else {
                 log::error!("Cannot emit rejection for uncached order {client_order_id}");
@@ -2110,6 +2127,7 @@ fn dispatch_ws_message(
                 ts_event,
                 false,
                 false,
+                command_id,
             );
             emitter.send_order_event(OrderEventAny::Rejected(event));
             drop(metadata);
@@ -2436,18 +2454,27 @@ fn dispatch_order_event(
                         cleanup_terminal_order_tracking(order, caches);
                     }
                 } else {
+                    let trader_id = metadata.trader_id;
+                    let ts_init = metadata.ts_init;
+                    drop(metadata);
+
                     let event = OrderCancelRejected::new(
-                        metadata.trader_id,
+                        trader_id,
                         strategy_id,
                         instrument_id,
                         client_order_id,
                         Ustr::from(reason),
                         UUID4::new(),
                         clock.get_time_ns(),
-                        metadata.ts_init,
+                        ts_init,
                         false,
                         Some(venue_order_id),
                         Some(account_id),
+                        resolve_cancel_rejection_causation_id(
+                            caches,
+                            client_order_id,
+                            venue_order_id,
+                        ),
                     );
                     emitter.send_order_event(OrderEventAny::CancelRejected(event));
                 }
@@ -2724,6 +2751,7 @@ pub(crate) fn create_order_accepted(
         ts_event,
         clock.get_time_ns(),
         false,
+        None,
     ))
 }
 
@@ -2796,6 +2824,7 @@ pub(crate) fn create_order_updated(
         None, // trigger_price
         None, // protection_price
         false,
+        None,
     ))
 }
 
@@ -2858,6 +2887,7 @@ pub(crate) fn create_order_filled(
         None,
         Some(commission),
         None,
+        None,
     ))
 }
 
@@ -2888,6 +2918,7 @@ pub(crate) fn create_order_canceled(
         Some(venue_order_id),
         Some(account_id),
         None,
+        None,
     ))
 }
 
@@ -2917,6 +2948,7 @@ pub(crate) fn create_order_expired(
         false,
         Some(venue_order_id),
         Some(account_id),
+        None,
     ))
 }
 
@@ -2948,6 +2980,7 @@ pub(crate) fn create_order_rejected(
         clock.get_time_ns(),
         false,
         due_post_only,
+        None,
     ))
 }
 
@@ -3477,9 +3510,90 @@ fn cancel_attempted_after_ambiguous_replace(caches: &OrdersCaches, parent: Venue
             .any(|(_, attempted)| *attempted == Some(parent))
 }
 
+fn resolve_cancel_rejection_causation_id(
+    caches: &OrdersCaches,
+    client_order_id: ClientOrderId,
+    venue_order_id: VenueOrderId,
+) -> Option<UUID4> {
+    let mut tracking = caches.cancel_tracking.lock();
+    let mut unique_command_id: Option<UUID4> = None;
+    let mut ambiguous = tracking
+        .ambiguous_cancel_rejections
+        .contains(&(client_order_id, venue_order_id));
+    let mut matched_direct_index: Option<usize> = None;
+    let mut matched_direct_count = 0_usize;
+
+    if let Some(entries) = tracking.direct_cancels.get(&client_order_id) {
+        for (index, &(id, command_id)) in entries.iter().enumerate() {
+            if id == venue_order_id {
+                matched_direct_count += 1;
+
+                if matched_direct_index.is_none() {
+                    matched_direct_index = Some(index);
+                }
+
+                match unique_command_id {
+                    None => unique_command_id = Some(command_id),
+                    Some(existing) if existing == command_id => {}
+                    Some(_) => ambiguous = true,
+                }
+            }
+        }
+    }
+
+    for (&command_id, &(owner, attempted)) in &tracking.intents {
+        if owner == client_order_id && attempted == Some(venue_order_id) {
+            match unique_command_id {
+                None => unique_command_id = Some(command_id),
+                Some(existing) if existing == command_id => {}
+                Some(_) => ambiguous = true,
+            }
+        }
+    }
+
+    for &(command_id, owner, attempted) in tracking.attempts.values() {
+        if owner == client_order_id && attempted == venue_order_id {
+            match unique_command_id {
+                None => unique_command_id = Some(command_id),
+                Some(existing) if existing == command_id => {}
+                Some(_) => ambiguous = true,
+            }
+        }
+    }
+
+    if ambiguous {
+        tracking
+            .ambiguous_cancel_rejections
+            .insert((client_order_id, venue_order_id));
+    }
+
+    if matched_direct_count > 0
+        && let Some(entries) = tracking.direct_cancels.get_mut(&client_order_id)
+    {
+        if !ambiguous
+            && matched_direct_count == 1
+            && let Some(index) = matched_direct_index
+        {
+            entries.remove(index);
+        } else {
+            entries.retain(|(id, _)| *id != venue_order_id);
+        }
+
+        if entries.is_empty() {
+            tracking.direct_cancels.remove(&client_order_id);
+        }
+    }
+
+    (!ambiguous).then_some(unique_command_id).flatten()
+}
+
 fn discard_pending_cancels(caches: &OrdersCaches, client_order_id: ClientOrderId) {
     let mut tracking = caches.cancel_tracking.lock();
     tracking.submissions.remove(&client_order_id);
+    tracking.direct_cancels.remove(&client_order_id);
+    tracking
+        .ambiguous_cancel_rejections
+        .retain(|(owner, _)| *owner != client_order_id);
     tracking
         .attempts
         .retain(|_, (_, owner, _)| *owner != client_order_id);
@@ -4057,6 +4171,7 @@ mod tests {
             AxOrdersWsMessage::PlaceOrderError {
                 client_order_id,
                 reason: reason.to_string(),
+                command_id: Some(command_id),
             },
             &emitter,
             &caches,
@@ -4114,6 +4229,7 @@ mod tests {
                 if event.client_order_id == client_order_id
                     && event.reason == reason
                     && event.ts_init == event.ts_event
+                    && event.causation_id == Some(command_id)
         ));
         let denied = rx.try_recv().unwrap();
         assert!(matches!(
@@ -4128,6 +4244,150 @@ mod tests {
         assert_eq!(
             caches.cancel_tracking.lock().intents,
             AHashMap::from_iter([(other_cancel_id, (client_order_id, None))]),
+        );
+    }
+
+    #[rstest]
+    fn test_direct_cancel_queue_clears_on_reconnect_and_falls_back_when_ambiguous() {
+        let emitter = ExecutionEventEmitter::new(
+            get_atomic_clock_realtime(),
+            TraderId::from("TESTER-001"),
+            AccountId::from("AX-001"),
+            AccountType::Margin,
+            None,
+        );
+
+        let caches = test_caches();
+        let instruments = AtomicMap::new();
+        let fee_rates = AtomicMap::new();
+        let clock = get_atomic_clock_realtime();
+        let cid = ClientOrderId::from("O-AX-CANCEL-STALE");
+        let voi = VenueOrderId::from("OID-AX-CANCEL-STALE");
+        let stale_cmd = UUID4::new();
+        let retry_cmd = UUID4::new();
+
+        // A fresh cancel tracked after reconnect must survive execution-task Reconnected handling
+        caches
+            .cancel_tracking
+            .lock()
+            .direct_cancels
+            .entry(cid)
+            .or_default()
+            .push_back((voi, retry_cmd));
+
+        dispatch_ws_message(
+            AxOrdersWsMessage::Reconnected,
+            &emitter,
+            &caches,
+            AccountId::from("AX-001"),
+            &instruments,
+            &fee_rates,
+            clock,
+        );
+        assert_eq!(
+            resolve_cancel_rejection_causation_id(&caches, cid, voi),
+            Some(retry_cmd),
+        );
+
+        // Removing one ambiguous cancel must leave sibling queued cancels intact
+        {
+            let mut tracking = caches.cancel_tracking.lock();
+            let entries = tracking.direct_cancels.entry(cid).or_default();
+            entries.push_back((voi, stale_cmd));
+            entries.push_back((voi, retry_cmd));
+            tracking.remove_direct_cancel(cid, stale_cmd);
+        }
+
+        assert_eq!(
+            resolve_cancel_rejection_causation_id(&caches, cid, voi),
+            Some(retry_cmd),
+        );
+
+        {
+            let mut tracking = caches.cancel_tracking.lock();
+            let entries = tracking.direct_cancels.entry(cid).or_default();
+            entries.push_back((voi, stale_cmd));
+            entries.push_back((voi, retry_cmd));
+        }
+
+        assert_eq!(
+            resolve_cancel_rejection_causation_id(&caches, cid, voi),
+            None,
+        );
+        assert!(caches.cancel_tracking.lock().direct_cancels.is_empty());
+
+        // A direct cancel and a deferred intent targeting the same venue order stay ambiguous
+        // across both rejection deliveries while preserving the deferred intent for retries
+        let mixed_cid = ClientOrderId::from("O-AX-CANCEL-MIXED");
+        let mixed_voi = VenueOrderId::from("OID-AX-CANCEL-MIXED");
+
+        {
+            let mut tracking = caches.cancel_tracking.lock();
+            tracking
+                .direct_cancels
+                .entry(mixed_cid)
+                .or_default()
+                .push_back((mixed_voi, retry_cmd));
+            tracking
+                .intents
+                .insert(stale_cmd, (mixed_cid, Some(mixed_voi)));
+        }
+
+        assert_eq!(
+            resolve_cancel_rejection_causation_id(&caches, mixed_cid, mixed_voi),
+            None,
+        );
+        assert!(caches.cancel_tracking.lock().direct_cancels.is_empty());
+        assert!(
+            caches
+                .cancel_tracking
+                .lock()
+                .intents
+                .contains_key(&stale_cmd)
+        );
+        assert_eq!(
+            resolve_cancel_rejection_causation_id(&caches, mixed_cid, mixed_voi),
+            None,
+        );
+        discard_pending_cancels(&caches, mixed_cid);
+        assert!(caches.cancel_tracking.lock().intents.is_empty());
+        assert!(
+            !caches
+                .cancel_tracking
+                .lock()
+                .ambiguous_cancel_rejections
+                .contains(&(mixed_cid, mixed_voi))
+        );
+        discard_pending_cancels(&caches, cid);
+        assert!(
+            caches
+                .cancel_tracking
+                .lock()
+                .ambiguous_cancel_rejections
+                .is_empty()
+        );
+
+        // Direct denial of one side-filtered cancel-all order must preserve sibling tracking
+        let cancel_all_cmd = UUID4::new();
+        let sibling_cid = ClientOrderId::from("O-AX-CANCEL-SIBLING");
+        let sibling_voi = VenueOrderId::from("OID-AX-CANCEL-SIBLING");
+
+        {
+            let mut tracking = caches.cancel_tracking.lock();
+            tracking
+                .direct_cancels
+                .entry(sibling_cid)
+                .or_default()
+                .push_back((sibling_voi, cancel_all_cmd));
+        }
+
+        assert_eq!(
+            consume_cancel_denial(&caches, Some(cancel_all_cmd)),
+            Some((Some(cancel_all_cmd), None)),
+        );
+        assert_eq!(
+            resolve_cancel_rejection_causation_id(&caches, sibling_cid, sibling_voi),
+            Some(cancel_all_cmd),
         );
     }
 
@@ -6974,6 +7234,7 @@ mod integration_tests {
                     false,
                     Some(parent),
                     None,
+                    None,
                 )))
                 .unwrap();
         }
@@ -6991,6 +7252,7 @@ mod integration_tests {
                     check_time,
                     false,
                     Some(parent),
+                    None,
                 )))
                 .unwrap();
         }
@@ -7110,6 +7372,7 @@ mod integration_tests {
                 UUID4::new(),
                 check_time,
                 check_time,
+                None,
             )))
             .unwrap();
 
@@ -7125,6 +7388,7 @@ mod integration_tests {
                     check_time,
                     check_time,
                     false,
+                    None,
                     None,
                     None,
                 )))
@@ -7183,6 +7447,7 @@ mod integration_tests {
                     None,
                     None,
                     false,
+                    None,
                 ));
                 order = cache.borrow_mut().update_order(&event).unwrap();
                 state.order_report_response_release.notify_one();
@@ -7322,6 +7587,7 @@ mod integration_tests {
             by_venue_id.then_some(parent),
             None,
             None,
+            None,
         );
 
         state
@@ -7357,6 +7623,7 @@ mod integration_tests {
                         None,
                         None,
                         false,
+                        None,
                     ))
                 } else {
                     TestOrderEventStubs::accepted(&order, account_id, child)
@@ -7859,6 +8126,7 @@ mod integration_tests {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .expect("cancel_order should not error");
 
@@ -7964,6 +8232,7 @@ mod integration_tests {
                 Some(venue_order_id),
                 Some(AccountId::from("AX-001")),
                 None,
+                None,
             )))
             .expect("mark order canceled");
 
@@ -7977,6 +8246,7 @@ mod integration_tests {
                 Some(venue_order_id),
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             )
@@ -8056,6 +8326,7 @@ mod integration_tests {
             UnixNanos::default(),
             None,
             None, // correlation_id
+            None, // causation_id
         );
 
         client
@@ -8131,6 +8402,7 @@ mod integration_tests {
             UnixNanos::default(),
             None,
             None, // correlation_id
+            None, // causation_id
         );
 
         client
@@ -8193,6 +8465,7 @@ mod integration_tests {
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         );
@@ -8344,6 +8617,7 @@ mod integration_tests {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .unwrap();
         wait_for_pending_tasks(&client).await;
@@ -8370,6 +8644,7 @@ mod integration_tests {
                 None,
                 UUID4::new(),
                 0.into(),
+                None,
                 None,
                 None,
             );
@@ -8552,6 +8827,7 @@ mod integration_tests {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .unwrap();
         wait_for_pending_tasks(&client).await;
@@ -8627,6 +8903,7 @@ mod integration_tests {
                 false,
                 Some(parent),
                 None,
+                None,
             )))
             .unwrap();
         let capture = load_test_data("captured/post-only-replace-rejected.json");
@@ -8645,6 +8922,7 @@ mod integration_tests {
                     None,
                     UUID4::new(),
                     UnixNanos::default(),
+                    None,
                     None,
                     None,
                 ))
@@ -8723,6 +9001,7 @@ mod integration_tests {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .unwrap();
         client
@@ -8735,6 +9014,7 @@ mod integration_tests {
                 Some(parent),
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -8895,6 +9175,7 @@ mod integration_tests {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .unwrap();
         wait_for_pending_tasks(&client).await;
@@ -8916,6 +9197,7 @@ mod integration_tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         );
 
         if reconnect {
@@ -8931,6 +9213,7 @@ mod integration_tests {
                 Some(instrument_id),
                 Some(client_order_id),
                 Some(parent),
+                None,
                 None,
                 None,
             );
@@ -9030,6 +9313,7 @@ mod integration_tests {
                     Some(parent),
                     UUID4::new(),
                     UnixNanos::default(),
+                    None,
                     None,
                     None,
                 ))
@@ -9176,6 +9460,7 @@ mod integration_tests {
             0.into(),
             None,
             None,
+            None,
         );
 
         client.modify_order(modify.clone()).unwrap();
@@ -9212,6 +9497,7 @@ mod integration_tests {
                 0.into(),
                 None,
                 None,
+                None,
             ))
             .unwrap();
         wait_for_pending_tasks(&client).await;
@@ -9237,6 +9523,7 @@ mod integration_tests {
             Some(parent),
             UUID4::new(),
             0.into(),
+            None,
             None,
             None,
         );

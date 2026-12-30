@@ -39,9 +39,9 @@ use ustr::Ustr;
 use crate::{
     common::enums::CoinbaseProductStatus,
     http::parse::{
-        coinbase_side_to_aggressor, parse_epoch_secs_timestamp, parse_order_side,
-        parse_order_side_optional, parse_order_status, parse_order_type, parse_price,
-        parse_quantity, parse_rfc3339_timestamp, parse_time_in_force,
+        coinbase_side_to_aggressor, parse_cancel_reason, parse_epoch_secs_timestamp,
+        parse_order_side, parse_order_side_optional, parse_order_status, parse_order_type,
+        parse_price, parse_quantity, parse_rfc3339_timestamp, parse_time_in_force,
     },
     websocket::messages::{
         WsBookSide, WsCandle, WsL2DataEvent, WsL2Update, WsOrderUpdate, WsStatusProduct, WsTicker,
@@ -324,6 +324,12 @@ pub fn parse_ws_user_event_to_order_status_report(
         report = report.with_avg_px(avg_decimal);
     }
 
+    report.cancel_reason = parse_cancel_reason(
+        order_status,
+        &update.cancel_reason,
+        &[&update.reject_reason],
+    );
+
     Ok(report)
 }
 
@@ -429,6 +435,7 @@ mod tests {
         types::{Currency, Price},
     };
     use rstest::rstest;
+    use serde_json::json;
 
     use super::*;
     use crate::{
@@ -815,6 +822,86 @@ mod tests {
         assert_eq!(report.order_status, OrderStatus::PartiallyFilled);
         assert_eq!(report.filled_qty, Quantity::from("0.50000000"));
         assert_eq!(report.quantity, Quantity::from("1.00000000"));
+    }
+
+    #[rstest]
+    #[case::canceled("CANCELLED", json!({"cancel_reason": "User requested cancel"}), Some("User requested cancel"))]
+    #[case::canceled_absent("CANCELLED", json!({}), None)]
+    #[case::canceled_blank("CANCELLED", json!({"cancel_reason": "  "}), None)]
+    #[case::canceled_unspecified("CANCELLED", json!({"cancel_reason": "REJECT_REASON_UNSPECIFIED"}), None)]
+    #[case::canceled_irrelevant("CANCELLED", json!({"reject_Reason": "HOLD_FAILURE"}), None)]
+    #[case::expired("EXPIRED", json!({"cancel_reason": "Order expired"}), Some("Order expired"))]
+    #[case::expired_absent("EXPIRED", json!({}), None)]
+    #[case::expired_blank("EXPIRED", json!({"cancel_reason": ""}), None)]
+    #[case::expired_unspecified("EXPIRED", json!({"cancel_reason": "REJECT_REASON_UNSPECIFIED"}), None)]
+    #[case::expired_irrelevant("EXPIRED", json!({"cancel_reason": "", "reject_Reason": "HOLD_FAILURE"}), None)]
+    #[case::rejected_sent_key("FAILED", json!({"reject_Reason": "HOLD_FAILURE"}), Some("HOLD_FAILURE"))]
+    #[case::rejected_documented_key("FAILED", json!({"reject_reason": "HOLD_FAILURE"}), Some("HOLD_FAILURE"))]
+    #[case::rejected_absent("FAILED", json!({}), None)]
+    #[case::rejected_blank("FAILED", json!({"reject_Reason": ""}), None)]
+    #[case::rejected_unspecified("FAILED", json!({"reject_Reason": "REJECT_REASON_UNSPECIFIED"}), None)]
+    #[case::rejected_irrelevant("FAILED", json!({"cancel_reason": "User requested cancel"}), None)]
+    #[case::open("OPEN", json!({"cancel_reason": "User requested cancel", "reject_Reason": "HOLD_FAILURE"}), None)]
+    #[case::cancel_queued("CANCEL_QUEUED", json!({"cancel_reason": "User requested cancel"}), None)]
+    #[case::filled("FILLED", json!({"cancel_reason": "User requested cancel"}), None)]
+    fn test_parse_ws_user_event_to_order_status_report_sets_only_cancel_reason(
+        #[case] status: &str,
+        #[case] reasons: serde_json::Value,
+        #[case] expected: Option<&str>,
+    ) {
+        let json = load_test_fixture("ws_user_canceled.json");
+        let mut payload: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let fields = payload["events"][0]["orders"][0].as_object_mut().unwrap();
+        fields.insert("status".to_string(), status.into());
+        fields.retain(|key, _| !["cancel_reason", "reject_Reason"].contains(&key.as_str()));
+
+        let mut expected_report = parse_user_payload(payload.clone());
+        payload["events"][0]["orders"][0]
+            .as_object_mut()
+            .unwrap()
+            .extend(reasons.as_object().unwrap().clone());
+
+        let report = parse_user_payload(payload);
+
+        expected_report.report_id = report.report_id;
+        expected_report.cancel_reason = expected.map(str::to_string);
+        assert_eq!(report, expected_report);
+    }
+
+    #[rstest]
+    #[case::canceled(
+        "ws_user_canceled.json",
+        OrderStatus::Canceled,
+        "User requested cancel"
+    )]
+    #[case::expired("ws_user_expired.json", OrderStatus::Expired, "Order expired")]
+    fn test_parse_ws_user_event_to_order_status_report_carries_captured_reason(
+        #[case] fixture: &str,
+        #[case] expected_status: OrderStatus,
+        #[case] expected_reason: &str,
+    ) {
+        let payload = serde_json::from_str(&load_test_fixture(fixture)).unwrap();
+
+        let report = parse_user_payload(payload);
+
+        assert_eq!(report.order_status, expected_status);
+        assert_eq!(report.cancel_reason.as_deref(), Some(expected_reason));
+    }
+
+    fn parse_user_payload(payload: serde_json::Value) -> OrderStatusReport {
+        let CoinbaseWsMessage::User { events, .. } = serde_json::from_value(payload).unwrap()
+        else {
+            panic!("expected User message");
+        };
+
+        parse_ws_user_event_to_order_status_report(
+            &events[0].orders[0],
+            &test_instrument(),
+            AccountId::new("COINBASE-001"),
+            UnixNanos::from(2),
+            UnixNanos::from(3),
+        )
+        .unwrap()
     }
 
     #[rstest]

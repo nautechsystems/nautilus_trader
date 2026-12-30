@@ -56,6 +56,7 @@ TUTORIAL_DIR = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(TUTORIAL_DIR))
 
 from orderbook_data import deltas_from_frame
+from nautilus_trader.trading import OrderBookImbalance
 from nautilus_trader.trading import OrderBookImbalanceConfig
 
 
@@ -203,13 +204,14 @@ def run_backtest(nrows: int = 3_000_000) -> object:
 
     engine.add_actor(sampler)
 
-    engine.add_builtin_strategy(
-        "OrderBookImbalance",
-        OrderBookImbalanceConfig(
-            instrument_id=BTCUSDT_BINANCE.id,
-            book_type=BookType.L2_MBP,
-            max_trade_size=Quantity.from_str("1.000"),
-            min_seconds_between_triggers=1.0,
+    engine.add_strategy(
+        OrderBookImbalance(
+            OrderBookImbalanceConfig(
+                instrument_id=BTCUSDT_BINANCE.id,
+                book_type=BookType.L2_MBP,
+                max_trade_size=Quantity.from_str("1.000"),
+                min_seconds_between_triggers=1.0,
+            ),
         ),
     )
     engine.run()

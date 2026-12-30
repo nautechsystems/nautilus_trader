@@ -758,7 +758,9 @@ async fn test_submit_timeout_is_ambiguous() {
 
 #[rstest]
 #[tokio::test]
-async fn test_wait_retries_transient_poll_error() {
+async fn test_wait_retries_transient_poll_error(
+    #[values(Duration::from_millis(400), Duration::MAX)] wait_timeout: Duration,
+) {
     let state = TestServerState::default();
     *state.poll_statuses.lock().await =
         VecDeque::from([StatusCode::INTERNAL_SERVER_ERROR, StatusCode::OK]);
@@ -773,6 +775,7 @@ async fn test_wait_retries_transient_poll_error() {
     ]);
     let addr = start_mock_server(state).await;
     let outcome = position_client(&addr)
+        .with_wait_timeout(wait_timeout)
         .split_position(CONDITION_ID, dec!(1))
         .await
         .unwrap()
@@ -1491,6 +1494,10 @@ async fn test_expired_non_advancing_submission_releases_reservation(
 #[case("failed_latest_nonce_regressed", "nonce has not advanced")]
 #[case("confirmed_nonce_not_advanced", "nonce has not advanced")]
 #[case("pending_past_deadline", "is still pending")]
+#[case(
+    "empty_lookup",
+    "decode error: No new batch was sent; lookup of previous transaction tx-1 failed: Relayer response was empty"
+)]
 #[case("null_finalized_block", "omitted its result")]
 #[case("zero_finalized_hash", "zero finalized block hash")]
 #[case("oversized_finalized_timestamp", "invalid response")]
@@ -1527,6 +1534,10 @@ async fn test_expiry_check_fails_closed(#[case] scenario: &str, #[case] expected
             true
         }
         "confirmed_nonce_not_advanced" | "pending_past_deadline" => true,
+        "empty_lookup" => {
+            state.poll_pages.lock().await.push_front(Value::Null);
+            true
+        }
         "unknown_nonce_advanced_during_check" => {
             *state.finalized_nonce.lock().await = Some(nonce_ok(7));
             *state.nonce_after_finalized.lock().await = Some(json!({"nonce": "8"}));

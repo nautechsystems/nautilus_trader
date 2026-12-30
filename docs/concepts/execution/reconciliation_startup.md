@@ -48,6 +48,10 @@ An adapter can still return authoritative active orders and position reports whe
 source fails. It marks the mass status incomplete to record the missing history. Incompleteness
 does not prevent recovery from an explicit position report.
 
+**Older Feather and Parquet files**: Mass statuses written before these columns were added decode with
+`lookback_start=None` and `reports_complete=false`. Startup reconciliation treats their window as undeclared, so
+historical fills can still [update positions without a position report](#bounded-history-safety).
+
 ## Report deduplication
 
 - Deduplicates order reports within the batch and logs warnings.

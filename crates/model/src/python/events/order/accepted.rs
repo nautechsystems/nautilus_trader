@@ -32,6 +32,7 @@ impl OrderAccepted {
     /// This event often corresponds to a `NEW` `OrdStatus` <39> field in FIX execution reports.
     #[expect(clippy::too_many_arguments)]
     #[new]
+    #[pyo3(signature = (trader_id, strategy_id, instrument_id, client_order_id, venue_order_id, account_id, event_id, ts_event, ts_init, reconciliation, causation_id=None))]
     fn py_new(
         trader_id: TraderId,
         strategy_id: StrategyId,
@@ -43,6 +44,7 @@ impl OrderAccepted {
         ts_event: u64,
         ts_init: u64,
         reconciliation: bool,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self::new(
             trader_id,
@@ -55,6 +57,7 @@ impl OrderAccepted {
             ts_event.into(),
             ts_init.into(),
             reconciliation,
+            causation_id,
         )
     }
 

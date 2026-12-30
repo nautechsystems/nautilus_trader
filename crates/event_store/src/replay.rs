@@ -3462,6 +3462,16 @@ mod tests {
             &[],
         ),
         cache_mutation(
+            "mark_cancel_all_derived_command",
+            CacheMutationRecoveryClass::MissingLiveRecovery,
+            &[],
+        ),
+        cache_mutation(
+            "take_cancel_all_derived_command",
+            CacheMutationRecoveryClass::MissingLiveRecovery,
+            &[],
+        ),
+        cache_mutation(
             "order_mut",
             CacheMutationRecoveryClass::MissingLiveRecovery,
             &[],
@@ -4448,6 +4458,7 @@ mod tests {
             None,
             UUID4::new(),
             UnixNanos::from(2),
+            None,
             None,
         );
         let entry = append_serde_payload(1, PAYLOAD_TYPE_SUBMIT_ORDER_LIST, &command).entry;

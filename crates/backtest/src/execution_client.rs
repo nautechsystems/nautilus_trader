@@ -226,7 +226,9 @@ impl ExecutionClient for BacktestExecutionClient {
         // RefCell re-entrancy (exec_engine holds a borrow during execute)
         let order = self.get_order(cmd.client_order_id)?;
         let ts_init = self.clock.borrow().timestamp_ns();
-        let event = self.factory.generate_order_submitted(&order, ts_init);
+        let event = self
+            .factory
+            .generate_order_submitted(&order, ts_init, Some(cmd.command_id));
         self.queued_events.borrow_mut().push(event);
 
         if let Some(exchange) = self.exchange.upgrade() {
@@ -249,7 +251,9 @@ impl ExecutionClient for BacktestExecutionClient {
         let mut queued = self.queued_events.borrow_mut();
 
         for order in &orders {
-            let event = self.factory.generate_order_submitted(order, ts_init);
+            let event = self
+                .factory
+                .generate_order_submitted(order, ts_init, Some(cmd.command_id));
             queued.push(event);
         }
         drop(queued);
@@ -395,6 +399,7 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         )
     }
 
@@ -405,6 +410,7 @@ mod tests {
             AccountId::test_default(),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         )

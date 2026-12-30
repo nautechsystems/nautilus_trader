@@ -1458,6 +1458,60 @@ async fn test_incomplete_bounded_reports_project_fills_order_only(#[case] has_fi
     assert!(matches!(portfolio_events[0], OrderEventAny::Accepted(_)));
 }
 
+#[rstest]
+#[case::complete(true)]
+#[case::incomplete(false)]
+#[tokio::test]
+async fn test_undeclared_report_window_applies_fills_to_position(#[case] reports_complete: bool) {
+    let mut ctx = TestContext::new();
+    let instrument = test_instrument();
+    let instrument_id = instrument.id();
+    let trade_id = TradeId::from("T-UNDECLARED-FILL");
+    let fill_ts = UnixNanos::from(3_000_001_000_000);
+
+    ctx.add_instrument(instrument);
+    ctx.exec_engine
+        .borrow_mut()
+        .register_oms_type(StrategyId::from("EXTERNAL"), OmsType::Netting);
+
+    let (order_report, fill_report) = create_bounded_fill_lifecycle(
+        instrument_id,
+        VenueOrderId::from("V-UNDECLARED-FILL"),
+        trade_id,
+        OrderSide::Buy,
+        "1.000",
+        "3000.00",
+        false,
+        fill_ts,
+    );
+
+    let mut mass_status = ExecutionMassStatus::new(
+        test_client_id(),
+        test_account_id(),
+        test_venue(),
+        fill_ts,
+        Some(UUID4::new()),
+    );
+
+    mass_status.set_report_window(None, reports_complete);
+    mass_status.add_order_reports(vec![order_report]);
+    mass_status.add_fill_reports(vec![fill_report]);
+
+    let result = ctx
+        .manager
+        .reconcile_execution_mass_status(&mass_status, &ctx.exec_engine);
+
+    let cache = ctx.cache.borrow();
+    let positions = cache.positions(None, None, None, None, None);
+    assert!(result.unresolved_positions.is_empty());
+    assert_eq!(positions.len(), 1);
+    assert!(positions[0].is_long());
+    assert_eq!(positions[0].quantity, Quantity::from("1.000"));
+    assert_eq!(positions[0].trade_ids.len(), 1);
+    assert!(positions[0].trade_ids.contains(&trade_id));
+    assert_eq!(positions[0].commissions(), vec![Money::from("0.20 USDT")]);
+}
+
 #[tokio::test]
 async fn test_bounded_active_partial_order_preserves_order_and_reconciles_flat() {
     let mut ctx = TestContext::new();

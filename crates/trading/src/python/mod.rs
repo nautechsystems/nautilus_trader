@@ -28,7 +28,7 @@ pub mod strategy;
 mod delivery;
 
 #[cfg(feature = "examples")]
-mod examples;
+pub mod examples;
 
 use pyo3::{prelude::*, pymodule};
 
@@ -52,16 +52,30 @@ pub fn trading(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<algorithm::PyExecutionAlgorithm>()?;
     m.add_class::<crate::algorithm::ExecutionAlgorithmConfig>()?;
     m.add_class::<crate::algorithm::ImportableExecutionAlgorithmConfig>()?;
+    m.add_class::<algorithm::PySplitAlgorithm>()?;
+    m.add_class::<algorithm::PyTwapAlgorithm>()?;
+    #[cfg(feature = "examples")]
+    m.add_class::<examples::PyCompositeMarketMaker>()?;
     #[cfg(feature = "examples")]
     m.add_class::<crate::examples::strategies::CompositeMarketMakerConfig>()?;
     #[cfg(feature = "examples")]
+    m.add_class::<examples::PyEmaCross>()?;
+    #[cfg(feature = "examples")]
     m.add_class::<crate::examples::strategies::EmaCrossConfig>()?;
+    #[cfg(feature = "examples")]
+    m.add_class::<examples::PyGridMarketMaker>()?;
     #[cfg(feature = "examples")]
     m.add_class::<crate::examples::strategies::GridMarketMakerConfig>()?;
     #[cfg(feature = "examples")]
+    m.add_class::<examples::PyDeltaNeutralVol>()?;
+    #[cfg(feature = "examples")]
     m.add_class::<crate::examples::strategies::DeltaNeutralVolConfig>()?;
     #[cfg(feature = "examples")]
+    m.add_class::<examples::PyHurstVpinDirectional>()?;
+    #[cfg(feature = "examples")]
     m.add_class::<crate::examples::strategies::HurstVpinDirectionalConfig>()?;
+    #[cfg(feature = "examples")]
+    m.add_class::<examples::PyOrderBookImbalance>()?;
     #[cfg(feature = "examples")]
     m.add_class::<crate::examples::strategies::OrderBookImbalanceConfig>()?;
     Ok(())

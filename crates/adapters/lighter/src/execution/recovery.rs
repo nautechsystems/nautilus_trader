@@ -14,7 +14,7 @@
 // -------------------------------------------------------------------------------------------------
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, hash_map::Entry},
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
@@ -22,9 +22,12 @@ use std::{
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use futures_util::{StreamExt, stream};
-use nautilus_common::messages::{
-    ExecutionReport,
-    execution::{GenerateFillReports, GenerateOrderStatusReport},
+use nautilus_common::{
+    live::dst::time,
+    messages::{
+        ExecutionReport,
+        execution::{GenerateFillReports, GenerateOrderStatusReport},
+    },
 };
 use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_execution::reconciliation::{
@@ -263,6 +266,7 @@ async fn run_child_recovery(cloid: ClientOrderId, epoch: u64, context: AckedOrde
         }
 
         let result = tokio::select! {
+            biased;
             () = context.cancellation_token.cancelled() => break,
             result = recover_child_order(cloid, epoch, &context) => result,
         };
@@ -278,8 +282,9 @@ async fn run_child_recovery(cloid: ClientOrderId, epoch: u64, context: AckedOrde
 
         if attempt + 1 < ACKED_ORDER_PROBE_ATTEMPTS {
             tokio::select! {
+                biased;
                 () = context.cancellation_token.cancelled() => break,
-                () = tokio::time::sleep(ACKED_ORDER_LOOKUP_DELAY) => {},
+                () = time::sleep(ACKED_ORDER_LOOKUP_DELAY) => {},
             }
         }
     }
@@ -391,7 +396,7 @@ pub(super) async fn recover_child_order(
     };
 
     let instrument_id = instrument.id();
-    let instruments = AHashMap::from([(instrument_id, instrument)]);
+    let mut instruments = AHashMap::from([(instrument_id, instrument)]);
 
     let command = GenerateFillReports::new(
         UUID4::new(),
@@ -402,9 +407,9 @@ pub(super) async fn recover_child_order(
         None,
         None,
         None,
+        None,
     );
 
-    let mut instruments = instruments;
     let sweep = collect_fill_reports(
         &context.http_client,
         None,
@@ -520,6 +525,7 @@ pub(super) fn child_fill_from_report(
         None,
         Some(report.commission),
         None,
+        None,
     ))
 }
 
@@ -612,8 +618,10 @@ fn collect_child_recoveries(
 ) -> Option<(Vec<ClientOrderId>, Vec<ChildRecovery>)> {
     let mut children = Vec::new();
     let mut ids = Vec::new();
+    let mut pending: Vec<_> = events.iter().collect();
+    pending.sort_unstable_by_key(|(id, _)| **id);
 
-    for (id, deferred) in events {
+    for (id, deferred) in pending {
         let Some(other) = dispatch.order_identity(id) else {
             if seeded_child_blocks_position(dispatch, id, deferred, identity) {
                 return None;
@@ -692,6 +700,7 @@ fn publish_child_updates(
             emitter.account_id(),
             emitter.trader_id(),
             child.report.ts_init,
+            None,
         ) {
             emitter.send_order_event(OrderEventAny::Updated(updated));
         }
@@ -904,13 +913,12 @@ fn apply_unowned_fill_evidence(
         state.native_qty += fill.last_qty.as_decimal();
     }
 
-    if state.pending_status.as_ref().is_some_and(|status| {
-        status.filled_qty.as_decimal() <= state.native_qty.max(state.booked_qty)
-    }) {
-        let mut status = state
-            .pending_status
-            .take()
-            .expect("covered order status exists");
+    let covered_qty = state.native_qty.max(state.booked_qty);
+
+    if let Some(mut status) = state
+        .pending_status
+        .take_if(|status| status.filled_qty.as_decimal() <= covered_qty)
+    {
         revalidate_unowned_report_cloid(&mut status, dispatch);
         emitter.send_order_status_report(Arc::unwrap_or_clone(status));
     }
@@ -975,7 +983,7 @@ pub(super) fn defer_terminal(
         PendingTerminal {
             order: order.clone(),
             event: Some(event),
-            retry_at: tokio::time::Instant::now() + TERMINAL_FILL_DELAY,
+            retry_at: time::Instant::now() + TERMINAL_FILL_DELAY,
             attempts: 0,
         },
     );
@@ -1003,7 +1011,12 @@ fn take_covered_terminal(
 ) -> Option<(OrderIdentity, PendingTerminal)> {
     let identity = dispatch.order_identity(&cloid)?;
     let mut pending = dispatch.terminals_pending.lock();
-    let terminal = pending.get(&cloid)?;
+
+    let Entry::Occupied(entry) = pending.entry(cloid) else {
+        return None;
+    };
+
+    let terminal = entry.get();
 
     if (identity.child_fill_baseline().is_some() && !identity.has_inferred_fills())
         || dispatch.has_pending_modify(&cloid)
@@ -1018,12 +1031,7 @@ fn take_covered_terminal(
         force || identity.filled_qty() >= terminal.order.filled_base_amount
     };
 
-    covered.then(|| {
-        (
-            identity,
-            pending.remove(&cloid).expect("pending terminal exists"),
-        )
-    })
+    covered.then(|| (identity, entry.remove()))
 }
 
 fn publish_terminal(
@@ -1063,8 +1071,8 @@ pub(super) async fn run_terminal_recovery(
     context: AckedOrderProbeContext,
     producers_stopped: CancellationToken,
 ) {
-    let mut interval = tokio::time::interval(Duration::from_millis(100));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut interval = time::interval(Duration::from_millis(100));
+    interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut immediate = false;
 
     loop {
@@ -1099,15 +1107,17 @@ pub(super) async fn run_terminal_recovery(
         }
     };
 
-    let _ = tokio::time::timeout(TERMINAL_SHUTDOWN_TIMEOUT, drain).await;
+    let _ = time::timeout(TERMINAL_SHUTDOWN_TIMEOUT, drain).await;
     let events = context.dispatch.order_events.lock();
-    let remaining = context
+    let mut remaining = context
         .dispatch
         .terminals_pending
         .lock()
         .keys()
         .copied()
         .collect::<Vec<_>>();
+
+    remaining.sort_unstable();
 
     for cloid in remaining {
         release_terminal(cloid, true, &context.dispatch, &context.emitter, &events);
@@ -1121,13 +1131,8 @@ enum TerminalRecovery {
 }
 
 async fn recover_terminals(context: &AckedOrderProbeContext, immediate: bool) {
-    let now = tokio::time::Instant::now();
-
-    #[expect(
-        clippy::needless_collect,
-        reason = "recovery must release the pending-terminals lock before processing the snapshot"
-    )]
-    let candidates = context
+    let now = time::Instant::now();
+    let mut candidates = context
         .dispatch
         .terminals_pending
         .lock()
@@ -1143,6 +1148,8 @@ async fn recover_terminals(context: &AckedOrderProbeContext, immediate: bool) {
             )
         })
         .collect::<Vec<_>>();
+
+    candidates.sort_unstable_by_key(|(cloid, _, _)| *cloid);
 
     let modifies = context
         .dispatch
@@ -1216,7 +1223,7 @@ async fn recover_terminals(context: &AckedOrderProbeContext, immediate: bool) {
                     return;
                 };
 
-                terminal.retry_at = tokio::time::Instant::now() + TERMINAL_FILL_DELAY;
+                terminal.retry_at = time::Instant::now() + TERMINAL_FILL_DELAY;
                 terminal.attempts >= ACKED_ORDER_PROBE_ATTEMPTS
             };
 
@@ -1344,39 +1351,80 @@ pub(super) async fn recover_report_fills(
         return Ok(());
     }
 
-    let venue = VenueOrderId::new(&order.order_id);
+    let is_filled = order.status == LighterOrderStatus::Filled;
+    let recover_unheld = is_filled || dispatch_unheld_terminal;
 
-    let Some(instrument_id) = context.registry.instrument_id(order.market_index) else {
+    let Some((venue, cloid, identity)) =
+        resolve_report_fill_identity(order, context, recover_unheld)
+    else {
         return Ok(());
     };
 
-    let recover_unheld = order.status == LighterOrderStatus::Filled || dispatch_unheld_terminal;
+    if refresh_held_terminal_and_check_due(order, cloid, venue, &identity, context) {
+        return recover_terminal_trades(order.market_index, order.order_index, cloid, context)
+            .await;
+    }
+
+    if !recover_unheld || order.filled_base_amount <= identity.filled_qty() {
+        return Ok(());
+    }
+
+    if is_filled && !identity.has_inferred_fills() {
+        recover_terminal_trades(order.market_index, order.order_index, cloid, context).await?;
+    } else if !is_filled && context.dispatch.order_identities.contains_key(&cloid) {
+        dispatch_lighter_order(
+            order,
+            &context.dispatch,
+            &context.emitter,
+            &context.registry,
+            context.account_id,
+            Some(context.credential.account_index()),
+            context.clock.get_time_ns(),
+        );
+    }
+
+    Ok(())
+}
+
+fn resolve_report_fill_identity(
+    order: &LighterOrder,
+    context: &AckedOrderProbeContext,
+    recover_unheld: bool,
+) -> Option<(VenueOrderId, ClientOrderId, OrderIdentity)> {
+    let venue = VenueOrderId::new(&order.order_id);
+    let instrument_id = context.registry.instrument_id(order.market_index)?;
+
     if recover_unheld
         && !context
             .dispatch
             .restore_cached_order(venue, order.client_order_index, instrument_id)
     {
-        return Ok(());
+        return None;
     }
 
-    let Some(cloid) = context
+    let cloid = context
         .dispatch
-        .resolve_client_order_index_for_venue(order.client_order_index, venue)
-    else {
-        return Ok(());
-    };
+        .resolve_client_order_index_for_venue(order.client_order_index, venue)?;
+    let identity = context.dispatch.order_identity(&cloid)?;
+    Some((venue, cloid, identity))
+}
 
-    let Some(identity) = context.dispatch.order_identity(&cloid) else {
-        return Ok(());
-    };
+fn refresh_held_terminal_and_check_due(
+    order: &LighterOrder,
+    cloid: ClientOrderId,
+    venue: VenueOrderId,
+    identity: &OrderIdentity,
+    context: &AckedOrderProbeContext,
+) -> bool {
+    if !terminal_matches_bound_order(order, identity, Some(venue), context) {
+        return false;
+    }
 
-    let bound = terminal_matches_bound_order(order, &identity, Some(venue), context);
-    if bound
-        && context
-            .dispatch
-            .terminals_pending
-            .lock()
-            .contains_key(&cloid)
+    if context
+        .dispatch
+        .terminals_pending
+        .lock()
+        .contains_key(&cloid)
     {
         let events = context.dispatch.order_events.lock();
         let refreshed = context
@@ -1391,37 +1439,7 @@ pub(super) async fn recover_report_fills(
         }
     }
 
-    if bound
-        && terminal_report_recovery_due(&context.dispatch, &cloid, venue, identity.filled_qty())
-    {
-        return recover_terminal_trades(order.market_index, order.order_index, cloid, context)
-            .await;
-    }
-
-    let missing = (order.status == LighterOrderStatus::Filled
-        || context.dispatch.order_identities.contains_key(&cloid))
-        && order.filled_base_amount > identity.filled_qty()
-        && (order.status != LighterOrderStatus::Filled || !identity.has_inferred_fills());
-
-    if !recover_unheld || !missing {
-        return Ok(());
-    }
-
-    if order.status == LighterOrderStatus::Filled {
-        recover_terminal_trades(order.market_index, order.order_index, cloid, context).await?;
-    } else {
-        dispatch_lighter_order(
-            order,
-            &context.dispatch,
-            &context.emitter,
-            &context.registry,
-            context.account_id,
-            Some(context.credential.account_index()),
-            context.clock.get_time_ns(),
-        );
-    }
-
-    Ok(())
+    terminal_report_recovery_due(&context.dispatch, &cloid, venue, identity.filled_qty())
 }
 
 fn terminal_report_recovery_due(
@@ -1519,7 +1537,7 @@ pub(super) async fn recover_terminal_trades(
     cloid: ClientOrderId,
     context: &AckedOrderProbeContext,
 ) -> anyhow::Result<()> {
-    let trades = tokio::time::timeout(
+    let trades = time::timeout(
         TERMINAL_RECOVERY_TIMEOUT,
         collect_order_trades(market_index, order_index, context),
     )
@@ -1691,6 +1709,7 @@ mod tests {
         cache::Cache,
         clients::ExecutionClient,
         clock::{Clock, VirtualClock},
+        live::dst::time,
         messages::{
             ExecutionEvent, ExecutionReport, ExecutionReport as EngineExecutionReport,
             execution::{
@@ -2076,6 +2095,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
 
         let direct = client.generate_position_status_reports(&command).await;
@@ -2162,6 +2182,7 @@ mod tests {
         let command = GeneratePositionStatusReports::new(
             UUID4::new(),
             UnixNanos::from(7),
+            None,
             None,
             None,
             None,
@@ -2576,6 +2597,7 @@ mod tests {
                     UnixNanos::from(4),
                     None,
                     None,
+                    None,
                 ))
                 .unwrap();
             wait_until_async(
@@ -2900,6 +2922,7 @@ mod tests {
                 Some(venue),
                 UUID4::new(),
                 UnixNanos::from(2),
+                None,
                 None,
                 None,
             ))
@@ -3280,6 +3303,7 @@ mod tests {
                             UnixNanos::from(4),
                             None,
                             None,
+                            None,
                         ))
                         .unwrap();
                     client.pending_tasks.begin_shutdown();
@@ -3296,6 +3320,7 @@ mod tests {
                         Some(rig.instrument_id),
                         Some(rig.cloid),
                         Some(venue),
+                        None,
                         None,
                         None,
                     );
@@ -3316,6 +3341,7 @@ mod tests {
                         UnixNanos::from(4),
                         false,
                         Some(rig.instrument_id),
+                        None,
                         None,
                         None,
                         None,
@@ -3435,6 +3461,7 @@ mod tests {
             Some(venue),
             None,
             None,
+            None,
         );
 
         if let Some(worker) = report_task {
@@ -3476,7 +3503,7 @@ mod tests {
                 let mut terminals = rig.dispatch.terminals_pending.lock();
                 let held = terminals.get_mut(&rig.cloid).unwrap();
                 held.attempts = ACKED_ORDER_PROBE_ATTEMPTS;
-                held.retry_at = tokio::time::Instant::now() + TERMINAL_FILL_DELAY;
+                held.retry_at = time::Instant::now() + TERMINAL_FILL_DELAY;
             }
 
             dispatch_reduce_frame(&rig, &order, false);
@@ -3862,6 +3889,7 @@ mod tests {
                 UnixNanos::from(3),
                 None,
                 None,
+                None,
             ))
             .unwrap();
         assert!(matches!(drain_events(&mut rig.rx).as_slice(),
@@ -3983,6 +4011,7 @@ mod tests {
             None,
             UUID4::new(),
             UnixNanos::from(2),
+            None,
             None,
             None,
         );
@@ -4353,7 +4382,7 @@ mod tests {
                 .lock()
                 .get_mut(&rig.cloid)
                 .unwrap()
-                .retry_at = tokio::time::Instant::now() + Duration::from_secs(3600);
+                .retry_at = time::Instant::now() + Duration::from_secs(3600);
         }
 
         client
@@ -5025,6 +5054,7 @@ mod tests {
             let cached = cache.borrow().order(&id).unwrap().clone();
 
             let probe = AckedOrderProbe {
+                command_id: None,
                 order: Box::new(cached),
                 client_order_index: index,
                 connection_epoch: Some(0),
@@ -5047,6 +5077,7 @@ mod tests {
                     Some(venue),
                     UUID4::new(),
                     UnixNanos::from(2),
+                    None,
                     None,
                     None,
                 ))
@@ -5712,6 +5743,7 @@ mod tests {
                 Some(VenueOrderId::new(&frame.order_id)),
                 None,
                 None,
+                None,
             );
 
             assert!(client.generate_order_status_report(&command).await.is_err());
@@ -5796,6 +5828,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::from(5),
             Some(rig.instrument_id),
+            None,
             None,
             None,
             None,
@@ -6104,6 +6137,7 @@ mod tests {
             Some(venue),
             None,
             None,
+            None,
         );
 
         if filled && route == 2 {
@@ -6131,6 +6165,7 @@ mod tests {
                         Some(venue),
                         UUID4::new(),
                         UnixNanos::from(4),
+                        None,
                         None,
                         None,
                     ))
@@ -6174,6 +6209,7 @@ mod tests {
                 UnixNanos::from(5),
                 Some(rig.instrument_id),
                 Some(venue),
+                None,
                 None,
                 None,
                 None,
@@ -6263,6 +6299,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::from(1),
             UnixNanos::from(1),
+            None,
         )));
         let mut sell = buy.clone();
         sell.order_index += 1;
@@ -6601,6 +6638,7 @@ mod tests {
             Some(VenueOrderId::new(&frame.order_id)),
             None,
             None,
+            None,
         );
 
         assert!(client.generate_order_status_report(&command).await.is_err());
@@ -6845,6 +6883,7 @@ mod tests {
             UnixNanos::from(4),
             None,
             None,
+            None,
         );
 
         client.query_order(cmd).unwrap();
@@ -6934,6 +6973,7 @@ mod tests {
                 Some(requested),
                 UUID4::new(),
                 UnixNanos::from(4),
+                None,
                 None,
                 None,
             ))
@@ -7317,6 +7357,7 @@ mod tests {
             UnixNanos::from(4),
             None,
             None,
+            None,
         );
 
         assert!(client.dispatch.set_pending_modify_action(&command));
@@ -7384,6 +7425,7 @@ mod tests {
                         Some(venue),
                         UUID4::new(),
                         UnixNanos::from(4),
+                        None,
                         None,
                         None,
                     ))

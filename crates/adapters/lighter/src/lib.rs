@@ -38,6 +38,7 @@
 //!   [high-precision mode](https://nautilustrader.io/docs/nightly/getting_started/installation/#precision-mode)
 //!   to use 128-bit value types.
 //! - `python`: Enables Python bindings from [PyO3](https://pyo3.rs).
+//! - `simulation`: Enables deterministic simulation with `cfg(madsim)`.
 //!
 //! Python bindings for the Lighter adapter are intentionally scoped to configuration,
 //! enums, factory wiring, and integrator revocation. Data and execution
@@ -58,6 +59,7 @@
 //! - [Rust examples](https://github.com/nautechsystems/nautilus_trader/tree/develop/crates/adapters/lighter/examples)
 //! - [Python examples](https://github.com/nautechsystems/nautilus_trader/tree/develop/examples/live/lighter)
 
+#![recursion_limit = "256"]
 #![warn(rustc::all)]
 #![deny(unsafe_code)]
 #![deny(nonstandard_style)]

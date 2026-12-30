@@ -1135,9 +1135,11 @@ pub fn parse_order_accepted(
         strategy_id,
         client_order_id,
         ts_init,
+        None,
     )
 }
 
+#[expect(clippy::too_many_arguments)]
 #[must_use]
 pub(crate) fn parse_order_accepted_with_client_order_id(
     msg: &DeribitOrderMsg,
@@ -1147,6 +1149,7 @@ pub(crate) fn parse_order_accepted_with_client_order_id(
     strategy_id: StrategyId,
     client_order_id: ClientOrderId,
     ts_init: UnixNanos,
+    causation_id: Option<nautilus_core::UUID4>,
 ) -> OrderAccepted {
     let instrument_id = instrument.id();
     let venue_order_id = VenueOrderId::new(&msg.order_id);
@@ -1163,6 +1166,7 @@ pub(crate) fn parse_order_accepted_with_client_order_id(
         ts_event,
         ts_init,
         false, // reconciliation
+        causation_id,
     )
 }
 
@@ -1188,9 +1192,11 @@ pub fn parse_order_canceled(
         strategy_id,
         client_order_id,
         ts_init,
+        None,
     )
 }
 
+#[expect(clippy::too_many_arguments)]
 #[must_use]
 pub(crate) fn parse_order_canceled_with_client_order_id(
     msg: &DeribitOrderMsg,
@@ -1200,6 +1206,7 @@ pub(crate) fn parse_order_canceled_with_client_order_id(
     strategy_id: StrategyId,
     client_order_id: ClientOrderId,
     ts_init: UnixNanos,
+    causation_id: Option<nautilus_core::UUID4>,
 ) -> OrderCanceled {
     let instrument_id = instrument.id();
     let venue_order_id = VenueOrderId::new(&msg.order_id);
@@ -1217,6 +1224,7 @@ pub(crate) fn parse_order_canceled_with_client_order_id(
         Some(venue_order_id),
         Some(account_id),
         msg.cancel_reason.as_deref().map(Ustr::from),
+        causation_id,
     )
 }
 
@@ -1271,6 +1279,7 @@ pub(crate) fn parse_order_expired_with_client_order_id(
         false, // reconciliation
         Some(venue_order_id),
         Some(account_id),
+        None,
     )
 }
 
@@ -1296,9 +1305,11 @@ pub fn parse_order_updated(
         strategy_id,
         client_order_id,
         ts_init,
+        None,
     )
 }
 
+#[expect(clippy::too_many_arguments)]
 #[must_use]
 pub(crate) fn parse_order_updated_with_client_order_id(
     msg: &DeribitOrderMsg,
@@ -1308,6 +1319,7 @@ pub(crate) fn parse_order_updated_with_client_order_id(
     strategy_id: StrategyId,
     client_order_id: ClientOrderId,
     ts_init: UnixNanos,
+    causation_id: Option<nautilus_core::UUID4>,
 ) -> OrderUpdated {
     let instrument_id = instrument.id();
     let price_precision = instrument.price_precision();
@@ -1340,6 +1352,7 @@ pub(crate) fn parse_order_updated_with_client_order_id(
         trigger_price,
         None,  // protection_price
         false, // is_quote_quantity
+        causation_id,
     )
 }
 

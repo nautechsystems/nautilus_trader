@@ -48,6 +48,7 @@ from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import StrategyId
 from nautilus_trader.model import TraderId
+from nautilus_trader.testkit import ExecTester
 from nautilus_trader.testkit import ExecTesterConfig
 
 
@@ -100,27 +101,28 @@ def main() -> None:
         )
         .build()
     )
-    node.add_builtin_strategy(
-        "ExecTester",
-        ExecTesterConfig(
-            strategy_id=STRATEGY_ID,
-            instrument_id=INSTRUMENT_ID,
-            client_id=ClientId.from_str(KALSHI),
-            external_order_instrument_ids=[INSTRUMENT_ID],
-            order_qty=Quantity.from_str(ORDER_QTY),
-            subscribe_quotes=True,
-            subscribe_trades=True,
-            enable_limit_buys=True,
-            enable_limit_sells=True,
-            batch_submit_limit_pair=True,
-            enable_stop_buys=False,
-            enable_stop_sells=False,
-            tob_offset_ticks=TOB_OFFSET_TICKS,
-            use_post_only=True,
-            cancel_orders_on_stop=True,
-            close_positions_on_stop=False,
-            dry_run=DRY_RUN,
-            log_data=False,
+    node.add_strategy(
+        ExecTester(
+            ExecTesterConfig(
+                strategy_id=STRATEGY_ID,
+                instrument_id=INSTRUMENT_ID,
+                client_id=ClientId.from_str(KALSHI),
+                external_order_instrument_ids=[INSTRUMENT_ID],
+                order_qty=Quantity.from_str(ORDER_QTY),
+                subscribe_quotes=True,
+                subscribe_trades=True,
+                enable_limit_buys=True,
+                enable_limit_sells=True,
+                batch_submit_limit_pair=True,
+                enable_stop_buys=False,
+                enable_stop_sells=False,
+                tob_offset_ticks=TOB_OFFSET_TICKS,
+                use_post_only=True,
+                cancel_orders_on_stop=True,
+                close_positions_on_stop=False,
+                dry_run=DRY_RUN,
+                log_data=False,
+            ),
         ),
     )
     node.run()

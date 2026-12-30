@@ -926,13 +926,10 @@ pub(crate) fn parse_spot_instrument_json_with_fees(
             }
             .context("missing minimum notional market flag")?,
 
-            apply_max_to_market: if range {
-                filter
+            apply_max_to_market: range
+                && filter
                     .apply_max_to_market
-                    .context("missing applyMaxToMarket")?
-            } else {
-                false
-            },
+                    .context("missing applyMaxToMarket")?,
 
             avg_price_mins: filter.avg_price_mins.context("missing avgPriceMins")?,
         });

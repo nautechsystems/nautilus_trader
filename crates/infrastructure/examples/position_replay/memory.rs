@@ -97,6 +97,7 @@ fn fill(index: usize, side: OrderSide, quantity: Quantity) -> OrderFilled {
         Some(PositionId::from(POSITION_ID)),
         None,
         None,
+        None,
     )
 }
 

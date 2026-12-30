@@ -50,6 +50,7 @@ pub struct OrderCancelRejectedSpec {
     pub reconciliation: bool,
     pub venue_order_id: Option<VenueOrderId>,
     pub account_id: Option<AccountId>,
+    pub causation_id: Option<UUID4>,
 }
 
 impl<S: order_cancel_rejected_spec_builder::IsComplete> OrderCancelRejectedSpecBuilder<S> {
@@ -70,6 +71,7 @@ impl<S: order_cancel_rejected_spec_builder::IsComplete> OrderCancelRejectedSpecB
             spec.reconciliation,
             spec.venue_order_id,
             spec.account_id,
+            spec.causation_id,
         )
     }
 }

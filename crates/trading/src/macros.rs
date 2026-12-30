@@ -97,6 +97,7 @@ macro_rules! nautilus_strategy {
 
             fn dispatch_start(&mut self) -> $crate::_macro_reexports::anyhow::Result<()> {
                 self.$field.restore_order_id_counts();
+                $crate::strategy::cancel_algo_orders_on_start(self)?;
                 $crate::strategy::Strategy::on_start(self)?;
                 $crate::_macro_reexports::DataActor::on_start(self)
             }
@@ -203,6 +204,77 @@ macro_rules! nautilus_execution_algorithm {
 
         impl $crate::algorithm::ExecutionAlgorithm for $ty {
             $($extra)*
+        }
+    };
+}
+
+/// Defines the Python class that constructs a Rust component from its config.
+///
+/// The class validates its config by building the component, then retains the config. An instance
+/// registers successfully once, so it never backs two components. A failed registration can be
+/// retried.
+#[cfg(feature = "python")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! native_component_class {
+    (
+        $(#[$meta:meta])*
+        $class:ident, $name:literal, $module:literal, $config:ty, $component:ty, $build:expr $(,)?
+    ) => {
+        $(#[$meta])*
+        #[pyo3_stub_gen::derive::gen_stub_pyclass(module = $module)]
+        #[pyo3::pyclass(module = $module, name = $name)]
+        #[derive(Debug)]
+        pub struct $class {
+            config: $config,
+            is_registered: bool,
+        }
+
+        #[pyo3_stub_gen::derive::gen_stub_pymethods]
+        #[pyo3::pymethods]
+        impl $class {
+            #[new]
+            fn py_new(config: $config) -> pyo3::PyResult<Self> {
+                Self::build(config.clone())?;
+                Ok(Self {
+                    config,
+                    is_registered: false,
+                })
+            }
+
+            #[getter]
+            #[pyo3(name = "config")]
+            fn py_config(&self) -> $config {
+                self.config.clone()
+            }
+        }
+
+        impl $class {
+            fn build(config: $config) -> pyo3::PyResult<$component> {
+                ($build)(config)
+            }
+
+            /// Builds the Rust component and registers it through `add`.
+            ///
+            /// # Errors
+            ///
+            /// Returns an error if this instance is already registered or `add` fails.
+            pub fn register<F>(&mut self, add: F) -> pyo3::PyResult<()>
+            where
+                F: FnOnce($component) -> anyhow::Result<()>,
+            {
+                if self.is_registered {
+                    return Err(nautilus_core::python::to_pyruntime_err(concat!(
+                        $name,
+                        " instance is already registered, construct a new instance",
+                    )));
+                }
+
+                let component = Self::build(self.config.clone())?;
+                add(component).map_err(nautilus_core::python::to_pyruntime_err)?;
+                self.is_registered = true;
+                Ok(())
+            }
         }
     };
 }

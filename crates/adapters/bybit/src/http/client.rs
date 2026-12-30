@@ -24,6 +24,7 @@ use std::{
     future::Future,
     marker::PhantomData,
     num::NonZeroU32,
+    ops::RangeInclusive,
     sync::{
         Arc, LazyLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -112,9 +113,9 @@ use crate::common::{
     credential::{Credential, credential_env_vars},
     enums::{
         BybitAccountType, BybitBboSideType, BybitContractType, BybitEnvironment, BybitExecType,
-        BybitMarginMode, BybitOpenOnly, BybitOrderFilter, BybitOrderSide, BybitOrderSmpType,
-        BybitOrderStatus, BybitOrderType, BybitPositionIdx, BybitPositionMode, BybitProductType,
-        BybitRepayStatus, BybitTpSlMode,
+        BybitKlineInterval, BybitMarginMode, BybitOpenOnly, BybitOrderFilter, BybitOrderSide,
+        BybitOrderSmpType, BybitOrderStatus, BybitOrderType, BybitPositionIdx, BybitPositionMode,
+        BybitProductType, BybitRepayStatus, BybitTpSlMode,
     },
     instruments::{
         cash_order_price, economics_differ, option_definition_is_stale,
@@ -128,11 +129,11 @@ use crate::common::{
         BybitFillCommissionError, bar_spec_to_bybit_interval, bybit_rejection_due_post_only,
         ensure_supported_historical_bar_price_type, make_bybit_symbol, map_time_in_force,
         parse_account_state, parse_decimal, parse_execution_commission, parse_fill_commission,
-        parse_fill_report, parse_funding_rate, parse_inverse_instrument, parse_kline_bar,
-        parse_linear_instrument, parse_millis_timestamp, parse_option_instrument,
-        parse_order_status_report, parse_orderbook, parse_position_status_report,
-        parse_spot_instrument, parse_trade_tick, spot_leverage, spot_market_unit,
-        trigger_direction,
+        parse_fill_report, parse_funding_rate, parse_inverse_instrument,
+        parse_kline_bar_with_timestamps, parse_linear_instrument, parse_millis_timestamp,
+        parse_option_instrument, parse_order_status_report, parse_orderbook,
+        parse_position_status_report, parse_spot_instrument, parse_trade_tick, spot_leverage,
+        spot_market_unit, trigger_direction,
     },
     rate_limit::{
         BYBIT_RATE_LIMIT_HEADER, BYBIT_RATE_LIMIT_RESET_HEADER, BYBIT_RATE_LIMIT_STATUS_HEADER,
@@ -656,16 +657,12 @@ impl BybitRawHttpClient {
         recv_window_ms: u64,
         proxy_url: Option<String>,
     ) -> Result<Self, BybitHttpError> {
-        let retry_config = RetryConfig {
+        let retry_config = http_retry_config(
+            timeout_secs,
             max_retries,
-            initial_delay_ms: retry_delay_ms,
-            max_delay_ms: retry_delay_max_ms,
-            backoff_factor: 2.0,
-            jitter_ms: 1000,
-            operation_timeout_ms: Some(60_000),
-            immediate_first: false,
-            max_elapsed_ms: Some(180_000),
-        };
+            retry_delay_ms,
+            retry_delay_max_ms,
+        );
 
         let base_url =
             base_url.unwrap_or_else(|| bybit_http_base_url(BybitEnvironment::Mainnet).to_string());
@@ -709,16 +706,12 @@ impl BybitRawHttpClient {
         recv_window_ms: u64,
         proxy_url: Option<String>,
     ) -> Result<Self, BybitHttpError> {
-        let retry_config = RetryConfig {
+        let retry_config = http_retry_config(
+            timeout_secs,
             max_retries,
-            initial_delay_ms: retry_delay_ms,
-            max_delay_ms: retry_delay_max_ms,
-            backoff_factor: 2.0,
-            jitter_ms: 1000,
-            operation_timeout_ms: Some(60_000),
-            immediate_first: false,
-            max_elapsed_ms: Some(180_000),
-        };
+            retry_delay_ms,
+            retry_delay_max_ms,
+        );
 
         let base_url =
             base_url.unwrap_or_else(|| bybit_http_base_url(BybitEnvironment::Mainnet).to_string());
@@ -1144,24 +1137,27 @@ impl BybitRawHttpClient {
         };
 
         let token = self.cancellation_token();
-        self.retry_manager(&endpoint)
+        let retry_config = self.endpoint_retry_config(&endpoint);
+        RetryManager::new(retry_config)
             .invocation(endpoint.as_str(), operation, should_retry, create_error)
             .cancellation_token(&token)
             .execute()
             .await
     }
 
-    fn retry_manager(&self, endpoint: &str) -> RetryManager<BybitHttpError> {
+    fn endpoint_retry_config(&self, endpoint: &str) -> RetryConfig {
         let mut retry_config = self.retry_config.clone();
 
         if endpoint == BYBIT_WITHDRAWAL_RECORDS_ENDPOINT {
             // A full quota wait can consume the standard attempt timeout
-            retry_config.operation_timeout_ms = retry_config
+            let timeout_ms = retry_config
                 .operation_timeout_ms
-                .map(|timeout| timeout + BYBIT_WITHDRAWAL_RECORDS_WINDOW_MS);
+                .map(|timeout| timeout.saturating_add(BYBIT_WITHDRAWAL_RECORDS_WINDOW_MS));
+            retry_config.operation_timeout_ms = timeout_ms;
+            retry_config.max_elapsed_ms = retry_config.max_elapsed_ms.max(timeout_ms);
         }
 
-        RetryManager::new(retry_config)
+        retry_config
     }
 
     fn http_status_error(&self, endpoint: &str, status: u16, body: &[u8]) -> BybitHttpError {
@@ -4801,6 +4797,9 @@ impl BybitHttpClient {
 
     /// Requests a sample of recent public trades for a symbol.
     ///
+    /// Returns trades in ascending `ts_init` order. Trades with the same timestamp keep
+    /// their order in the venue response.
+    ///
     /// Bybit selects trades by recency and caps samples at 60 trades for Spot and 1,000
     /// for other products. The kline endpoint accepts time ranges and returns aggregated
     /// candles for Spot, Linear, and Inverse.
@@ -4910,6 +4909,8 @@ impl BybitHttpClient {
                 }
             }
         }
+
+        trades.sort_by_key(|trade| trade.ts_init);
 
         // A recent option trade response can span a tick size change. Match the catalog's
         // single precision per batch without changing any of the raw fixed-point values.
@@ -5157,18 +5158,13 @@ impl BybitHttpClient {
             bar_type.spec().step.get() as u64,
         )?;
 
-        let start_ms = start.map(|dt| dt.as_millisecond());
-        let mut seen_timestamps: AHashSet<i64> = AHashSet::new();
-        let current_time_ms = get_atomic_clock_realtime().get_time_ms() as i64;
-
-        let mut params = BybitKlinesParams {
-            category: product_type,
-            symbol: bybit_symbol.raw_symbol().to_string(),
-            interval,
-            start: start_ms,
-            end: end.map(|dt| dt.as_millisecond()),
-            limit: Some(1000),
+        let Some((mut params, closes)) =
+            kline_query(product_type, &bybit_symbol, interval, start, end, mode)
+        else {
+            return Ok(());
         };
+
+        let mut seen_timestamps = AHashSet::new();
 
         for _ in 0..=100 {
             let rows = mode
@@ -5197,12 +5193,24 @@ impl BybitHttpClient {
 
             let earliest =
                 collect_kline_page(rows, mode, &mut seen_timestamps, &mut page, |ts, kline| {
-                    if interval.bar_end_time_ms(ts) > current_time_ms {
+                    let close_ms = interval.bar_end_time_ms(ts);
+                    if !closes.contains(&close_ms) {
                         return Ok(None);
                     }
 
-                    parse_kline_bar(kline, &instrument, bar_type, timestamp_on_close, None)
-                        .map(Some)
+                    let ts_open = UnixNanos::from_millis(ts as u64);
+                    let ts_close = UnixNanos::from_millis_checked(close_ms)
+                        .context("bar timestamp overflowed when adjusting to close time")?;
+                    parse_kline_bar_with_timestamps(
+                        kline,
+                        &instrument,
+                        bar_type,
+                        timestamp_on_close,
+                        ts_open,
+                        ts_close,
+                        None,
+                    )
+                    .map(Some)
                 });
 
             bars.extend(page.into_iter().rev());
@@ -5212,7 +5220,8 @@ impl BybitHttpClient {
             };
 
             if limit.is_some_and(|limit| bars.len() >= limit as usize)
-                || start_ms.is_some_and(|start| earliest <= start)
+                || earliest < *closes.start()
+                || earliest <= params.start.unwrap_or(0)
             {
                 return Ok(());
             }
@@ -6292,6 +6301,71 @@ pub(crate) fn finish_bars(mut bars: Vec<Bar>, limit: Option<u32>) -> Vec<Bar> {
     bars
 }
 
+fn http_retry_config(
+    timeout_secs: u64,
+    max_retries: u32,
+    retry_delay_ms: u64,
+    retry_delay_max_ms: u64,
+) -> RetryConfig {
+    // The HTTP client applies a shorter timeout from the send, which leaves room here for a quota wait
+    let operation_timeout_ms = timeout_secs.saturating_mul(1_000).max(60_000);
+
+    RetryConfig {
+        max_retries,
+        initial_delay_ms: retry_delay_ms,
+        max_delay_ms: retry_delay_max_ms,
+        backoff_factor: 2.0,
+        jitter_ms: 1000,
+        operation_timeout_ms: Some(operation_timeout_ms),
+        immediate_first: false,
+        max_elapsed_ms: Some(operation_timeout_ms.max(180_000)),
+    }
+}
+
+fn kline_query(
+    category: BybitProductType,
+    symbol: &BybitSymbol,
+    interval: BybitKlineInterval,
+    start: Option<Timestamp>,
+    end: Option<Timestamp>,
+    mode: CollectionMode<'_>,
+) -> Option<(BybitKlinesParams, RangeInclusive<i64>)> {
+    let now_ms = get_atomic_clock_realtime().get_time_ms() as i64;
+
+    let mut params = BybitKlinesParams {
+        category,
+        symbol: symbol.raw_symbol().to_string(),
+        interval,
+        start: start.map(Timestamp::as_millisecond),
+        end: end.map(Timestamp::as_millisecond),
+        limit: Some(1000),
+    };
+
+    if !mode.is_data_request() {
+        return Some((params, 0..=now_ms));
+    }
+
+    // Bybit indexes opens, but the data engine bounds historical bars by close
+    let first_close_ms = start.map_or(0, |start| {
+        let extra_ms = start.subsec_nanosecond() % NANOSECONDS_IN_MILLISECOND as i32 > 0;
+        start.as_millisecond() + i64::from(extra_ms)
+    });
+
+    let last_close_ms = params.end.map_or(now_ms, |end| now_ms.min(end));
+    if last_close_ms < interval.bar_end_time_ms(0) {
+        return None;
+    }
+
+    // Use the longest month for lookback and exclude opens at the upper close boundary
+    params.start = params.start.map(|ms| (ms - interval.duration_ms()).max(0));
+    params.end = params.end.map(|ms| match interval {
+        BybitKlineInterval::Month1 => ms - 1,
+        _ => ms - interval.duration_ms(),
+    });
+
+    Some((params, first_close_ms..=last_close_ms))
+}
+
 fn collect_kline_page(
     page: MarketRows<BybitKline>,
     mode: CollectionMode<'_>,
@@ -6507,11 +6581,68 @@ mod tests {
         http::{HeaderMap, Uri},
         routing::{get, post},
     };
+    use nautilus_model::enums::AggressorSide;
     use nautilus_testkit::http::assert_http_redirect_rejected;
     use rstest::rstest;
 
     use super::*;
     use crate::common::testing::{eth_option_definition, eth_option_instrument, load_test_json};
+
+    #[rstest]
+    #[case::short(10, 60_000, 180_000, 120_000, 180_000)]
+    #[case::default(60, 60_000, 180_000, 120_000, 180_000)]
+    #[case::long(150, 150_000, 180_000, 210_000, 210_000)]
+    #[case::beyond_retry_limit(200, 200_000, 200_000, 260_000, 260_000)]
+    fn test_retry_budgets_cover_configured_timeout(
+        #[values(false, true)] signed: bool,
+        #[case] timeout_secs: u64,
+        #[case] attempt_ms: u64,
+        #[case] elapsed_ms: u64,
+        #[case] withdrawal_attempt_ms: u64,
+        #[case] withdrawal_elapsed_ms: u64,
+    ) {
+        let client = if signed {
+            BybitRawHttpClient::with_credentials(
+                "key".to_string(),
+                "secret".to_string(),
+                None,
+                timeout_secs,
+                4,
+                20,
+                300,
+                5_000,
+                None,
+            )
+        } else {
+            BybitRawHttpClient::new(None, timeout_secs, 4, 20, 300, 5_000, None)
+        }
+        .unwrap();
+
+        let config = client.endpoint_retry_config("/v5/market/time");
+        let withdrawal = client.endpoint_retry_config(BYBIT_WITHDRAWAL_RECORDS_ENDPOINT);
+
+        assert_eq!(config.max_retries, 4);
+        assert_eq!(config.initial_delay_ms, 20);
+        assert_eq!(config.max_delay_ms, 300);
+        assert_eq!(config.operation_timeout_ms, Some(attempt_ms));
+        assert_eq!(config.max_elapsed_ms, Some(elapsed_ms));
+        assert_eq!(withdrawal.operation_timeout_ms, Some(withdrawal_attempt_ms));
+        assert_eq!(withdrawal.max_elapsed_ms, Some(withdrawal_elapsed_ms));
+    }
+
+    #[rstest]
+    fn test_retry_budgets_saturate() {
+        let mut client = BybitRawHttpClient::new(None, 60, 0, 1, 1, 5_000, None).unwrap();
+        client.retry_config = http_retry_config(u64::MAX / 1_000 + 1, 0, 1, 1);
+
+        let config = client.endpoint_retry_config("/v5/market/time");
+        let withdrawal = client.endpoint_retry_config(BYBIT_WITHDRAWAL_RECORDS_ENDPOINT);
+
+        assert_eq!(config.operation_timeout_ms, Some(u64::MAX));
+        assert_eq!(config.max_elapsed_ms, Some(u64::MAX));
+        assert_eq!(withdrawal.operation_timeout_ms, Some(u64::MAX));
+        assert_eq!(withdrawal.max_elapsed_ms, Some(u64::MAX));
+    }
 
     #[rstest]
     fn test_funding_intervals_stop_at_an_incomplete_page() {
@@ -6768,10 +6899,10 @@ mod tests {
             "result": {
                 "category": "option",
                 "list": [
-                    {"execId": "earlier", "symbol": symbol.as_str(), "price": earlier_price,
-                     "size": "0.5", "side": "Buy", "time": "1000", "isBlockTrade": false},
                     {"execId": "later", "symbol": symbol.as_str(), "price": "5.1",
                      "size": "0.6", "side": "Sell", "time": "3000", "isBlockTrade": false},
+                    {"execId": "earlier", "symbol": symbol.as_str(), "price": earlier_price,
+                     "size": "0.5", "side": "Buy", "time": "1000", "isBlockTrade": false},
                 ],
             },
         });
@@ -6816,6 +6947,10 @@ mod tests {
         assert_eq!(later.trade_id.as_str(), "later");
         assert_eq!(earlier.ts_event, UnixNanos::new(1_000_000_000));
         assert_eq!(later.ts_event, UnixNanos::new(3_000_000_000));
+        assert_eq!(earlier.ts_init, earlier.ts_event);
+        assert_eq!(later.ts_init, later.ts_event);
+        assert_eq!(earlier.aggressor_side, AggressorSide::Buy);
+        assert_eq!(later.aggressor_side, AggressorSide::Sell);
         assert_eq!(
             earlier.price.as_decimal(),
             Decimal::from_str_exact(earlier_price).unwrap()

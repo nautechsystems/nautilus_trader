@@ -42,6 +42,12 @@ const W: u64 = 3;
 /// (i.e. `3^((p-1)/5)` here, with `W = 3`). Precomputed as a Goldilocks element.
 const DTH_ROOT: u64 = 1_041_288_259_238_279_555;
 
+// Precomputed powers `DTH_ROOT^i mod p` for `i = 1..=4` (matches Pornin and elliottech).
+const DTH_ROOT_1: Fp = Fp::from_u64_reduce(DTH_ROOT);
+const DTH_ROOT_2: Fp = Fp::from_u64_reduce(15_820_824_984_080_659_046);
+const DTH_ROOT_3: Fp = Fp::from_u64_reduce(211_587_555_138_949_697);
+const DTH_ROOT_4: Fp = Fp::from_u64_reduce(1_373_043_270_956_696_022);
+
 /// An element of `Fp5 = GF(p^5)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Fp5(pub [Fp; 5]);
@@ -341,15 +347,12 @@ impl Fp5 {
     /// coefficient by a precomputed power of the `d`-th root of unity in `Fp`.
     #[inline]
     fn frobenius(self) -> Self {
-        // Coefficients = `DTH_ROOT^i` for i=0..4 (i=0 fixed at 1).
-        // DTH_ROOT^2 = 15820824984080659046, DTH_ROOT^3 = 211587555138949697,
-        // DTH_ROOT^4 = 1373043270956696022 (matches Pornin and elliottech).
         Self([
             self.0[0],
-            self.0[1] * Fp::from_u64_reduce(DTH_ROOT),
-            self.0[2] * Fp::from_u64_reduce(15_820_824_984_080_659_046),
-            self.0[3] * Fp::from_u64_reduce(211_587_555_138_949_697),
-            self.0[4] * Fp::from_u64_reduce(1_373_043_270_956_696_022),
+            self.0[1] * DTH_ROOT_1,
+            self.0[2] * DTH_ROOT_2,
+            self.0[3] * DTH_ROOT_3,
+            self.0[4] * DTH_ROOT_4,
         ])
     }
 
@@ -358,10 +361,10 @@ impl Fp5 {
     fn frobenius2(self) -> Self {
         Self([
             self.0[0],
-            self.0[1] * Fp::from_u64_reduce(15_820_824_984_080_659_046),
-            self.0[2] * Fp::from_u64_reduce(1_373_043_270_956_696_022),
-            self.0[3] * Fp::from_u64_reduce(DTH_ROOT),
-            self.0[4] * Fp::from_u64_reduce(211_587_555_138_949_697),
+            self.0[1] * DTH_ROOT_2,
+            self.0[2] * DTH_ROOT_4,
+            self.0[3] * DTH_ROOT_1,
+            self.0[4] * DTH_ROOT_3,
         ])
     }
 
@@ -382,9 +385,9 @@ impl Fp5 {
     /// leading zero satisfies `sign_i`. This wrinkle has no observable effect
     /// on [`super::super::curve`]'s `Point::decode`: a flipped `r` swaps
     /// `x1`/`x2` contents, the subsequent Legendre check then re-selects the
-    /// same non-square root, and the resulting `x` is identical. Phase E
-    /// Layer 2 oracle tests against the Lighter Python SDK gate any
-    /// divergence from the closed-source mainnet signer.
+    /// same non-square root, and the resulting `x` is identical. Oracle tests
+    /// against the Lighter Python SDK gate any divergence from the mainnet
+    /// signer.
     #[must_use]
     pub fn sgn0(self) -> bool {
         let mut sign = false;

@@ -1376,18 +1376,13 @@ class FailingStrategy(CommandStrategy):
     fn submit_order_and_list(strategy_id: StrategyId) -> (Vec<ClientOrderId>, OrderListId) {
         let mut strategy = try_get_actor_unchecked::<TestStrategy>(&strategy_id.inner()).unwrap();
         let orders = [(); 3].map(|()| {
-            strategy.order_factory().market(
-                InstrumentId::from("AUD/USD.SIM"),
-                OrderSide::Buy,
-                Quantity::from(1),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
+            strategy
+                .order_factory()
+                .market()
+                .instrument_id(InstrumentId::from("AUD/USD.SIM"))
+                .order_side(OrderSide::Buy)
+                .quantity(Quantity::from(1))
+                .call()
         });
 
         let client_order_ids = orders

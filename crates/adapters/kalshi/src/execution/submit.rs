@@ -19,7 +19,7 @@ use std::sync::{
 };
 
 use anyhow::Context;
-use nautilus_core::{Params, UnixNanos};
+use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_live::{ExecutionEventEmitter, execution::failure::CommandFailure};
 use nautilus_model::{
     enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
@@ -49,6 +49,7 @@ use crate::{
 const KALSHI_SUPPORTED_ORDER_TYPES: &[OrderType] = &[OrderType::Limit];
 
 pub(super) struct Submission {
+    pub(super) command_id: UUID4,
     pub(super) order: OrderAny,
     pub(super) position_qty: Option<Decimal>,
     pub(super) definition: BinaryOption,
@@ -129,7 +130,13 @@ impl Submission {
             &self.order,
             nautilus_core::time::get_atomic_clock_realtime().get_time_ns(),
         )?;
-        state.submit(&mut self.order, hold, self.position_qty, &self.emitter)
+        state.submit(
+            &mut self.order,
+            hold,
+            self.position_qty,
+            &self.emitter,
+            Some(self.command_id),
+        )
     }
 
     pub(super) fn resolve(&self, result: Result<CreateOrderResponse, KalshiHttpError>) -> bool {
@@ -197,6 +204,7 @@ impl Submission {
                 reason,
                 due_post_only,
                 &self.emitter,
+                Some(self.command_id),
             );
 
         if let Err(e) = result {
@@ -209,7 +217,12 @@ impl Submission {
             .state
             .lock()
             .expect("private state lock is not poisoned")
-            .deny_submission(&mut self.order, reason, &self.emitter);
+            .deny_submission(
+                &mut self.order,
+                reason,
+                &self.emitter,
+                Some(self.command_id),
+            );
 
         if let Err(e) = result {
             log::warn!("Kalshi submission denial could not be routed: {e}");
@@ -248,6 +261,7 @@ impl Submission {
                 ts_event,
                 ack.fill_count.0,
                 &self.emitter,
+                Some(self.command_id),
             )
     }
 }
@@ -639,6 +653,7 @@ pub(super) mod tests {
 
         (
             Submission {
+                command_id: UUID4::new(),
                 order,
                 position_qty: None,
                 definition,
@@ -686,6 +701,7 @@ pub(super) mod tests {
                     Decimal::new(75, 2),
                     None,
                     &submission.emitter,
+                    Some(submission.command_id),
                 )
                 .unwrap();
             state.epoch = Some(submission.epoch);
@@ -736,6 +752,7 @@ pub(super) mod tests {
                     Decimal::new(7845, 4),
                     None,
                     &submission.emitter,
+                    Some(submission.command_id),
                 )
                 .unwrap();
             state.epoch = Some((3, 4));

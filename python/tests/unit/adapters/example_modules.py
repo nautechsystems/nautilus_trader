@@ -23,6 +23,11 @@ from types import ModuleType
 from typing import Any
 from typing import ClassVar
 
+from nautilus_trader.testkit import DataTester
+from nautilus_trader.testkit import DataTesterConfig
+from nautilus_trader.testkit import ExecTester
+from nautilus_trader.testkit import ExecTesterConfig
+
 
 _EXAMPLES_DIR = Path(__file__).resolve().parents[4] / "examples/live"
 
@@ -65,12 +70,11 @@ class _CaptureNode:
         """
         self._captured = captured
 
-    def add_builtin_actor(self, type_name: str, config: object) -> None:
+    def add_actor(self, actor: object) -> None:
         """
-        Add builtin actor.
+        Add actor.
         """
-        self._captured["actor_type_name"] = type_name
-        self._captured["actor_config"] = config
+        self._captured["actor"] = actor
 
     def add_actor_from_config(self, config: object) -> None:
         """
@@ -78,12 +82,11 @@ class _CaptureNode:
         """
         self._captured["importable_actor_config"] = config
 
-    def add_builtin_strategy(self, type_name: str, config: object) -> None:
+    def add_strategy(self, strategy: object) -> None:
         """
-        Add builtin strategy.
+        Add strategy.
         """
-        self._captured["strategy_type_name"] = type_name
-        self._captured["strategy_config"] = config
+        self._captured["strategy"] = strategy
 
     def run(self) -> None:
         """
@@ -181,26 +184,6 @@ class _CaptureLiveNode:
         return _CaptureBuilder(_CaptureLiveNode.captured)
 
 
-class _CaptureExecTesterConfig:
-    captured: ClassVar[dict[str, object]]
-
-    def __init__(self, **kwargs: object) -> None:
-        """
-        Initialize the instance.
-        """
-        self.captured["exec_tester_kwargs"] = kwargs
-
-
-class _CaptureDataTesterConfig:
-    captured: ClassVar[dict[str, object]]
-
-    def __init__(self, **kwargs: object) -> None:
-        """
-        Initialize the instance.
-        """
-        self.captured["data_tester_kwargs"] = kwargs
-
-
 def capture_exec_tester_main(
     monkeypatch: Any,
     module: ModuleType,
@@ -209,14 +192,17 @@ def capture_exec_tester_main(
     Capture exec tester main.
     """
     captured: dict[str, object] = {}
-    _CaptureExecTesterConfig.captured = captured
     _CaptureLiveNode.captured = captured
 
-    monkeypatch.setattr(module, "ExecTesterConfig", _CaptureExecTesterConfig)
+    def capture_config(**kwargs: Any) -> ExecTesterConfig:
+        captured["exec_tester_kwargs"] = kwargs
+        return ExecTesterConfig(**kwargs)
+
+    monkeypatch.setattr(module, "ExecTesterConfig", capture_config)
     monkeypatch.setattr(module, "LiveNode", _CaptureLiveNode)
 
     module.main()
-    assert captured["strategy_type_name"] == "ExecTester"
+    assert isinstance(captured["strategy"], ExecTester)
     return captured
 
 
@@ -228,14 +214,17 @@ def capture_data_tester_main(
     Capture data tester main.
     """
     captured: dict[str, object] = {}
-    _CaptureDataTesterConfig.captured = captured
     _CaptureLiveNode.captured = captured
 
-    monkeypatch.setattr(module, "DataTesterConfig", _CaptureDataTesterConfig)
+    def capture_config(**kwargs: Any) -> DataTesterConfig:
+        captured["data_tester_kwargs"] = kwargs
+        return DataTesterConfig(**kwargs)
+
+    monkeypatch.setattr(module, "DataTesterConfig", capture_config)
     monkeypatch.setattr(module, "LiveNode", _CaptureLiveNode)
 
     module.main()
-    assert captured["actor_type_name"] == "DataTester"
+    assert isinstance(captured["actor"], DataTester)
     return captured
 
 
