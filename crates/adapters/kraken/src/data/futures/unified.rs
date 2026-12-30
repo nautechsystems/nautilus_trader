@@ -24,6 +24,7 @@ use anyhow::Context;
 use dashmap::DashMap;
 use futures_util::StreamExt;
 use nautilus_common::{
+    clients::DataClient,
     live::{dst::time::Instant, sender::EventSender},
     messages::DataEvent,
 };
@@ -189,43 +190,6 @@ impl FuturesFeed {
         }
     }
 
-    pub(super) async fn subscribe_mark_price(&self, id: InstrumentId) -> Result<(), KrakenWsError> {
-        match self {
-            Self::Unified(ws) => subscribe_ticker(ws, id).await,
-            Self::V1(ws) => ws.subscribe_mark_price(id).await,
-        }
-    }
-
-    pub(super) async fn unsubscribe_mark_price(
-        &self,
-        id: InstrumentId,
-    ) -> Result<(), KrakenWsError> {
-        match self {
-            Self::Unified(ws) => unsubscribe_ticker(ws, id).await,
-            Self::V1(ws) => ws.unsubscribe_mark_price(id).await,
-        }
-    }
-
-    pub(super) async fn subscribe_funding_rate(
-        &self,
-        id: InstrumentId,
-    ) -> Result<(), KrakenWsError> {
-        match self {
-            Self::Unified(ws) => subscribe_ticker(ws, id).await,
-            Self::V1(ws) => ws.subscribe_funding_rate(id).await,
-        }
-    }
-
-    pub(super) async fn unsubscribe_funding_rate(
-        &self,
-        id: InstrumentId,
-    ) -> Result<(), KrakenWsError> {
-        match self {
-            Self::Unified(ws) => unsubscribe_ticker(ws, id).await,
-            Self::V1(ws) => ws.unsubscribe_funding_rate(id).await,
-        }
-    }
-
     /// The Unified ticker carries no index price, which comes from the REST poll instead.
     pub(super) async fn subscribe_index_price(
         &self,
@@ -246,23 +210,6 @@ impl FuturesFeed {
             Self::V1(ws) => ws.unsubscribe_index_price(id).await,
         }
     }
-}
-
-// Mark prices and funding rates share the ticker, whose topic counts its holders
-async fn subscribe_ticker(
-    ws: &KrakenSpotWebSocketClient,
-    id: InstrumentId,
-) -> Result<(), KrakenWsError> {
-    ws.subscribe(KrakenWsChannel::Ticker, vec![id.symbol.inner()], None)
-        .await
-}
-
-async fn unsubscribe_ticker(
-    ws: &KrakenSpotWebSocketClient,
-    id: InstrumentId,
-) -> Result<(), KrakenWsError> {
-    ws.unsubscribe(KrakenWsChannel::Ticker, vec![id.symbol.inner()])
-        .await
 }
 
 /// Turns the frames of one Unified connection into data events.
@@ -588,13 +535,13 @@ impl KrakenFuturesDataClient {
     /// since two that both found the stream missing would each count as a holder of it.
     pub(super) fn align_book(&self, ws: &KrakenSpotWebSocketClient, id: InstrumentId) {
         let ws = ws.clone();
-        let book_align = Arc::clone(&self.book_align);
+        let stream_align = Arc::clone(&self.stream_align);
         let quote_instruments = Arc::clone(&self.quote_instruments);
         let book_instruments = Arc::clone(&self.book_instruments);
 
         self.spawn_ws(
             async move {
-                let _turn = book_align.lock().await;
+                let _turn = stream_align.lock().await;
                 let wanted = quote_instruments.contains(&id) || book_instruments.contains(&id);
                 let held = ws.l2_depths_handle().get(id.symbol.as_str()).is_some();
                 match (wanted, held) {
@@ -606,6 +553,38 @@ impl KrakenFuturesDataClient {
                 Ok(())
             },
             "align book",
+        );
+    }
+
+    /// Opens or closes the ticker of `id` to match whether mark prices or funding rates hold it.
+    ///
+    /// Takes turns as [`Self::align_book`] does. Without a session this does nothing, since the next
+    /// connect aligns every held ticker.
+    pub(super) fn align_ticker(&self, ws: &KrakenSpotWebSocketClient, id: InstrumentId) {
+        if !self.is_connected() {
+            return;
+        }
+
+        let ws = ws.clone();
+        let stream_align = Arc::clone(&self.stream_align);
+        let mark_instruments = Arc::clone(&self.mark_instruments);
+        let funding_instruments = Arc::clone(&self.funding_instruments);
+
+        self.spawn_ws(
+            async move {
+                let _turn = stream_align.lock().await;
+                let wanted = mark_instruments.contains(&id) || funding_instruments.contains(&id);
+                let held = ws.subscriptions_contains(&format!("ticker:{}", id.symbol));
+                let symbols = vec![id.symbol.inner()];
+                match (wanted, held) {
+                    (true, false) => ws.subscribe(KrakenWsChannel::Ticker, symbols, None).await?,
+                    (false, true) => ws.unsubscribe(KrakenWsChannel::Ticker, symbols).await?,
+                    _ => {}
+                }
+
+                Ok(())
+            },
+            "align ticker",
         );
     }
 
@@ -860,7 +839,6 @@ mod tests {
     };
     use jiff::Timestamp;
     use nautilus_common::{
-        clients::DataClient,
         live::runner::replace_data_event_sender,
         messages::data::{
             DataResponse, RequestTrades, SubscribeBookDeltas, SubscribeFundingRates,
@@ -2030,6 +2008,84 @@ mod tests {
         client.disconnect().await.unwrap();
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum TickerHolder {
+        Mark,
+        Funding,
+    }
+
+    impl TickerHolder {
+        fn subscribe(self, client: &mut KrakenFuturesDataClient) {
+            match self {
+                Self::Mark => client.subscribe_mark_prices(command!(SubscribeMarkPrices, xbt())),
+                Self::Funding => {
+                    client.subscribe_funding_rates(command!(SubscribeFundingRates, xbt()))
+                }
+            }
+            .unwrap();
+        }
+
+        fn unsubscribe(self, client: &mut KrakenFuturesDataClient) {
+            match self {
+                Self::Mark => {
+                    client.unsubscribe_mark_prices(&command!(UnsubscribeMarkPrices, xbt()))
+                }
+                Self::Funding => {
+                    client.unsubscribe_funding_rates(&command!(UnsubscribeFundingRates, xbt()))
+                }
+            }
+            .unwrap();
+        }
+    }
+
+    /// An unsubscribe can come without its subscribe or run ahead of it. Neither may close the
+    /// ticker the other data type still holds. The v1 feed counts per command, so only the first
+    /// has a fixed outcome there.
+    #[rstest]
+    #[case::mark_leaves_funding(TickerHolder::Funding, TickerHolder::Mark)]
+    #[case::funding_leaves_mark(TickerHolder::Mark, TickerHolder::Funding)]
+    #[tokio::test]
+    async fn test_only_the_last_holder_closes_the_ticker(
+        #[case] held: TickerHolder,
+        #[case] other: TickerHolder,
+        #[values(
+            (KrakenEnvironment::Live, false),
+            (KrakenEnvironment::Live, true),
+            (KrakenEnvironment::Demo, false)
+        )]
+        (environment, joins): (KrakenEnvironment, bool),
+    ) {
+        let action = match environment {
+            KrakenEnvironment::Live => "method",
+            KrakenEnvironment::Demo => "event",
+        };
+
+        let mut venue = Venue::start().await;
+        let (mut client, _receiver) = venue.client(environment);
+        client.connect().await.unwrap();
+        held.subscribe(&mut client);
+        assert_eq!(venue.request().await[action], "subscribe");
+
+        other.unsubscribe(&mut client);
+
+        if joins {
+            other.subscribe(&mut client);
+        }
+
+        venue.assert_silent().await;
+
+        held.unsubscribe(&mut client);
+
+        if joins {
+            venue.assert_silent().await;
+            other.unsubscribe(&mut client);
+        }
+
+        assert_eq!(venue.request().await[action], "unsubscribe");
+        venue.assert_silent().await;
+        client.disconnect().await.unwrap();
+    }
+
     /// Kraken refuses requests past about 25 in a second without naming them, so none may be sent.
     #[rstest]
     #[tokio::test]
@@ -2568,6 +2624,54 @@ mod tests {
 
         venue.assert_silent().await;
         assert_eq!(venue.ticker_requests() > polled, ending == Ending::Stop);
+        client.disconnect().await.unwrap();
+    }
+
+    /// A stopped client resumes the ticker it still holds when it connects again, while a disconnect
+    /// or a reset lets go of it.
+    #[rstest]
+    #[case::stop(Ending::Stop)]
+    #[case::disconnect(Ending::Disconnect)]
+    #[case::reset(Ending::Reset)]
+    #[tokio::test]
+    async fn test_ticker_holders_across_sessions(
+        #[case] ending: Ending,
+        #[values(
+            (TickerHolder::Mark, TickerHolder::Funding),
+            (TickerHolder::Funding, TickerHolder::Mark)
+        )]
+        (first, last): (TickerHolder, TickerHolder),
+        #[values(false, true)] released: bool,
+    ) {
+        let mut venue = Venue::start().await;
+        let (mut client, _receiver) = venue.client(KrakenEnvironment::Live);
+        first.subscribe(&mut client);
+        last.subscribe(&mut client);
+        client.connect().await.unwrap();
+        assert_eq!(venue.request().await["method"], "subscribe");
+        venue.assert_silent().await;
+
+        match ending {
+            Ending::Stop => client.stop().unwrap(),
+            Ending::Disconnect => client.disconnect().await.unwrap(),
+            Ending::Reset => client.reset().unwrap(),
+        }
+
+        first.unsubscribe(&mut client);
+
+        if released {
+            last.unsubscribe(&mut client);
+        }
+
+        client.connect().await.unwrap();
+
+        if ending == Ending::Stop && !released {
+            assert_eq!(venue.request().await["method"], "subscribe");
+            last.unsubscribe(&mut client);
+            assert_eq!(venue.request().await["method"], "unsubscribe");
+        }
+
+        venue.assert_silent().await;
         client.disconnect().await.unwrap();
     }
 

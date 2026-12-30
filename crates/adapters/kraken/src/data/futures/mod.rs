@@ -114,10 +114,12 @@ pub struct KrakenFuturesDataClient {
     quote_instruments: Arc<AtomicSet<InstrumentId>>,
     last_quotes: Arc<DashMap<InstrumentId, QuoteTick>>,
     book_instruments: Arc<AtomicSet<InstrumentId>>,
+    mark_instruments: Arc<AtomicSet<InstrumentId>>,
+    funding_instruments: Arc<AtomicSet<InstrumentId>>,
     index_instruments: Arc<AtomicSet<InstrumentId>>,
     /// Books held for deltas that joined after the snapshot (Unified feed only).
     unseeded_books: Arc<Mutex<AHashSet<InstrumentId>>>,
-    book_align: Arc<tokio::sync::Mutex<()>>,
+    stream_align: Arc<tokio::sync::Mutex<()>>,
     book_sync: Arc<Mutex<BookSyncTracker>>,
     next_book_generation: u64,
     data_sender: EventSender<DataEvent>,
@@ -171,9 +173,11 @@ impl KrakenFuturesDataClient {
             quote_instruments: Arc::new(AtomicSet::new()),
             last_quotes: Arc::new(DashMap::new()),
             book_instruments: Arc::new(AtomicSet::new()),
+            mark_instruments: Arc::new(AtomicSet::new()),
+            funding_instruments: Arc::new(AtomicSet::new()),
             index_instruments: Arc::new(AtomicSet::new()),
             unseeded_books: Arc::new(Mutex::new(AHashSet::new())),
-            book_align: Arc::new(tokio::sync::Mutex::new(())),
+            stream_align: Arc::new(tokio::sync::Mutex::new(())),
             book_sync: Arc::new(Mutex::new(BookSyncTracker::new(snapshot_timeout))),
             next_book_generation: 0,
             data_sender: get_data_event_sender(),
@@ -452,9 +456,22 @@ impl KrakenFuturesDataClient {
         Ok(())
     }
 
+    fn replay_held_tickers(&self) {
+        let FuturesFeed::Unified(ws) = &self.ws else {
+            return;
+        };
+
+        let marks = self.mark_instruments.load();
+        for id in marks.union(&self.funding_instruments.load()) {
+            self.align_ticker(ws, *id);
+        }
+    }
+
     fn clear_subscriptions(&self) {
         self.quote_instruments.store(AHashSet::new());
         self.book_instruments.store(AHashSet::new());
+        self.mark_instruments.store(AHashSet::new());
+        self.funding_instruments.store(AHashSet::new());
         self.index_instruments.store(AHashSet::new());
         self.unseeded_books.lock().clear();
     }
@@ -908,6 +925,8 @@ impl DataClient for KrakenFuturesDataClient {
         }
 
         self.session_established.store(true, Ordering::Release);
+        self.replay_held_tickers();
+
         log::info!(
             "Connected: client_id={}, product_type=Futures",
             self.client_id
@@ -1020,7 +1039,15 @@ impl DataClient for KrakenFuturesDataClient {
 
     fn subscribe_mark_prices(&mut self, cmd: SubscribeMarkPrices) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let ws = self.ws.clone();
+            let ws = match &self.ws {
+                FuturesFeed::V1(ws) => ws.clone(),
+                FuturesFeed::Unified(ws) => {
+                    self.mark_instruments.insert(instrument_id);
+                    self.align_ticker(ws, instrument_id);
+                    return Ok(());
+                }
+            };
+
             self.spawn_ws(
                 async move {
                     ws.subscribe_mark_price(instrument_id)
@@ -1053,7 +1080,15 @@ impl DataClient for KrakenFuturesDataClient {
 
     fn subscribe_funding_rates(&mut self, cmd: SubscribeFundingRates) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let ws = self.ws.clone();
+            let ws = match &self.ws {
+                FuturesFeed::V1(ws) => ws.clone(),
+                FuturesFeed::Unified(ws) => {
+                    self.funding_instruments.insert(instrument_id);
+                    self.align_ticker(ws, instrument_id);
+                    return Ok(());
+                }
+            };
+
             self.spawn_ws(
                 async move {
                     ws.subscribe_funding_rate(instrument_id)
@@ -1134,7 +1169,15 @@ impl DataClient for KrakenFuturesDataClient {
 
     fn unsubscribe_mark_prices(&mut self, cmd: &UnsubscribeMarkPrices) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let ws = self.ws.clone();
+            let ws = match &self.ws {
+                FuturesFeed::V1(ws) => ws.clone(),
+                FuturesFeed::Unified(ws) => {
+                    self.mark_instruments.remove(&instrument_id);
+                    self.align_ticker(ws, instrument_id);
+                    return Ok(());
+                }
+            };
+
             self.spawn_ws(
                 async move {
                     ws.unsubscribe_mark_price(instrument_id)
@@ -1167,7 +1210,15 @@ impl DataClient for KrakenFuturesDataClient {
 
     fn unsubscribe_funding_rates(&mut self, cmd: &UnsubscribeFundingRates) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let ws = self.ws.clone();
+            let ws = match &self.ws {
+                FuturesFeed::V1(ws) => ws.clone(),
+                FuturesFeed::Unified(ws) => {
+                    self.funding_instruments.remove(&instrument_id);
+                    self.align_ticker(ws, instrument_id);
+                    return Ok(());
+                }
+            };
+
             self.spawn_ws(
                 async move {
                     ws.unsubscribe_funding_rate(instrument_id)
