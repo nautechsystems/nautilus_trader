@@ -3300,6 +3300,9 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
 
         let future = async move {
             let timeout_dur = Duration::from_secs(request_timeout_secs);
+            // A read while TWS's link to IB is lost can omit executions, so one that overlaps a
+            // loss or a new socket concludes nothing
+            let started = client_clone.restored_outages();
 
             let details = tokio::time::timeout(
                 timeout_dur,
@@ -3316,6 +3319,13 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
             .await;
 
             match details {
+                Ok(Ok(Some(_))) if !updates::link_held_since(&client_clone, started) => {
+                    log::warn!(
+                        "query_order: TWS's link to IB was lost while reading order {}, so nothing is reported",
+                        target_order.label()
+                    );
+                    return;
+                }
                 Ok(Ok(Some((report, fills)))) => {
                     let report = report.named(client_order_id);
 
@@ -3498,6 +3508,13 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
 
                 if let Ok(mut state) = session.orders.lock() {
                     state.record_executions_seen(&rows);
+                }
+
+                if !updates::link_held_since(&client_clone, started) {
+                    log::warn!(
+                        "query_order: TWS's link to IB was lost while reading executions, so the cancel of {client_order_id} remains unresolved"
+                    );
+                    return;
                 }
                 let fills = match session.order_fills(rows, instrument_id, false, ts_init) {
                     Ok(fills) => fills

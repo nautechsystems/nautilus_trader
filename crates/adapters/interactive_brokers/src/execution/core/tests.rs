@@ -30935,6 +30935,82 @@ async fn test_query_order_infers_no_cancel_when_the_executions_read_times_out() 
     );
 }
 
+// TWS can answer an executions request from an incomplete cache when its link to IB is lost, so a
+// query whose read overlaps the loss draws no conclusion from it: it reports no working order, and
+// infers no cancel
+#[rstest]
+#[case::listed_working_lost(true, &[1100])]
+#[case::listed_working_lost_and_restored(true, &[1100, 1102])]
+#[case::unlisted_with_a_cancel_lost(false, &[1100])]
+#[case::unlisted_with_a_cancel_lost_and_restored(false, &[1100, 1102])]
+#[tokio::test]
+async fn test_query_order_concludes_nothing_from_executions_read_over_a_link_loss(
+    #[case] listed: bool,
+    #[case] codes: &'static [i32],
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let open = if listed {
+        vec![combo_open_order_frame_with_quantities("Submitted", 2, 1)]
+    } else {
+        Vec::new()
+    };
+
+    let server = tokio::spawn(serve_order_lists_venue(
+        listener,
+        open,
+        Vec::new(),
+        move |request_id| {
+            codes
+                .iter()
+                .map(|&code| error_frame(-1, code, "TWS connectivity"))
+                .chain(no_execution_frames(request_id))
+                .collect()
+        },
+        done_rx,
+    ));
+    let (client, mut receiver, spread_id) = create_query_test_client(port).await;
+    track_query_combo_order(&client, spread_id);
+    client
+        .orders
+        .lock()
+        .unwrap()
+        .active_orders
+        .get_mut(&QUERY_COMBO_ORDER_ID)
+        .unwrap()
+        .pending_cancel = !listed;
+
+    client
+        .query_order(create_query_order(spread_id, "O-COMBO"))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !client.pending_tasks.all_finished() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    client.ib_client.as_ref().unwrap().disconnect().await;
+    done_tx.send(()).unwrap();
+    let requests = server.await.unwrap();
+
+    let events: Vec<_> = receiver.drain_events().iter().map(event_label).collect();
+    let state = client.orders.lock().unwrap();
+    let order = state.active_orders.get(&QUERY_COMBO_ORDER_ID);
+    assert_eq!(
+        (
+            events,
+            order.map(|order| order.pending_cancel),
+            requests
+                .iter()
+                .filter(|&&id| id == REQUEST_EXECUTIONS)
+                .count()
+        ),
+        (Vec::<&str>::new(), Some(!listed), 1)
+    );
+}
+
 #[rstest]
 #[tokio::test]
 async fn test_ambiguous_cancel_lookup_does_not_repeat_live_cancellation() {
