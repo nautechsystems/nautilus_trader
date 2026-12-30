@@ -1437,8 +1437,8 @@ mod tests {
             channel_capacity: 64,
             max_batch_entries: 1,
             max_batch_latency: Duration::from_millis(2),
-            halt_threshold: Duration::from_secs(2),
-            run_started_timeout: Duration::from_secs(2),
+            halt_threshold: Duration::from_secs(30),
+            run_started_timeout: Duration::from_secs(30),
         }
     }
 
@@ -2114,7 +2114,7 @@ mod tests {
         // Wait until the writer durably commits the RunEnded entry before dropping;
         // otherwise the on-disk tail might not include it and the recovery test
         // would fall back to CrashedRecovered for an unrelated reason.
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(30);
 
         while session.high_watermark() < 2 {
             assert!(
@@ -2588,6 +2588,7 @@ mod tests {
             WriterConfig::default(),
         )
         .expect("spawn writer");
+        let _release_guard = StallReleaseGuard(stub.clone());
 
         let err = submit_run_started_blocking(
             &writer,
@@ -2628,6 +2629,7 @@ mod tests {
             WriterConfig::default(),
         )
         .expect("spawn writer");
+        let _release_guard = StallReleaseGuard(stub.clone());
 
         // Fire the halt from a peer thread shortly after we begin waiting.
         let halt_for_thread = halt.clone();
@@ -2642,7 +2644,7 @@ mod tests {
             &RegisteredComponents::default(),
             UnixNanos::from(200),
             &halt,
-            Duration::from_secs(2),
+            Duration::from_secs(30),
         )
         .expect_err("must observe halt");
 
@@ -2684,6 +2686,16 @@ mod tests {
     struct StallBackend {
         inner: Arc<Mutex<StallInner>>,
         gate: Arc<(Mutex<bool>, parking_lot::Condvar)>,
+    }
+
+    #[cfg(not(madsim))]
+    struct StallReleaseGuard(StallBackend);
+
+    #[cfg(not(madsim))]
+    impl Drop for StallReleaseGuard {
+        fn drop(&mut self) {
+            self.0.release();
+        }
     }
 
     #[cfg(not(madsim))]

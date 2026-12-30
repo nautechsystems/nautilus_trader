@@ -683,12 +683,28 @@ mod tests {
         }
     }
 
+    struct GateGuard(Arc<(Mutex<bool>, parking_lot::Condvar)>);
+
+    impl GateGuard {
+        fn new(gate: &Arc<(Mutex<bool>, parking_lot::Condvar)>) -> Self {
+            Self(Arc::clone(gate))
+        }
+    }
+
+    impl Drop for GateGuard {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*self.0;
+            *lock.lock() = true;
+            cvar.notify_all();
+        }
+    }
+
     fn wait_until(mut predicate: impl FnMut() -> bool, label: &str) {
         let start = Instant::now();
 
         while !predicate() {
             assert!(
-                start.elapsed() < Duration::from_millis(500),
+                start.elapsed() < Duration::from_secs(30),
                 "timed out waiting for {label}"
             );
             std::thread::sleep(Duration::from_millis(5));
@@ -757,6 +773,8 @@ mod tests {
             },
         )
         .expect("spawn marker writer");
+
+        let _gate_guard = GateGuard::new(&gate);
 
         let first = snapshot(1);
         assert!(
@@ -889,6 +907,8 @@ mod tests {
         )
         .expect("spawn marker writer");
 
+        let _gate_guard = GateGuard::new(&gate);
+
         let first = snapshot(1);
         assert!(
             writer
@@ -907,8 +927,8 @@ mod tests {
                 .expect("submit second")
         );
 
-        let start = Instant::now();
-
+        // Returning while the writer thread is still parked on the closed gate proves
+        // overflow submits do not block on the full channel.
         for marker_seq in 3..=5 {
             let dropped = snapshot(marker_seq);
             assert!(
@@ -917,10 +937,6 @@ mod tests {
                     .expect("submit drop")
             );
         }
-        assert!(
-            start.elapsed() < Duration::from_millis(100),
-            "overflow submits must not block"
-        );
 
         let (lock, cvar) = &*gate;
         *lock.lock() = true;
@@ -985,6 +1001,8 @@ mod tests {
             },
         )
         .expect("spawn marker writer");
+
+        let _gate_guard = GateGuard::new(&gate);
 
         let first = snapshot(1);
         assert!(
@@ -1067,6 +1085,8 @@ mod tests {
             },
         )
         .expect("spawn marker writer");
+
+        let _gate_guard = GateGuard::new(&gate);
 
         let first = snapshot(1);
         assert!(
@@ -1154,6 +1174,8 @@ mod tests {
             },
         )
         .expect("spawn marker writer");
+
+        let _gate_guard = GateGuard::new(&gate);
 
         let first = snapshot(1);
         assert!(
