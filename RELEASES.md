@@ -108,6 +108,7 @@ Released on TBD (UTC).
 - Standardized the location of OKX algo order acknowledgment models
 - Optimized queue position updates in L1 backtests with queue tracking enabled
 - Optimized `OrderBook::get_avg_px_for_quantity` when the `defi` feature is disabled
+- Optimized raw value validation in `Quantity::from_raw_checked`
 - Upgraded Rust (MSRV) to 1.101.0
 - Upgraded `cargo-binstall` tool to v1.31.0
 - Upgraded `cargo-codspeed` tool to v6.2.0
