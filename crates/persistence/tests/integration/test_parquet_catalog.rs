@@ -901,6 +901,11 @@ fn test_rust_consolidate_overlapping_files_spans_min_start_to_max_end() {
         .unwrap();
     let bar_type = create_bar(1).bar_type.to_string();
 
+    let last_ts = catalog
+        .query_last_timestamp(&NautilusDataType::Bar.into(), Some(&bar_type))
+        .unwrap();
+    assert_eq!(last_ts, Some(10));
+
     catalog
         .consolidate_data(
             &NautilusDataType::Bar.into(),
