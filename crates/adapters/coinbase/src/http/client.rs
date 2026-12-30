@@ -83,7 +83,7 @@ use crate::{
         },
         parse::{
             parse_account_state, parse_cfm_account_state, parse_cfm_margin_balances,
-            parse_cfm_position_status_report, parse_fill_report, parse_instrument,
+            parse_cfm_position_status_report, parse_fill_ids, parse_fill_report, parse_instrument,
             parse_order_status_report, parse_order_status_report_with_times,
         },
         query::{
@@ -1533,18 +1533,30 @@ impl CoinbaseHttpClient {
         };
 
         let fills = self.inner.fetch_all_fills(&query).await?;
-        Ok(fills
-            .into_iter()
-            .map(|fill| {
-                let venue_order_id = VenueOrderId::new(fill.order_id);
+        let mut ids = Vec::with_capacity(fills.len());
 
-                let instrument_id = InstrumentId::new(
-                    Symbol::new(fill.product_id),
-                    *crate::common::consts::COINBASE_VENUE,
-                );
-                (venue_order_id, instrument_id, TradeId::new(fill.trade_id))
-            })
-            .collect())
+        for fill in &fills {
+            let (venue_order_id, trade_id) = match parse_fill_ids(fill) {
+                Ok(ids) => ids,
+                Err(e) => {
+                    log::warn!(
+                        "Fill {:?} of order {:?} cannot be recovered: {e}",
+                        fill.trade_id,
+                        fill.order_id,
+                    );
+                    continue;
+                }
+            };
+
+            let instrument_id = InstrumentId::new(
+                Symbol::new(fill.product_id),
+                *crate::common::consts::COINBASE_VENUE,
+            );
+
+            ids.push((venue_order_id, instrument_id, trade_id));
+        }
+
+        Ok(ids)
     }
 
     // Returns the cached instrument for a product ID, fetching it on miss.

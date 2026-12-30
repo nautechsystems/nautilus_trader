@@ -588,6 +588,160 @@ async fn test_order_history_ignores_unrecognized_annotation(
 }
 
 #[rstest]
+#[tokio::test]
+async fn test_order_history_isolates_invalid_order_ids(
+    #[values(AccountType::Cash, AccountType::Margin)] account_type: AccountType,
+) {
+    let (product_id, product_type) = match account_type {
+        AccountType::Margin => (CFM_PRODUCT, "FUTURE"),
+        _ => (CASH_PRODUCT, "SPOT"),
+    };
+
+    let mut external = order(product_id, product_type, "OPEN", "external");
+    external["client_order_id"] = json!("client-é");
+    let page = json!({"orders": [
+        order(product_id, product_type, "FILLED", ""),
+        external,
+        order(product_id, product_type, "OPEN", ORDER_ID),
+    ]});
+    let mut venue = ReportsVenue::new(account_type, [("/orders/historical/batch", page)]).await;
+    venue.load_spot();
+    venue.load_future();
+    let cmd = GenerateOrderStatusReportsBuilder::default()
+        .open_only(false)
+        .ts_init(UnixNanos::default())
+        .build()
+        .unwrap();
+
+    let requested = venue
+        .client
+        .http_client
+        .request_order_status_reports(venue.client.account_id(), None, false, None, None, None)
+        .await
+        .unwrap();
+    let generated = venue
+        .client
+        .generate_order_status_reports(&cmd)
+        .await
+        .unwrap();
+
+    for reports in [requested, generated] {
+        let ids: Vec<_> = reports
+            .iter()
+            .map(|report| (report.venue_order_id, report.client_order_id))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                (VenueOrderId::from("external"), None),
+                (
+                    VenueOrderId::from(ORDER_ID),
+                    Some(ClientOrderId::from(CLIENT_ORDER_ID))
+                ),
+            ]
+        );
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_targeted_order_report_omits_invalid_client_order_id() {
+    let mut row = order(CASH_PRODUCT, "SPOT", "OPEN", ORDER_ID);
+    let mut reports = Vec::new();
+
+    for client_order_id in [CLIENT_ORDER_ID, " "] {
+        row["client_order_id"] = json!(client_order_id);
+        let response = json!({"order": row});
+
+        let mut venue = ReportsVenue::new(
+            AccountType::Cash,
+            [("/orders/historical/venue-order-1", response)],
+        )
+        .await;
+
+        venue.load_spot();
+        let cmd = GenerateOrderStatusReportBuilder::default()
+            .venue_order_id(Some(VenueOrderId::from(ORDER_ID)))
+            .ts_init(UnixNanos::default())
+            .build()
+            .unwrap();
+        let report = venue
+            .client
+            .generate_order_status_report(&cmd)
+            .await
+            .unwrap()
+            .unwrap();
+        reports.push(report);
+    }
+
+    let [mut expected, report] = <[OrderStatusReport; 2]>::try_from(reports).unwrap();
+    expected.client_order_id = None;
+    expected.report_id = report.report_id;
+    expected.ts_init = report.ts_init;
+    assert_eq!(report, expected);
+}
+
+#[rstest]
+#[case::order_id("order_id", "")]
+#[case::trade_id("trade_id", "1111111111111111111111111111111111111")]
+#[tokio::test]
+async fn test_fill_history_skips_invalid_id(
+    #[case] field: &str,
+    #[case] value: &str,
+    #[values(AccountType::Cash, AccountType::Margin)] account_type: AccountType,
+) {
+    let (product_id, product_type) = match account_type {
+        AccountType::Margin => (CFM_PRODUCT, "FUTURE"),
+        _ => (CASH_PRODUCT, "SPOT"),
+    };
+
+    let now = get_atomic_clock_realtime().get_time_ns();
+    let mut page: Value = serde_json::from_str(&load_test_fixture("http_fills.json")).unwrap();
+    for fill in page["fills"].as_array_mut().unwrap() {
+        fill["order_id"] = json!(ORDER_ID);
+        fill["product_id"] = json!(product_id);
+        fill["side"] = json!("BUY");
+        fill["size"] = json!("3");
+        fill["price"] = json!("45125");
+        fill["trade_time"] = json!(now.to_datetime_utc().to_string());
+    }
+
+    page["fills"][0][field] = json!(value);
+    let row = order(product_id, product_type, "OPEN", ORDER_ID);
+    let responses = [
+        ("/orders/historical/batch", json!({"orders": []})),
+        ("/orders/historical/fills", page),
+        ("/cfm/positions", json!({"positions": []})),
+    ]
+    .into_iter()
+    .chain(active_order_pages(json!({"orders": [row]})));
+    let mut venue = ReportsVenue::new(account_type, responses).await;
+    venue.load_spot();
+    venue.load_future();
+
+    let reports = venue
+        .client
+        .http_client
+        .request_fill_reports(venue.client.account_id(), None, None, None, None, None)
+        .await
+        .unwrap();
+    let status = venue
+        .client
+        .generate_mass_status(Some(60))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let trade_id = TradeId::from("1111-11111-111112");
+    let requested: Vec<_> = reports.iter().map(|fill| fill.trade_id).collect();
+    let fills = status.fill_reports();
+    let generated: Vec<_> = fills.values().flatten().map(|fill| fill.trade_id).collect();
+    assert_eq!(requested, [trade_id]);
+    assert_eq!(generated, [trade_id]);
+    assert!(!status.reports_complete());
+}
+
+#[rstest]
 #[case::documented("UNKNOWN_LIQUIDITY_INDICATOR")]
 #[case::existing("UNKNOWN")]
 #[case::unrecognized("NEW_VALUE")]
@@ -941,6 +1095,10 @@ async fn test_bulk_order_reports_prefer_confirmed_terminal_status(
         Some(json!({"orders": [order]}))
     },
     "Failed to parse Coinbase order venue-order-1 for BTC-USD"
+)]
+#[case::invalid_order_id(
+    Some(json!({"orders": [order(CASH_PRODUCT, "SPOT", "EDIT_QUEUED", "")]})),
+    "Failed to parse Coinbase order  for BTC-USD"
 )]
 #[tokio::test]
 async fn test_bulk_order_reports_fail_when_active_coverage_is_unavailable(

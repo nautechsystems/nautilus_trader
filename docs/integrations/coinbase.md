@@ -635,6 +635,22 @@ When Coinbase returns a value that the adapter does not recognize, the result de
   query for bulk reports, [bounded mass status](#bounded-mass-status), and
   [live recovery](#user-websocket-channel).
 
+#### Invalid IDs
+
+An ID is invalid if it is empty, contains only whitespace, or contains a non-ASCII character. A trade ID
+is also invalid if it is longer than 36 characters or contains a NUL byte.
+
+- **Client order ID.** The adapter reports the order without the invalid ID and, unless the ID is empty,
+  logs a warning with the venue order ID. If the execution engine creates an external order from the
+  report, it uses the venue order ID as the client order ID.
+- **Venue order ID or trade ID.** The adapter logs a warning and skips the order, fill, or streamed trade.
+  A skipped order or fill in the report window makes [mass status](#bounded-mass-status) incomplete. The
+  request fails instead for:
+  - Execution client order reports that include a nonterminal order with an invalid ID.
+  - An order requested by ID.
+  - Execution client fill reports for one instrument or order.
+  - Historical trades. The failure includes any valid trades.
+
 ### Spot trading limitations
 
 - MARKET FOK is not accepted on spot. Coinbase documents `market_market_fok` as perpetuals-only and rejects it
@@ -893,10 +909,12 @@ instruments in the execution cache.
   the close, so an earlier amendment is published first. Later scans skip the order once recovery publishes
   the close. If a late user update repeats the close, the engine applies only the first event.
 - **Fills.** The client reads fills since the cutoff. If an observed fill's order is absent from
-  the selected reports, the client requests that order by venue ID.
+  the selected reports, the client requests that order by venue ID. It logs a warning and skips a fill with
+  an [invalid ID](#invalid-ids).
 
-A closed order can hold recovery pending until its fills appear in the trade history. Each scan
-queues matching orders for recovery, including orders that fill or close while disconnected.
+A closed order can hold recovery pending until its fills appear in the trade history. If a skipped
+fill counts toward the filled quantity of a queued order, recovery stays pending for every queued order.
+Each scan queues matching orders for recovery, including orders that fill or close while disconnected.
 
 Pending targets and published recovery state survive disconnects of the same client instance.
 See [Rate limiting](#rate-limiting) for the cost of these reads.

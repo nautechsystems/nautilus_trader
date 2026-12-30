@@ -5808,6 +5808,142 @@ mod tests {
         );
     }
 
+    struct RecoveryLogCapture {
+        messages: Mutex<Vec<String>>,
+    }
+
+    static RECOVERY_LOG_CAPTURE: RecoveryLogCapture = RecoveryLogCapture {
+        messages: Mutex::new(Vec::new()),
+    };
+
+    impl log::Log for RecoveryLogCapture {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.level() == log::Level::Warn
+                && metadata.target() == "nautilus_coinbase::http::client"
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) {
+                self.messages.lock().push(record.args().to_string());
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    #[rstest]
+    #[case::order_id(
+        "order_id",
+        "BTC-USD",
+        "Fill \"trade-invalid\" of order \"é\\n\" cannot be recovered: failed to parse order_id"
+    )]
+    #[case::unloaded_product(
+        "trade_id",
+        "ETH-USD",
+        "Fill \"é\\n\" of order \"venue-invalid\" cannot be recovered: failed to parse trade_id"
+    )]
+    #[tokio::test]
+    async fn test_recovery_continues_past_fill_with_invalid_id(
+        #[case] field: &str,
+        #[case] product_id: &str,
+        #[case] warning: &str,
+    ) {
+        static LOG_INSTALL: std::sync::Once = std::sync::Once::new();
+        LOG_INSTALL.call_once(|| {
+            log::set_logger(&RECOVERY_LOG_CAPTURE).expect("test logger already installed");
+            log::set_max_level(log::LevelFilter::Warn);
+        });
+
+        let mut spec = RecoverySpec::new().await;
+
+        {
+            let mut state = spec.state.lock();
+            let fills = state.fills["fills"].as_array_mut().unwrap();
+            let mut invalid = fills[0].clone();
+            invalid["order_id"] = "venue-invalid".into();
+            invalid["trade_id"] = "trade-invalid".into();
+            invalid["product_id"] = product_id.into();
+            invalid[field] = "é\n".into();
+            fills.insert(0, invalid);
+        }
+
+        spec.recovery.retry().await;
+        let (report, fills) = spec.bundle();
+
+        let trade_ids: Vec<_> = fills.iter().map(|fill| fill.trade_id.as_str()).collect();
+        let warnings = RECOVERY_LOG_CAPTURE.messages.lock().clone();
+        assert_eq!(report.venue_order_id, VenueOrderId::from("venue-1"));
+        assert_eq!(report.order_status, OrderStatus::Filled);
+        assert_eq!(trade_ids, ["trade-alpha", "trade-beta"]);
+        assert!(spec.recovery.observed.lock().is_empty());
+        assert!(spec.recovery.pending.lock().is_empty());
+        assert!(
+            warnings.iter().any(|message| message == warning),
+            "{warnings:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_recovery_holds_orders_while_reported_fill_has_invalid_trade_id() {
+        let mut spec = RecoverySpec::new().await;
+        spec.add_canceled_order();
+        let complete = spec.state.lock().fills.clone();
+        spec.state.lock().fills["fills"][2]["trade_id"] = "".into();
+
+        spec.recovery.retry().await;
+        let held = spec.reports();
+        let mut pending: Vec<_> = spec.recovery.pending.lock().keys().copied().collect();
+        spec.state.lock().fills = complete;
+        spec.recovery.retry().await;
+        let recovered = spec.reports();
+
+        pending.sort();
+
+        let trade_ids: Vec<_> = recovered
+            .iter()
+            .filter_map(|report| match report {
+                ExecutionReport::Fill(fill) => Some(fill.trade_id.as_str()),
+                _ => None,
+            })
+            .collect();
+
+        assert!(held.is_empty(), "{held:?}");
+        assert_eq!(
+            pending,
+            [VenueOrderId::from("venue-1"), VenueOrderId::from("venue-2")]
+        );
+        assert_eq!(trade_ids, ["trade-alpha", "trade-gamma", "trade-beta"]);
+        assert!(spec.recovery.pending.lock().is_empty());
+    }
+
+    #[rstest]
+    #[case::whitespace(" ")]
+    #[case::non_ascii("client-é")]
+    #[tokio::test]
+    async fn test_user_fill_with_invalid_client_order_id_recovers_as_external(
+        #[case] client_order_id: &str,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        spec.state.lock().order["order"]["client_order_id"] = client_order_id.into();
+        let mut update = make_user_order_update("1.0", "0", "112.00", "0.10", CbStatus::Filled);
+        update.client_order_id = client_order_id.to_string();
+
+        spec.recovery.handle_update(make_carrier(update)).await;
+        let (report, fills) = spec.bundle();
+
+        let fill_ids: Vec<_> = fills
+            .iter()
+            .map(|fill| (fill.trade_id.as_str(), fill.client_order_id))
+            .collect();
+        assert_eq!(report.venue_order_id, VenueOrderId::from("venue-1"));
+        assert_eq!(report.client_order_id, None);
+        assert_eq!(report.order_status, OrderStatus::Filled);
+        assert_eq!(report.quantity, Quantity::from("1.00000000"));
+        assert_eq!(report.filled_qty, Quantity::from("1.00000000"));
+        assert_eq!(fill_ids, [("trade-alpha", None), ("trade-beta", None)]);
+        assert!(spec.recovery.pending.lock().is_empty());
+    }
+
     #[rstest]
     #[case::zero_total("0", false)]
     #[case::partial_total("0.4", true)]
