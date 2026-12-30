@@ -800,15 +800,16 @@ mod tests {
         messages::{ExecutionEvent, ExecutionReport},
         testing::wait_until_async,
     };
-    use nautilus_core::{AtomicSet, UUID4, time::get_atomic_clock_realtime};
+    use nautilus_core::{AtomicSet, time::get_atomic_clock_realtime};
     use nautilus_execution::engine::ExecutionEngine;
     use nautilus_live::ExecutionEventEmitter;
     use nautilus_model::{
         accounts::MarginAccount,
         enums::{AccountType, OrderSide},
         events::{
-            OrderCancelRejected, OrderEventAny, OrderPendingCancel,
+            OrderEventAny,
             account::stubs::margin_account_state,
+            order::spec::{OrderCancelRejectedSpec, OrderPendingCancelSpec},
         },
         identifiers::{
             AccountId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, TraderId,
@@ -1742,38 +1743,30 @@ mod tests {
         let trader_id = TraderId::from("TESTER-001");
         let strategy_id = StrategyId::from("RECOVERY-001");
         let instrument_id = crypto_perpetual_ethusdt().id;
-        let account_id = Some(AccountId::from("BINANCE-001"));
-        let venue_order_id = Some(VenueOrderId::from("7"));
+        let account_id = AccountId::from("BINANCE-001");
+        let venue_order_id = VenueOrderId::from("7");
         let mut events = vec![ExecutionEvent::Order(OrderEventAny::PendingCancel(
-            OrderPendingCancel::new(
-                trader_id,
-                strategy_id,
-                instrument_id,
-                client_order_id,
-                account_id,
-                UUID4::new(),
-                UnixNanos::default(),
-                UnixNanos::default(),
-                false,
-                venue_order_id,
-            ),
+            OrderPendingCancelSpec::builder()
+                .trader_id(trader_id)
+                .strategy_id(strategy_id)
+                .instrument_id(instrument_id)
+                .client_order_id(client_order_id)
+                .account_id(account_id)
+                .venue_order_id(venue_order_id)
+                .build(),
         ))];
 
         if rejected {
             events.push(ExecutionEvent::Order(OrderEventAny::CancelRejected(
-                OrderCancelRejected::new(
-                    trader_id,
-                    strategy_id,
-                    instrument_id,
-                    client_order_id,
-                    "REJECTED".into(),
-                    UUID4::new(),
-                    UnixNanos::default(),
-                    UnixNanos::default(),
-                    false,
-                    venue_order_id,
-                    account_id,
-                ),
+                OrderCancelRejectedSpec::builder()
+                    .trader_id(trader_id)
+                    .strategy_id(strategy_id)
+                    .instrument_id(instrument_id)
+                    .client_order_id(client_order_id)
+                    .reason("REJECTED".into())
+                    .venue_order_id(venue_order_id)
+                    .account_id(account_id)
+                    .build(),
             )));
         }
         events
