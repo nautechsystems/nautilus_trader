@@ -104,6 +104,7 @@ Released on TBD (UTC).
 - Replaced `ArrayDeque` with `VecDeque` in indicators and removed the `arraydeque` dependency
 - Optimized memory use when encoding small batches of records from JSON to Arrow
 - Refined order, position, order book, account, and DeFi pool internals in the domain model
+- Refined `DataTester` subscriptions, `ExecTester` order handling, and download checksum checks
 - Improved test coverage for Hyperliquid compact `l2` depth-only stream recovery
 - Improved Kalshi resting order recovery query reuse and test coverage (#6046), thanks @wangschien
 - Added deterministic simulation tests for Lighter market data and order execution

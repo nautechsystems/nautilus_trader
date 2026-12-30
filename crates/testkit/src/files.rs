@@ -20,7 +20,6 @@ use std::{
     fs::{File, remove_file},
     io::{BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
-    sync::OnceLock,
     thread::sleep,
     time::Duration,
 };
@@ -36,11 +35,7 @@ use parking_lot::Mutex;
 use rand::{RngExt, rng};
 use serde_json::Value;
 
-static LARGE_CHECKSUMS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-
-fn lock_large_checksums() -> parking_lot::MutexGuard<'static, ()> {
-    LARGE_CHECKSUMS_LOCK.get_or_init(|| Mutex::new(())).lock()
-}
+static LARGE_CHECKSUMS_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug)]
 enum DownloadError {
@@ -189,61 +184,58 @@ pub fn ensure_file_exists_or_download_http_with_config(
     if filepath.exists() {
         println!("File already exists (local/cached): {}", filepath.display());
 
-        if let Some(checksums_file) = checksums {
-            let _guard = lock_large_checksums();
+        let Some(checksums_file) = checksums else {
+            return Ok(());
+        };
 
-            if verify_sha256_checksum(filepath, checksums_file)? {
-                println!("Checksum verified");
-                return Ok(());
-            }
+        let _guard = LARGE_CHECKSUMS_LOCK.lock();
 
-            let new_checksum = calculate_sha256(filepath)?;
-            println!("Updating checksum for local file: {new_checksum}");
-            update_sha256_checksums(filepath, checksums_file, &new_checksum)?;
+        if verify_sha256_checksum(filepath, checksums_file)? {
+            println!("Checksum verified");
             return Ok(());
         }
-        return Ok(());
+
+        let new_checksum = calculate_sha256(filepath)?;
+        println!("Updating checksum for local file: {new_checksum}");
+        return update_sha256_checksums(filepath, checksums_file, &new_checksum);
     }
 
     // Add a small random delay to avoid bursting the remote server when
     // many downloads start concurrently. Can be disabled by passing Some(0).
-    if let Some(jitter_ms) = initial_jitter_ms {
-        if jitter_ms > 0 {
-            sleep(Duration::from_millis(jitter_ms));
-        }
-    } else {
-        let jitter_delay = {
-            let mut r = rng();
-            Duration::from_millis(r.random_range(100..=600))
-        };
-        sleep(jitter_delay);
+    let jitter_ms = initial_jitter_ms.unwrap_or_else(|| rng().random_range(100..=600));
+    if jitter_ms > 0 {
+        sleep(Duration::from_millis(jitter_ms));
     }
 
     download_file(filepath, url, timeout_secs, retry_config.clone())?;
 
+    let Some(checksums_file) = checksums else {
+        return Ok(());
+    };
+
     // Verify checksum after download, retry once on mismatch (corrupt download)
-    if let Some(checksums_file) = checksums {
-        let guard = lock_large_checksums();
+    let guard = LARGE_CHECKSUMS_LOCK.lock();
 
-        if !verify_sha256_checksum(filepath, checksums_file)? {
-            let actual = calculate_sha256(filepath)?;
-            println!("Checksum mismatch after download (calculated {actual}), retrying...");
-            remove_file(filepath)?;
-            drop(guard);
+    if verify_sha256_checksum(filepath, checksums_file)? {
+        return Ok(());
+    }
 
-            download_file(filepath, url, timeout_secs, retry_config)?;
+    let actual = calculate_sha256(filepath)?;
+    println!("Checksum mismatch after download (calculated {actual}), retrying...");
+    remove_file(filepath)?;
+    drop(guard);
 
-            let _guard = lock_large_checksums();
+    download_file(filepath, url, timeout_secs, retry_config)?;
 
-            if !verify_sha256_checksum(filepath, checksums_file)? {
-                let actual = calculate_sha256(filepath)?;
-                remove_file(filepath)?;
-                anyhow::bail!(
-                    "Checksum mismatch after retry for {} (calculated {actual})",
-                    filepath.file_name().unwrap_or_default().display(),
-                );
-            }
-        }
+    let _guard = LARGE_CHECKSUMS_LOCK.lock();
+
+    if !verify_sha256_checksum(filepath, checksums_file)? {
+        let actual = calculate_sha256(filepath)?;
+        remove_file(filepath)?;
+        anyhow::bail!(
+            "Checksum mismatch after retry for {} (calculated {actual})",
+            filepath.file_name().unwrap_or_default().display(),
+        );
     }
 
     Ok(())
@@ -704,6 +696,29 @@ mod tests {
         assert!(result.is_ok());
         let content = fs::read_to_string(&file_path).unwrap();
         assert_eq!(content, "Existing file content");
+    }
+
+    #[rstest]
+    fn test_existing_file_updates_stale_checksum() {
+        let temp_dir = TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("testfile.txt");
+        let checksums_path = temp_dir.path().join("checksums.json");
+        fs::write(&file_path, "Regenerated content").unwrap();
+        fs::write(&checksums_path, r#"{"testfile.txt": "sha256:stale"}"#).unwrap();
+
+        ensure_file_exists_or_download_http(
+            &file_path,
+            "http://example.com/testfile.txt",
+            Some(&checksums_path),
+            Some(5),
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&file_path).unwrap(),
+            "Regenerated content"
+        );
+        assert!(verify_sha256_checksum(&file_path, &checksums_path).unwrap());
     }
 
     #[tokio::test]
