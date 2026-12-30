@@ -1320,6 +1320,10 @@ pub fn dispatch_ws_message(
                             &reason,
                             ts_init,
                             false,
+                            command_ids
+                                .iter()
+                                .find(|(id, _)| *id == client_order_id)
+                                .map(|(_, cause)| *cause),
                         );
                     }
                     OKXWsOperation::CancelOrder
@@ -1465,7 +1469,14 @@ fn dispatch_send_failure(
                     state.pending_orders.remove(key);
                 }
 
-                emit_send_failed_submit(&failure, state, emitter, clock, client_order_id);
+                emit_send_failed_submit(
+                    &failure,
+                    state,
+                    emitter,
+                    clock,
+                    client_order_id,
+                    causation_id,
+                );
             }
             Some(
                 OKXWsOperation::CancelOrder
@@ -1752,6 +1763,7 @@ fn dispatch_tracked_algo_order_message(
                     Some(parent_venue_order_id),
                     Some(account_id),
                     None,
+                    None,
                 );
 
                 state.insert_terminal(client_order_id);
@@ -1785,6 +1797,7 @@ fn dispatch_tracked_algo_order_message(
                     ts_init,
                     false,
                     false,
+                    None,
                 );
 
                 state.insert_terminal(client_order_id);
@@ -1970,6 +1983,7 @@ fn dispatch_spawned_chase_order(
             false,
             binding.chase,
             Some(account_id),
+            None,
             None,
         );
 
@@ -2228,6 +2242,7 @@ fn emit_algo_child_transition(
                 false,
                 Some(child_venue_order_id),
                 Some(account_id),
+                None,
             );
 
             emitter.send_order_event(OrderEventAny::Triggered(triggered));
@@ -2299,6 +2314,7 @@ fn emit_order_update(
         context.trigger_price,
         None,
         context.is_quote_quantity,
+        None,
     );
 
     emitter.send_order_event(OrderEventAny::Updated(updated));
@@ -2413,6 +2429,7 @@ fn dispatch_order_messages(
                     ts_init,
                     false,
                     true, // due_post_only
+                    None,
                 );
 
                 state.remove_order_tracking(client_order_id);
@@ -2871,6 +2888,7 @@ fn dispatch_spread_order_messages(
                     ts_init,
                     false,
                     true,
+                    None,
                 );
 
                 state.remove_order_tracking(client_order_id);
@@ -3181,6 +3199,7 @@ fn ensure_accepted_emitted(
         ts_event,
         ts_init,
         false,
+        None,
     );
 
     emitter.send_order_event(OrderEventAny::Accepted(accepted));
@@ -3228,6 +3247,7 @@ fn emit_venue_order_id_update_if_changed(
         None,
         None,
         false,
+        None,
     );
 
     emitter.send_order_event(OrderEventAny::Updated(updated));
@@ -3262,6 +3282,7 @@ fn fill_report_to_order_filled(
         false,
         report.venue_position_id,
         Some(report.commission),
+        None,
         None,
     )
 }
@@ -3657,6 +3678,7 @@ fn emit_send_failed_submit(
     emitter: &ExecutionEventEmitter,
     clock: &AtomicTime,
     client_order_id: ClientOrderId,
+    causation_id: Option<UUID4>,
 ) {
     let (CommandFailure::NotSent(reason) | CommandFailure::VenueRejected(reason)) = failure else {
         return;
@@ -3674,6 +3696,7 @@ fn emit_send_failed_submit(
         reason,
         clock.get_time_ns(),
         false,
+        causation_id,
     );
 }
 

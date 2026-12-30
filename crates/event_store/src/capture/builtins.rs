@@ -379,6 +379,8 @@ fn register_default_headers(registry: &mut EncoderRegistry) {
     registry.register_headers::<BatchCancelOrders, _>(extract_batch_cancel_orders_headers);
     registry.register_headers::<QueryOrder, _>(extract_query_order_headers);
     registry.register_headers::<QueryAccount, _>(extract_query_account_headers);
+    registry.register_headers::<OrderFilled, _>(extract_order_filled_headers);
+    registry.register_headers::<OrderEventAny, _>(extract_order_event_any_headers);
     registry.register_headers::<TradingCommand, _>(extract_trading_command_headers);
     registry.register_headers::<DataCommand, _>(extract_data_command_headers);
     registry.register_headers::<DataResponse, _>(extract_data_response_headers);
@@ -466,6 +468,14 @@ fn headers_from_fields(correlation_id: Option<UUID4>, causation_id: Option<UUID4
 
 fn extract_submit_order_headers(cmd: &SubmitOrder) -> Headers {
     headers_from_fields(cmd.correlation_id, cmd.causation_id)
+}
+
+fn extract_order_filled_headers(event: &OrderFilled) -> Headers {
+    headers_from_fields(None, event.causation_id)
+}
+
+fn extract_order_event_any_headers(event: &OrderEventAny) -> Headers {
+    headers_from_fields(None, event.causation_id())
 }
 
 fn extract_submit_order_list_headers(cmd: &SubmitOrderList) -> Headers {
@@ -1674,6 +1684,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::from(3),
             None, // correlation_id
+            None, // causation_id
         )
     }
 
@@ -1927,6 +1938,7 @@ mod tests {
             UnixNanos::from(4),
             None,
             None, // correlation_id
+            None, // causation_id
         )
     }
 
@@ -1939,6 +1951,7 @@ mod tests {
             UnixNanos::from(5),
             None,
             None, // correlation_id
+            None, // causation_id
         )
     }
 
@@ -1967,6 +1980,7 @@ mod tests {
             UnixNanos::from(6),
             None,
             None, // correlation_id
+            None, // causation_id
         )
     }
 
@@ -1981,6 +1995,7 @@ mod tests {
             UnixNanos::from(7),
             None,
             None, // correlation_id
+            None, // causation_id
         )
     }
 
@@ -1995,6 +2010,7 @@ mod tests {
             UnixNanos::from(7),
             None,
             None, // correlation_id
+            None, // causation_id
         )
     }
 
@@ -2010,6 +2026,7 @@ mod tests {
             UnixNanos::from(8),
             None,
             None, // correlation_id
+            None, // causation_id
         )
     }
 
@@ -2024,6 +2041,7 @@ mod tests {
             UnixNanos::from(9),
             None,
             None, // correlation_id
+            None, // causation_id
         )
     }
 
@@ -2054,6 +2072,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::from(11),
             None, // correlation_id
+            None, // causation_id
         )
     }
 
@@ -4092,6 +4111,27 @@ mod tests {
         cmd.correlation_id = Some(corr);
         cmd.causation_id = Some(caus);
         (TradingCommand::QueryAccount(cmd), corr, caus)
+    }
+
+    #[rstest]
+    fn order_event_any_and_bare_fill_headers_surface_causation_id() {
+        let registry = default_registry();
+        let cause = UUID4::new();
+
+        let mut fill = make_order_filled();
+        fill.causation_id = Some(cause);
+        let bare_headers = registry
+            .headers_for_any(&fill as &dyn std::any::Any)
+            .expect("registered");
+        assert_eq!(bare_headers.correlation_id, None);
+        assert_eq!(bare_headers.causation_id, Some(cause));
+
+        let wrapped = OrderEventAny::Filled(fill);
+        let wrapped_headers = registry
+            .headers_for_any(&wrapped as &dyn std::any::Any)
+            .expect("registered");
+        assert_eq!(wrapped_headers.correlation_id, None);
+        assert_eq!(wrapped_headers.causation_id, Some(cause));
     }
 
     #[rstest]

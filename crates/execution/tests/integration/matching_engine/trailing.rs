@@ -1792,3 +1792,167 @@ fn depth_snapshot(
         UnixNanos::from(ts_init),
     )
 }
+
+#[rstest]
+fn test_trailing_limit_without_trigger_stays_inactive_when_market_arrives() {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let (engine, cache) = get_queue_engine(instrument.clone(), BookType::L1_MBP);
+
+    let mut engine = CachingEngine {
+        engine,
+        cache: cache.clone(),
+    };
+
+    let id = ClientOrderId::from("INACTIVE-TRAILING");
+    let mut order = OrderTestBuilder::new(OrderType::TrailingStopLimit)
+        .instrument_id(instrument.id())
+        .client_order_id(id)
+        .side(OrderSide::Sell)
+        .price(Price::from("99.00"))
+        .activation_price(Price::from("110.00"))
+        .trailing_offset(dec!(1))
+        .limit_offset(dec!(1))
+        .trailing_offset_type(TrailingOffsetType::Price)
+        .quantity(Quantity::from("2.000"))
+        .submit(true)
+        .build();
+    engine.process_order(&mut order, AccountId::from("SIM-001"));
+    engine.process_quote_tick(&QuoteTick::new(
+        instrument.id(),
+        Price::from("100.00"),
+        Price::from("101.00"),
+        Quantity::from("10.000"),
+        Quantity::from("10.000"),
+        1.into(),
+        1.into(),
+    ));
+    let cache = cache.borrow();
+    let cached = cache.order(&id).unwrap();
+    assert_eq!(cached.status(), OrderStatus::Accepted);
+    assert_eq!(cached.trigger_price(), None);
+    assert_eq!(cached.is_triggered(), Some(false));
+    assert_eq!(cached.filled_qty(), Quantity::from("0.000"));
+    assert_eq!(cached.leaves_qty(), Quantity::from("2.000"));
+    let resting = engine.get_core().get_order(id).unwrap();
+    assert!(!resting.is_activated);
+    assert_eq!(resting.limit_price, None);
+    assert_eq!(resting.trigger_price, None);
+}
+
+#[rstest]
+#[case::market(OrderType::TrailingStopMarket)]
+#[case::limit(OrderType::TrailingStopLimit)]
+fn test_trailing_last_or_bid_ask_activation_uses_last_before_quote(#[case] order_type: OrderType) {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let (engine, cache) = get_queue_engine(instrument.clone(), BookType::L2_MBP);
+
+    let mut engine = CachingEngine {
+        engine,
+        cache: cache.clone(),
+    };
+
+    engine.process_trade_tick(&TradeTick::new(
+        instrument.id(),
+        Price::from("100.00"),
+        Quantity::from("10.000"),
+        AggressorSide::NoAggressor,
+        TradeId::from("LAST-ONLY"),
+        1.into(),
+        1.into(),
+    ));
+    let id = ClientOrderId::from("LAST-OR-QUOTE-TRAILING");
+    let mut order = OrderTestBuilder::new(order_type)
+        .instrument_id(instrument.id())
+        .client_order_id(id)
+        .side(OrderSide::Buy)
+        .trigger_type(TriggerType::LastOrBidAsk)
+        .trailing_offset(dec!(2))
+        .limit_offset(dec!(1))
+        .trailing_offset_type(TrailingOffsetType::Price)
+        .quantity(Quantity::from("2.000"))
+        .submit(true)
+        .build();
+    engine.process_order(&mut order, AccountId::from("SIM-001"));
+    assert_eq!(
+        cache.borrow().order(&id).unwrap().activation_price(),
+        Some(Price::from("100.00"))
+    );
+    engine.process_trade_tick(&TradeTick::new(
+        instrument.id(),
+        Price::from("100.00"),
+        Quantity::from("10.000"),
+        AggressorSide::NoAggressor,
+        TradeId::from("MATERIALIZE"),
+        2.into(),
+        2.into(),
+    ));
+    let cache_ref = cache.borrow();
+    let cached = cache_ref.order(&id).unwrap();
+    assert_eq!(cached.status(), OrderStatus::Accepted);
+    assert_eq!(cached.activation_price(), Some(Price::from("100.00")));
+    assert_eq!(cached.trigger_price(), Some(Price::from("102.00")));
+    assert!(engine.get_core().get_order(id).unwrap().is_activated);
+    assert_eq!(
+        cached.price(),
+        if order_type == OrderType::TrailingStopLimit {
+            Some(Price::from("101.00"))
+        } else {
+            None
+        }
+    );
+    drop(cached);
+    drop(cache_ref);
+    engine
+        .process_order_book_delta(&OrderBookDelta::new(
+            instrument.id(),
+            BookAction::Add,
+            BookOrder::new(
+                OrderSide::Sell,
+                Price::from("100.00"),
+                Quantity::from("10.000"),
+                1,
+            ),
+            RecordFlag::F_LAST as u8,
+            1,
+            3.into(),
+            3.into(),
+        ))
+        .unwrap();
+    engine.process_trade_tick(&TradeTick::new(
+        instrument.id(),
+        Price::from("103.00"),
+        Quantity::from("10.000"),
+        AggressorSide::Buy,
+        TradeId::from("TRAILING-TRIGGER"),
+        4.into(),
+        4.into(),
+    ));
+    engine
+        .process_order_book_delta(&OrderBookDelta::new(
+            instrument.id(),
+            BookAction::Update,
+            BookOrder::new(
+                OrderSide::Sell,
+                Price::from("100.00"),
+                Quantity::from("10.000"),
+                1,
+            ),
+            RecordFlag::F_LAST as u8,
+            2,
+            5.into(),
+            5.into(),
+        ))
+        .unwrap();
+    let cache = cache.borrow();
+    let cached = cache.order(&id).unwrap();
+    assert_eq!(cached.status(), OrderStatus::Filled);
+    assert_eq!(cached.filled_qty(), Quantity::from("2.000"));
+    assert_eq!(
+        cached.avg_px(),
+        Some(if order_type == OrderType::TrailingStopLimit {
+            dec!(101)
+        } else {
+            dec!(100)
+        })
+    );
+}

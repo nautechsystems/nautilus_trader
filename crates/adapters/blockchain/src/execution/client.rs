@@ -1164,7 +1164,13 @@ impl BlockchainExecutionClient {
             pool.dex.factory
         );
 
+        let command_id = order.events_ref().iter().find_map(|event| match event {
+            OrderEventAny::Submitted(submitted) => submitted.causation_id,
+            _ => None,
+        });
+
         Ok(SwapPlan {
+            command_id,
             order,
             quote_currency,
             pool,
@@ -1355,7 +1361,8 @@ impl BlockchainExecutionClient {
             && !intent.acknowledgement_emitted
         {
             if plan.order.ts_submitted().is_none() {
-                self.emitter.emit_order_submitted(&plan.order);
+                self.emitter
+                    .emit_order_submitted(&plan.order, plan.command_id);
             }
             database
                 .mark_execution_event_emitted(intent.id, "acknowledgement")
@@ -1544,7 +1551,7 @@ impl BlockchainExecutionClient {
                 if let Some(plan) = plan
                     && plan.order.status() != OrderStatus::Rejected
                 {
-                    send_reverted_order(&self.emitter, &plan.order, &included)?;
+                    send_reverted_order(&self.emitter, &plan.order, &included, plan.command_id)?;
                 }
                 database
                     .mark_execution_event_emitted(intent.id, "terminal")
@@ -1786,6 +1793,7 @@ impl BlockchainExecutionClient {
         );
 
         Ok(SwapPlan {
+            command_id: Some(cmd.command_id),
             order: order.clone(),
             pool,
             quote_currency,
@@ -3761,6 +3769,7 @@ fn receipt_timeout(receipt_timeout_secs: u64) -> Duration {
 /// A fully validated swap ready for asynchronous dispatch.
 #[derive(Debug)]
 struct SwapPlan {
+    command_id: Option<UUID4>,
     order: OrderAny,
     pool: Pool,
     quote_currency: Currency,
@@ -3819,15 +3828,15 @@ async fn execute_swap(
     deadline_seconds: u64,
 ) -> anyhow::Result<()> {
     let order = &plan.order;
-
+    let command_id = plan.command_id;
     if let Err(e) = executor.claim_slot(TransactionPurpose::Swap) {
-        emitter.emit_order_denied(order, &e.to_string());
+        emitter.emit_order_denied(order, &e.to_string(), command_id);
         return Ok(());
     }
 
     let Some(profiler_position) = plan.profiler_position.as_ref() else {
         release_preparing_slot(&executor.in_flight);
-        emitter.emit_order_denied(order, "Pool profiler has no quote provenance");
+        emitter.emit_order_denied(order, "Pool profiler has no quote provenance", command_id);
         return Ok(());
     };
     let mut swap_anchors = match validate_swap_quote(
@@ -3842,7 +3851,7 @@ async fn execute_swap(
         Ok(anchors) => anchors,
         Err(e) => {
             release_preparing_slot(&executor.in_flight);
-            emitter.emit_order_denied(order, &e.to_string());
+            emitter.emit_order_denied(order, &e.to_string(), command_id);
             return Ok(());
         }
     };
@@ -3850,7 +3859,7 @@ async fn execute_swap(
         Ok(amounts) => amounts,
         Err(e) => {
             release_preparing_slot(&executor.in_flight);
-            emitter.emit_order_denied(order, &e.to_string());
+            emitter.emit_order_denied(order, &e.to_string(), command_id);
             return Ok(());
         }
     };
@@ -3866,6 +3875,7 @@ async fn execute_swap(
                     "Swap deadline overflow: anchor timestamp {} plus `deadline_seconds` {deadline_seconds} exceeds u64",
                     swap_anchors.state.timestamp
                 ),
+                command_id,
             );
             return Ok(());
         }
@@ -3876,7 +3886,7 @@ async fn execute_swap(
             Ok(decisions) => decisions,
             Err(e) => {
                 release_preparing_slot(&executor.in_flight);
-                emitter.emit_order_denied(order, &e.to_string());
+                emitter.emit_order_denied(order, &e.to_string(), command_id);
                 return Ok(());
             }
         };
@@ -3916,7 +3926,7 @@ async fn execute_swap(
         Ok(intent) => intent,
         Err(e) => {
             release_preparing_if_reservation_not_committed(&executor.in_flight, &e);
-            emitter.emit_order_denied(order, &e.to_string());
+            emitter.emit_order_denied(order, &e.to_string(), command_id);
             return Ok(());
         }
     };
@@ -3941,7 +3951,8 @@ async fn execute_swap(
             {
                 release_preparing_slot(&executor.in_flight);
             }
-            emitter.emit_order_denied(order, &e.to_string());
+
+            emitter.emit_order_denied(order, &e.to_string(), command_id);
             return Ok(());
         }
     };
@@ -3950,12 +3961,12 @@ async fn execute_swap(
         .fill_and_persist(&prepared, TransactionPurpose::Swap)
         .await
     {
-        emitter.emit_order_denied(order, &e.to_string());
+        emitter.emit_order_denied(order, &e.to_string(), command_id);
         return Ok(());
     }
 
     let broadcast = executor.broadcast(&prepared).await?;
-    emitter.emit_order_submitted(order);
+    emitter.emit_order_submitted(order, command_id);
     executor
         .database
         .mark_execution_event_emitted(intent.id, "acknowledgement")
@@ -4020,7 +4031,7 @@ async fn execute_swap(
             executor
                 .commit_verified_finality(&included, TransactionStatus::Reverted, &[])
                 .await?;
-            send_reverted_order(&emitter, order, &included)?;
+            send_reverted_order(&emitter, order, &included, command_id)?;
             executor
                 .database
                 .mark_execution_event_emitted(intent.id, "terminal")
@@ -4732,6 +4743,7 @@ async fn complete_finalized_swap(
             None,
             Some(fill.commission),
             None,
+            plan.command_id,
         );
         emitter.try_send_order_event(OrderEventAny::Filled(filled))?;
     }
@@ -4750,6 +4762,7 @@ async fn complete_finalized_swap(
             Some(fill.venue_order_id),
             Some(emitter.account_id()),
             None,
+            plan.command_id,
         );
 
         emitter.try_send_order_event(OrderEventAny::Canceled(canceled))?;
@@ -4773,6 +4786,7 @@ fn send_reverted_order(
     emitter: &ExecutionEventEmitter,
     order: &OrderAny,
     included: &IncludedTransaction,
+    causation_id: Option<UUID4>,
 ) -> anyhow::Result<()> {
     let ts_event = finalized_inclusion_time(included)?;
     let rejected = OrderRejected::new(
@@ -4787,6 +4801,7 @@ fn send_reverted_order(
         ts_event,
         false,
         false,
+        causation_id,
     );
     emitter.try_send_order_event(OrderEventAny::Rejected(rejected))
 }
@@ -5795,20 +5810,25 @@ impl ExecutionClient for BlockchainExecutionClient {
         }
 
         if let Err(reason) = validate_order(&order) {
-            self.emitter.emit_order_denied(&order, &reason.to_string());
+            self.emitter
+                .emit_order_denied(&order, &reason.to_string(), Some(cmd.command_id));
             return Ok(());
         }
 
         if !self.pending_tasks.is_open() {
-            self.emitter
-                .emit_order_denied(&order, "Blockchain execution client is shutting down");
+            self.emitter.emit_order_denied(
+                &order,
+                "Blockchain execution client is shutting down",
+                Some(cmd.command_id),
+            );
             return Ok(());
         }
 
         let plan = match self.prepare_swap(&cmd, &order) {
             Ok(plan) => plan,
             Err(e) => {
-                self.emitter.emit_order_denied(&order, &e.to_string());
+                self.emitter
+                    .emit_order_denied(&order, &e.to_string(), Some(cmd.command_id));
                 return Ok(());
             }
         };
@@ -5816,7 +5836,8 @@ impl ExecutionClient for BlockchainExecutionClient {
         let executor = match self.transaction_executor() {
             Ok(executor) => executor,
             Err(e) => {
-                self.emitter.emit_order_denied(&order, &e.to_string());
+                self.emitter
+                    .emit_order_denied(&order, &e.to_string(), Some(cmd.command_id));
                 return Ok(());
             }
         };
@@ -5861,7 +5882,7 @@ impl ExecutionClient for BlockchainExecutionClient {
             }
 
             self.emitter
-                .emit_order_denied(order, ORDER_LIST_UNSUPPORTED);
+                .emit_order_denied(order, ORDER_LIST_UNSUPPORTED, Some(cmd.command_id));
         }
 
         Ok(())
@@ -7183,6 +7204,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::default(),
             None,
+            None,
         )
     }
 
@@ -8294,6 +8316,7 @@ mod tests {
         let order = test_market_sell_order(pool.instrument_id);
         let quote_token = pool.get_quote_token();
         SwapPlan {
+            command_id: None,
             order,
             quote_currency: quote_token.currency().unwrap(),
             instrument_id: pool.instrument_id,
@@ -14727,6 +14750,7 @@ mod tests {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             )
         };
         client.query_account(query()).unwrap();
@@ -18556,6 +18580,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::default(),
             None,
+            None,
         )
     }
 
@@ -18577,6 +18602,7 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         )
     }
 
@@ -18595,6 +18621,7 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         )
     }
 
@@ -18607,6 +18634,7 @@ mod tests {
             Some(OrderSide::Sell),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         )
@@ -18623,6 +18651,7 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         )
     }
 
@@ -18636,6 +18665,7 @@ mod tests {
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         )
@@ -18852,7 +18882,7 @@ mod tests {
         let command_id = UUID4::new();
 
         let pending = if modify {
-            let mut event = OrderPendingUpdate::new(
+            let event = OrderPendingUpdate::new(
                 order.trader_id(),
                 order.strategy_id(),
                 order.instrument_id(),
@@ -18864,11 +18894,12 @@ mod tests {
                 false,
                 Some(venue),
                 None,
+                Some(command_id),
             );
-            event.causation_id = Some(command_id);
+
             OrderEventAny::PendingUpdate(event)
         } else {
-            let mut event = OrderPendingCancel::new(
+            let event = OrderPendingCancel::new(
                 order.trader_id(),
                 order.strategy_id(),
                 order.instrument_id(),
@@ -18879,8 +18910,9 @@ mod tests {
                 UnixNanos::default(),
                 false,
                 Some(venue),
+                Some(command_id),
             );
-            event.causation_id = Some(command_id);
+
             OrderEventAny::PendingCancel(event)
         };
 
@@ -19060,6 +19092,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             ))
             .await
             .unwrap_err();
@@ -19070,6 +19103,7 @@ mod tests {
                 UUID4::new(),
                 UnixNanos::default(),
                 false,
+                None,
                 None,
                 None,
                 None,
@@ -19090,6 +19124,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             ))
             .await
             .unwrap_err();
@@ -19099,6 +19134,7 @@ mod tests {
             .generate_position_status_reports(&GeneratePositionStatusReports::new(
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
                 None,

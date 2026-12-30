@@ -14,7 +14,7 @@
 // -------------------------------------------------------------------------------------------------
 
 //! Common data and time functions.
-use std::{convert::TryFrom, sync::LazyLock};
+use std::sync::LazyLock;
 
 use jiff::{
     Span, Timestamp,

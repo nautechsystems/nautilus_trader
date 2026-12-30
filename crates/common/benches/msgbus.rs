@@ -325,6 +325,7 @@ fn trading_command() -> TradingCommand {
         UnixNanos::from(1_000_000_000),
         None,
         None,
+        None,
     ))
 }
 

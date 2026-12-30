@@ -418,6 +418,7 @@ async fn test_position_report_acceptance_delivers_fill_after_deadline() {
         None,
         None,
         None,
+        None,
     );
 
     let replay = replay_client.fill_report_task(&command);
@@ -598,6 +599,7 @@ async fn test_targeted_report_acceptance_delivers_fill_after_deadline() {
         UnixNanos::from(2_000_000),
         Some(crypto_perpetual_ethusdt().id()),
         Some(venue_order_id),
+        None,
         None,
         None,
         None,

@@ -25,7 +25,7 @@ use std::str::FromStr;
 
 use nautilus_core::{
     UnixNanos,
-    datetime::{NANOSECONDS_IN_MILLISECOND, NANOSECONDS_IN_SECOND},
+    datetime::{NANOSECONDS_IN_MICROSECOND, NANOSECONDS_IN_MILLISECOND, NANOSECONDS_IN_SECOND},
 };
 use nautilus_model::types::{Price, Quantity, fixed::FIXED_PRECISION};
 use rust_decimal::Decimal;
@@ -189,9 +189,11 @@ pub fn parse_millis_to_nanos(millis: u64) -> anyhow::Result<UnixNanos> {
 ///
 /// Returns an error if `micros * 1_000` would overflow `u64`.
 pub fn parse_micros_to_nanos(micros: u64) -> anyhow::Result<UnixNanos> {
-    let nanos = micros.checked_mul(1_000).ok_or_else(|| {
-        anyhow::anyhow!("microsecond timestamp {micros} overflows when scaled to nanoseconds")
-    })?;
+    let nanos = micros
+        .checked_mul(NANOSECONDS_IN_MICROSECOND)
+        .ok_or_else(|| {
+            anyhow::anyhow!("microsecond timestamp {micros} overflows when scaled to nanoseconds")
+        })?;
 
     Ok(UnixNanos::from(nanos))
 }

@@ -15,7 +15,7 @@
 
 //! Shared types for the Polymarket execution module.
 
-use nautilus_core::UnixNanos;
+use nautilus_core::{UUID4, UnixNanos};
 use nautilus_live::execution::failure::CommandFailure;
 use nautilus_model::{
     enums::{OrderSide, TimeInForce},
@@ -73,6 +73,7 @@ pub(crate) struct BatchLimitOrderContext {
     pub(crate) order: OrderAny,
     pub(crate) size_precision: u8,
     pub(crate) price_precision: u8,
+    pub(crate) command_id: Option<UUID4>,
 }
 
 #[cfg(test)]

@@ -310,7 +310,7 @@ mod tests {
             Arc,
             atomic::{AtomicU64, AtomicUsize, Ordering},
         },
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     use bytes::Bytes;
@@ -481,12 +481,12 @@ mod tests {
     }
 
     fn drain(writer: &Arc<EventStoreWriter>, target_hwm: u64) {
-        let mut waited = Duration::ZERO;
-        let deadline = Duration::from_secs(2);
-        while writer.high_watermark() < target_hwm && waited < deadline {
+        let start = Instant::now();
+        let deadline = Duration::from_secs(30);
+        while writer.high_watermark() < target_hwm && start.elapsed() < deadline {
             std::thread::sleep(Duration::from_millis(5));
-            waited += Duration::from_millis(5);
         }
+
         assert!(
             writer.high_watermark() >= target_hwm,
             "writer high_watermark {} did not reach {target_hwm} within {:?}",

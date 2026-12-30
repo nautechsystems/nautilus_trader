@@ -114,28 +114,8 @@ impl OrderMatchingEngine {
     ) -> anyhow::Result<()> {
         let reduce_only_remaining = self.reduce_only_remaining(order, position)?;
         self.check_spread_fills(order, fills)?;
-        let required_qty = reduce_only_remaining.map_or(order.leaves_qty(), |remaining| {
-            order.leaves_qty().min(remaining)
-        });
 
-        if self.is_fok_unfillable(order, fills, required_qty) {
-            self.cancel_order(order, None);
-            return Ok(());
-        }
-
-        if fills.is_empty() {
-            match (order.status(), order.time_in_force()) {
-                (OrderStatus::Initialized | OrderStatus::Submitted, time_in_force)
-                    if time_in_force != TimeInForce::Ioc =>
-                {
-                    self.generate_order_rejected(
-                        order,
-                        format!("No market for {}", order.instrument_id()).into(),
-                    );
-                }
-                _ => self.cancel_order(order, None),
-            }
-
+        if self.cancel_or_reject_unfillable_order(order, fills, reduce_only_remaining) {
             return Ok(());
         }
 
@@ -153,8 +133,7 @@ impl OrderMatchingEngine {
             position,
             protection_price,
             from_synthetic,
-            initial_market_to_limit: order.order_type() == OrderType::MarketToLimit
-                && order.filled_qty().is_zero(),
+            initial_market_to_limit: Self::is_initial_market_to_limit(order),
             initial_total_filled: total_filled,
             total_filled,
             reduce_only_remaining,
@@ -293,7 +272,7 @@ impl OrderMatchingEngine {
             prepared,
             context.liquidity_side,
         );
-        self.generate_order_filled(
+        let fill_event_id = self.generate_order_filled(
             context.order,
             venue_order_id,
             context.venue_position_id,
@@ -304,12 +283,14 @@ impl OrderMatchingEngine {
             context.liquidity_side,
         );
 
-        self.complete_order_fill(
-            context.order,
-            context.venue_position_id,
-            context.position,
-            reduce_only_order_ids,
-        )
+        self.with_causation(Some(fill_event_id), |engine| {
+            engine.complete_order_fill(
+                context.order,
+                context.venue_position_id,
+                context.position,
+                reduce_only_order_ids,
+            )
+        })
     }
 
     fn cancel_spread_fill_on_error(&mut self, context: &FillContext<'_>, e: &anyhow::Error) {
@@ -571,54 +552,6 @@ impl OrderMatchingEngine {
         (!leaves_qty.is_zero()).then_some(leaves_qty)
     }
 
-    fn cap_order_fill_quantity(
-        &self,
-        order: &OrderAny,
-        last_qty: Quantity,
-    ) -> anyhow::Result<Option<(Quantity, Quantity)>> {
-        self.check_size_precision(last_qty.precision, "fill quantity")?;
-
-        let (last_qty, new_filled_qty) = if let Some(filled_qty) = self
-            .orders
-            .cached_filled_qty
-            .borrow()
-            .get(&order.client_order_id())
-            .copied()
-        {
-            let leaves_qty = order.quantity().saturating_sub(filled_qty);
-            let last_qty = min(last_qty, leaves_qty);
-            (last_qty, filled_qty + last_qty)
-        } else {
-            let last_qty = min(last_qty, order.quantity());
-            (last_qty, last_qty)
-        };
-
-        if last_qty.is_zero() {
-            return Ok(None);
-        }
-
-        Ok(Some((last_qty, new_filled_qty)))
-    }
-
-    fn begin_order_fill(
-        &mut self,
-        order: &OrderAny,
-        new_filled_qty: Quantity,
-        position: Option<&Position>,
-    ) -> (VenueOrderId, Vec<ClientOrderId>) {
-        // Resolve implicit membership before dispatch can close the cached position
-        let reduce_only_order_ids =
-            position.map_or_default(|position| self.reduce_only_order_ids(position.id));
-
-        self.orders
-            .cached_filled_qty
-            .borrow_mut()
-            .insert(order.client_order_id(), new_filled_qty);
-
-        let venue_order_id = self.ids_generator.get_venue_order_id(order).unwrap();
-        (venue_order_id, reduce_only_order_ids)
-    }
-
     pub(super) fn prepare_spread_leg_fills(
         &mut self,
         order: &OrderAny,
@@ -875,7 +808,8 @@ impl OrderMatchingEngine {
 
         for fill in fills {
             let leg_venue_order_id = spread_leg_venue_order_id(venue_order_id, fill.leg_position);
-            let event = OrderEventAny::Filled(OrderFilled::new(
+
+            let event = OrderFilled::new(
                 order.trader_id(),
                 order.strategy_id(),
                 fill.instrument_id,
@@ -896,9 +830,10 @@ impl OrderMatchingEngine {
                 None,
                 Some(fill.commission),
                 None,
-            ));
+                self.causation_id.get(),
+            );
 
-            self.dispatch_order_event(event);
+            self.dispatch_order_event(OrderEventAny::Filled(event));
         }
     }
 

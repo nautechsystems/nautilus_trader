@@ -119,7 +119,7 @@ impl PolymarketPositionTransaction {
     /// times out before a terminal state. A timeout leaves the on-chain outcome
     /// unknown.
     pub async fn wait(self) -> Result<PolymarketPositionOutcome> {
-        let deadline = Instant::now() + self.wait_timeout;
+        let started = Instant::now();
 
         loop {
             match self.relayer.get_transaction(&self.transaction_id).await {
@@ -137,7 +137,7 @@ impl PolymarketPositionTransaction {
                 Err(e) => return Err(e),
             }
 
-            if Instant::now() >= deadline {
+            if started.elapsed() >= self.wait_timeout {
                 return Err(Error::exchange(format!(
                     "Relayer transaction {} wait timed out; terminal state is unknown",
                     self.transaction_id

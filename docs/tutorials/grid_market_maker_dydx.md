@@ -447,24 +447,25 @@ fn on_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
 
     let (tif, expire_time) = match self.config.expire_time_secs {
         Some(secs) => {
-            let now_ns = self.clock().timestamp_ns();
-            let expire_ns = now_ns + secs * 1_000_000_000;
+            let expire_ns = self.clock().timestamp_ns() + DurationNanos::try_from_secs(secs)?;
             (Some(TimeInForce::Gtd), Some(expire_ns))
         }
         None => (None, None),
     };
 
     for (side, price) in grid {
-        let order = self.order().limit(
-            instrument_id,
-            side,
-            trade_size,
-            price,
-            tif,
-            expire_time,
-            Some(true), // post_only
-        );
-        self.submit_order(order, None, None)?;
+        let order = self
+            .order()
+            .limit()
+            .instrument_id(instrument_id)
+            .order_side(side)
+            .quantity(trade_size)
+            .price(price)
+            .maybe_time_in_force(tif)
+            .maybe_expire_time(expire_time)
+            .post_only(true)
+            .call();
+        self.submit_order_with(order).call()?;
     }
 
     self.last_quoted_mid = Some(mid);

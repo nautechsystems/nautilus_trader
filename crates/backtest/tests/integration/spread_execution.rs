@@ -108,18 +108,13 @@ impl DataActor for SpreadRoundTrip {
             _ => return Ok(()),
         };
 
-        let order = self.order().market(
-            self.spread_id,
-            side,
-            Quantity::from(3),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+        let order = self
+            .order()
+            .market()
+            .instrument_id(self.spread_id)
+            .order_side(side)
+            .quantity(Quantity::from(3))
+            .call();
         self.submit_order(order, None, None, None)
     }
 }

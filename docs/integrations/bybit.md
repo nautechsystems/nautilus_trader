@@ -111,6 +111,18 @@ Historical bar requests require the `LAST` price type. The adapter rejects unsup
 before sending a request to Bybit. The [Bybit trade kline endpoint](https://bybit-exchange.github.io/docs/v5/market/kline)
 returns aggregated candles over a time range for Spot, Linear, and Inverse.
 
+The data client and the HTTP client return completed bars in chronological order and keep the
+most recent matches when you set a `limit`.
+
+- The **data client** selects bars by close time (`ts_init`), including bars that close exactly
+  at `start` or `end`.
+- **Direct HTTP requests** through `BybitHttpClient.request_bars` send `start` and `end` to Bybit
+  as millisecond bounds on candle open times. A bar can therefore close after `end`.
+- **Historical timestamps** use the close time for `ts_init`. A historical monthly bar closes at
+  midnight UTC on the first day of the next month. To use the open time for `ts_event` only,
+  set `bars_timestamp_on_close=False` on the data client or pass `timestamp_on_close=False`
+  to the HTTP method.
+
 The data client completes an accepted request with its original ID. Failed instrument list,
 trade, bar, and funding rate requests can include validated rows in the failure response.
 

@@ -759,14 +759,17 @@ impl InteractiveBrokersExecutionClient {
 
         // IB refuses a cancel of an order it no longer considers cancellable (161, 10148)
         // with an order notice; the presence check below still resolves an order that is gone
-        let cancel_perm_id = {
+        let cancel_pending = {
             let mut state = orders.lock()?;
             state.active_orders.get_mut(&order_id).and_then(|order| {
-                std::mem::replace(&mut order.pending_cancel, false).then_some(order.perm_id)
+                let causation_id = order.pending_cancel_command_id.take();
+                order.pending_cancel_ambiguous = false;
+                std::mem::replace(&mut order.pending_cancel, false)
+                    .then_some((order.perm_id, causation_id))
             })
         };
 
-        if let Some(perm_id) = cancel_perm_id {
+        if let Some((perm_id, causation_id)) = cancel_pending {
             let event = OrderCancelRejected::new(
                 order.trader_id,
                 order.strategy_id,
@@ -779,6 +782,7 @@ impl InteractiveBrokersExecutionClient {
                 false,
                 Some(ib_venue_order_id(order_id, perm_id)),
                 Some(account_id),
+                causation_id,
             );
             exec_sender
                 .send(ExecutionEvent::Order(OrderEventAny::CancelRejected(event)))
@@ -820,19 +824,19 @@ impl InteractiveBrokersExecutionClient {
         ts_init: UnixNanos,
         account_id: AccountId,
     ) -> anyhow::Result<bool> {
-        let (was_pending_modify, perm_id) = {
+        let (pending_modify, perm_id) = {
             let mut state = orders.lock()?;
             state
                 .active_orders
                 .get_mut(&order_id)
-                .map_or((false, 0), |order| {
-                    (order.pending_modify.take().is_some(), order.perm_id)
+                .map_or((None, 0), |order| {
+                    (order.pending_modify.take(), order.perm_id)
                 })
         };
 
-        if !was_pending_modify {
+        let Some(pending_modify) = pending_modify else {
             return Ok(false);
-        }
+        };
 
         let event = OrderModifyRejected::new(
             order.trader_id,
@@ -846,6 +850,7 @@ impl InteractiveBrokersExecutionClient {
             false,
             Some(ib_venue_order_id(order_id, perm_id)),
             Some(account_id),
+            pending_modify.command_id,
         );
         exec_sender
             .send(ExecutionEvent::Order(OrderEventAny::ModifyRejected(event)))
@@ -1105,6 +1110,7 @@ impl InteractiveBrokersExecutionClient {
                     ts_init,
                     false,
                     false,
+                    None,
                 ))
             });
         };
@@ -1128,6 +1134,7 @@ impl InteractiveBrokersExecutionClient {
                     Some(venue_order_id),
                     Some(account_id),
                     None,
+                    None,
                 )))
             }
             OrderStatusKind::Inactive if partially_filled => {
@@ -1143,6 +1150,7 @@ impl InteractiveBrokersExecutionClient {
                     Some(venue_order_id),
                     Some(account_id),
                     None,
+                    None,
                 )))
             }
             OrderStatusKind::Inactive => Some(OrderEventAny::Rejected(OrderRejected::new(
@@ -1157,6 +1165,7 @@ impl InteractiveBrokersExecutionClient {
                 ts_init,
                 false,
                 false,
+                None,
             ))),
             OrderStatusKind::Filled => {
                 tracing::info!(
@@ -1562,6 +1571,8 @@ impl InteractiveBrokersExecutionClient {
 
         let size_increment = instrument.size_increment();
 
+        let mut matched_modify_command_id = None;
+
         {
             let mut state = orders.lock()?;
             if let Some(order) = state.active_orders.get_mut(&order_data.order_id) {
@@ -1577,7 +1588,10 @@ impl InteractiveBrokersExecutionClient {
                     .as_ref()
                     .is_some_and(|pending| pending.matches(&order_data.order, size_increment))
                 {
-                    order.pending_modify = None;
+                    matched_modify_command_id = order
+                        .pending_modify
+                        .take()
+                        .and_then(|pending| pending.command_id);
                 }
             }
         }
@@ -1619,6 +1633,7 @@ impl InteractiveBrokersExecutionClient {
             trigger_price,
             None,
             false,
+            matched_modify_command_id,
         );
 
         exec_sender
@@ -1838,6 +1853,7 @@ impl InteractiveBrokersExecutionClient {
                         account_id,
                         ts_init,
                         exec_sender,
+                        None,
                     )?;
                     tracing::warn!(
                         "Order {} canceled after partial fill when IB reported Inactive: {}",
@@ -1864,9 +1880,15 @@ impl InteractiveBrokersExecutionClient {
                 );
             }
             Some(IbOrderStatus::Cancelled | IbOrderStatus::ApiCancelled) => {
-                if let Some(order) = orders.lock()?.active_orders.get_mut(&status.order_id) {
-                    order.pending_cancel = false;
-                }
+                let cancel_command_id = orders
+                    .lock()?
+                    .active_orders
+                    .get_mut(&status.order_id)
+                    .and_then(|order| {
+                        order.pending_cancel = false;
+                        order.pending_cancel_ambiguous = false;
+                        order.pending_cancel_command_id.take()
+                    });
 
                 Self::emit_order_canceled(
                     &order,
@@ -1874,6 +1896,7 @@ impl InteractiveBrokersExecutionClient {
                     account_id,
                     ts_init,
                     exec_sender,
+                    cancel_command_id,
                 )?;
                 tracing::debug!("Order {} canceled", client_order_id);
             }
@@ -1886,6 +1909,7 @@ impl InteractiveBrokersExecutionClient {
                     exec_sender,
                     ts_init,
                     account_id,
+                    None,
                 )?;
                 tracing::debug!("Order {} pending cancel", client_order_id);
             }
@@ -1911,6 +1935,7 @@ impl InteractiveBrokersExecutionClient {
         account_id: AccountId,
         ts_init: UnixNanos,
         exec_sender: &EventSender<ExecutionEvent>,
+        causation_id: Option<UUID4>,
     ) -> anyhow::Result<()> {
         let event = OrderCanceled::new(
             order.trader_id,
@@ -1924,6 +1949,7 @@ impl InteractiveBrokersExecutionClient {
             Some(venue_order_id),
             Some(account_id),
             None,
+            causation_id,
         );
         exec_sender
             .send(ExecutionEvent::Order(OrderEventAny::Canceled(event)))
@@ -1949,6 +1975,7 @@ impl InteractiveBrokersExecutionClient {
             ts_init,
             false,
             false,
+            None,
         );
         exec_sender
             .send(ExecutionEvent::Order(OrderEventAny::Rejected(event)))
@@ -1963,6 +1990,8 @@ impl InteractiveBrokersExecutionClient {
         let mut state = orders.lock()?;
         if let Some(mut order) = state.active_orders.remove(&order_id) {
             order.pending_cancel = false;
+            order.pending_cancel_command_id = None;
+            order.pending_cancel_ambiguous = false;
             order.pending_modify = None;
             state.terminal_orders.insert(order_id, order);
         }
@@ -2204,6 +2233,7 @@ impl InteractiveBrokersExecutionClient {
                 false,
                 fill_report.venue_position_id,
                 Some(fill_report.commission),
+                None,
                 None,
             );
 
@@ -2613,6 +2643,7 @@ impl InteractiveBrokersExecutionClient {
             ts_init,
             false,
             false,
+            None,
         );
 
         exec_sender

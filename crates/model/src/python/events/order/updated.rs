@@ -31,7 +31,7 @@ impl OrderUpdated {
     /// Creates a new `OrderUpdated` instance.
     #[expect(clippy::too_many_arguments)]
     #[new]
-    #[pyo3(signature = (trader_id, strategy_id, instrument_id, client_order_id, quantity, event_id, ts_event, ts_init, reconciliation, venue_order_id=None, account_id=None, price=None, trigger_price=None, protection_price=None, is_quote_quantity=false))]
+    #[pyo3(signature = (trader_id, strategy_id, instrument_id, client_order_id, quantity, event_id, ts_event, ts_init, reconciliation, venue_order_id=None, account_id=None, price=None, trigger_price=None, protection_price=None, is_quote_quantity=false, causation_id=None))]
     fn py_new(
         trader_id: TraderId,
         strategy_id: StrategyId,
@@ -48,6 +48,7 @@ impl OrderUpdated {
         trigger_price: Option<Price>,
         protection_price: Option<Price>,
         is_quote_quantity: bool,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self::new(
             trader_id,
@@ -65,6 +66,7 @@ impl OrderUpdated {
             trigger_price,
             protection_price,
             is_quote_quantity,
+            causation_id,
         )
     }
 

@@ -176,45 +176,20 @@ pub fn quadratic_interpolation(x: f64, xs: &[f64], ys: &[f64]) -> f64 {
         return ys[pos + 1];
     }
 
+    let quad_at =
+        |i: usize| quad_polynomial(x, xs[i], xs[i + 1], xs[i + 2], ys[i], ys[i + 1], ys[i + 2]);
+
     if pos == 0 {
-        return quad_polynomial(x, xs[0], xs[1], xs[2], ys[0], ys[1], ys[2]);
+        return quad_at(0);
     }
 
     if pos == n_elem - 2 {
-        return quad_polynomial(
-            x,
-            xs[n_elem - 3],
-            xs[n_elem - 2],
-            xs[n_elem - 1],
-            ys[n_elem - 3],
-            ys[n_elem - 2],
-            ys[n_elem - 1],
-        );
+        return quad_at(n_elem - 3);
     }
 
     let w = linear_weight(xs[pos], xs[pos + 1], x);
 
-    linear_weighting(
-        quad_polynomial(
-            x,
-            xs[pos - 1],
-            xs[pos],
-            xs[pos + 1],
-            ys[pos - 1],
-            ys[pos],
-            ys[pos + 1],
-        ),
-        quad_polynomial(
-            x,
-            xs[pos],
-            xs[pos + 1],
-            xs[pos + 2],
-            ys[pos],
-            ys[pos + 1],
-            ys[pos + 2],
-        ),
-        w,
-    )
+    linear_weighting(quad_at(pos - 1), quad_at(pos), w)
 }
 
 /// Returns `true` if `x1` and `x2` are too close, relative to their magnitude,
@@ -464,6 +439,23 @@ mod tests {
         let result = quadratic_interpolation(2.5, &xs, &ys);
         let expected = 2.5 * 2.5; // Should be close to 6.25
         assert!((result - expected).abs() < 0.1); // Allow some interpolation error
+    }
+
+    #[rstest]
+    #[case::first_interval(0.25, -0.09375)]
+    #[case::interior_interval(1.25, 0.226_562_5)]
+    #[case::last_interval(2.25, 0.9375)]
+    fn test_quadratic_interpolation_selects_neighboring_parabolas(
+        #[case] x: f64,
+        #[case] expected: f64,
+    ) {
+        // The left parabola is x(x - 1) / 2 and the right is (x - 1)(3 - x)
+        let xs = [0.0, 1.0, 2.0, 3.0];
+        let ys = [0.0, 0.0, 1.0, 0.0];
+
+        let result = quadratic_interpolation(x, &xs, &ys);
+
+        assert!(approx_eq!(f64, result, expected, epsilon = 1e-12));
     }
 
     #[rstest]

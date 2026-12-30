@@ -128,6 +128,7 @@ fn test_split_restores_unsent_child_during_reduction(
                         0.into(),
                         None,
                         None,
+                        None,
                     );
 
                     msgbus::send_any(ENDPOINT.into(), &TradingCommand::CancelOrder(cancel));

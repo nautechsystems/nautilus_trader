@@ -365,7 +365,7 @@ fn test_failed_modify_cancels_partially_filled_order(#[case] reported_fills: &st
     }
 
     assert_eq!(order.status(), OrderStatus::PartiallyFilled);
-    let generation = state.mark_pending_modify(cid, original, order.quantity());
+    let generation = state.mark_pending_modify(cid, original, order.quantity(), None);
     state.clear_modify_generation(&cid, generation);
 
     for (venue_order_id, status) in [
@@ -837,6 +837,7 @@ fn test_cancel_before_accept_is_suppressed() {
         cid,
         VenueOrderId::new("1000"),
         context(cid, OrderType::Limit).quantity,
+        None,
     );
 
     let canceled_old = make_status_report(
@@ -1039,6 +1040,7 @@ fn test_fill_during_pending_modify_promotes_when_accepted_dropped() {
         cid,
         VenueOrderId::new("9000"),
         context(cid, OrderType::Limit).quantity,
+        None,
     );
 
     // Partial fill on the replacement leg; the ACCEPTED is never delivered
@@ -1090,7 +1092,7 @@ fn test_query_promotes_inflight_modify_replacement_when_accepted_dropped() {
     // Target absolute total (0.00050) differs from the venue's remaining-only
     // report quantity (0.00020) so the assertion pins the target, not remaining.
     let target_total = Quantity::from("0.00050");
-    state.mark_pending_modify(cid, VenueOrderId::new("9200"), target_total);
+    state.mark_pending_modify(cid, VenueOrderId::new("9200"), target_total, None);
 
     // Query by cloid surfaces the replacement leg; the ACCEPTED was never
     // delivered and no fill has arrived.
@@ -1137,6 +1139,7 @@ fn test_query_does_not_promote_when_venue_order_id_unchanged() {
         cid,
         VenueOrderId::new("9300"),
         context(cid, OrderType::Limit).quantity,
+        None,
     );
 
     let report = make_status_report(
@@ -1172,6 +1175,7 @@ fn test_cancel_replace_fill_promotes_then_late_accepted_is_noop() {
         cid,
         VenueOrderId::new("9100"),
         context(cid, OrderType::Limit).quantity,
+        None,
     );
 
     // Fill arrives first and promotes the binding
@@ -1235,6 +1239,7 @@ fn test_cancel_replace_promotes_on_first_fill_then_subsequent() {
         cid,
         VenueOrderId::new("MULTI-OLD"),
         Quantity::from("0.00020"),
+        None,
     );
 
     // Two fills land on the new leg; the replacement ACCEPTED is never delivered
@@ -1295,6 +1300,7 @@ fn test_fill_on_cached_voi_passes_through_during_pending_modify() {
         cid,
         VenueOrderId::new("9200"),
         context(cid, OrderType::Limit).quantity,
+        None,
     );
 
     let fill = make_fill_report(Some("O-FR-003"), "9200", "T-FR-3", "0.00020", "56730.0");
@@ -1360,6 +1366,7 @@ fn test_fill_on_older_leg_does_not_promote_during_pending_modify() {
         cid,
         VenueOrderId::new("375273716475"),
         Quantity::from("0.00020"),
+        None,
     );
     let fill = make_fill_report(
         Some("O-FR-OLDER"),
@@ -1454,6 +1461,7 @@ fn test_fill_during_pending_modify_without_price_buffers() {
         cid,
         VenueOrderId::new("NP-OLD"),
         context(cid, OrderType::Limit).quantity,
+        None,
     );
 
     let fill = make_fill_report(
@@ -1509,8 +1517,18 @@ fn test_chained_cancel_replace_emits_two_updates_no_spurious_cancel() {
 
     // Two rapid modifies fired before either replacement acked; both read the
     // same stale old leg (V0) from cache.
-    state.mark_pending_modify(cid, VenueOrderId::new("9000"), Quantity::from("0.00020"));
-    state.mark_pending_modify(cid, VenueOrderId::new("9000"), Quantity::from("0.00030"));
+    state.mark_pending_modify(
+        cid,
+        VenueOrderId::new("9000"),
+        Quantity::from("0.00020"),
+        None,
+    );
+    state.mark_pending_modify(
+        cid,
+        VenueOrderId::new("9000"),
+        Quantity::from("0.00030"),
+        None,
+    );
 
     let canceled_v0 = make_status_report(
         Some("O-CHAIN-001"),
@@ -1592,7 +1610,12 @@ fn test_user_cancel_after_modify_chain_drains_emits_canceled() {
     state.record_venue_order_id(cid, VenueOrderId::new("8000"));
 
     // One modify promotes and drains the chain
-    state.mark_pending_modify(cid, VenueOrderId::new("8000"), Quantity::from("0.00020"));
+    state.mark_pending_modify(
+        cid,
+        VenueOrderId::new("8000"),
+        Quantity::from("0.00020"),
+        None,
+    );
     let accepted_new = make_status_report(
         Some("O-CHAIN-002"),
         "8001",

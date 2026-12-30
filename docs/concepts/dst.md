@@ -761,14 +761,14 @@ The nightly workflow and local pre-flight use the same DST targets:
 `check-code-sim` runs pinned stable Clippy with `--features simulation` and `cfg(madsim)` across
 `nautilus-common`, `nautilus-core`, `nautilus-event-store`, `nautilus-network`,
 `nautilus-execution`, `nautilus-live`, `nautilus-aperiodic`, and `nautilus-gridnews`. A separate
-`--no-default-features` invocation compiles and lints the OKX, CoinAPI, Derive, FinFeed, and Kalshi adapters.
+`--no-default-features` invocation compiles and lints the OKX, CoinAPI, Derive, FinFeed, Kalshi, and Lighter adapters.
 
 `cargo-test-sim` runs nextest three times. The two standard-precision runs use the same package groups as Clippy.
 
 | Precision | Packages                                                                                                                                                         | Features                    | Selection                                                                                                                |
 | --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
 | Standard  | `nautilus-common`, `nautilus-core`, `nautilus-event-store`, `nautilus-network`, `nautilus-execution`, `nautilus-live`, `nautilus-aperiodic`, `nautilus-gridnews` | `simulation`                | All compatible tests for common, event store, network, execution, Aperiodic, and GridNews. Selected live and core tests. |
-| Standard  | OKX, CoinAPI, Derive, FinFeed, and Kalshi                                                                                                                        | `simulation`                | Library and integration tests matching `dst::`, plus all compatible FinFeed and Kalshi tests, with defaults off.         |
+| Standard  | OKX, CoinAPI, Derive, FinFeed, Kalshi, and Lighter                                                                                                               | `simulation`                | Library and integration tests matching `dst::`, plus all compatible FinFeed and Kalshi tests, with defaults off.         |
 | High      | `nautilus-common`, `nautilus-execution`                                                                                                                          | `simulation,high-precision` | All tests in both packages.                                                                                              |
 
 Nextest compiles the selected library and test targets, so the gate does not run a separate Cargo
@@ -837,13 +837,14 @@ The focused `nautilus-core` selection pins `wall_clock_now` against virtual time
 #### Adapter tests
 
 Aperiodic and GridNews run their simulation-compatible tests alongside the core packages. The separate adapter run
-selects tests matching `dst::` in the library and `integration` targets for OKX, CoinAPI, and Derive
+selects tests matching `dst::` in the library and `integration` targets for OKX, CoinAPI, Derive, and Lighter
 with default features disabled. This includes Derive's WebSocket handler test for progress when both
 the command and frame queues are ready.
 These cases exercise transport wire fields and lifecycle behavior.
 See the tested scope for [OKX](../integrations/okx.md#deterministic-simulation-testing),
-[CoinAPI](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/coinapi/tests/integration/dst.rs), and
-[Derive](../integrations/derive.md#deterministic-simulation-testing).
+[CoinAPI](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/coinapi/tests/integration/dst.rs),
+[Derive](../integrations/derive.md#deterministic-simulation-testing), and
+[Lighter](../integrations/lighter.md#deterministic-simulation-testing).
 WebSocket paths include subscribe bytes and authentication frames.
 
 FinFeed and Kalshi run all simulation-compatible library and integration tests with default features

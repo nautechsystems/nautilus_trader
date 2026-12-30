@@ -76,14 +76,15 @@ use crate::{
 const POLYMARKET_SUPPORTED_ORDER_TYPES: &[OrderType] = &[OrderType::Market, OrderType::Limit];
 
 impl PolymarketExecutionClient {
-    pub(super) fn submit_limit_order(&self, order: OrderAny, standalone: bool) {
+    pub(super) fn submit_limit_order(&self, order: OrderAny, command_id: UUID4, standalone: bool) {
         if let Err(reason) = PolymarketOrderBuilder::validate_limit_order(&order) {
-            self.emitter.emit_order_denied(&order, &reason.to_string());
+            self.emitter
+                .emit_order_denied(&order, &reason.to_string(), Some(command_id));
             return;
         }
 
         let Some((request, price_precision)) =
-            self.prepare_limit_order_request(&order, self.clock.get_time_ns())
+            self.prepare_limit_order_request(&order, self.clock.get_time_ns(), command_id)
         else {
             return;
         };
@@ -104,16 +105,23 @@ impl PolymarketExecutionClient {
             if let Err(reason) =
                 PolymarketOrderBuilder::validate_limit_expiration(&order, clock.get_time_ns())
             {
-                emitter.emit_order_denied(&order, &reason.to_string());
+                emitter.emit_order_denied(&order, &reason.to_string(), Some(command_id));
                 return Ok(());
             }
 
-            emitter.emit_order_submitted(&order);
+            emitter.emit_order_submitted(&order, Some(command_id));
 
             let submission = match submitter.prepare_limit_order_submission(&request) {
                 Ok(submission) => submission,
                 Err(e) => {
-                    reject_submit_order(&order, &format!("{e}"), &emitter, clock, &pending_cancels);
+                    reject_submit_order(
+                        &order,
+                        &format!("{e}"),
+                        &emitter,
+                        clock,
+                        &pending_cancels,
+                        Some(command_id),
+                    );
                     return Ok(());
                 }
             };
@@ -124,6 +132,7 @@ impl PolymarketExecutionClient {
                 submission.expected_base_qty,
                 &emitter,
                 clock,
+                Some(command_id),
             );
 
             pending_submits.insert(expected_venue_order_id, order.client_order_id());
@@ -137,6 +146,7 @@ impl PolymarketExecutionClient {
                     order,
                     size_precision: request.size_precision,
                     price_precision,
+                    command_id: Some(command_id),
                 },
                 expected_venue_order_id,
                 &submitter,
@@ -156,13 +166,14 @@ impl PolymarketExecutionClient {
         });
     }
 
-    pub(super) fn submit_market_order(&self, order: OrderAny) {
+    pub(super) fn submit_market_order(&self, order: OrderAny, command_id: UUID4) {
         if let Err(reason) = PolymarketOrderBuilder::validate_market_order(&order) {
-            self.emitter.emit_order_denied(&order, &reason.to_string());
+            self.emitter
+                .emit_order_denied(&order, &reason.to_string(), Some(command_id));
             return;
         }
 
-        let (instrument, signing_context) = match self.resolve_instrument(&order) {
+        let (instrument, signing_context) = match self.resolve_instrument(&order, command_id) {
             Some(i) => i,
             None => return,
         };
@@ -180,7 +191,8 @@ impl PolymarketExecutionClient {
             match fees {
                 Ok(fees) => Some(fees),
                 Err(e) => {
-                    self.emitter.emit_order_denied(&order, &e.to_string());
+                    self.emitter
+                        .emit_order_denied(&order, &e.to_string(), Some(command_id));
                     return;
                 }
             }
@@ -211,6 +223,7 @@ impl PolymarketExecutionClient {
                         detail: sanitize_error_text(&detail),
                     }
                     .to_string(),
+                    Some(command_id),
                 );
             };
 
@@ -256,7 +269,7 @@ impl PolymarketExecutionClient {
                 }
             };
 
-            emitter.emit_order_submitted(&order);
+            emitter.emit_order_submitted(&order, Some(command_id));
 
             match submitter.post_market_order_submission(submission).await {
                 Ok(result) => {
@@ -268,6 +281,7 @@ impl PolymarketExecutionClient {
                         size_precision,
                         &emitter,
                         clock,
+                        Some(command_id),
                     );
 
                     if result.response.success
@@ -296,6 +310,7 @@ impl PolymarketExecutionClient {
                         &order_contexts,
                         &ws_dispatch_state,
                         &pending_cancels,
+                        Some(command_id),
                     ) {
                         execute_deferred_cancel(
                             &submitter,
@@ -321,6 +336,7 @@ impl PolymarketExecutionClient {
                             size_precision,
                             price_precision,
                             clock,
+                            Some(command_id),
                         )
                         .await;
                     }
@@ -335,6 +351,7 @@ impl PolymarketExecutionClient {
                             size_precision,
                             &emitter,
                             clock,
+                            Some(command_id),
                         );
 
                         let fill_tracker_quantity = if side == OrderSide::Buy {
@@ -357,6 +374,7 @@ impl PolymarketExecutionClient {
                             &ws_dispatch_state,
                             &pending_submits,
                             &pending_cancels,
+                            Some(command_id),
                         ) {
                             execute_deferred_cancel(
                                 &submitter,
@@ -389,6 +407,7 @@ impl PolymarketExecutionClient {
                                     &emitter,
                                     clock,
                                     &pending_cancels,
+                                    Some(command_id),
                                 );
                             }
                         }
@@ -403,6 +422,7 @@ impl PolymarketExecutionClient {
     pub(super) fn resolve_instrument(
         &self,
         order: &OrderAny,
+        command_id: UUID4,
     ) -> Option<(InstrumentAny, OrderSigningContext)> {
         let instrument = self
             .core
@@ -421,7 +441,8 @@ impl PolymarketExecutionClient {
                 match context {
                     Ok(context) => Some((i, context)),
                     Err(e) => {
-                        self.emitter.emit_order_denied(order, &e.to_string());
+                        self.emitter
+                            .emit_order_denied(order, &e.to_string(), Some(command_id));
                         None
                     }
                 }
@@ -433,6 +454,7 @@ impl PolymarketExecutionClient {
                         instrument_id: order.instrument_id(),
                     }
                     .to_string(),
+                    Some(command_id),
                 );
 
                 None
@@ -447,9 +469,9 @@ impl PolymarketExecutionClient {
             return Ok(());
         }
 
-        match self.order_type_or_deny(&order) {
-            Some(OrderType::Market) => self.submit_market_order(order),
-            Some(_) => self.submit_limit_order(order, true),
+        match self.order_type_or_deny(&order, cmd.command_id) {
+            Some(OrderType::Market) => self.submit_market_order(order, cmd.command_id),
+            Some(_) => self.submit_limit_order(order, cmd.command_id, true),
             None => {}
         }
 
@@ -459,6 +481,7 @@ impl PolymarketExecutionClient {
     pub(super) fn submit_order_list_command(&self, cmd: &SubmitOrderList) {
         let mut batch_orders = Vec::with_capacity(cmd.order_inits.len());
         let ts_now = self.clock.get_time_ns();
+        let command_id = cmd.command_id;
 
         for order_init in &cmd.order_inits {
             let Some(order) = self.core.cache().order_owned(&order_init.client_order_id) else {
@@ -474,9 +497,9 @@ impl PolymarketExecutionClient {
                 continue;
             }
 
-            match self.order_type_or_deny(&order) {
+            match self.order_type_or_deny(&order, command_id) {
                 Some(OrderType::Market) => {
-                    self.submit_market_order(order);
+                    self.submit_market_order(order, command_id);
                     continue;
                 }
                 Some(_) => {}
@@ -484,11 +507,13 @@ impl PolymarketExecutionClient {
             }
 
             if let Err(reason) = PolymarketOrderBuilder::validate_limit_order(&order) {
-                self.emitter.emit_order_denied(&order, &reason.to_string());
+                self.emitter
+                    .emit_order_denied(&order, &reason.to_string(), Some(command_id));
                 continue;
             }
 
-            let Some((request, price_precision)) = self.prepare_limit_order_request(&order, ts_now)
+            let Some((request, price_precision)) =
+                self.prepare_limit_order_request(&order, ts_now, command_id)
             else {
                 continue;
             };
@@ -497,6 +522,7 @@ impl PolymarketExecutionClient {
                 order,
                 size_precision: request.size_precision,
                 price_precision,
+                command_id: Some(command_id),
             };
 
             batch_orders.push((context, request));
@@ -508,7 +534,7 @@ impl PolymarketExecutionClient {
 
         if batch_orders.len() == 1 {
             let (batch_order, _) = batch_orders.pop().expect("len checked");
-            self.submit_limit_order(batch_order.order, false);
+            self.submit_limit_order(batch_order.order, command_id, false);
             return;
         }
 
@@ -530,7 +556,11 @@ impl PolymarketExecutionClient {
                 {
                     Ok(()) => true,
                     Err(reason) => {
-                        emitter.emit_order_denied(&batch_order.order, &reason.to_string());
+                        emitter.emit_order_denied(
+                            &batch_order.order,
+                            &reason.to_string(),
+                            Some(command_id),
+                        );
                         false
                     }
                 }
@@ -541,7 +571,7 @@ impl PolymarketExecutionClient {
             }
 
             for (batch_order, _) in &batch_orders {
-                emitter.emit_order_submitted(&batch_order.order);
+                emitter.emit_order_submitted(&batch_order.order, Some(command_id));
             }
 
             let prepare_results: Vec<_> = batch_orders
@@ -558,6 +588,7 @@ impl PolymarketExecutionClient {
                             submission.expected_base_qty,
                             &emitter,
                             clock,
+                            Some(command_id),
                         );
                         pending_submits.insert(
                             submission.expected_venue_order_id,
@@ -572,6 +603,7 @@ impl PolymarketExecutionClient {
                             &emitter,
                             clock,
                             &pending_cancels,
+                            Some(command_id),
                         );
                     }
                 }
@@ -665,6 +697,7 @@ impl PolymarketExecutionClient {
                                     &ws_dispatch_state,
                                     &pending_submits,
                                     &pending_cancels,
+                                    Some(command_id),
                                 ) {
                                     let submitter = submitter.clone();
                                     let emitter = emitter.clone();
@@ -695,6 +728,7 @@ impl PolymarketExecutionClient {
                                     &emitter,
                                     clock,
                                     &pending_cancels,
+                                    Some(command_id),
                                 );
                             }
                         }
@@ -708,14 +742,15 @@ impl PolymarketExecutionClient {
         });
     }
 
-    fn order_type_or_deny(&self, order: &OrderAny) -> Option<OrderType> {
+    fn order_type_or_deny(&self, order: &OrderAny, command_id: UUID4) -> Option<OrderType> {
         let order_type = order.order_type();
         if POLYMARKET_SUPPORTED_ORDER_TYPES.contains(&order_type) {
             return Some(order_type);
         }
 
         let reason = OrderDeniedReason::UnsupportedOrderType { order_type };
-        self.emitter.emit_order_denied(order, &reason.to_string());
+        self.emitter
+            .emit_order_denied(order, &reason.to_string(), Some(command_id));
         None
     }
 
@@ -723,17 +758,21 @@ impl PolymarketExecutionClient {
         &self,
         order: &OrderAny,
         ts_now: UnixNanos,
+        command_id: UUID4,
     ) -> Option<(LimitOrderSubmitRequest, u8)> {
         if let Err(reason) = PolymarketOrderBuilder::validate_limit_expiration(order, ts_now) {
-            self.emitter.emit_order_denied(order, &reason.to_string());
+            self.emitter
+                .emit_order_denied(order, &reason.to_string(), Some(command_id));
             return None;
         }
 
-        let (instrument, signing_context) = self.resolve_instrument(order)?;
+        let (instrument, signing_context) = self.resolve_instrument(order, command_id)?;
+
         if let Err(reason) =
             PolymarketOrderBuilder::validate_limit_price(order, instrument.price_increment())
         {
-            self.emitter.emit_order_denied(order, &reason.to_string());
+            self.emitter
+                .emit_order_denied(order, &reason.to_string(), Some(command_id));
             return None;
         }
 
@@ -924,7 +963,12 @@ impl PolymarketExecutionClient {
 
         {
             let mut state = self.ws_dispatch_state.lock();
-            if !state.begin_modify(cmd.client_order_id, venue_order_id, order.instrument_id()) {
+            if !state.begin_modify(
+                cmd.client_order_id,
+                venue_order_id,
+                order.instrument_id(),
+                Some(cmd.command_id),
+            ) {
                 reject("Another Polymarket modification or cancellation is already in flight");
                 return;
             }
@@ -1040,7 +1084,12 @@ impl PolymarketExecutionClient {
                 );
 
                 if !fill_tracker.is_fully_filled(&venue_order_id) {
-                    emitter.emit_order_canceled(&order, Some(venue_order_id), cancel_ts);
+                    emitter.emit_order_canceled(
+                        &order,
+                        Some(venue_order_id),
+                        cancel_ts,
+                        Some(command_id),
+                    );
                 }
 
                 return Ok(());
@@ -1661,11 +1710,11 @@ fn finish_modify_command(
         CommandFailure::Ambiguous(_) => {}
     }
 
-    if let (venue_order_id, Some(ts_event)) = finish
+    if let (venue_order_id, Some(ts_event), _) = finish
         && close_canceled_order
         && !fill_tracker.is_fully_filled(&venue_order_id)
     {
-        emitter.emit_order_canceled(order, Some(venue_order_id), ts_event);
+        emitter.emit_order_canceled(order, Some(venue_order_id), ts_event, Some(causation_id));
     }
 }
 

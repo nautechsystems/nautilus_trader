@@ -4123,48 +4123,28 @@ mod tests {
 
             match self.scenario {
                 DeferredAcceptance::Initialized => {
-                    let order = self.order().limit(
-                        instrument_id,
-                        OrderSide::Buy,
-                        quantity,
-                        price,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                    );
+                    let order = self
+                        .order()
+                        .limit()
+                        .instrument_id(instrument_id)
+                        .order_side(OrderSide::Buy)
+                        .quantity(quantity)
+                        .price(price)
+                        .call();
                     self.target = Some(order.client_order_id());
                     self.submit_order(order, None, None, None)
                 }
                 DeferredAcceptance::Released => {
-                    let order = self.order().stop_limit(
-                        instrument_id,
-                        OrderSide::Buy,
-                        quantity,
-                        price,
-                        Price::from("1002.00"),
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        Some(TriggerType::Default),
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                    );
+                    let order = self
+                        .order()
+                        .stop_limit()
+                        .instrument_id(instrument_id)
+                        .order_side(OrderSide::Buy)
+                        .quantity(quantity)
+                        .price(price)
+                        .trigger_price(Price::from("1002.00"))
+                        .emulation_trigger(TriggerType::Default)
+                        .call();
                     self.target = Some(order.client_order_id());
                     self.submit_order(order, None, None, None)
                 }
@@ -4460,6 +4440,7 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         ));
         let message = TradingCommandMessage::new(TURN_COMMAND_ENDPOINT.into(), command);
         SyncTradingCommandSender.execute(message);
@@ -4539,6 +4520,7 @@ mod tests {
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
         )));
     }
@@ -5219,6 +5201,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::default(),
             None,
+            None,
         )));
 
         {
@@ -5278,6 +5261,7 @@ mod tests {
             UnixNanos::from(1),
             None,
             None,
+            None,
         )));
 
         {
@@ -5333,6 +5317,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::default(),
             None,
+            None,
         )));
         engine.drain_command_queues().unwrap();
 
@@ -5352,6 +5337,7 @@ mod tests {
                 None,
                 UUID4::new(),
                 UnixNanos::from(1),
+                None,
                 None,
                 None,
             )));
@@ -5486,6 +5472,7 @@ mod tests {
                 UUID4::new(),
                 UnixNanos::default(),
                 None,
+                None,
             )));
             engine.drain_command_queues().unwrap();
             exchange.borrow_mut().process(UnixNanos::default());
@@ -5523,6 +5510,7 @@ mod tests {
                     UnixNanos::from(1),
                     None,
                     None,
+                    None,
                 )
             })
             .collect();
@@ -5535,6 +5523,7 @@ mod tests {
             modifies,
             UUID4::new(),
             UnixNanos::from(1),
+            None,
             None,
             None,
         )));
@@ -5591,6 +5580,7 @@ mod tests {
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
         )));
         engine.drain_command_queues().unwrap();
@@ -7198,6 +7188,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::default(),
             None,
+            None,
         );
 
         engine
@@ -7262,6 +7253,7 @@ mod tests {
             UUID4::new(),
             0.into(),
             None, // correlation_id
+            None, // causation_id
         )
     }
 
@@ -7683,6 +7675,7 @@ mod tests {
                 None,
                 UUID4::new(),
                 ts_now,
+                None,
                 None,
                 None,
             )));
@@ -8190,24 +8183,16 @@ mod tests {
 
                 ids.push(self.order().generate_order_list_id());
                 drop(ids);
-                let order = self.order().limit(
-                    self.instrument_id,
-                    OrderSide::Buy,
-                    Quantity::from("1.000"),
-                    Price::from("900.00"),
-                    Some(tif),
-                    expiry,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                );
+                let order = self
+                    .order()
+                    .limit()
+                    .instrument_id(self.instrument_id)
+                    .order_side(OrderSide::Buy)
+                    .quantity(Quantity::from("1.000"))
+                    .price(Price::from("900.00"))
+                    .time_in_force(tif)
+                    .maybe_expire_time(expiry)
+                    .call();
                 self.submit_order(order, None, None, None)
             }
         }
@@ -8748,18 +8733,15 @@ mod tests {
             }
 
             fn on_quote(&mut self, _quote: &QuoteTick) -> anyhow::Result<()> {
-                let order = self.order().market(
-                    self.instrument_id,
-                    OrderSide::Buy,
-                    Quantity::from("1.000"),
-                    None,
-                    None,
-                    None,
-                    Some(self.algorithm_id),
-                    None,
-                    None,
-                    Some(self.primary_id),
-                );
+                let order = self
+                    .order()
+                    .market()
+                    .instrument_id(self.instrument_id)
+                    .order_side(OrderSide::Buy)
+                    .quantity(Quantity::from("1.000"))
+                    .exec_algorithm_id(self.algorithm_id)
+                    .client_order_id(self.primary_id)
+                    .call();
                 self.submit_order(order, None, None, None)
             }
 

@@ -152,7 +152,7 @@ no-build-package = [
 [dependency-groups]
 dev = ["maturin==1.16.0", "ruff>=0.17.8", "ty>=1.5.0"]
 test = [
-  "pyarrow>=26.0.1",
+  "pyarrow>=27.0.0",
   "polars",
   "pytest>=9.2.0",
   "pytest-asyncio>=1.5.0",

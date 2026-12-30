@@ -21,7 +21,10 @@ use nautilus_common::{
     throttler::RateLimit,
 };
 use nautilus_core::DurationNanos;
-use nautilus_model::identifiers::{InstrumentId, Venue};
+use nautilus_model::{
+    enums::TradingState,
+    identifiers::{InstrumentId, Venue},
+};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -65,6 +68,12 @@ pub struct RiskEngineConfig {
     /// Whether to emit additional debug logs.
     #[builder(default)]
     pub debug: bool,
+    /// Initial trading state for risk control enforcement (defaults to [`TradingState::Active`]).
+    ///
+    /// [`RiskEngine::reset`](super::RiskEngine::reset) restores this state. Validation fails when
+    /// `bypass` is `true` and this field is not [`TradingState::Active`].
+    #[builder(default)]
+    pub initial_trading_state: TradingState,
 }
 
 impl<S: risk_engine_config_builder::IsComplete> RiskEngineConfigBuilder<S> {
@@ -81,6 +90,23 @@ impl<S: risk_engine_config_builder::IsComplete> RiskEngineConfigBuilder<S> {
 }
 
 impl RiskEngineConfig {
+    /// Validates that `initial_trading_state` is compatible with `bypass`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `bypass` is `true` and `initial_trading_state` is not
+    /// [`TradingState::Active`].
+    pub fn validate_initial_trading_state(&self) -> ConfigResult<()> {
+        if self.bypass && self.initial_trading_state != TradingState::Active {
+            return Err(ConfigError::invalid_value(
+                "initial_trading_state",
+                "cannot be non-ACTIVE when bypass is enabled",
+            ));
+        }
+
+        Ok(())
+    }
+
     /// Validates the risk engine configuration, collecting every field violation.
     ///
     /// # Errors
@@ -99,6 +125,8 @@ impl RiskEngineConfig {
                 ),
             );
         }
+
+        errors.collect(self.validate_initial_trading_state());
 
         errors.into_result()
     }
@@ -123,6 +151,46 @@ mod tests {
         let config = RiskEngineConfig::builder().build().unwrap();
 
         assert!(config.full_position_exit_venues.is_empty());
+        assert_eq!(config.initial_trading_state, TradingState::Active);
+    }
+
+    #[rstest]
+    #[case(TradingState::Active)]
+    #[case(TradingState::Reducing)]
+    #[case(TradingState::Halted)]
+    fn test_initial_trading_state_accepted_when_not_bypassed(#[case] state: TradingState) {
+        let config = RiskEngineConfig::builder()
+            .initial_trading_state(state)
+            .build()
+            .unwrap();
+
+        assert_eq!(config.initial_trading_state, state);
+    }
+
+    #[rstest]
+    #[case(TradingState::Reducing)]
+    #[case(TradingState::Halted)]
+    fn test_bypass_with_non_active_initial_trading_state_rejected(#[case] state: TradingState) {
+        let result = RiskEngineConfig::builder()
+            .bypass(true)
+            .initial_trading_state(state)
+            .build();
+
+        assert!(
+            matches!(result, Err(ConfigError::InvalidValue { field, .. }) if field == "initial_trading_state")
+        );
+    }
+
+    #[rstest]
+    fn test_bypass_with_active_initial_trading_state_accepted() {
+        let config = RiskEngineConfig::builder()
+            .bypass(true)
+            .initial_trading_state(TradingState::Active)
+            .build()
+            .unwrap();
+
+        assert!(config.bypass);
+        assert_eq!(config.initial_trading_state, TradingState::Active);
     }
 
     #[rstest]

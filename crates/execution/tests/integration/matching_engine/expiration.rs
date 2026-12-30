@@ -150,6 +150,7 @@ fn test_day_order_expiry_is_terminal(
                 2.into(),
                 None,
                 None,
+                None,
             );
             engine.process_cancel_all(&cancel, account);
         } else {
@@ -290,13 +291,15 @@ fn test_day_order_linked_cancellation_ends_both_orders_once(
     assert!(engine.order_exists(bid.client_order_id()));
     clear_order_event_handler_messages(&handler);
 
-    run_with_dispatch(&mut engine, deferred, |engine| {
-        engine.process_instrument_close(session_close(instrument.id(), 10));
-        while let Some(command) = shared.pop_command() {
-            assert_eq!(command.instrument_id(), other.id());
-            peer.process_oto_command(&command);
-        }
-        engine.process_status(MarketStatusAction::Close, 10.into());
+    run_with_dispatch(&mut peer, deferred, |peer| {
+        run_with_dispatch(&mut engine, deferred, |engine| {
+            engine.process_instrument_close(session_close(instrument.id(), 10));
+            while let Some(command) = shared.pop_command() {
+                assert_eq!(command.instrument_id(), other.id());
+                peer.process_oto_command(&command);
+            }
+            engine.process_status(MarketStatusAction::Close, 10.into());
+        });
     });
 
     assert!(engine.get_open_orders().is_empty());
@@ -306,6 +309,15 @@ fn test_day_order_linked_cancellation_ends_both_orders_once(
     let summary = event_summaries(&events);
     assert!(summary.contains(&(OrderEventType::Expired, bid.client_order_id())));
     assert!(summary.contains(&(OrderEventType::Canceled, ask.client_order_id())));
+    let expired = events
+        .iter()
+        .find(|e| e.client_order_id() == bid.client_order_id())
+        .unwrap();
+    let canceled = events
+        .iter()
+        .find(|e| e.client_order_id() == ask.client_order_id())
+        .unwrap();
+    assert_eq!(canceled.causation_id(), Some(expired.event_id()));
 }
 
 fn session_close(instrument_id: InstrumentId, ts_event: u64) -> InstrumentClose {

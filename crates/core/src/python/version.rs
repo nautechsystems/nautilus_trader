@@ -40,21 +40,13 @@ pub fn get_python_version() -> String {
             Err(_) => return "Unavailable (failed to extract version_info)".to_string(),
         };
 
-        let major = version_tuple
-            .get_item(0)
-            .ok()
-            .and_then(|item| item.extract::<i32>().ok())
-            .unwrap_or(-1);
-        let minor = version_tuple
-            .get_item(1)
-            .ok()
-            .and_then(|item| item.extract::<i32>().ok())
-            .unwrap_or(-1);
-        let micro = version_tuple
-            .get_item(2)
-            .ok()
-            .and_then(|item| item.extract::<i32>().ok())
-            .unwrap_or(-1);
+        let [major, minor, micro] = [0, 1, 2].map(|index| {
+            version_tuple
+                .get_item(index)
+                .ok()
+                .and_then(|item| item.extract::<i32>().ok())
+                .unwrap_or(-1)
+        });
 
         if major == -1 || minor == -1 || micro == -1 {
             "Unavailable (failed to extract version components)".to_string()

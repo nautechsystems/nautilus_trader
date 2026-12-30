@@ -2386,6 +2386,12 @@ criteria = "safe-to-deploy"
 delta = "0.1.91 -> 0.1.92"
 notes = "Removes the generated must_use attribute from default async trait methods, changing lint behavior only. No new unsafe, build script, filesystem, network, process, credential, or data-exfiltration behavior."
 
+[[audits.async-trait]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "0.1.92 -> 0.1.95"
+notes = "Reviewed the published crate delta. Tracks fn pointer and parenthesized Fn depth in CollectLifetimes so elided and placeholder lifetimes in callback arguments remain higher-ranked; 0.1.93 placeholder elision was reverted in 0.1.95. Remaining changes are docs, trybuild dev-dependency, and tests. No new unsafe, build script, filesystem, network, process, or credential behavior."
+
 [[audits.atoi]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -5308,6 +5314,12 @@ who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
 delta = "0.3.25 -> 0.3.27"
 notes = "Adds the QNX target to the constructor section list and wraps the constructor static in an anonymous const so unexpected_cfgs can be allowed. Link sections for existing targets are unchanged. No build script or new capabilities."
+
+[[audits.inventory]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "0.3.27 -> 0.3.29"
+notes = "Reviewed the published crate delta. Moves target-specific constructor link_section selection into an internal __do_submit_ctor macro so submit! compiles under forbid(unexpected_cfgs), and adds tvos, watchos, and visionos to the Apple mod_init_func arm. Existing Linux, macOS, and Windows link sections and pointer invariants are unchanged. No build script or new capabilities."
 
 [[audits.ipnet]]
 who = "Nautech Systems <info@nautechsystems.io>"

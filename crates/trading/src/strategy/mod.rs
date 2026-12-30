@@ -22,6 +22,7 @@ pub mod core;
 #[cfg(test)]
 pub(crate) mod stubs;
 
+use core::PendingStrategyCommand;
 pub use core::{StrategyCore, StrategyNative};
 use std::{
     cell::RefCell,
@@ -32,7 +33,7 @@ use std::{
 };
 
 use ahash::AHashSet;
-pub use api::{OrderApi, PortfolioApi};
+pub use api::{OrderApi, PortfolioApi, SubmitOrderBuilder, SubmitOrderListBuilder};
 use binding::{
     StrategyBatchModifyBinding, StrategyBinding, StrategyCancelBinding,
     StrategyExternalOrderBinding, StrategyGtdBinding, StrategyIdentityBinding,
@@ -201,6 +202,18 @@ pub trait Strategy: DataActor {
         self.binding_submit_order(order, position_id, client_id, params)
     }
 
+    /// Returns a builder for submitting an order with optional routing and execution parameters.
+    ///
+    /// Calling `.call()` forwards to [`submit_order`](Self::submit_order). Because the builder
+    /// holds `&mut self`, bind any fields read from `self` into local variables before starting
+    /// the chain (or call [`submit_order`](Self::submit_order) directly).
+    fn submit_order_with(&mut self, order: OrderAny) -> SubmitOrderBuilder<'_, Self>
+    where
+        Self: StrategyBinding,
+    {
+        SubmitOrderBuilder::new(self, order)
+    }
+
     /// Submits an order list.
     ///
     /// The first order selects the execution algorithm for a native list.
@@ -221,6 +234,19 @@ pub trait Strategy: DataActor {
         Self: StrategyOrderListBinding,
     {
         self.binding_submit_order_list(orders, position_id, client_id, params)
+    }
+
+    /// Returns a builder for submitting an order list with optional routing and execution
+    /// parameters.
+    ///
+    /// Calling `.call()` forwards to [`submit_order_list`](Self::submit_order_list). Because the
+    /// builder holds `&mut self`, bind any fields read from `self` into local variables before
+    /// starting the chain (or call [`submit_order_list`](Self::submit_order_list) directly).
+    fn submit_order_list_with(&mut self, orders: Vec<OrderAny>) -> SubmitOrderListBuilder<'_, Self>
+    where
+        Self: StrategyOrderListBinding,
+    {
+        SubmitOrderListBuilder::new(self, orders)
     }
 
     /// Modifies an order.
@@ -460,8 +486,8 @@ pub trait Strategy: DataActor {
             false,
             order.venue_order_id(),
             quantity,
+            Some(command_id),
         )
-        .with_causation_id(Some(command_id))
     }
 
     /// Generates an `OrderPendingCancel` event for an order.
@@ -477,7 +503,7 @@ pub trait Strategy: DataActor {
             .clock_mut()
             .timestamp_ns();
 
-        let mut event = OrderPendingCancel::new(
+        OrderPendingCancel::new(
             order.trader_id(),
             order.strategy_id(),
             order.instrument_id(),
@@ -488,10 +514,8 @@ pub trait Strategy: DataActor {
             ts_now,
             false,
             order.venue_order_id(),
-        );
-
-        event.causation_id = Some(command_id);
-        event
+            Some(command_id),
+        )
     }
 
     /// Cancels all open orders for the given instrument.
@@ -673,8 +697,11 @@ pub trait Strategy: DataActor {
         self.on_order_event(event);
     }
 
-    fn dispatch_manager_actions(&mut self, actions: Vec<OrderManagerAction>)
-    where
+    fn dispatch_manager_actions(
+        &mut self,
+        actions: Vec<OrderManagerAction>,
+        causation_id: Option<UUID4>,
+    ) where
         Self: StrategyNative,
     {
         for action in actions {
@@ -692,10 +719,19 @@ pub trait Strategy: DataActor {
                 OrderManagerAction::SubmitToAlgorithm {
                     command,
                     exec_algorithm_id,
-                } => send_algo_command(command, exec_algorithm_id),
+                } => {
+                    send_algo_command(command, exec_algorithm_id);
+                }
                 OrderManagerAction::CancelLocal(order) => {
                     let client_order_id = order.client_order_id();
-                    if let Err(e) = self.cancel_order(client_order_id, None, None) {
+
+                    if let Err(e) = with_command_causation(
+                        self,
+                        PendingStrategyCommand::Cancel,
+                        client_order_id,
+                        causation_id,
+                        |strategy| strategy.cancel_order(client_order_id, None, None),
+                    ) {
                         log::error!(
                             "Failed to dispatch contingent cancel for {client_order_id}: {e}"
                         );
@@ -704,9 +740,22 @@ pub trait Strategy: DataActor {
                 OrderManagerAction::ModifyLocalQuantity { order, quantity } => {
                     let client_order_id = order.client_order_id();
 
-                    if let Err(e) =
-                        self.modify_order(client_order_id, Some(quantity), None, None, None, None)
-                    {
+                    if let Err(e) = with_command_causation(
+                        self,
+                        PendingStrategyCommand::Modify,
+                        client_order_id,
+                        causation_id,
+                        |strategy| {
+                            strategy.modify_order(
+                                client_order_id,
+                                Some(quantity),
+                                None,
+                                None,
+                                None,
+                                None,
+                            )
+                        },
+                    ) {
                         log::error!(
                             "Failed to dispatch contingent modify for {client_order_id}: {e}"
                         );
@@ -1136,6 +1185,7 @@ pub trait Strategy: DataActor {
             UUID4::new(),
             ts_now,
             ts_now,
+            None,
         );
 
         log::warn!(
@@ -1302,7 +1352,13 @@ pub trait Strategy: DataActor {
 
         log::info!("GTD order {client_order_id} expired");
 
-        if let Err(e) = self.cancel_order(order.client_order_id(), None, None) {
+        if let Err(e) = with_command_causation(
+            self,
+            PendingStrategyCommand::Cancel,
+            order.client_order_id(),
+            Some(event.event_id),
+            |strategy| strategy.cancel_order(order.client_order_id(), None, None),
+        ) {
             log::error!("Failed to cancel expired GTD order {client_order_id}: {e}");
         }
     }
@@ -1376,98 +1432,167 @@ where
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) -> anyhow::Result<()> {
-        let (trader_id, strategy_id) = {
-            let core = StrategyNative::strategy_core_mut(self);
-            (registered_trader_id(core)?, registered_strategy_id(core)?)
-        };
-
-        let params = params.filter(|params| !params.is_empty());
-
-        let (order, local_algo_id, client_id) = order_for_command(
-            StrategyNative::strategy_core(self),
+        let causation_id =
+            take_command_causation(self, PendingStrategyCommand::Modify, client_order_id);
+        modify_order_with_causation(
+            self,
             client_order_id,
-            client_id,
-        )
-        .map_err(|e| anyhow::anyhow!("Cannot modify order: {e}"))?;
-
-        let mut updating = false;
-        if quantity.is_some_and(|q| q != order.quantity() || order.is_pending_update()) {
-            updating = true;
-        }
-
-        if let Some(price) = price {
-            if !LIMIT_ORDER_TYPES.contains(&order.order_type()) {
-                anyhow::bail!("{} orders do not have a LIMIT price", order.order_type());
-            }
-
-            if Some(price) != order.price() {
-                updating = true;
-            }
-        }
-
-        if let Some(trigger_price) = trigger_price {
-            if !has_trigger_price(order.order_type()) {
-                anyhow::bail!(
-                    "{} orders do not have a STOP trigger price",
-                    order.order_type()
-                );
-            }
-
-            if Some(trigger_price) != order.trigger_price() {
-                updating = true;
-            }
-        }
-
-        if !updating {
-            anyhow::bail!(
-                "Cannot create command ModifyOrder: quantity, price, and trigger were either None \
-                or the same as existing values"
-            );
-        }
-
-        if order.is_closed() || order.is_pending_cancel() {
-            log::warn!(
-                "Cannot create command ModifyOrder: state is {:?}, {order:?}",
-                order.status()
-            );
-            return Ok(());
-        }
-
-        let command_id = UUID4::new();
-        let pending_quantity = order.pending_update_quantity(quantity);
-        if !self.mark_order_pending_update(&order, command_id, pending_quantity)? {
-            return Ok(());
-        }
-
-        let command = ModifyOrder::new(
-            trader_id,
-            client_id,
-            strategy_id,
-            order.instrument_id(),
-            order.client_order_id(),
-            order.venue_order_id(),
             quantity,
             price,
             trigger_price,
-            command_id,
-            StrategyNative::strategy_core_mut(self)
-                .clock_mut()
-                .timestamp_ns(),
+            client_id,
             params,
-            None, // correlation_id
-        );
+            causation_id,
+        )
+    }
+}
 
-        if order.emulation_trigger().is_some() || order.is_emulated() {
-            send_emulator_command(TradingCommand::ModifyOrder(command));
-        } else if let Some(algo_id) = local_algo_id {
-            let endpoint = format!("{algo_id}.execute");
-            msgbus::send_any(endpoint.into(), &TradingCommand::ModifyOrder(command));
-        } else {
-            send_risk_command(TradingCommand::ModifyOrder(command));
+fn with_command_causation<T, R>(
+    strategy: &mut T,
+    command: PendingStrategyCommand,
+    client_order_id: ClientOrderId,
+    causation_id: Option<UUID4>,
+    f: impl FnOnce(&mut T) -> R,
+) -> R
+where
+    T: StrategyNative + ?Sized,
+{
+    let scoped = causation_id.map(|id| (command, client_order_id, id));
+    let previous = std::mem::replace(
+        &mut StrategyNative::strategy_core_mut(strategy).pending_command_causation,
+        scoped,
+    );
+    let result = f(strategy);
+    StrategyNative::strategy_core_mut(strategy).pending_command_causation = previous;
+    result
+}
+
+fn take_command_causation<T>(
+    strategy: &mut T,
+    command: PendingStrategyCommand,
+    client_order_id: ClientOrderId,
+) -> Option<UUID4>
+where
+    T: StrategyNative + ?Sized,
+{
+    let slot = &mut StrategyNative::strategy_core_mut(strategy).pending_command_causation;
+    match *slot {
+        Some((expected_command, expected_id, causation_id))
+            if expected_command == command && expected_id == client_order_id =>
+        {
+            *slot = None;
+            Some(causation_id)
+        }
+        _ => None,
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn modify_order_with_causation<T>(
+    strategy: &mut T,
+    client_order_id: ClientOrderId,
+    quantity: Option<Quantity>,
+    price: Option<Price>,
+    trigger_price: Option<Price>,
+    client_id: Option<ClientId>,
+    params: Option<Params>,
+    causation_id: Option<UUID4>,
+) -> anyhow::Result<()>
+where
+    T: Strategy + StrategyNative + ?Sized,
+{
+    let (trader_id, strategy_id) = {
+        let core = StrategyNative::strategy_core_mut(strategy);
+        (registered_trader_id(core)?, registered_strategy_id(core)?)
+    };
+
+    let params = params.filter(|params| !params.is_empty());
+
+    let (order, local_algo_id, client_id) = order_for_command(
+        StrategyNative::strategy_core(strategy),
+        client_order_id,
+        client_id,
+    )
+    .map_err(|e| anyhow::anyhow!("Cannot modify order: {e}"))?;
+
+    let mut updating = false;
+    if quantity.is_some_and(|q| q != order.quantity() || order.is_pending_update()) {
+        updating = true;
+    }
+
+    if let Some(price) = price {
+        if !LIMIT_ORDER_TYPES.contains(&order.order_type()) {
+            anyhow::bail!("{} orders do not have a LIMIT price", order.order_type());
         }
 
-        Ok(())
+        if Some(price) != order.price() {
+            updating = true;
+        }
     }
+
+    if let Some(trigger_price) = trigger_price {
+        if !has_trigger_price(order.order_type()) {
+            anyhow::bail!(
+                "{} orders do not have a STOP trigger price",
+                order.order_type()
+            );
+        }
+
+        if Some(trigger_price) != order.trigger_price() {
+            updating = true;
+        }
+    }
+
+    if !updating {
+        anyhow::bail!(
+            "Cannot create command ModifyOrder: quantity, price, and trigger were either None \
+            or the same as existing values"
+        );
+    }
+
+    if order.is_closed() || order.is_pending_cancel() {
+        log::warn!(
+            "Cannot create command ModifyOrder: state is {:?}, {order:?}",
+            order.status()
+        );
+        return Ok(());
+    }
+
+    let command_id = UUID4::new();
+    let pending_quantity = order.pending_update_quantity(quantity);
+    if !strategy.mark_order_pending_update(&order, command_id, pending_quantity)? {
+        return Ok(());
+    }
+
+    let command = ModifyOrder::new(
+        trader_id,
+        client_id,
+        strategy_id,
+        order.instrument_id(),
+        order.client_order_id(),
+        order.venue_order_id(),
+        quantity,
+        price,
+        trigger_price,
+        command_id,
+        StrategyNative::strategy_core_mut(strategy)
+            .clock_mut()
+            .timestamp_ns(),
+        params,
+        None, // correlation_id
+        causation_id,
+    );
+
+    if order.emulation_trigger().is_some() || order.is_emulated() {
+        send_emulator_command(TradingCommand::ModifyOrder(command));
+    } else if let Some(algo_id) = local_algo_id {
+        let endpoint = format!("{algo_id}.execute");
+        msgbus::send_any(endpoint.into(), &TradingCommand::ModifyOrder(command));
+    } else {
+        send_risk_command(TradingCommand::ModifyOrder(command));
+    }
+
+    Ok(())
 }
 
 impl<T> StrategyIdentityBinding for T
@@ -1646,6 +1771,7 @@ where
             UUID4::new(),
             ts_init,
             None, // correlation_id
+            None, // causation_id
         );
 
         if has_emulated_order {
@@ -1761,6 +1887,7 @@ where
         }
 
         let params = params.filter(|params| !params.is_empty());
+        let batch_command_id = UUID4::new();
         let mut modifies = Vec::with_capacity(orders.len());
 
         for (order, (_, quantity, price, trigger_price)) in orders.into_iter().zip(updates) {
@@ -1770,7 +1897,7 @@ where
                 continue;
             }
 
-            modifies.push(ModifyOrder::new(
+            let modify = ModifyOrder::new(
                 trader_id,
                 client_id,
                 strategy_id,
@@ -1784,7 +1911,10 @@ where
                 ts_init,
                 params.clone(),
                 None, // correlation_id
-            ));
+                Some(batch_command_id),
+            );
+
+            modifies.push(modify);
         }
 
         if modifies.is_empty() {
@@ -1798,15 +1928,88 @@ where
             strategy_id,
             instrument_id,
             modifies,
-            UUID4::new(),
+            batch_command_id,
             ts_init,
             params,
             None, // correlation_id
+            None, // causation_id
         );
 
         send_risk_command(TradingCommand::ModifyOrders(command));
         Ok(())
     }
+}
+
+fn cancel_order_with_causation<T>(
+    strategy: &mut T,
+    client_order_id: ClientOrderId,
+    client_id: Option<ClientId>,
+    params: Option<Params>,
+    causation_id: Option<UUID4>,
+) -> anyhow::Result<()>
+where
+    T: Strategy + StrategyNative + ?Sized,
+{
+    let (trader_id, strategy_id, ts_init) = {
+        let core = StrategyNative::strategy_core_mut(strategy);
+
+        (
+            registered_trader_id(core)?,
+            registered_strategy_id(core)?,
+            core.clock_mut().timestamp_ns(),
+        )
+    };
+
+    let params = params.filter(|params| !params.is_empty());
+
+    let (order, local_algo_id, client_id) = order_for_command(
+        StrategyNative::strategy_core(strategy),
+        client_order_id,
+        client_id,
+    )
+    .map_err(|e| anyhow::anyhow!("Cannot cancel order: {e}"))?;
+
+    let command_id = UUID4::new();
+    if !strategy.mark_order_pending_cancel(&order, command_id)? {
+        return Ok(());
+    }
+
+    let command = CancelOrder::new(
+        trader_id,
+        client_id,
+        strategy_id,
+        order.instrument_id(),
+        order.client_order_id(),
+        order.venue_order_id(),
+        command_id,
+        ts_init,
+        params,
+        None, // correlation_id
+        causation_id,
+    );
+
+    if order.emulation_trigger().is_some() || order.is_emulated() {
+        send_emulator_command(TradingCommand::CancelOrder(command));
+    } else if let Some(algo_id) = local_algo_id {
+        let endpoint = format!("{algo_id}.execute");
+        msgbus::send_any(endpoint.into(), &TradingCommand::CancelOrder(command));
+    } else {
+        send_exec_command(TradingCommand::CancelOrder(command));
+    }
+
+    if StrategyNative::strategy_core(strategy)
+        .config
+        .manage_gtd_expiry
+        && order.time_in_force() == TimeInForce::Gtd
+        && StrategyNative::strategy_core(strategy)
+            .cache_ref()
+            .is_order_pending_cancel_local(&order.client_order_id())
+        && strategy.has_gtd_expiry_timer(&order.client_order_id())
+    {
+        strategy.cancel_gtd_expiry(&order.client_order_id());
+    }
+
+    Ok(())
 }
 
 impl<T> StrategyCancelBinding for T
@@ -1819,63 +2022,9 @@ where
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) -> anyhow::Result<()> {
-        let (trader_id, strategy_id, ts_init) = {
-            let core = StrategyNative::strategy_core_mut(self);
-
-            (
-                registered_trader_id(core)?,
-                registered_strategy_id(core)?,
-                core.clock_mut().timestamp_ns(),
-            )
-        };
-
-        let params = params.filter(|params| !params.is_empty());
-
-        let (order, local_algo_id, client_id) = order_for_command(
-            StrategyNative::strategy_core(self),
-            client_order_id,
-            client_id,
-        )
-        .map_err(|e| anyhow::anyhow!("Cannot cancel order: {e}"))?;
-
-        let command_id = UUID4::new();
-        if !self.mark_order_pending_cancel(&order, command_id)? {
-            return Ok(());
-        }
-
-        let command = CancelOrder::new(
-            trader_id,
-            client_id,
-            strategy_id,
-            order.instrument_id(),
-            order.client_order_id(),
-            order.venue_order_id(),
-            command_id,
-            ts_init,
-            params,
-            None, // correlation_id
-        );
-
-        if order.emulation_trigger().is_some() || order.is_emulated() {
-            send_emulator_command(TradingCommand::CancelOrder(command));
-        } else if let Some(algo_id) = local_algo_id {
-            let endpoint = format!("{algo_id}.execute");
-            msgbus::send_any(endpoint.into(), &TradingCommand::CancelOrder(command));
-        } else {
-            send_exec_command(TradingCommand::CancelOrder(command));
-        }
-
-        if StrategyNative::strategy_core(self).config.manage_gtd_expiry
-            && order.time_in_force() == TimeInForce::Gtd
-            && StrategyNative::strategy_core(self)
-                .cache_ref()
-                .is_order_pending_cancel_local(&order.client_order_id())
-            && self.has_gtd_expiry_timer(&order.client_order_id())
-        {
-            self.cancel_gtd_expiry(&order.client_order_id());
-        }
-
-        Ok(())
+        let causation_id =
+            take_command_causation(self, PendingStrategyCommand::Cancel, client_order_id);
+        cancel_order_with_causation(self, client_order_id, client_id, params, causation_id)
     }
 
     fn binding_cancel_orders(
@@ -1926,6 +2075,7 @@ where
             }
         }
 
+        let batch_command_id = UUID4::new();
         let mut cancels = Vec::with_capacity(orders.len());
 
         for order in orders {
@@ -1934,7 +2084,7 @@ where
                 continue;
             }
 
-            cancels.push(CancelOrder::new(
+            let cancel = CancelOrder::new(
                 trader_id,
                 client_id,
                 strategy_id,
@@ -1945,7 +2095,10 @@ where
                 ts_init,
                 params.clone(),
                 None, // correlation_id
-            ));
+                Some(batch_command_id),
+            );
+
+            cancels.push(cancel);
         }
 
         if cancels.is_empty() {
@@ -1959,10 +2112,11 @@ where
             strategy_id,
             instrument_id,
             cancels,
-            UUID4::new(),
+            batch_command_id,
             ts_init,
             params,
             None, // correlation_id
+            None, // causation_id
         );
 
         send_exec_command(TradingCommand::CancelOrders(command));
@@ -1997,6 +2151,7 @@ where
                 ts_init,
                 params,
                 Some(command_id),
+                None,
             );
 
             send_exec_command(TradingCommand::CancelAllOrders(command));
@@ -2195,18 +2350,17 @@ where
             return Ok(());
         };
 
-        let order = core.order_factory().try_market(
-            position.instrument_id,
-            closing_side,
-            quantity,
-            time_in_force,
-            reduce_only.or(Some(true)),
-            quote_quantity,
-            None,
-            None,
-            tags,
-            None,
-        )?;
+        let order = core
+            .order_factory()
+            .try_market()
+            .instrument_id(position.instrument_id)
+            .order_side(closing_side)
+            .quantity(quantity)
+            .maybe_time_in_force(time_in_force)
+            .maybe_reduce_only(reduce_only.or(Some(true)))
+            .maybe_quote_quantity(quote_quantity)
+            .maybe_tags(tags)
+            .call()?;
 
         self.submit_order(order, Some(position.id), client_id, params)
     }
@@ -2270,18 +2424,17 @@ where
                 continue;
             };
 
-            let order = core.order_factory().try_market(
-                pos_instrument_id,
-                closing_side,
-                quantity,
-                time_in_force,
-                reduce_only.or(Some(true)),
-                quote_quantity,
-                None,
-                None,
-                tags.clone(),
-                None,
-            )?;
+            let order = core
+                .order_factory()
+                .try_market()
+                .instrument_id(pos_instrument_id)
+                .order_side(closing_side)
+                .quantity(quantity)
+                .maybe_time_in_force(time_in_force)
+                .maybe_reduce_only(reduce_only.or(Some(true)))
+                .maybe_quote_quantity(quote_quantity)
+                .maybe_tags(tags.clone())
+                .call()?;
 
             self.submit_order(order, Some(pos_id), client_id, params.clone())?;
         }
@@ -2313,6 +2466,7 @@ where
             ts_init,
             params,
             None, // correlation_id
+            None, // causation_id
         );
 
         send_exec_command(TradingCommand::QueryAccount(command));
@@ -2342,6 +2496,7 @@ where
             ts_init,
             params,
             None, // correlation_id
+            None, // causation_id
         );
 
         send_exec_command(TradingCommand::QueryOrder(command));
@@ -3004,6 +3159,7 @@ where
         UUID4::new(),
         ts_init,
         None, // correlation_id
+        None, // causation_id
     );
 
     if order.emulation_trigger().is_some() {
@@ -3105,7 +3261,7 @@ pub(crate) fn maintain_order_event<T: Strategy + StrategyNative + ?Sized>(
         }
     };
 
-    strategy.dispatch_manager_actions(manager_actions);
+    strategy.dispatch_manager_actions(manager_actions, Some(event.event_id()));
 
     true
 }
@@ -3291,7 +3447,7 @@ fn required_account_id(order: &OrderAny, operation: &str) -> anyhow::Result<Acco
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, rc::Rc, sync::Mutex};
+    use std::{cell::RefCell, fmt::Debug, rc::Rc, sync::Mutex};
 
     use nautilus_common::{
         actor::{
@@ -4048,6 +4204,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::default(),
             None, // correlation_id
+            None, // causation_id
         )
     }
 
@@ -4418,27 +4575,30 @@ mod tests {
             get_any_saving_handler::<TradingCommand>(Some(Ustr::from("TWAP.execute")));
         msgbus::register_any("TWAP.execute".into(), algorithm_handler);
 
-        strategy.dispatch_manager_actions(vec![
-            OrderManagerAction::CancelLocal(missing_cancel_order),
-            OrderManagerAction::PublishInitialized(OrderEventAny::Initialized(
-                initialized_order.init_event().clone(),
-            )),
-            OrderManagerAction::SubmitToEmulator(make_submit_command(&emulator_order)),
-            OrderManagerAction::SubmitToRisk(make_submit_command(&risk_order)),
-            OrderManagerAction::SubmitToAlgorithm {
-                command: make_submit_command(&algorithm_order),
-                exec_algorithm_id: ExecAlgorithmId::from("TWAP"),
-            },
-            OrderManagerAction::CancelLocal(cancel_order.clone()),
-            OrderManagerAction::ModifyLocalQuantity {
-                order: modify_order.clone(),
-                quantity: Quantity::from(50_000),
-            },
-            OrderManagerAction::ModifyLocalQuantity {
-                order: modify_order.clone(),
-                quantity: Quantity::from(100_000),
-            },
-        ]);
+        strategy.dispatch_manager_actions(
+            vec![
+                OrderManagerAction::CancelLocal(missing_cancel_order),
+                OrderManagerAction::PublishInitialized(OrderEventAny::Initialized(
+                    initialized_order.init_event().clone(),
+                )),
+                OrderManagerAction::SubmitToEmulator(make_submit_command(&emulator_order)),
+                OrderManagerAction::SubmitToRisk(make_submit_command(&risk_order)),
+                OrderManagerAction::SubmitToAlgorithm {
+                    command: make_submit_command(&algorithm_order),
+                    exec_algorithm_id: ExecAlgorithmId::from("TWAP"),
+                },
+                OrderManagerAction::CancelLocal(cancel_order.clone()),
+                OrderManagerAction::ModifyLocalQuantity {
+                    order: modify_order.clone(),
+                    quantity: Quantity::from(50_000),
+                },
+                OrderManagerAction::ModifyLocalQuantity {
+                    order: modify_order.clone(),
+                    quantity: Quantity::from(100_000),
+                },
+            ],
+            None,
+        );
         msgbus::unsubscribe_order_events(order_topic.into(), &order_handler);
 
         let order_events = order_events.get_messages();
@@ -5471,6 +5631,7 @@ mod tests {
                 Some(params),
                 command.command_id,
                 ts_init,
+                None,
                 None,
             ),
         );
@@ -9226,24 +9387,16 @@ mod tests {
         );
 
         let limit = || {
-            strategy.order().limit(
-                InstrumentId::from("BTCUSDT.BINANCE"),
-                OrderSide::Buy,
-                Quantity::from(1),
-                Price::from("10000.00"),
-                Some(TimeInForce::Gtd),
-                Some(UnixNanos::from(1_000)),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
+            strategy
+                .order()
+                .limit()
+                .instrument_id(InstrumentId::from("BTCUSDT.BINANCE"))
+                .order_side(OrderSide::Buy)
+                .quantity(Quantity::from(1))
+                .price(Price::from("10000.00"))
+                .time_in_force(TimeInForce::Gtd)
+                .expire_time(UnixNanos::from(1_000))
+                .call()
         };
 
         let orders = vec![limit(), limit()];
@@ -9290,32 +9443,42 @@ mod tests {
         let initialized = portfolio.is_initialized();
         strategy
             .submit_order_list(
-                vec![strategy.order().market(
-                    InstrumentId::from("BTCUSDT.BINANCE"),
-                    OrderSide::Buy,
-                    Quantity::from(1),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                )],
+                vec![
+                    strategy
+                        .order()
+                        .market()
+                        .instrument_id(InstrumentId::from("BTCUSDT.BINANCE"))
+                        .order_side(OrderSide::Buy)
+                        .quantity(Quantity::from(1))
+                        .call(),
+                ],
                 None,
                 None,
                 None,
             )
             .unwrap();
+        strategy
+            .submit_order_list_with(vec![
+                strategy
+                    .order()
+                    .market()
+                    .instrument_id(InstrumentId::from("BTCUSDT.BINANCE"))
+                    .order_side(OrderSide::Buy)
+                    .quantity(Quantity::from(1))
+                    .call(),
+            ])
+            .call()
+            .unwrap();
 
         assert!(!initialized);
-        assert_eq!(messages.get_messages().len(), 1);
+        assert_eq!(messages.get_messages().len(), 2);
     }
 
     #[derive(Debug)]
     struct CommandOverrideStrategy {
         core: StrategyCore,
         canceled: Vec<ClientOrderId>,
+        modified: Vec<(ClientOrderId, Option<Quantity>)>,
         submitted: Vec<Option<PositionId>>,
     }
 
@@ -9329,6 +9492,19 @@ mod tests {
             _params: Option<Params>,
         ) -> anyhow::Result<()> {
             self.canceled.push(client_order_id);
+            Ok(())
+        }
+
+        fn modify_order(
+            &mut self,
+            client_order_id: ClientOrderId,
+            quantity: Option<Quantity>,
+            _price: Option<Price>,
+            _trigger_price: Option<Price>,
+            _client_id: Option<ClientId>,
+            _params: Option<Params>,
+        ) -> anyhow::Result<()> {
+            self.modified.push((client_order_id, quantity));
             Ok(())
         }
 
@@ -9353,6 +9529,7 @@ mod tests {
                 ..Default::default()
             }),
             canceled: Vec::new(),
+            modified: Vec::new(),
             submitted: Vec::new(),
         };
 
@@ -9410,6 +9587,84 @@ mod tests {
 
         assert_eq!(strategy.canceled, [order.client_order_id()]);
         assert_eq!(strategy.submitted, [Some(position.id), Some(position.id)]);
+
+        let gtd_timer = Ustr::from(&format!("GTD-EXPIRY:{}", order.client_order_id()));
+        strategy
+            .core
+            .gtd_timers
+            .insert(order.client_order_id(), gtd_timer);
+        strategy.expire_gtd_order(TimeEvent::new(
+            gtd_timer,
+            UUID4::new(),
+            UnixNanos::from(10),
+            UnixNanos::from(10),
+        ));
+        strategy.dispatch_manager_actions(
+            vec![
+                OrderManagerAction::CancelLocal(order.clone()),
+                OrderManagerAction::ModifyLocalQuantity {
+                    order: order.clone(),
+                    quantity: Quantity::from(2),
+                },
+            ],
+            Some(UUID4::new()),
+        );
+
+        assert_eq!(
+            strategy.canceled,
+            [
+                order.client_order_id(),
+                order.client_order_id(),
+                order.client_order_id(),
+            ],
+        );
+        assert_eq!(
+            strategy.modified,
+            [(order.client_order_id(), Some(Quantity::from(2)))],
+        );
+        assert_eq!(strategy.core.pending_command_causation, None);
+
+        // Unrelated operation or order ID must not steal the scoped causation
+        let scoped_cause = UUID4::new();
+        let other_id = ClientOrderId::from("O-OVERRIDE-OTHER");
+        with_command_causation(
+            &mut strategy,
+            PendingStrategyCommand::Cancel,
+            order.client_order_id(),
+            Some(scoped_cause),
+            |strategy| {
+                assert_eq!(
+                    take_command_causation(
+                        strategy,
+                        PendingStrategyCommand::Modify,
+                        order.client_order_id(),
+                    ),
+                    None,
+                );
+                assert_eq!(
+                    take_command_causation(strategy, PendingStrategyCommand::Cancel, other_id),
+                    None,
+                );
+                assert_eq!(
+                    take_command_causation(
+                        strategy,
+                        PendingStrategyCommand::Cancel,
+                        order.client_order_id(),
+                    ),
+                    Some(scoped_cause),
+                );
+                assert_eq!(
+                    take_command_causation(
+                        strategy,
+                        PendingStrategyCommand::Cancel,
+                        order.client_order_id(),
+                    ),
+                    None,
+                );
+            },
+        );
+
+        assert_eq!(strategy.core.pending_command_causation, None);
     }
 
     #[rstest]
@@ -10869,5 +11124,236 @@ mod tests {
             vec![Some(Quantity::from(200_000)), Some(Quantity::from(200_000))]
         );
         assert!(messages.get_messages().is_empty());
+    }
+
+    #[rstest]
+    fn test_write_rust_strategy_guide_example_submits_market_order() {
+        struct MyStrategy {
+            core: StrategyCore,
+            instrument_id: InstrumentId,
+            trade_size: Quantity,
+        }
+
+        impl MyStrategy {
+            fn new(instrument_id: InstrumentId) -> Self {
+                let config = StrategyConfig {
+                    strategy_id: Some(StrategyId::from("MY_STRAT-001")),
+                    order_id_tag: Some("001".to_string()),
+                    ..Default::default()
+                };
+
+                Self {
+                    core: StrategyCore::new(config),
+                    instrument_id,
+                    trade_size: Quantity::from("1.0"),
+                }
+            }
+        }
+
+        nautilus_strategy!(MyStrategy);
+
+        impl Debug for MyStrategy {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct(stringify!(MyStrategy)).finish()
+            }
+        }
+
+        impl DataActor for MyStrategy {
+            fn on_start(&mut self) -> anyhow::Result<()> {
+                self.subscribe_quotes(self.instrument_id, None, None);
+                Ok(())
+            }
+
+            fn on_quote(&mut self, _quote: &QuoteTick) -> anyhow::Result<()> {
+                let order = self
+                    .order()
+                    .market()
+                    .instrument_id(self.instrument_id)
+                    .order_side(OrderSide::Buy)
+                    .quantity(self.trade_size)
+                    .call();
+                self.submit_order_with(order).call()?;
+                Ok(())
+            }
+        }
+
+        let instrument = InstrumentAny::CurrencyPair(currency_pair_btcusdt());
+        let instrument_id = instrument.id();
+        let mut strategy = MyStrategy::new(instrument_id);
+
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        cache.borrow_mut().add_instrument(instrument).unwrap();
+
+        let portfolio = Rc::new(RefCell::new(Portfolio::new(
+            clock.clone(),
+            cache.clone(),
+            None,
+        )));
+
+        strategy
+            .core
+            .register(TraderId::from("TRADER-001"), clock, cache, portfolio)
+            .unwrap();
+        strategy.initialize().unwrap();
+
+        let (handler, messages): (_, TypedIntoMessageSavingHandler<TradingCommand>) =
+            get_typed_into_message_saving_handler(Some(Ustr::from("RiskEngine.queue_execute")));
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::risk_engine_queue_execute(),
+            handler,
+        );
+
+        let quote = QuoteTick::new(
+            instrument_id,
+            Price::from("50000.00"),
+            Price::from("50001.00"),
+            Quantity::from("1.000"),
+            Quantity::from("1.000"),
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+        );
+
+        strategy.on_quote(&quote).unwrap();
+
+        let commands = messages.get_messages();
+
+        let [TradingCommand::SubmitOrder(command)] = commands.as_slice() else {
+            panic!("Expected one SubmitOrder command, was {commands:?}");
+        };
+
+        assert_eq!(command.instrument_id, instrument_id);
+        assert_eq!(command.order_init.order_type, OrderType::Market);
+        assert_eq!(command.order_init.order_side, OrderSide::Buy);
+        assert_eq!(command.order_init.quantity, Quantity::from("1.0"));
+        assert_eq!(command.order_init.time_in_force, TimeInForce::Gtc);
+        assert!(!command.order_init.reduce_only);
+        assert!(!command.order_init.quote_quantity);
+        assert_eq!(command.position_id, None);
+        assert_eq!(command.client_id, None);
+        assert_eq!(command.params, None);
+    }
+
+    #[rstest]
+    fn test_submit_order_with_and_list_with_forward_to_overridden_hooks() {
+        type SubmittedOrderRecord = (
+            ClientOrderId,
+            Option<PositionId>,
+            Option<ClientId>,
+            Option<Params>,
+        );
+        type SubmittedListRecord = (
+            Vec<ClientOrderId>,
+            Option<PositionId>,
+            Option<ClientId>,
+            Option<Params>,
+        );
+
+        #[derive(Debug)]
+        struct SubmitOverrideStrategy {
+            core: StrategyCore,
+            orders: Vec<SubmittedOrderRecord>,
+            lists: Vec<SubmittedListRecord>,
+        }
+
+        impl DataActor for SubmitOverrideStrategy {}
+
+        nautilus_strategy!(SubmitOverrideStrategy, {
+            fn submit_order(
+                &mut self,
+                order: OrderAny,
+                position_id: Option<PositionId>,
+                client_id: Option<ClientId>,
+                params: Option<Params>,
+            ) -> anyhow::Result<()> {
+                self.orders
+                    .push((order.client_order_id(), position_id, client_id, params));
+                Ok(())
+            }
+
+            fn submit_order_list(
+                &mut self,
+                orders: Vec<OrderAny>,
+                position_id: Option<PositionId>,
+                client_id: Option<ClientId>,
+                params: Option<Params>,
+            ) -> anyhow::Result<()> {
+                let ids = orders.iter().map(Order::client_order_id).collect();
+                self.lists.push((ids, position_id, client_id, params));
+                Ok(())
+            }
+        });
+
+        let mut strategy = SubmitOverrideStrategy {
+            core: StrategyCore::new(StrategyConfig::default()),
+            orders: Vec::new(),
+            lists: Vec::new(),
+        };
+
+        let pos_id = PositionId::from("P-BUILDER-1");
+        let client_id = ClientId::from("EXEC-1");
+        let params = Params::new([("tag".to_string(), serde_json::json!("v1"))].into());
+        let order_1 = make_initialized_market_order("O-OVR-1");
+        let order_2 = make_initialized_market_order("O-OVR-2");
+        let order_3 = make_initialized_market_order("O-OVR-3");
+        let order_4 = make_initialized_market_order("O-OVR-4");
+        let order_5 = make_initialized_market_order("O-OVR-5");
+
+        strategy.submit_order_with(order_1.clone()).call().unwrap();
+        let builder = strategy
+            .submit_order_with(order_2.clone())
+            .position_id(pos_id)
+            .maybe_position_id(None)
+            .maybe_client_id(Some(client_id))
+            .maybe_params(Some(params.clone()));
+        assert!(format!("{builder:?}").contains("SubmitOrderBuilder"));
+        builder.call().unwrap();
+
+        strategy
+            .submit_order_list_with(vec![order_3.clone()])
+            .call()
+            .unwrap();
+        let list_builder = strategy
+            .submit_order_list_with(vec![order_4.clone()])
+            .maybe_position_id(Some(pos_id))
+            .client_id(client_id)
+            .maybe_client_id(None)
+            .params(params.clone())
+            .maybe_params(None);
+        assert!(format!("{list_builder:?}").contains("SubmitOrderListBuilder"));
+        list_builder.call().unwrap();
+        strategy
+            .submit_order_list_with(vec![order_5.clone()])
+            .position_id(pos_id)
+            .client_id(client_id)
+            .params(params.clone())
+            .call()
+            .unwrap();
+
+        assert_eq!(
+            strategy.orders,
+            vec![
+                (order_1.client_order_id(), None, None, None),
+                (
+                    order_2.client_order_id(),
+                    None,
+                    Some(client_id),
+                    Some(params.clone()),
+                ),
+            ]
+        );
+        assert_eq!(
+            strategy.lists,
+            vec![
+                (vec![order_3.client_order_id()], None, None, None),
+                (vec![order_4.client_order_id()], Some(pos_id), None, None),
+                (
+                    vec![order_5.client_order_id()],
+                    Some(pos_id),
+                    Some(client_id),
+                    Some(params),
+                ),
+            ]
+        );
     }
 }

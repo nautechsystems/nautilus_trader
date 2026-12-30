@@ -34,6 +34,7 @@ def test_execution_engine_config_defaults() -> None:
     assert config.snapshot_positions is False
     assert config.snapshot_positions_interval_secs is None
     assert config.allow_overfills is False
+    assert config.filter_unclaimed_external_orders is False
     assert config.purge_from_database is False
     assert config.debug is False
 
@@ -51,6 +52,7 @@ def test_execution_engine_config_with_overrides() -> None:
         snapshot_positions=True,
         snapshot_positions_interval_secs=5.0,
         allow_overfills=True,
+        filter_unclaimed_external_orders=True,
         external_clients=[client_id],
         purge_closed_orders_interval_mins=1,
         purge_closed_orders_buffer_mins=2,
@@ -68,6 +70,7 @@ def test_execution_engine_config_with_overrides() -> None:
     assert config.snapshot_positions is True
     assert config.snapshot_positions_interval_secs == 5.0
     assert config.allow_overfills is True
+    assert config.filter_unclaimed_external_orders is True
     assert config.external_clients == [client_id]
     assert config.purge_closed_orders_interval_mins == 1
     assert config.purge_closed_orders_buffer_mins == 2

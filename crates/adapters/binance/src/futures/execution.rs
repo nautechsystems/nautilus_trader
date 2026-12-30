@@ -574,6 +574,7 @@ impl BinanceFuturesExecutionClient {
         let trader_id = self.core.trader_id;
         let account_id = self.core.account_id;
         let clock = self.clock;
+        let command_id = cmd.command_id;
         let client_order_id = order.client_order_id();
         let strategy_id = order.strategy_id();
         let instrument_id = order.instrument_id();
@@ -607,7 +608,9 @@ impl BinanceFuturesExecutionClient {
             let reason = OrderDeniedReason::ValidationFailed {
                 detail: e.to_string(),
             };
-            self.emitter.emit_order_denied(&order, &reason.to_string());
+
+            self.emitter
+                .emit_order_denied(&order, &reason.to_string(), Some(command_id));
             return Ok(());
         }
 
@@ -700,14 +703,14 @@ impl BinanceFuturesExecutionClient {
                 self_trade_prevention_mode: None,
             };
 
-            self.emitter.emit_order_submitted(&order);
+            self.emitter.emit_order_submitted(&order, Some(command_id));
 
             // Pre-register before sending to avoid response racing the insert
             let request_id = ws_client.next_request_id();
             dispatch_state.pending_requests.insert(
                 request_id.clone(),
                 PendingRequest {
-                    command_id: None,
+                    command_id: Some(command_id),
                     client_order_id,
                     venue_order_id: None,
                     operation: PendingOperation::Place,
@@ -732,7 +735,7 @@ impl BinanceFuturesExecutionClient {
         let http_client = self.http_client.clone();
         let dispatch_state = self.dispatch_state.clone();
 
-        self.emitter.emit_order_submitted(&order);
+        self.emitter.emit_order_submitted(&order, Some(command_id));
 
         self.spawn_task("submit_order", async move {
             let result = if use_algo_api {
@@ -818,6 +821,7 @@ impl BinanceFuturesExecutionClient {
                                 ts_now,
                                 false,
                                 due_post_only,
+                                Some(command_id),
                             );
 
                             dispatch_state.cleanup_terminal(client_order_id);
@@ -927,7 +931,7 @@ impl BinanceFuturesExecutionClient {
                         dispatch_state.pending_requests.remove(&request_id);
                         let ts_now = clock.get_time_ns();
 
-                        let mut rejected = OrderCancelDenied::new(
+                        let rejected = OrderCancelDenied::new(
                             trader_id,
                             command.strategy_id,
                             command.instrument_id,
@@ -942,8 +946,9 @@ impl BinanceFuturesExecutionClient {
                             ts_now,
                             command.venue_order_id,
                             Some(account_id),
+                            Some(command.command_id),
                         );
-                        rejected.causation_id = Some(command.command_id);
+
                         emitter.send_order_event(OrderEventAny::CancelDenied(rejected));
                     })?;
 
@@ -990,7 +995,7 @@ impl BinanceFuturesExecutionClient {
                         CommandFailure::NotSent(reason) => {
                             let ts_now = clock.get_time_ns();
 
-                            let mut rejected = OrderCancelDenied::new(
+                            let rejected = OrderCancelDenied::new(
                                 trader_id,
                                 command.strategy_id,
                                 command.instrument_id,
@@ -1001,15 +1006,15 @@ impl BinanceFuturesExecutionClient {
                                 ts_now,
                                 command.venue_order_id,
                                 Some(account_id),
+                                Some(command.command_id),
                             );
-                            rejected.causation_id = Some(command.command_id);
 
                             emitter.send_order_event(OrderEventAny::CancelDenied(rejected));
                         }
                         CommandFailure::VenueRejected(reason) => {
                             let ts_now = clock.get_time_ns();
 
-                            let mut rejected = OrderCancelRejected::new(
+                            let rejected = OrderCancelRejected::new(
                                 trader_id,
                                 command.strategy_id,
                                 command.instrument_id,
@@ -1021,8 +1026,8 @@ impl BinanceFuturesExecutionClient {
                                 false,
                                 command.venue_order_id,
                                 Some(account_id),
+                                Some(command.command_id),
                             );
-                            rejected.causation_id = Some(command.command_id);
 
                             emitter.send_order_event(OrderEventAny::CancelRejected(rejected));
                         }
@@ -1050,6 +1055,8 @@ impl BinanceFuturesExecutionClient {
                 Some(&self.core.account_id),
                 cmd.order_side,
             ) {
+                let cancel_all_id = cmd.causation_id.unwrap_or(cmd.command_id);
+
                 let cancel = CancelOrder {
                     trader_id: order.trader_id(),
                     client_id: cmd.client_id,
@@ -1057,7 +1064,7 @@ impl BinanceFuturesExecutionClient {
                     instrument_id: order.instrument_id(),
                     client_order_id: order.client_order_id(),
                     venue_order_id: order.venue_order_id(),
-                    command_id: cmd.command_id,
+                    command_id: cancel_all_id,
                     ts_init: cmd.ts_init,
                     params: cmd.params.clone(),
                     correlation_id: cmd.correlation_id,
@@ -2845,7 +2852,8 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
         let validated = match validate_order(self, &cmd, &order) {
             Ok(validated) => validated,
             Err(reason) => {
-                self.emitter.emit_order_denied(&order, &reason.to_string());
+                self.emitter
+                    .emit_order_denied(&order, &reason.to_string(), Some(cmd.command_id));
                 return Ok(());
             }
         };
@@ -2865,11 +2873,14 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
         }
 
         let orders = self.core.get_orders_for_list(&cmd.order_list)?;
+        let command_id = cmd.command_id;
+
         let (batch_items, venue_position_ids) = match self.prepare_order_list(&cmd, &orders) {
             Ok(prepared) => prepared,
             Err(reason) => {
                 for order in &orders {
-                    self.emitter.emit_order_denied(order, &reason);
+                    self.emitter
+                        .emit_order_denied(order, &reason, Some(command_id));
                 }
 
                 return Ok(());
@@ -2891,7 +2902,7 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
                 },
             );
 
-            self.emitter.emit_order_submitted(order);
+            self.emitter.emit_order_submitted(order, Some(command_id));
         }
 
         let http_client = self.http_client.clone();
@@ -2905,7 +2916,14 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
             match http_client.submit_order_list(&batch_items).await {
                 Ok(results) => {
                     for (order, result) in orders.iter().zip(results.iter()) {
-                        dispatch_order_list_result(&emitter, &dispatch_state, order, result, clock);
+                        dispatch_order_list_result(
+                            &emitter,
+                            &dispatch_state,
+                            order,
+                            result,
+                            clock,
+                            Some(command_id),
+                        );
                     }
                 }
                 Err(e) => {
@@ -2941,6 +2959,7 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
                                     ts_now,
                                     false,
                                     due_post_only,
+                                    Some(command_id),
                                 );
 
                                 dispatch_state.cleanup_terminal(client_order_id);
@@ -2971,7 +2990,7 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
                 log::warn!("Cannot modify order {}: {reason}", cmd.client_order_id);
                 let ts_init = self.clock.get_time_ns();
 
-                let mut rejected = OrderModifyDenied::new(
+                let rejected = OrderModifyDenied::new(
                     self.core.trader_id,
                     cmd.strategy_id,
                     cmd.instrument_id,
@@ -2982,9 +3001,8 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
                     ts_init,
                     cmd.venue_order_id,
                     Some(self.core.account_id),
+                    Some(cmd.command_id),
                 );
-
-                rejected.causation_id = Some(cmd.command_id);
 
                 self.emitter
                     .send_order_event(OrderEventAny::ModifyDenied(rejected));
@@ -3010,7 +3028,7 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
             );
             let ts_init = self.clock.get_time_ns();
 
-            let mut rejected = OrderModifyDenied::new(
+            let rejected = OrderModifyDenied::new(
                 self.core.trader_id,
                 cmd.strategy_id,
                 cmd.instrument_id,
@@ -3021,9 +3039,8 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
                 ts_init,
                 cmd.venue_order_id,
                 Some(self.core.account_id),
+                Some(cmd.command_id),
             );
-
-            rejected.causation_id = Some(cmd.command_id);
 
             self.emitter
                 .send_order_event(OrderEventAny::ModifyDenied(rejected));
@@ -3086,7 +3103,7 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
                     .inspect_err(|e| {
                         let ts_now = clock.get_time_ns();
 
-                        let mut rejected = OrderModifyDenied::new(
+                        let rejected = OrderModifyDenied::new(
                             trader_id,
                             command.strategy_id,
                             command.instrument_id,
@@ -3101,9 +3118,9 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
                             ts_now,
                             command.venue_order_id,
                             Some(account_id),
+                            Some(command.command_id),
                         );
 
-                        rejected.causation_id = Some(command.command_id);
                         emitter.send_order_event(OrderEventAny::ModifyDenied(rejected));
                     })?;
 
@@ -3167,6 +3184,7 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
                         None,
                         None,
                         false, // is_quote_quantity
+                                            Some(command.command_id),
                     );
 
                     emitter.send_order_event(OrderEventAny::Updated(updated_event));
@@ -3187,7 +3205,7 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
                         CommandFailure::NotSent(reason) => {
                             let ts_now = clock.get_time_ns();
 
-                            let mut rejected = OrderModifyDenied::new(
+                            let rejected = OrderModifyDenied::new(
                                 trader_id,
                                 command.strategy_id,
                                 command.instrument_id,
@@ -3198,16 +3216,15 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
                                 ts_now,
                                 command.venue_order_id,
                                 Some(account_id),
+                                Some(command.command_id),
                             );
-
-                            rejected.causation_id = Some(command.command_id);
 
                             emitter.send_order_event(OrderEventAny::ModifyDenied(rejected));
                         }
                         CommandFailure::VenueRejected(reason) => {
                             let ts_now = clock.get_time_ns();
 
-                            let mut rejected = OrderModifyRejected::new(
+                            let rejected = OrderModifyRejected::new(
                                 trader_id,
                                 command.strategy_id,
                                 command.instrument_id,
@@ -3219,9 +3236,8 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
                                 false,
                                 command.venue_order_id,
                                 Some(account_id),
+                                Some(command.command_id),
                             );
-
-                            rejected.causation_id = Some(command.command_id);
 
                             emitter.send_order_event(OrderEventAny::ModifyRejected(rejected));
                         }
@@ -3377,6 +3393,7 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
                                             Some(venue_order_id),
                                             Some(account_id),
                                             None,
+                                            Some(cancel.command_id),
                                         );
 
                                         emitter.send_order_event(OrderEventAny::Canceled(
@@ -3392,7 +3409,7 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
                                             }
                                             CommandFailure::NotSent(reason) => {
 
-                                                let mut denied = OrderCancelDenied::new(
+                                                let denied = OrderCancelDenied::new(
                                                     trader_id,
                                                     cancel.strategy_id,
                                                     cancel.instrument_id,
@@ -3403,9 +3420,9 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
                                                     cancel.ts_init,
                                                     cancel.venue_order_id,
                                                     Some(account_id),
+                                                    Some(cancel.command_id),
                                                 );
 
-                                                denied.causation_id = Some(cancel.command_id);
                                                 emitter.send_order_event(OrderEventAny::CancelDenied(denied));
                                                 continue;
                                             }
@@ -3413,7 +3430,7 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
                                         };
 
 
-                                        let mut rejected = OrderCancelRejected::new(
+                                        let rejected = OrderCancelRejected::new(
                                             trader_id,
                                             cancel.strategy_id,
                                             cancel.instrument_id,
@@ -3425,9 +3442,8 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
                                             false,
                                             cancel.venue_order_id,
                                             Some(account_id),
+                                            Some(cancel.command_id),
                                         );
-
-                                        rejected.causation_id = Some(cancel.command_id);
 
                                         emitter.send_order_event(OrderEventAny::CancelRejected(
                                             rejected,
@@ -3442,7 +3458,7 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
                                     for cancel in &batch_cancels {
                                         let ts_now = clock.get_time_ns();
 
-                                        let mut rejected = OrderCancelDenied::new(
+                                        let rejected = OrderCancelDenied::new(
                                             trader_id,
                                             cancel.strategy_id,
                                             cancel.instrument_id,
@@ -3453,9 +3469,9 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
                                             ts_now,
                                             cancel.venue_order_id,
                                             Some(account_id),
+                                            Some(cancel.command_id),
                                         );
 
-                                        rejected.causation_id = Some(cancel.command_id);
                                         emitter.send_order_event(OrderEventAny::CancelDenied(
                                             rejected,
                                         ));
@@ -3610,6 +3626,7 @@ impl BinanceFuturesExecutionClient {
                 Some(order.instrument_id()),
                 Some(client_order_id),
                 order.venue_order_id(),
+                None,
                 None,
                 None,
             );
@@ -4921,6 +4938,7 @@ fn dispatch_order_list_result(
     order: &OrderAny,
     result: &BatchOrderResult,
     clock: &'static AtomicTime,
+    causation_id: Option<UUID4>,
 ) {
     match result {
         BatchOrderResult::Success(response) => {
@@ -4962,6 +4980,7 @@ fn dispatch_order_list_result(
                 ts_now,
                 false,
                 false,
+                causation_id,
             );
             dispatch_state.cleanup_terminal(client_order_id);
             emitter.send_order_event(OrderEventAny::Rejected(rejected));
@@ -6113,6 +6132,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::default(),
             None,
+            None,
         );
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -6427,6 +6447,7 @@ mod tests {
             UnixNanos::from(79105),
             None,
             None,
+            None,
         );
 
         let cancel = || {
@@ -6442,6 +6463,7 @@ mod tests {
                     command.ts_init,
                     None,
                     None,
+                    None,
                 )),
                 CancelRoute::All | CancelRoute::AllBySide => {
                     client.cancel_all_orders(CancelAllOrders::new(
@@ -6452,6 +6474,7 @@ mod tests {
                         matches!(route, CancelRoute::AllBySide).then_some(OrderSide::Buy),
                         command.command_id,
                         command.ts_init,
+                        None,
                         None,
                         None,
                     ))
@@ -6636,6 +6659,7 @@ mod tests {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .unwrap();
         wait_for_spawned_tasks(&client).await;
@@ -6736,6 +6760,7 @@ mod tests {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .unwrap();
         wait_for_spawned_tasks(&client).await;
@@ -6785,6 +6810,7 @@ mod tests {
                 Some(OrderSide::Buy),
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))

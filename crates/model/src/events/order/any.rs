@@ -15,7 +15,7 @@
 
 use std::fmt::Display;
 
-use nautilus_core::UnixNanos;
+use nautilus_core::{UUID4, UnixNanos};
 use serde::{Deserialize, Serialize};
 use ustr::Ustr;
 
@@ -333,6 +333,56 @@ impl OrderEventAny {
             Self::Updated(_) => None,
             Self::Filled(_) => None,
             Self::FillVoided(event) => event.reason,
+        }
+    }
+
+    #[must_use]
+    pub fn event_id(&self) -> UUID4 {
+        match self {
+            Self::Initialized(event) => event.event_id,
+            Self::Denied(event) => event.event_id,
+            Self::Emulated(event) => event.event_id,
+            Self::Released(event) => event.event_id,
+            Self::Submitted(event) => event.event_id,
+            Self::Accepted(event) => event.event_id,
+            Self::Rejected(event) => event.event_id,
+            Self::Canceled(event) => event.event_id,
+            Self::Expired(event) => event.event_id,
+            Self::Triggered(event) => event.event_id,
+            Self::PendingUpdate(event) => event.event_id,
+            Self::PendingCancel(event) => event.event_id,
+            Self::ModifyDenied(event) => event.event_id,
+            Self::ModifyRejected(event) => event.event_id,
+            Self::CancelDenied(event) => event.event_id,
+            Self::CancelRejected(event) => event.event_id,
+            Self::Updated(event) => event.event_id,
+            Self::Filled(event) => event.event_id,
+            Self::FillVoided(event) => event.event_id,
+        }
+    }
+
+    #[must_use]
+    pub fn causation_id(&self) -> Option<UUID4> {
+        match self {
+            Self::Initialized(event) => event.causation_id,
+            Self::Denied(event) => event.causation_id,
+            Self::Emulated(event) => event.causation_id,
+            Self::Released(event) => event.causation_id,
+            Self::Submitted(event) => event.causation_id,
+            Self::Accepted(event) => event.causation_id,
+            Self::Rejected(event) => event.causation_id,
+            Self::Canceled(event) => event.causation_id,
+            Self::Expired(event) => event.causation_id,
+            Self::Triggered(event) => event.causation_id,
+            Self::PendingUpdate(event) => event.causation_id,
+            Self::PendingCancel(event) => event.causation_id,
+            Self::ModifyDenied(event) => event.causation_id,
+            Self::ModifyRejected(event) => event.causation_id,
+            Self::CancelDenied(event) => event.causation_id,
+            Self::CancelRejected(event) => event.causation_id,
+            Self::Updated(event) => event.causation_id,
+            Self::Filled(event) => event.causation_id,
+            Self::FillVoided(event) => event.causation_id,
         }
     }
 }

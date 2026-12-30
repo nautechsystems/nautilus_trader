@@ -1,0 +1,9 @@
+{
+  "results": [
+    {
+      "failure_reason": "UNKNOWN_CANCEL_FAILURE_REASON",
+      "order_id": "venue-1",
+      "success": true
+    }
+  ]
+}

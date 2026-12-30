@@ -36,6 +36,7 @@ impl OrderDenied {
     /// any other reason that an otherwise valid order is not able to be submitted.
     #[expect(clippy::too_many_arguments)]
     #[new]
+    #[pyo3(signature = (trader_id, strategy_id, instrument_id, client_order_id, reason, event_id, ts_event, ts_init, causation_id=None))]
     fn py_new(
         trader_id: TraderId,
         strategy_id: StrategyId,
@@ -45,6 +46,7 @@ impl OrderDenied {
         event_id: UUID4,
         ts_event: u64,
         ts_init: u64,
+        causation_id: Option<UUID4>,
     ) -> PyResult<Self> {
         let reason = Ustr::from_str(reason).map_err(to_pyvalue_err)?;
         Ok(Self::new(
@@ -56,6 +58,7 @@ impl OrderDenied {
             event_id,
             ts_event.into(),
             ts_init.into(),
+            causation_id,
         ))
     }
 

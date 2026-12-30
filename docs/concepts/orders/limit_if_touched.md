@@ -27,26 +27,20 @@ use nautilus_model::{
 use ustr::Ustr;
 
 let expire_time = self.clock().timestamp_ns() + DurationNanos::from_mins(60);
-let order = self.order().limit_if_touched(
-    InstrumentId::from("BTCUSDT-PERP.BINANCE"),
-    OrderSide::Buy,
-    Quantity::from(5),
-    Price::from("30100"),
-    Price::from("30150"),
-    Some(TriggerType::LastPrice), // optional (default DEFAULT)
-    Some(TimeInForce::Gtd),       // optional (default GTC)
-    Some(expire_time),            // one hour from now
-    Some(true),                   // post_only (default false)
-    Some(false),                  // reduce_only (default false)
-    None,                         // quote_quantity (default false)
-    None,                         // display_qty
-    None,                         // emulation_trigger
-    None,                         // trigger_instrument_id
-    None,                         // exec_algorithm_id
-    None,                         // exec_algorithm_params
-    Some(vec![Ustr::from("TAKE_PROFIT")]), // tags
-    None,                         // client_order_id
-);
+let order = self
+    .order()
+    .limit_if_touched()
+    .instrument_id(InstrumentId::from("BTCUSDT-PERP.BINANCE"))
+    .order_side(OrderSide::Buy)
+    .quantity(Quantity::from(5))
+    .price(Price::from("30100"))
+    .trigger_price(Price::from("30150"))
+    .trigger_type(TriggerType::LastPrice)  // optional (default DEFAULT)
+    .time_in_force(TimeInForce::Gtd)       // optional (default GTC)
+    .expire_time(expire_time)              // one hour from now
+    .post_only(true)                       // optional (default false)
+    .tags(vec![Ustr::from("TAKE_PROFIT")]) // optional (default None)
+    .call();
 ```
 
 ```python tab="Python"

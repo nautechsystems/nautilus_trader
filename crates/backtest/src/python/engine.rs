@@ -172,6 +172,7 @@ impl PyBacktestEngine {
             liquidation_trigger_ratio = None,
             liquidation_cancel_open_orders = true,
             order_priority_reset_policy = OrderPriorityResetPolicy::PriceChange,
+            defer_option_settlement = true,
         )
     )]
     #[expect(
@@ -216,6 +217,7 @@ impl PyBacktestEngine {
         liquidation_trigger_ratio: Option<f64>,
         liquidation_cancel_open_orders: bool,
         order_priority_reset_policy: OrderPriorityResetPolicy,
+        defer_option_settlement: bool,
     ) -> PyResult<()> {
         let leverages: AHashMap<InstrumentId, Decimal> =
             leverages.map_or_default(|m| m.into_iter().collect());
@@ -276,6 +278,7 @@ impl PyBacktestEngine {
             .use_position_ids(use_position_ids)
             .use_random_ids(use_random_ids)
             .use_reduce_only(use_reduce_only)
+            .use_message_queue(use_message_queue)
             .use_market_order_acks(use_market_order_acks)
             .bar_execution(bar_execution)
             .bar_adaptive_high_low_ordering(bar_adaptive_high_low_ordering)
@@ -286,11 +289,12 @@ impl PyBacktestEngine {
             .queue_position(queue_position)
             .order_priority_reset_policy(order_priority_reset_policy)
             .oto_trigger_mode(oto_trigger_mode)
+            .defer_option_settlement(defer_option_settlement)
             .price_protection_points(price_protection_points.unwrap_or_default())
             .liquidation_enabled(liquidation_enabled)
             .liquidation_trigger_ratio(liquidation_trigger_ratio.unwrap_or(1.0))
             .liquidation_cancel_open_orders(liquidation_cancel_open_orders)
-            .build_simulated(starting_balances, models, modules, use_message_queue)
+            .build_simulated(starting_balances, models, modules)
             .map_err(config_error_to_pyvalue_err)?;
 
         self.0.add_venue(sim_config).map_err(to_pyruntime_err)?;
@@ -1726,6 +1730,7 @@ mod model_tests {
                     None,
                     true,
                     OrderPriorityResetPolicy::PriceChange,
+                    true,
                 )
                 .unwrap();
 

@@ -134,6 +134,7 @@ mod tests {
             end,
             None,
             None,
+            None,
         )
     }
 

@@ -131,6 +131,7 @@ pub enum PendingRequestType {
     Test,
     /// Buy order request.
     Buy {
+        causation_id: Option<UUID4>,
         client_order_id: ClientOrderId,
         trader_id: TraderId,
         strategy_id: StrategyId,
@@ -140,6 +141,7 @@ pub enum PendingRequestType {
     },
     /// Sell order request.
     Sell {
+        causation_id: Option<UUID4>,
         client_order_id: ClientOrderId,
         trader_id: TraderId,
         strategy_id: StrategyId,
@@ -197,6 +199,7 @@ pub enum HandlerCommand {
     Unsubscribe { channels: Vec<String> },
     /// Submit a buy order.
     Buy {
+        causation_id: Option<UUID4>,
         params: DeribitOrderParams,
         client_order_id: ClientOrderId,
         trader_id: TraderId,
@@ -205,6 +208,7 @@ pub enum HandlerCommand {
     },
     /// Submit a sell order.
     Sell {
+        causation_id: Option<UUID4>,
         params: DeribitOrderParams,
         client_order_id: ClientOrderId,
         trader_id: TraderId,
@@ -747,9 +751,15 @@ impl DeribitWsFeedHandler {
         }
     }
 
-    fn track_submit(&mut self, request_id: u64, context: OrderContext) {
+    fn track_submit(
+        &mut self,
+        request_id: u64,
+        context: OrderContext,
+        causation_id: Option<UUID4>,
+    ) {
         let pending = match context.order_side {
             OrderSide::Buy => PendingRequestType::Buy {
+                causation_id,
                 client_order_id: context.client_order_id,
                 trader_id: context.trader_id,
                 strategy_id: context.strategy_id,
@@ -758,6 +768,7 @@ impl DeribitWsFeedHandler {
                 order_type: context.order_type,
             },
             OrderSide::Sell => PendingRequestType::Sell {
+                causation_id,
                 client_order_id: context.client_order_id,
                 trader_id: context.trader_id,
                 strategy_id: context.strategy_id,
@@ -772,6 +783,10 @@ impl DeribitWsFeedHandler {
         self.pending_requests.insert(request_id, pending);
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "event construction preserves order identity and command correlation"
+    )]
     fn order_rejected(
         &self,
         trader_id: TraderId,
@@ -780,6 +795,7 @@ impl DeribitWsFeedHandler {
         client_order_id: ClientOrderId,
         reason: &str,
         due_post_only: bool,
+        causation_id: Option<UUID4>,
     ) -> OrderRejected {
         let ts_init = self.ts_init();
 
@@ -795,6 +811,7 @@ impl DeribitWsFeedHandler {
             ts_init,
             false,
             due_post_only,
+            causation_id,
         )
     }
 
@@ -814,7 +831,7 @@ impl DeribitWsFeedHandler {
     ) -> OrderModifyDenied {
         let ts_init = self.ts_init();
 
-        let mut event = OrderModifyDenied::new(
+        OrderModifyDenied::new(
             trader_id,
             strategy_id,
             instrument_id,
@@ -825,10 +842,8 @@ impl DeribitWsFeedHandler {
             ts_init,
             venue_order_id,
             self.account_id,
-        );
-
-        event.causation_id = causation_id;
-        event
+            causation_id,
+        )
     }
 
     #[expect(
@@ -847,7 +862,7 @@ impl DeribitWsFeedHandler {
     ) -> OrderCancelDenied {
         let ts_init = self.ts_init();
 
-        let mut event = OrderCancelDenied::new(
+        OrderCancelDenied::new(
             trader_id,
             strategy_id,
             instrument_id,
@@ -858,12 +873,11 @@ impl DeribitWsFeedHandler {
             ts_init,
             venue_order_id,
             self.account_id,
-        );
-
-        event.causation_id = causation_id;
-        event
+            causation_id,
+        )
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn order_modify_rejected(
         &self,
         trader_id: TraderId,
@@ -872,6 +886,7 @@ impl DeribitWsFeedHandler {
         client_order_id: ClientOrderId,
         venue_order_id: Option<VenueOrderId>,
         reason: &str,
+        causation_id: Option<UUID4>,
     ) -> OrderModifyRejected {
         let ts_init = self.ts_init();
 
@@ -887,6 +902,7 @@ impl DeribitWsFeedHandler {
             false,
             venue_order_id,
             self.account_id,
+            causation_id,
         )
     }
 
@@ -904,6 +920,7 @@ impl DeribitWsFeedHandler {
         for command in commands {
             match command {
                 HandlerCommand::Buy {
+                    causation_id,
                     client_order_id,
                     trader_id,
                     strategy_id,
@@ -911,6 +928,7 @@ impl DeribitWsFeedHandler {
                     ..
                 }
                 | HandlerCommand::Sell {
+                    causation_id,
                     client_order_id,
                     trader_id,
                     strategy_id,
@@ -926,6 +944,7 @@ impl DeribitWsFeedHandler {
                                 client_order_id,
                                 REASON_CANCELED,
                                 false,
+                                causation_id,
                             )));
                 }
                 HandlerCommand::Edit {
@@ -978,6 +997,7 @@ impl DeribitWsFeedHandler {
         }
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn order_cancel_rejected(
         &self,
         trader_id: TraderId,
@@ -986,6 +1006,7 @@ impl DeribitWsFeedHandler {
         client_order_id: ClientOrderId,
         venue_order_id: Option<VenueOrderId>,
         reason: &str,
+        causation_id: Option<UUID4>,
     ) -> OrderCancelRejected {
         let ts_init = self.ts_init();
 
@@ -1001,6 +1022,7 @@ impl DeribitWsFeedHandler {
             false,
             venue_order_id,
             self.account_id,
+            causation_id,
         )
     }
 
@@ -1215,6 +1237,7 @@ impl DeribitWsFeedHandler {
         strategy_id: StrategyId,
         instrument_id: InstrumentId,
         authenticated_epoch: Option<u64>,
+        causation_id: Option<UUID4>,
     ) -> Result<(), DeribitWsError> {
         let request_id = self.next_request_id();
         let order_type = parse_deribit_order_type(&params.order_type);
@@ -1244,6 +1267,7 @@ impl DeribitWsFeedHandler {
                     accepted: false,
                     last_order_signature: Some(order_signature),
                 },
+                causation_id,
             );
         }
 
@@ -1467,6 +1491,7 @@ impl DeribitWsFeedHandler {
                 self.replace_book_subscription(channel, &cancel, gate, completion, &recovery);
             }
             HandlerCommand::Buy {
+                causation_id,
                 params,
                 client_order_id,
                 trader_id,
@@ -1482,6 +1507,7 @@ impl DeribitWsFeedHandler {
                         strategy_id,
                         instrument_id,
                         authenticated_epoch,
+                        causation_id,
                     )
                     .await
                     && let Some(reason) = self.terminal_command_reason(&e)
@@ -1495,10 +1521,12 @@ impl DeribitWsFeedHandler {
                                 client_order_id,
                                 &reason,
                                 false,
+                                causation_id,
                             )));
                 }
             }
             HandlerCommand::Sell {
+                causation_id,
                 params,
                 client_order_id,
                 trader_id,
@@ -1514,6 +1542,7 @@ impl DeribitWsFeedHandler {
                         strategy_id,
                         instrument_id,
                         authenticated_epoch,
+                        causation_id,
                     )
                     .await
                     && let Some(reason) = self.terminal_command_reason(&e)
@@ -1527,6 +1556,7 @@ impl DeribitWsFeedHandler {
                                 client_order_id,
                                 &reason,
                                 false,
+                                causation_id,
                             )));
                 }
             }
@@ -1856,6 +1886,7 @@ impl DeribitWsFeedHandler {
                                                         strategy_id,
                                                         client_order_id,
                                                         ts_init,
+                                                        causation_id,
                                                     );
 
                                                 let context = self
@@ -1915,15 +1946,15 @@ impl DeribitWsFeedHandler {
                                     &error.message,
                                     error.data.as_ref(),
                                 )?;
-                                let mut event = self.order_cancel_rejected(
+                                let event = self.order_cancel_rejected(
                                     trader_id,
                                     strategy_id,
                                     instrument_id,
                                     client_order_id,
                                     venue_order_id,
                                     &reason,
+                                    causation_id,
                                 );
-                                event.causation_id = causation_id;
                                 return Some(NautilusWsMessage::OrderCancelRejected(event));
                             }
                         }
@@ -1951,6 +1982,7 @@ impl DeribitWsFeedHandler {
                             }
                         }
                         PendingRequestType::Buy {
+                            causation_id,
                             client_order_id,
                             trader_id,
                             strategy_id,
@@ -1959,6 +1991,7 @@ impl DeribitWsFeedHandler {
                             order_type,
                         }
                         | PendingRequestType::Sell {
+                            causation_id,
                             client_order_id,
                             trader_id,
                             strategy_id,
@@ -1982,6 +2015,7 @@ impl DeribitWsFeedHandler {
                                 request_id,
                                 &response,
                                 ts_init,
+                                causation_id,
                             );
                         }
                         PendingRequestType::Edit {
@@ -2057,6 +2091,7 @@ impl DeribitWsFeedHandler {
                                                             context.strategy_id,
                                                             context.client_order_id,
                                                             ts_init,
+                                                            causation_id,
                                                         )
                                                     });
 
@@ -2074,10 +2109,7 @@ impl DeribitWsFeedHandler {
                                                     ts_init,
                                                 );
                                                 self.pending_outgoing.extend(outgoing);
-                                                return event.map(|mut event| {
-                                                    event.causation_id = causation_id;
-                                                    NautilusWsMessage::OrderUpdated(event)
-                                                });
+                                                return event.map(NautilusWsMessage::OrderUpdated);
                                             } else {
                                                 log::warn!(
                                                     "Cannot create OrderUpdated: account_id not set"
@@ -2101,15 +2133,15 @@ impl DeribitWsFeedHandler {
                                     &error.message,
                                     error.data.as_ref(),
                                 )?;
-                                let mut event = self.order_modify_rejected(
+                                let event = self.order_modify_rejected(
                                     trader_id,
                                     strategy_id,
                                     instrument_id,
                                     client_order_id,
                                     venue_order_id,
                                     &reason,
+                                    causation_id,
                                 );
-                                event.causation_id = causation_id;
                                 return Some(NautilusWsMessage::OrderModifyRejected(event));
                             }
                         }
@@ -2635,6 +2667,7 @@ impl DeribitWsFeedHandler {
                                                     strategy_id,
                                                     client_order_id,
                                                     ts_init,
+                                                    None,
                                                 ),
                                             ));
                                             context.accepted = true;
@@ -2651,6 +2684,7 @@ impl DeribitWsFeedHandler {
                                                         strategy_id,
                                                         client_order_id,
                                                         ts_init,
+                                                        None,
                                                     );
                                                 context.accepted = true;
                                                 self.bind_order_context(venue_order_id, context);
@@ -2673,6 +2707,7 @@ impl DeribitWsFeedHandler {
                                                         strategy_id,
                                                         client_order_id,
                                                         ts_init,
+                                                        None,
                                                     );
                                                 log::debug!(
                                                     "Emitting OrderCanceled: venue_order_id={venue_order_id}"
@@ -2713,6 +2748,7 @@ impl DeribitWsFeedHandler {
                                                         strategy_id,
                                                         client_order_id,
                                                         ts_init,
+                                                        None,
                                                     );
                                                 self.bind_order_context(venue_order_id, context);
                                                 log::debug!(
@@ -3424,6 +3460,7 @@ impl DeribitWsFeedHandler {
         request_id: u64,
         response: &DeribitJsonRpcResponse<Box<RawValue>>,
         ts_init: UnixNanos,
+        causation_id: Option<UUID4>,
     ) -> Option<NautilusWsMessage> {
         let client_order_id = submit_context.client_order_id;
         let trader_id = submit_context.trader_id;
@@ -3442,6 +3479,7 @@ impl DeribitWsFeedHandler {
                 client_order_id,
                 &reason,
                 due_post_only,
+                causation_id,
             )));
         };
 
@@ -3493,6 +3531,7 @@ impl DeribitWsFeedHandler {
                 client_order_id,
                 &reason,
                 due_post_only,
+                causation_id,
             )));
         }
 
@@ -3544,6 +3583,7 @@ impl DeribitWsFeedHandler {
             strategy_id,
             client_order_id,
             ts_init,
+            causation_id,
         );
         context.accepted = true;
         self.bind_order_context(venue_order_id, context);
@@ -3726,6 +3766,7 @@ impl DeribitWsFeedHandler {
                 report.ts_event,
                 report.ts_init,
                 false,
+                None,
             )));
             context.accepted = true;
         }
@@ -3755,6 +3796,7 @@ impl DeribitWsFeedHandler {
             false,
             report.venue_position_id,
             Some(report.commission),
+            None,
             None,
         )));
 
@@ -4599,6 +4641,7 @@ mod tests {
         handler.pending_requests.insert(
             42,
             PendingRequestType::Buy {
+                causation_id: None,
                 client_order_id,
                 trader_id: TraderId::from("TRADER-001"),
                 strategy_id: StrategyId::from("S-001"),
@@ -4688,6 +4731,7 @@ mod tests {
         handler.pending_requests.insert(
             42,
             PendingRequestType::Buy {
+                causation_id: None,
                 client_order_id,
                 trader_id: TraderId::from("TRADER-001"),
                 strategy_id: StrategyId::from("S-001"),
@@ -4885,6 +4929,7 @@ mod tests {
         handler.pending_requests.insert(
             42,
             PendingRequestType::Buy {
+                causation_id: None,
                 client_order_id,
                 trader_id: context.trader_id,
                 strategy_id: context.strategy_id,
@@ -5178,6 +5223,7 @@ mod tests {
                 accepted: false,
                 last_order_signature: None,
             },
+            None,
         );
 
         for seq in 2..=(REPLAY_CACHE_CAPACITY as u64 + 1) {
@@ -5194,6 +5240,7 @@ mod tests {
                     accepted: false,
                     last_order_signature: None,
                 },
+                None,
             );
         }
 
@@ -5524,6 +5571,7 @@ mod tests {
             }
         } else {
             PendingRequestType::Buy {
+                causation_id: None,
                 client_order_id,
                 trader_id,
                 strategy_id,
@@ -5646,6 +5694,7 @@ mod tests {
                 handler.pending_requests.insert(
                     42,
                     PendingRequestType::Buy {
+                        causation_id: None,
                         client_order_id,
                         trader_id: TraderId::from("TRADER-001"),
                         strategy_id: StrategyId::from("S-001"),
@@ -5783,7 +5832,7 @@ mod tests {
         };
 
         if submit_response {
-            handler.track_submit(42, context.clone());
+            handler.track_submit(42, context.clone(), None);
         } else if !accepted {
             handler
                 .submitted_order_contexts
@@ -6048,6 +6097,7 @@ mod tests {
         handler.pending_requests.insert(
             42,
             PendingRequestType::Buy {
+                causation_id: None,
                 client_order_id,
                 trader_id: TraderId::from("TRADER-001"),
                 strategy_id: StrategyId::from("S-001"),
@@ -6186,6 +6236,7 @@ mod tests {
         handler.pending_requests.insert(
             42,
             PendingRequestType::Buy {
+                causation_id: None,
                 client_order_id,
                 trader_id: context.trader_id,
                 strategy_id: context.strategy_id,
@@ -6248,6 +6299,7 @@ mod tests {
         handler.pending_requests.insert(
             43,
             PendingRequestType::Buy {
+                causation_id: None,
                 client_order_id,
                 trader_id: context.trader_id,
                 strategy_id: context.strategy_id,
@@ -6372,6 +6424,7 @@ mod tests {
         handler.pending_requests.insert(
             42,
             PendingRequestType::Buy {
+                causation_id: None,
                 client_order_id,
                 trader_id: TraderId::from("TRADER-001"),
                 strategy_id: StrategyId::from("S-001"),
@@ -9039,6 +9092,7 @@ mod tests {
                         strategy_id,
                         instrument_id,
                         None,
+                        None,
                     )
                     .await
             }
@@ -9051,6 +9105,7 @@ mod tests {
                         trader_id,
                         strategy_id,
                         instrument_id,
+                        None,
                         None,
                     )
                     .await
@@ -9103,6 +9158,7 @@ mod tests {
         let client_order_id = ClientOrderId::new("stop-before-write-001");
         cmd_tx
             .send(HandlerCommand::Buy {
+                causation_id: None,
                 params: DeribitOrderParams {
                     instrument_name: "BTC-PERPETUAL".to_string(),
                     amount: Decimal::new(1, 0),
@@ -9320,6 +9376,7 @@ mod tests {
         handler.pending_requests.insert(
             1,
             PendingRequestType::Buy {
+                causation_id: None,
                 client_order_id,
                 trader_id: TraderId::from("TRADER-001"),
                 strategy_id: StrategyId::from("S-001"),
@@ -9363,6 +9420,7 @@ mod tests {
         handler.pending_requests.insert(
             42,
             PendingRequestType::Buy {
+                causation_id: None,
                 client_order_id,
                 trader_id: TraderId::from("TRADER-001"),
                 strategy_id: StrategyId::from("S-001"),
@@ -9419,6 +9477,7 @@ mod tests {
         handler.pending_requests.insert(
             42,
             PendingRequestType::Buy {
+                causation_id: None,
                 client_order_id,
                 trader_id,
                 strategy_id,

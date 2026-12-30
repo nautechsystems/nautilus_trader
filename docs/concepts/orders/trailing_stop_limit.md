@@ -20,37 +20,27 @@ starts at a limit price of 0.71000 USD and activates at 0.72000 USD. It then tra
 
 ```rust tab="Rust"
 use nautilus_model::{
-    enums::{OrderSide, TimeInForce, TrailingOffsetType, TriggerType},
+    enums::{OrderSide, TriggerType},
     identifiers::InstrumentId,
     types::{Price, Quantity},
 };
 use rust_decimal_macros::dec;
 use ustr::Ustr;
 
-let order = self.order().trailing_stop_limit(
-    InstrumentId::from("AUD/USD.CURRENEX"),
-    OrderSide::Buy,
-    Quantity::from(1_250_000),
-    Price::from("0.71000"),          // limit price
-    dec!(0.00050),                   // limit_offset
-    dec!(0.00100),                   // trailing_offset
-    Some(TrailingOffsetType::Price), // optional (default PRICE)
-    Some(Price::from("0.72000")),    // activation_price
-    None,                            // trigger_price (materializes from the offset on the first trail)
-    Some(TriggerType::BidAsk),       // optional (default DEFAULT)
-    Some(TimeInForce::Gtc),          // optional (default GTC)
-    None,                            // expire_time
-    Some(false),                     // post_only (default false)
-    Some(true),                      // reduce_only (default false)
-    None,                            // quote_quantity (default false)
-    None,                            // display_qty
-    None,                            // emulation_trigger
-    None,                            // trigger_instrument_id
-    None,                            // exec_algorithm_id
-    None,                            // exec_algorithm_params
-    Some(vec![Ustr::from("TRAILING_STOP")]), // tags
-    None,                            // client_order_id
-);
+let order = self
+    .order()
+    .trailing_stop_limit()
+    .instrument_id(InstrumentId::from("AUD/USD.CURRENEX"))
+    .order_side(OrderSide::Buy)
+    .quantity(Quantity::from(1_250_000))
+    .limit_offset(dec!(0.00050))
+    .trailing_offset(dec!(0.00100))
+    .price(Price::from("0.71000"))            // optional
+    .activation_price(Price::from("0.72000")) // optional
+    .trigger_type(TriggerType::BidAsk)        // optional (default DEFAULT)
+    .reduce_only(true)                        // optional (default false)
+    .tags(vec![Ustr::from("TRAILING_STOP")])  // optional (default None)
+    .call();
 ```
 
 ```python tab="Python"

@@ -97,24 +97,22 @@ pub fn value_to_pyobject(py: Python<'_>, val: &Value) -> PyResult<Py<PyAny>> {
         Value::Bool(b) => b.into_py_any(py),
         Value::String(s) => s.into_py_any(py),
         Value::Number(n) => {
-            if n.is_i64() {
-                n.as_i64()
-                    .ok_or_else(|| to_pyvalue_err("JSON number could not be read as i64"))?
-                    .into_py_any(py)
-            } else if n.is_u64() {
-                n.as_u64()
-                    .ok_or_else(|| to_pyvalue_err("JSON number could not be read as u64"))?
-                    .into_py_any(py)
-            } else if n.is_f64() {
-                n.as_f64()
-                    .ok_or_else(|| to_pyvalue_err("JSON number could not be read as f64"))?
-                    .into_py_any(py)
+            if let Some(value) = n.as_i64() {
+                value.into_py_any(py)
+            } else if let Some(value) = n.as_u64() {
+                value.into_py_any(py)
+            } else if n.is_f64()
+                && let Some(value) = n.as_f64()
+            {
+                // `as_f64` alone would round out-of-range integers under `arbitrary_precision`
+                value.into_py_any(py)
             } else {
                 Err(to_pyvalue_err("Unsupported JSON number type"))
             }
         }
         Value::Array(arr) => {
-            let py_list = PyList::new(py, &[] as &[Py<PyAny>])?;
+            let py_list = PyList::empty(py);
+
             for item in arr {
                 let py_item = value_to_pyobject(py, item)?;
                 py_list.append(py_item)?;

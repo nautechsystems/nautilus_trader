@@ -109,6 +109,7 @@ impl OrderEventFactory {
         order: &OrderAny,
         reason: &str,
         ts_init: UnixNanos,
+        causation_id: Option<UUID4>,
     ) -> OrderEventAny {
         let event = OrderDenied::new(
             self.trader_id,
@@ -119,6 +120,7 @@ impl OrderEventFactory {
             UUID4::new(),
             ts_init,
             ts_init,
+            causation_id,
         );
 
         OrderEventAny::Denied(event)
@@ -128,7 +130,12 @@ impl OrderEventFactory {
     ///
     /// The event timestamp `ts_event` is the same as the initialized timestamp `ts_init`.
     #[must_use]
-    pub fn generate_order_submitted(&self, order: &OrderAny, ts_init: UnixNanos) -> OrderEventAny {
+    pub fn generate_order_submitted(
+        &self,
+        order: &OrderAny,
+        ts_init: UnixNanos,
+        causation_id: Option<UUID4>,
+    ) -> OrderEventAny {
         let event = OrderSubmitted::new(
             self.trader_id,
             order.strategy_id(),
@@ -138,6 +145,7 @@ impl OrderEventFactory {
             UUID4::new(),
             ts_init,
             ts_init,
+            causation_id,
         );
 
         OrderEventAny::Submitted(event)
@@ -152,6 +160,7 @@ impl OrderEventFactory {
         ts_event: UnixNanos,
         ts_init: UnixNanos,
         due_post_only: bool,
+        causation_id: Option<UUID4>,
     ) -> OrderEventAny {
         let event = OrderRejected::new(
             self.trader_id,
@@ -165,6 +174,7 @@ impl OrderEventFactory {
             ts_init,
             false,
             due_post_only,
+            causation_id,
         );
 
         OrderEventAny::Rejected(event)
@@ -178,6 +188,7 @@ impl OrderEventFactory {
         venue_order_id: VenueOrderId,
         ts_event: UnixNanos,
         ts_init: UnixNanos,
+        causation_id: Option<UUID4>,
     ) -> OrderEventAny {
         let event = OrderAccepted::new(
             self.trader_id,
@@ -190,6 +201,7 @@ impl OrderEventFactory {
             ts_event,
             ts_init,
             false,
+            causation_id,
         );
 
         OrderEventAny::Accepted(event)
@@ -201,11 +213,11 @@ impl OrderEventFactory {
         &self,
         order: &OrderAny,
         reason: &str,
-        causation_id: Option<UUID4>,
         ts_event: UnixNanos,
         ts_init: UnixNanos,
+        causation_id: Option<UUID4>,
     ) -> OrderEventAny {
-        let mut event = OrderModifyDenied::new(
+        let event = OrderModifyDenied::new(
             self.trader_id,
             order.strategy_id(),
             order.instrument_id(),
@@ -216,9 +228,9 @@ impl OrderEventFactory {
             ts_init,
             order.venue_order_id(),
             Some(self.account_id),
+            causation_id,
         );
 
-        event.causation_id = causation_id;
         OrderEventAny::ModifyDenied(event)
     }
 
@@ -233,7 +245,7 @@ impl OrderEventFactory {
         ts_init: UnixNanos,
         causation_id: Option<UUID4>,
     ) -> OrderEventAny {
-        let mut event = OrderModifyRejected::new(
+        let event = OrderModifyRejected::new(
             self.trader_id,
             order.strategy_id(),
             order.instrument_id(),
@@ -245,9 +257,9 @@ impl OrderEventFactory {
             false,
             venue_order_id,
             Some(self.account_id),
+            causation_id,
         );
 
-        event.causation_id = causation_id;
         OrderEventAny::ModifyRejected(event)
     }
 
@@ -257,11 +269,11 @@ impl OrderEventFactory {
         &self,
         order: &OrderAny,
         reason: &str,
-        causation_id: Option<UUID4>,
         ts_event: UnixNanos,
         ts_init: UnixNanos,
+        causation_id: Option<UUID4>,
     ) -> OrderEventAny {
-        let mut event = OrderCancelDenied::new(
+        let event = OrderCancelDenied::new(
             self.trader_id,
             order.strategy_id(),
             order.instrument_id(),
@@ -272,9 +284,9 @@ impl OrderEventFactory {
             ts_init,
             order.venue_order_id(),
             Some(self.account_id),
+            causation_id,
         );
 
-        event.causation_id = causation_id;
         OrderEventAny::CancelDenied(event)
     }
 
@@ -289,7 +301,7 @@ impl OrderEventFactory {
         ts_init: UnixNanos,
         causation_id: Option<UUID4>,
     ) -> OrderEventAny {
-        let mut event = OrderCancelRejected::new(
+        let event = OrderCancelRejected::new(
             self.trader_id,
             order.strategy_id(),
             order.instrument_id(),
@@ -301,9 +313,9 @@ impl OrderEventFactory {
             false,
             venue_order_id,
             Some(self.account_id),
+            causation_id,
         );
 
-        event.causation_id = causation_id;
         OrderEventAny::CancelRejected(event)
     }
 
@@ -320,6 +332,7 @@ impl OrderEventFactory {
         protection_price: Option<Price>,
         ts_event: UnixNanos,
         ts_init: UnixNanos,
+        causation_id: Option<UUID4>,
     ) -> OrderEventAny {
         let event = OrderUpdated::new(
             self.trader_id,
@@ -337,6 +350,7 @@ impl OrderEventFactory {
             trigger_price,
             protection_price,
             false, // is_quote_quantity
+            causation_id,
         );
 
         OrderEventAny::Updated(event)
@@ -350,6 +364,7 @@ impl OrderEventFactory {
         venue_order_id: Option<VenueOrderId>,
         ts_event: UnixNanos,
         ts_init: UnixNanos,
+        causation_id: Option<UUID4>,
     ) -> OrderEventAny {
         let event = OrderCanceled::new(
             self.trader_id,
@@ -363,6 +378,7 @@ impl OrderEventFactory {
             venue_order_id,
             Some(self.account_id),
             None,
+            causation_id,
         );
 
         OrderEventAny::Canceled(event)
@@ -376,6 +392,7 @@ impl OrderEventFactory {
         venue_order_id: Option<VenueOrderId>,
         ts_event: UnixNanos,
         ts_init: UnixNanos,
+        causation_id: Option<UUID4>,
     ) -> OrderEventAny {
         let event = OrderTriggered::new(
             self.trader_id,
@@ -388,6 +405,7 @@ impl OrderEventFactory {
             false,
             venue_order_id,
             Some(self.account_id),
+            causation_id,
         );
 
         OrderEventAny::Triggered(event)
@@ -401,6 +419,7 @@ impl OrderEventFactory {
         venue_order_id: Option<VenueOrderId>,
         ts_event: UnixNanos,
         ts_init: UnixNanos,
+        causation_id: Option<UUID4>,
     ) -> OrderEventAny {
         let event = OrderExpired::new(
             self.trader_id,
@@ -413,6 +432,7 @@ impl OrderEventFactory {
             false,
             venue_order_id,
             Some(self.account_id),
+            causation_id,
         );
 
         OrderEventAny::Expired(event)
@@ -434,6 +454,7 @@ impl OrderEventFactory {
         liquidity_side: LiquiditySide,
         ts_event: UnixNanos,
         ts_init: UnixNanos,
+        causation_id: Option<UUID4>,
     ) -> OrderEventAny {
         let event = OrderFilled::new(
             self.trader_id,
@@ -456,6 +477,7 @@ impl OrderEventFactory {
             venue_position_id,
             commission,
             None,
+            causation_id,
         );
 
         OrderEventAny::Filled(event)
@@ -565,9 +587,14 @@ mod tests {
         factory: OrderEventFactory,
         order: OrderAny,
     ) {
-        let OrderEventAny::Denied(event) =
-            factory.generate_order_denied(&order, "Risk limit exceeded", UnixNanos::from(11))
-        else {
+        let cause = UUID4::new();
+
+        let OrderEventAny::Denied(event) = factory.generate_order_denied(
+            &order,
+            "Risk limit exceeded",
+            UnixNanos::from(11),
+            Some(cause),
+        ) else {
             panic!("expected a denied event");
         };
 
@@ -578,6 +605,7 @@ mod tests {
         assert_eq!(event.reason.as_str(), "Risk limit exceeded");
         assert_eq!(event.ts_event, UnixNanos::from(11));
         assert_eq!(event.ts_init, UnixNanos::from(11));
+        assert_eq!(event.causation_id, Some(cause));
     }
 
     #[rstest]
@@ -585,8 +613,10 @@ mod tests {
         factory: OrderEventFactory,
         order: OrderAny,
     ) {
+        let cause = UUID4::new();
+
         let OrderEventAny::Submitted(event) =
-            factory.generate_order_submitted(&order, UnixNanos::from(13))
+            factory.generate_order_submitted(&order, UnixNanos::from(13), Some(cause))
         else {
             panic!("expected a submitted event");
         };
@@ -598,6 +628,7 @@ mod tests {
         assert_eq!(event.account_id, AccountId::from(ACCOUNT_ID));
         assert_eq!(event.ts_event, UnixNanos::from(13));
         assert_eq!(event.ts_init, UnixNanos::from(13));
+        assert_eq!(event.causation_id, Some(cause));
     }
 
     #[rstest]
@@ -608,12 +639,15 @@ mod tests {
         order: OrderAny,
         #[case] due_post_only: bool,
     ) {
+        let cause = UUID4::new();
+
         let OrderEventAny::Rejected(event) = factory.generate_order_rejected(
             &order,
             "Insufficient margin",
             UnixNanos::from(17),
             UnixNanos::from(19),
             due_post_only,
+            Some(cause),
         ) else {
             panic!("expected a rejected event");
         };
@@ -628,6 +662,7 @@ mod tests {
         assert_eq!(event.ts_init, UnixNanos::from(19));
         assert!(!event.reconciliation);
         assert_eq!(event.due_post_only, due_post_only);
+        assert_eq!(event.causation_id, Some(cause));
     }
 
     #[rstest]
@@ -635,11 +670,14 @@ mod tests {
         factory: OrderEventFactory,
         order: OrderAny,
     ) {
+        let cause = UUID4::new();
+
         let OrderEventAny::Accepted(event) = factory.generate_order_accepted(
             &order,
             VenueOrderId::from("V-1"),
             UnixNanos::from(23),
             UnixNanos::from(29),
+            Some(cause),
         ) else {
             panic!("expected an accepted event");
         };
@@ -651,6 +689,7 @@ mod tests {
         assert_eq!(event.ts_event, UnixNanos::from(23));
         assert_eq!(event.ts_init, UnixNanos::from(29));
         assert!(!event.reconciliation);
+        assert_eq!(event.causation_id, Some(cause));
     }
 
     #[rstest]
@@ -729,17 +768,17 @@ mod tests {
             factory.generate_order_cancel_denied(
                 &order,
                 "Unsent command",
-                Some(cause),
                 UnixNanos::from(47),
                 UnixNanos::from(53),
+                Some(cause),
             )
         } else {
             factory.generate_order_modify_denied(
                 &order,
                 "Unsent command",
-                Some(cause),
                 UnixNanos::from(47),
                 UnixNanos::from(53),
+                Some(cause),
             )
         };
 
@@ -770,6 +809,8 @@ mod tests {
         factory: OrderEventFactory,
         order: OrderAny,
     ) {
+        let cause = UUID4::new();
+
         let OrderEventAny::Updated(event) = factory.generate_order_updated(
             &order,
             VenueOrderId::from("V-3"),
@@ -779,6 +820,7 @@ mod tests {
             Some(Price::from("2350.00")),
             UnixNanos::from(47),
             UnixNanos::from(53),
+            Some(cause),
         ) else {
             panic!("expected an updated event");
         };
@@ -794,15 +836,19 @@ mod tests {
         assert!(!event.is_quote_quantity);
         assert_eq!(event.ts_event, UnixNanos::from(47));
         assert_eq!(event.ts_init, UnixNanos::from(53));
+        assert_eq!(event.causation_id, Some(cause));
     }
 
     #[rstest]
     fn test_generate_order_canceled_carries_identity(factory: OrderEventFactory, order: OrderAny) {
+        let cause = UUID4::new();
+
         let OrderEventAny::Canceled(event) = factory.generate_order_canceled(
             &order,
             Some(VenueOrderId::from("V-4")),
             UnixNanos::from(59),
             UnixNanos::from(61),
+            Some(cause),
         ) else {
             panic!("expected a canceled event");
         };
@@ -813,15 +859,19 @@ mod tests {
         assert_eq!(event.account_id, Some(AccountId::from(ACCOUNT_ID)));
         assert_eq!(event.ts_event, UnixNanos::from(59));
         assert_eq!(event.ts_init, UnixNanos::from(61));
+        assert_eq!(event.causation_id, Some(cause));
     }
 
     #[rstest]
     fn test_generate_order_triggered_carries_identity(factory: OrderEventFactory, order: OrderAny) {
+        let cause = UUID4::new();
+
         let OrderEventAny::Triggered(event) = factory.generate_order_triggered(
             &order,
             Some(VenueOrderId::from("V-5")),
             UnixNanos::from(67),
             UnixNanos::from(71),
+            Some(cause),
         ) else {
             panic!("expected a triggered event");
         };
@@ -832,15 +882,19 @@ mod tests {
         assert_eq!(event.account_id, Some(AccountId::from(ACCOUNT_ID)));
         assert_eq!(event.ts_event, UnixNanos::from(67));
         assert_eq!(event.ts_init, UnixNanos::from(71));
+        assert_eq!(event.causation_id, Some(cause));
     }
 
     #[rstest]
     fn test_generate_order_expired_carries_identity(factory: OrderEventFactory, order: OrderAny) {
+        let cause = UUID4::new();
+
         let OrderEventAny::Expired(event) = factory.generate_order_expired(
             &order,
             Some(VenueOrderId::from("V-6")),
             UnixNanos::from(73),
             UnixNanos::from(79),
+            Some(cause),
         ) else {
             panic!("expected an expired event");
         };
@@ -851,6 +905,7 @@ mod tests {
         assert_eq!(event.account_id, Some(AccountId::from(ACCOUNT_ID)));
         assert_eq!(event.ts_event, UnixNanos::from(73));
         assert_eq!(event.ts_init, UnixNanos::from(79));
+        assert_eq!(event.causation_id, Some(cause));
     }
 
     #[rstest]
@@ -859,6 +914,7 @@ mod tests {
         order: OrderAny,
     ) {
         let commission = Money::new(1.25, Currency::USD());
+        let cause = UUID4::new();
 
         let OrderEventAny::Filled(event) = factory.generate_order_filled(
             &order,
@@ -872,6 +928,7 @@ mod tests {
             LiquiditySide::Maker,
             UnixNanos::from(83),
             UnixNanos::from(89),
+            Some(cause),
         ) else {
             panic!("expected a filled event");
         };
@@ -893,6 +950,7 @@ mod tests {
         assert_eq!(event.commission, Some(commission));
         assert_eq!(event.ts_event, UnixNanos::from(83));
         assert_eq!(event.ts_init, UnixNanos::from(89));
+        assert_eq!(event.causation_id, Some(cause));
     }
 
     #[rstest]
@@ -912,6 +970,7 @@ mod tests {
             LiquiditySide::Taker,
             UnixNanos::from(97),
             UnixNanos::from(101),
+            None,
         ) else {
             panic!("expected a filled event");
         };
@@ -919,13 +978,14 @@ mod tests {
         assert_eq!(event.position_id, None);
         assert_eq!(event.commission, None);
         assert_eq!(event.liquidity_side, LiquiditySide::Taker);
+        assert_eq!(event.causation_id, None);
     }
 
     #[rstest]
     fn test_generated_events_carry_distinct_event_ids(factory: OrderEventFactory, order: OrderAny) {
         let (OrderEventAny::Submitted(first), OrderEventAny::Submitted(second)) = (
-            factory.generate_order_submitted(&order, UnixNanos::from(1)),
-            factory.generate_order_submitted(&order, UnixNanos::from(1)),
+            factory.generate_order_submitted(&order, UnixNanos::from(1), None),
+            factory.generate_order_submitted(&order, UnixNanos::from(1), None),
         ) else {
             panic!("expected submitted events");
         };

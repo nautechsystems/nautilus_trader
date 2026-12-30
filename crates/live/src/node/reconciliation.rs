@@ -1176,6 +1176,7 @@ mod tests {
             end.map(UnixNanos::from),
             None,
             None,
+            None,
         );
 
         assert_eq!(
@@ -1200,6 +1201,7 @@ mod tests {
                 None,
                 start.map(UnixNanos::from),
                 end.map(UnixNanos::from),
+                None,
                 None,
                 None,
             );
@@ -1524,6 +1526,7 @@ mod tests {
                 None,
                 Some(UnixNanos::from(1)),
                 Some(UnixNanos::from(100)),
+                None,
                 None,
                 None,
             ),
@@ -2402,6 +2405,7 @@ mod tests {
                 None,
                 Some(UnixNanos::from(1_000)),
                 Some(UnixNanos::from(2_000)),
+                None,
                 None,
                 None,
             ),

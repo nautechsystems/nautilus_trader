@@ -956,7 +956,7 @@ fn mark_pending_cancel(
     trader_id: TraderId,
     ts: UnixNanos,
 ) {
-    let mut event = OrderPendingCancel::new(
+    let event = OrderPendingCancel::new(
         trader_id,
         order.strategy_id(),
         order.instrument_id(),
@@ -967,8 +967,9 @@ fn mark_pending_cancel(
         ts,
         false,
         order.venue_order_id(),
+        Some(UUID4::new()),
     );
-    event.causation_id = Some(UUID4::new());
+
     cache
         .borrow_mut()
         .update_order(&OrderEventAny::PendingCancel(event))
@@ -984,7 +985,7 @@ fn mark_pending_update(
     trader_id: TraderId,
     ts: UnixNanos,
 ) {
-    let mut event = OrderPendingUpdate::new(
+    let event = OrderPendingUpdate::new(
         trader_id,
         order.strategy_id(),
         order.instrument_id(),
@@ -996,8 +997,9 @@ fn mark_pending_update(
         false,
         order.venue_order_id(),
         None,
+        Some(UUID4::new()),
     );
-    event.causation_id = Some(UUID4::new());
+
     cache
         .borrow_mut()
         .update_order(&OrderEventAny::PendingUpdate(event))
@@ -1348,6 +1350,7 @@ fn modify_command(
         ts,
         None,
         None,
+        None,
     )
 }
 
@@ -1367,6 +1370,7 @@ fn cancel_command(
         order.venue_order_id(),
         UUID4::new(),
         ts,
+        None,
         None,
         None,
     )
@@ -1404,6 +1408,7 @@ fn send_command_through_engine(
             ts,
             None,
             None,
+            None,
         )),
         DeferredCommand::BatchModify => TradingCommand::ModifyOrders(BatchModifyOrders::new(
             trader_id,
@@ -1418,6 +1423,7 @@ fn send_command_through_engine(
             ts,
             None,
             None,
+            None,
         )),
         DeferredCommand::CancelAll => TradingCommand::CancelAllOrders(CancelAllOrders::new(
             trader_id,
@@ -1427,6 +1433,7 @@ fn send_command_through_engine(
             None,
             UUID4::new(),
             ts,
+            None,
             None,
             None,
         )),
@@ -3443,6 +3450,7 @@ fn query_sandbox_account(
         account_id,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -6760,6 +6768,7 @@ fn test_cancel_all_orders_routes_by_client_account_and_side(
         UnixNanos::default(),
         None,
         None,
+        None,
     );
     engine.execute(TradingCommand::CancelAllOrders(command));
 
@@ -7622,7 +7631,7 @@ fn test_unsent_commands_emit_correlated_denials(
         let cause = shared_id.unwrap_or_else(UUID4::new);
 
         let event = if cancel {
-            let mut event = OrderPendingCancel::new(
+            let event = OrderPendingCancel::new(
                 trader_id,
                 order.strategy_id(),
                 order.instrument_id(),
@@ -7633,11 +7642,12 @@ fn test_unsent_commands_emit_correlated_denials(
                 ts,
                 false,
                 order.venue_order_id(),
+                Some(cause),
             );
-            event.causation_id = Some(cause);
+
             OrderEventAny::PendingCancel(event)
         } else {
-            let mut event = OrderPendingUpdate::new(
+            let event = OrderPendingUpdate::new(
                 trader_id,
                 order.strategy_id(),
                 order.instrument_id(),
@@ -7649,8 +7659,9 @@ fn test_unsent_commands_emit_correlated_denials(
                 false,
                 order.venue_order_id(),
                 None,
+                Some(cause),
             );
-            event.causation_id = Some(cause);
+
             OrderEventAny::PendingUpdate(event)
         };
 
@@ -7981,6 +7992,7 @@ fn test_stop_terminalizes_only_in_flight_legs_of_a_submit_order_list(
         UUID4::new(),
         ts,
         ts,
+        None,
     ));
     context.cache.borrow_mut().update_order(&denied).unwrap();
 
@@ -9083,6 +9095,7 @@ fn test_batch_reduce_only_modifies_share_pending_position_quantity(
                 UnixNanos::from(1),
                 None,
                 None,
+                None,
             )
         })
         .collect();
@@ -9094,6 +9107,7 @@ fn test_batch_reduce_only_modifies_share_pending_position_quantity(
         modifies,
         UUID4::new(),
         UnixNanos::from(1),
+        None,
         None,
         None,
     )));
@@ -10022,6 +10036,7 @@ fn test_cancel_all_after_first_duplicate_submit_receipt(
             None,
             UUID4::new(),
             UnixNanos::from(*ts + 3_000_000_000),
+            None,
             None,
             None,
         ))

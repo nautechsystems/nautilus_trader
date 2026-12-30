@@ -109,6 +109,7 @@ mod serial_tests {
 
     use crate::{
         order_list_restart::check_order_lists_restored_with_unused_ids,
+        position_archive_restart::check_archived_cycles_survive_restarts,
         position_reopen::{ReplayMode, check_netting_position_reopen},
     };
 
@@ -4983,6 +4984,28 @@ mod serial_tests {
         restarted.close().unwrap();
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_archived_position_cycles_survive_restarts() {
+        let trader_id = TraderId::from(format!("archive-{}", UUID4::new()));
+        let adapter = get_test_pg_cache_database_for_trader(trader_id)
+            .await
+            .unwrap();
+        let mut restarted = Box::pin(check_archived_cycles_survive_restarts(
+            Box::new(adapter),
+            &PostgresCacheConfig::default(),
+            CacheConfig::default(),
+            trader_id,
+        ))
+        .await;
+        restarted.close().unwrap();
+
+        // A cache flush keeps position archives, so clear every table instead
+        let database = get_test_pg_cache_database_for_trader(trader_id)
+            .await
+            .unwrap();
+        reset_test_database(&database).await;
+    }
+
     #[rstest]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_netting_position_reopen_survives_cache_restart(
@@ -5321,6 +5344,7 @@ mod serial_tests {
                 None,
                 None,
                 None,
+                None,
             );
 
             let canceled = OrderEventAny::Canceled(canceled);
@@ -5484,6 +5508,7 @@ mod serial_tests {
             UUID4::new(),
             1.into(),
             1.into(),
+            None,
         );
 
         original.apply(OrderEventAny::Emulated(emulated)).unwrap();

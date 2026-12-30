@@ -1028,39 +1028,6 @@ fn test_position_sync_does_not_match_recursively(#[values(false, true)] deferred
     }
 }
 
-fn pending_position_fill(
-    instrument: &InstrumentAny,
-    position_id: PositionId,
-    id: &str,
-    side: OrderSide,
-    quantity: &str,
-) -> (OrderAny, OrderFilled) {
-    let order = OrderTestBuilder::new(OrderType::Market)
-        .instrument_id(instrument.id())
-        .client_order_id(ClientOrderId::from(id))
-        .side(side)
-        .quantity(Quantity::from(quantity))
-        .submit(true)
-        .build();
-
-    let OrderEventAny::Filled(fill) = TestOrderEventStubs::filled(
-        &order,
-        instrument,
-        Some(TradeId::from(id)),
-        Some(position_id),
-        Some(Price::from("1000.00")),
-        None,
-        None,
-        Some(Money::zero(instrument.quote_currency())),
-        None,
-        None,
-    ) else {
-        unreachable!()
-    };
-
-    (order, fill)
-}
-
 fn restore_order(
     engine: &mut OrderMatchingEngine,
     cache: &Rc<RefCell<Cache>>,
@@ -1090,4 +1057,44 @@ fn set_fill_liquidity(engine: &mut OrderMatchingEngine, side: OrderSide, size: &
     engine.set_fill_model(FillModelHandle::new(
         super::fill_models::TestBookFillModel { book },
     ));
+}
+
+#[rstest]
+fn test_liquidation_other_settlement_currency_preserves_orders_and_positions() {
+    let (mut engine, events) = custom_book_engine(BookType::L2_MBP, false, false);
+    let (_, fill) = pending_position_fill(
+        &engine.instrument,
+        PositionId::from("HEALTHY-POS"),
+        "HEALTHY-OPEN",
+        OrderSide::Buy,
+        "2.000",
+    );
+    let position = Position::new(&engine.instrument, fill);
+    engine
+        .cache
+        .borrow_mut()
+        .add_position(&position, OmsType::Netting)
+        .unwrap();
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(engine.instrument.id())
+        .client_order_id(ClientOrderId::from("HEALTHY-ORDER"))
+        .side(OrderSide::Buy)
+        .price(Price::from("1400.00"))
+        .quantity(Quantity::from("1.000"))
+        .submit(true)
+        .build();
+    engine.process_order(&mut order, AccountId::from("SIM-001"));
+    events.borrow_mut().clear();
+    engine.liquidate_open_positions(2.into(), true, Currency::JPY());
+    assert!(events.borrow().is_empty());
+    let cache = engine.cache.borrow();
+    assert_eq!(
+        cache.position(&position.id).unwrap().quantity,
+        Quantity::from("2.000")
+    );
+    assert_eq!(
+        cache.order(&order.client_order_id()).unwrap().status(),
+        OrderStatus::Accepted
+    );
+    assert!(engine.get_core().order_exists(order.client_order_id()));
 }

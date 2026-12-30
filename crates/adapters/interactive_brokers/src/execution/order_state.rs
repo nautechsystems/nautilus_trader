@@ -36,6 +36,8 @@ impl TrackedOrder {
             accepted: false,
             avg_px: None,
             pending_cancel: false,
+            pending_cancel_command_id: None,
+            pending_cancel_ambiguous: false,
             pending_modify: None,
             perm_id: 0,
             spread_fill_ids: ahash::AHashSet::new(),
@@ -633,6 +635,7 @@ impl InteractiveBrokersExecutionClient {
         account_id: AccountId,
         exec_sender: &EventSender<ExecutionEvent>,
         ts_event: UnixNanos,
+        causation_id: Option<UUID4>,
     ) -> anyhow::Result<()> {
         let event = OrderCanceled::new(
             submission.trader_id,
@@ -646,6 +649,7 @@ impl InteractiveBrokersExecutionClient {
             None,
             Some(account_id),
             None,
+            causation_id,
         );
 
         exec_sender
@@ -692,6 +696,8 @@ impl InteractiveBrokersExecutionClient {
                     accepted: true,
                     avg_px: None,
                     pending_cancel: false,
+                    pending_cancel_command_id: None,
+                    pending_cancel_ambiguous: false,
                     pending_modify: None,
                     perm_id,
                     spread_fill_ids: ahash::AHashSet::new(),
@@ -717,6 +723,8 @@ impl InteractiveBrokersExecutionClient {
                 accepted: true,
                 avg_px: None,
                 pending_cancel: false,
+                pending_cancel_command_id: None,
+                pending_cancel_ambiguous: false,
                 pending_modify: None,
                 perm_id,
                 spread_fill_ids: ahash::AHashSet::new(),
@@ -807,6 +815,7 @@ impl InteractiveBrokersExecutionClient {
             ts_event,
             ts_event,
             false,
+            None,
         );
         exec_sender
             .send(ExecutionEvent::Order(OrderEventAny::Accepted(event)))

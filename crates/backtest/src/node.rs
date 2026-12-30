@@ -482,7 +482,9 @@ fn load_catalog_instruments(
         .iter()
         .map(ToString::to_string)
         .collect();
-    let query = CatalogInstrumentQuery::new().with_instrument_ids((!ids.is_empty()).then_some(ids));
+    let query = CatalogInstrumentQuery::new()
+        .with_instrument_ids((!ids.is_empty()).then_some(ids))
+        .with_instrument_type(config.instrument_type());
     let instruments = catalog.instruments(&query)?;
 
     if let Some(ids) = query.instrument_ids
@@ -874,6 +876,36 @@ enum QueryMode {
     Replay,
 }
 
+fn build_catalog_query(
+    config: &BacktestDataConfig,
+    start: Option<UnixNanos>,
+    end: Option<UnixNanos>,
+    mode: QueryMode,
+) -> CatalogQuery {
+    let mut query = CatalogQuery::new(config.data_type().clone())
+        .with_identifiers(config.query_identifiers())
+        .with_instrument_type(config.instrument_type())
+        .with_range(
+            max_opt(config.start_time(), start),
+            min_opt(config.end_time(), end),
+        )
+        .with_where_clause(config.filter_expr().map(str::to_string));
+
+    let mut params = config.params().map_or_default(|params| (**params).clone());
+    params.insert(
+        "optimize_file_loading".to_string(),
+        config.optimize_file_loading().into(),
+    );
+
+    if matches!(mode, QueryMode::Replay) && *config.data_type() == NautilusDataType::Instrument {
+        // Instrument queries can otherwise return a definition from before the range
+        params.insert("only_last".to_string(), false.into());
+    }
+
+    query.params = Some(Params::new(params));
+    query
+}
+
 fn dispatch_batch_query(
     catalog: &mut DataCatalog,
     config: &BacktestDataConfig,
@@ -882,25 +914,7 @@ fn dispatch_batch_query(
     mode: QueryMode,
 ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<DataBatch>> + use<>> {
     catalog.reset_session();
-    let mut query = CatalogQuery::new(config.data_type().clone())
-        .with_identifiers(config.query_identifiers())
-        .with_range(
-            max_opt(config.start_time(), start),
-            min_opt(config.end_time(), end),
-        )
-        .with_where_clause(config.filter_expr().map(str::to_string));
-
-    let mut params = IndexMap::from([(
-        "optimize_file_loading".to_string(),
-        config.optimize_file_loading().into(),
-    )]);
-
-    if matches!(mode, QueryMode::Replay) && *config.data_type() == NautilusDataType::Instrument {
-        // Instrument queries can otherwise return a definition from before the range
-        params.insert("only_last".to_string(), false.into());
-    }
-
-    query.params = Some(Params::new(params));
+    let query = build_catalog_query(config, start, end, mode);
     let mut session = catalog.query_batch_session(&query, None)?;
     let mut failed = false;
     Ok(std::iter::from_fn(move || {
@@ -1043,8 +1057,10 @@ mod tests {
         data::{BookOrder, QuoteTick, TradeTick},
         enums::{AccountType, AggressorSide, BookAction, OmsType, OrderSide},
         identifiers::{InstrumentId, TradeId, Venue},
+        instruments::NautilusInstrumentType,
         types::{Money, Price, Quantity},
     };
+    use nautilus_persistence::config::DataCatalogConfig;
     #[cfg(feature = "python")]
     use pyo3::{ffi::c_str, prelude::*, types::PyDict};
     use rstest::rstest;
@@ -1767,6 +1783,53 @@ mod tests {
         assert!(
             err.to_string().contains("explicit fee_model"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[rstest]
+    fn test_build_catalog_query_forwards_instrument_type_and_params() {
+        let mut custom_params = IndexMap::new();
+        custom_params.insert("backend_hint".to_string(), "fast".into());
+
+        let config = BacktestDataConfig::builder()
+            .data_type(NautilusDataType::Instrument)
+            .catalog(DataCatalogConfig::new(
+                "/tmp/catalog".to_string(),
+                None,
+                None,
+            ))
+            .instrument_id(InstrumentId::from("AAPL.XNAS"))
+            .instrument_type(NautilusInstrumentType::Equity)
+            .params(Params::new(custom_params))
+            .optimize_file_loading(true)
+            .build()
+            .unwrap();
+
+        let standalone = build_catalog_query(&config, None, None, QueryMode::Standalone);
+        assert_eq!(
+            standalone.instrument_type,
+            Some(NautilusInstrumentType::Equity)
+        );
+        let standalone_params = standalone.params.as_ref().unwrap();
+        assert_eq!(
+            standalone_params.get("backend_hint"),
+            Some(&serde_json::json!("fast"))
+        );
+        assert_eq!(
+            standalone_params.get("optimize_file_loading"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(standalone_params.get("only_last"), None);
+
+        let replay = build_catalog_query(&config, None, None, QueryMode::Replay);
+        let replay_params = replay.params.as_ref().unwrap();
+        assert_eq!(
+            replay_params.get("backend_hint"),
+            Some(&serde_json::json!("fast"))
+        );
+        assert_eq!(
+            replay_params.get("only_last"),
+            Some(&serde_json::json!(false))
         );
     }
 }

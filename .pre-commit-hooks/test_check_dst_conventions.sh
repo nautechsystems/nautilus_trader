@@ -70,6 +70,26 @@ create_case() {
     : > "$case_dir/crates/adapters/kalshi/src/$adapter_path"
   done
   for adapter_path in \
+    book/mod.rs book/recovery.rs book/sync.rs collateral.rs common/consts.rs \
+    common/credential.rs common/deployment.rs common/enums.rs common/mod.rs common/parse.rs \
+    common/rate_limit.rs common/settlement.rs common/symbol.rs common/urls.rs config.rs \
+    data/lifecycle.rs data/limits.rs data/market_stats.rs data/mod.rs \
+    execution/binary_options.rs execution/mod.rs execution/orders.rs execution/probes.rs \
+    execution/recovery.rs execution/reports.rs execution/settlement.rs execution/startup.rs \
+    execution/stream.rs execution/transactions.rs factories.rs http/client.rs http/error.rs \
+    http/mod.rs http/models.rs http/parse.rs http/query.rs lib.rs signing/auth_token.rs \
+    signing/curve/ecgfp5.rs signing/curve/mod.rs signing/curve/scalar.rs signing/ecdsa.rs \
+    signing/field/goldilocks.rs signing/field/mod.rs signing/field/quintic.rs \
+    signing/hash/mod.rs signing/hash/params.rs signing/hash/poseidon2.rs signing/mod.rs \
+    signing/nonce.rs signing/schnorr/key.rs signing/schnorr/mod.rs signing/schnorr/sig.rs \
+    signing/tx/encode.rs signing/tx/mod.rs \
+    signing/tx/types.rs websocket/account_state.rs websocket/client.rs websocket/dispatch.rs \
+    websocket/error.rs websocket/handler.rs websocket/messages.rs websocket/mod.rs \
+    websocket/parse.rs; do
+    mkdir -p "$(dirname "$case_dir/crates/adapters/lighter/src/$adapter_path")"
+    : > "$case_dir/crates/adapters/lighter/src/$adapter_path"
+  done
+  for adapter_path in \
     book/mod.rs book/recovery.rs book/sync.rs \
     common/parse.rs common/task.rs \
     config.rs data.rs execution.rs \

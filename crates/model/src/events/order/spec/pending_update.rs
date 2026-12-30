@@ -70,8 +70,8 @@ impl<S: order_pending_update_spec_builder::IsComplete> OrderPendingUpdateSpecBui
             spec.reconciliation,
             spec.venue_order_id,
             spec.quantity,
+            spec.causation_id,
         )
-        .with_causation_id(spec.causation_id)
     }
 }
 

@@ -826,6 +826,7 @@ mod tests {
                 timestamp(&value.created_time).unwrap(),
                 UnixNanos::from(123),
                 false,
+                None,
             )))
             .unwrap();
         cached
@@ -840,6 +841,7 @@ mod tests {
                 false,
                 Some(venue),
                 Some(account),
+                None,
                 None,
             )))
             .unwrap();
@@ -881,6 +883,7 @@ mod tests {
                 UUID4::new(),
                 submitted_at,
                 submitted_at,
+                None,
             )))
             .unwrap();
         cached
@@ -896,6 +899,7 @@ mod tests {
                 rejected_at,
                 false,
                 true,
+                None,
             )))
             .unwrap();
 

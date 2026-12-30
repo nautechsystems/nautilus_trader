@@ -16,6 +16,7 @@
 //! Orders WebSocket client for Ax.
 
 use std::{
+    collections::VecDeque,
     fmt::Debug,
     num::NonZeroU32,
     sync::{
@@ -90,7 +91,27 @@ pub(crate) struct CancelTracking {
     pub submissions: AHashSet<ClientOrderId>,
     pub intents: AHashMap<UUID4, (ClientOrderId, Option<VenueOrderId>)>,
     pub attempts: AHashMap<UUID4, (UUID4, ClientOrderId, VenueOrderId)>,
+    pub direct_cancels: AHashMap<ClientOrderId, VecDeque<(VenueOrderId, UUID4)>>,
+    pub ambiguous_cancel_rejections: AHashSet<(ClientOrderId, VenueOrderId)>,
     pub ambiguous_replaces: AHashSet<VenueOrderId>,
+}
+
+impl CancelTracking {
+    pub(crate) fn remove_direct_cancel(
+        &mut self,
+        client_order_id: ClientOrderId,
+        command_id: UUID4,
+    ) {
+        if let Some(entries) = self.direct_cancels.get_mut(&client_order_id) {
+            if let Some(index) = entries.iter().position(|(_, id)| *id == command_id) {
+                entries.remove(index);
+            }
+
+            if entries.is_empty() {
+                self.direct_cancels.remove(&client_order_id);
+            }
+        }
+    }
 }
 
 impl Default for OrdersCaches {
@@ -540,6 +561,7 @@ impl AxOrdersWebSocketClient {
         let auth_tracker = self.auth_tracker.clone();
         let orders_metadata = Arc::clone(&self.caches.orders_metadata);
         let venue_to_client_order_id = Arc::clone(&self.caches.venue_to_client_id);
+        let cancel_tracking = Arc::clone(&self.caches.cancel_tracking);
 
         if let Err(e) = self.task_handle.spawn(async move {
             let mut handler = AxOrdersWsFeedHandler::new(
@@ -550,6 +572,7 @@ impl AxOrdersWebSocketClient {
                 cancel_on_disconnect,
                 orders_metadata,
                 venue_to_client_order_id,
+                cancel_tracking.clone(),
             );
 
             while let Some(msg) = handler.next().await {
@@ -654,6 +677,7 @@ impl AxOrdersWebSocketClient {
     /// - The time-in-force is not supported.
     /// - The instrument is not found in the cache.
     /// - The order command cannot be sent.
+    #[expect(clippy::too_many_arguments)]
     pub async fn submit_order(
         &self,
         order_init: &OrderInitialized,
@@ -662,6 +686,7 @@ impl AxOrdersWebSocketClient {
         price: Price,
         post_only: bool,
         self_trade: Option<AxSelfTradeBehavior>,
+        command_id: Option<UUID4>,
     ) -> AxOrdersWsResult<i64> {
         let trader_id = order_init.trader_id;
         let strategy_id = order_init.strategy_id;
@@ -723,6 +748,7 @@ impl AxOrdersWebSocketClient {
             client_order_id,
             symbol,
             cid,
+            command_id,
         };
 
         let result = self
@@ -765,14 +791,14 @@ impl AxOrdersWebSocketClient {
             .orders_metadata
             .get(&client_order_id)
             .and_then(|metadata| metadata.venue_order_id)
-            .or(venue_order_id);
+            .or(venue_order_id)
+            .ok_or_else(|| {
+                AxOrdersWsClientError::ClientError(format!(
+                    "Cannot cancel order {client_order_id}: missing venue_order_id"
+                ))
+            })?;
 
-        let order_id = venue_order_id.map(|v| v.to_string()).ok_or_else(|| {
-            AxOrdersWsClientError::ClientError(format!(
-                "Cannot cancel order {client_order_id}: missing venue_order_id"
-            ))
-        })?;
-
+        let order_id = venue_order_id.to_string();
         let request_id = self.next_request_id();
 
         self.send_cmd(HandlerCommand::CancelOrder {

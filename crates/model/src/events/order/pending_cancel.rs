@@ -87,6 +87,7 @@ impl OrderPendingCancel {
         ts_init: UnixNanos,
         reconciliation: bool,
         venue_order_id: Option<VenueOrderId>,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self {
             trader_id,
@@ -99,7 +100,7 @@ impl OrderPendingCancel {
             ts_init,
             reconciliation,
             venue_order_id,
-            causation_id: None,
+            causation_id,
         }
     }
 }

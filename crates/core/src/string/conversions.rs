@@ -116,37 +116,41 @@ fn to_snake_case_unicode(s: &str) -> String {
     let mut result = String::with_capacity(s.len() + s.len() / 4);
     let mut first_word = true;
 
-    for word in s.split(|c: char| !c.is_alphanumeric()) {
-        let mut char_indices = word.char_indices().peekable();
-        let mut init = 0;
+    for run in s.split(|c: char| !c.is_alphanumeric()) {
+        let mut chars = run.char_indices();
+
+        let Some((mut i, mut c)) = chars.next() else {
+            continue;
+        };
+
+        let mut word_start = 0;
         let mut mode = Mode::Boundary;
 
-        while let Some((i, c)) = char_indices.next() {
-            if let Some(&(next_i, next)) = char_indices.peek() {
-                let next_mode = if c.is_lowercase() {
-                    Mode::Lowercase
-                } else if c.is_uppercase() {
-                    Mode::Uppercase
-                } else {
-                    mode
-                };
-
-                if next_mode == Mode::Lowercase && next.is_uppercase() {
-                    push_lower_unicode(&mut result, &word[init..next_i], &mut first_word);
-                    init = next_i;
-                    mode = Mode::Boundary;
-                } else if mode == Mode::Uppercase && c.is_uppercase() && next.is_lowercase() {
-                    push_lower_unicode(&mut result, &word[init..i], &mut first_word);
-                    init = i;
-                    mode = Mode::Boundary;
-                } else {
-                    mode = next_mode;
-                }
+        for (next_i, next) in chars {
+            let next_mode = if c.is_lowercase() {
+                Mode::Lowercase
+            } else if c.is_uppercase() {
+                Mode::Uppercase
             } else {
-                push_lower_unicode(&mut result, &word[init..], &mut first_word);
-                break;
+                mode
+            };
+
+            if next_mode == Mode::Lowercase && next.is_uppercase() {
+                push_lower_unicode(&mut result, &run[word_start..next_i], &mut first_word);
+                word_start = next_i;
+                mode = Mode::Boundary;
+            } else if mode == Mode::Uppercase && c.is_uppercase() && next.is_lowercase() {
+                push_lower_unicode(&mut result, &run[word_start..i], &mut first_word);
+                word_start = i;
+                mode = Mode::Boundary;
+            } else {
+                mode = next_mode;
             }
+
+            (i, c) = (next_i, next);
         }
+
+        push_lower_unicode(&mut result, &run[word_start..], &mut first_word);
     }
 
     result

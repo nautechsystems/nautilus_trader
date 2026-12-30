@@ -1102,12 +1102,62 @@ pub(crate) fn parse_book_level_with_precision(
     Ok((price, size))
 }
 
+// panics-doc-ok (transitive via BarSpecification::timedelta)
 /// Parses a kline entry into a [`Bar`].
+///
+/// If `ts_init` is `None`, it defaults to the interval close. When `timestamp_on_close`
+/// is `true`, `ts_event` marks the close. Otherwise it marks the open. A one-month
+/// kline closes at midnight UTC on the first day of the next month.
+///
+/// # Errors
+///
+/// Returns an error if the open time or OHLCV fields fail to parse, the close time
+/// overflows, or the high and low do not bound the prices.
+///
+/// # Panics
+///
+/// Panics if the aggregation is not time-based or the step overflows the interval arithmetic.
 pub fn parse_kline_bar(
     kline: &BybitKline,
     instrument: &InstrumentAny,
     bar_type: BarType,
     timestamp_on_close: bool,
+    ts_init: Option<UnixNanos>,
+) -> anyhow::Result<Bar> {
+    let ts_open = parse_millis_timestamp(&kline.start, "kline.start")?;
+    let spec = bar_type.spec();
+
+    let ts_close = if spec.aggregation == BarAggregation::Month && spec.step.get() == 1 {
+        let close_ms = BybitKlineInterval::Month1.bar_end_time_ms(ts_open.as_millis() as i64);
+        UnixNanos::from_millis_checked(close_ms)
+    } else {
+        let interval_ns = u64::try_from(spec.timedelta().as_nanos())
+            .context("bar interval overflowed the u64 range for nanoseconds")?;
+        ts_open
+            .as_u64()
+            .checked_add(interval_ns)
+            .map(UnixNanos::from)
+    }
+    .context("bar timestamp overflowed when adjusting to close time")?;
+
+    parse_kline_bar_with_timestamps(
+        kline,
+        instrument,
+        bar_type,
+        timestamp_on_close,
+        ts_open,
+        ts_close,
+        ts_init,
+    )
+}
+
+pub(crate) fn parse_kline_bar_with_timestamps(
+    kline: &BybitKline,
+    instrument: &InstrumentAny,
+    bar_type: BarType,
+    timestamp_on_close: bool,
+    ts_open: UnixNanos,
+    ts_close: UnixNanos,
     ts_init: Option<UnixNanos>,
 ) -> anyhow::Result<Bar> {
     let price_precision = instrument.price_precision();
@@ -1119,22 +1169,13 @@ pub fn parse_kline_bar(
     let close = parse_price_with_precision(&kline.close, price_precision, "kline.close")?;
     let volume = parse_quantity_with_precision(&kline.volume, size_precision, "kline.volume")?;
 
-    let ts_open = parse_millis_timestamp(&kline.start, "kline.start")?;
-    let interval_ns = bar_type.spec().timedelta().as_nanos();
-    let interval_ns = u64::try_from(interval_ns)
-        .context("bar interval overflowed the u64 range for nanoseconds")?;
-    let ts_close = ts_open
-        .as_u64()
-        .checked_add(interval_ns)
-        .map(UnixNanos::from)
-        .context("bar timestamp overflowed when adjusting to close time")?;
-
     let ts_event = if timestamp_on_close {
         ts_close
     } else {
         ts_open
     };
-    let ts_init = ts_init.unwrap_or(ts_close); // Received time or close time
+
+    let ts_init = ts_init.unwrap_or(ts_close);
 
     Bar::new_checked(bar_type, open, high, low, close, volume, ts_event, ts_init)
         .context("failed to construct Bar from Bybit kline entry")
@@ -3535,6 +3576,23 @@ mod tests {
         assert_eq!(bar.close, instrument.make_price(27455.0));
         assert_eq!(bar.volume, instrument.make_qty(123.45, None));
         assert_eq!(bar.ts_event, UnixNanos::new(1_709_891_679_000_000_000));
+        assert_eq!(bar.ts_init, TS);
+    }
+
+    #[rstest]
+    fn test_parse_monthly_kline() {
+        let instrument = linear_instrument();
+        let json = load_test_json("http_get_klines_linear.json");
+        let mut response: BybitKlinesResponse = serde_json::from_str(&json).unwrap();
+        let kline = &mut response.result.list[0];
+        kline.start = "1675209600000".to_string();
+        let bar_type = BarType::from("BTCUSDT-LINEAR.BYBIT-1-MONTH-LAST-EXTERNAL");
+
+        let bar = parse_kline_bar(kline, &instrument, bar_type, true, None).unwrap();
+
+        let close = UnixNanos::from_millis(1_677_628_800_000);
+        assert_eq!(bar.ts_event, close);
+        assert_eq!(bar.ts_init, close);
     }
 
     #[rstest]

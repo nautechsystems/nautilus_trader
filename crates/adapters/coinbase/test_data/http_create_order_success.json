@@ -1,0 +1,21 @@
+{
+  "order_configuration": {
+    "limit_limit_gtc": {
+      "base_size": "1.00000000",
+      "currency_size": null,
+      "limit_price": "100.00",
+      "oco_ref": "",
+      "post_only": true,
+      "reduce_only": false,
+      "rfq_disabled": false
+    }
+  },
+  "success": true,
+  "success_response": {
+    "attached_order_id": "",
+    "client_order_id": "client-1",
+    "order_id": "venue:A_1.2-3",
+    "product_id": "BTC-USDC",
+    "side": "BUY"
+  }
+}

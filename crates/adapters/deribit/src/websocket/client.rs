@@ -1843,6 +1843,7 @@ impl DeribitWebSocketClient {
             trader_id,
             strategy_id,
             instrument_id,
+            None,
         );
         self.send_order_command(command, None)
     }
@@ -2196,6 +2197,7 @@ pub(crate) fn order_command(
     trader_id: TraderId,
     strategy_id: StrategyId,
     instrument_id: InstrumentId,
+    causation_id: Option<UUID4>,
 ) -> HandlerCommand {
     log::debug!(
         "Preparing {} order: instrument={}, amount={}, price={:?}, client_order_id={}",
@@ -2208,6 +2210,7 @@ pub(crate) fn order_command(
 
     match order_side {
         OrderSide::Buy => HandlerCommand::Buy {
+            causation_id,
             params,
             client_order_id,
             trader_id,
@@ -2215,6 +2218,7 @@ pub(crate) fn order_command(
             instrument_id,
         },
         OrderSide::Sell => HandlerCommand::Sell {
+            causation_id,
             params,
             client_order_id,
             trader_id,
@@ -3072,6 +3076,7 @@ mod tests {
                 TraderId::from("TESTER-001"),
                 StrategyId::from("S-001"),
                 InstrumentId::from("BTC-PERPETUAL.DERIBIT"),
+                None,
             )
         };
 

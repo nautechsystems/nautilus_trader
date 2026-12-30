@@ -235,6 +235,18 @@ graceful shutdown and returns immediately, so the awaiting task resolves only on
 finishes. Cancelling that task requests the same shutdown, waits for it, then re-raises the
 cancellation, which keeps `asyncio.timeout` and task groups behaving as their callers expect.
 
+**Trading state control**:
+
+- `set_trading_state(state)` requests a risk-engine trading state change (`ACTIVE`, `REDUCING`, or
+  `HALTED`) without stopping or reconnecting, and fails once the node is stopped. A new request
+  replaces any still-pending request before the node applies it, so rapid transitions can skip
+  intermediate states.
+- Requests pending when startup starts the trader apply before strategies start. While the run loop
+  executes, pending requests apply before each queued execution command is dispatched (commands that
+  already cleared risk still route to execution) and on the 100 ms periodic check.
+- Read `trading_state` to observe the last applied state. Trading state is not enforced when
+  `bypass=true` (see [Trading state](execution/index.md#trading-state)).
+
 The shared [submission recovery shutdown contract](#submission-recovery-at-shutdown) applies to
 hosted nodes. If an awaiting Python task is cancelled, cancellation still propagates after teardown,
 with any shutdown error preserved as the cancellation exception's cause.

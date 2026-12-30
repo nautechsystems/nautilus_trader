@@ -19,6 +19,8 @@ Test backtest configs behavior.
 from __future__ import annotations
 
 import datetime as dt
+import subprocess
+import sys
 from collections.abc import Callable
 from decimal import Decimal
 
@@ -122,6 +124,34 @@ def test_engine_config_with_params() -> None:
     assert config.delay_post_stop_secs == 55.0
     assert config.logging.print_config is True
     assert config.instance_id == instance_id
+
+
+def test_engine_config_accepts_fractional_timeouts() -> None:
+    """
+    Test engine config accepts fractional float timeout values.
+    """
+    config = BacktestEngineConfig(
+        timeout_connection_secs=1.5,
+        timeout_reconciliation_secs=2.25,
+        timeout_portfolio_secs=0.5,
+        timeout_disconnection_secs=0.0,
+        delay_post_stop_secs=3.75,
+    )
+
+    assert config.timeout_connection_secs == 1.5
+    assert config.timeout_reconciliation_secs == 2.25
+    assert config.timeout_portfolio_secs == 0.5
+    assert config.timeout_disconnection_secs == 0.0
+    assert config.delay_post_stop_secs == 3.75
+
+
+@pytest.mark.parametrize("value", [-1.0, float("nan"), float("inf"), 18_446_744_074.5])
+def test_engine_config_rejects_invalid_timeout(value: float) -> None:
+    """
+    Test engine config rejects negative, NaN, infinite, and overflowing timeouts.
+    """
+    with pytest.raises(ValueError, match="timeout_connection_secs"):
+        BacktestEngineConfig(timeout_connection_secs=value)
 
 
 def test_engine_config_repr() -> None:
@@ -536,6 +566,8 @@ def test_venue_config_optional_params() -> None:
         latency_model=latency_model,
         modules=[module],
         price_protection_points=7,
+        use_message_queue=False,
+        defer_option_settlement=False,
     )
 
     assert config.name == "BINANCE"
@@ -547,6 +579,7 @@ def test_venue_config_optional_params() -> None:
     assert config.use_position_ids is False
     assert config.use_random_ids is True
     assert config.use_reduce_only is True
+    assert config.use_message_queue is False
     assert config.bar_execution is False
     assert config.bar_adaptive_high_low_ordering is True
     assert config.trade_execution is False
@@ -555,6 +588,7 @@ def test_venue_config_optional_params() -> None:
     assert config.allow_cash_borrowing is True
     assert config.queue_position is True
     assert config.oto_trigger_mode == OtoTriggerMode.FULL
+    assert config.defer_option_settlement is False
     assert config.base_currency == Currency.from_str("USDT")
     assert config.default_leverage == Decimal(5)
     assert config.leverages == {instrument_id: Decimal(3)}
@@ -623,6 +657,8 @@ def test_venue_config_defaults() -> None:
 
     assert config.bar_execution is True
     assert config.trade_execution is True
+    assert config.use_message_queue is True
+    assert config.defer_option_settlement is True
 
 
 @pytest.mark.parametrize(
@@ -847,6 +883,24 @@ def test_data_config_readback_redacts_storage_option_values() -> None:
     assert config.bar_spec == bar_spec
     assert config.bar_types == ["EUR/USD.SIM-1-MINUTE-LAST-EXTERNAL"]
     assert config.optimize_file_loading is True
+    assert config.instrument_type is None
+    assert config.params is None
+
+
+def test_data_config_accepts_instrument_type_and_params() -> None:
+    """
+    Test data config retains optional instrument_type and backend query params.
+    """
+    config = BacktestDataConfig(
+        data_type=NautilusDataType.Instrument,
+        catalog=DataCatalogConfig(path="/data/catalog"),
+        instrument_id=InstrumentId.from_str("AAPL.XNAS"),
+        instrument_type=NautilusInstrumentType.Equity,
+        params={"snapshot_id": 7},
+    )
+
+    assert config.instrument_type == NautilusInstrumentType.Equity
+    assert config.params == {"snapshot_id": 7}
 
 
 @pytest.mark.parametrize(
@@ -1179,3 +1233,80 @@ def test_cfd_swap_module_rollover_time_zone() -> None:
     assert "America/New_York" in repr(module)
     with pytest.raises(ValueError, match="Not/A_Zone"):
         CfdSwapModule(rates=rates, rollover_time_zone="Not/A_Zone")
+
+
+def test_data_config_rejects_instrument_type_for_non_instrument_data() -> None:
+    """
+    Test data config rejects instrument_type when data_type is not Instrument.
+    """
+    with pytest.raises(ValueError, match="instrument_type"):
+        BacktestDataConfig(
+            data_type=NautilusDataType.QuoteTick,
+            catalog=DataCatalogConfig(path="/data/catalog"),
+            instrument_id=InstrumentId.from_str("EUR/USD.SIM"),
+            instrument_type=NautilusInstrumentType.Equity,
+        )
+
+
+def test_data_config_rejects_optimize_file_loading_in_params() -> None:
+    """
+    Test data config rejects optimize_file_loading inside params.
+    """
+    with pytest.raises(ValueError, match="optimize_file_loading"):
+        BacktestDataConfig(
+            data_type=NautilusDataType.QuoteTick,
+            catalog=DataCatalogConfig(path="/data/catalog"),
+            instrument_id=InstrumentId.from_str("EUR/USD.SIM"),
+            params={"optimize_file_loading": True},
+        )
+
+
+def test_data_config_rejects_only_last_in_params_for_instrument_data() -> None:
+    """
+    Test data config rejects only_last inside params for Instrument data.
+    """
+    with pytest.raises(ValueError, match="only_last"):
+        BacktestDataConfig(
+            data_type=NautilusDataType.Instrument,
+            catalog=DataCatalogConfig(path="/data/catalog"),
+            instrument_id=InstrumentId.from_str("AAPL.XNAS"),
+            params={"only_last": True},
+        )
+
+
+@pytest.mark.parametrize(
+    ("use_tracing", "expected"),
+    [
+        (False, False),
+        (True, True),
+    ],
+)
+def test_engine_config_use_tracing_initializes_kernel_tracing(
+    use_tracing: bool,
+    expected: bool,
+) -> None:
+    """
+    Test BacktestEngine initializes the tracing subscriber when use_tracing is True.
+    """
+    script = (
+        "from nautilus_trader.backtest import BacktestEngine, BacktestEngineConfig\n"
+        "from nautilus_trader.common import LoggerConfig, tracing_is_initialized\n"
+        "assert tracing_is_initialized() is False\n"
+        "engine = BacktestEngine(\n"
+        "    BacktestEngineConfig(\n"
+        f"        logging=LoggerConfig(use_tracing={use_tracing!r}),\n"
+        "        bypass_logging=False,\n"
+        "        run_analysis=False,\n"
+        "    ),\n"
+        ")\n"
+        f"assert tracing_is_initialized() is {expected!r}\n"
+        "engine.dispose()\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert completed.returncode == 0, completed.stderr

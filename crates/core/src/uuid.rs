@@ -235,7 +235,7 @@ impl From<&str> for UUID4 {
 
 impl From<String> for UUID4 {
     fn from(value: String) -> Self {
-        Self::from_str(&value).expect("Invalid UUID4 string")
+        Self::from(value.as_str())
     }
 }
 

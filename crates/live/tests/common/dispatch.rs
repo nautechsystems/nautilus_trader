@@ -159,6 +159,7 @@ pub(super) fn stub_trading_command_message() -> TradingCommandMessage {
             UnixNanos::default(),
             None,
             None, // correlation_id
+            None, // causation_id
         )),
     )
 }

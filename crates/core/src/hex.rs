@@ -17,17 +17,18 @@
 
 use thiserror::Error;
 
-pub(crate) const ENCODE_PAIR: [[u8; 2]; 256] = {
-    const NIBBLE: [u8; 16] = *b"0123456789abcdef";
+pub(crate) const ENCODE_PAIR: [[u8; 2]; 256] = encode_pair_table(b"0123456789abcdef");
+
+pub(crate) const fn encode_pair_table(digits: &[u8; 16]) -> [[u8; 2]; 256] {
     let mut table = [[0_u8; 2]; 256];
-    let mut i = 0_u16;
+    let mut i = 0;
     while i < 256 {
-        table[i as usize] = [NIBBLE[(i >> 4) as usize], NIBBLE[(i & 0x0f) as usize]];
+        table[i] = [digits[i >> 4], digits[i & 0x0f]];
         i += 1;
     }
 
     table
-};
+}
 
 // 0xFF sentinel marks invalid hex characters
 pub(crate) const DECODE_NIBBLE: [u8; 256] = {
@@ -98,7 +99,10 @@ pub fn decode(data: impl AsRef<[u8]>) -> Result<Vec<u8>, DecodeError> {
 
     if hex.len() < 32 {
         let mut out = Vec::with_capacity(hex.len() / 2);
-        decode_pairs_into(hex, &mut out)?;
+        for pair in hex.as_chunks::<2>().0 {
+            out.push(decode_pair(*pair)?);
+        }
+
         return Ok(out);
     }
 
@@ -116,24 +120,6 @@ fn decode_packed(hex: &[u8]) -> Result<Vec<u8>, DecodeError> {
     out[..4].copy_from_slice(&first);
     decode_into(&hex[8..], &mut out[4..])?;
     Ok(out)
-}
-
-fn decode_pairs_into(hex: &[u8], out: &mut Vec<u8>) -> Result<(), DecodeError> {
-    for pair in hex.as_chunks::<2>().0 {
-        let hi = DECODE_NIBBLE[pair[0] as usize];
-        let lo = DECODE_NIBBLE[pair[1] as usize];
-        if (hi | lo) & 0xf0 != 0 {
-            return Err(if hi == 0xff {
-                DecodeError::InvalidChar(pair[0])
-            } else {
-                DecodeError::InvalidChar(pair[1])
-            });
-        }
-
-        out.push((hi << 4) | lo);
-    }
-
-    Ok(())
 }
 
 /// Decodes a hexadecimal string into a fixed-size byte array.
@@ -170,20 +156,22 @@ fn decode_into(hex: &[u8], out: &mut [u8]) -> Result<(), DecodeError> {
     }
 
     for (decoded, pair) in out_tail.iter_mut().zip(tail.as_chunks::<2>().0) {
-        let hi = DECODE_NIBBLE[pair[0] as usize];
-        let lo = DECODE_NIBBLE[pair[1] as usize];
-        if (hi | lo) & 0xf0 != 0 {
-            return Err(if hi == 0xff {
-                DecodeError::InvalidChar(pair[0])
-            } else {
-                DecodeError::InvalidChar(pair[1])
-            });
-        }
-
-        *decoded = (hi << 4) | lo;
+        *decoded = decode_pair(*pair)?;
     }
 
     Ok(())
+}
+
+#[inline(always)]
+fn decode_pair(pair: [u8; 2]) -> Result<u8, DecodeError> {
+    let hi = DECODE_NIBBLE[pair[0] as usize];
+    let lo = DECODE_NIBBLE[pair[1] as usize];
+    if (hi | lo) & 0xf0 != 0 {
+        let invalid = if hi == 0xff { pair[0] } else { pair[1] };
+        return Err(DecodeError::InvalidChar(invalid));
+    }
+
+    Ok((hi << 4) | lo)
 }
 
 #[inline(always)]

@@ -3006,6 +3006,7 @@ mod tests {
                 ts_init,
                 None,
                 Some(UUID4::from("00000000-0000-4000-8000-000000000004")),
+                None,
             )),
         );
         assert_typed_payload_round_trips(
@@ -3020,6 +3021,7 @@ mod tests {
                 ts_init,
                 None,
                 Some(UUID4::from("00000000-0000-4000-8000-000000000006")),
+                None,
             ),
         );
 
@@ -3961,6 +3963,7 @@ mod tests {
             0.into(),
             None,
             None, // correlation_id
+            None, // causation_id
         ));
         send_trading_command(endpoint, cmd);
 
@@ -4428,6 +4431,7 @@ mod tests {
                 0.into(),
                 None,
                 None, // correlation_id
+                None, // causation_id
             ));
             send_trading_command(cmd_endpoint, command);
             *command_sent_clone.borrow_mut() = true;
@@ -4530,6 +4534,7 @@ mod tests {
             0.into(),
             None,
             None, // correlation_id
+            None, // causation_id
         ));
         send_trading_command(cmd_endpoint, command);
 
@@ -4582,6 +4587,7 @@ mod tests {
                 0.into(),
                 None,
                 None, // correlation_id
+                None, // causation_id
             ));
             send_trading_command(mid_cmd_endpoint, command);
         });
@@ -4809,6 +4815,7 @@ mod tests {
             nautilus_core::UnixNanos::from(1),
             None,
             None, // correlation_id
+            None, // causation_id
         );
 
         send_trading_command(

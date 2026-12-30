@@ -43,7 +43,6 @@ nautilus-core = { workspace = true }
 nautilus-model = { workspace = true }
 
 anyhow = { workspace = true }
-arraydeque = { workspace = true }
 strum = { workspace = true }
 
 pyo3 = { workspace = true, optional = true }

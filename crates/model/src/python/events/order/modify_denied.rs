@@ -52,7 +52,7 @@ impl OrderModifyDenied {
     ) -> PyResult<Self> {
         let reason = Ustr::from_str(reason).map_err(to_pyvalue_err)?;
 
-        let mut event = Self::new(
+        Ok(Self::new(
             trader_id,
             strategy_id,
             instrument_id,
@@ -63,10 +63,8 @@ impl OrderModifyDenied {
             ts_init.into(),
             venue_order_id,
             account_id,
-        );
-
-        event.causation_id = causation_id;
-        Ok(event)
+            causation_id,
+        ))
     }
 
     fn __richcmp__(&self, other: &Self, op: CompareOp, py: Python<'_>) -> Py<PyAny> {

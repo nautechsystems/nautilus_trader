@@ -52,10 +52,10 @@ use crate::{
     },
 };
 
-const CASH_PRODUCT: &str = "BTC-USD";
+pub(super) const CASH_PRODUCT: &str = "BTC-USD";
 const CFM_PRODUCT: &str = "BIP-20DEC30-CDE";
 const UNSUPPORTED_PRODUCT: &str = "STOCKS-20DEC30-CDE";
-const ORDER_ID: &str = "venue-order-1";
+pub(super) const ORDER_ID: &str = "venue-order-1";
 const CLIENT_ORDER_ID: &str = "client-order-1";
 const ACTIVE_ORDER_PATHS: [&str; 5] = [
     "/orders/historical/batch?order_status=OPEN",
@@ -65,15 +65,15 @@ const ACTIVE_ORDER_PATHS: [&str; 5] = [
     "/orders/historical/batch?order_status=EDIT_QUEUED",
 ];
 
-struct ReportsVenue {
-    client: CoinbaseExecutionClient,
+pub(super) struct ReportsVenue {
+    pub(super) client: CoinbaseExecutionClient,
     responses: Arc<Mutex<AHashMap<String, Value>>>,
     requests: Arc<Mutex<Vec<String>>>,
     server: JoinHandle<()>,
 }
 
 impl ReportsVenue {
-    async fn new<'a>(
+    pub(super) async fn new<'a>(
         account_type: AccountType,
         responses: impl IntoIterator<Item = (&'a str, Value)>,
     ) -> Self {
@@ -99,10 +99,9 @@ impl ReportsVenue {
                     .cloned();
 
                 async move {
-                    response.map_or_else(
-                        || (StatusCode::NOT_FOUND, axum::Json(Value::Null)),
-                        |body| (StatusCode::OK, axum::Json(body)),
-                    )
+                    response.map_or((StatusCode::NOT_FOUND, axum::Json(Value::Null)), |body| {
+                        (StatusCode::OK, axum::Json(body))
+                    })
                 }
             }
         }));
@@ -149,7 +148,7 @@ impl ReportsVenue {
         }
     }
 
-    fn load_spot(&mut self) {
+    pub(super) fn load_spot(&mut self) {
         let product = serde_json::from_str(&load_test_fixture("http_product.json")).unwrap();
         self.client
             .on_instrument(parse_instrument(&product, UnixNanos::default()).unwrap());
@@ -2742,7 +2741,7 @@ async fn test_bounded_startup_mass_status_reports_older_open_and_queued_orders()
     );
 }
 
-fn order(product_id: &str, product_type: &str, status: &str, order_id: &str) -> Value {
+pub(super) fn order(product_id: &str, product_type: &str, status: &str, order_id: &str) -> Value {
     let envelope: Value = serde_json::from_str(&load_test_fixture("http_order.json")).unwrap();
     let mut order = envelope["order"].clone();
     order["product_id"] = json!(product_id);
@@ -2753,7 +2752,7 @@ fn order(product_id: &str, product_type: &str, status: &str, order_id: &str) -> 
     order
 }
 
-fn active_order_pages(open: Value) -> [(&'static str, Value); 5] {
+pub(super) fn active_order_pages(open: Value) -> [(&'static str, Value); 5] {
     let mut open = Some(open);
     ACTIVE_ORDER_PATHS.map(|path| (path, open.take().unwrap_or_else(|| json!({"orders": []}))))
 }
