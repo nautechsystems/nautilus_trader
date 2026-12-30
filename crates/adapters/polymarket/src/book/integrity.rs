@@ -440,6 +440,51 @@ impl BookIntegrity {
         self.sequence_recovering = false;
     }
 
+    pub(crate) fn rejects_snapshot_tick(
+        &self,
+        tick: Decimal,
+        timestamp: UnixNanos,
+        epoch: Option<Uuid>,
+        position: Option<BookPosition>,
+    ) -> bool {
+        self.is_retired_epoch(epoch)
+            || self.is_stale_snapshot(timestamp, position, || false)
+            || (self
+                .reseed_tick(timestamp)
+                .is_some_and(|expected| expected != tick)
+                && !matches!(
+                    (self.position, position),
+                    (Some((prev_epoch, prev_seq)), Some((epoch, seq)))
+                        if epoch != prev_epoch || seq > prev_seq
+                ))
+    }
+
+    pub(crate) fn record_snapshot_tick(
+        &mut self,
+        tick: Decimal,
+        timestamp: UnixNanos,
+        position: Option<BookPosition>,
+    ) {
+        if !self.reseeded_at(timestamp) {
+            let publisher_epoch = self.publisher_epoch;
+            let retired_epochs = std::mem::take(&mut self.retired_epochs);
+            *self = Self::expect_tick(tick, timestamp);
+            self.publisher_epoch = publisher_epoch;
+            self.retired_epochs = retired_epochs;
+            self.accept_snapshot(timestamp, false, position);
+            return;
+        }
+
+        if let Some(expected) = &mut self.expected_tick {
+            expected.tick = tick;
+        }
+
+        if let Some((epoch, _)) = position {
+            self.observe_epoch(epoch);
+            self.position = position;
+        }
+    }
+
     pub(crate) fn snapshot_verified(&self) -> bool {
         self.snapshot_verified
     }

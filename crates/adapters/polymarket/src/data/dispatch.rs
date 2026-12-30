@@ -336,6 +336,11 @@ fn handle_book_snapshot(snap: &PolymarketBookSnapshot, ctx: &WsMessageContext) {
     if integrity
         .get(&instrument_id)
         .is_some_and(|state| state.is_retired_epoch(snap.epoch))
+        || ctx
+            .subscriptions
+            .last_snapshot_ticks
+            .get(&instrument_id)
+            .is_some_and(|last| last.is_retired_epoch(snap.epoch))
     {
         return;
     }
@@ -509,14 +514,14 @@ fn handle_book_snapshot(snap: &PolymarketBookSnapshot, ctx: &WsMessageContext) {
     }
 }
 
-/// Validated snapshot tick to commit only if the snapshot is accepted.
-///
-/// Holds the instrument update locks, which must be acquired before `book_integrity`.
+// Holds the instrument update locks, which must be acquired before `book_integrity`.
 struct SnapshotTick<'a> {
-    update_state: MutexGuard<'a, InstrumentUpdateState>,
     _terminal: Option<MutexGuard<'a, AHashSet<String>>>,
+    update_state: MutexGuard<'a, InstrumentUpdateState>,
     instrument: Option<InstrumentAny>,
-    accepted: BookIntegrity,
+    tick: rust_decimal::Decimal,
+    ts_event: UnixNanos,
+    position: Option<BookPosition>,
 }
 
 impl<'a> SnapshotTick<'a> {
@@ -529,8 +534,11 @@ impl<'a> SnapshotTick<'a> {
         let tick = parse_decimal_exact(tick_size).ok()?;
         let ts_event = parse_timestamp_ms(&snap.timestamp).ok()?;
         let position = snap.epoch.zip(snap.seq);
-        let levels = snap.bids.iter().chain(&snap.asks);
-        let prices = levels.map(|level| level.price.as_str());
+        let prices = snap
+            .bids
+            .iter()
+            .chain(&snap.asks)
+            .map(|level| level.price.as_str());
 
         let update_state = ctx.instrument_update_state.lock();
         if update_state.retired || update_state.contains_live_tick(&snap.asset_id) {
@@ -544,7 +552,7 @@ impl<'a> SnapshotTick<'a> {
             .subscriptions
             .last_snapshot_ticks
             .get(&instrument_id)
-            .is_some_and(|last| last.is_stale_snapshot(ts_event, position, || false))
+            .is_some_and(|last| last.rejects_snapshot_tick(tick, ts_event, snap.epoch, position))
             || prices_off_grid(tick, prices)
         {
             return None;
@@ -567,21 +575,22 @@ impl<'a> SnapshotTick<'a> {
             .transpose()
             .ok()?;
 
-        let mut accepted = BookIntegrity::expect_tick(tick, ts_event);
-        accepted.accept_snapshot(ts_event, false, position);
-
         Some(Self {
             update_state,
             _terminal: instrument.is_some().then_some(terminal),
             instrument,
-            accepted,
+            tick,
+            ts_event,
+            position,
         })
     }
 
     fn commit(mut self, ctx: &WsMessageContext, instrument_id: InstrumentId) {
         ctx.subscriptions
             .last_snapshot_ticks
-            .insert(instrument_id, self.accepted);
+            .entry(instrument_id)
+            .or_default()
+            .record_snapshot_tick(self.tick, self.ts_event, self.position);
 
         let Some(instrument) = self.instrument else {
             return;
@@ -1966,6 +1975,9 @@ mod tests {
     fn snapshot_corrects_stale_tick(#[values(false, true)] effective: bool) {
         let (mut ctx, mut rx, id, mut snapshot) = integrity_context(effective);
         ctx.subscriptions.active_quote_subs.insert(id);
+        ctx.book_snapshot_timeout = Duration::ZERO;
+        let tick_of = || ctx.instruments.load()[&id].price_increment();
+        let send_book = |snap| handle_market_message(MarketWsMessage::Book(snap), &ctx);
 
         let MarketWsMessage::PriceChange(mut delayed) =
             integrity_change(&snapshot, "0.505", "20", "")
@@ -1975,7 +1987,6 @@ mod tests {
 
         delayed.price_changes[0].best_bid = Some("0.505".to_string());
         delayed.price_changes[0].best_ask = Some("0.7".to_string());
-
         assert_eq!(collect_delta_batches(&mut rx).len(), 1);
 
         for timestamp in ["1699999999999", "1700000000000"] {
@@ -1994,7 +2005,7 @@ mod tests {
             snapshot.bids[1].price = bid.to_string();
             snapshot.timestamp = format!("17000000000{millis}");
             hash_snapshot(&mut snapshot);
-            handle_market_message(MarketWsMessage::Book(snapshot.clone()), &ctx);
+            send_book(snapshot.clone());
 
             let DataEvent::Data(NautilusData::Instrument(corrected)) = rx.try_recv().unwrap()
             else {
@@ -2009,8 +2020,7 @@ mod tests {
             assert!(ctx.instruments.load()[&id].same_definition(&corrected));
 
             let batches = collect_delta_batches(&mut rx);
-            assert_eq!(batches.len(), 1);
-            assert_eq!(batches[0].deltas.len(), 5);
+            assert_eq!((batches.len(), batches[0].deltas.len()), (1, 5));
             let top = ctx
                 .subscriptions
                 .order_books
@@ -2030,14 +2040,14 @@ mod tests {
             );
 
             if tick == "0.01" {
-                // Same-timestamp off-grid snapshots without a valid tick correction must not publish
+                // Same-timestamp off-grid or conflicting snapshots must not publish
                 let mut off_grid = snapshot.clone();
                 off_grid.hash = None;
                 off_grid.bids[1].price = "0.505".to_string();
 
-                for reported in [None, Some("0.01")] {
+                for reported in [None, Some("0.01"), Some("0.001")] {
                     off_grid.tick_size = reported.map(str::to_string);
-                    handle_market_message(MarketWsMessage::Book(off_grid.clone()), &ctx);
+                    send_book(off_grid.clone());
                     assert!(rx.try_recv().is_err());
                     assert!(!ctx.subscriptions.book_sync.book_gated(id));
                 }
@@ -2059,35 +2069,42 @@ mod tests {
         snapshot.epoch = NEX_EPOCH.parse().ok();
         snapshot.seq = Some(21);
         snapshot.hash = None;
-        handle_market_message(MarketWsMessage::Book(snapshot.clone()), &ctx);
+        send_book(snapshot.clone());
 
         while rx.try_recv().is_ok() {}
 
-        ctx.book_snapshot_timeout = Duration::ZERO;
         handle_book_reconnect(&ctx, None);
         assert!(ctx.subscriptions.book_integrity.lock().is_empty());
+        let _recovery = ctx
+            .subscriptions
+            .book_sync
+            .claim_recovery_if_subscribed(&ctx.subscriptions.active_delta_subs, id)
+            .expect("pre-claim recovery");
 
-        let ts = parse_timestamp_ms(&snapshot.timestamp).unwrap();
-        let last = ctx.subscriptions.last_snapshot_ticks.get(&id).unwrap();
+        let ts = parse_timestamp_ms(&snapshot.timestamp).unwrap().as_u64();
+        {
+            let last = ctx.subscriptions.last_snapshot_ticks.get(&id).unwrap();
 
-        for (offset, want) in [(-1_i64, true), (0, true), (1, false)] {
-            assert_eq!(
-                last.reseed_tick(UnixNanos::from(ts.as_u64().strict_add_signed(offset)))
-                    .is_some(),
-                want
-            );
+            for (offset, want) in [(-1_i64, true), (0, true), (1, false)] {
+                let target = UnixNanos::from(ts.strict_add_signed(offset));
+                assert_eq!(last.reseed_tick(target).is_some(), want);
+            }
         }
-        drop(last);
 
         let mut stale = snapshot.clone();
         stale.tick_size = Some("0.001".to_string());
         stale.bids[1].price = "0.505".to_string();
 
-        for (timestamp, seq) in [("1700000000021", Some(20)), ("1700000000020", None)] {
+        for (timestamp, seq) in [
+            ("1700000000021", Some(20)),
+            ("1700000000021", Some(21)),
+            ("1700000000021", None),
+            ("1700000000020", None),
+        ] {
             stale.timestamp = timestamp.to_string();
             stale.epoch = seq.and(NEX_EPOCH.parse().ok());
             stale.seq = seq;
-            handle_market_message(MarketWsMessage::Book(stale.clone()), &ctx);
+            send_book(stale.clone());
             assert!(rx.try_recv().is_err());
             assert!(!ctx.subscriptions.order_books.contains_key(&id));
             assert!(ctx.subscriptions.book_sync.book_gated(id));
@@ -2101,6 +2118,21 @@ mod tests {
             assert!(rx.try_recv().is_err());
         }
 
+        // An unsequenced reseed leaves book_integrity unsequenced, while last_snapshot_ticks keeps its floor
+        snapshot.epoch = None;
+        snapshot.seq = None;
+        send_book(snapshot.clone());
+        assert_eq!(collect_delta_batches(&mut rx).len(), 1);
+        stale.timestamp = snapshot.timestamp.clone();
+
+        for seq in [Some(20), Some(21), None] {
+            stale.epoch = seq.and(NEX_EPOCH.parse().ok());
+            stale.seq = seq;
+            send_book(stale.clone());
+            assert!(rx.try_recv().is_err());
+            assert_eq!(tick_of(), Price::from("0.01"));
+        }
+
         // An older tick change is ignored; a newer one overrides the snapshot's grid
         handle_market_message(
             make_tick_change_at(
@@ -2112,10 +2144,7 @@ mod tests {
             ),
             &ctx,
         );
-        assert_eq!(
-            ctx.instruments.load()[&id].price_increment(),
-            Price::from("0.01")
-        );
+        assert_eq!(tick_of(), Price::from("0.01"));
         assert!(ctx.subscriptions.last_snapshot_ticks.contains_key(&id));
         handle_market_message(
             make_tick_change(&snapshot.market, &snapshot.asset_id, "0.01", "0.001"),
@@ -2132,25 +2161,46 @@ mod tests {
         ctx.subscriptions.active_quote_subs.insert(id);
         snapshot.hash = None;
 
-        for (millis, seq, tick, bid, expected) in [
-            (-1, None, Some("0.001"), "0.51", "0.01"),
+        let e1 = NEX_EPOCH.parse().ok();
+        let e2 = NEX_NEXT_EPOCH.parse().ok();
+        let e3 = Some(uuid::Uuid::nil());
+
+        for (millis, epoch, seq, tick, bid, expected) in [
+            (-1, None, None, Some("0.001"), "0.51", "0.01"),
             // Newer snapshots without a usable tick don't block an older one
-            (20, None, None, "0.5", "0.01"),
-            (20, None, Some("0"), "0.5", "0.01"),
-            (20, None, Some("0.00001"), "0.5", "0.01"),
-            (20, None, Some("0.03"), "0.5", "0.01"),
-            (10, None, Some("0.001"), "0.505", "0.001"),
-            (30, Some(7), Some("0.01"), "0.5", "0.01"),
-            (30, None, None, "0.502", "0.01"),
-            (30, None, Some("0.01"), "0.503", "0.01"),
-            (30, Some(6), Some("0.001"), "0.506", "0.01"),
-            (30, Some(8), Some("0.001"), "0.505", "0.001"),
-            // Snapshots on the current tick count too
-            (40, None, Some("0.001"), "0.505", "0.001"),
-            (35, None, Some("0.01"), "0.5", "0.001"),
+            (20, None, None, None, "0.5", "0.01"),
+            (20, None, None, Some("0"), "0.5", "0.01"),
+            (20, None, None, Some("0.00001"), "0.5", "0.01"),
+            (20, None, None, Some("0.03"), "0.5", "0.01"),
+            (10, None, None, Some("0.001"), "0.505", "0.001"),
+            (10, None, None, Some("0.01"), "0.5", "0.001"),
+            (10, e1, Some(1), Some("0.01"), "0.5", "0.001"),
+            (30, e1, Some(7), Some("0.01"), "0.5", "0.01"),
+            (30, None, None, None, "0.502", "0.01"),
+            (30, None, None, Some("0.01"), "0.503", "0.01"),
+            (30, None, None, Some("0.01"), "0.5", "0.01"),
+            (30, None, None, Some("0.001"), "0.505", "0.01"),
+            (30, e1, Some(6), Some("0.001"), "0.506", "0.01"),
+            (30, e1, Some(7), Some("0.001"), "0.506", "0.01"),
+            (30, e1, Some(8), Some("0.001"), "0.505", "0.001"),
+            (30, e2, Some(2), Some("0.01"), "0.5", "0.01"),
+            (30, None, None, Some("0.01"), "0.5", "0.01"),
+            (30, e2, Some(1), Some("0.001"), "0.505", "0.01"),
+            (30, e1, Some(9), Some("0.001"), "0.505", "0.01"),
+            (30, e2, Some(3), Some("0.001"), "0.505", "0.001"),
+            (30, e1, None, None, "0.506", "0.001"),
+            (30, e1, None, Some("0.001"), "0.506", "0.001"),
+            // Snapshots on the current tick count too, and keep superseded epochs retired
+            (40, None, None, Some("0.001"), "0.505", "0.001"),
+            (40, e1, Some(10), Some("0.01"), "0.5", "0.001"),
+            (41, e1, Some(11), Some("0.01"), "0.5", "0.001"),
+            (40, e3, Some(1), Some("0.001"), "0.505", "0.001"),
+            (40, e2, Some(4), Some("0.01"), "0.5", "0.001"),
+            (41, e2, Some(5), Some("0.01"), "0.5", "0.001"),
+            (35, None, None, Some("0.01"), "0.5", "0.001"),
         ] {
             snapshot.timestamp = (1_700_000_000_000_i64 + millis).to_string();
-            snapshot.epoch = seq.and(NEX_EPOCH.parse().ok());
+            snapshot.epoch = epoch;
             snapshot.seq = seq;
             snapshot.tick_size = tick.map(str::to_string);
             snapshot.bids[1].price = bid.to_string();
@@ -2161,9 +2211,11 @@ mod tests {
             );
         }
 
-        let quotes = emitted_quotes(&mut rx);
-        let bids: Vec<_> = quotes.iter().map(|quote| quote.bid_price).collect();
-        assert_eq!(bids, ["0.5", "0.505"].map(Price::from));
+        let bids: Vec<_> = emitted_quotes(&mut rx)
+            .into_iter()
+            .map(|quote| quote.bid_price)
+            .collect();
+        assert_eq!(bids, ["0.5", "0.505", "0.5", "0.505"].map(Price::from));
 
         // A current-tick snapshot seeds once without reseeding on repeat; a stale one cannot seed
         ctx.subscriptions.add_delta_subscription_intent(id, true);

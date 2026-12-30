@@ -1534,7 +1534,8 @@ check, the latest accepted `book` snapshot that reports a tick corrects the cach
 snapshot's prices fit. This includes quote-only and trade-only subscriptions. The adapter publishes
 the updated instrument, then reseeds an active book in full from the same snapshot. It ignores
 older tick changes and CLOB checks, and rejects stale snapshots and off-grid frames that are no
-newer than that snapshot.
+newer than that snapshot. At the same millisecond, a different snapshot tick requires a higher
+sequence in the same epoch or a new publisher epoch.
 
 After a `tick_size_change` (even one that matches the current tick) or a confirmed CLOB check,
 snapshots no longer change the tick, because an older one could undo the change. A token that then
@@ -2820,7 +2821,8 @@ Mirrored outcomes share the market counter. The adapter tracks a separate cursor
   the update mark at the time of the loss. A replay leaves the recovery bounds in place.
 - An accepted replacement snapshot resumes publication and clears the withheld evidence.
   Disconnect, book-delta unsubscribe, and reconnect clear the affected cursors, though a retained
-  snapshot tick still enforces its same-timestamp sequence floor.
+  snapshot tick still enforces its same-timestamp sequence floor and drops snapshots from
+  superseded publisher epochs.
 
 The adapter validates the complete sequenced group for an asset before applying its levels in wire
 order. This path uses the venue's reported changes without synthesizing crossed-book deletions.
