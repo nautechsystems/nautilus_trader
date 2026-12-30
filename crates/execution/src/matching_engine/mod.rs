@@ -86,7 +86,7 @@ use self::{
     config::{OrderMatchingEngineConfig, OrderPriorityResetPolicy},
     ids_generator::IdsGenerator,
     inflight::InflightOrders,
-    orders::{MatchingOrders, OtoCommand},
+    orders::{MatchingOrders, OtoCommand, PendingTrigger},
 };
 use crate::{
     engine::netting_position_id,
@@ -3461,6 +3461,10 @@ impl OrderMatchingEngine {
 
         self.remove_queue_position(client_order_id);
         self.orders
+            .pending_triggers
+            .borrow_mut()
+            .swap_remove(&client_order_id);
+        self.orders
             .cached_filled_qty
             .borrow_mut()
             .swap_remove(&client_order_id);
@@ -3503,24 +3507,28 @@ impl OrderMatchingEngine {
 
     fn order_snapshot(&self, client_order_id: ClientOrderId) -> Option<OrderAny> {
         let mut order = self.cache.borrow().order(&client_order_id)?.clone();
-        let mut pending = self.orders.pending_updates.borrow_mut();
+        let mut pending_updates = self.orders.pending_updates.borrow_mut();
+        let mut pending_triggers = self.orders.pending_triggers.borrow_mut();
+
         if order.is_closed() {
-            pending.swap_remove(&client_order_id);
+            pending_updates.swap_remove(&client_order_id);
+            pending_triggers.swap_remove(&client_order_id);
             return Some(order);
         }
 
-        if let Some(updates) = pending.get_mut(&client_order_id) {
-            Self::retain_unapplied_updates(&order, updates);
-            for update in updates.iter() {
-                if let Err(e) = order.apply(OrderEventAny::Updated(*update)) {
-                    log::error!("Cannot apply pending update for {client_order_id}: {e}");
-                    return None;
-                }
-            }
+        let pending_trigger =
+            Self::take_unapplied_trigger(client_order_id, &order, &mut pending_triggers);
+        let applied = Self::apply_pending_order_events(
+            client_order_id,
+            &mut order,
+            &mut pending_updates,
+            pending_trigger,
+        );
+        drop(pending_triggers);
+        drop(pending_updates);
 
-            if updates.is_empty() {
-                pending.swap_remove(&client_order_id);
-            }
+        if !applied {
+            return None;
         }
 
         if let Some(filled_qty) = self
@@ -3537,6 +3545,85 @@ impl OrderMatchingEngine {
         Some(order)
     }
 
+    fn take_unapplied_trigger(
+        client_order_id: ClientOrderId,
+        order: &OrderAny,
+        pending_triggers: &mut IndexMap<ClientOrderId, PendingTrigger>,
+    ) -> Option<PendingTrigger> {
+        let trigger = pending_triggers.get(&client_order_id).copied()?;
+
+        if order
+            .is_triggered()
+            .is_some_and(|is_triggered| is_triggered)
+        {
+            pending_triggers.swap_remove(&client_order_id);
+            return None;
+        }
+
+        Some(trigger)
+    }
+
+    fn apply_pending_order_events(
+        client_order_id: ClientOrderId,
+        order: &mut OrderAny,
+        pending_updates: &mut IndexMap<ClientOrderId, Vec<OrderUpdated>>,
+        pending_trigger: Option<PendingTrigger>,
+    ) -> bool {
+        let split = pending_updates.get_mut(&client_order_id).map(|updates| {
+            Self::retain_unapplied_updates(order, updates);
+            pending_trigger
+                .and_then(|trigger| trigger.after_update_id)
+                .and_then(|event_id| updates.iter().position(|u| u.event_id == event_id))
+                .map_or(0, |idx| idx + 1)
+        });
+
+        let Some(updates) = pending_updates.get(&client_order_id) else {
+            if let Some(trigger) = pending_trigger {
+                Self::apply_local_trigger(order, trigger.event);
+            }
+
+            return true;
+        };
+
+        let (before, after) = updates.split_at(split.unwrap_or(0));
+        if !Self::apply_pending_update_slice(client_order_id, order, before) {
+            return false;
+        }
+
+        if let Some(trigger) = pending_trigger {
+            Self::apply_local_trigger(order, trigger.event);
+        }
+
+        let applied = Self::apply_pending_update_slice(client_order_id, order, after);
+        let is_empty = updates.is_empty();
+        if is_empty {
+            pending_updates.swap_remove(&client_order_id);
+        }
+
+        applied
+    }
+
+    fn apply_pending_update_slice(
+        client_order_id: ClientOrderId,
+        order: &mut OrderAny,
+        updates: &[OrderUpdated],
+    ) -> bool {
+        for update in updates {
+            if let Err(e) = order.apply(OrderEventAny::Updated(*update)) {
+                log::error!("Cannot apply pending update for {client_order_id}: {e}");
+                return false;
+            }
+        }
+
+        true
+    }
+
+    fn apply_local_trigger(order: &mut OrderAny, triggered: OrderTriggered) {
+        if order.apply(OrderEventAny::Triggered(triggered)).is_err() {
+            write_triggered(order, triggered.ts_event);
+        }
+    }
+
     fn purge_applied_updates(&self) {
         let cache = self.cache.borrow();
         self.orders
@@ -3550,6 +3637,20 @@ impl OrderMatchingEngine {
                 Self::retain_unapplied_updates(&order, updates);
                 !updates.is_empty()
             });
+    }
+
+    fn purge_applied_triggers(&self) {
+        let mut pending = self.orders.pending_triggers.borrow_mut();
+        if pending.is_empty() {
+            return;
+        }
+
+        let cache = self.cache.borrow();
+        pending.retain(|id, _| {
+            cache.order(id).is_some_and(|order| {
+                !order.is_closed() && !order.is_triggered().is_some_and(|triggered| triggered)
+            })
+        });
     }
 
     fn purge_applied_rejections(&self) {
@@ -3852,14 +3953,12 @@ impl OrderMatchingEngine {
 
     fn accept_triggered_limit_style_order(&mut self, order: &mut OrderAny) {
         self.accept_order(order);
-        self.trigger_limit_style_stop_order(order.client_order_id(), order.clone());
-        if let Some(cached_order) = self
-            .cache
-            .borrow()
-            .order(&order.client_order_id())
-            .map(|order| order.clone())
+        self.trigger_limit_style_stop_order(order.client_order_id(), order);
+
+        if let Some(snapshot) = self.order_snapshot(order.client_order_id())
+            && (snapshot.is_closed() || snapshot.venue_order_id().is_some())
         {
-            *order = cached_order;
+            *order = snapshot;
         }
     }
 
@@ -4014,6 +4113,7 @@ impl OrderMatchingEngine {
 
         self.purge_closed_cached_filled_qty();
         self.purge_applied_updates();
+        self.purge_applied_triggers();
         self.purge_applied_fills();
         self.purge_applied_rejections();
         self.purge_applied_oto_terminals();
@@ -6615,6 +6715,7 @@ impl OrderMatchingEngine {
         self.pending_fills.is_empty()
             && self.orders.cached_filled_qty.borrow().is_empty()
             && self.orders.pending_updates.borrow().is_empty()
+            && self.orders.pending_triggers.borrow().is_empty()
             && self.orders.rejected_oto_parent_ids.borrow().is_empty()
             && self.orders.closed_oto_order_ids.borrow().is_empty()
     }
@@ -7304,7 +7405,7 @@ impl OrderMatchingEngine {
 
     /// Triggers a stop order, converting it to an active market or limit order.
     pub fn trigger_stop_order(&mut self, client_order_id: ClientOrderId) {
-        let order = match self.order_snapshot(client_order_id) {
+        let mut order = match self.order_snapshot(client_order_id) {
             Some(order) => order,
             None => {
                 log::error!(
@@ -7321,7 +7422,7 @@ impl OrderMatchingEngine {
 
         match order.order_type() {
             OrderType::StopLimit | OrderType::LimitIfTouched | OrderType::TrailingStopLimit => {
-                self.trigger_limit_style_stop_order(client_order_id, order);
+                self.trigger_limit_style_stop_order(client_order_id, &mut order);
             }
             OrderType::StopMarket | OrderType::MarketIfTouched | OrderType::TrailingStopMarket => {
                 self.fill_market_order(client_order_id);
@@ -7335,52 +7436,25 @@ impl OrderMatchingEngine {
         }
     }
 
-    fn trigger_limit_style_stop_order(&mut self, client_order_id: ClientOrderId, order: OrderAny) {
+    fn trigger_limit_style_stop_order(
+        &mut self,
+        client_order_id: ClientOrderId,
+        order: &mut OrderAny,
+    ) {
         if order.is_triggered().is_some_and(|triggered| triggered) {
-            let liquidity_side = match (order.price(), order.trigger_price()) {
-                (Some(price), Some(trigger_price)) => self.determine_triggered_limit_liquidity(
-                    order.order_side(),
-                    price,
-                    trigger_price,
-                    order.trigger_type(),
-                ),
-                _ => LiquiditySide::Maker,
-            };
-
-            if let Some(mut cached_order) = self.cache.borrow_mut().order_mut(&client_order_id)
-                && !matches!(
-                    cached_order.matching_liquidity_side(),
-                    Some(LiquiditySide::Maker | LiquiditySide::Taker)
-                )
-            {
-                cached_order.set_matching_liquidity_side(liquidity_side);
-            }
-
-            self.fill_limit_order(client_order_id);
+            self.fill_already_triggered_limit_order(client_order_id, order);
             return;
         }
 
-        let event = self.create_order_triggered(&order);
-        let triggered_event_id = event.event_id();
-
-        let order = match self.cache.borrow_mut().update_order(&event) {
-            Ok(order) => order,
-            Err(e) => {
-                log::debug!(
-                    "Failed to apply triggered event for {} before fill: {e}",
-                    order.client_order_id(),
-                );
-                order
-            }
-        };
-
         let fill_causation_id = self.causation_id.get();
-        let order = self.order_snapshot(client_order_id).unwrap_or(order);
-        self.dispatch_order_event(event);
+
+        let Some(triggered_event_id) = self.dispatch_order_triggered(client_order_id, order) else {
+            return;
+        };
 
         self.with_causation(Some(triggered_event_id), |engine| {
             engine.finish_triggered_limit_style_stop_order(
-                &order,
+                order,
                 client_order_id,
                 fill_causation_id,
             );
@@ -7399,7 +7473,6 @@ impl OrderMatchingEngine {
         let price = order
             .price()
             .expect("Limit-style stop order must have a price");
-
         let liquidity_side = self.determine_triggered_limit_liquidity(
             order.order_side(),
             price,
@@ -7419,11 +7492,8 @@ impl OrderMatchingEngine {
         };
 
         if maker_inside {
-            if let Some(mut cached_order) = self.cache.borrow_mut().order_mut(&client_order_id) {
-                cached_order.set_matching_liquidity_side(LiquiditySide::Maker);
-            }
-
-            self.resync_core_entry(client_order_id);
+            self.set_cached_matching_liquidity_side(client_order_id, LiquiditySide::Maker);
+            self.sync_core_entry(order, false);
             self.with_causation(fill_causation_id, |engine| {
                 engine.fill_limit_order(client_order_id);
             });
@@ -7433,44 +7503,12 @@ impl OrderMatchingEngine {
 
         if self.core.is_limit_matched(order.order_side(), price) {
             if order.is_post_only() {
-                self.delete_core_order(client_order_id);
-                self.orders
-                    .cached_filled_qty
-                    .borrow_mut()
-                    .swap_remove(&client_order_id);
-                let event = self.create_order_rejected(
-                    order,
-                    format!(
-                        "POST_ONLY {} {} order limit px of {} would have been a TAKER: bid={}, ask={}",
-                        order.order_type(),
-                        order.order_side(),
-                        price,
-                        self.core
-                            .bid
-                            .map_or_else(|| "None".to_string(), |p| p.to_string()),
-                        self.core
-                            .ask
-                            .map_or_else(|| "None".to_string(), |p| p.to_string())
-                    )
-                    .into(),
-                );
-
-                if let Err(e) = self.cache.borrow_mut().update_order(&event) {
-                    log::debug!(
-                        "Failed to apply rejected event for {} after post-only trigger: {e}",
-                        order.client_order_id(),
-                    );
-                }
-
-                self.dispatch_order_event(event);
+                self.reject_triggered_post_only_order(client_order_id, order, price);
                 return;
             }
 
-            if let Some(mut cached_order) = self.cache.borrow_mut().order_mut(&client_order_id) {
-                cached_order.set_matching_liquidity_side(LiquiditySide::Taker);
-            }
-
-            self.resync_core_entry(client_order_id);
+            self.set_cached_matching_liquidity_side(client_order_id, LiquiditySide::Taker);
+            self.sync_core_entry(order, false);
             self.with_causation(fill_causation_id, |engine| {
                 engine.fill_limit_order(client_order_id);
             });
@@ -7478,16 +7516,150 @@ impl OrderMatchingEngine {
             return;
         }
 
-        if let Some(mut cached_order) = self.cache.borrow_mut().order_mut(&client_order_id) {
-            cached_order.set_matching_liquidity_side(liquidity_side);
-        }
+        self.set_cached_matching_liquidity_side(client_order_id, liquidity_side);
 
         if matches!(order.time_in_force(), TimeInForce::Fok | TimeInForce::Ioc) {
             self.cancel_order(order, None);
             return;
         }
 
-        self.resync_core_entry(client_order_id);
+        self.sync_core_entry(order, false);
+    }
+
+    fn fill_already_triggered_limit_order(
+        &mut self,
+        client_order_id: ClientOrderId,
+        order: &OrderAny,
+    ) {
+        let liquidity_side = match (order.price(), order.trigger_price()) {
+            (Some(price), Some(trigger_price)) => self.determine_triggered_limit_liquidity(
+                order.order_side(),
+                price,
+                trigger_price,
+                order.trigger_type(),
+            ),
+            _ => LiquiditySide::Maker,
+        };
+
+        if let Some(mut cached_order) = self.cache.borrow_mut().order_mut(&client_order_id)
+            && !matches!(
+                cached_order.matching_liquidity_side(),
+                Some(LiquiditySide::Maker | LiquiditySide::Taker)
+            )
+        {
+            cached_order.set_matching_liquidity_side(liquidity_side);
+        }
+
+        self.fill_limit_order(client_order_id);
+    }
+
+    fn dispatch_order_triggered(
+        &mut self,
+        client_order_id: ClientOrderId,
+        order: &mut OrderAny,
+    ) -> Option<UUID4> {
+        let triggered = self.create_order_triggered(order);
+        let triggered_event_id = triggered.event_id;
+        let event = OrderEventAny::Triggered(triggered);
+
+        // Apply locally so deferred dispatch still sees triggered state,
+        // leaving the execution engine as the sole canonical cache writer.
+        if let Err(e) = order.apply(event.clone()) {
+            log::debug!(
+                "Skipping local apply of triggered event for {}: {e}",
+                order.client_order_id(),
+            );
+            write_triggered(order, triggered.ts_event);
+        }
+
+        let after_update_id = self
+            .orders
+            .pending_updates
+            .borrow()
+            .get(&client_order_id)
+            .and_then(|updates| updates.last())
+            .map(|update| update.event_id);
+
+        self.orders.pending_triggers.borrow_mut().insert(
+            client_order_id,
+            PendingTrigger {
+                event: triggered,
+                after_update_id,
+            },
+        );
+
+        self.dispatch_order_event(event);
+
+        if let Some(snapshot) = self.order_snapshot(client_order_id) {
+            if snapshot.is_closed() {
+                *order = snapshot;
+                self.delete_core_order(client_order_id);
+                return None;
+            }
+
+            if snapshot.venue_order_id().is_some() {
+                *order = snapshot;
+            }
+        } else {
+            self.orders
+                .pending_triggers
+                .borrow_mut()
+                .swap_remove(&client_order_id);
+        }
+
+        Some(triggered_event_id)
+    }
+
+    fn reject_triggered_post_only_order(
+        &mut self,
+        client_order_id: ClientOrderId,
+        order: &OrderAny,
+        price: Price,
+    ) {
+        self.delete_core_order(client_order_id);
+        self.orders
+            .pending_triggers
+            .borrow_mut()
+            .swap_remove(&client_order_id);
+        self.orders
+            .cached_filled_qty
+            .borrow_mut()
+            .swap_remove(&client_order_id);
+        let event = self.create_order_rejected(
+            order,
+            format!(
+                "POST_ONLY {} {} order limit px of {} would have been a TAKER: bid={}, ask={}",
+                order.order_type(),
+                order.order_side(),
+                price,
+                self.core
+                    .bid
+                    .map_or_else(|| "None".to_string(), |p| p.to_string()),
+                self.core
+                    .ask
+                    .map_or_else(|| "None".to_string(), |p| p.to_string())
+            )
+            .into(),
+        );
+
+        if let Err(e) = self.cache.borrow_mut().update_order(&event) {
+            log::debug!(
+                "Failed to apply rejected event for {} after post-only trigger: {e}",
+                order.client_order_id(),
+            );
+        }
+
+        self.dispatch_order_event(event);
+    }
+
+    fn set_cached_matching_liquidity_side(
+        &self,
+        client_order_id: ClientOrderId,
+        liquidity_side: LiquiditySide,
+    ) {
+        if let Some(mut cached_order) = self.cache.borrow_mut().order_mut(&client_order_id) {
+            cached_order.set_matching_liquidity_side(liquidity_side);
+        }
     }
 
     fn determine_triggered_limit_liquidity(
@@ -8278,10 +8450,10 @@ impl OrderMatchingEngine {
         event_id
     }
 
-    fn create_order_triggered(&self, order: &OrderAny) -> OrderEventAny {
+    fn create_order_triggered(&self, order: &OrderAny) -> OrderTriggered {
         let ts_now = self.clock.borrow().timestamp_ns();
 
-        let event = OrderTriggered::new(
+        OrderTriggered::new(
             order.trader_id(),
             order.strategy_id(),
             order.instrument_id(),
@@ -8293,9 +8465,7 @@ impl OrderMatchingEngine {
             order.venue_order_id(),
             order.account_id(),
             self.causation_id.get(),
-        );
-
-        OrderEventAny::Triggered(event)
+        )
     }
 
     fn generate_order_expired_with_id(&self, order: &OrderAny, event_id: UUID4) {
@@ -8586,5 +8756,23 @@ fn write_filled_qty(order: &mut OrderAny, filled_qty: Quantity) {
         OrderAny::StopMarket(o) => o.filled_qty = filled_qty,
         OrderAny::TrailingStopLimit(o) => o.filled_qty = filled_qty,
         OrderAny::TrailingStopMarket(o) => o.filled_qty = filled_qty,
+    }
+}
+
+fn write_triggered(order: &mut OrderAny, ts_triggered: UnixNanos) {
+    match order {
+        OrderAny::StopLimit(o) => {
+            o.is_triggered = true;
+            o.ts_triggered = Some(ts_triggered);
+        }
+        OrderAny::LimitIfTouched(o) => {
+            o.is_triggered = true;
+            o.ts_triggered = Some(ts_triggered);
+        }
+        OrderAny::TrailingStopLimit(o) => {
+            o.is_triggered = true;
+            o.ts_triggered = Some(ts_triggered);
+        }
+        _ => {}
     }
 }

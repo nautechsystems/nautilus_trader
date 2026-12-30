@@ -17,12 +17,14 @@ use std::{
     any::Any,
     cell::{Cell, RefCell},
     fmt::Debug,
+    process::Command,
     rc::Rc,
     sync::atomic::{AtomicU32, Ordering},
 };
 
 use indexmap::IndexMap;
 use jiff::civil::{Time, Weekday};
+use log::LevelFilter;
 use nautilus_backtest::{
     config::{BacktestEngineConfig, SimulatedVenueConfig},
     engine::BacktestEngine,
@@ -43,6 +45,7 @@ use nautilus_common::{
     component::Component,
     enums::ComponentState,
     greeks::GreeksCalculator,
+    logging::{config::LoggerConfig, logging_shutdown, writer::FileWriterConfig},
     msgbus::{self, ShareableMessageHandler, TypedHandler},
     nautilus_actor,
     signal::Signal,
@@ -75,11 +78,13 @@ use nautilus_model::{
         AccountType, AggregationSource, AggressorSide, AssetClass, BarAggregation, BarIntervalType,
         BookAction, BookType, ContingencyType, ExerciseStyle, InstrumentCloseType, LiquiditySide,
         OmsType, OptionKind, OptionPremiumStyle, OrderSide, OrderStatus, OrderType,
-        PositionAdjustmentType, PriceType, SettlementType, TimeInForce, TriggerType,
+        PositionAdjustmentType, PriceType, SettlementType, TimeInForce, TrailingOffsetType,
+        TriggerType,
     },
     events::{
         AccountState, OrderAccepted, OrderEventAny, OrderEventType, OrderFilled, OrderInitialized,
-        OrderModifyRejected, OrderSubmitted, OrderUpdated, PositionClosed, PositionOpened,
+        OrderModifyRejected, OrderSubmitted, OrderTriggered, OrderUpdated, PositionClosed,
+        PositionOpened,
     },
     identifiers::{
         AccountId, ActorId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, PositionId,
@@ -106,6 +111,7 @@ use nautilus_trading::{
 use rstest::*;
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 use rust_decimal_macros::dec;
+use tempfile::TempDir;
 use ustr::Ustr;
 struct EmptyStrategy {
     core: StrategyCore,
@@ -12144,4 +12150,624 @@ fn native_mark_stop_engine(
         .unwrap();
 
     engine
+}
+
+const STOP_LIMIT_TRIGGER_BASE: u64 = 1_735_689_600_000_000_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StopLimitOrderSnapshot {
+    status: OrderStatus,
+    is_triggered: Option<bool>,
+    ts_triggered_offset: Option<u64>,
+    filled_qty: Quantity,
+    leaves_qty: Quantity,
+}
+
+impl StopLimitOrderSnapshot {
+    fn from_order(order: &OrderAny) -> Self {
+        let ts_triggered = match order {
+            OrderAny::StopLimit(stop_limit) => stop_limit.ts_triggered,
+            OrderAny::LimitIfTouched(lit) => lit.ts_triggered,
+            OrderAny::TrailingStopLimit(tsl) => tsl.ts_triggered,
+            _ => None,
+        };
+
+        Self {
+            status: order.status(),
+            is_triggered: order.is_triggered(),
+            ts_triggered_offset: ts_triggered.map(|ts| ts.as_u64() - STOP_LIMIT_TRIGGER_BASE),
+            filled_qty: order.filled_qty(),
+            leaves_qty: order.leaves_qty(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct StopLimitTriggerProbeRecords {
+    client_order_id: Option<ClientOrderId>,
+    states: IndexMap<u64, StopLimitOrderSnapshot>,
+    generic: Vec<(OrderEventType, u64)>,
+    direct: Vec<(OrderEventType, u64)>,
+}
+
+struct StopLimitTriggerProbe {
+    core: StrategyCore,
+    instrument_id: InstrumentId,
+    cancel: bool,
+    records: Rc<RefCell<StopLimitTriggerProbeRecords>>,
+}
+
+impl StopLimitTriggerProbe {
+    fn new(
+        instrument_id: InstrumentId,
+        cancel: bool,
+        records: Rc<RefCell<StopLimitTriggerProbeRecords>>,
+    ) -> Self {
+        Self {
+            core: StrategyCore::new(StrategyConfig {
+                strategy_id: Some(StrategyId::from("STOP-LIMIT-PROBE-001")),
+                order_id_tag: Some("001".to_string()),
+                ..Default::default()
+            }),
+            instrument_id,
+            cancel,
+            records,
+        }
+    }
+}
+
+nautilus_strategy!(StopLimitTriggerProbe, {
+    fn on_order_triggered(&mut self, event: OrderTriggered) {
+        self.records.borrow_mut().direct.push((
+            OrderEventType::Triggered,
+            event.ts_event.as_u64() - STOP_LIMIT_TRIGGER_BASE,
+        ));
+    }
+
+    fn on_order_event(&mut self, event: OrderEventAny) {
+        let offset = event.ts_event().as_u64() - STOP_LIMIT_TRIGGER_BASE;
+        self.records
+            .borrow_mut()
+            .generic
+            .push((event.event_type(), offset));
+
+        if matches!(event, OrderEventAny::Filled(_)) {
+            let now_offset = self.clock().timestamp_ns().as_u64() - STOP_LIMIT_TRIGGER_BASE;
+            let key = self.records.borrow().client_order_id.unwrap();
+            let snapshot = {
+                let cache = self.cache_rc();
+                let cache = cache.borrow();
+                StopLimitOrderSnapshot::from_order(&cache.order(&key).unwrap())
+            };
+            self.records
+                .borrow_mut()
+                .states
+                .insert(now_offset, snapshot);
+        }
+    }
+});
+
+impl Debug for StopLimitTriggerProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct(stringify!(StopLimitTriggerProbe)).finish()
+    }
+}
+
+impl DataActor for StopLimitTriggerProbe {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        self.subscribe_quotes(self.instrument_id, None, None);
+
+        for t in [10_u64, 14, 26, 27, 29, 30, 31] {
+            self.clock().set_time_alert_ns(
+                &t.to_string(),
+                UnixNanos::from(STOP_LIMIT_TRIGGER_BASE + t),
+                None,
+                None,
+            )?;
+        }
+
+        Ok(())
+    }
+
+    fn on_time_event(&mut self, _event: &TimeEvent) -> anyhow::Result<()> {
+        let t = self.clock().timestamp_ns().as_u64() - STOP_LIMIT_TRIGGER_BASE;
+        if t == 10 {
+            let order = self
+                .order()
+                .stop_limit()
+                .instrument_id(self.instrument_id)
+                .order_side(OrderSide::Sell)
+                .quantity(Quantity::from("3"))
+                .price(Price::from("96"))
+                .trigger_price(Price::from("98"))
+                .trigger_type(TriggerType::BidAsk)
+                .call();
+            self.records.borrow_mut().client_order_id = Some(order.client_order_id());
+            self.submit_order(order, None, None, None)?;
+        } else if t == 26 && self.cancel {
+            let key = self.records.borrow().client_order_id.unwrap();
+            self.cancel_order(key, None, None)?;
+        } else if matches!(t, 27 | 29 | 31) {
+            let key = self.records.borrow().client_order_id.unwrap();
+
+            let snapshot = {
+                let cache = self.cache_rc();
+                let cache = cache.borrow();
+                StopLimitOrderSnapshot::from_order(&cache.order(&key).unwrap())
+            };
+
+            self.records.borrow_mut().states.insert(t, snapshot);
+        }
+
+        Ok(())
+    }
+}
+
+fn run_stop_limit_trigger_case(bid: u64, size: u64, cancel: bool, logging: Option<LoggerConfig>) {
+    let base = UnixNanos::from(STOP_LIMIT_TRIGGER_BASE);
+    let instrument_id = InstrumentId::from("WIDGET.SIM");
+    let usd = Currency::USD();
+    let instrument = InstrumentAny::Equity(
+        Equity::builder()
+            .instrument_id(instrument_id)
+            .raw_symbol(Symbol::from("WIDGET"))
+            .currency(usd)
+            .price_precision(0)
+            .price_increment(Price::from("1"))
+            .ts_event(base)
+            .ts_init(base)
+            .build()
+            .unwrap(),
+    );
+
+    let config = match logging {
+        Some(logging) => BacktestEngineConfig::builder()
+            .run_analysis(false)
+            .logging(logging)
+            .build(),
+        None => BacktestEngineConfig::builder().run_analysis(false).build(),
+    };
+
+    let mut engine = BacktestEngine::new(config).unwrap();
+    engine
+        .add_venue(
+            SimulatedVenueConfig::builder()
+                .venue(Venue::from("SIM"))
+                .oms_type(OmsType::Netting)
+                .account_type(AccountType::Margin)
+                .book_type(BookType::L1_MBP)
+                .starting_balances(vec![Money::from("1000 USD")])
+                .base_currency(usd)
+                .fee_model(
+                    FeeModelAny::Fixed(FixedFeeModel::new(Money::from("0 USD"), None).unwrap())
+                        .into(),
+                )
+                .use_message_queue(true)
+                .liquidity_consumption(true)
+                .latency_model(LatencyModelHandle::new(StaticLatencyModel::new(
+                    DurationNanos::new(4),
+                    DurationNanos::default(),
+                    DurationNanos::default(),
+                    DurationNanos::default(),
+                )))
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+    engine.add_instrument(&instrument).unwrap();
+
+    let records = Rc::new(RefCell::new(StopLimitTriggerProbeRecords::default()));
+    engine
+        .add_strategy(StopLimitTriggerProbe::new(
+            instrument_id,
+            cancel,
+            Rc::clone(&records),
+        ))
+        .unwrap();
+
+    let quotes = [(1_u64, 100_u64, 3_u64), (28, bid, size), (40, 98, 3)]
+        .into_iter()
+        .map(|(t, p, n)| {
+            let ts = UnixNanos::from(STOP_LIMIT_TRIGGER_BASE + t);
+            Data::Quote(QuoteTick::new(
+                instrument_id,
+                Price::from(p.to_string().as_str()),
+                Price::from("101"),
+                Quantity::from(n.to_string().as_str()),
+                Quantity::from("3"),
+                ts,
+                ts,
+            ))
+        })
+        .collect();
+
+    engine.add_data(quotes, None, true, true).unwrap();
+    engine.run(None, None, None, false).unwrap();
+
+    let (history, final_snapshot) = {
+        let cache = engine.kernel().cache.borrow();
+        let key = records.borrow().client_order_id.unwrap();
+        let order = cache.order(&key).unwrap();
+
+        let history: Vec<(OrderEventType, u64)> = order
+            .events()
+            .into_iter()
+            .map(|e| {
+                (
+                    e.event_type(),
+                    e.ts_event().as_u64() - STOP_LIMIT_TRIGGER_BASE,
+                )
+            })
+            .collect();
+
+        (history, StopLimitOrderSnapshot::from_order(&order))
+    };
+
+    engine.dispose();
+
+    let records = records.borrow();
+
+    let immediate = if bid >= 96 { size } else { 0 };
+    let canceled = cancel && immediate < 3;
+
+    assert!(history.contains(&(OrderEventType::Accepted, 14)));
+    let pending_cancels: Vec<u64> = history
+        .iter()
+        .filter_map(|(kind, t)| (*kind == OrderEventType::PendingCancel).then_some(*t))
+        .collect();
+    assert_eq!(pending_cancels, if cancel { vec![26] } else { Vec::new() });
+    assert_eq!(
+        records.states[&27].status,
+        if cancel {
+            OrderStatus::PendingCancel
+        } else {
+            OrderStatus::Accepted
+        }
+    );
+    assert_eq!(records.states[&29].is_triggered, Some(true));
+    assert_eq!(records.states[&29].ts_triggered_offset, Some(28));
+    assert_eq!(
+        records.states[&29].filled_qty,
+        Quantity::from(immediate.to_string().as_str())
+    );
+    assert_eq!(
+        records.states[&29].leaves_qty,
+        Quantity::from((3 - immediate).to_string().as_str())
+    );
+
+    let cancels: Vec<u64> = history
+        .iter()
+        .filter_map(|(kind, t)| (*kind == OrderEventType::Canceled).then_some(*t))
+        .collect();
+    assert_eq!(cancels, if canceled { vec![30] } else { Vec::new() });
+
+    let expected_final_filled = if canceled { immediate } else { 3 };
+    assert_eq!(
+        final_snapshot.status,
+        if canceled {
+            OrderStatus::Canceled
+        } else {
+            OrderStatus::Filled
+        }
+    );
+    assert_eq!(
+        final_snapshot.filled_qty,
+        Quantity::from(expected_final_filled.to_string().as_str())
+    );
+    assert_eq!(
+        final_snapshot.leaves_qty,
+        Quantity::from((3 - expected_final_filled).to_string().as_str())
+    );
+    assert_eq!(final_snapshot.is_triggered, Some(true));
+    assert_eq!(final_snapshot.ts_triggered_offset, Some(28));
+
+    let triggers: Vec<u64> = history
+        .iter()
+        .filter_map(|(kind, t)| (*kind == OrderEventType::Triggered).then_some(*t))
+        .collect();
+    assert_eq!(triggers, vec![28]);
+
+    if expected_final_filled > 0 {
+        let filled_at = if immediate > 0 { 28 } else { 40 };
+        assert_eq!(records.states[&filled_at].is_triggered, Some(true));
+        assert_eq!(records.states[&filled_at].ts_triggered_offset, Some(28));
+
+        let trigger_pos = history
+            .iter()
+            .position(|entry| *entry == (OrderEventType::Triggered, 28))
+            .unwrap();
+        let first_fill_pos = history
+            .iter()
+            .position(|entry| *entry == (OrderEventType::Filled, filled_at))
+            .unwrap();
+        assert!(trigger_pos < first_fill_pos);
+    }
+
+    assert_eq!(records.direct, vec![(OrderEventType::Triggered, 28)]);
+    let generic_triggers: Vec<u64> = records
+        .generic
+        .iter()
+        .filter_map(|(kind, t)| (*kind == OrderEventType::Triggered).then_some(*t))
+        .collect();
+    assert_eq!(generic_triggers, vec![28]);
+}
+
+// Regression for issue #6053 across full, partial, and no immediate fill with and without cancel
+#[rstest]
+#[case::full_fill_no_cancel(97, 3, false)]
+#[case::full_fill_with_cancel(97, 3, true)]
+#[case::partial_fill_no_cancel(97, 1, false)]
+#[case::partial_fill_with_cancel(97, 1, true)]
+#[case::unfilled_no_cancel(95, 3, false)]
+#[case::unfilled_with_cancel(95, 3, true)]
+fn test_stop_limit_trigger_and_pending_cancel_combinations(
+    #[case] bid: u64,
+    #[case] size: u64,
+    #[case] cancel: bool,
+) {
+    run_stop_limit_trigger_case(bid, size, cancel, None);
+}
+
+#[rstest]
+fn test_stop_limit_trigger_emits_no_invalid_state_transition_warning() {
+    const CHILD: &str = "NAUTILUS_TEST_STOP_LIMIT_TRIGGER_LOG_CHILD";
+    const WARNING_PROBE: &str = "stop_limit_trigger_warning_probe";
+
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "backtest_engine::test_stop_limit_trigger_emits_no_invalid_state_transition_warning",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+
+    let directory = TempDir::new().unwrap();
+    let log_path = directory.path().join("stop-limit-trigger.log");
+
+    let logging = LoggerConfig {
+        stdout_level: LevelFilter::Off,
+        fileout_level: LevelFilter::Warn,
+        file_config: Some(FileWriterConfig {
+            directory: Some(directory.path().to_str().unwrap().to_string()),
+            file_name: Some("stop-limit-trigger".to_string()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    for (bid, size) in [(97_u64, 3_u64), (97, 1), (95, 3)] {
+        for cancel in [false, true] {
+            run_stop_limit_trigger_case(bid, size, cancel, Some(logging.clone()));
+        }
+    }
+
+    log::warn!("{WARNING_PROBE}");
+    logging_shutdown();
+    let log_contents =
+        std::fs::read_to_string(&log_path).expect("Expected backtest warning log file to exist");
+    assert!(
+        log_contents.contains(WARNING_PROBE),
+        "Expected warning capture probe in backtest log:\n{log_contents}"
+    );
+    assert!(
+        !log_contents.contains("InvalidStateTrigger"),
+        "Unexpected invalid transition warning in backtest log:\n{log_contents}"
+    );
+}
+
+struct SyncLimitStyleTriggerStrategy {
+    core: StrategyCore,
+    instrument_id: InstrumentId,
+    order_type: OrderType,
+    submitted: bool,
+    client_order_id: Rc<RefCell<Option<ClientOrderId>>>,
+    direct_triggers: Rc<RefCell<Vec<UnixNanos>>>,
+    generic_triggers: Rc<RefCell<Vec<UnixNanos>>>,
+}
+
+nautilus_strategy!(SyncLimitStyleTriggerStrategy, {
+    fn on_order_triggered(&mut self, event: OrderTriggered) {
+        self.direct_triggers.borrow_mut().push(event.ts_event);
+    }
+
+    fn on_order_event(&mut self, event: OrderEventAny) {
+        if let OrderEventAny::Triggered(triggered) = event {
+            self.generic_triggers.borrow_mut().push(triggered.ts_event);
+        }
+    }
+});
+
+impl Debug for SyncLimitStyleTriggerStrategy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct(stringify!(SyncLimitStyleTriggerStrategy))
+            .finish()
+    }
+}
+
+impl DataActor for SyncLimitStyleTriggerStrategy {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        self.subscribe_quotes(self.instrument_id, None, None);
+        Ok(())
+    }
+
+    fn on_quote(&mut self, _quote: &QuoteTick) -> anyhow::Result<()> {
+        if self.submitted {
+            return Ok(());
+        }
+
+        self.submitted = true;
+
+        let order = match self.order_type {
+            OrderType::StopLimit => self
+                .order()
+                .stop_limit()
+                .instrument_id(self.instrument_id)
+                .order_side(OrderSide::Sell)
+                .quantity(Quantity::from("1.000"))
+                .price(Price::from("96.00"))
+                .trigger_price(Price::from("98.00"))
+                .trigger_type(TriggerType::BidAsk)
+                .call(),
+            OrderType::LimitIfTouched => self
+                .order()
+                .limit_if_touched()
+                .instrument_id(self.instrument_id)
+                .order_side(OrderSide::Sell)
+                .quantity(Quantity::from("1.000"))
+                .price(Price::from("102.00"))
+                .trigger_price(Price::from("102.00"))
+                .trigger_type(TriggerType::MarkPrice)
+                .call(),
+            OrderType::TrailingStopLimit => self
+                .order()
+                .trailing_stop_limit()
+                .instrument_id(self.instrument_id)
+                .order_side(OrderSide::Sell)
+                .quantity(Quantity::from("1.000"))
+                .trailing_offset(dec!(2))
+                .limit_offset(dec!(4))
+                .trailing_offset_type(TrailingOffsetType::Price)
+                .trigger_type(TriggerType::BidAsk)
+                .call(),
+            _ => unreachable!(),
+        };
+
+        *self.client_order_id.borrow_mut() = Some(order.client_order_id());
+        self.submit_order(order, None, None, None)
+    }
+}
+
+#[rstest]
+#[case::stop_limit(OrderType::StopLimit, false)]
+#[case::stop_limit_immediate(OrderType::StopLimit, true)]
+#[case::limit_if_touched(OrderType::LimitIfTouched, false)]
+#[case::limit_if_touched_immediate(OrderType::LimitIfTouched, true)]
+#[case::trailing_stop_limit(OrderType::TrailingStopLimit, false)]
+fn test_synchronous_backtest_limit_style_trigger_delivers_callbacks_once(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[case] order_type: OrderType,
+    #[case] immediate_trigger_on_submit: bool,
+) {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+    let instrument_id = instrument.id();
+    let mut engine =
+        BacktestEngine::new(BacktestEngineConfig::builder().run_analysis(false).build()).unwrap();
+    engine
+        .add_venue(
+            SimulatedVenueConfig::builder()
+                .venue(instrument_id.venue)
+                .oms_type(OmsType::Netting)
+                .account_type(AccountType::Margin)
+                .book_type(BookType::L1_MBP)
+                .starting_balances(vec![Money::from("100_000 USDT")])
+                .use_message_queue(false)
+                .reject_stop_orders(false)
+                .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+    engine.add_instrument(&instrument).unwrap();
+
+    let client_order_id = Rc::new(RefCell::new(None));
+    let direct_triggers = Rc::new(RefCell::new(Vec::new()));
+    let generic_triggers = Rc::new(RefCell::new(Vec::new()));
+    engine
+        .add_strategy(SyncLimitStyleTriggerStrategy {
+            core: StrategyCore::new(StrategyConfig::default()),
+            instrument_id,
+            order_type,
+            submitted: false,
+            client_order_id: Rc::clone(&client_order_id),
+            direct_triggers: Rc::clone(&direct_triggers),
+            generic_triggers: Rc::clone(&generic_triggers),
+        })
+        .unwrap();
+
+    let mark = |price: &str, ts: u64| {
+        Data::MarkPrice(MarkPriceUpdate::new(
+            instrument_id,
+            Price::from(price),
+            UnixNanos::from(ts),
+            UnixNanos::from(ts),
+        ))
+    };
+
+    let data = match (order_type, immediate_trigger_on_submit) {
+        (OrderType::LimitIfTouched, false) => vec![
+            quote(instrument_id, "100.00", "101.00", 1_000_000_000),
+            mark("102.00", 2_000_000_000),
+            mark("102.00", 3_000_000_000),
+            quote(instrument_id, "103.00", "105.00", 4_000_000_000),
+        ],
+        (OrderType::LimitIfTouched, true) => vec![
+            mark("102.00", 500_000_000),
+            quote(instrument_id, "100.00", "101.00", 1_000_000_000),
+            mark("102.00", 2_000_000_000),
+            quote(instrument_id, "103.00", "105.00", 3_000_000_000),
+        ],
+        (OrderType::TrailingStopLimit, false) => vec![
+            quote(instrument_id, "100.00", "101.00", 1_000_000_000),
+            quote(instrument_id, "100.00", "101.00", 1_500_000_000),
+            quote(instrument_id, "95.00", "101.00", 2_000_000_000),
+            quote(instrument_id, "95.00", "101.00", 3_000_000_000),
+            quote(instrument_id, "97.00", "101.00", 4_000_000_000),
+        ],
+        (_, false) => vec![
+            quote(instrument_id, "100.00", "101.00", 1_000_000_000),
+            quote(instrument_id, "95.00", "101.00", 2_000_000_000),
+            quote(instrument_id, "95.00", "101.00", 3_000_000_000),
+            quote(instrument_id, "97.00", "101.00", 4_000_000_000),
+        ],
+        (_, true) => vec![
+            quote(instrument_id, "95.00", "101.00", 1_000_000_000),
+            quote(instrument_id, "95.00", "101.00", 2_000_000_000),
+            quote(instrument_id, "97.00", "101.00", 3_000_000_000),
+        ],
+    };
+
+    let expected_trigger_ts = if immediate_trigger_on_submit {
+        UnixNanos::from(1_000_000_000)
+    } else {
+        UnixNanos::from(2_000_000_000)
+    };
+
+    engine.add_data(data, None, true, true).unwrap();
+    engine.run(None, None, None, false).unwrap();
+
+    let key = client_order_id.borrow().unwrap();
+
+    {
+        let cache = engine.kernel().cache.borrow();
+        let order = cache.order(&key).unwrap();
+        assert_eq!(order.status(), OrderStatus::Filled);
+        assert_eq!(order.is_triggered(), Some(true));
+
+        let trigger_events: Vec<UnixNanos> = order
+            .events()
+            .into_iter()
+            .filter_map(|e| match e {
+                OrderEventAny::Triggered(t) => Some(t.ts_event),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(trigger_events, vec![expected_trigger_ts]);
+    }
+
+    engine.dispose();
+
+    assert_eq!(*direct_triggers.borrow(), vec![expected_trigger_ts]);
+    assert_eq!(*generic_triggers.borrow(), vec![expected_trigger_ts]);
 }

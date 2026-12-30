@@ -21,11 +21,17 @@ use indexmap::{IndexMap, IndexSet};
 use nautilus_common::cache::Cache;
 use nautilus_core::UUID4;
 use nautilus_model::{
-    events::OrderUpdated,
+    events::{OrderTriggered, OrderUpdated},
     identifiers::{AccountId, ClientOrderId, InstrumentId},
     orders::Order,
     types::Quantity,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PendingTrigger {
+    pub(super) event: OrderTriggered,
+    pub(super) after_update_id: Option<UUID4>,
+}
 
 /// Pending order state shared by a simulated venue's instrument engines.
 ///
@@ -43,6 +49,7 @@ use nautilus_model::{
 #[derive(Clone, Debug, Default)]
 pub struct MatchingOrders {
     pub(super) pending_updates: Rc<RefCell<IndexMap<ClientOrderId, Vec<OrderUpdated>>>>,
+    pub(super) pending_triggers: Rc<RefCell<IndexMap<ClientOrderId, PendingTrigger>>>,
     pub(super) cached_filled_qty: Rc<RefCell<IndexMap<ClientOrderId, Quantity>>>,
     pub(super) pending_oto_order_ids: Rc<RefCell<IndexSet<ClientOrderId>>>,
     pub(super) released_oto_order_ids: Rc<RefCell<IndexSet<ClientOrderId>>>,
@@ -133,6 +140,7 @@ impl MatchingOrders {
         };
 
         self.pending_updates.borrow_mut().retain(|id, _| keep(id));
+        self.pending_triggers.borrow_mut().retain(|id, _| keep(id));
         self.cached_filled_qty.borrow_mut().retain(|id, _| keep(id));
         self.pending_oto_order_ids.borrow_mut().retain(keep);
         self.released_oto_order_ids.borrow_mut().retain(keep);
@@ -149,7 +157,7 @@ impl MatchingOrders {
 mod tests {
     use nautilus_model::{
         enums::OrderType,
-        events::order::spec::OrderUpdatedSpec,
+        events::order::spec::{OrderTriggeredSpec, OrderUpdatedSpec},
         instruments::{CryptoPerpetual, Instrument, stubs::crypto_perpetual_ethusdt},
         orders::OrderTestBuilder,
     };
@@ -171,6 +179,14 @@ mod tests {
             .quantity(Quantity::from("4.560"))
             .build();
 
+        let trigger = PendingTrigger {
+            event: OrderTriggeredSpec::builder()
+                .instrument_id(second)
+                .client_order_id(second_id)
+                .build(),
+            after_update_id: Some(update.event_id),
+        };
+
         for (instrument, id, qty) in [(first, first_id, "1.230"), (second, second_id, "4.560")] {
             let order = OrderTestBuilder::new(OrderType::Market)
                 .instrument_id(instrument)
@@ -189,10 +205,26 @@ mod tests {
                     .build()
             };
 
+            let pending_trigger = if id == second_id {
+                trigger
+            } else {
+                PendingTrigger {
+                    event: OrderTriggeredSpec::builder()
+                        .instrument_id(instrument)
+                        .client_order_id(id)
+                        .build(),
+                    after_update_id: Some(pending.event_id),
+                }
+            };
+
             orders
                 .pending_updates
                 .borrow_mut()
                 .insert(id, vec![pending]);
+            orders
+                .pending_triggers
+                .borrow_mut()
+                .insert(id, pending_trigger);
             orders
                 .cached_filled_qty
                 .borrow_mut()
@@ -237,6 +269,10 @@ mod tests {
         assert_eq!(
             *orders.pending_updates.borrow(),
             IndexMap::from([(second_id, vec![update])])
+        );
+        assert_eq!(
+            *orders.pending_triggers.borrow(),
+            IndexMap::from([(second_id, trigger)])
         );
         assert_eq!(
             *orders.cached_filled_qty.borrow(),

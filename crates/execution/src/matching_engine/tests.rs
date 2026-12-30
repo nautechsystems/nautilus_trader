@@ -36,7 +36,10 @@ use nautilus_model::{
         LiquiditySide, OmsType, OptionKind, OrderSide, OrderStatus, OrderType, PositionSide,
         RecordFlag, SettlementType, TimeInForce, TrailingOffsetType, TriggerType,
     },
-    events::{OrderEventAny, OrderEventType, OrderReleased, order::spec::OrderPendingUpdateSpec},
+    events::{
+        OrderEventAny, OrderEventType, OrderReleased,
+        order::spec::{OrderPendingCancelSpec, OrderPendingUpdateSpec},
+    },
     identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
     instruments::{
         Instrument, InstrumentAny,
@@ -1626,6 +1629,800 @@ fn test_pending_modify_updates_acknowledge_individually_and_reset() {
         engine.order_snapshot(id).unwrap().quantity(),
         Quantity::from("2.000")
     );
+}
+
+#[rstest]
+#[case::stop_limit(OrderType::StopLimit)]
+#[case::limit_if_touched(OrderType::LimitIfTouched)]
+#[case::trailing_stop_limit(OrderType::TrailingStopLimit)]
+fn test_deferred_limit_style_trigger_rests_as_limit_without_double_trigger(
+    #[case] order_type: OrderType,
+) {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let instrument_id = instrument.id();
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+
+    let mut engine = OrderMatchingEngine::new(
+        instrument,
+        1,
+        FillModelHandle::default(),
+        FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into(),
+        BookType::L1_MBP,
+        OmsType::Netting,
+        AccountType::Margin,
+        clock.clone(),
+        cache.clone(),
+        OrderMatchingEngineConfig::default(),
+    );
+
+    let quote = |bid: &str, ask: &str, ts: u64| {
+        QuoteTick::new(
+            instrument_id,
+            Price::from(bid),
+            Price::from(ask),
+            Quantity::from("5.000"),
+            Quantity::from("5.000"),
+            UnixNanos::from(ts),
+            UnixNanos::from(ts),
+        )
+    };
+
+    clock.borrow_mut().set_time(UnixNanos::from(1));
+    engine.process_quote_tick(&quote("100.00", "101.00", 1));
+
+    let mut order = match order_type {
+        OrderType::StopLimit => OrderTestBuilder::new(OrderType::StopLimit)
+            .instrument_id(instrument_id)
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from("2.000"))
+            .price(Price::from("96.00"))
+            .trigger_price(Price::from("98.00"))
+            .trigger_type(TriggerType::BidAsk)
+            .submit(true)
+            .build(),
+        OrderType::LimitIfTouched => OrderTestBuilder::new(OrderType::LimitIfTouched)
+            .instrument_id(instrument_id)
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from("2.000"))
+            .price(Price::from("102.00"))
+            .trigger_price(Price::from("102.00"))
+            .trigger_type(TriggerType::MarkPrice)
+            .submit(true)
+            .build(),
+        OrderType::TrailingStopLimit => OrderTestBuilder::new(OrderType::TrailingStopLimit)
+            .instrument_id(instrument_id)
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from("2.000"))
+            .trailing_offset(dec!(2))
+            .limit_offset(dec!(4))
+            .trailing_offset_type(TrailingOffsetType::Price)
+            .trigger_type(TriggerType::BidAsk)
+            .submit(true)
+            .build(),
+        _ => unreachable!(),
+    };
+
+    let id = order.client_order_id();
+    let account_id = AccountId::from("ACCOUNT-001");
+
+    let accept_events = Rc::new(RefCell::new(Vec::new()));
+    let accept_sink = accept_events.clone();
+    engine.set_event_handler(Rc::new(move |event| accept_sink.borrow_mut().push(event)));
+    clock.borrow_mut().set_time(UnixNanos::from(2));
+    process_cached_order(&mut engine, &mut order, account_id);
+
+    for event in accept_events.borrow().iter() {
+        cache.borrow_mut().update_order(event).unwrap();
+    }
+
+    accept_events.borrow_mut().clear();
+
+    // Sync initial trailing stop prices into the core before testing deferred triggering
+    clock.borrow_mut().set_time(UnixNanos::from(3));
+    engine.process_quote_tick(&quote("100.00", "101.00", 3));
+
+    for event in accept_events.borrow().iter() {
+        cache.borrow_mut().update_order(event).unwrap();
+    }
+
+    // Switch to deferred delivery so canonical cache lags behind matching
+    let pending = Rc::new(RefCell::new(Vec::new()));
+    let events = pending.clone();
+    engine.set_event_handler(Rc::new(move |event| events.borrow_mut().push(event)));
+
+    let (amended_limit, fill_bid, fill_ask) = match order_type {
+        OrderType::LimitIfTouched => ("103.00", "103.50", "105.00"),
+        _ => ("96.50", "97.00", "101.00"),
+    };
+
+    let send_trigger_tick = |engine: &mut OrderMatchingEngine, ts: u64| {
+        clock.borrow_mut().set_time(UnixNanos::from(ts));
+
+        if order_type == OrderType::LimitIfTouched {
+            engine.process_mark_price(&MarkPriceUpdate::new(
+                instrument_id,
+                Price::from("102.00"),
+                UnixNanos::from(ts),
+                UnixNanos::from(ts),
+            ));
+        } else {
+            engine.process_quote_tick(&quote("95.00", "101.00", ts));
+        }
+    };
+
+    send_trigger_tick(&mut engine, 10);
+
+    let trigger_count = |list: &[OrderEventAny]| {
+        list.iter()
+            .filter(|e| matches!(e, OrderEventAny::Triggered(_)))
+            .count()
+    };
+
+    assert_eq!(trigger_count(&pending.borrow()), 1);
+
+    // Canonical cache must remain untouched until the execution engine applies the event
+    {
+        let cache_ref = cache.borrow();
+        let cached = cache_ref.order(&id).unwrap();
+        assert_eq!(cached.status(), OrderStatus::Accepted);
+        assert_eq!(cached.is_triggered(), Some(false));
+    }
+
+    assert_eq!(
+        engine.order_snapshot(id).unwrap().is_triggered(),
+        Some(true)
+    );
+    let resting = engine.get_core().get_order(id).unwrap();
+    assert_eq!(resting.trigger_price, None);
+    assert!(resting.limit_price.is_some());
+
+    // Subsequent market ticks, core resyncs, and modifies before drain must not rearm or re-trigger
+    send_trigger_tick(&mut engine, 11);
+    engine.resync_core_entry(id);
+    clock.borrow_mut().set_time(UnixNanos::from(12));
+    engine.process_modify(
+        &ModifyOrder::new(
+            order.trader_id(),
+            None,
+            order.strategy_id(),
+            instrument_id,
+            id,
+            order.venue_order_id(),
+            None,
+            Some(Price::from(amended_limit)),
+            None,
+            UUID4::new(),
+            UnixNanos::from(12),
+            None,
+            None,
+            None,
+        ),
+        account_id,
+    );
+    send_trigger_tick(&mut engine, 13);
+
+    assert_eq!(trigger_count(&pending.borrow()), 1);
+    let resting = engine.get_core().get_order(id).unwrap();
+    assert_eq!(resting.trigger_price, None);
+    assert_eq!(resting.limit_price, Some(Price::from(amended_limit)));
+
+    // Snapshot before drain must preserve Triggered(10) -> Updated(12) dispatch order and ts_last
+    let snapshot = engine.order_snapshot(id).unwrap();
+    assert_eq!(snapshot.ts_last(), UnixNanos::from(12));
+    assert_eq!(snapshot.last_event().event_type(), OrderEventType::Updated);
+    let tail: Vec<(OrderEventType, UnixNanos)> = snapshot
+        .events()
+        .into_iter()
+        .rev()
+        .take(2)
+        .map(|e| (e.event_type(), e.ts_event()))
+        .collect();
+    assert_eq!(
+        tail,
+        vec![
+            (OrderEventType::Updated, UnixNanos::from(12)),
+            (OrderEventType::Triggered, UnixNanos::from(10)),
+        ]
+    );
+
+    for event in pending.borrow().iter() {
+        cache.borrow_mut().update_order(event).unwrap();
+    }
+
+    pending.borrow_mut().clear();
+
+    {
+        let cache_ref = cache.borrow();
+        let cached = cache_ref.order(&id).unwrap();
+        assert_eq!(cached.status(), OrderStatus::Triggered);
+        assert_eq!(cached.is_triggered(), Some(true));
+    }
+
+    clock.borrow_mut().set_time(UnixNanos::from(14));
+    engine.iterate(UnixNanos::from(14), AggressorSide::NoAggressor);
+    assert!(engine.orders.pending_triggers.borrow().is_empty());
+
+    clock.borrow_mut().set_time(UnixNanos::from(20));
+    engine.process_quote_tick(&quote(fill_bid, fill_ask, 20));
+    assert_eq!(trigger_count(&pending.borrow()), 0);
+    assert!(
+        pending
+            .borrow()
+            .iter()
+            .any(|e| matches!(e, OrderEventAny::Filled(_)))
+    );
+}
+
+#[rstest]
+#[case::stop_limit(OrderType::StopLimit)]
+#[case::limit_if_touched(OrderType::LimitIfTouched)]
+fn test_deferred_immediate_limit_style_trigger_on_submit_rests_and_drains_cleanly(
+    #[case] order_type: OrderType,
+) {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let instrument_id = instrument.id();
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+
+    let config = OrderMatchingEngineConfig {
+        reject_stop_orders: false,
+        ..Default::default()
+    };
+
+    let mut engine = OrderMatchingEngine::new(
+        instrument,
+        1,
+        FillModelHandle::default(),
+        FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into(),
+        BookType::L1_MBP,
+        OmsType::Netting,
+        AccountType::Margin,
+        clock.clone(),
+        cache.clone(),
+        config,
+    );
+
+    let quote = |bid: &str, ask: &str, ts: u64| {
+        QuoteTick::new(
+            instrument_id,
+            Price::from(bid),
+            Price::from(ask),
+            Quantity::from("5.000"),
+            Quantity::from("5.000"),
+            UnixNanos::from(ts),
+            UnixNanos::from(ts),
+        )
+    };
+
+    let (init_bid, init_ask, trigger_px, limit_px, trigger_type, fill_bid, fill_ask) =
+        match order_type {
+            OrderType::StopLimit => (
+                "95.00",
+                "101.00",
+                "98.00",
+                "96.00",
+                TriggerType::BidAsk,
+                "97.00",
+                "101.00",
+            ),
+            OrderType::LimitIfTouched => (
+                "100.00",
+                "101.00",
+                "102.00",
+                "102.00",
+                TriggerType::MarkPrice,
+                "103.00",
+                "105.00",
+            ),
+            _ => unreachable!(),
+        };
+
+    clock.borrow_mut().set_time(UnixNanos::from(1));
+    engine.process_quote_tick(&quote(init_bid, init_ask, 1));
+
+    if order_type == OrderType::LimitIfTouched {
+        engine.process_mark_price(&MarkPriceUpdate::new(
+            instrument_id,
+            Price::from("102.00"),
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+        ));
+    }
+
+    let pending = Rc::new(RefCell::new(Vec::new()));
+    let events = pending.clone();
+    engine.set_event_handler(Rc::new(move |event| events.borrow_mut().push(event)));
+
+    let mut order = OrderTestBuilder::new(order_type)
+        .instrument_id(instrument_id)
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("2.000"))
+        .price(Price::from(limit_px))
+        .trigger_price(Price::from(trigger_px))
+        .trigger_type(trigger_type)
+        .submit(true)
+        .build();
+    let id = order.client_order_id();
+    let account_id = AccountId::from("ACCOUNT-001");
+
+    clock.borrow_mut().set_time(UnixNanos::from(2));
+    process_cached_order(&mut engine, &mut order, account_id);
+
+    assert_eq!(pending.borrow().len(), 2);
+    assert!(matches!(pending.borrow()[0], OrderEventAny::Accepted(_)));
+    assert!(matches!(pending.borrow()[1], OrderEventAny::Triggered(_)));
+    assert_eq!(order.is_triggered(), Some(true));
+
+    // Canonical cache still holds Submitted until deferred events drain
+    {
+        let cache_ref = cache.borrow();
+        let cached = cache_ref.order(&id).unwrap();
+        assert_eq!(cached.status(), OrderStatus::Submitted);
+        assert_eq!(cached.is_triggered(), Some(false));
+    }
+
+    assert_eq!(
+        engine.order_snapshot(id).unwrap().is_triggered(),
+        Some(true)
+    );
+    engine.resync_core_entry(id);
+
+    let resting = engine.get_core().get_order(id).unwrap();
+    assert_eq!(resting.trigger_price, None);
+    assert_eq!(resting.limit_price, Some(Price::from(limit_px)));
+
+    // Follow-up tick before drain must not emit a duplicate trigger
+    clock.borrow_mut().set_time(UnixNanos::from(3));
+
+    if order_type == OrderType::LimitIfTouched {
+        engine.process_mark_price(&MarkPriceUpdate::new(
+            instrument_id,
+            Price::from("102.00"),
+            UnixNanos::from(3),
+            UnixNanos::from(3),
+        ));
+    } else {
+        engine.process_quote_tick(&quote(init_bid, init_ask, 3));
+    }
+
+    assert_eq!(pending.borrow().len(), 2);
+
+    for event in pending.borrow().iter() {
+        cache.borrow_mut().update_order(event).unwrap();
+    }
+
+    pending.borrow_mut().clear();
+
+    {
+        let cache_ref = cache.borrow();
+        let cached = cache_ref.order(&id).unwrap();
+        assert_eq!(cached.status(), OrderStatus::Triggered);
+        assert_eq!(cached.is_triggered(), Some(true));
+    }
+
+    clock.borrow_mut().set_time(UnixNanos::from(4));
+    engine.process_quote_tick(&quote(fill_bid, fill_ask, 4));
+    assert_eq!(pending.borrow().len(), 1);
+    assert!(matches!(pending.borrow()[0], OrderEventAny::Filled(_)));
+}
+
+#[rstest]
+fn test_trigger_limit_style_stop_stops_when_order_closes_during_dispatch() {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let instrument_id = instrument.id();
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+
+    let mut engine = OrderMatchingEngine::new(
+        instrument,
+        1,
+        FillModelHandle::default(),
+        FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into(),
+        BookType::L1_MBP,
+        OmsType::Netting,
+        AccountType::Margin,
+        clock.clone(),
+        cache.clone(),
+        OrderMatchingEngineConfig::default(),
+    );
+
+    let quote = |bid: &str, ask: &str, ts: u64| {
+        QuoteTick::new(
+            instrument_id,
+            Price::from(bid),
+            Price::from(ask),
+            Quantity::from("5.000"),
+            Quantity::from("5.000"),
+            UnixNanos::from(ts),
+            UnixNanos::from(ts),
+        )
+    };
+
+    clock.borrow_mut().set_time(UnixNanos::from(1));
+    engine.process_quote_tick(&quote("100.00", "101.00", 1));
+
+    let mut order = OrderTestBuilder::new(OrderType::StopLimit)
+        .instrument_id(instrument_id)
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("2.000"))
+        .price(Price::from("96.00"))
+        .trigger_price(Price::from("98.00"))
+        .trigger_type(TriggerType::BidAsk)
+        .time_in_force(TimeInForce::Ioc)
+        .submit(true)
+        .build();
+    let id = order.client_order_id();
+    let account_id = AccountId::from("ACCOUNT-001");
+
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let sink = events.clone();
+    engine.set_event_handler(Rc::new(move |event| {
+        cache.borrow_mut().update_order(&event).unwrap();
+
+        if matches!(&event, OrderEventAny::Triggered(_)) {
+            let cached = cache.borrow().order(&id).unwrap().clone();
+            let cancel =
+                TestOrderEventStubs::canceled(&cached, account_id, cached.venue_order_id());
+            cache.borrow_mut().update_order(&cancel).unwrap();
+        }
+
+        sink.borrow_mut().push(event);
+    }));
+
+    clock.borrow_mut().set_time(UnixNanos::from(2));
+    process_cached_order(&mut engine, &mut order, account_id);
+    events.borrow_mut().clear();
+
+    // Bid 95.00 triggers the IOC stop-limit without matching its limit, so closing
+    // during dispatch must prevent a duplicate cancel event.
+    clock.borrow_mut().set_time(UnixNanos::from(10));
+    engine.process_quote_tick(&quote("95.00", "101.00", 10));
+
+    assert_eq!(events.borrow().len(), 1);
+    assert!(matches!(events.borrow()[0], OrderEventAny::Triggered(_)));
+    assert!(!engine.order_exists(id));
+    assert!(engine.orders.pending_triggers.borrow().is_empty());
+}
+
+#[rstest]
+fn test_deferred_pending_cancel_trigger_purges_once_applied_to_cache() {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let instrument_id = instrument.id();
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+
+    let mut engine = OrderMatchingEngine::new(
+        instrument,
+        1,
+        FillModelHandle::default(),
+        FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into(),
+        BookType::L1_MBP,
+        OmsType::Netting,
+        AccountType::Margin,
+        clock.clone(),
+        cache.clone(),
+        OrderMatchingEngineConfig::default(),
+    );
+
+    let quote = |bid: &str, ask: &str, ts: u64| {
+        QuoteTick::new(
+            instrument_id,
+            Price::from(bid),
+            Price::from(ask),
+            Quantity::from("5.000"),
+            Quantity::from("5.000"),
+            UnixNanos::from(ts),
+            UnixNanos::from(ts),
+        )
+    };
+
+    clock.borrow_mut().set_time(UnixNanos::from(1));
+    engine.process_quote_tick(&quote("100.00", "101.00", 1));
+
+    let mut order = OrderTestBuilder::new(OrderType::StopLimit)
+        .instrument_id(instrument_id)
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("2.000"))
+        .price(Price::from("96.00"))
+        .trigger_price(Price::from("98.00"))
+        .trigger_type(TriggerType::BidAsk)
+        .submit(true)
+        .build();
+    let id = order.client_order_id();
+    let account_id = AccountId::from("ACCOUNT-001");
+
+    let accept_events = Rc::new(RefCell::new(Vec::new()));
+    let accept_sink = accept_events.clone();
+    engine.set_event_handler(Rc::new(move |event| accept_sink.borrow_mut().push(event)));
+    clock.borrow_mut().set_time(UnixNanos::from(2));
+    process_cached_order(&mut engine, &mut order, account_id);
+
+    for event in accept_events.borrow().iter() {
+        cache.borrow_mut().update_order(event).unwrap();
+    }
+
+    let pending_cancel = OrderPendingCancelSpec::builder()
+        .trader_id(order.trader_id())
+        .strategy_id(order.strategy_id())
+        .instrument_id(instrument_id)
+        .client_order_id(id)
+        .account_id(account_id)
+        .venue_order_id(order.venue_order_id().unwrap())
+        .ts_event(UnixNanos::from(5))
+        .ts_init(UnixNanos::from(5))
+        .build();
+    cache
+        .borrow_mut()
+        .update_order(&OrderEventAny::PendingCancel(pending_cancel))
+        .unwrap();
+
+    let pending = Rc::new(RefCell::new(Vec::new()));
+    let sink = pending.clone();
+    engine.set_event_handler(Rc::new(move |event| sink.borrow_mut().push(event)));
+
+    clock.borrow_mut().set_time(UnixNanos::from(10));
+    engine.process_quote_tick(&quote("95.00", "101.00", 10));
+
+    assert_eq!(pending.borrow().len(), 1);
+    assert!(matches!(pending.borrow()[0], OrderEventAny::Triggered(_)));
+    let snapshot = engine.order_snapshot(id).unwrap();
+    assert_eq!(snapshot.status(), OrderStatus::PendingCancel);
+    assert_eq!(snapshot.is_triggered(), Some(true));
+
+    // Apply OrderTriggered to cache: status stays PendingCancel while is_triggered is true
+    cache
+        .borrow_mut()
+        .update_order(&pending.borrow()[0])
+        .unwrap();
+
+    {
+        let cache_ref = cache.borrow();
+        let cached = cache_ref.order(&id).unwrap();
+        assert_eq!(cached.status(), OrderStatus::PendingCancel);
+        assert_eq!(cached.is_triggered(), Some(true));
+    }
+
+    // Purge must clear pending_triggers based on is_triggered even when status stays PendingCancel
+    clock.borrow_mut().set_time(UnixNanos::from(11));
+    engine.iterate(UnixNanos::from(11), AggressorSide::NoAggressor);
+    assert!(engine.orders.pending_triggers.borrow().is_empty());
+}
+
+#[rstest]
+fn test_deferred_resting_stop_trigger_before_accept_drains_rests_and_applies_cleanly() {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let instrument_id = instrument.id();
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+
+    let mut engine = OrderMatchingEngine::new(
+        instrument,
+        1,
+        FillModelHandle::default(),
+        FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into(),
+        BookType::L1_MBP,
+        OmsType::Netting,
+        AccountType::Margin,
+        clock.clone(),
+        cache.clone(),
+        OrderMatchingEngineConfig::default(),
+    );
+
+    let quote = |bid: &str, ask: &str, ts: u64| {
+        QuoteTick::new(
+            instrument_id,
+            Price::from(bid),
+            Price::from(ask),
+            Quantity::from("5.000"),
+            Quantity::from("5.000"),
+            UnixNanos::from(ts),
+            UnixNanos::from(ts),
+        )
+    };
+
+    clock.borrow_mut().set_time(UnixNanos::from(1));
+    engine.process_quote_tick(&quote("100.00", "101.00", 1));
+
+    let pending = Rc::new(RefCell::new(Vec::new()));
+    let sink = pending.clone();
+    engine.set_event_handler(Rc::new(move |event| sink.borrow_mut().push(event)));
+
+    let mut order = OrderTestBuilder::new(OrderType::StopLimit)
+        .instrument_id(instrument_id)
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("2.000"))
+        .price(Price::from("96.00"))
+        .trigger_price(Price::from("98.00"))
+        .trigger_type(TriggerType::BidAsk)
+        .submit(true)
+        .build();
+    let id = order.client_order_id();
+    let account_id = AccountId::from("ACCOUNT-001");
+
+    // Submit while deferred so OrderAccepted stays queued and cache remains Submitted
+    clock.borrow_mut().set_time(UnixNanos::from(2));
+    process_cached_order(&mut engine, &mut order, account_id);
+
+    // Trigger on a subsequent tick before OrderAccepted drains to cache
+    clock.borrow_mut().set_time(UnixNanos::from(10));
+    engine.process_quote_tick(&quote("95.00", "101.00", 10));
+
+    assert_eq!(pending.borrow().len(), 2);
+    assert!(matches!(pending.borrow()[0], OrderEventAny::Accepted(_)));
+    assert!(matches!(pending.borrow()[1], OrderEventAny::Triggered(_)));
+    assert_eq!(
+        engine.order_snapshot(id).unwrap().is_triggered(),
+        Some(true)
+    );
+
+    let resting = engine.get_core().get_order(id).unwrap();
+    assert_eq!(resting.trigger_price, None);
+    assert_eq!(resting.limit_price, Some(Price::from("96.00")));
+
+    // Follow-up tick before drain must not double-trigger
+    clock.borrow_mut().set_time(UnixNanos::from(11));
+    engine.process_quote_tick(&quote("95.00", "101.00", 11));
+    assert_eq!(pending.borrow().len(), 2);
+
+    for event in pending.borrow().iter() {
+        cache.borrow_mut().update_order(event).unwrap();
+    }
+
+    let cache_ref = cache.borrow();
+    let cached = cache_ref.order(&id).unwrap();
+    assert_eq!(cached.status(), OrderStatus::Triggered);
+    assert_eq!(cached.is_triggered(), Some(true));
+}
+
+#[rstest]
+fn test_deferred_snapshot_preserves_interleaved_update_trigger_update_order() {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let instrument_id = instrument.id();
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+
+    let mut engine = OrderMatchingEngine::new(
+        instrument,
+        1,
+        FillModelHandle::default(),
+        FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into(),
+        BookType::L1_MBP,
+        OmsType::Netting,
+        AccountType::Margin,
+        clock.clone(),
+        cache.clone(),
+        OrderMatchingEngineConfig::default(),
+    );
+
+    let quote = |bid: &str, ask: &str, ts: u64| {
+        QuoteTick::new(
+            instrument_id,
+            Price::from(bid),
+            Price::from(ask),
+            Quantity::from("5.000"),
+            Quantity::from("5.000"),
+            UnixNanos::from(ts),
+            UnixNanos::from(ts),
+        )
+    };
+
+    clock.borrow_mut().set_time(UnixNanos::from(1));
+    engine.process_quote_tick(&quote("100.00", "101.00", 1));
+
+    let mut order = OrderTestBuilder::new(OrderType::StopLimit)
+        .instrument_id(instrument_id)
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("2.000"))
+        .price(Price::from("96.00"))
+        .trigger_price(Price::from("98.00"))
+        .trigger_type(TriggerType::BidAsk)
+        .submit(true)
+        .build();
+    let id = order.client_order_id();
+    let account_id = AccountId::from("ACCOUNT-001");
+
+    let accept_events = Rc::new(RefCell::new(Vec::new()));
+    let accept_sink = accept_events.clone();
+    engine.set_event_handler(Rc::new(move |event| accept_sink.borrow_mut().push(event)));
+    clock.borrow_mut().set_time(UnixNanos::from(2));
+    process_cached_order(&mut engine, &mut order, account_id);
+
+    for event in accept_events.borrow().iter() {
+        cache.borrow_mut().update_order(event).unwrap();
+    }
+
+    let pending = Rc::new(RefCell::new(Vec::new()));
+    let sink = pending.clone();
+    engine.set_event_handler(Rc::new(move |event| sink.borrow_mut().push(event)));
+
+    // Dispatch Updated(pre) -> Triggered -> Updated(post) all at the same timestamp (10)
+    clock.borrow_mut().set_time(UnixNanos::from(10));
+    engine.process_modify(
+        &ModifyOrder::new(
+            order.trader_id(),
+            None,
+            order.strategy_id(),
+            instrument_id,
+            id,
+            order.venue_order_id(),
+            Some(Quantity::from("3.000")),
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from(10),
+            None,
+            None,
+            None,
+        ),
+        account_id,
+    );
+    engine.process_quote_tick(&quote("95.00", "101.00", 10));
+    engine.process_modify(
+        &ModifyOrder::new(
+            order.trader_id(),
+            None,
+            order.strategy_id(),
+            instrument_id,
+            id,
+            order.venue_order_id(),
+            None,
+            Some(Price::from("96.50")),
+            None,
+            UUID4::new(),
+            UnixNanos::from(10),
+            None,
+            None,
+            None,
+        ),
+        account_id,
+    );
+
+    assert_eq!(pending.borrow().len(), 3);
+    let expected_events = pending.borrow().clone();
+
+    let snapshot_tail = |order: &OrderAny| -> Vec<OrderEventAny> {
+        order
+            .events()
+            .into_iter()
+            .rev()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect()
+    };
+
+    // Before drain, snapshot preserves Updated(pre) -> Triggered -> Updated(post) order
+    let snapshot = engine.order_snapshot(id).unwrap();
+    assert_eq!(snapshot_tail(&snapshot), expected_events);
+    assert_eq!(snapshot.last_event(), &expected_events[2]);
+    assert_eq!(snapshot.quantity(), Quantity::from("3.000"));
+    assert_eq!(snapshot.price(), Some(Price::from("96.50")));
+    assert_eq!(snapshot.is_triggered(), Some(true));
+
+    // After only the pre-trigger update drains, Triggered must still precede Updated(post)
+    cache
+        .borrow_mut()
+        .update_order(&pending.borrow()[0])
+        .unwrap();
+    let snapshot = engine.order_snapshot(id).unwrap();
+    assert_eq!(snapshot_tail(&snapshot), expected_events);
+    assert_eq!(snapshot.last_event(), &expected_events[2]);
+
+    // Draining remaining events matches snapshot state and clears pending_triggers
+    cache
+        .borrow_mut()
+        .update_order(&pending.borrow()[1])
+        .unwrap();
+    cache
+        .borrow_mut()
+        .update_order(&pending.borrow()[2])
+        .unwrap();
+    let snapshot = engine.order_snapshot(id).unwrap();
+    assert_eq!(snapshot_tail(&snapshot), expected_events);
+    assert!(engine.orders.pending_triggers.borrow().is_empty());
 }
 
 #[rstest]

@@ -39,6 +39,7 @@ Released on TBD (UTC).
 - Fixed wrong position `realized_return` signs for negative entry prices and for entries added between exits
 - Fixed emulated orders failing to release as `LIMIT` orders after their quantity falls below `display_qty`
 - Fixed orders dropping a trigger received while a cancel is pending, thanks for reporting @oxarbitrage
+- Fixed missing `OrderTriggered` publication in simulated matching (#6053), thanks for reporting @greyrock45
 - Fixed restarts losing closed NETTING cycles and their PnL (#5989, #5990), thanks for reporting @Tickwhiz and @For-JHao
 - Fixed reconciliation skipping restored `INITIALIZED` orders (#6035), thanks for reporting @joaomiguelcaldeira
 - Fixed `next_bid_prices` and `next_ask_prices` stopping at the first tick the price precision cannot represent
