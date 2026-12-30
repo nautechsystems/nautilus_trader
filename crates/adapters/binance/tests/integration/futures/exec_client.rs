@@ -1913,6 +1913,7 @@ fn create_test_execution_client_for_product(
         None,
         BinanceInstrumentProviderConfig::default(),
         true,
+        false,
     )
 }
 
@@ -1932,6 +1933,7 @@ fn create_test_execution_client_with_leverages(
         futures_leverages,
         BinanceInstrumentProviderConfig::default(),
         true,
+        false,
     )
 }
 
@@ -1951,6 +1953,7 @@ fn create_test_execution_client_with_provider(
         None,
         instrument_provider,
         true,
+        false,
     )
 }
 
@@ -1961,6 +1964,7 @@ fn create_test_execution_client_with_config(
     futures_leverages: Option<HashMap<String, u32>>,
     instrument_provider: BinanceInstrumentProviderConfig,
     use_position_ids: bool,
+    use_trade_lite: bool,
 ) -> (
     BinanceFuturesExecutionClient,
     tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
@@ -1994,6 +1998,7 @@ fn create_test_execution_client_with_config(
         futures_leverages,
         instrument_provider,
         use_position_ids,
+        use_trade_lite,
         ..Default::default()
     };
 
@@ -8296,6 +8301,7 @@ async fn test_broad_provider_filters_do_not_scan_futures_history(
         None,
         provider,
         true,
+        false,
     );
     add_test_account_to_cache(&cache, AccountId::from("BINANCE-001"));
     client.start().unwrap();
@@ -9073,6 +9079,7 @@ async fn connect_snapshot_client_with_provider(
         None,
         provider,
         true,
+        false,
     );
     add_test_account_to_cache(&cache, AccountId::from("BINANCE-001"));
     client.start().unwrap();
@@ -11358,6 +11365,7 @@ fn create_test_execution_client_with_position_ids(
         None,
         BinanceInstrumentProviderConfig::default(),
         use_position_ids,
+        false,
     )
 }
 
@@ -13256,6 +13264,122 @@ async fn start_injectable_test_server() -> (SocketAddr, WsInjector) {
     .await;
 
     (addr, ws_injector)
+}
+
+#[rstest]
+#[case::lite_first(OrderType::Limit, "0.001", "L1 T1", &["fill 12345678"])]
+#[case::full_first(OrderType::Limit, "0.001", "T1 L1 T1 L1", &["fill 12345678"])]
+#[case::final_full_first(OrderType::Limit, "0.002", "T1 L1 T2 L2", &["fill 12345678", "fill 12345679"])]
+#[case::both_full_first(OrderType::Limit, "0.002", "T1 T2 L2 L1", &["fill 12345679", "fill 12345678"])]
+#[case::canceled_first(OrderType::Limit, "0.002", "T1 C L1", &["fill 12345678"])]
+#[case::algo_full_first(OrderType::StopMarket, "0.001", "A T1 L1 R F", &["fill 12345678"])]
+#[case::algo_finished_first(OrderType::StopMarket, "0.001", "A R F L1 T1", &["fill 12345678"])]
+#[case::close_all_finished_first(OrderType::StopMarket, "0.002", "A R Z L1 T1", &["quantity 0.001", "fill 12345678"])]
+#[tokio::test]
+async fn test_trade_lite_fills_once_around_terminal_update(
+    #[case] order_type: OrderType,
+    #[case] quantity: &str,
+    #[case] sequence: &str,
+    #[case] expected: &[&str],
+) {
+    let (addr, injector) = start_injectable_test_server().await;
+    let account_id = AccountId::from("BINANCE-001");
+    let cid = ClientOrderId::from("TEST");
+    let (mut client, mut rx, cache) = create_test_execution_client_with_config(
+        format!("http://{addr}"),
+        format!("ws://{addr}/ws-inject"),
+        BinanceProductType::UsdM,
+        None,
+        BinanceInstrumentProviderConfig::default(),
+        true,
+        true,
+    );
+    add_test_account_to_cache(&cache, account_id);
+    let order = OrderTestBuilder::new(order_type)
+        .client_order_id(cid)
+        .strategy_id(test_strategy_id())
+        .instrument_id(test_instrument_id())
+        .quantity(Quantity::from(quantity))
+        .price(Price::from("7100.50"))
+        .trigger_price(Price::from("7100.50"))
+        .build();
+    let is_algo = sequence.starts_with('A');
+    let order_id = if is_algo { "2148719" } else { "8886774" };
+    let accepted = TestOrderEventStubs::accepted(&order, account_id, VenueOrderId::from(order_id));
+    cache
+        .borrow_mut()
+        .add_order(order, None, Some(*BINANCE_CLIENT_ID), false)
+        .unwrap();
+    cache.borrow_mut().update_order(&accepted).unwrap();
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let close_all = sequence.contains('Z');
+
+    // An untracked order marks the end of the sequence
+    for step in sequence.split_whitespace().chain(["END"]) {
+        let trade_id = 12_345_678 + i64::from(step.ends_with('2'));
+        let mut msg = load_fixture(match step {
+            "A" | "R" | "F" | "Z" => "../user_data_json/algo_update_new.json",
+            "L1" | "L2" => "../user_data_json/trade_lite.json",
+            "END" => "../user_data_json/order_update_new.json",
+            _ => "../user_data_json/order_update_trade.json",
+        });
+
+        match step {
+            "A" | "R" | "F" | "Z" => {
+                msg["o"]["caid"] = json!("TEST");
+                msg["o"]["s"] = json!("BTCUSDT");
+                // Close-all orders finish without a quantity
+                msg["o"]["q"] = json!(if step == "Z" { "0" } else { quantity });
+                msg["o"]["aq"] = json!("0.001");
+                if step != "A" {
+                    msg["o"]["ai"] = json!("8886774");
+                    msg["o"]["X"] = json!(if step == "R" { "TRIGGERED" } else { "FINISHED" });
+                }
+            }
+            "L1" | "L2" => {
+                msg["t"] = json!(trade_id);
+                msg["q"] = json!(if close_all { "0.001" } else { quantity });
+            }
+            "END" => msg["o"]["c"] = json!("END"),
+            _ => {
+                msg["o"]["t"] = json!(trade_id);
+                msg["o"]["q"] = json!(quantity);
+                msg["o"]["z"] = json!(if step == "T2" { quantity } else { "0.001" });
+                msg["o"]["x"] = json!(if step == "C" { "CANCELED" } else { "TRADE" });
+            }
+        }
+        injector.send(msg.to_string()).unwrap();
+    }
+
+    let mut observed = Vec::new();
+
+    loop {
+        match recv_until(&mut rx, |e| !matches!(e, ExecutionEvent::Account(_))).await {
+            ExecutionEvent::Order(OrderEventAny::Filled(fill)) => {
+                assert_eq!(fill.strategy_id, test_strategy_id());
+                assert_eq!(fill.venue_order_id, VenueOrderId::from("8886774"));
+                assert_eq!(fill.order_type, order_type);
+                assert_eq!(fill.last_qty, Quantity::from("0.001"));
+                observed.push(format!("fill {}", fill.trade_id));
+            }
+            ExecutionEvent::Order(OrderEventAny::Updated(event))
+                if event.quantity != Quantity::from(quantity) =>
+            {
+                observed.push(format!("quantity {}", event.quantity));
+            }
+            ExecutionEvent::Order(OrderEventAny::Updated(_) | OrderEventAny::Canceled(_)) => {}
+            ExecutionEvent::Report(ExecutionReport::Order(report)) => {
+                assert_eq!(report.client_order_id, Some(ClientOrderId::from("END")));
+                break;
+            }
+            event => panic!("Unexpected event {event:?}"),
+        }
+    }
+
+    assert_eq!(observed, expected);
+    client.disconnect().await.unwrap();
 }
 
 #[rstest]

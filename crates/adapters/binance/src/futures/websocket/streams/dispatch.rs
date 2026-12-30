@@ -824,7 +824,9 @@ fn dispatch_untracked_trade(
 
     if terminal && fill.is_some() {
         dispatch_terminal_order_qty(
-            msg,
+            &order.original_qty,
+            order.order_id,
+            msg.event_time,
             emitter,
             account_id,
             instrument_id,
@@ -892,7 +894,9 @@ fn dispatch_terminal_order_update(
     }
 
     dispatch_terminal_order_qty(
-        msg,
+        &msg.order.original_qty,
+        msg.order.order_id,
+        msg.event_time,
         emitter,
         account_id,
         instrument_id,
@@ -922,7 +926,9 @@ fn dispatch_terminal_order_update(
 
 #[expect(clippy::too_many_arguments)]
 fn dispatch_terminal_order_qty(
-    msg: &BinanceFuturesOrderUpdateMsg,
+    original_qty: &str,
+    order_id: i64,
+    event_time: i64,
     emitter: &ExecutionEventEmitter,
     account_id: AccountId,
     instrument_id: InstrumentId,
@@ -936,7 +942,7 @@ fn dispatch_terminal_order_qty(
     }
 
     let quantity = match parse_required_quantity_at_precision(
-        &msg.order.original_qty,
+        original_qty,
         size_precision,
         "child quantity",
     ) {
@@ -950,13 +956,13 @@ fn dispatch_terminal_order_qty(
     };
 
     if let Some(strategy_id) = dispatch_state.resolve_terminal_qty(&client_order_id, quantity) {
-        let ts_event = parse_millis_or_init(msg.event_time, "Futures child event time", ts_init);
+        let ts_event = parse_millis_or_init(event_time, "Futures child event time", ts_init);
         emit_order_qty_updated(
             emitter,
             strategy_id,
             instrument_id,
             client_order_id,
-            VenueOrderId::new(msg.order.order_id.to_string()),
+            VenueOrderId::new(order_id.to_string()),
             quantity,
             account_id,
             ts_event,
@@ -1223,8 +1229,9 @@ fn refresh_identity(
 ///
 /// `TRADE_LITE` carries the subset of fields needed to emit `OrderFilled`:
 /// no commission, position side, or reduce-only flag. Tracked orders emit
-/// `OrderFilled`; untracked orders are skipped (the matching full
-/// `ORDER_TRADE_UPDATE` will provide a proper reconciliation report).
+/// `OrderFilled`, including after a terminal update; untracked orders are
+/// skipped (the matching full `ORDER_TRADE_UPDATE` will provide a proper
+/// reconciliation report).
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn dispatch_trade_lite(
     msg: &BinanceFuturesTradeLiteMsg,
@@ -1260,10 +1267,14 @@ pub(crate) fn dispatch_trade_lite(
         return;
     }
 
-    let Some(identity) = dispatch_state
+    let active_identity = dispatch_state
         .order_identities
         .get(&client_order_id)
-        .map(|r| r.clone())
+        .map(|r| r.clone());
+    let terminal = active_identity.is_none();
+
+    let Some(identity) =
+        active_identity.or_else(|| dispatch_state.terminal_identity(&client_order_id))
     else {
         log::debug!("TRADE_LITE for untracked order {client_order_id}, skipping");
         return;
@@ -1291,32 +1302,49 @@ pub(crate) fn dispatch_trade_lite(
         );
     }
 
-    ensure_accepted_emitted(
-        client_order_id,
-        account_id,
-        venue_order_id,
-        &identity,
-        emitter,
-        dispatch_state,
-        ts_init,
-    );
+    if terminal {
+        dispatch_terminal_order_qty(
+            &msg.original_qty,
+            msg.order_id,
+            msg.event_time,
+            emitter,
+            account_id,
+            instrument_id,
+            client_order_id,
+            size_precision,
+            dispatch_state,
+            ts_init,
+        );
+    } else {
+        ensure_accepted_emitted(
+            client_order_id,
+            account_id,
+            venue_order_id,
+            &identity,
+            emitter,
+            dispatch_state,
+            ts_init,
+        );
 
-    // Reconcile venue-side qty/price deltas (reduce-only auto-reduction or
-    // priceMatch) before the fill: TRADE_LITE can arrive without a prior NEW
-    // for fast fills.
-    emit_trade_lite_delta_if_changed(
-        msg,
-        &identity,
-        client_order_id,
-        venue_order_id,
-        account_id,
-        price_precision,
-        size_precision,
-        ts_event,
-        ts_init,
-        emitter,
-        dispatch_state,
-    );
+        // Reconcile venue-side qty/price deltas (reduce-only auto-reduction or
+        // priceMatch) before the fill: TRADE_LITE can arrive without a prior NEW
+        // for fast fills.
+        emit_trade_lite_delta_if_changed(
+            msg,
+            &identity,
+            client_order_id,
+            venue_order_id,
+            account_id,
+            price_precision,
+            size_precision,
+            ts_event,
+            ts_init,
+            emitter,
+            dispatch_state,
+        );
+
+        dispatch_state.insert_filled(client_order_id);
+    }
 
     let liquidity_side = if msg.is_maker {
         LiquiditySide::Maker
@@ -1351,7 +1379,6 @@ pub(crate) fn dispatch_trade_lite(
         None,
     );
 
-    dispatch_state.insert_filled(client_order_id);
     emitter.send_order_event(OrderEventAny::Filled(filled));
     seen_trade_ids.lock().add(dedup_key);
 }
