@@ -1346,6 +1346,92 @@ fn test_external_netting_spread_fill_leaves_oto_child_unbound(
     assert_eq!(child.status(), OrderStatus::Accepted);
 }
 
+// A spread fill opens no position, so the exit it releases is rejected, and an entry without exits
+// is canceled. The liquidity behind the first price level must not fill it afterwards
+#[rstest]
+fn test_spread_entry_canceled_by_its_first_fill_stops_filling(
+    #[from(spread_account_id)] account_id: AccountId,
+    #[values(false, true)] deferred: bool,
+) {
+    let leg_a = futures_contract_with_id("ESM4.XCME", "ESM4");
+    let leg_b = futures_contract_with_id("NQM4.XCME", "NQM4");
+    let spread = futures_spread_with_generic_id("((1))ESM4___(1)NQM4.XCME", "SPREAD");
+    let (mut engine, cache, events) = bracket_margin_engine(
+        &spread,
+        account_id,
+        OmsType::Netting,
+        BookType::L2_MBP,
+        engine_config(),
+    );
+
+    for instrument in [&leg_a, &leg_b] {
+        cache
+            .borrow_mut()
+            .add_instrument(instrument.clone())
+            .unwrap();
+    }
+
+    cache_leg_quote(&cache, leg_a.id(), "5200.25", "5200.50");
+    cache_leg_quote(&cache, leg_b.id(), "18130.50", "18130.75");
+
+    for (price, size, order_id) in [("12930.50", "3", 1), ("12931.00", "7", 2)] {
+        let ask = book_delta(
+            &spread,
+            BookAction::Add,
+            OrderSide::Sell,
+            price,
+            size,
+            order_id,
+        );
+        engine.process_order_book_delta(&ask).unwrap();
+    }
+
+    let entry_id = ClientOrderId::from("SPREAD-ENTRY");
+    let exit_id = ClientOrderId::from("SPREAD-EXIT");
+    let entry = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(spread.id())
+        .client_order_id(entry_id)
+        .side(OrderSide::Buy)
+        .price(Price::from("12931.00"))
+        .quantity(Quantity::from(5))
+        .contingency_type(ContingencyType::Oto)
+        .linked_order_ids(vec![exit_id])
+        .submit(true)
+        .build();
+    let exit = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(spread.id())
+        .client_order_id(exit_id)
+        .parent_order_id(entry_id)
+        .side(OrderSide::Sell)
+        .price(Price::from("12945.00"))
+        .quantity(Quantity::from(5))
+        .reduce_only(true)
+        .submit(true)
+        .build();
+
+    run_with_dispatch(&mut engine, deferred, |engine| {
+        submit_orders(engine, account_id, vec![entry, exit]);
+    });
+
+    let events = events.get_messages();
+    assert_eq!(
+        event_types_for(&events, entry_id),
+        vec![
+            OrderEventType::Accepted,
+            OrderEventType::Filled,
+            OrderEventType::Canceled
+        ]
+    );
+    assert_eq!(
+        event_types_for(&events, exit_id),
+        vec![OrderEventType::Rejected]
+    );
+    let cache = cache.borrow();
+    let entry = cache.order(&entry_id).unwrap();
+    assert_eq!(entry.status(), OrderStatus::Canceled);
+    assert_eq!(entry.filled_qty(), Quantity::from(3));
+}
+
 #[rstest]
 fn test_spread_rejects_liquidity_consumption_before_matching(
     #[from(spread_account_id)] account_id: AccountId,

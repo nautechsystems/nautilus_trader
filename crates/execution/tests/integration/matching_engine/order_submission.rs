@@ -14,7 +14,9 @@
 // -------------------------------------------------------------------------------------------------
 
 use nautilus_model::{
-    events::order::spec::OrderExpiredSpec, orders::stubs::OrderFilledTestBuilder,
+    events::order::spec::OrderExpiredSpec,
+    instruments::{CryptoFuture, stubs::crypto_future_btcusdt},
+    orders::stubs::OrderFilledTestBuilder,
 };
 
 use super::*;
@@ -1095,6 +1097,58 @@ fn test_fill_which_reduces_position_adjusts_exit_not_shown_accepted(
     assert_eq!(quantity, Some(expected));
 }
 
+// The fill in part flips the position, which ends the reduce-only exit. As the exit is linked to
+// the order which filled, ending it must leave the remainder of that order working
+#[rstest]
+fn test_closing_position_keeps_remainder_of_order_linked_to_exit(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+    #[values(false, true)] submitted: bool,
+    #[values(false, true)] deferred: bool,
+) {
+    let instrument = &instrument_eth_usdt;
+    let (mut engine, cache, handler) = linked_order_engine(instrument);
+    let [entry_id, exit_id, linked_id] = ["ENTRY", "EXIT", "LINKED"].map(ClientOrderId::from);
+    let entry = linked_order(OrderType::Market, instrument, OrderSide::Buy, entry_id).build();
+    let exit = linked_order(OrderType::Limit, instrument, OrderSide::Sell, exit_id)
+        .reduce_only(true)
+        .contingency_type(ContingencyType::Oco)
+        .linked_order_ids(vec![linked_id])
+        .submit(submitted)
+        .build();
+
+    // More than the quoted size, at a price which takes it
+    let linked = linked_order(OrderType::Limit, instrument, OrderSide::Sell, linked_id)
+        .price(Price::from("1500.00"))
+        .quantity(Quantity::from("15.000"))
+        .contingency_type(ContingencyType::Oco)
+        .linked_order_ids(vec![exit_id])
+        .submit(submitted)
+        .build();
+    submit_orders(&mut engine, account_id, vec![entry]);
+
+    run_with_dispatch(&mut engine, deferred, |engine| {
+        submit_orders(engine, account_id, vec![exit, linked]);
+    });
+
+    let events = get_order_event_handler_messages(&handler);
+    assert_eq!(
+        event_types_for(&events, exit_id),
+        vec![OrderEventType::Accepted, OrderEventType::Canceled]
+    );
+    assert_eq!(
+        event_types_for(&events, linked_id),
+        vec![OrderEventType::Accepted, OrderEventType::Filled]
+    );
+    assert!(!engine.order_exists(exit_id));
+    assert!(engine.order_exists(linked_id));
+    let filled_qty = cache
+        .borrow()
+        .order(&linked_id)
+        .map(|order| order.filled_qty());
+    assert_eq!(filled_qty, Some(Quantity::from("10.000")));
+}
+
 // The second exit is not reduce-only, so it follows the first
 #[rstest]
 fn test_closing_position_cancels_linked_exits_not_shown_accepted(
@@ -1536,6 +1590,124 @@ fn test_ended_order_is_not_acted_on_again(
     }
 
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+// The fill of an earlier order in a list ends the order on another instrument, and a later order of
+// the list makes the venue replay market data into the engine which still holds it. The command
+// which takes it out of that book waits until the whole list is received
+#[rstest]
+fn test_order_ended_elsewhere_is_not_matched_before_its_command_is_delivered(
+    instrument_eth_usdt: InstrumentAny,
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[values(OrderType::Limit, OrderType::StopMarket)] order_type: OrderType,
+    #[values(EndedBy::LinkedOcoFill, EndedBy::LinkedOuoFill)] end: EndedBy,
+    #[values(CacheShows::EndApplied, CacheShows::Submitted)] shows: CacheShows,
+    #[values(ActsNext::Market, ActsNext::ExpireTime)] next: ActsNext,
+) {
+    let instrument = other_instrument(crypto_perpetual_ethusdt);
+    let mut venue = LinkedOrdersVenue::new(&instrument_eth_usdt, &instrument, shows);
+    assert!(venue.end_order(order_type, end, next));
+
+    // The commands are delivered only after the engine has acted
+    venue.act(next);
+
+    assert_eq!(
+        venue.events(),
+        vec![OrderEventType::Accepted, OrderEventType::Canceled]
+    );
+    assert!(!venue.holds_order());
+    assert!(venue.apply_events());
+}
+
+// A venue liquidates or settles one engine after the other, and delivers the commands behind the
+// last. The first cancels its order, and with it the exit in the book of the second, which then
+// closes its position with a first fill of the quoted size
+#[rstest]
+fn test_closing_every_position_does_not_resize_exit_ended_on_another_instrument(
+    #[values(false, true)] expire: bool,
+    #[values(CacheShows::EndApplied, CacheShows::Submitted)] shows: CacheShows,
+) {
+    let expiration_ns = UnixNanos::from(1_000);
+    let [linked_instrument, instrument] = ["ETHUSDT-1.BINANCE", "BTCUSDT-1.BINANCE"].map(|id| {
+        InstrumentAny::CryptoFuture(CryptoFuture {
+            id: InstrumentId::from(id),
+            activation_ns: UnixNanos::default(),
+            expiration_ns,
+            ..crypto_future_btcusdt(2, 3, Price::from("0.01"), Quantity::from("0.001"))
+        })
+    });
+    let mut venue = LinkedOrdersVenue::new(&linked_instrument, &instrument, shows);
+    let account_id = venue.account_id;
+
+    // More than the quoted size
+    let quantity = Quantity::from("15.000");
+    let entry = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(instrument.id())
+        .side(OrderSide::Buy)
+        .quantity(quantity)
+        .build();
+    let position_id = PositionId::new(format!("{}-{}", instrument.id(), entry.strategy_id()));
+    let fill = TestOrderEventStubs::filled(
+        &entry,
+        &instrument,
+        None,
+        Some(position_id),
+        Some(Price::from("1500.00")),
+        None,
+        None,
+        None,
+        None,
+        Some(account_id),
+    );
+    venue
+        .cache
+        .borrow_mut()
+        .add_position(&Position::new(&instrument, fill.into()), OmsType::Netting)
+        .unwrap();
+
+    let mut linked = linked_order(
+        OrderType::Limit,
+        &linked_instrument,
+        OrderSide::Buy,
+        venue.linked_id,
+    )
+    .contingency_type(ContingencyType::Oco)
+    .linked_order_ids(vec![venue.order_id])
+    .build();
+    let mut exit = linked_order(
+        OrderType::Limit,
+        &instrument,
+        OrderSide::Sell,
+        venue.order_id,
+    )
+    .quantity(quantity)
+    .reduce_only(true)
+    .contingency_type(ContingencyType::Oco)
+    .linked_order_ids(vec![venue.linked_id])
+    .build();
+    cache_order(&venue.cache, &exit);
+    venue.linked_engine.process_order(&mut linked, account_id);
+    venue.engine().process_order(&mut exit, account_id);
+
+    for engine in [
+        &mut venue.linked_engine,
+        venue.other_engine.as_mut().unwrap(),
+    ] {
+        if expire {
+            engine.process_instrument_expiration(expiration_ns);
+        } else {
+            let currency = engine.instrument.settlement_currency();
+            engine.liquidate_open_positions(expiration_ns, true, currency);
+        }
+    }
+    venue.deliver_commands();
+
+    assert_eq!(
+        venue.events(),
+        vec![OrderEventType::Accepted, OrderEventType::Canceled]
+    );
+    assert!(!venue.holds_order());
+    assert!(venue.apply_events());
 }
 
 // A venue with the order which ends and its linked order. One engine holds both, unless they are

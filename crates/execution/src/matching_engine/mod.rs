@@ -34,6 +34,7 @@ use std::{
     mem,
     ops::{Add, ControlFlow, Sub},
     rc::Rc,
+    slice,
 };
 
 use indexmap::{IndexMap, IndexSet};
@@ -2054,6 +2055,7 @@ impl OrderMatchingEngine {
     /// Settlement waits until generated fills appear in cached positions. Callers retry
     /// after deferred order and position updates have been applied.
     pub fn process_instrument_expiration(&mut self, timestamp_ns: UnixNanos) {
+        self.remove_orders_ended_elsewhere();
         self.check_instrument_expiration(timestamp_ns, false, &[]);
     }
 
@@ -2264,6 +2266,8 @@ impl OrderMatchingEngine {
         if self.instrument.settlement_currency() != settlement_currency {
             return;
         }
+
+        self.remove_orders_ended_elsewhere();
 
         if cancel_open_orders {
             let open_orders: Vec<RestingOrder> = self.get_open_orders();
@@ -2492,6 +2496,8 @@ impl OrderMatchingEngine {
         account_id: AccountId,
         released: bool,
     ) {
+        self.remove_orders_ended_elsewhere();
+
         // Idempotent: OTO children may be re-routed via `fill_order`
         if self.core.order_exists(order.client_order_id()) {
             return;
@@ -3377,6 +3383,36 @@ impl OrderMatchingEngine {
         }
     }
 
+    // The engine of another instrument can end an order which rests in this book. The command it
+    // queues is delivered only once a whole order list is received, or every engine has settled or
+    // liquidated. What a venue calls before that (receipt, matching, settlement, liquidation) takes
+    // the order out first, so that it finds only working orders in the book
+    fn remove_orders_ended_elsewhere(&mut self) {
+        let client_order_ids: Vec<ClientOrderId> = self
+            .orders
+            .commands
+            .borrow()
+            .iter()
+            .filter_map(|command| match command {
+                OtoCommand::Cancel {
+                    client_order_id, ..
+                } if self.core.order_exists(*client_order_id) => Some(*client_order_id),
+                _ => None,
+            })
+            .collect();
+
+        for client_order_id in client_order_ids {
+            // A queued command also cancels an OTO child, which works until it is delivered
+            if self
+                .order_snapshot(client_order_id)
+                .is_some_and(|order| self.order_has_ended(&order))
+            {
+                self.delete_core_order(client_order_id);
+                self.remove_queue_position(client_order_id);
+            }
+        }
+    }
+
     // Removes a closed order's stale entry from the matching core so the next
     // `iterate_bids/asks` does not produce a spurious fill action.
     fn purge_stale_core_entry(&mut self, client_order_id: ClientOrderId) {
@@ -3874,6 +3910,8 @@ impl OrderMatchingEngine {
         aggressor_side: AggressorSide,
         match_mode: OrderMatchMode,
     ) {
+        self.remove_orders_ended_elsewhere();
+
         // Any new work required on idle iterations must run before this return
         // or keep the full path active through `has_nothing_to_match`
         if self.has_nothing_to_match(timestamp_ns) {
@@ -5263,17 +5301,10 @@ impl OrderMatchingEngine {
             reduce_only_filled = Some(total_filled);
         }
 
-        // A fill's contingency can cancel the resting order, which must then stop filling
-        let client_order_id = order.client_order_id();
-        let resting = self.core.order_exists(client_order_id);
-        let canceled = |engine: &Self| {
-            resting
-                && !engine.core.order_exists(client_order_id)
-                && engine.engine_filled_qty(order) < order.quantity()
-        };
+        let resting = self.core.order_exists(order.client_order_id());
 
         for (applied, &(fill_px, fill_qty)) in fills.iter().enumerate() {
-            if canceled(self) {
+            if self.is_canceled_by_fill(order, resting) {
                 return Ok(Some(applied));
             }
 
@@ -5403,7 +5434,7 @@ impl OrderMatchingEngine {
         }
 
         let filled_in_loop = total_filled > initial_total_filled;
-        if (initial_market_to_limit && filled_in_loop) || canceled(self) {
+        if (initial_market_to_limit && filled_in_loop) || self.is_canceled_by_fill(order, resting) {
             return Ok(None);
         }
 
@@ -5497,6 +5528,14 @@ impl OrderMatchingEngine {
         }
 
         Ok(None)
+    }
+
+    // Whether a contingency of a fill canceled `order`, which was `resting` before its fills and
+    // must then stop filling
+    fn is_canceled_by_fill(&self, order: &OrderAny, resting: bool) -> bool {
+        resting
+            && !self.core.order_exists(order.client_order_id())
+            && self.engine_filled_qty(order) < order.quantity()
     }
 
     fn cancel_or_reject_unfillable_order(
@@ -6355,7 +6394,14 @@ impl OrderMatchingEngine {
     ) -> anyhow::Result<()> {
         let propagate = self.config.support_contingent_orders
             && order.contingency_type() == Some(ContingencyType::Ouo);
-        self.cancel_order(order, Some(!propagate));
+
+        // An OCO order never ends the linked order whose fill ends it
+        let excluded = if order.contingency_type() == Some(ContingencyType::Oco) {
+            slice::from_ref(&filled_order_id)
+        } else {
+            &[]
+        };
+        self.cancel_order_excluding(order, Some(!propagate), excluded);
 
         if propagate {
             self.sync_ouo_leaves(

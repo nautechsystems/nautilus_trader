@@ -6559,6 +6559,162 @@ fn test_order_is_received_as_first_fill_of_its_list_left_it(
     assert_eq!(second.status(), second_status);
 }
 
+// The fill of the second order cancels the exit on the other instrument, whose engine is told once
+// the whole list is received. The third order reduces the position in between, and must not resize
+// the canceled exit
+#[rstest]
+fn test_exit_ended_by_linked_fill_is_not_resized_by_later_order_of_list(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[values(false, true)] deferred: bool,
+) {
+    let exchange = get_exchange(
+        Venue::new("BINANCE"),
+        AccountType::Margin,
+        BookType::L1_MBP,
+        None,
+    );
+    let cache = exchange.borrow().cache().clone();
+    let events = capture_order_events(cache.clone(), deferred);
+
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt.clone());
+    let other = InstrumentAny::CryptoPerpetual(CryptoPerpetual {
+        id: InstrumentId::from("BTCUSDT-PERP.BINANCE"),
+        raw_symbol: Symbol::from("BTCUSDT"),
+        ..crypto_perpetual_ethusdt
+    });
+
+    for instrument in [&instrument, &other] {
+        let quote = QuoteTick::new(
+            instrument.id(),
+            Price::from("999.00"),
+            Price::from("999.50"),
+            Quantity::from("5.000"),
+            Quantity::from("5.000"),
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+        );
+        let mut exchange = exchange.borrow_mut();
+        exchange.add_instrument(instrument.clone()).unwrap();
+        exchange.process_quote_tick(&quote).unwrap();
+    }
+
+    let entry = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(other.id())
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("2.000"))
+        .build();
+    let position_id = PositionId::new(format!("{}-{}", other.id(), entry.strategy_id()));
+    let fill = TestOrderEventStubs::filled(
+        &entry,
+        &other,
+        None,
+        Some(position_id),
+        Some(Price::from("999.50")),
+        None,
+        None,
+        None,
+        None,
+        Some(AccountId::test_default()),
+    );
+    cache
+        .borrow_mut()
+        .add_position(&Position::new(&other, fill.into()), OmsType::Netting)
+        .unwrap();
+
+    let [exit_id, linked_id, reducing_id] =
+        ["O-EXIT", "O-LINKED", "O-REDUCING"].map(ClientOrderId::from);
+    let orders = [
+        OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(other.id())
+            .client_order_id(exit_id)
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from("2.000"))
+            .price(Price::from("1100.00"))
+            .reduce_only(true)
+            .contingency_type(ContingencyType::Oco)
+            .linked_order_ids(vec![linked_id])
+            .build(),
+        OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(linked_id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1.000"))
+            .price(Price::from("1000.00"))
+            .contingency_type(ContingencyType::Oco)
+            .linked_order_ids(vec![exit_id])
+            .build(),
+        OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(other.id())
+            .client_order_id(reducing_id)
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from("1.000"))
+            .build(),
+    ];
+
+    for order in &orders {
+        let submitted = TestOrderEventStubs::submitted(order, AccountId::test_default());
+        let mut cache = cache.borrow_mut();
+        cache.add_order(order.clone(), None, None, false).unwrap();
+        cache.update_order(&submitted).unwrap();
+    }
+
+    let list = OrderList::new(
+        OrderListId::from("LINKED-LIST"),
+        other.id(),
+        StrategyId::test_default(),
+        vec![exit_id, linked_id, reducing_id],
+        UnixNanos::from(1),
+    );
+    let command = SubmitOrderList::new(
+        TraderId::test_default(),
+        None,
+        StrategyId::test_default(),
+        list,
+        orders
+            .iter()
+            .map(|order| order.init_event().clone())
+            .collect(),
+        None,
+        None,
+        None,
+        UUID4::new(),
+        UnixNanos::from(1),
+        None,
+    );
+    exchange
+        .borrow_mut()
+        .send(TradingCommand::SubmitOrderList(command));
+    exchange.borrow_mut().process(UnixNanos::from(1));
+
+    let events = events.borrow();
+    let sent: Vec<_> = events
+        .iter()
+        .map(|event| (event.client_order_id(), event.event_type()))
+        .collect();
+    assert_eq!(
+        sent,
+        vec![
+            (exit_id, OrderEventType::Accepted),
+            (linked_id, OrderEventType::Accepted),
+            (linked_id, OrderEventType::Filled),
+            (exit_id, OrderEventType::Canceled),
+            (reducing_id, OrderEventType::Filled),
+        ]
+    );
+    assert!(exchange.borrow().get_open_orders(None).is_empty());
+
+    if deferred {
+        for event in events.iter() {
+            cache.borrow_mut().update_order(event).unwrap();
+        }
+    }
+
+    let cache = cache.borrow();
+    let exit = cache.order(&exit_id).unwrap();
+    assert_eq!(exit.status(), OrderStatus::Canceled);
+    assert_eq!(exit.quantity(), Quantity::from("2.000"));
+}
+
 #[rstest]
 #[case::oco(ContingencyType::Oco, false)]
 #[case::ouo(ContingencyType::Ouo, false)]

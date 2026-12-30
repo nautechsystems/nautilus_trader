@@ -1301,6 +1301,8 @@ impl SandboxInner {
                     self.awaiting_market_data.insert(instrument_id);
                 }
             }
+
+            self.drain_oto_commands();
         }
 
         self.restore_last_prices();

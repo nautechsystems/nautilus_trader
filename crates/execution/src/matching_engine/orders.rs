@@ -69,7 +69,8 @@ pub enum OtoCommand {
         quantity: Quantity,
     },
     /// Cancels a child ahead of all queued commands, or takes an order which the engine of another
-    /// instrument has ended out of the book.
+    /// instrument has ended out of the book. An engine takes such an order out itself if it
+    /// receives an order, matches, settles or liquidates first.
     ///
     /// `cancel_contingencies` controls cancellation of linked orders. The cascade skips the linked
     /// order IDs in `excluded`.
