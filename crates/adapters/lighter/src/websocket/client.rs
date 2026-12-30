@@ -65,7 +65,10 @@ use crate::{
     websocket::{
         error::LighterWsError,
         handler::{FeedHandler, HandlerCommand},
-        messages::{LighterMarketSelection, LighterWsChannel, NautilusWsMessage, TX_ID_PREFIX},
+        messages::{
+            LighterMarketSelection, LighterWsChannel, LighterWsChannelKind, NautilusWsMessage,
+            TX_ID_PREFIX,
+        },
     },
 };
 
@@ -138,19 +141,8 @@ impl RetainedTaskSlot {
     }
 
     pub(crate) async fn finish(&self) -> Result<(), LighterWsError> {
-        let Some(outcome) = self.0.finish(DISCONNECT_TIMEOUT, DISCONNECT_TIMEOUT).await else {
-            return Ok(());
-        };
-
-        match outcome {
-            TaskJoinOutcome::Completed(()) | TaskJoinOutcome::Aborted => Ok(()),
-            TaskJoinOutcome::Failed(error) => Err(LighterWsError::Client(format!(
-                "retained WebSocket handler task failed: {error}"
-            ))),
-            TaskJoinOutcome::Incomplete => Err(LighterWsError::Client(
-                "retained WebSocket handler task did not stop after abort".to_string(),
-            )),
-        }
+        let outcome = self.0.finish(DISCONNECT_TIMEOUT, DISCONNECT_TIMEOUT).await;
+        map_task_join_outcome(outcome, "retained WebSocket handler task")
     }
 }
 
@@ -444,22 +436,17 @@ impl LighterWebSocketClient {
             return Ok(());
         }
 
-        if let Some(outcome) = finish_task(
+        let outcome = finish_task(
             &mut self.task_handle,
             DISCONNECT_TIMEOUT,
             DISCONNECT_TIMEOUT,
         )
-        .await
-        {
-            match outcome {
-                TaskJoinOutcome::Completed(()) | TaskJoinOutcome::Aborted => {}
-                TaskJoinOutcome::Failed(error) => {
-                    anyhow::bail!("Lighter WebSocket handler failed: {error}");
-                }
-                TaskJoinOutcome::Incomplete => {
-                    anyhow::bail!("Lighter WebSocket handler did not stop after abort");
-                }
-            }
+        .await;
+
+        match map_task_join_outcome(outcome, "Lighter WebSocket handler") {
+            Ok(()) => {}
+            Err(LighterWsError::Client(message)) => anyhow::bail!("{message}"),
+            Err(e) => return Err(e.into()),
         }
 
         self.signal.store(false, Ordering::Release);
@@ -467,30 +454,7 @@ impl LighterWebSocketClient {
             .store(Arc::new(cancellation_token.clone()));
 
         let (message_handler, raw_rx) = channel_epoch_message_handler();
-        let headers = create_standard_nautilus_headers();
-
-        let cfg = WebSocketConfig {
-            url: self.url.expose().to_owned(),
-            headers,
-            heartbeat_interval_secs: Some(HEARTBEAT_INTERVAL.as_secs()),
-            heartbeat_payload: None,
-            connect_timeout_ms: Some(self.ws_timeout_secs.saturating_mul(1_000).max(1)),
-            reconnect_delay_initial_ms: Some(RECONNECT_BASE_BACKOFF.as_millis() as u64),
-            reconnect_delay_max_ms: Some(RECONNECT_MAX_BACKOFF.as_millis() as u64),
-            reconnect_backoff_factor: Some(RECONNECT_BACKOFF_FACTOR),
-            reconnect_jitter_ms: Some(RECONNECT_JITTER_MS),
-            reconnect_max_attempts: None,
-            heartbeat_timeout_secs: Some(HEARTBEAT_TIMEOUT.as_secs()),
-            idle_timeout_ms: None,
-            writer_capacity: None,
-            backend: self.transport_backend,
-            proxy_url: self
-                .proxy_url
-                .as_ref()
-                .map(|value| value.expose_secret().to_owned()),
-            max_message_size_bytes: None,
-            max_frame_size_bytes: None,
-        };
+        let cfg = self.build_websocket_config();
 
         let connect = WebSocketClient::epoch_builder()
             .config(cfg)
@@ -609,21 +573,13 @@ impl LighterWebSocketClient {
 
         self.signal.store(true, Ordering::Release);
 
-        let task_result = match finish_task(
+        let outcome = finish_task(
             &mut self.task_handle,
             DISCONNECT_TIMEOUT,
             DISCONNECT_TIMEOUT,
         )
-        .await
-        {
-            None | Some(TaskJoinOutcome::Completed(()) | TaskJoinOutcome::Aborted) => Ok(()),
-            Some(TaskJoinOutcome::Failed(error)) => Err(LighterWsError::Client(format!(
-                "WebSocket handler task failed: {error}"
-            ))),
-            Some(TaskJoinOutcome::Incomplete) => Err(LighterWsError::Client(
-                "WebSocket handler task did not stop after abort".to_string(),
-            )),
-        };
+        .await;
+        let task_result = map_task_join_outcome(outcome, "WebSocket handler task");
 
         self.connection_mode
             .store(Arc::new(AtomicU8::new(ConnectionMode::Closed as u8)));
@@ -681,33 +637,8 @@ impl LighterWebSocketClient {
     /// Returns an error if the instrument is not registered, the command
     /// cannot be queued, or the venue rejects the subscription.
     pub async fn subscribe_book(&self, instrument_id: InstrumentId) -> Result<(), LighterWsError> {
-        let market_index = self.market_index_for(&instrument_id)?;
-
-        let session = self
-            .send_cmd_session(HandlerCommand::SetBookDeltasSub {
-                market_index,
-                subscribed: true,
-            })
-            .await?;
-
-        if let Err(e) = self
-            .subscribe_order_book_stream(market_index, &session)
+        self.subscribe_book_consumer(instrument_id, BookSubscriptionKind::Deltas)
             .await
-        {
-            self.release_book_consumer(
-                HandlerCommand::SetBookDeltasSub {
-                    market_index,
-                    subscribed: false,
-                },
-                market_index,
-                &session,
-            )
-            .await;
-
-            return Err(e);
-        }
-
-        Ok(())
     }
 
     /// Unsubscribe from L2 order-book updates.
@@ -720,14 +651,8 @@ impl LighterWebSocketClient {
         &self,
         instrument_id: InstrumentId,
     ) -> Result<(), LighterWsError> {
-        let market_index = self.market_index_for(&instrument_id)?;
-        self.send_cmd(HandlerCommand::SetBookDeltasSub {
-            market_index,
-            subscribed: false,
-        })
-        .await?;
-
-        self.unsubscribe_order_book_stream(market_index).await
+        self.unsubscribe_book_consumer(instrument_id, BookSubscriptionKind::Deltas)
+            .await
     }
 
     /// Subscribe to depth-10 snapshots derived from the same `order_book`
@@ -741,33 +666,8 @@ impl LighterWebSocketClient {
         &self,
         instrument_id: InstrumentId,
     ) -> Result<(), LighterWsError> {
-        let market_index = self.market_index_for(&instrument_id)?;
-
-        let session = self
-            .send_cmd_session(HandlerCommand::SetDepthSub {
-                market_index,
-                subscribed: true,
-            })
-            .await?;
-
-        if let Err(e) = self
-            .subscribe_order_book_stream(market_index, &session)
+        self.subscribe_book_consumer(instrument_id, BookSubscriptionKind::Depth)
             .await
-        {
-            self.release_book_consumer(
-                HandlerCommand::SetDepthSub {
-                    market_index,
-                    subscribed: false,
-                },
-                market_index,
-                &session,
-            )
-            .await;
-
-            return Err(e);
-        }
-
-        Ok(())
     }
 
     /// Unsubscribe from depth-10 snapshots.
@@ -784,14 +684,8 @@ impl LighterWebSocketClient {
         &self,
         instrument_id: InstrumentId,
     ) -> Result<(), LighterWsError> {
-        let market_index = self.market_index_for(&instrument_id)?;
-        self.send_cmd(HandlerCommand::SetDepthSub {
-            market_index,
-            subscribed: false,
-        })
-        .await?;
-
-        self.unsubscribe_order_book_stream(market_index).await
+        self.unsubscribe_book_consumer(instrument_id, BookSubscriptionKind::Depth)
+            .await
     }
 
     /// Subscribe to ticker (best bid/offer) updates.
@@ -983,7 +877,7 @@ impl LighterWebSocketClient {
     }
 
     pub(crate) fn is_binary_option_market_stats_active(&self, market_id: i64) -> bool {
-        let channel = Ustr::from("bo_market_stats");
+        let channel = Ustr::from(LighterWsChannelKind::BinaryOptionMarketStats.as_wire_str());
         let symbol = Ustr::from(&market_id.to_string());
         self.subscriptions.is_subscribed(&channel, &symbol)
     }
@@ -1393,6 +1287,68 @@ impl LighterWebSocketClient {
         Ok(())
     }
 
+    fn build_websocket_config(&self) -> WebSocketConfig {
+        WebSocketConfig {
+            url: self.url.expose().to_owned(),
+            headers: create_standard_nautilus_headers(),
+            heartbeat_interval_secs: Some(HEARTBEAT_INTERVAL.as_secs()),
+            heartbeat_payload: None,
+            connect_timeout_ms: Some(self.ws_timeout_secs.saturating_mul(1_000).max(1)),
+            reconnect_delay_initial_ms: Some(RECONNECT_BASE_BACKOFF.as_millis() as u64),
+            reconnect_delay_max_ms: Some(RECONNECT_MAX_BACKOFF.as_millis() as u64),
+            reconnect_backoff_factor: Some(RECONNECT_BACKOFF_FACTOR),
+            reconnect_jitter_ms: Some(RECONNECT_JITTER_MS),
+            reconnect_max_attempts: None,
+            heartbeat_timeout_secs: Some(HEARTBEAT_TIMEOUT.as_secs()),
+            idle_timeout_ms: None,
+            writer_capacity: None,
+            backend: self.transport_backend,
+            proxy_url: self
+                .proxy_url
+                .as_ref()
+                .map(|value| value.expose_secret().to_owned()),
+            max_message_size_bytes: None,
+            max_frame_size_bytes: None,
+        }
+    }
+
+    async fn subscribe_book_consumer(
+        &self,
+        instrument_id: InstrumentId,
+        kind: BookSubscriptionKind,
+    ) -> Result<(), LighterWsError> {
+        let market_index = self.market_index_for(&instrument_id)?;
+        let session = self
+            .send_cmd_session(kind.set_command(market_index, true))
+            .await?;
+
+        if let Err(e) = self
+            .subscribe_order_book_stream(market_index, &session)
+            .await
+        {
+            self.release_book_consumer(
+                kind.set_command(market_index, false),
+                market_index,
+                &session,
+            )
+            .await;
+
+            return Err(e);
+        }
+
+        Ok(())
+    }
+
+    async fn unsubscribe_book_consumer(
+        &self,
+        instrument_id: InstrumentId,
+        kind: BookSubscriptionKind,
+    ) -> Result<(), LighterWsError> {
+        let market_index = self.market_index_for(&instrument_id)?;
+        self.send_cmd(kind.set_command(market_index, false)).await?;
+        self.unsubscribe_order_book_stream(market_index).await
+    }
+
     fn market_index_for(&self, instrument_id: &InstrumentId) -> Result<i64, LighterWsError> {
         self.registry.market_index(instrument_id).ok_or_else(|| {
             LighterWsError::Client(format!(
@@ -1404,21 +1360,54 @@ impl LighterWebSocketClient {
 
 impl Drop for LighterWebSocketClient {
     fn drop(&mut self) {
-        if self.task_handle.is_none() {
+        let Some(handle) = self.task_handle.as_ref() else {
             return;
-        }
+        };
 
         self.connection_generation.fetch_add(1, Ordering::AcqRel);
         self.initial_connect_cancellation.load().cancel();
         self.signal.store(true, Ordering::Release);
-
-        if let Some(handle) = self.task_handle.as_ref() {
-            handle.abort();
-        }
+        handle.abort();
 
         if let Some(control) = &self.socket_control {
             control.deregister();
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BookSubscriptionKind {
+    Deltas,
+    Depth,
+}
+
+impl BookSubscriptionKind {
+    fn set_command(self, market_index: i64, subscribed: bool) -> HandlerCommand {
+        match self {
+            Self::Deltas => HandlerCommand::SetBookDeltasSub {
+                market_index,
+                subscribed,
+            },
+            Self::Depth => HandlerCommand::SetDepthSub {
+                market_index,
+                subscribed,
+            },
+        }
+    }
+}
+
+fn map_task_join_outcome(
+    outcome: Option<TaskJoinOutcome<()>>,
+    label: &str,
+) -> Result<(), LighterWsError> {
+    match outcome {
+        None | Some(TaskJoinOutcome::Completed(()) | TaskJoinOutcome::Aborted) => Ok(()),
+        Some(TaskJoinOutcome::Failed(error)) => {
+            Err(LighterWsError::Client(format!("{label} failed: {error}")))
+        }
+        Some(TaskJoinOutcome::Incomplete) => Err(LighterWsError::Client(format!(
+            "{label} did not stop after abort"
+        ))),
     }
 }
 
@@ -2369,6 +2358,56 @@ mod tests {
             err.to_string().contains("binary option"),
             "expected binary option candle rejection, was: {err}",
         );
+    }
+
+    #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
+    #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+    async fn test_map_task_join_outcome_maps_all_variants() {
+        assert!(map_task_join_outcome(None, "Lighter WebSocket handler task").is_ok());
+        assert!(
+            map_task_join_outcome(
+                Some(TaskJoinOutcome::Completed(())),
+                "Lighter WebSocket handler task",
+            )
+            .is_ok()
+        );
+        assert!(
+            map_task_join_outcome(
+                Some(TaskJoinOutcome::Aborted),
+                "Lighter WebSocket handler task",
+            )
+            .is_ok()
+        );
+
+        let handle = nautilus_common::live::dst::task::spawn(std::future::pending::<()>());
+        handle.abort();
+        let join_err = handle.await.unwrap_err();
+        let expected_failed = format!("Lighter WebSocket handler task failed: {join_err}");
+
+        match map_task_join_outcome(
+            Some(TaskJoinOutcome::Failed(join_err)),
+            "Lighter WebSocket handler task",
+        )
+        .unwrap_err()
+        {
+            LighterWsError::Client(message) => assert_eq!(message, expected_failed),
+            other => panic!("expected Client error, was {other:?}"),
+        }
+
+        match map_task_join_outcome(
+            Some(TaskJoinOutcome::Incomplete),
+            "Lighter WebSocket handler task",
+        )
+        .unwrap_err()
+        {
+            LighterWsError::Client(message) => {
+                assert_eq!(
+                    message,
+                    "Lighter WebSocket handler task did not stop after abort",
+                );
+            }
+            other => panic!("expected Client error, was {other:?}"),
+        }
     }
 
     fn stub_instrument(id: InstrumentId) -> InstrumentAny {

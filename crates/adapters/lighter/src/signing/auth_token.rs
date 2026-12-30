@@ -167,12 +167,12 @@ pub fn fresh_k() -> anyhow::Result<Scalar> {
 }
 
 #[cfg(not(all(feature = "simulation", madsim)))]
-pub(crate) fn signing_nonce(_key: &PrivateKey) -> anyhow::Result<Scalar> {
+pub(super) fn signing_nonce(_key: &PrivateKey) -> anyhow::Result<Scalar> {
     fresh_k()
 }
 
 #[cfg(all(feature = "simulation", madsim))]
-pub(crate) fn signing_nonce(key: &PrivateKey) -> anyhow::Result<Scalar> {
+pub(super) fn signing_nonce(key: &PrivateKey) -> anyhow::Result<Scalar> {
     use madsim::rand::RngCore;
 
     use crate::common::credential::SIMULATION_KEY_BYTE;
@@ -344,15 +344,16 @@ fn sign_message(
 
 fn ascii_to_fp_limbs(bytes: &[u8]) -> Result<Vec<Fp>, AuthTokenError> {
     let mut out = Vec::with_capacity(bytes.len().div_ceil(8));
-    let mut i = 0;
-    while i < bytes.len() {
-        let end = core::cmp::min(i + 8, bytes.len());
+
+    for (chunk_idx, chunk) in bytes.chunks(8).enumerate() {
         let mut limb = [0_u8; 8];
-        limb[..end - i].copy_from_slice(&bytes[i..end]);
-        let fp =
-            Fp::try_from_le_bytes(limb).ok_or(AuthTokenError::MessageEncoding { offset: i })?;
+        limb[..chunk.len()].copy_from_slice(chunk);
+
+        let fp = Fp::try_from_le_bytes(limb).ok_or(AuthTokenError::MessageEncoding {
+            offset: chunk_idx * 8,
+        })?;
+
         out.push(fp);
-        i = end;
     }
 
     Ok(out)
@@ -614,12 +615,17 @@ mod tests {
     }
 
     #[rstest]
-    fn hash_input_rejects_non_canonical_limb() {
+    #[case::first_chunk([0xff_u8; 8].as_slice(), 0)]
+    #[case::second_chunk(b"abcdefgh\xff\xff\xff\xff\xff\xff\xff\xff".as_slice(), 8)]
+    fn hash_input_rejects_non_canonical_limb(#[case] bytes: &[u8], #[case] expected_offset: usize) {
         // u64::MAX > MODULUS so the 8-byte chunk is non-canonical.
-        let mut bytes = [0xff_u8; 8];
-        bytes[7] = 0xff;
-        let err = super::ascii_to_fp_limbs(&bytes).expect_err("must reject non-canonical");
-        assert_eq!(err, AuthTokenError::MessageEncoding { offset: 0 });
+        let err = super::ascii_to_fp_limbs(bytes).expect_err("must reject non-canonical");
+        assert_eq!(
+            err,
+            AuthTokenError::MessageEncoding {
+                offset: expected_offset
+            },
+        );
     }
 
     fn split_token(token: &str) -> (String, String) {

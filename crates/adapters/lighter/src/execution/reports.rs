@@ -56,10 +56,9 @@ use zeroize::Zeroizing;
 use super::{
     LOG_TARGET, LighterExecutionClient, ORDER_EVENTS_PATTERN,
     binary_options::{
-        BinaryOptionExecutionState, collect_active_markets_from_inactive_orders,
-        is_binary_option_in_payout, is_binary_option_instrument, is_binary_option_market,
-        is_binary_option_order, is_binary_option_settlement_trade, is_binary_option_trade,
-        mark_missing_payout_cached_bo_positions_skipped,
+        BinaryOptionExecutionState, is_binary_option_in_payout, is_binary_option_instrument,
+        is_binary_option_market, is_binary_option_order, is_binary_option_settlement_trade,
+        is_binary_option_trade, mark_missing_payout_cached_bo_positions_skipped,
         recover_binary_option_instrument_if_needed, recover_binary_option_markets,
         recover_missing_bo_trade_markets, retain_valid_bo_position_reports,
         scope_includes_market_id, sync_binary_option_rest_order_collateral,
@@ -761,7 +760,7 @@ pub(super) struct LighterReportClient {
     markets: Arc<dashmap::DashSet<i64>>,
     pub(super) dispatch: WsDispatchState,
     binary_options_enabled: bool,
-    pub(super) exclude_binary_options: bool,
+    exclude_binary_options: bool,
 }
 
 #[derive(Default)]
@@ -1047,8 +1046,7 @@ impl LighterReportClient {
         // any market is known, one unscoped inactive-order page walk seeds it
         // from historical account activity.
         if cmd.instrument_id.is_none() && sweep.markets.is_empty() {
-            collect_active_markets_from_inactive_orders(
-                self,
+            self.collect_active_markets_from_inactive_orders(
                 &mut sweep.markets,
                 credential,
                 auth,
@@ -1182,43 +1180,139 @@ impl LighterReportClient {
                 }
             };
 
-            for order in &active.orders {
-                if self.exclude_binary_options && is_binary_option_order(order) {
-                    continue;
-                }
-
-                let report = match validate_order_report_owner(order, credential).and_then(|()| {
-                    sync_binary_option_rest_order_collateral(
-                        order,
-                        None,
-                        &self.dispatch,
-                        &self.registry,
-                    );
-                    sweep.markets.insert(order.market_index);
-                    record_child_order_fills(&self.dispatch, &self.registry, credential, order);
-                    self.parse_sweep_order(order, ts_init, "active", market_index)
-                }) {
-                    Ok(report) => report,
-                    Err(e) => {
-                        log::warn!(target: LOG_TARGET, "Skipping Lighter active order: {e:#}");
-                        active_errors.push(e.to_string());
-                        continue;
-                    }
-                };
-
-                let reduced_qty = order.initial_base_amount - report.quantity.as_decimal();
-                if reduced_qty > Decimal::ZERO {
-                    sweep.reductions.insert(report.venue_order_id, reduced_qty);
-                }
-
-                sweep
-                    .orders
-                    .push((order.client_order_index, report, order.order_version));
-            }
+            active_errors.extend(self.collect_active_order_page(
+                &active.orders,
+                credential,
+                ts_init,
+                sweep,
+                market_index,
+            ));
         }
 
         if !active_errors.is_empty() {
             anyhow::bail!(active_errors.join("; "));
+        }
+
+        Ok(())
+    }
+
+    fn collect_active_order_page(
+        &self,
+        orders: &[LighterOrder],
+        credential: &Credential,
+        ts_init: UnixNanos,
+        sweep: &mut OrderReportSweep,
+        market_index: i64,
+    ) -> Vec<String> {
+        let mut active_errors = Vec::new();
+
+        for order in orders {
+            if self.exclude_binary_options && is_binary_option_order(order) {
+                continue;
+            }
+
+            let report = match validate_order_report_owner(order, credential).and_then(|()| {
+                sync_binary_option_rest_order_collateral(
+                    order,
+                    None,
+                    &self.dispatch,
+                    &self.registry,
+                );
+                sweep.markets.insert(order.market_index);
+                record_child_order_fills(&self.dispatch, &self.registry, credential, order);
+                self.parse_sweep_order(order, ts_init, "active", market_index)
+            }) {
+                Ok(report) => report,
+                Err(e) => {
+                    log::warn!(target: LOG_TARGET, "Skipping Lighter active order: {e:#}");
+                    active_errors.push(e.to_string());
+                    continue;
+                }
+            };
+
+            let reduced_qty = order.initial_base_amount - report.quantity.as_decimal();
+            if reduced_qty > Decimal::ZERO {
+                sweep.reductions.insert(report.venue_order_id, reduced_qty);
+            }
+
+            sweep
+                .orders
+                .push((order.client_order_index, report, order.order_version));
+        }
+
+        active_errors
+    }
+
+    async fn collect_active_markets_from_inactive_orders(
+        &self,
+        markets: &mut BTreeSet<i64>,
+        credential: &Credential,
+        auth: &SecretString,
+        cmd: &GenerateOrderStatusReports,
+        ts_init: UnixNanos,
+    ) -> anyhow::Result<()> {
+        let between_timestamps = format_between_timestamps(cmd.start, cmd.end, ts_init);
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = AHashSet::new();
+        let mut orders_seen = 0_usize;
+        let mut pages = 0_usize;
+        loop {
+            pages += 1;
+            anyhow::ensure!(
+                pages <= MAX_RECONCILIATION_PAGES,
+                "Lighter active-market seed exceeded {MAX_RECONCILIATION_PAGES} pages",
+            );
+
+            let query = Zeroizing::new(LighterAccountInactiveOrdersQuery {
+                authorization: None,
+                auth: Some(auth.clone()),
+                account_index: credential.account_index(),
+                market_id: None,
+                market_type: None,
+                ask_filter: None,
+                between_timestamps: between_timestamps.clone(),
+                cursor: cursor.clone(),
+                limit: LIGHTER_REST_PAGE_SIZE,
+            });
+
+            let response = self
+                .http_client
+                .get_account_inactive_orders(&query)
+                .await
+                .context("failed to seed Lighter active markets from inactive orders")?;
+
+            for order in &response.orders {
+                if self.exclude_binary_options && is_binary_option_order(order) {
+                    continue;
+                }
+
+                record_child_order_fills(&self.dispatch, &self.registry, credential, order);
+
+                if cmd.end.is_some_and(|end| {
+                    parse_optional_order_timestamp(order.updated_at).is_ok_and(|ts| ts > end)
+                }) {
+                    continue;
+                }
+
+                markets.insert(order.market_index);
+                orders_seen += 1;
+            }
+
+            let Some(next) = response.next_cursor.filter(|cursor| !cursor.is_empty()) else {
+                break;
+            };
+
+            anyhow::ensure!(
+                seen_cursors.insert(next.clone()),
+                "Lighter active-market seed repeated cursor `{next}`",
+            );
+            cursor = Some(next);
+        }
+
+        if orders_seen > 0 {
+            log::debug!(
+                target: LOG_TARGET, "Seeded Lighter active markets from {orders_seen} inactive order report(s)"
+            );
         }
 
         Ok(())
@@ -1291,13 +1385,9 @@ impl LighterReportClient {
                     market_id,
                 ));
 
-                let Some(next) = inactive.next_cursor else {
+                let Some(next) = inactive.next_cursor.filter(|cursor| !cursor.is_empty()) else {
                     break;
                 };
-
-                if next.is_empty() {
-                    break;
-                }
 
                 anyhow::ensure!(
                     seen_cursors.insert(next.clone()),
@@ -1332,7 +1422,8 @@ impl LighterReportClient {
 
             record_child_order_fills(&self.dispatch, &self.registry, credential, order);
 
-            if validate_order_report_owner(order, credential).is_ok() {
+            let owner = validate_order_report_owner(order, credential);
+            if owner.is_ok() {
                 sync_binary_option_rest_order_collateral(
                     order,
                     None,
@@ -1347,7 +1438,7 @@ impl LighterReportClient {
                 continue;
             }
 
-            let report = match validate_order_report_owner(order, credential)
+            let report = match owner
                 .and_then(|()| self.parse_sweep_order(order, ts_init, "inactive", market_index))
             {
                 Ok(report) => report,
