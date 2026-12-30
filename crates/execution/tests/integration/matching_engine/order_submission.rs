@@ -1058,6 +1058,7 @@ fn test_fill_which_reduces_position_adjusts_exit_not_shown_accepted(
     account_id: AccountId,
     #[case] closing_quantity: &str,
     #[case] adjusted: OrderEventType,
+    #[values(OrderType::Limit, OrderType::StopLimit)] order_type: OrderType,
     #[values(false, true)] submitted: bool,
     #[values(false, true)] deferred: bool,
 ) {
@@ -1067,7 +1068,8 @@ fn test_fill_which_reduces_position_adjusts_exit_not_shown_accepted(
     let entry = linked_order(OrderType::Market, instrument, OrderSide::Buy, entry_id)
         .quantity(Quantity::from("2.000"))
         .build();
-    let exit = linked_order(OrderType::Limit, instrument, OrderSide::Sell, exit_id)
+    let exit = linked_order(order_type, instrument, OrderSide::Sell, exit_id)
+        .trigger_price(Price::from("1495.00"))
         .quantity(Quantity::from("2.000"))
         .reduce_only(true)
         .submit(submitted)
@@ -1075,26 +1077,42 @@ fn test_fill_which_reduces_position_adjusts_exit_not_shown_accepted(
     let closing = linked_order(OrderType::Market, instrument, OrderSide::Sell, closing_id)
         .quantity(Quantity::from(closing_quantity))
         .build();
+    let resized = adjusted == OrderEventType::Updated;
     submit_orders(&mut engine, account_id, vec![entry]);
 
     run_with_dispatch(&mut engine, deferred, |engine| {
-        submit_orders(engine, account_id, vec![exit, closing]);
+        submit_orders(engine, account_id, vec![exit]);
+        // Triggers the stop, whose limit rests at 1510.00
+        engine.process_quote_tick(&linked_order_quote(instrument, "1495.00", "1496.00"));
+        submit_orders(engine, account_id, vec![closing]);
+        assert_eq!(engine.order_exists(exit_id), resized);
+        engine.process_quote_tick(&linked_order_quote(instrument, "1510.00", "1511.00"));
     });
 
-    let resized = adjusted == OrderEventType::Updated;
     let events = get_order_event_handler_messages(&handler);
     assert_eq!(
         event_types_for(&events, closing_id),
         vec![OrderEventType::Filled]
     );
-    assert_eq!(
-        event_types_for(&events, exit_id),
-        vec![OrderEventType::Accepted, adjusted]
-    );
-    assert_eq!(engine.order_exists(exit_id), resized);
-    let quantity = cache.borrow().order(&exit_id).map(|order| order.quantity());
-    let expected = Quantity::from(if resized { "1.000" } else { "2.000" });
-    assert_eq!(quantity, Some(expected));
+    let mut expected = vec![OrderEventType::Accepted];
+    if order_type == OrderType::StopLimit {
+        expected.push(OrderEventType::Triggered);
+    }
+    expected.push(adjusted);
+    if resized {
+        expected.push(OrderEventType::Filled);
+    }
+    assert_eq!(event_types_for(&events, exit_id), expected);
+    assert!(!engine.order_exists(exit_id));
+    let cache = cache.borrow();
+    let exit = cache.order(&exit_id).unwrap();
+    let (quantity, filled_qty) = if resized {
+        ("1.000", "1.000")
+    } else {
+        ("2.000", "0.000")
+    };
+    assert_eq!(exit.quantity(), Quantity::from(quantity));
+    assert_eq!(exit.filled_qty(), Quantity::from(filled_qty));
 }
 
 // The fill in part flips the position, which ends the reduce-only exit. As the exit is linked to
@@ -1191,8 +1209,8 @@ fn test_closing_position_cancels_linked_exits_not_shown_accepted(
     }
 }
 
-// The engine holds one sell order in its book and one parked, while the cache shows neither
-// submitted yet
+// The engine holds two sell orders in its book, one of them a triggered stop, and one parked, while
+// the cache shows none submitted yet
 #[rstest]
 fn test_cancel_all_cancels_orders_cached_as_initialized(
     instrument_eth_usdt: InstrumentAny,
@@ -1201,7 +1219,8 @@ fn test_cancel_all_cancels_orders_cached_as_initialized(
 ) {
     let instrument = &instrument_eth_usdt;
     let (mut engine, cache, handler) = linked_order_engine(instrument);
-    let [entry_id, parked_id, resting_id] = ["ENTRY", "PARKED", "RESTING"].map(ClientOrderId::from);
+    let [entry_id, parked_id, resting_id, triggered_id] =
+        ["ENTRY", "PARKED", "RESTING", "TRIGGERED"].map(ClientOrderId::from);
     let entry = linked_order(OrderType::Limit, instrument, OrderSide::Buy, entry_id)
         .contingency_type(ContingencyType::Oto)
         .linked_order_ids(vec![parked_id])
@@ -1214,15 +1233,26 @@ fn test_cancel_all_cancels_orders_cached_as_initialized(
     let resting = linked_order(OrderType::Limit, instrument, OrderSide::Sell, resting_id)
         .submit(false)
         .build();
+    let triggered = linked_order(
+        OrderType::StopLimit,
+        instrument,
+        OrderSide::Sell,
+        triggered_id,
+    )
+    .trigger_price(Price::from("1495.00"))
+    .submit(false)
+    .build();
     let cancel_sells = CancelAllOrders {
         order_side: Some(OrderSide::Sell),
         ..cancel_all_orders(instrument)
     };
 
     run_with_dispatch(&mut engine, deferred, |engine| {
-        submit_orders(engine, account_id, vec![entry, parked, resting]);
+        submit_orders(engine, account_id, vec![entry, parked, resting, triggered]);
+        engine.process_quote_tick(&linked_order_quote(instrument, "1495.00", "1496.00"));
         engine.process_cancel_all(&cancel_sells, AccountId::from("OTHER-001"));
         assert!(engine.order_exists(resting_id));
+        assert!(engine.order_exists(triggered_id));
         engine.process_cancel_all(&cancel_sells, account_id);
     });
 
@@ -1239,10 +1269,19 @@ fn test_cancel_all_cancels_orders_cached_as_initialized(
         event_types_for(&events, resting_id),
         vec![OrderEventType::Accepted, OrderEventType::Canceled]
     );
+    assert_eq!(
+        event_types_for(&events, triggered_id),
+        vec![
+            OrderEventType::Accepted,
+            OrderEventType::Triggered,
+            OrderEventType::Canceled
+        ]
+    );
     assert!(engine.order_exists(entry_id));
     assert!(!engine.order_exists(resting_id));
+    assert!(!engine.order_exists(triggered_id));
 
-    for id in [parked_id, resting_id] {
+    for id in [parked_id, resting_id, triggered_id] {
         assert_eq!(
             cache.borrow().order(&id).unwrap().status(),
             OrderStatus::Canceled
