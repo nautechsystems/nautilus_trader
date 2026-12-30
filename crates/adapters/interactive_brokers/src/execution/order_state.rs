@@ -128,6 +128,28 @@ impl TrackedOrder {
         }
     }
 
+    /// Tracking for an order the cache holds and IB accepted, under `perm_id`, with the fills
+    /// the cache booked.
+    pub(super) fn recovered(order: &OrderAny, perm_id: i64) -> Self {
+        Self {
+            acknowledged: true,
+            acceptance_sent: order.ts_accepted().is_some(),
+            perm_id,
+            last_update: Some((order.quantity(), order.price(), order.trigger_price())),
+            pending: None,
+            filled: order.filled_qty().as_decimal(),
+            filled_trade_ids: order.trade_ids().into_iter().copied().collect(),
+            ..Self::new(
+                order.client_order_id(),
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                order.order_side(),
+                order.order_type(),
+            )
+        }
+    }
+
     /// Whether the order, tracked under IB order ID `id`, shares any of the identities given: the
     /// IB order ID, the client order ID, or a positive permanent ID.
     pub(super) fn shares_identity(
@@ -1409,41 +1431,8 @@ impl InteractiveBrokersExecutionClient {
                 .auxiliary_orders
                 .entry(client_order_id)
                 .or_insert_with(|| TrackedOrder {
-                    client_order_id: target_order.client_order_id(),
-                    trader_id: target_order.trader_id(),
-                    strategy_id: target_order.strategy_id(),
-                    instrument_id: target_order.instrument_id(),
-                    order_side: target_order.order_side(),
-                    order_type: target_order.order_type(),
-                    acknowledged: true,
-                    acceptance_sent: target_order.ts_accepted().is_some(),
-                    avg_px: None,
-                    pending_cancel: false,
-                    pending_cancel_command_id: None,
-                    pending_cancel_ambiguous: false,
-                    pending_cleanup_cancel: false,
-                    pending_modify: None,
-                    cancels_sent: 0,
-                    modifies_sent: 0,
-                    api_pending_seen: false,
-                    cancel_unconfirmed: false,
-                    unconfirmed_cancel_rejected: false,
-                    perm_id,
-                    spread_fill_ids: ahash::AHashSet::new(),
                     last_update: None,
-                    inactive_since: None,
-                    last_status: None,
-                    pending: None,
-                    modify_echoed_at: None,
-                    modify_echoed_command_id: None,
-                    presence_check_at: None,
-                    status_check_failed: false,
-                    deferred_open_order: None,
-                    fill_seen: false,
-                    filled: target_order.filled_qty().as_decimal(),
-                    filled_trade_ids: target_order.trade_ids().into_iter().copied().collect(),
-                    live_fills: Vec::new(),
-                    terminal_pending: None,
+                    ..TrackedOrder::recovered(target_order, perm_id)
                 });
 
             return Ok(());
@@ -1460,47 +1449,7 @@ impl InteractiveBrokersExecutionClient {
         state
             .active_orders
             .entry(ib_order_id)
-            .or_insert_with(|| TrackedOrder {
-                client_order_id: target_order.client_order_id(),
-                trader_id: target_order.trader_id(),
-                strategy_id: target_order.strategy_id(),
-                instrument_id: target_order.instrument_id(),
-                order_side: target_order.order_side(),
-                order_type: target_order.order_type(),
-                acknowledged: true,
-                acceptance_sent: target_order.ts_accepted().is_some(),
-                avg_px: None,
-                pending_cancel: false,
-                pending_cancel_command_id: None,
-                pending_cancel_ambiguous: false,
-                pending_cleanup_cancel: false,
-                pending_modify: None,
-                cancels_sent: 0,
-                modifies_sent: 0,
-                api_pending_seen: false,
-                cancel_unconfirmed: false,
-                unconfirmed_cancel_rejected: false,
-                perm_id,
-                spread_fill_ids: ahash::AHashSet::new(),
-                last_update: Some((
-                    target_order.quantity(),
-                    target_order.price(),
-                    target_order.trigger_price(),
-                )),
-                inactive_since: None,
-                last_status: None,
-                pending: None,
-                modify_echoed_at: None,
-                modify_echoed_command_id: None,
-                presence_check_at: None,
-                status_check_failed: false,
-                deferred_open_order: None,
-                fill_seen: false,
-                filled: target_order.filled_qty().as_decimal(),
-                filled_trade_ids: target_order.trade_ids().into_iter().copied().collect(),
-                live_fills: Vec::new(),
-                terminal_pending: None,
-            });
+            .or_insert_with(|| TrackedOrder::recovered(target_order, perm_id));
 
         state
             .venue_order_id_map

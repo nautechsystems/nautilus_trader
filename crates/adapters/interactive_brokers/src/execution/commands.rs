@@ -157,27 +157,7 @@ impl ExecutionSession {
             }
         };
 
-        let context = InteractiveBrokersExecutionClient::get_tracked_order_context(
-            ib_order_id,
-            &self.orders,
-        )?
-        .with_context(|| format!("Tracked order context not found for {ib_order_id}"))?;
-        InteractiveBrokersExecutionClient::remove_order_tracking(
-            ib_order_id,
-            context.client_order_id,
-            &self.orders,
-        )?;
-
-        let event = context.rejected(
-            self.account_id,
-            Ustr::from(&reason),
-            ts_event,
-            self.clock.get_time_ns(),
-            Some(command_id),
-        );
-        self.exec_sender
-            .send(ExecutionEvent::Order(OrderEventAny::Rejected(event)))
-            .map_err(|e| anyhow::anyhow!("Failed to send order rejected event: {e}"))
+        self.reject_and_remove_order(ib_order_id, &reason, ts_event, command_id)
     }
 
     /// Prepares an order for IB once `price_magnifier` resolves and tracks it, holding the
@@ -1188,33 +1168,42 @@ impl ExecutionSession {
                 );
             }
             CommandFailure::NotSent(reason) | CommandFailure::VenueRejected(reason) => {
-                let context = InteractiveBrokersExecutionClient::get_tracked_order_context(
-                    ib_order_id,
-                    &self.orders,
-                )?
-                .with_context(|| format!("Tracked order context not found for {ib_order_id}"))?;
-
-                InteractiveBrokersExecutionClient::remove_order_tracking(
-                    ib_order_id,
-                    context.client_order_id,
-                    &self.orders,
-                )?;
-
                 let reason = format!("{failure_prefix}: {reason}");
-
-                let event = context.rejected(
-                    self.account_id,
-                    Ustr::from(&reason),
-                    ts_event,
-                    self.clock.get_time_ns(),
-                    Some(command_id),
-                );
-                self.exec_sender
-                    .send(ExecutionEvent::Order(OrderEventAny::Rejected(event)))
-                    .map_err(|e| anyhow::anyhow!("Failed to send order rejected event: {e}"))?;
+                self.reject_and_remove_order(ib_order_id, &reason, ts_event, command_id)?;
                 anyhow::bail!(reason);
             }
         }
+    }
+
+    // Stops tracking the order under `ib_order_id` and reports it rejected for `reason`
+    fn reject_and_remove_order(
+        &self,
+        ib_order_id: i32,
+        reason: &str,
+        ts_event: UnixNanos,
+        command_id: UUID4,
+    ) -> anyhow::Result<()> {
+        let context = InteractiveBrokersExecutionClient::get_tracked_order_context(
+            ib_order_id,
+            &self.orders,
+        )?
+        .with_context(|| format!("Tracked order context not found for {ib_order_id}"))?;
+        InteractiveBrokersExecutionClient::remove_order_tracking(
+            ib_order_id,
+            context.client_order_id,
+            &self.orders,
+        )?;
+
+        let event = context.rejected(
+            self.account_id,
+            Ustr::from(reason),
+            ts_event,
+            self.clock.get_time_ns(),
+            Some(command_id),
+        );
+        self.exec_sender
+            .send(ExecutionEvent::Order(OrderEventAny::Rejected(event)))
+            .map_err(|e| anyhow::anyhow!("Failed to send order rejected event: {e}"))
     }
 }
 

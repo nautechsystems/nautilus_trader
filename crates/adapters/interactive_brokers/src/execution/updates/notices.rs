@@ -328,35 +328,13 @@ impl ExecutionSession {
         terminal_client_order_id: Option<ClientOrderId>,
         ts_init: UnixNanos,
     ) -> anyhow::Result<()> {
-        match notice.category() {
-            NoticeCategory::Cancellation => {
-                // Some TWS versions discard held orders without sending an OrderStatus
-                if matches!(
-                    notice.cancel_reply(),
-                    Some(CancelReply::Cancelled { discarded: true })
-                ) && order_id > 0
-                {
-                    return self.confirm_order_canceled(order_id, None, ts_init);
-                }
-                log::debug!("Received IB order cancellation notice: {notice}");
-                return Ok(());
-            }
-            NoticeCategory::Warning
-            | NoticeCategory::SystemMessage
-            | NoticeCategory::DataAdvisory => {
-                log::log!(
-                    informational_notice_log_level(notice),
-                    "Received IB order notice: {notice}"
-                );
-                return Ok(());
-            }
-            NoticeCategory::OrderRejection
-            | NoticeCategory::OrderChangeRejection
-            | NoticeCategory::Error => {}
-            _ => {
-                log::warn!("Received unclassified IB order notice: {notice}");
-                return Ok(());
-            }
+        let discarded = matches!(
+            notice.cancel_reply(),
+            Some(CancelReply::Cancelled { discarded: true })
+        );
+
+        if self.handle_non_refusal_notice(notice, order_id, discarded, ts_init)? {
+            return Ok(());
         }
 
         // IB refuses a modify below the filled quantity with 355, and some modifies with 10242 or
@@ -383,6 +361,40 @@ impl ExecutionSession {
         }
 
         Ok(())
+    }
+
+    // Handles a notice whose category neither refuses an order nor a change to one, and returns
+    // whether it was such a notice
+    fn handle_non_refusal_notice(
+        &self,
+        notice: &Notice,
+        order_id: i32,
+        discarded: bool,
+        ts_init: UnixNanos,
+    ) -> anyhow::Result<bool> {
+        match notice.category() {
+            NoticeCategory::Cancellation => {
+                // Some TWS versions discard held orders without sending an OrderStatus
+                if discarded && order_id > 0 {
+                    self.confirm_order_canceled(order_id, None, ts_init)?;
+                } else {
+                    log::debug!("Received IB order cancellation notice: {notice}");
+                }
+            }
+            NoticeCategory::Warning
+            | NoticeCategory::SystemMessage
+            | NoticeCategory::DataAdvisory => {
+                log::log!(
+                    informational_notice_log_level(notice),
+                    "Received IB order notice: {notice}"
+                );
+            }
+            NoticeCategory::OrderRejection
+            | NoticeCategory::OrderChangeRejection
+            | NoticeCategory::Error => return Ok(false),
+            _ => log::warn!("Received unclassified IB order notice: {notice}"),
+        }
+        Ok(true)
     }
 
     // Gives a notice under request ID 0 to the one order with a request open, when that request
@@ -573,34 +585,16 @@ impl ExecutionSession {
     ) -> anyhow::Result<()> {
         let client_order_id = order.client_order_id;
 
-        match notice.category() {
-            // A cancel reply a later ibapi adds goes to the unconfirmed orders, whatever its
-            // category
-            _ if notice_is == UnconfirmedNoticeIs::CancelReplyUnmodeled => {}
-            NoticeCategory::Cancellation => {
-                // Some TWS versions discard held orders without sending an OrderStatus
-                if notice_is == UnconfirmedNoticeIs::Discarded && order_id > 0 {
-                    return self.confirm_order_canceled(order_id, None, ts_init);
-                }
-                log::debug!("Received IB order cancellation notice: {notice}");
-                return Ok(());
-            }
-            NoticeCategory::Warning
-            | NoticeCategory::SystemMessage
-            | NoticeCategory::DataAdvisory => {
-                log::log!(
-                    informational_notice_log_level(notice),
-                    "Received IB order notice: {notice}"
-                );
-                return Ok(());
-            }
-            NoticeCategory::OrderRejection
-            | NoticeCategory::OrderChangeRejection
-            | NoticeCategory::Error => {}
-            _ => {
-                log::warn!("Received unclassified IB order notice: {notice}");
-                return Ok(());
-            }
+        // A cancel reply a later ibapi adds goes to the unconfirmed orders, whatever its category
+        if notice_is != UnconfirmedNoticeIs::CancelReplyUnmodeled
+            && self.handle_non_refusal_notice(
+                notice,
+                order_id,
+                notice_is == UnconfirmedNoticeIs::Discarded,
+                ts_init,
+            )?
+        {
+            return Ok(());
         }
 
         // These replies answer only cancels, never a modify, so the unconfirmed orders take them
@@ -705,6 +699,19 @@ impl ExecutionSession {
         {
             return Ok(());
         }
+        self.step_cancel_refused(state, notice, order_id, client_order_id, facts, ts_init);
+        Ok(())
+    }
+
+    fn step_cancel_refused(
+        &self,
+        mut state: MutexGuard<'_, OrderTrackerState>,
+        notice: &Notice,
+        order_id: i32,
+        client_order_id: ClientOrderId,
+        facts: OrderFacts,
+        ts_init: UnixNanos,
+    ) {
         let actions = state.unconfirmed.step(
             UnconfirmedEvent::CancelRefused {
                 order_id,
@@ -718,7 +725,6 @@ impl ExecutionSession {
         self.perform_unconfirmed_actions(&mut state, actions, ts_init);
         drop(state);
         self.orders.unconfirmed_wake.notify_one();
-        Ok(())
     }
 
     fn handle_accepted_order_notice(
@@ -743,23 +749,11 @@ impl ExecutionSession {
 
         // With no modify pending, a notice for an order whose cancel is pending answers that
         // cancel; the unconfirmed orders decide what it does
-        let mut state = self.orders.lock()?;
+        let state = self.orders.lock()?;
         let facts = state.active_orders.get(&order_id).map(OrderFacts::from);
 
         if let Some(facts) = facts.filter(|facts| facts.strategy_cancel_pending) {
-            let actions = state.unconfirmed.step(
-                UnconfirmedEvent::CancelRefused {
-                    order_id,
-                    client_order_id,
-                    reply: UnconfirmedReplyIs::of(notice.cancel_reply().as_ref()),
-                    message: notice.message.clone(),
-                    facts,
-                },
-                tokio::time::Instant::now(),
-            );
-            self.perform_unconfirmed_actions(&mut state, actions, ts_init);
-            drop(state);
-            self.orders.unconfirmed_wake.notify_one();
+            self.step_cancel_refused(state, notice, order_id, client_order_id, facts, ts_init);
             return Ok(());
         }
         drop(state);

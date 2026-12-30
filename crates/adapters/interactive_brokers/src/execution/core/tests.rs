@@ -30768,6 +30768,93 @@ async fn test_query_order_closes_order_inferred_cancelled() {
     assert_closed(&client.orders, QUERY_COMBO_ORDER_ID, "O-COMBO");
 }
 
+// A query for an order with a cancel pending that IB lists nowhere books the fills its executions
+// show and cancels the remainder
+#[rstest]
+#[tokio::test]
+async fn test_query_order_cancels_the_remainder_of_a_partly_filled_order() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+
+    let server = tokio::spawn(serve_order_query_venue(
+        listener,
+        Vec::new(),
+        combo_execution_frames,
+        done_rx,
+    ));
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let (client, mut receiver, spread_id) = connect_query_test_client(port, cache.clone()).await;
+    let cached = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(spread_id)
+        .client_order_id(ClientOrderId::from("O-COMBO"))
+        .side(OrderSide::Buy)
+        .price(Price::from("2.25"))
+        .quantity(Quantity::from(2))
+        .build();
+    cache
+        .borrow_mut()
+        .add_order(cached, None, None, false)
+        .unwrap();
+    let query = create_query_order(spread_id, "O-COMBO");
+    let mut order = create_tracked_order_context(query.client_order_id, spread_id);
+    order.trader_id = query.trader_id;
+    order.strategy_id = query.strategy_id;
+    order.perm_id = TEST_COMBO_PERM_ID;
+    order.set_accepted(true);
+    order.pending_cancel = true;
+    order.pending_cancel_command_id = Some(UUID4::new());
+    insert_tracked_order(&client.orders, QUERY_COMBO_ORDER_ID, order);
+    let before = get_atomic_clock_realtime().get_time_ns();
+
+    client.query_order(query).unwrap();
+    let mut events = Vec::new();
+
+    for _ in 0..2 {
+        events.push(
+            tokio::time::timeout(Duration::from_secs(10), receiver.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    client.ib_client.as_ref().unwrap().disconnect().await;
+    done_tx.send(()).unwrap();
+    server.await.unwrap();
+
+    let [
+        ExecutionEvent::Order(OrderEventAny::Filled(filled)),
+        ExecutionEvent::Order(OrderEventAny::Canceled(canceled)),
+    ] = events.as_slice()
+    else {
+        panic!("Expected the fill then the cancel of the remainder: {events:?}");
+    };
+    assert_eq!(filled.last_qty, Quantity::from(1));
+    assert_eq!(
+        *canceled,
+        OrderCanceled::new(
+            TraderId::from("TESTER-001"),
+            StrategyId::from("S-001"),
+            spread_id,
+            ClientOrderId::from("O-COMBO"),
+            canceled.event_id,
+            canceled.ts_event,
+            canceled.ts_event,
+            false,
+            Some(VenueOrderId::from(
+                format!("PERM-{TEST_COMBO_PERM_ID}").as_str()
+            )),
+            Some(AccountId::from("IB-DU123")),
+            None,
+            None,
+        )
+    );
+    assert!(canceled.ts_event >= before);
+    assert!(canceled.ts_event <= get_atomic_clock_realtime().get_time_ns());
+    assert_ne!(canceled.event_id, filled.event_id);
+    assert_closed(&client.orders, QUERY_COMBO_ORDER_ID, "O-COMBO");
+}
+
 // While the farms are away (a 1100) TWS answers the order lists at once, with no row for an order
 // it cannot see, and holds the executions read. Nothing proves the order has no fills, so a query
 // of an order with a cancel pending infers no cancel and leaves its tracking open

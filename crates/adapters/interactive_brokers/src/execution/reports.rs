@@ -1041,17 +1041,13 @@ impl IbReportClient {
         let client = self.client.as_ref();
         let timeout_dur = self.request_timeout;
         let read = || self.read_executions(reread);
-        self.context
-            .instrument_provider
-            .load_reported_contracts(
-                client,
-                rows.iter().filter_map(|row| match row {
-                    Executions::ExecutionData(data) => Some(&data.contract),
-                    _ => None,
-                }),
-                timeout_dur,
-            )
-            .await;
+        load_execution_contracts(
+            &self.context.instrument_provider,
+            client,
+            &rows,
+            timeout_dur,
+        )
+        .await;
         reread_execution_commissions(&mut rows, deadline, read, |data| {
             self.context
                 .resolve_historical_execution_instrument_id(data)
@@ -1354,6 +1350,26 @@ pub(super) fn execution_ids(rows: &[Executions]) -> AHashSet<String> {
             _ => None,
         })
         .collect()
+}
+
+// Loads the contracts the executions of `rows` name that the provider does not hold, so their
+// fills can be built
+pub(super) async fn load_execution_contracts(
+    provider: &InteractiveBrokersInstrumentProvider,
+    client: &Client,
+    rows: &[Executions],
+    timeout: Duration,
+) {
+    provider
+        .load_reported_contracts(
+            client,
+            rows.iter().filter_map(|row| match row {
+                Executions::ExecutionData(data) => Some(&data.contract),
+                Executions::CommissionAndFeesReport(_) => None,
+            }),
+            timeout,
+        )
+        .await;
 }
 
 const EXECUTION_COMMISSION_RETRY_DELAY: Duration = Duration::from_millis(100);

@@ -12,7 +12,7 @@
 use super::*;
 
 impl ExecutionSession {
-    pub(super) fn emit_order_canceled(
+    pub(in crate::execution) fn emit_order_canceled(
         &self,
         order: &TrackedOrder,
         venue_order_id: VenueOrderId,

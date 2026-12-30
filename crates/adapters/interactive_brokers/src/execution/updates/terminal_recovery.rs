@@ -467,16 +467,13 @@ impl ExecutionSession {
                 (Vec::new(), true)
             }
         };
-        self.instrument_provider
-            .load_reported_contracts(
-                client,
-                executions.iter().filter_map(|row| match row {
-                    Executions::ExecutionData(data) => Some(&data.contract),
-                    Executions::CommissionAndFeesReport(_) => None,
-                }),
-                deadline.saturating_duration_since(tokio::time::Instant::now()),
-            )
-            .await;
+        load_execution_contracts(
+            &self.instrument_provider,
+            client,
+            &executions,
+            deadline.saturating_duration_since(tokio::time::Instant::now()),
+        )
+        .await;
 
         self.orders.state.lock().record_executions_seen(&executions);
 

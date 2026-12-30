@@ -151,15 +151,7 @@ impl OrderSnapshot {
                 .collect_to_end_within(timeout_dur)
                 .await
                 .context("reading IB executions")?;
-            instrument_provider
-                .load_reported_contracts(
-                    client,
-                    executions.iter().filter_map(|row| match row {
-                        Executions::ExecutionData(data) => Some(&data.contract),
-                        Executions::CommissionAndFeesReport(_) => None,
-                    }),
-                    half_time_left(),
-                )
+            load_execution_contracts(instrument_provider, client, &executions, half_time_left())
                 .await;
 
             snapshot.executions = executions;

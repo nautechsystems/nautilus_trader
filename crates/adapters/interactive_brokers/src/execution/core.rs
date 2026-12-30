@@ -126,7 +126,7 @@ pub(super) use super::{
     },
     reports::{
         FillReportCollector, IbReportClient, IbReportContext, OrderEvidence, execution_ids,
-        merge_executions, reread_execution_commissions,
+        load_execution_contracts, merge_executions, reread_execution_commissions,
     },
     transform::{nautilus_order_to_ib_order, requested_display_size},
 };
@@ -2373,43 +2373,7 @@ impl InteractiveBrokersExecutionClient {
                 state
                     .active_orders
                     .entry(data.order.order_id)
-                    .or_insert_with(|| TrackedOrder {
-                        client_order_id: *id,
-                        trader_id: order.trader_id(),
-                        strategy_id: order.strategy_id(),
-                        instrument_id: order.instrument_id(),
-                        order_side: order.order_side(),
-                        order_type: order.order_type(),
-                        acknowledged: true,
-                        acceptance_sent: order.ts_accepted().is_some(),
-                        avg_px: None,
-                        pending_cancel: false,
-                        pending_cancel_command_id: None,
-                        pending_cancel_ambiguous: false,
-                        pending_cleanup_cancel: false,
-                        pending_modify: None,
-                        cancels_sent: 0,
-                        modifies_sent: 0,
-                        api_pending_seen: false,
-                        cancel_unconfirmed: false,
-                        unconfirmed_cancel_rejected: false,
-                        perm_id: data.order.perm_id,
-                        spread_fill_ids: AHashSet::new(),
-                        last_update: Some((order.quantity(), order.price(), order.trigger_price())),
-                        inactive_since: None,
-                        last_status: None,
-                        pending: None,
-                        modify_echoed_at: None,
-                        modify_echoed_command_id: None,
-                        presence_check_at: None,
-                        status_check_failed: false,
-                        deferred_open_order: None,
-                        fill_seen: false,
-                        filled: order.filled_qty().as_decimal(),
-                        filled_trade_ids: order.trade_ids().into_iter().copied().collect(),
-                        live_fills: Vec::new(),
-                        terminal_pending: None,
-                    });
+                    .or_insert_with(|| TrackedOrder::recovered(&order, data.order.perm_id));
             }
 
             for data in &snapshots {
@@ -3627,12 +3591,19 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
 
                     match remainder {
                         Some(remainder) if remainder > Decimal::ZERO => {
-                            session.send_inferred_order_canceled(
-                                &cmd,
-                                target_order.venue_order_id(),
-                                ts_init,
-                                "cancelled remainder after partial-fill recovery",
-                            );
+                            if let Some(order) = state.order_by_client(client_order_id) {
+                                log::debug!(
+                                    "query_order: inferred cancel for {client_order_id} (cancelled remainder after partial-fill recovery)"
+                                );
+
+                                if let Err(e) = session.emit_order_canceled(
+                                    order,
+                                    target_order.venue_order_id(),
+                                    ts_init,
+                                ) {
+                                    log::error!("query_order: {e:#}");
+                                }
+                            }
 
                             if let Some(id) = order_id {
                                 state.evict_terminal(client_order_id, id);
@@ -3662,13 +3633,16 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
                         std::mem::replace(&mut order.pending_cancel, false)
                     });
 
-            if was_pending_cancel {
-                session.send_inferred_order_canceled(
-                    &cmd,
-                    target_order.venue_order_id(),
-                    ts_init,
-                    "missing open order",
+            if was_pending_cancel && let Some(order) = state.order_by_client(client_order_id) {
+                log::debug!(
+                    "query_order: inferred cancel for {client_order_id} (missing open order)"
                 );
+
+                if let Err(e) =
+                    session.emit_order_canceled(order, target_order.venue_order_id(), ts_init)
+                {
+                    log::error!("query_order: {e:#}");
+                }
 
                 if let Some(id) = state.order_id_map.get(&client_order_id).copied() {
                     state.evict_terminal(client_order_id, id);
@@ -4866,16 +4840,7 @@ impl ExecutionSession {
                 && target.matches_execution(&data.execution, client_id)
         })
         .await;
-        self.instrument_provider
-            .load_reported_contracts(
-                client,
-                executions.iter().filter_map(|row| match row {
-                    Executions::ExecutionData(data) => Some(&data.contract),
-                    Executions::CommissionAndFeesReport(_) => None,
-                }),
-                timeout,
-            )
-            .await;
+        load_execution_contracts(&self.instrument_provider, client, &executions, timeout).await;
 
         self.order_details(
             &data,
@@ -5569,39 +5534,5 @@ impl ExecutionSession {
             .map_err(|e| anyhow::anyhow!("Failed to send order pending cancel event: {e}"))?;
 
         Ok(true)
-    }
-
-    fn send_inferred_order_canceled(
-        &self,
-        cmd: &QueryOrder,
-        venue_order_id: VenueOrderId,
-        ts_init: UnixNanos,
-        context: &str,
-    ) {
-        let client_order_id = cmd.client_order_id;
-        let event = OrderCanceled::new(
-            cmd.trader_id,
-            cmd.strategy_id,
-            cmd.instrument_id,
-            client_order_id,
-            UUID4::new(),
-            ts_init,
-            ts_init,
-            false,
-            Some(venue_order_id),
-            Some(self.account_id),
-            None,
-            None,
-        );
-
-        if self
-            .exec_sender
-            .send(ExecutionEvent::Order(OrderEventAny::Canceled(event)))
-            .is_err()
-        {
-            log::error!("query_order: failed to send inferred order canceled event");
-        } else {
-            log::debug!("query_order: inferred cancel for {client_order_id} ({context})");
-        }
     }
 }
