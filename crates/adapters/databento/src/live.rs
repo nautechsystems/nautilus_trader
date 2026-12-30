@@ -1653,11 +1653,9 @@ fn flush_mbo_event_boundary(
 mod tests {
     use std::path::PathBuf;
 
-    use databento::{dbn::enums::rtype, live::Subscription};
-    use indexmap::IndexMap;
+    use databento::dbn::enums::rtype;
     use nautilus_model::types::{Price, Quantity};
-    use rstest::*;
-    use time::macros::datetime;
+    use rstest::rstest;
 
     use super::*;
 
@@ -1888,23 +1886,6 @@ mod tests {
         assert!(sent);
     }
 
-    fn create_test_handler(reconnect_timeout_mins: Option<u64>) -> DatabentoFeedHandler {
-        let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (msg_tx, _msg_rx) = tokio::sync::mpsc::unbounded_channel();
-
-        DatabentoFeedHandler::new(
-            Credential::new("test_key"),
-            "GLBX.MDP3".to_string(),
-            cmd_rx,
-            msg_tx,
-            IndexMap::new(),
-            Arc::new(AtomicMap::new()),
-            false,
-            false,
-            reconnect_timeout_mins,
-        )
-    }
-
     fn create_test_client() -> DatabentoLiveClient {
         DatabentoLiveClient::new(
             "test-api-key".to_string(),
@@ -1918,92 +1899,10 @@ mod tests {
     }
 
     #[rstest]
-    #[case(Some(10))]
-    #[case(None)]
-    fn test_backoff_initialization(#[case] reconnect_timeout_mins: Option<u64>) {
-        let handler = create_test_handler(reconnect_timeout_mins);
-
-        assert_eq!(handler.reconnect_timeout_mins, reconnect_timeout_mins);
-        assert!(handler.subscriptions.is_empty());
-        assert!(handler.buffered_commands.is_empty());
-    }
-
-    #[rstest]
-    fn test_subscription_with_and_without_start() {
-        let start_time = datetime!(2024-01-01 00:00:00 UTC);
-        let sub_with_start = Subscription::builder()
-            .symbols("ES.FUT")
-            .schema(databento::dbn::Schema::Mbp1)
-            .start(start_time)
-            .build();
-
-        let mut sub_without_start = sub_with_start.clone();
-        sub_without_start.start = None;
-
-        assert!(sub_with_start.start.is_some());
-        assert!(sub_without_start.start.is_none());
-        assert_eq!(sub_with_start.schema, sub_without_start.schema);
-        assert_eq!(sub_with_start.symbols, sub_without_start.symbols);
-    }
-
-    #[rstest]
-    fn test_handler_initialization_state() {
-        let handler = create_test_handler(Some(10));
-
-        assert!(!handler.replay);
-        assert_eq!(handler.dataset, "GLBX.MDP3");
-        assert_eq!(handler.credential.api_key(), "test_key");
-        assert!(handler.subscriptions.is_empty());
-        assert!(handler.buffered_commands.is_empty());
-    }
-
-    #[rstest]
-    fn test_handler_with_no_timeout() {
-        let handler = create_test_handler(None);
-
-        assert_eq!(handler.reconnect_timeout_mins, None);
-        assert!(!handler.replay);
-    }
-
-    #[rstest]
-    fn test_handler_with_zero_timeout() {
-        let handler = create_test_handler(Some(0));
-
-        assert_eq!(handler.reconnect_timeout_mins, Some(0));
-        assert!(!handler.replay);
-    }
-
-    #[rstest]
-    fn test_subscribe_uses_explicit_parent_stype() {
+    fn test_subscribe_classifies_command_send_errors() {
         let mut client = create_test_client();
 
-        client
-            .subscribe(
-                "definition".to_string(),
-                vec![InstrumentId::from("ES.FUT.GLBX")],
-                None,
-                None,
-                None,
-                Some("parent".to_string()),
-            )
-            .unwrap();
-
-        let command = client.cmd_rx.as_mut().unwrap().try_recv().unwrap();
-        match command {
-            HandlerCommand::Subscribe(sub) => {
-                assert_eq!(sub.schema, dbn::Schema::Definition);
-                assert_eq!(sub.stype_in, dbn::SType::Parent);
-                assert_eq!(sub.symbols.to_api_string(), "ES.FUT");
-            }
-            other => panic!("expected HandlerCommand::Subscribe, was {other:?}"),
-        }
-    }
-
-    #[rstest]
-    fn test_subscribe_rejects_invalid_stype() {
-        let mut client = create_test_client();
-
-        let err = client
+        let input_err = client
             .subscribe(
                 "definition".to_string(),
                 vec![InstrumentId::from("ES.FUT.GLBX")],
@@ -2013,21 +1912,16 @@ mod tests {
                 Some("not-a-stype".to_string()),
             )
             .unwrap_err();
-
-        assert!(err.to_string().contains("not-a-stype"));
-        assert!(!is_command_send_error(&err));
+        assert!(!is_command_send_error(&input_err));
         assert!(matches!(
             client.cmd_rx.as_mut().unwrap().try_recv(),
             Err(tokio::sync::mpsc::error::TryRecvError::Empty)
         ));
-    }
 
-    #[rstest]
-    fn test_subscribe_classifies_command_send_errors() {
-        let mut client = create_test_client();
-        client.cmd_rx = None;
+        let (handler, _msg_rx) = client.start().unwrap();
+        drop(handler);
 
-        let err = client
+        let send_err = client
             .subscribe(
                 "definition".to_string(),
                 vec![InstrumentId::from("ES.FUT.GLBX")],
@@ -2037,37 +1931,11 @@ mod tests {
                 Some("parent".to_string()),
             )
             .unwrap_err();
-
-        assert!(is_command_send_error(&err));
-    }
-
-    #[rstest]
-    fn test_close_after_handler_exit_marks_closed() {
-        let mut client = create_test_client();
-        let (handler, _msg_rx) = client.start().unwrap();
-        drop(handler);
-
-        client.close().unwrap();
-
-        assert!(!client.is_running());
-        assert!(client.is_closed());
+        assert!(is_command_send_error(&send_err));
     }
 
     fn test_delta(instrument_id: InstrumentId, ts_event: u64) -> OrderBookDelta {
         OrderBookDelta::clear(instrument_id, 0, ts_event.into(), 0.into())
-    }
-
-    #[rstest]
-    fn test_mbo_delta_without_f_last_buffers() {
-        let instrument_id = InstrumentId::from("ESM4.GLBX");
-        let delta = test_delta(instrument_id, 1_000_000_000);
-        let mut buffering_start = None;
-        let mut buffered = AHashMap::new();
-
-        let result = process_mbo_delta(delta, 0, &mut buffering_start, &mut buffered);
-
-        assert!(result.is_none());
-        assert_eq!(buffered[&instrument_id].len(), 1);
     }
 
     #[rstest]
@@ -2094,48 +1962,6 @@ mod tests {
         assert_eq!(emitted.deltas[0].ts_event, UnixNanos::from(ts_event));
         assert!(buffering_start.is_none());
         assert!(buffered.is_empty());
-    }
-
-    #[rstest]
-    fn test_mbo_delta_with_f_last_emits() {
-        let instrument_id = InstrumentId::from("ESM4.GLBX");
-        let mut buffering_start = None;
-        let mut buffered = AHashMap::new();
-
-        let _ = process_mbo_delta(
-            test_delta(instrument_id, 1_000_000_000),
-            0,
-            &mut buffering_start,
-            &mut buffered,
-        );
-
-        let result = process_mbo_delta(
-            test_delta(instrument_id, 2_000_000_000),
-            128, // F_LAST
-            &mut buffering_start,
-            &mut buffered,
-        );
-
-        assert!(result.is_some());
-        assert_eq!(result.unwrap().deltas.len(), 2);
-        assert!(buffered.is_empty());
-    }
-
-    #[rstest]
-    fn test_mbo_snapshot_with_f_last_buffers() {
-        let instrument_id = InstrumentId::from("ESM4.GLBX");
-        let mut buffering_start = None;
-        let mut buffered = AHashMap::new();
-
-        let result = process_mbo_delta(
-            test_delta(instrument_id, 1_000_000_000),
-            128 | 32, // F_LAST | F_SNAPSHOT
-            &mut buffering_start,
-            &mut buffered,
-        );
-
-        assert!(result.is_none());
-        assert_eq!(buffered[&instrument_id].len(), 1);
     }
 
     #[rstest]
@@ -2170,32 +1996,6 @@ mod tests {
         );
         assert!(result.is_some());
         assert!(buffering_start.is_none());
-    }
-
-    #[rstest]
-    fn test_mbo_multiple_deltas_accumulated() {
-        let instrument_id = InstrumentId::from("ESM4.GLBX");
-        let mut buffering_start = None;
-        let mut buffered = AHashMap::new();
-
-        for i in 0..5 {
-            process_mbo_delta(
-                test_delta(instrument_id, 1_000_000_000 + i),
-                0,
-                &mut buffering_start,
-                &mut buffered,
-            );
-        }
-
-        let result = process_mbo_delta(
-            test_delta(instrument_id, 2_000_000_000),
-            128,
-            &mut buffering_start,
-            &mut buffered,
-        );
-
-        assert!(result.is_some());
-        assert_eq!(result.unwrap().deltas.len(), 6);
     }
 
     #[rstest]
@@ -2329,71 +2129,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case(2, "CLZ29-CLF30.XNYM")]
-    #[case(1, "CLZ9-CLF0.XNYM")]
-    fn test_live_subscription_preserves_native_symbols(
-        #[case] digits: u8,
-        #[case] id: InstrumentId,
-    ) {
-        let mut client = create_test_client().with_futures_year_digits(digits.try_into().unwrap());
-        client
-            .subscribe(
-                "mbp-1".to_string(),
-                vec![id],
-                None,
-                None,
-                Some(vec![Some(3)]),
-                None,
-            )
-            .unwrap();
-        let rx = client.cmd_rx.as_mut().unwrap();
-        assert!(
-            matches!(rx.try_recv().unwrap(), HandlerCommand::SetPricePrecision(symbol, 3) if symbol == Symbol::from("CLZ9-CLF0"))
-        );
-
-        let HandlerCommand::Subscribe(subscription) = rx.try_recv().unwrap() else {
-            panic!("expected subscription");
-        };
-
-        let expected = Subscription::builder()
-            .schema(dbn::Schema::Mbp1)
-            .symbols(vec!["CLZ9-CLF0".to_string()])
-            .build();
-        assert_eq!(subscription, expected);
-        assert_eq!(
-            client.symbol_venue_map.get_cloned(&id.symbol),
-            Some(Venue::from("XNYM"))
-        );
-        assert_eq!(
-            rx.try_recv().unwrap_err(),
-            tokio::sync::mpsc::error::TryRecvError::Empty
-        );
-    }
-
-    #[rstest]
-    fn test_futures_cache_uses_requested_venue_after_year_conversion() {
-        let mut handler = create_test_handler(None);
-        handler.publisher_venue_map.insert(1, Venue::from("GLBX"));
-        handler
-            .symbol_venue_map
-            .insert(Symbol::from("CLF26"), Venue::from("XNYM"));
-        let mut mapping = dbn::PitSymbolMap::new();
-        mapping.inner_mut().insert(42, "CLF6".to_string());
-        let mut msg = dbn::BboMsg::default_for_schema(dbn::Schema::Bbo1S);
-        msg.hd.publisher_id = 1;
-        msg.hd.instrument_id = 42;
-        msg.ts_recv = 1_766_102_400_000_000_000;
-        let mut ids = AHashMap::new();
-        handler
-            .cache_futures_instrument_id(&dbn::RecordRef::from(&msg), &mapping, &mut ids)
-            .unwrap();
-        assert_eq!(
-            ids.get(&42).copied().map(CachedInstrumentId::id),
-            Some(InstrumentId::from("CLF26.XNYM"))
-        );
-    }
-
-    #[rstest]
     #[case(Some(2), Some(5), Some(4), 5)]
     #[case(Some(2), None, Some(5), 5)]
     #[case(Some(5), Some(2), None, 2)]
@@ -2418,64 +2153,37 @@ mod tests {
     }
 
     #[rstest]
-    #[case(true, "BRK B.EQUS")]
-    #[case(false, "BRK.B.EQUS")]
-    fn test_handle_record_spells_share_class_with_space(
-        #[case] share_class_space: bool,
-        #[case] expected: &str,
-    ) {
-        let handler = create_test_handler(None);
-        let mut publisher_venue_map = IndexMap::new();
-        publisher_venue_map.insert(1, Venue::from("EQUS"));
-        let mut mapping = dbn::PitSymbolMap::new();
-        mapping.inner_mut().insert(42, "BRK.B".to_string());
-        let mut msg = dbn::TradeMsg::default();
-        msg.hd.publisher_id = 1;
-        msg.hd.instrument_id = 42;
-        msg.hd.ts_event = 1_766_102_400_000_000_000;
-        msg.ts_recv = msg.hd.ts_event;
-        msg.price = 480_250_000_000;
-        msg.size = 10;
-        msg.side = b'A' as std::ffi::c_char;
-        let record = dbn::RecordRef::from(&msg);
-        let mut ids = AHashMap::new();
-
-        let (data, _) = handle_record(
-            record,
-            &mapping,
-            &publisher_venue_map,
-            &handler.symbol_venue_map,
-            &mut ids,
-            &AHashMap::new(),
-            &AHashMap::new(),
-            &AHashMap::new(),
-            1_766_102_400_000_000_001.into(),
-            &HashSet::new(),
-            true,
-            share_class_space,
-        )
-        .unwrap();
-
-        let Some(Data::Trade(trade)) = data else {
-            panic!("expected trade");
-        };
-        assert_eq!(trade.instrument_id, InstrumentId::from(expected));
-    }
-
-    #[rstest]
     fn test_futures_precision_override_uses_native_symbol() {
-        let mut handler = create_test_handler(None);
-        handler.publisher_venue_map.insert(1, Venue::from("GLBX"));
+        let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (msg_tx, _msg_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut publisher_venue_map = IndexMap::new();
+        publisher_venue_map.insert(1, Venue::from("GLBX"));
+
+        let handler = DatabentoFeedHandler::new(
+            Credential::new("32-character-with-lots-of-filler"),
+            "GLBX.MDP3".to_string(),
+            cmd_rx,
+            msg_tx,
+            publisher_venue_map,
+            Arc::new(AtomicMap::new()),
+            false,
+            true,
+            None,
+        );
+
         let mut mapping = dbn::PitSymbolMap::new();
         mapping.inner_mut().insert(42, "CLF6".to_string());
-        let mut msg = dbn::TradeMsg::default();
-        msg.hd.publisher_id = 1;
-        msg.hd.instrument_id = 42;
-        msg.hd.ts_event = 1_766_102_400_000_000_000;
-        msg.ts_recv = msg.hd.ts_event;
-        msg.price = 75_125_000_000;
-        msg.size = 7;
-        msg.side = b'A' as std::ffi::c_char;
+        let ts = 1_766_102_400_000_000_000_u64;
+
+        let msg = dbn::TradeMsg {
+            hd: dbn::RecordHeader::new::<dbn::TradeMsg>(rtype::MBP_0, 1, 42, ts),
+            ts_recv: ts,
+            price: 75_125_000_000,
+            size: 7,
+            side: b'A' as std::ffi::c_char,
+            ..Default::default()
+        };
+
         let record = dbn::RecordRef::from(&msg);
         let mut ids = AHashMap::new();
         handler

@@ -246,24 +246,11 @@ impl DatabentoLiveClient {
 
 #[cfg(test)]
 mod tests {
-    use std::{ffi::CStr, path::PathBuf};
+    use std::ffi::CStr;
 
-    use pyo3::exceptions::{PyRuntimeError, PyValueError};
     use rstest::rstest;
 
     use super::*;
-
-    fn create_test_client() -> DatabentoLiveClient {
-        DatabentoLiveClient::new(
-            "test-api-key".to_string(),
-            "GLBX.MDP3".to_string(),
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("publishers.json"),
-            true,
-            None,
-            None,
-        )
-        .unwrap()
-    }
 
     #[rstest]
     #[case::cancellation(c"__import__('asyncio').CancelledError()", true)]
@@ -280,51 +267,6 @@ mod tests {
             let error = PyErr::from_value(exception);
 
             assert_eq!(is_cancelled(py, &error), expected);
-        });
-    }
-
-    #[rstest]
-    fn test_py_subscribe_maps_invalid_input_to_value_error() {
-        Python::initialize();
-        let mut client = create_test_client();
-
-        let err = client
-            .py_subscribe(
-                "definition".to_string(),
-                vec![InstrumentId::from("ES.FUT.GLBX")],
-                None,
-                None,
-                None,
-                Some("not-a-stype".to_string()),
-            )
-            .unwrap_err();
-
-        Python::attach(|py| {
-            assert!(err.is_instance_of::<PyValueError>(py));
-        });
-    }
-
-    #[rstest]
-    fn test_py_subscribe_maps_command_send_error_to_runtime_error() {
-        Python::initialize();
-        let mut client = create_test_client();
-        let (feed_handler, msg_rx) = client.start().unwrap();
-        drop(feed_handler);
-        drop(msg_rx);
-
-        let err = client
-            .py_subscribe(
-                "definition".to_string(),
-                vec![InstrumentId::from("ES.FUT.GLBX")],
-                None,
-                None,
-                None,
-                Some("parent".to_string()),
-            )
-            .unwrap_err();
-
-        Python::attach(|py| {
-            assert!(err.is_instance_of::<PyRuntimeError>(py));
         });
     }
 }

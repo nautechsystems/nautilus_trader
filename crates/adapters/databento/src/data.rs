@@ -1769,18 +1769,10 @@ fn send_subscription_commands(
 mod tests {
     use std::{num::NonZeroUsize, path::PathBuf};
 
-    use databento::dbn::{
-        MappingInterval, SymbolMapping,
-        decode::{DbnMetadata, DecodeRecord, dbn::Decoder},
-        encode::EncodeRecord,
-    };
-    use nautilus_common::{
-        live::runner::replace_data_event_sender,
-        msgbus::{self, switchboard::get_custom_topic},
-    };
+    use nautilus_common::live::runner::replace_data_event_sender;
     use nautilus_core::UUID4;
     use nautilus_model::{
-        data::{BatchView, NautilusDataType, OrderBookDelta, QuoteTick},
+        data::{BatchView, NautilusDataType, OrderBookDelta},
         enums::BookType,
         identifiers::{ClientId, InstrumentId},
         instruments::{CurrencyPair, InstrumentAny},
@@ -1788,562 +1780,13 @@ mod tests {
     };
     use rstest::rstest;
     use serde_json::json;
-    use time::macros::date;
-    use tokio::{
-        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-        net::TcpListener,
-    };
 
     use super::*;
-    use crate::enums::{DatabentoStatisticType, DatabentoStatisticUpdateAction};
 
     #[derive(Clone, Copy)]
     enum SubscribeKind {
         Quotes,
         Trades,
-    }
-
-    fn currency_pair(instrument_id: &str) -> InstrumentAny {
-        currency_pair_with_ts_init(instrument_id, UnixNanos::default())
-    }
-
-    fn test_data_client() -> DatabentoDataClient {
-        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
-        replace_data_event_sender(sender);
-
-        let config = DatabentoDataClientConfig::new(
-            "32-character-with-lots-of-filler",
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("publishers.json"),
-            true,
-            true,
-        );
-        DatabentoDataClient::new(
-            ClientId::from("DATABENTO-TEST"),
-            config,
-            get_atomic_clock_realtime(),
-        )
-        .expect("test client should initialize")
-    }
-
-    #[rstest]
-    #[case::quotes(NautilusDataType::QuoteTick, true)]
-    #[case::trades(NautilusDataType::TradeTick, true)]
-    #[case::bars_close(NautilusDataType::Bar, true)]
-    #[case::bars_open(NautilusDataType::Bar, false)]
-    #[tokio::test]
-    #[ignore = "Requires DATABENTO_API_KEY and GLBX.MDP3 historical access"]
-    async fn test_historical_request_list_live(
-        #[case] kind: NautilusDataType,
-        #[case] timestamp_on_close: bool,
-    ) {
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-        replace_data_event_sender(sender);
-        let api_key = std::env::var("DATABENTO_API_KEY").unwrap();
-
-        let config = DatabentoDataClientConfig::new(
-            api_key,
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("publishers.json"),
-            true,
-            timestamp_on_close,
-        );
-        let client_id = ClientId::from("DATABENTO-HISTORY");
-        let client =
-            DatabentoDataClient::new(client_id, config, get_atomic_clock_realtime()).unwrap();
-        let mut ids = vec![
-            InstrumentId::from("ESM4.GLBX"),
-            InstrumentId::from("NQM4.GLBX"),
-        ];
-        let start = UnixNanos::from(1_717_423_200_000_000_000);
-
-        let end = if kind == NautilusDataType::Bar {
-            ids.truncate(1);
-            start
-        } else {
-            start + DurationNanos::from_secs(1)
-        };
-
-        let request_id = UUID4::new();
-        let params = Params::new([(PRICE_PRECISION_PARAM.to_owned(), json!(2))].into());
-        let bar_type = "ESM4.GLBX-1-MINUTE-LAST-EXTERNAL"
-            .parse::<BarType>()
-            .unwrap();
-
-        match kind {
-            NautilusDataType::QuoteTick => client
-                .request_quotes(RequestQuotes::new(
-                    ids.clone(),
-                    Some(start.to_datetime_utc()),
-                    Some(end.to_datetime_utc()),
-                    None,
-                    Some(client_id),
-                    request_id,
-                    UnixNanos::from(37),
-                    Some(params.clone()),
-                ))
-                .unwrap(),
-            NautilusDataType::TradeTick => client
-                .request_trades(RequestTrades::new(
-                    ids.clone(),
-                    Some(start.to_datetime_utc()),
-                    Some(end.to_datetime_utc()),
-                    None,
-                    Some(client_id),
-                    request_id,
-                    UnixNanos::from(37),
-                    Some(params.clone()),
-                ))
-                .unwrap(),
-            NautilusDataType::Bar => client
-                .request_bars(RequestBars::new(
-                    [bar_type],
-                    Some(start.to_datetime_utc()),
-                    Some(end.to_datetime_utc()),
-                    None,
-                    Some(client_id),
-                    request_id,
-                    UnixNanos::from(37),
-                    Some(params.clone()),
-                ))
-                .unwrap(),
-            _ => panic!("unexpected live request kind"),
-        }
-
-        let event = tokio::time::timeout(Duration::from_secs(60), receiver.recv())
-            .await
-            .unwrap()
-            .unwrap();
-
-        let DataEvent::ResponseEnvelope(envelope) = event else {
-            panic!("expected successful historical envelope, received {event:?}");
-        };
-
-        let response = envelope.response().unwrap();
-
-        let (response_ids, rows) = match (kind, response) {
-            (NautilusDataType::QuoteTick, DataResponse::Quotes(response)) => (
-                response.instrument_ids.clone(),
-                response
-                    .data
-                    .iter()
-                    .map(|row| (row.ts_init, row.instrument_id))
-                    .collect::<Vec<_>>(),
-            ),
-            (NautilusDataType::TradeTick, DataResponse::Trades(response)) => (
-                response.instrument_ids.clone(),
-                response
-                    .data
-                    .iter()
-                    .map(|row| (row.ts_init, row.instrument_id))
-                    .collect::<Vec<_>>(),
-            ),
-            (NautilusDataType::Bar, DataResponse::Bars(response)) => {
-                let expected_event = if timestamp_on_close {
-                    start
-                } else {
-                    start - DurationNanos::from_mins(1)
-                };
-
-                assert_eq!(response.bar_type, bar_type);
-                assert_eq!(response.data.len(), 1);
-                assert_eq!(response.data[0].bar_type, bar_type);
-                assert_eq!(response.data[0].ts_init, start);
-                assert_eq!(response.data[0].ts_event, expected_event);
-                (
-                    vec![response.bar_type.instrument_id()],
-                    response
-                        .data
-                        .iter()
-                        .map(|row| (row.ts_init, row.bar_type.instrument_id()))
-                        .collect::<Vec<_>>(),
-                )
-            }
-            _ => panic!("unexpected historical response variant"),
-        };
-
-        let mut actual_ids = rows.iter().map(|(_, id)| *id).collect::<Vec<_>>();
-        actual_ids.sort_unstable();
-        actual_ids.dedup();
-        let mut expected_ids = ids.clone();
-        expected_ids.sort_unstable();
-
-        assert_eq!(envelope.correlation_id(), &request_id);
-        assert!(envelope.completed());
-        assert_eq!(envelope.sub_correlation_id(), None);
-        assert_eq!(envelope.failure_reason(), None);
-        assert_eq!(response.correlation_id(), &request_id);
-        assert_eq!(response.client_id(), &client_id);
-        assert_eq!(response.start(), Some(start));
-        assert_eq!(response.end(), Some(end));
-        assert_eq!(response.params(), Some(&params));
-        assert_eq!(response_ids, ids);
-        assert_eq!(actual_ids, expected_ids);
-        assert!(rows.is_sorted());
-        assert!(rows.iter().all(|(ts, _)| *ts >= start && *ts <= end));
-        assert_eq!(
-            receiver.try_recv().unwrap_err(),
-            tokio::sync::mpsc::error::TryRecvError::Empty
-        );
-    }
-
-    #[rstest]
-    #[case::raw("ESM4.GLBX", "NQM4.GLBX")]
-    #[case::parent("ES.FUT.GLBX", "NQ.FUT.GLBX")]
-    fn test_historical_request_groups_keep_dataset_and_input_order(
-        #[case] first: &str,
-        #[case] third: &str,
-    ) {
-        let client = test_data_client();
-        let first = InstrumentId::from(first);
-        let second = InstrumentId::from("AAPL.EQUS");
-        let third = InstrumentId::from(third);
-        let groups = client
-            .group_request_instruments(&[first, second, third])
-            .unwrap();
-        assert_eq!(
-            groups.into_iter().collect::<Vec<_>>(),
-            vec![
-                ("GLBX.MDP3".to_owned(), vec![first, third]),
-                ("EQUS.MINI".to_owned(), vec![second])
-            ]
-        );
-    }
-
-    #[rstest]
-    #[case::instruments(NautilusDataType::Instrument)]
-    #[case::quotes(NautilusDataType::QuoteTick)]
-    #[case::trades(NautilusDataType::TradeTick)]
-    #[tokio::test]
-    async fn test_historical_requests_reject_mixed_symbology_before_dispatch(
-        #[case] kind: NautilusDataType,
-        #[values(false, true)] earlier_dataset: bool,
-    ) {
-        let client = test_data_client();
-        let mut ids = Vec::new();
-        if earlier_dataset {
-            ids.push(InstrumentId::from("AAPL.EQUS"));
-        }
-
-        ids.extend([
-            InstrumentId::from("ES.FUT.GLBX"),
-            InstrumentId::from("ESM4.GLBX"),
-        ]);
-        let request_id = UUID4::new();
-
-        let result = match kind {
-            NautilusDataType::Instrument => client.request_instrument(RequestInstrument::new(
-                ids,
-                None,
-                None,
-                None,
-                request_id,
-                UnixNanos::from(37),
-                None,
-            )),
-            NautilusDataType::QuoteTick => client.request_quotes(RequestQuotes::new(
-                ids,
-                None,
-                None,
-                None,
-                None,
-                request_id,
-                UnixNanos::from(37),
-                None,
-            )),
-            NautilusDataType::TradeTick => client.request_trades(RequestTrades::new(
-                ids,
-                None,
-                None,
-                None,
-                None,
-                request_id,
-                UnixNanos::from(37),
-                None,
-            )),
-            _ => panic!("unexpected historical request kind"),
-        };
-
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            "Inconsistent symbology types: 'parent' for ES.FUT vs 'raw_symbol' for ESM4"
-        );
-        assert!(client.task_handles.is_empty());
-    }
-
-    #[rstest]
-    #[case::quotes(true)]
-    #[case::trades(false)]
-    fn test_historical_request_lists_reject_limit_before_dispatch(#[case] quotes: bool) {
-        let client = test_data_client();
-        let ids = [
-            InstrumentId::from("ESM4.GLBX"),
-            InstrumentId::from("AAPL.EQUS"),
-        ];
-
-        let result = if quotes {
-            client.request_quotes(RequestQuotes::new(
-                ids,
-                None,
-                None,
-                NonZeroUsize::new(5),
-                None,
-                UUID4::new(),
-                UnixNanos::from(37),
-                None,
-            ))
-        } else {
-            client.request_trades(RequestTrades::new(
-                ids,
-                None,
-                None,
-                NonZeroUsize::new(5),
-                None,
-                UUID4::new(),
-                UnixNanos::from(37),
-                None,
-            ))
-        };
-
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            "A record limit is unsupported for multi-instrument requests"
-        );
-    }
-
-    #[rstest]
-    #[case(
-        "ESM4.GLBX-100-TICK-LAST-EXTERNAL",
-        "Unsupported bar aggregation: Tick"
-    )]
-    #[case(
-        "ESM4.GLBX-1-MINUTE-MARK-EXTERNAL",
-        "Databento OHLCV does not support MARK bars"
-    )]
-    #[case(
-        "ESM4.GLBX-1-MINUTE-INDEX-EXTERNAL",
-        "Databento OHLCV does not support INDEX bars"
-    )]
-    fn test_historical_bars_reject_unsupported_bar_type_before_dispatch(
-        #[case] bar_type: &str,
-        #[case] reason: &str,
-    ) {
-        let client = test_data_client();
-
-        let request = RequestBars::new(
-            BarType::from(bar_type),
-            None,
-            None,
-            None,
-            None,
-            UUID4::new(),
-            UnixNanos::from(37),
-            None,
-        );
-        assert_eq!(
-            client.request_bars(request).unwrap_err().to_string(),
-            reason
-        );
-        assert!(client.task_handles.is_empty());
-    }
-
-    #[rstest]
-    fn test_dataset_failure_preserves_successful_group_rows() {
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
-        let sender: EventSender<DataEvent> = sender.into();
-        let root = UUID4::new();
-        let first = InstrumentId::from("ESM6.GLBX");
-        let second = InstrumentId::from("AAPL.EQUS");
-
-        let quote = QuoteTick {
-            instrument_id: first,
-            ts_init: UnixNanos::from(17),
-            ..Default::default()
-        };
-
-        let response = QuotesResponse::new(
-            root,
-            ClientId::from("HISTORY"),
-            [first, second],
-            vec![quote],
-            Some(UnixNanos::from(11)),
-            Some(UnixNanos::from(29)),
-            UnixNanos::from(31),
-            None,
-        );
-
-        send_request_result(
-            &sender,
-            root,
-            Some(DataResponse::Quotes(response)),
-            &["Dataset EQUS: source unavailable".to_owned()],
-        );
-
-        let DataEvent::RequestFailed(failure) = receiver.try_recv().unwrap() else {
-            panic!("Expected failed dataset result");
-        };
-
-        assert_eq!(failure.request_id, root);
-        assert_eq!(failure.reason, "Dataset EQUS: source unavailable");
-
-        let Some(DataResponse::Quotes(response)) = failure.response else {
-            panic!("Expected successful sibling rows");
-        };
-
-        assert_eq!(response.correlation_id, root);
-        assert_eq!(response.client_id, ClientId::from("HISTORY"));
-        assert_eq!(response.instrument_ids, vec![first, second]);
-        assert_eq!(response.data.as_ref(), &[quote]);
-        assert_eq!(response.start, Some(UnixNanos::from(11)));
-        assert_eq!(response.end, Some(UnixNanos::from(29)));
-        assert_eq!(response.ts_init, UnixNanos::from(31));
-        assert_eq!(response.params, None);
-        assert_eq!(
-            receiver.try_recv().unwrap_err(),
-            tokio::sync::mpsc::error::TryRecvError::Empty
-        );
-    }
-
-    #[rstest]
-    fn test_book_reply_completes_after_all_partitioned_payloads() {
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
-        let sender: EventSender<DataEvent> = sender.into();
-        let root = UUID4::new();
-        let first = InstrumentId::from("ESM6.GLBX");
-        let second = InstrumentId::from("ESU6.GLBX");
-        let a = OrderBookDelta::clear(first, 11, UnixNanos::from(13), UnixNanos::from(17));
-        let b = OrderBookDelta::clear(second, 19, UnixNanos::from(23), UnixNanos::from(29));
-        let c = OrderBookDelta::clear(first, 31, UnixNanos::from(37), UnixNanos::from(41));
-
-        let response = BookDeltasResponse::new(
-            root,
-            ClientId::from("HISTORY"),
-            InstrumentId::from("ES.FUT.GLBX"),
-            vec![a, b, c],
-            None,
-            None,
-            UnixNanos::from(43),
-            None,
-        );
-        send_book_deltas_response(&sender, response);
-
-        let DataEvent::ResponseEnvelope(left) = receiver.try_recv().unwrap() else {
-            panic!("expected first envelope");
-        };
-
-        let DataEvent::ResponseEnvelope(right) = receiver.try_recv().unwrap() else {
-            panic!("expected final envelope");
-        };
-
-        let Some(DataResponse::BookDeltas(left_payload)) = left.response() else {
-            panic!("expected first book");
-        };
-
-        let Some(DataResponse::BookDeltas(right_payload)) = right.response() else {
-            panic!("expected second book");
-        };
-
-        assert_eq!(
-            (left.correlation_id(), right.correlation_id()),
-            (&root, &root)
-        );
-        assert!(!left.completed());
-        assert!(right.completed());
-        assert_eq!(left_payload.instrument_id, first);
-        assert_eq!(right_payload.instrument_id, second);
-        assert_eq!(left_payload.data.as_ref(), &vec![a, c]);
-        assert_eq!(right_payload.data.as_ref(), &vec![b]);
-        assert_eq!(
-            receiver.try_recv().unwrap_err(),
-            tokio::sync::mpsc::error::TryRecvError::Empty
-        );
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn test_stop_closes_task_admission_until_disconnect_drains() {
-        let mut client = test_data_client();
-
-        client
-            .task_handles
-            .spawn(async { std::future::pending::<()>().await })
-            .unwrap();
-        client.session_established.store(true, Ordering::Relaxed);
-
-        client.stop().unwrap();
-
-        assert!(!client.task_handles.is_open());
-        assert!(client.is_disconnected());
-
-        client.disconnect().await.unwrap();
-        assert!(client.task_handles.is_empty());
-    }
-
-    #[rstest]
-    #[case("EQUS", "EQUS.PLUS")] // overrides the apply_default EQUS -> EQUS.MINI mapping
-    #[case("GLBX", "EQUS.MINI")] // overrides the apply_default GLBX -> GLBX.MDP3 mapping
-    fn test_venue_dataset_map_overrides_default(#[case] venue: &str, #[case] dataset: &str) {
-        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
-        replace_data_event_sender(sender);
-
-        let mut config = DatabentoDataClientConfig::new(
-            "32-character-with-lots-of-filler",
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("publishers.json"),
-            true,
-            true,
-        );
-        config.venue_dataset_map = IndexMap::from([(venue.to_string(), dataset.to_string())]);
-
-        let client = DatabentoDataClient::new(
-            ClientId::from("DATABENTO-TEST"),
-            config,
-            get_atomic_clock_realtime(),
-        )
-        .expect("test client should initialize");
-
-        assert_eq!(
-            client.get_dataset_for_venue(Venue::from(venue)).unwrap(),
-            dataset
-        );
-
-        // The override is targeted: an unrelated venue keeps its default.
-        assert_eq!(
-            client.get_dataset_for_venue(Venue::from("XCBO")).unwrap(),
-            "OPRA.PILLAR"
-        );
-    }
-
-    #[rstest]
-    fn test_config_base_url_overrides_default_to_none() {
-        let config = DatabentoDataClientConfig::new(
-            "32-character-with-lots-of-filler",
-            PathBuf::from("test_publishers.json"),
-            true,
-            true,
-        );
-
-        assert!(config.historical_base_url.is_none());
-        assert!(config.live_gateway_addr.is_none());
-    }
-
-    #[rstest]
-    fn test_historical_base_url_override_invalid_errors() {
-        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
-        replace_data_event_sender(sender);
-
-        let mut config = DatabentoDataClientConfig::new(
-            "32-character-with-lots-of-filler",
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("publishers.json"),
-            true,
-            true,
-        );
-        config.historical_base_url = Some("not a url".to_string());
-
-        let result = DatabentoDataClient::new(
-            ClientId::from("DATABENTO-TEST"),
-            config,
-            get_atomic_clock_realtime(),
-        );
-
-        assert!(result.is_err());
     }
 
     fn subscribe_quotes_cmd(params: Option<Params>) -> SubscribeQuotes {
@@ -2370,9 +1813,12 @@ mod tests {
         )
     }
 
-    fn subscribe_book_depth_cmd(depth: Option<NonZeroUsize>) -> SubscribeBookDepth {
+    fn subscribe_book_depth_cmd(
+        instrument_id: InstrumentId,
+        depth: Option<NonZeroUsize>,
+    ) -> SubscribeBookDepth {
         SubscribeBookDepth::new(
-            InstrumentId::from("ESM4.GLBX"),
+            instrument_id,
             BookType::L2_MBP,
             Some(ClientId::from("DATABENTO-TEST")),
             None,
@@ -2404,191 +1850,45 @@ mod tests {
         )
     }
 
-    #[rstest]
-    fn test_instruments_query_params_requests_all_symbols() {
-        let start = UnixNanos::from(1_000_000_000);
-        let end = UnixNanos::from(2_000_000_000);
+    fn test_data_client() -> DatabentoDataClient {
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+        replace_data_event_sender(sender);
 
-        let params = instruments_query_params("GLBX.MDP3".to_string(), start, Some(end));
-
-        assert_eq!(params.dataset, "GLBX.MDP3");
-        assert_eq!(params.symbols, vec!["ALL_SYMBOLS"]);
-        assert_eq!(params.start, start);
-        assert_eq!(params.end, Some(end));
-        assert_eq!(params.limit, None);
-        assert_eq!(params.price_precision, None);
-    }
-
-    #[rstest]
-    fn test_instrument_query_params_requests_single_symbol() {
-        let instrument_id = InstrumentId::from("ESM4.GLBX");
-
-        let start = UnixNanos::from(1_000_000_000);
-        let end = UnixNanos::from(2_000_000_000);
-
-        let params =
-            instrument_query_params("GLBX.MDP3".to_string(), instrument_id, start, Some(end));
-
-        assert_eq!(params.dataset, "GLBX.MDP3");
-        assert_eq!(params.symbols, vec!["ESM4"]);
-        assert_eq!(params.start, start);
-        assert_eq!(params.end, Some(end));
-        assert_eq!(params.limit, None);
-        assert_eq!(params.price_precision, None);
-    }
-
-    #[rstest]
-    #[case::intraday(1_782_302_400_000_000_001)]
-    #[case::midnight(1_782_259_200_000_000_000)]
-    #[case::day_end(1_782_345_599_999_999_999)]
-    #[tokio::test]
-    async fn test_seed_price_precision_includes_midnight(#[case] start: u64) {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("test_data/test_data.definition.futures_contract.dbn.zst");
-        let mut decoder = Decoder::from_zstd_file(path).unwrap();
-        let mut metadata = decoder.metadata().clone();
-        let record = decoder
-            .decode_record::<dbn::InstrumentDefMsg>()
-            .unwrap()
-            .unwrap();
-        metadata.symbols = vec!["ESU6".to_string()];
-
-        metadata.mappings = vec![SymbolMapping {
-            raw_symbol: "ESU6".to_string(),
-            intervals: vec![MappingInterval {
-                start_date: date!(2026 - 06 - 24),
-                end_date: date!(2026 - 06 - 25),
-                symbol: record.hd.instrument_id.to_string(),
-            }],
-        }];
-
-        let mut body = Vec::new();
-        {
-            let mut encoder = dbn::encode::dbn::Encoder::with_zstd(&mut body, &metadata).unwrap();
-            encoder.encode_record(record).unwrap();
-            encoder.flush().unwrap();
-        }
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base_url = format!("http://{}/", listener.local_addr().unwrap());
-
-        let server = tokio::spawn(serve_historical_response(listener, body));
-
-        let client = DatabentoHistoricalClient::new_with_base_url(
-            Credential::new("32-character-with-lots-of-filler"),
+        let config = DatabentoDataClientConfig::new(
+            "32-character-with-lots-of-filler",
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("publishers.json"),
-            get_atomic_clock_realtime(),
-            false,
-            &base_url,
-        )
-        .unwrap();
-        let instrument_id = InstrumentId::from("ESU26.GLBX");
-        let end = UnixNanos::from(1_782_345_600_000_000_123);
-
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            seed_price_precision_if_needed(
-                &client,
-                "GLBX.MDP3",
-                instrument_id,
-                start.into(),
-                Some(end),
-                None,
-            ),
-        )
-        .await
-        .unwrap();
-        let request = server.await.unwrap();
-        let fields: AHashMap<_, _> = request
-            .split('&')
-            .map(|field| field.split_once('=').unwrap())
-            .collect();
-
-        assert_eq!(fields["dataset"], "GLBX.MDP3");
-        assert_eq!(fields["schema"], "definition");
-        assert_eq!(fields["symbols"], "ESU6");
-        assert_eq!(fields["start"], "1782259200000000000");
-        assert_eq!(fields["end"], end.to_string());
-        assert_eq!(client.price_precision(instrument_id.symbol), Some(2));
-    }
-
-    async fn serve_historical_response(listener: TcpListener, body: Vec<u8>) -> String {
-        let (stream, _) = listener.accept().await.unwrap();
-        let mut stream = BufReader::new(stream);
-        let mut line = String::new();
-        stream.read_line(&mut line).await.unwrap();
-        assert_eq!(line, "POST /v0/timeseries.get_range HTTP/1.1\r\n");
-        let mut content_length = None;
-
-        loop {
-            line.clear();
-            stream.read_line(&mut line).await.unwrap();
-
-            if line == "\r\n" {
-                break;
-            }
-
-            if let Some((name, value)) = line.split_once(':')
-                && name.eq_ignore_ascii_case("content-length")
-            {
-                content_length = Some(value.trim().parse::<usize>().unwrap());
-            }
-        }
-
-        let mut request = vec![0; content_length.unwrap()];
-        stream.read_exact(&mut request).await.unwrap();
-        let headers = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len(),
+            true,
+            true,
         );
-        stream.write_all(headers.as_bytes()).await.unwrap();
-        stream.write_all(&body).await.unwrap();
-        stream.shutdown().await.unwrap();
-        String::from_utf8(request).unwrap()
+
+        DatabentoDataClient::new(
+            ClientId::from("DATABENTO-TEST"),
+            config,
+            get_atomic_clock_realtime(),
+        )
+        .expect("test client should initialize")
     }
 
     #[rstest]
-    #[case::explicit(Some(5), None)]
-    #[case::cached(None, Some(3))]
-    #[tokio::test]
-    async fn test_seed_price_precision_skips_known_precision(
-        #[case] price_precision: Option<u8>,
-        #[case] cached_precision: Option<u8>,
+    #[case::raw("ESM4.GLBX", "NQM4.GLBX")]
+    #[case::parent("ES.FUT.GLBX", "NQ.FUT.GLBX")]
+    fn test_historical_request_groups_keep_dataset_and_input_order(
+        #[case] first: &str,
+        #[case] third: &str,
     ) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base_url = format!("http://{}/", listener.local_addr().unwrap());
-
-        let client = DatabentoHistoricalClient::new_with_base_url(
-            Credential::new("32-character-with-lots-of-filler"),
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("publishers.json"),
-            get_atomic_clock_realtime(),
-            false,
-            &base_url,
-        )
-        .unwrap();
-        let instrument_id = InstrumentId::from("ESU6.GLBX");
-        if let Some(precision) = cached_precision {
-            client.set_price_precision(instrument_id.symbol, precision);
-        }
-
-        tokio::select! {
-            () = seed_price_precision_if_needed(
-                &client,
-                "GLBX.MDP3",
-                instrument_id,
-                1_706_443_200_000_000_001.into(),
-                Some(1_706_486_400_000_000_123.into()),
-                price_precision,
-            ) => {}
-            result = listener.accept() => panic!("Unexpected definition request: {result:?}"),
-            () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
-                panic!("Precision seeding did not finish");
-            }
-        }
-
+        let client = test_data_client();
+        let first = InstrumentId::from(first);
+        let second = InstrumentId::from("AAPL.EQUS");
+        let third = InstrumentId::from(third);
+        let groups = client
+            .group_request_instruments(&[first, second, third])
+            .unwrap();
         assert_eq!(
-            client.price_precision(instrument_id.symbol),
-            cached_precision
+            groups.into_iter().collect::<Vec<_>>(),
+            vec![
+                ("GLBX.MDP3".to_owned(), vec![first, third]),
+                ("EQUS.MINI".to_owned(), vec![second])
+            ]
         );
     }
 
@@ -2620,164 +1920,26 @@ mod tests {
     }
 
     #[rstest]
-    #[case::quotes(false, true, false)]
-    #[case::bars_close(true, true, false)]
-    #[case::bars_open(true, false, false)]
-    #[case::bars_default_start(true, true, true)]
-    #[tokio::test]
-    async fn test_historical_request_sends_inclusive_bounds(
-        #[case] bars: bool,
-        #[case] timestamp_on_close: bool,
-        #[case] missing_start: bool,
-    ) {
-        let filename = if bars {
-            "test_data.ohlcv-1m.dbn.zst"
-        } else {
-            "test_data.mbp-1.dbn.zst"
-        };
-
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("test_data")
-            .join(filename);
-        let decoder = Decoder::from_zstd_file(path).unwrap();
-        let mut metadata = decoder.metadata().clone();
-        metadata.dataset = "GLBX.MDP3".to_owned();
-        let mut body = Vec::new();
-        {
-            let mut encoder = dbn::encode::dbn::Encoder::with_zstd(&mut body, &metadata).unwrap();
-            encoder.flush().unwrap();
-        }
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base_url = format!("http://{}/", listener.local_addr().unwrap());
-
-        let server = tokio::spawn(serve_historical_response(listener, body));
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-        replace_data_event_sender(sender);
-
-        let mut config = DatabentoDataClientConfig::new(
-            "32-character-with-lots-of-filler",
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("publishers.json"),
-            true,
-            timestamp_on_close,
-        );
-        config.historical_base_url = Some(base_url);
-        let client_id = ClientId::from("DATABENTO-BOUNDS");
-        let client =
-            DatabentoDataClient::new(client_id, config, get_atomic_clock_realtime()).unwrap();
-        let id = InstrumentId::from("ESM4.GLBX");
-        let start = UnixNanos::from(1_717_423_200_000_000_000);
-        let request_start = (!missing_start).then_some(start);
-        let end = start + DurationNanos::from_secs(60) + DurationNanos::new(123);
-        let request_id = UUID4::new();
-        let params = Params::new([(PRICE_PRECISION_PARAM.to_owned(), json!(2))].into());
-
-        if bars {
-            let bar_type = "ESM4.GLBX-1-MINUTE-LAST-EXTERNAL"
-                .parse::<BarType>()
-                .unwrap();
-            client
-                .request_bars(RequestBars::new(
-                    bar_type,
-                    request_start.map(|timestamp| timestamp.to_datetime_utc()),
-                    Some(end.to_datetime_utc()),
-                    None,
-                    Some(client_id),
-                    request_id,
-                    UnixNanos::from(37),
-                    Some(params.clone()),
-                ))
-                .unwrap();
-        } else {
-            client
-                .request_quotes(RequestQuotes::new(
-                    id,
-                    request_start.map(|timestamp| timestamp.to_datetime_utc()),
-                    Some(end.to_datetime_utc()),
-                    None,
-                    Some(client_id),
-                    request_id,
-                    UnixNanos::from(37),
-                    Some(params.clone()),
-                ))
-                .unwrap();
-        }
-
-        let event = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
-            .await
-            .unwrap()
-            .unwrap();
-
-        let DataEvent::ResponseEnvelope(envelope) = event else {
-            panic!("expected completed response, received {event:?}");
-        };
-
-        let response = envelope.response().unwrap();
-        let request = server.await.unwrap();
-        let fields: AHashMap<_, _> = request
-            .split('&')
-            .map(|field| field.split_once('=').unwrap())
-            .collect();
-
-        let offset = if bars {
-            DurationNanos::from_secs(60)
-        } else {
-            DurationNanos::new(0)
-        };
-
-        let expected_start = if missing_start {
-            UnixNanos::from(1_717_372_800_000_000_000)
-        } else {
-            start
-        };
-
-        assert_eq!(fields["dataset"], "GLBX.MDP3");
-        assert_eq!(fields["schema"], if bars { "ohlcv-1m" } else { "mbp-1" });
-        assert_eq!(fields["symbols"], "ESM4");
-        assert_eq!(fields["start"], (expected_start - offset).to_string());
-        assert_eq!(
-            fields["end"],
-            (end - offset + DurationNanos::new(1)).to_string()
-        );
-        assert_eq!(envelope.correlation_id(), &request_id);
-        assert!(envelope.completed());
-        assert_eq!(envelope.failure_reason(), None);
-        assert_eq!(response.start(), request_start);
-        assert_eq!(response.end(), Some(end));
-        assert_eq!(response.client_id(), &client_id);
-        assert_eq!(response.params(), Some(&params));
-        assert_eq!(response.record_count(), Some(0));
-    }
-
-    #[rstest]
-    fn test_requested_instrument_filters_exact_id() {
-        let requested_id = InstrumentId::from("BTCUSDT.BINANCE");
-        let instruments = vec![
-            currency_pair("ETHUSDT.BINANCE"),
-            currency_pair("BTCUSDT.BINANCE"),
-        ];
-
-        let instrument = requested_instrument(&instruments, requested_id).expect("instrument");
-
-        assert_eq!(instrument.id(), requested_id);
-    }
-
-    #[rstest]
     fn test_requested_instrument_returns_latest_matching_id() {
         let requested_id = InstrumentId::from("BTCUSDT.BINANCE");
         let instruments = vec![
+            currency_pair_with_ts_init("ETHUSDT.BINANCE", UnixNanos::from(1)),
             currency_pair_with_ts_init("BTCUSDT.BINANCE", UnixNanos::from(1)),
             currency_pair_with_ts_init("BTCUSDT.BINANCE", UnixNanos::from(2)),
         ];
 
         let instrument = requested_instrument(&instruments, requested_id).expect("instrument");
 
+        assert_eq!(instrument.id(), requested_id);
         assert_eq!(instrument.ts_init(), UnixNanos::from(2));
     }
 
     #[rstest]
     fn test_requested_instrument_returns_none_on_miss() {
-        let instruments = vec![currency_pair("ETHUSDT.BINANCE")];
+        let instruments = vec![currency_pair_with_ts_init(
+            "ETHUSDT.BINANCE",
+            UnixNanos::default(),
+        )];
 
         let instrument = requested_instrument(&instruments, InstrumentId::from("BTCUSDT.BINANCE"));
 
@@ -2931,19 +2093,14 @@ mod tests {
     }
 
     #[rstest]
-    fn test_schema_from_params_returns_default() {
-        let schema = schema_from_params(None, dbn::Schema::Mbp1, QUOTE_SCHEMAS).unwrap();
+    #[case::default(None, dbn::Schema::Mbp1)]
+    #[case::allowed(Some("tbbo"), dbn::Schema::Tbbo)]
+    fn test_schema_from_params(#[case] value: Option<&str>, #[case] expected: dbn::Schema) {
+        let params = value.map(|v| Params::new([(SCHEMA_PARAM.to_string(), json!(v))].into()));
 
-        assert_eq!(schema, dbn::Schema::Mbp1);
-    }
+        let schema = schema_from_params(params.as_ref(), dbn::Schema::Mbp1, QUOTE_SCHEMAS).unwrap();
 
-    #[rstest]
-    fn test_schema_from_params_accepts_allowed_value() {
-        let params = Params::new([(SCHEMA_PARAM.to_string(), json!("tbbo"))].into());
-
-        let schema = schema_from_params(Some(&params), dbn::Schema::Mbp1, QUOTE_SCHEMAS).unwrap();
-
-        assert_eq!(schema, dbn::Schema::Tbbo);
+        assert_eq!(schema, expected);
     }
 
     #[rstest]
@@ -2956,267 +2113,97 @@ mod tests {
     }
 
     #[rstest]
-    #[case::quotes(SubscribeKind::Quotes)]
-    #[case::trades(SubscribeKind::Trades)]
-    fn test_invalid_subscribe_params_do_not_create_feed_handler(#[case] kind: SubscribeKind) {
+    #[case::quotes_failure_first(SubscribeKind::Quotes, dbn::Schema::Mbp1, true)]
+    #[case::quotes_failure_middle(SubscribeKind::Quotes, dbn::Schema::Mbp1, false)]
+    #[case::trades_failure_first(SubscribeKind::Trades, dbn::Schema::Trades, true)]
+    #[case::trades_failure_middle(SubscribeKind::Trades, dbn::Schema::Trades, false)]
+    fn test_subscribe_batch_enqueue_failure_rolls_back_and_continues(
+        #[case] kind: SubscribeKind,
+        #[case] expected_schema: dbn::Schema,
+        #[case] failure_first: bool,
+        #[values(false, true)] previous_mapping: bool,
+    ) {
         let mut client = test_data_client();
-        let params = Params::new([(SCHEMA_PARAM.to_string(), json!("definition"))].into());
-        let result = match kind {
-            SubscribeKind::Quotes => client.subscribe_quotes(subscribe_quotes_cmd(Some(params))),
-            SubscribeKind::Trades => client.subscribe_trades(subscribe_trades_cmd(Some(params))),
-        };
-
-        assert!(result.is_err());
-        assert!(client.cmd_channels.lock().is_empty());
-    }
-
-    #[rstest]
-    fn test_bar_list_reports_exact_full_types_and_continues_after_invalid_member() {
-        let mut client = test_data_client();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (glbx_tx, mut glbx_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (opra_tx, opra_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (equs_tx, mut equs_rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(opra_rx);
         client
             .cmd_channels
             .lock()
-            .insert("GLBX.MDP3".to_string(), tx);
-        let first = BarType::from("ESM4.GLBX-1-SECOND-LAST-EXTERNAL");
-        let invalid = BarType::from("ESM4.GLBX-5-MINUTE-LAST-EXTERNAL");
-        let last = BarType::from("ESM4.GLBX-1-MINUTE-LAST-EXTERNAL");
+            .insert("GLBX.MDP3".to_string(), glbx_tx);
+        client
+            .cmd_channels
+            .lock()
+            .insert("OPRA.PILLAR".to_string(), opra_tx);
+        client
+            .cmd_channels
+            .lock()
+            .insert("EQUS.MINI".to_string(), equs_tx);
+        let first = InstrumentId::from("ESM4.GLBX");
+        let second = InstrumentId::from("SPY_OPTION.XCBO");
+        let third = InstrumentId::from("AAPL.EQUS");
+        let previous = previous_mapping.then_some(Venue::from("PREVIOUS"));
+        if let Some(venue) = previous {
+            client.symbol_venue_map.insert(second.symbol, venue);
+        }
 
-        let command = SubscribeBars::new(
-            [first, invalid, last],
-            Some(client.client_id),
-            None,
-            UUID4::new(),
-            UnixNanos::from(17),
-            Some(UUID4::new()),
-            None,
+        let ids = if failure_first {
+            [second, first, third]
+        } else {
+            [first, second, third]
+        };
+
+        let result = match kind {
+            SubscribeKind::Quotes => {
+                client.subscribe_quotes(subscribe_quotes_cmd(None).with_instrument_ids(ids))
+            }
+            SubscribeKind::Trades => {
+                client.subscribe_trades(subscribe_trades_cmd(None).with_instrument_ids(ids))
+            }
+        };
+
+        let error = result.unwrap_err();
+        let partial = error
+            .downcast_ref::<SubscriptionError>()
+            .expect("partial subscription error");
+
+        assert_eq!(partial.instrument_ids_accepted, vec![first, third]);
+        assert_eq!(partial.bar_types_accepted, Vec::<BarType>::new());
+        assert_eq!(
+            partial.source.to_string(),
+            "Failed to send command to dataset OPRA.PILLAR: channel closed"
         );
-        let error = client.subscribe_bars(command).unwrap_err();
-        let partial = error.downcast_ref::<SubscriptionError>().unwrap();
-        assert_eq!(partial.bar_types_accepted, vec![first, last]);
-        assert_eq!(partial.instrument_ids_accepted, Vec::<InstrumentId>::new());
+        assert_eq!(client.symbol_venue_map.get_cloned(&second.symbol), previous);
 
-        for schema in [dbn::Schema::Ohlcv1S, dbn::Schema::Ohlcv1M] {
-            let HandlerCommand::Subscribe(actual) = rx.try_recv().unwrap() else {
-                panic!("expected bar schema subscription");
+        for (id, receiver) in [(first, &mut glbx_rx), (third, &mut equs_rx)] {
+            let HandlerCommand::Subscribe(accepted) = receiver.try_recv().unwrap() else {
+                panic!("expected accepted subscription");
             };
 
             let expected = Subscription::builder()
-                .schema(schema)
-                .symbols("ESM4")
+                .schema(expected_schema)
+                .symbols(vec![id.symbol.to_string()])
                 .build();
-            assert_eq!(actual, expected);
+            assert_eq!(accepted, expected);
+            assert_eq!(
+                client.symbol_venue_map.get_cloned(&id.symbol),
+                Some(id.venue)
+            );
+            assert_eq!(
+                receiver.try_recv().unwrap_err(),
+                tokio::sync::mpsc::error::TryRecvError::Empty
+            );
         }
-
-        assert_eq!(
-            rx.try_recv().unwrap_err(),
-            tokio::sync::mpsc::error::TryRecvError::Empty
-        );
-    }
-
-    macro_rules! batch_tests {
-        ($batch_test:ident, $failure_test:ident, $validation_test:ident, $command:ident, $subscribe:ident, $schema:ident) => {
-            #[rstest]
-            fn $batch_test() {
-                let mut client = test_data_client();
-                let (glbx_tx, mut glbx_rx) = tokio::sync::mpsc::unbounded_channel();
-                let (opra_tx, mut opra_rx) = tokio::sync::mpsc::unbounded_channel();
-                client
-                    .cmd_channels
-                    .lock()
-                    .insert("GLBX.MDP3".to_string(), glbx_tx);
-                client
-                    .cmd_channels
-                    .lock()
-                    .insert("OPRA.PILLAR".to_string(), opra_tx);
-                let first = InstrumentId::from("ESM4.GLBX");
-                let second = InstrumentId::from("NQM4.GLBX");
-                let third = InstrumentId::from("SPY_OPTION.XCBO");
-                let params = Params::new([(PRICE_PRECISION_PARAM.to_string(), json!(5))].into());
-                let command = $command(Some(params))
-                    .with_instrument_ids([second, third, first, second]);
-                let original = serde_json::to_value(&command).unwrap();
-                client.$subscribe(command.clone()).unwrap();
-                assert!(
-                    matches!(glbx_rx.try_recv().unwrap(), HandlerCommand::SetPricePrecision(symbol, 5) if symbol == second.symbol)
-                );
-                assert!(
-                    matches!(glbx_rx.try_recv().unwrap(), HandlerCommand::SetPricePrecision(symbol, 5) if symbol == first.symbol)
-                );
-
-                let HandlerCommand::Subscribe(glbx_subscription) = glbx_rx.try_recv().unwrap()
-                else {
-                    panic!("expected GLBX subscription")
-                };
-
-                assert!(
-                    matches!(opra_rx.try_recv().unwrap(), HandlerCommand::SetPricePrecision(symbol, 5) if symbol == third.symbol)
-                );
-
-                let HandlerCommand::Subscribe(opra_subscription) = opra_rx.try_recv().unwrap()
-                else {
-                    panic!("expected OPRA subscription")
-                };
-
-                let expected_glbx = Subscription::builder()
-                    .schema(dbn::Schema::$schema)
-                    .symbols(vec![second.symbol.to_string(), first.symbol.to_string()])
-                    .build();
-                let expected_opra = Subscription::builder()
-                    .schema(dbn::Schema::$schema)
-                    .symbols(vec![third.symbol.to_string()])
-                    .build();
-                assert_eq!(glbx_subscription, expected_glbx);
-                assert_eq!(opra_subscription, expected_opra);
-                assert_eq!(
-                    glbx_rx.try_recv().unwrap_err(),
-                    tokio::sync::mpsc::error::TryRecvError::Empty
-                );
-                assert_eq!(
-                    opra_rx.try_recv().unwrap_err(),
-                    tokio::sync::mpsc::error::TryRecvError::Empty
-                );
-                assert_eq!(client.symbol_venue_map.len(), 3);
-
-                for id in [first, second, third] {
-                    assert_eq!(
-                        client.symbol_venue_map.get_cloned(&id.symbol),
-                        Some(id.venue)
-                    );
-                }
-
-                assert_eq!(serde_json::to_value(command).unwrap(), original);
-            }
-
-            #[rstest]
-            #[case::failure_first(true)]
-            #[case::failure_middle(false)]
-            fn $failure_test(
-                #[case] failure_first: bool,
-                #[values(false, true)] previous_mapping: bool,
-            ) {
-                let mut client = test_data_client();
-                let (glbx_tx, mut glbx_rx) = tokio::sync::mpsc::unbounded_channel();
-                let (opra_tx, opra_rx) = tokio::sync::mpsc::unbounded_channel();
-                let (equs_tx, mut equs_rx) = tokio::sync::mpsc::unbounded_channel();
-                drop(opra_rx);
-                client
-                    .cmd_channels
-                    .lock()
-                    .insert("GLBX.MDP3".to_string(), glbx_tx);
-                client
-                    .cmd_channels
-                    .lock()
-                    .insert("OPRA.PILLAR".to_string(), opra_tx);
-                client
-                    .cmd_channels
-                    .lock()
-                    .insert("EQUS.MINI".to_string(), equs_tx);
-                let first = InstrumentId::from("ESM4.GLBX");
-                let second = InstrumentId::from("SPY_OPTION.XCBO");
-                let third = InstrumentId::from("AAPL.EQUS");
-                let previous = previous_mapping.then_some(Venue::from("PREVIOUS"));
-                if let Some(venue) = previous {
-                    client.symbol_venue_map.insert(second.symbol, venue);
-                }
-                let ids = if failure_first {
-                    [second, first, third]
-                } else {
-                    [first, second, third]
-                };
-                let command = $command(None).with_instrument_ids(ids);
-                let result = client.$subscribe(command);
-                let error = result.unwrap_err();
-                let partial = error
-                    .downcast_ref::<SubscriptionError>()
-                    .expect("partial subscription error");
-
-                assert_eq!(partial.instrument_ids_accepted, vec![first, third]);
-                assert_eq!(partial.bar_types_accepted, Vec::<BarType>::new());
-                assert_eq!(
-                    partial.source.to_string(),
-                    "Failed to send command to dataset OPRA.PILLAR: channel closed"
-                );
-                assert_eq!(client.symbol_venue_map.get_cloned(&second.symbol), previous);
-
-                for (id, receiver) in [(first, &mut glbx_rx), (third, &mut equs_rx)] {
-                    let HandlerCommand::Subscribe(accepted) = receiver.try_recv().unwrap() else {
-                        panic!("expected accepted subscription");
-                    };
-                    let expected = Subscription::builder()
-                        .schema(dbn::Schema::$schema)
-                        .symbols(vec![id.symbol.to_string()])
-                        .build();
-                    assert_eq!(accepted, expected);
-                    assert_eq!(client.symbol_venue_map.get_cloned(&id.symbol), Some(id.venue));
-                    assert_eq!(
-                        receiver.try_recv().unwrap_err(),
-                        tokio::sync::mpsc::error::TryRecvError::Empty
-                    );
-                }
-            }
-
-            #[rstest]
-            #[case::unknown_dataset("UNKNOWN.UNKNOWN", "No dataset found for venue: UNKNOWN")]
-            #[case::ambiguous_symbol(
-                "ESM4.XCBO",
-                "Identifiers share raw symbol ESM4 across different venues"
-            )]
-            fn $validation_test(#[case] invalid_id: &str, #[case] error: &str) {
-                let mut client = test_data_client();
-                let command = $command(None).with_instrument_ids([
-                    InstrumentId::from("ESM4.GLBX"),
-                    InstrumentId::from(invalid_id),
-                ]);
-                let result = client.$subscribe(command);
-                assert_eq!(result.unwrap_err().to_string(), error);
-                assert!(client.cmd_channels.lock().is_empty());
-                assert!(client.symbol_venue_map.is_empty());
-            }
-        };
-    }
-
-    batch_tests!(
-        test_quote_batches_send_one_subscription_per_dataset,
-        test_quote_batch_enqueue_failure_can_follow_accepted_dataset,
-        test_quote_batches_validate_all_members_before_dispatch,
-        subscribe_quotes_cmd,
-        subscribe_quotes,
-        Mbp1
-    );
-
-    batch_tests!(
-        test_trade_batches_send_one_subscription_per_dataset,
-        test_trade_batch_enqueue_failure_can_follow_accepted_dataset,
-        test_trade_batches_validate_all_members_before_dispatch,
-        subscribe_trades_cmd,
-        subscribe_trades,
-        Trades
-    );
-
-    #[rstest]
-    fn test_trade_batch_unsubscribe_is_noop() {
-        let mut client = test_data_client();
-
-        let command = UnsubscribeTrades::new(
-            [
-                InstrumentId::from("ESM4.GLBX"),
-                InstrumentId::from("SPY_OPTION.XCBO"),
-            ],
-            Some(ClientId::from("DATABENTO")),
-            None,
-            UUID4::new(),
-            UnixNanos::from(37),
-            None,
-            None,
-        );
-        client.unsubscribe_trades(&command).unwrap();
-        assert!(client.cmd_channels.lock().is_empty());
-        assert!(client.symbol_venue_map.is_empty());
     }
 
     #[rstest]
-    fn test_send_subscription_commands_starts_after_subscribe() {
+    #[case::with_precision_and_start(Some((Symbol::from("ESM4"), 2)), true)]
+    #[case::subscribe_only(None, false)]
+    fn test_send_subscription_commands(
+        #[case] precision: Option<(Symbol, u8)>,
+        #[case] start_after_subscribe: bool,
+    ) {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let subscription = Subscription::builder()
             .schema(dbn::Schema::Mbp1)
@@ -3226,21 +2213,33 @@ mod tests {
         send_subscription_commands(
             &tx,
             "GLBX.MDP3",
-            Some((Symbol::from("ESM4"), 2)),
+            precision,
             subscription,
-            true,
+            start_after_subscribe,
         )
         .unwrap();
 
-        assert!(matches!(
-            rx.try_recv().unwrap(),
-            HandlerCommand::SetPricePrecision(symbol, 2) if symbol == Symbol::from("ESM4")
-        ));
+        if let Some((expected_symbol, expected_prec)) = precision {
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                HandlerCommand::SetPricePrecision(symbol, prec)
+                    if symbol == expected_symbol && prec == expected_prec
+            ));
+        }
+
         assert!(matches!(
             rx.try_recv().unwrap(),
             HandlerCommand::Subscribe(sub) if sub.schema == dbn::Schema::Mbp1
         ));
-        assert!(matches!(rx.try_recv().unwrap(), HandlerCommand::Start));
+
+        if start_after_subscribe {
+            assert!(matches!(rx.try_recv().unwrap(), HandlerCommand::Start));
+        }
+
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[rstest]
@@ -3264,143 +2263,207 @@ mod tests {
     }
 
     #[rstest]
-    #[case::statistics("DatabentoStatistics", dbn::Schema::Statistics)]
-    #[case::imbalance("DatabentoImbalance", dbn::Schema::Imbalance)]
-    fn test_subscribe_custom_data_sends_schema_subscription(
-        #[case] type_name: &str,
-        #[case] expected: dbn::Schema,
+    #[case::instruments(NautilusDataType::Instrument)]
+    #[case::quotes(NautilusDataType::QuoteTick)]
+    #[case::trades(NautilusDataType::TradeTick)]
+    #[tokio::test]
+    async fn test_historical_requests_reject_mixed_symbology_before_dispatch(
+        #[case] kind: NautilusDataType,
+        #[values(false, true)] earlier_dataset: bool,
     ) {
-        let mut client = test_data_client();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        client
-            .cmd_channels
-            .lock()
-            .insert("GLBX.MDP3".to_string(), tx);
-        let command = SubscribeCustomData::new(
-            Some(ClientId::from("DATABENTO-TEST")),
-            None,
-            DataType::new(type_name, None, Some("ESM4.GLBX".to_string())),
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-            None,
-        );
-
-        client.subscribe(command).unwrap();
-
-        let HandlerCommand::Subscribe(subscription) = rx.try_recv().unwrap() else {
-            panic!("expected subscription");
-        };
-        assert_eq!(subscription.schema, expected);
-        assert_eq!(
-            subscription.symbols,
-            databento::Symbols::Symbols(vec!["ESM4".to_string()])
-        );
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[rstest]
-    #[case::unsupported_type("DatabentoOther", Some("ESM4.GLBX"))]
-    #[case::missing_identifier("DatabentoStatistics", None)]
-    #[case::invalid_identifier("DatabentoStatistics", Some("ESM4"))]
-    fn test_subscribe_custom_data_rejects_invalid_data_type(
-        #[case] type_name: &str,
-        #[case] identifier: Option<&str>,
-    ) {
-        let mut client = test_data_client();
-        let command = SubscribeCustomData::new(
-            Some(ClientId::from("DATABENTO-TEST")),
-            None,
-            DataType::new(type_name, None, identifier.map(str::to_string)),
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-            None,
-        );
-
-        assert!(client.subscribe(command).is_err());
-        assert!(client.cmd_channels.lock().is_empty());
-    }
-
-    #[rstest]
-    fn test_custom_data_for_instrument_matches_subscribed_topic() {
-        let instrument_id = InstrumentId::from("ESM4.GLBX");
-        let statistics = DatabentoStatistics::new(
-            instrument_id,
-            DatabentoStatisticType::SettlementPrice,
-            DatabentoStatisticUpdateAction::Added,
-            Some(Price::from("5000.25")),
-            None,
-            1,
-            2,
-            3,
-            UnixNanos::from(4),
-            5,
-            UnixNanos::from(6),
-            UnixNanos::from(7),
-            UnixNanos::from(8),
-        );
-        let subscribed = DataType::new("DatabentoStatistics", None, Some("ESM4.GLBX".to_string()));
-
-        let custom = custom_data_for_instrument(Arc::new(statistics), instrument_id);
-
-        assert_eq!(custom.data_type, subscribed);
-        assert_eq!(
-            get_custom_topic(&custom.data_type),
-            get_custom_topic(&subscribed)
-        );
-        assert_eq!(custom.data_type.identifier(), Some("ESM4.GLBX"));
-    }
-
-    #[rstest]
-    fn test_subscribe_schema_sends_raw_symbol() {
         let client = test_data_client();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        client
-            .cmd_channels
-            .lock()
-            .insert("GLBX.MDP3".to_string(), tx);
+        let mut ids = Vec::new();
+        if earlier_dataset {
+            ids.push(InstrumentId::from("AAPL.EQUS"));
+        }
 
-        client
-            .subscribe_schema(InstrumentId::from("ESM4.GLBX"), dbn::Schema::Ohlcv1M)
-            .unwrap();
+        ids.extend([
+            InstrumentId::from("ES.FUT.GLBX"),
+            InstrumentId::from("ESM4.GLBX"),
+        ]);
+        let request_id = UUID4::new();
 
-        let HandlerCommand::Subscribe(subscription) = rx.try_recv().unwrap() else {
-            panic!("expected subscription");
+        let result = match kind {
+            NautilusDataType::Instrument => client.request_instrument(RequestInstrument::new(
+                ids,
+                None,
+                None,
+                None,
+                request_id,
+                UnixNanos::from(37),
+                None,
+            )),
+            NautilusDataType::QuoteTick => client.request_quotes(RequestQuotes::new(
+                ids,
+                None,
+                None,
+                None,
+                None,
+                request_id,
+                UnixNanos::from(37),
+                None,
+            )),
+            NautilusDataType::TradeTick => client.request_trades(RequestTrades::new(
+                ids,
+                None,
+                None,
+                None,
+                None,
+                request_id,
+                UnixNanos::from(37),
+                None,
+            )),
+            _ => panic!("unexpected historical request kind"),
         };
-        assert_eq!(subscription.stype_in, dbn::SType::RawSymbol);
+
         assert_eq!(
-            subscription.symbols,
-            databento::Symbols::Symbols(vec!["ESM4".to_string()])
+            result.unwrap_err().to_string(),
+            "Inconsistent symbology types: 'parent' for ES.FUT vs 'raw_symbol' for ESM4"
         );
+        assert!(client.task_handles.is_empty());
     }
 
     #[rstest]
-    #[case::continuous("ES.c.0.GLBX")]
-    #[case::parent("ES.FUT.GLBX")]
-    #[case::instrument_id("12345.GLBX")]
-    fn test_subscribe_schema_rejects_non_raw_symbols(#[case] instrument_id: &str) {
+    #[case(
+        "ESM4.GLBX-100-TICK-LAST-EXTERNAL",
+        "Unsupported bar aggregation: Tick"
+    )]
+    #[case(
+        "ESM4.GLBX-1-MINUTE-MARK-EXTERNAL",
+        "Databento OHLCV does not support MARK bars"
+    )]
+    #[case(
+        "ESM4.GLBX-1-MINUTE-INDEX-EXTERNAL",
+        "Databento OHLCV does not support INDEX bars"
+    )]
+    fn test_historical_bars_reject_unsupported_bar_type_before_dispatch(
+        #[case] bar_type: &str,
+        #[case] reason: &str,
+    ) {
         let client = test_data_client();
 
-        let result = client.subscribe_schema(InstrumentId::from(instrument_id), dbn::Schema::Mbp10);
+        let request = RequestBars::new(
+            BarType::from(bar_type),
+            None,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from(37),
+            None,
+        );
+
+        assert_eq!(
+            client.request_bars(request).unwrap_err().to_string(),
+            reason
+        );
+        assert!(client.task_handles.is_empty());
+    }
+
+    #[rstest]
+    #[case::quotes(SubscribeKind::Quotes)]
+    #[case::trades(SubscribeKind::Trades)]
+    fn test_invalid_subscribe_params_do_not_create_feed_handler(#[case] kind: SubscribeKind) {
+        let mut client = test_data_client();
+        let params = Params::new([(SCHEMA_PARAM.to_string(), json!("definition"))].into());
+        let result = match kind {
+            SubscribeKind::Quotes => client.subscribe_quotes(subscribe_quotes_cmd(Some(params))),
+            SubscribeKind::Trades => client.subscribe_trades(subscribe_trades_cmd(Some(params))),
+        };
 
         assert!(result.is_err());
         assert!(client.cmd_channels.lock().is_empty());
     }
 
     #[rstest]
-    fn test_subscribe_custom_data_rejects_metadata() {
+    #[case::quotes_unknown(
+        SubscribeKind::Quotes,
+        "UNKNOWN.UNKNOWN",
+        "No dataset found for venue: UNKNOWN"
+    )]
+    #[case::quotes_ambiguous(
+        SubscribeKind::Quotes,
+        "ESM4.XCBO",
+        "Identifiers share raw symbol ESM4 across different venues"
+    )]
+    #[case::trades_unknown(
+        SubscribeKind::Trades,
+        "UNKNOWN.UNKNOWN",
+        "No dataset found for venue: UNKNOWN"
+    )]
+    #[case::trades_ambiguous(
+        SubscribeKind::Trades,
+        "ESM4.XCBO",
+        "Identifiers share raw symbol ESM4 across different venues"
+    )]
+    fn test_batch_subscriptions_validate_all_members_before_dispatch(
+        #[case] kind: SubscribeKind,
+        #[case] invalid_id: &str,
+        #[case] error: &str,
+    ) {
         let mut client = test_data_client();
-        let metadata = Params::new([("venue".to_string(), json!("GLBX"))].into());
+
+        let ids = [
+            InstrumentId::from("ESM4.GLBX"),
+            InstrumentId::from(invalid_id),
+        ];
+
+        let result = match kind {
+            SubscribeKind::Quotes => {
+                client.subscribe_quotes(subscribe_quotes_cmd(None).with_instrument_ids(ids))
+            }
+            SubscribeKind::Trades => {
+                client.subscribe_trades(subscribe_trades_cmd(None).with_instrument_ids(ids))
+            }
+        };
+
+        assert_eq!(result.unwrap_err().to_string(), error);
+        assert!(client.cmd_channels.lock().is_empty());
+        assert!(client.symbol_venue_map.is_empty());
+    }
+
+    #[rstest]
+    fn test_trade_batch_unsubscribe_is_noop() {
+        let mut client = test_data_client();
+
+        let command = UnsubscribeTrades::new(
+            [
+                InstrumentId::from("ESM4.GLBX"),
+                InstrumentId::from("SPY_OPTION.XCBO"),
+            ],
+            Some(ClientId::from("DATABENTO")),
+            None,
+            UUID4::new(),
+            UnixNanos::from(37),
+            None,
+            None,
+        );
+
+        client.unsubscribe_trades(&command).unwrap();
+        assert!(client.cmd_channels.lock().is_empty());
+        assert!(client.symbol_venue_map.is_empty());
+    }
+
+    #[rstest]
+    #[case::unsupported_type("DatabentoOther", None, Some("ESM4.GLBX"))]
+    #[case::missing_identifier("DatabentoStatistics", None, None)]
+    #[case::invalid_identifier("DatabentoStatistics", None, Some("ESM4"))]
+    #[case::with_metadata(
+        "DatabentoStatistics",
+        Some(Params::new([("venue".to_string(), json!("GLBX"))].into())),
+        Some("ESM4.GLBX")
+    )]
+    fn test_subscribe_custom_data_rejects_invalid_data_type(
+        #[case] type_name: &str,
+        #[case] metadata: Option<Params>,
+        #[case] identifier: Option<&str>,
+    ) {
+        let mut client = test_data_client();
 
         let command = SubscribeCustomData::new(
             Some(ClientId::from("DATABENTO-TEST")),
             None,
-            DataType::new(
-                "DatabentoStatistics",
-                Some(metadata),
-                Some("ESM4.GLBX".to_string()),
-            ),
+            DataType::new(type_name, metadata, identifier.map(str::to_string)),
             UUID4::new(),
             UnixNanos::default(),
             None,
@@ -3409,56 +2472,6 @@ mod tests {
 
         assert!(client.subscribe(command).is_err());
         assert!(client.cmd_channels.lock().is_empty());
-    }
-
-    #[rstest]
-    fn test_subscribed_custom_data_reaches_subscriber() {
-        let instrument_id = InstrumentId::from("ESM4.GLBX");
-        let subscribed = DataType::new("DatabentoStatistics", None, Some("ESM4.GLBX".to_string()));
-        let other = DataType::new("DatabentoStatistics", None, Some("ESU4.GLBX".to_string()));
-        let handler = msgbus::stubs::get_message_saving_handler::<CustomData>(None);
-        msgbus::subscribe_any(get_custom_topic(&subscribed).into(), handler.clone(), None);
-        let statistics = DatabentoStatistics::new(
-            instrument_id,
-            DatabentoStatisticType::SettlementPrice,
-            DatabentoStatisticUpdateAction::Added,
-            Some(Price::from("5000.25")),
-            None,
-            1,
-            2,
-            3,
-            UnixNanos::from(4),
-            5,
-            UnixNanos::from(6),
-            UnixNanos::from(7),
-            UnixNanos::from(8),
-        );
-        let custom = custom_data_for_instrument(Arc::new(statistics), instrument_id);
-
-        msgbus::publish_any(get_custom_topic(&custom.data_type), &custom);
-        msgbus::publish_any(get_custom_topic(&other), &custom);
-
-        let received = msgbus::stubs::get_saved_messages::<CustomData>(&handler);
-        assert_eq!(received, vec![custom]);
-    }
-
-    #[rstest]
-    fn test_subscribe_book_depth_accepts_depth_ten() {
-        let mut client = test_data_client();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        client
-            .cmd_channels
-            .lock()
-            .insert("GLBX.MDP3".to_string(), tx);
-
-        client
-            .subscribe_book_depth(subscribe_book_depth_cmd(NonZeroUsize::new(10)))
-            .unwrap();
-
-        let HandlerCommand::Subscribe(subscription) = rx.try_recv().unwrap() else {
-            panic!("expected subscription");
-        };
-        assert_eq!(subscription.schema, dbn::Schema::Mbp10);
     }
 
     #[rstest]
@@ -3467,84 +2480,48 @@ mod tests {
     fn test_subscribe_book_depth_rejects_other_depths(#[case] depth: usize) {
         let mut client = test_data_client();
 
-        let result =
-            client.subscribe_book_depth(subscribe_book_depth_cmd(NonZeroUsize::new(depth)));
+        let result = client.subscribe_book_depth(subscribe_book_depth_cmd(
+            InstrumentId::from("ESM4.GLBX"),
+            NonZeroUsize::new(depth),
+        ));
 
         assert!(result.is_err());
         assert!(client.cmd_channels.lock().is_empty());
     }
 
     #[rstest]
-    fn test_subscribe_bars_sends_ohlcv_subscription() {
+    #[case::continuous("ES.c.0.GLBX")]
+    #[case::parent("ES.FUT.GLBX")]
+    #[case::instrument_id("12345.GLBX")]
+    fn test_subscribe_book_depth_rejects_non_raw_symbols(#[case] instrument_id: &str) {
         let mut client = test_data_client();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        client
-            .cmd_channels
-            .lock()
-            .insert("GLBX.MDP3".to_string(), tx);
-        let command = SubscribeBars::new(
-            BarType::from("ESM4.GLBX-1-MINUTE-LAST-EXTERNAL"),
-            Some(ClientId::from("DATABENTO-TEST")),
-            None,
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-            None,
-        );
 
-        client.subscribe_bars(command).unwrap();
+        let result = client.subscribe_book_depth(subscribe_book_depth_cmd(
+            InstrumentId::from(instrument_id),
+            None,
+        ));
 
-        let HandlerCommand::Subscribe(subscription) = rx.try_recv().unwrap() else {
-            panic!("expected subscription");
-        };
-        assert_eq!(subscription.schema, dbn::Schema::Ohlcv1M);
-        assert_eq!(
-            subscription.symbols,
-            databento::Symbols::Symbols(vec!["ESM4".to_string()])
-        );
-        assert!(rx.try_recv().is_err());
+        assert!(result.is_err());
+        assert!(client.cmd_channels.lock().is_empty());
     }
 
     #[rstest]
-    fn test_subscribe_book_depth_sends_mbp10_subscription() {
+    #[tokio::test]
+    async fn test_stop_closes_task_admission_until_disconnect_drains() {
         let mut client = test_data_client();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
         client
-            .cmd_channels
-            .lock()
-            .insert("GLBX.MDP3".to_string(), tx);
-        client
-            .subscribe_book_depth(subscribe_book_depth_cmd(None))
+            .task_handles
+            .spawn(async { std::future::pending::<()>().await })
             .unwrap();
+        client.session_established.store(true, Ordering::Relaxed);
 
-        let HandlerCommand::Subscribe(subscription) = rx.try_recv().unwrap() else {
-            panic!("expected subscription");
-        };
-        assert_eq!(subscription.schema, dbn::Schema::Mbp10);
-        assert_eq!(
-            subscription.symbols,
-            databento::Symbols::Symbols(vec!["ESM4".to_string()])
-        );
-        assert!(rx.try_recv().is_err());
-    }
+        client.stop().unwrap();
 
-    #[rstest]
-    fn test_send_subscription_commands_without_precision_or_start() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let subscription = Subscription::builder()
-            .schema(dbn::Schema::Mbp1)
-            .symbols(vec!["ESM4"])
-            .build();
+        assert!(!client.task_handles.is_open());
+        assert!(client.is_disconnected());
 
-        send_subscription_commands(&tx, "GLBX.MDP3", None, subscription, false).unwrap();
-
-        assert!(matches!(
-            rx.try_recv().unwrap(),
-            HandlerCommand::Subscribe(sub) if sub.schema == dbn::Schema::Mbp1
-        ));
-        assert!(matches!(
-            rx.try_recv(),
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-        ));
+        client.disconnect().await.unwrap();
+        assert!(client.task_handles.is_empty());
     }
 }

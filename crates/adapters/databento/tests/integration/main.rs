@@ -13,15 +13,24 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+#[allow(
+    dead_code,
+    reason = "some test fixtures are only used under the live feature"
+)]
+#[path = "../common/mod.rs"]
+mod common;
+
+mod historical;
+mod loader;
 mod mbo_promotion;
 mod python;
 mod settlement;
 
 #[cfg(feature = "live")]
 mod batches;
-
 #[cfg(feature = "live")]
-#[path = "../common/mod.rs"]
-mod common;
+mod data_client;
 #[cfg(feature = "live")]
 mod feed_handler;
+#[cfg(feature = "live")]
+mod live_client;
