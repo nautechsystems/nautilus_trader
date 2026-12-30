@@ -41,7 +41,7 @@ pub fn bench_price_from_decimal_high_scale(c: &mut Criterion) {
 }
 
 pub fn bench_price_from_raw(c: &mut Criterion) {
-    let raw: PriceRaw = 123_450_000_000;
+    let raw: PriceRaw = Price::from("123.45").raw();
     c.bench_function("Price::from_raw", |b| {
         b.iter(|| Price::from_raw(black_box(raw), black_box(2)));
     });

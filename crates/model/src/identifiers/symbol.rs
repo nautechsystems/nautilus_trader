@@ -63,12 +63,6 @@ impl Symbol {
         Self::new_checked(value).expect_display(FAILED)
     }
 
-    /// Sets the inner identifier value.
-    #[cfg_attr(not(feature = "python"), allow(dead_code))]
-    pub(crate) fn set_inner(&mut self, value: &str) {
-        self.0 = Ustr::from(value);
-    }
-
     #[must_use]
     pub fn from_str_unchecked<T: AsRef<str>>(s: T) -> Self {
         Self(Ustr::from(s.as_ref()))

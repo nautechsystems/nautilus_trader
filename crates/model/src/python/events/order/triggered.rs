@@ -171,11 +171,7 @@ impl OrderTriggered {
             None => dict.set_item("account_id", "None")?,
         }
 
-        match self.causation_id {
-            Some(causation_id) => dict.set_item("causation_id", causation_id.to_string())?,
-            None => dict.set_item("causation_id", py.None())?,
-        }
-
+        dict.set_item("causation_id", self.causation_id.map(|x| x.to_string()))?;
         Ok(dict.into())
     }
 }

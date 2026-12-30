@@ -86,18 +86,17 @@ impl OrderAny {
     ///   (e.g. missing required price/trigger fields, invalid quantity, invalid TIF/expire combo).
     /// - Any subsequent event has an invalid state transition when applied to the order.
     pub fn from_events(events: Vec<OrderEventAny>) -> Result<Self, OrderReplayError> {
-        let Some(init_event) = events.first() else {
-            return Err(OrderReplayError::EmptyInput);
+        let mut events = events.into_iter();
+        let init = match events.next() {
+            Some(OrderEventAny::Initialized(init)) => init,
+            Some(_) => return Err(OrderReplayError::WrongFirstEvent),
+            None => return Err(OrderReplayError::EmptyInput),
         };
 
-        let OrderEventAny::Initialized(init) = init_event else {
-            return Err(OrderReplayError::WrongFirstEvent);
-        };
-
-        let mut order = Self::try_from(init.clone())
+        let mut order = Self::try_from(init)
             .map_err(|source| OrderReplayError::InvalidInitialization { source })?;
 
-        for event in events.into_iter().skip(1) {
+        for event in events {
             order
                 .apply(event)
                 .map_err(|source| OrderReplayError::ApplyFailed { source })?;
@@ -285,21 +284,17 @@ impl Eq for OrderAny {}
 
 impl Display for OrderAny {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}",
-            match self {
-                Self::Limit(order) => order.to_string(),
-                Self::LimitIfTouched(order) => order.to_string(),
-                Self::Market(order) => order.to_string(),
-                Self::MarketIfTouched(order) => order.to_string(),
-                Self::MarketToLimit(order) => order.to_string(),
-                Self::StopLimit(order) => order.to_string(),
-                Self::StopMarket(order) => order.to_string(),
-                Self::TrailingStopLimit(order) => order.to_string(),
-                Self::TrailingStopMarket(order) => order.to_string(),
-            }
-        )
+        match self {
+            Self::Limit(order) => write!(f, "{order}"),
+            Self::LimitIfTouched(order) => write!(f, "{order}"),
+            Self::Market(order) => write!(f, "{order}"),
+            Self::MarketIfTouched(order) => write!(f, "{order}"),
+            Self::MarketToLimit(order) => write!(f, "{order}"),
+            Self::StopLimit(order) => write!(f, "{order}"),
+            Self::StopMarket(order) => write!(f, "{order}"),
+            Self::TrailingStopLimit(order) => write!(f, "{order}"),
+            Self::TrailingStopMarket(order) => write!(f, "{order}"),
+        }
     }
 }
 
@@ -411,10 +406,7 @@ impl PassiveOrderAny {
 
 impl PartialEq for PassiveOrderAny {
     fn eq(&self, rhs: &Self) -> bool {
-        match self {
-            Self::Limit(order) => order.client_order_id() == rhs.client_order_id(),
-            Self::Stop(order) => order.client_order_id() == rhs.client_order_id(),
-        }
+        self.client_order_id() == rhs.client_order_id()
     }
 }
 
@@ -452,15 +444,7 @@ impl LimitOrderAny {
 
 impl PartialEq for LimitOrderAny {
     fn eq(&self, rhs: &Self) -> bool {
-        match self {
-            Self::Limit(order) => order.client_order_id == rhs.client_order_id(),
-            Self::MarketToLimit(order) => order.client_order_id == rhs.client_order_id(),
-            Self::StopLimit(order) => order.client_order_id == rhs.client_order_id(),
-            Self::TrailingStopLimit(order) => order.client_order_id == rhs.client_order_id(),
-            Self::MarketOrderWithProtection(order) => {
-                order.client_order_id == rhs.client_order_id()
-            }
-        }
+        self.client_order_id() == rhs.client_order_id()
     }
 }
 
@@ -491,14 +475,7 @@ impl StopOrderAny {
 
 impl PartialEq for StopOrderAny {
     fn eq(&self, rhs: &Self) -> bool {
-        match self {
-            Self::LimitIfTouched(order) => order.client_order_id == rhs.client_order_id(),
-            Self::StopLimit(order) => order.client_order_id == rhs.client_order_id(),
-            Self::StopMarket(order) => order.client_order_id == rhs.client_order_id(),
-            Self::MarketIfTouched(order) => order.client_order_id == rhs.client_order_id(),
-            Self::TrailingStopLimit(order) => order.client_order_id == rhs.client_order_id(),
-            Self::TrailingStopMarket(order) => order.client_order_id == rhs.client_order_id(),
-        }
+        self.client_order_id() == rhs.client_order_id()
     }
 }
 
@@ -1306,5 +1283,37 @@ mod tests {
         assert_eq!(order_any.order_type(), OrderType::Limit);
         assert_eq!(order_any.quantity(), Quantity::from(10));
         assert_eq!(order_any.price(), Some(Price::new(100.0, 2)));
+    }
+
+    #[rstest]
+    #[case::same_id("O-1", true)]
+    #[case::different_id("O-2", false)]
+    fn test_order_wrappers_compare_by_client_order_id(
+        #[case] client_order_id: &str,
+        #[case] expected: bool,
+    ) {
+        let build = |order_type, id: &str, quantity: u64| {
+            OrderTestBuilder::new(order_type)
+                .instrument_id(InstrumentId::from("BTC-USDT.BINANCE"))
+                .client_order_id(ClientOrderId::from(id))
+                .quantity(Quantity::from(quantity))
+                .price(Price::from("100.00"))
+                .trigger_price(Price::from("99.00"))
+                .build()
+        };
+
+        let limit = build(OrderType::Limit, "O-1", 10);
+        let stop = build(OrderType::StopMarket, "O-1", 10);
+        let stop_limit = build(OrderType::StopLimit, client_order_id, 20);
+
+        let results = [
+            PassiveOrderAny::try_from(limit.clone()).unwrap()
+                == PassiveOrderAny::try_from(stop_limit.clone()).unwrap(),
+            LimitOrderAny::try_from(limit).unwrap()
+                == LimitOrderAny::try_from(stop_limit.clone()).unwrap(),
+            StopOrderAny::try_from(stop).unwrap() == StopOrderAny::try_from(stop_limit).unwrap(),
+        ];
+
+        assert_eq!(results, [expected; 3]);
     }
 }

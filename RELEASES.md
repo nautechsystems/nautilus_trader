@@ -103,6 +103,7 @@ Released on TBD (UTC).
 - Replaced Taplo with Tombi v1.12.2 for TOML formatting
 - Replaced `ArrayDeque` with `VecDeque` in indicators and removed the `arraydeque` dependency
 - Optimized memory use when encoding small batches of records from JSON to Arrow
+- Refined order, position, order book, account, and DeFi pool internals in the domain model
 - Improved test coverage for Hyperliquid compact `l2` depth-only stream recovery
 - Improved Kalshi resting order recovery query reuse and test coverage (#6046), thanks @wangschien
 - Added deterministic simulation tests for Lighter market data and order execution
@@ -111,6 +112,7 @@ Released on TBD (UTC).
 - Optimized queue position updates in L1 backtests with queue tracking enabled
 - Optimized `OrderBook::get_avg_px_for_quantity` when the `defi` feature is disabled
 - Optimized raw value validation in `Quantity::from_raw_checked`
+- Optimized order fill voids and fill price restatements
 - Upgraded Rust (MSRV) to 1.101.0
 - Upgraded `cargo-binstall` tool to v1.31.0
 - Upgraded `cargo-codspeed` tool to v6.2.0

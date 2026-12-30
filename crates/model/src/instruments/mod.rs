@@ -721,9 +721,7 @@ pub trait Instrument: Any + Send {
             Price::from_decimal_dp(result, self.price_precision()).ok()?
         };
 
-        if self.min_price().is_some_and(|min| price < min)
-            || self.max_price().is_some_and(|max| price > max)
-        {
+        if is_outside_price_limits(self, price) {
             return None;
         }
 
@@ -750,9 +748,7 @@ pub trait Instrument: Any + Send {
             Price::from_decimal_dp(result, self.price_precision()).ok()?
         };
 
-        if self.min_price().is_some_and(|min| price < min)
-            || self.max_price().is_some_and(|max| price > max)
-        {
+        if is_outside_price_limits(self, price) {
             return None;
         }
 
@@ -774,9 +770,7 @@ pub trait Instrument: Any + Send {
             )?,
         };
 
-        if self.min_price().is_some_and(|min| price < min)
-            || self.max_price().is_some_and(|max| price > max)
-        {
+        if is_outside_price_limits(self, price) {
             return None;
         }
 
@@ -816,6 +810,12 @@ pub trait Instrument: Any + Send {
 
         prices
     }
+}
+
+#[inline(always)]
+fn is_outside_price_limits(instrument: &(impl Instrument + ?Sized), price: Price) -> bool {
+    instrument.min_price().is_some_and(|min| price < min)
+        || instrument.max_price().is_some_and(|max| price > max)
 }
 
 pub(crate) fn try_notional_value(

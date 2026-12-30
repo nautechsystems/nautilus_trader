@@ -64,7 +64,7 @@ pub struct AccountState {
     /// UNIX timestamp (nanoseconds) when the event was initialized.
     pub ts_init: UnixNanos,
     /// Additional implementation-specific account information, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub info: Option<Params>,
 }
 
@@ -176,13 +176,8 @@ impl AccountState {
 
         // Check if all balances are equal
         for (currency, self_balance) in &self_balances {
-            match other_balances.get(currency) {
-                Some(other_balance) => {
-                    if self_balance != other_balance {
-                        return false;
-                    }
-                }
-                None => return false, // Currency missing in other
+            if other_balances.get(currency) != Some(self_balance) {
+                return false;
             }
         }
 
@@ -203,13 +198,8 @@ impl AccountState {
 
         // Check if all margins are equal
         for (key, self_margin) in &self_margins {
-            match other_margins.get(key) {
-                Some(other_margin) => {
-                    if self_margin != other_margin {
-                        return false;
-                    }
-                }
-                None => return false, // Entry missing in other
+            if other_margins.get(key) != Some(self_margin) {
+                return false;
             }
         }
 

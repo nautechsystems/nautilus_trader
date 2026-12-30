@@ -72,11 +72,7 @@ impl DataType {
     fn py_metadata(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         match self.metadata() {
             None => Ok(py.None()),
-            Some(p) => Ok(params_to_pydict(py, p)?
-                .bind(py)
-                .clone()
-                .into_any()
-                .unbind()),
+            Some(p) => Ok(params_to_pydict(py, p)?.into_any()),
         }
     }
 

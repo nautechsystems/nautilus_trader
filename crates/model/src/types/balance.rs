@@ -167,7 +167,7 @@ impl AccountBalance {
             }
         })?;
 
-        Ok(Self::new(total, locked, clamped_free))
+        Self::new_checked(total, locked, clamped_free)
     }
 
     /// Creates a balance from native money amounts and derives `free` without rounding.

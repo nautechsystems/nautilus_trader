@@ -197,11 +197,7 @@ impl AccountState {
         let info: Option<Params> = match values.get_item("info")? {
             Some(item) if !item.is_none() => {
                 let info_dict: Bound<'_, PyDict> = item.extract()?;
-                if info_dict.is_empty() {
-                    None
-                } else {
-                    nautilus_core::from_pydict(info_dict.py(), &info_dict.clone().unbind())?
-                }
+                nautilus_core::from_pydict(info_dict.py(), &info_dict.unbind())?
             }
             _ => None,
         };
@@ -246,11 +242,7 @@ impl AccountState {
         dict.set_item("margins", margins_dict?)?;
         dict.set_item("reported", self.is_reported)?;
         dict.set_item("event_id", self.event_id.to_string())?;
-        match &self.info {
-            Some(params) => dict.set_item("info", params_to_pydict(py, params)?)?,
-            None => dict.set_item("info", PyDict::new(py))?,
-        }
-
+        dict.set_item("info", self.py_info(py)?)?;
         dict.set_item("ts_event", self.ts_event.as_u64())?;
         dict.set_item("ts_init", self.ts_init.as_u64())?;
 

@@ -61,16 +61,7 @@ impl CashAccount {
     }
 
     fn __repr__(&self) -> String {
-        format!(
-            "{}(id={}, type={}, base={})",
-            stringify!(CashAccount),
-            self.id,
-            self.account_type,
-            self.base_currency.map_or_else(
-                || "None".to_string(),
-                |base_currency| format!("{}", base_currency.code)
-            ),
-        )
+        self.to_string()
     }
 
     #[getter]

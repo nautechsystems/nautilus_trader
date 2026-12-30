@@ -73,28 +73,6 @@ pub extern "C" fn instrument_id_is_synthetic(instrument_id: &InstrumentId) -> u8
 }
 
 #[cfg(test)]
-pub mod stubs {
-    use std::str::FromStr;
-
-    use rstest::fixture;
-
-    use crate::identifiers::{InstrumentId, Symbol, Venue, stubs::*};
-
-    #[fixture]
-    pub fn btc_usdt_perp_binance() -> InstrumentId {
-        InstrumentId::from_str("BTCUSDT-PERP.BINANCE").unwrap()
-    }
-
-    #[fixture]
-    pub fn audusd_sim(symbol_aud_usd: Symbol, venue_sim: Venue) -> InstrumentId {
-        InstrumentId {
-            symbol: symbol_aud_usd,
-            venue: venue_sim,
-        }
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use std::ffi::CStr;
 

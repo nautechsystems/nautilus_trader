@@ -374,7 +374,8 @@ impl Quantity {
         );
         let precision = self.precision.max(rhs.precision);
         let raw = self.raw.saturating_sub(rhs.raw);
-        if raw == 0 && self.raw < rhs.raw {
+
+        if self.raw < rhs.raw {
             log::warn!(
                 "Saturating Quantity subtraction: {self} - {rhs} < 0, clamped to 0 (precision={precision})"
             );

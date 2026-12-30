@@ -13,7 +13,6 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use nautilus_core::python::to_pyvalue_err;
 use pyo3::{IntoPyObjectExt, Py, PyAny, PyResult, Python};
 use rust_decimal::Decimal;
 
@@ -44,39 +43,29 @@ pub mod trailing_stop_market;
 ///
 /// # Errors
 ///
-/// Returns an error if extraction fails or the order type is unsupported.
+/// Returns an error if extraction fails.
 #[expect(clippy::needless_pass_by_value)]
 pub fn pyobject_to_order_any(py: Python, order: Py<PyAny>) -> PyResult<OrderAny> {
-    let order_type = order.getattr(py, "order_type")?.extract::<OrderType>(py)?;
-    if order_type == OrderType::Limit {
-        let limit = order.extract::<LimitOrder>(py)?;
-        Ok(OrderAny::Limit(limit))
-    } else if order_type == OrderType::Market {
-        let market = order.extract::<MarketOrder>(py)?;
-        Ok(OrderAny::Market(market))
-    } else if order_type == OrderType::StopLimit {
-        let stop_limit = order.extract::<StopLimitOrder>(py)?;
-        Ok(OrderAny::StopLimit(stop_limit))
-    } else if order_type == OrderType::LimitIfTouched {
-        let limit_if_touched = order.extract::<LimitIfTouchedOrder>(py)?;
-        Ok(OrderAny::LimitIfTouched(limit_if_touched))
-    } else if order_type == OrderType::MarketIfTouched {
-        let market_if_touched = order.extract::<MarketIfTouchedOrder>(py)?;
-        Ok(OrderAny::MarketIfTouched(market_if_touched))
-    } else if order_type == OrderType::MarketToLimit {
-        let market_to_limit = order.extract::<MarketToLimitOrder>(py)?;
-        Ok(OrderAny::MarketToLimit(market_to_limit))
-    } else if order_type == OrderType::StopMarket {
-        let stop_market = order.extract::<StopMarketOrder>(py)?;
-        Ok(OrderAny::StopMarket(stop_market))
-    } else if order_type == OrderType::TrailingStopMarket {
-        let trailing_stop_market = order.extract::<TrailingStopMarketOrder>(py)?;
-        Ok(OrderAny::TrailingStopMarket(trailing_stop_market))
-    } else if order_type == OrderType::TrailingStopLimit {
-        let trailing_stop_limit = order.extract::<TrailingStopLimitOrder>(py)?;
-        Ok(OrderAny::TrailingStopLimit(trailing_stop_limit))
-    } else {
-        Err(to_pyvalue_err("Unsupported order type"))
+    match order.getattr(py, "order_type")?.extract::<OrderType>(py)? {
+        OrderType::Limit => Ok(OrderAny::Limit(order.extract::<LimitOrder>(py)?)),
+        OrderType::Market => Ok(OrderAny::Market(order.extract::<MarketOrder>(py)?)),
+        OrderType::StopLimit => Ok(OrderAny::StopLimit(order.extract::<StopLimitOrder>(py)?)),
+        OrderType::LimitIfTouched => Ok(OrderAny::LimitIfTouched(
+            order.extract::<LimitIfTouchedOrder>(py)?,
+        )),
+        OrderType::MarketIfTouched => Ok(OrderAny::MarketIfTouched(
+            order.extract::<MarketIfTouchedOrder>(py)?,
+        )),
+        OrderType::MarketToLimit => Ok(OrderAny::MarketToLimit(
+            order.extract::<MarketToLimitOrder>(py)?,
+        )),
+        OrderType::StopMarket => Ok(OrderAny::StopMarket(order.extract::<StopMarketOrder>(py)?)),
+        OrderType::TrailingStopMarket => Ok(OrderAny::TrailingStopMarket(
+            order.extract::<TrailingStopMarketOrder>(py)?,
+        )),
+        OrderType::TrailingStopLimit => Ok(OrderAny::TrailingStopLimit(
+            order.extract::<TrailingStopLimitOrder>(py)?,
+        )),
     }
 }
 

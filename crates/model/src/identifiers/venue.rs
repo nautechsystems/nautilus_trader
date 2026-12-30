@@ -81,12 +81,6 @@ impl Venue {
         Self::new_checked(value).expect_display(FAILED)
     }
 
-    /// Sets the inner identifier value.
-    #[cfg_attr(not(feature = "python"), allow(dead_code))]
-    pub(crate) fn set_inner(&mut self, value: &str) {
-        self.0 = Ustr::from(value);
-    }
-
     /// Returns the inner identifier value.
     #[must_use]
     pub fn inner(&self) -> Ustr {
