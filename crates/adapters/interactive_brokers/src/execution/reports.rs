@@ -1777,10 +1777,10 @@ mod tests {
         config::InteractiveBrokersInstrumentProviderConfig,
         execution::parse::parse_execution_time,
         stubs::{
-            IbExchange, accept_fake_tws, contract_data_frames, default_provider, error_frame,
-            frame_message_id, option_contract, proto_bytes_field, proto_double_field, proto_frame,
-            proto_varint_field, proto_varint_value, serve_ib_exchanges, serve_unanswering_venue,
-            stock_contract,
+            FakeTws, IbExchange, accept_fake_tws, contract_data_frames, default_provider,
+            error_frame, frame_message_id, option_contract, proto_bytes_field, proto_double_field,
+            proto_frame, proto_varint_field, proto_varint_value, serve_ib_exchanges,
+            serve_unanswering_venue, stock_contract,
         },
     };
 
@@ -2013,10 +2013,9 @@ mod tests {
         }
 
         exchanges.truncate(if open_only { 2 } else { 3 });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(serve_ib_exchanges(listener, exchanges, done_rx));
+        let tws =
+            FakeTws::start(|listener, done_rx| serve_ib_exchanges(listener, exchanges, done_rx))
+                .await;
 
         let provider = default_provider();
         let provider = Arc::new(provider);
@@ -2030,7 +2029,7 @@ mod tests {
             .unwrap();
 
         let reports = tokio::time::timeout(Duration::from_secs(10), async {
-            let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+            let client = tws.connect(7).await;
             let context = IbReportContext::new(
                 provider,
                 AccountId::from("IB-DU123"),
@@ -2049,9 +2048,7 @@ mod tests {
                 .generate_order_status_reports(&command)
                 .await
                 .unwrap();
-            client.disconnect().await;
-            done_tx.send(()).unwrap();
-            server.await.unwrap();
+            tws.close_after(&client).await;
             reports
         })
         .await
@@ -2147,10 +2144,9 @@ mod tests {
             responses: exchanges[1].responses.clone(),
         });
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(serve_ib_exchanges(listener, exchanges, done_rx));
+        let tws =
+            FakeTws::start(|listener, done_rx| serve_ib_exchanges(listener, exchanges, done_rx))
+                .await;
         let provider = default_provider();
         let instrument = equity_aapl();
         let instrument_id = instrument.id;
@@ -2166,7 +2162,7 @@ mod tests {
 
         let (reports_first, orders_first, reports_second, orders_second) =
             tokio::time::timeout(Duration::from_secs(10), async {
-                let client = Client::connect(&address.to_string(), 7).await.unwrap();
+                let client = tws.connect(7).await;
                 let client = Arc::new(client);
 
                 let report_client = IbReportClient::new(
@@ -2200,9 +2196,7 @@ mod tests {
                     )
                     .await
                     .unwrap();
-                client.disconnect().await;
-                done_tx.send(()).unwrap();
-                server.await.unwrap();
+                tws.close_after(&client).await;
                 (reports_first, orders_first, reports, orders)
             })
             .await
@@ -2248,10 +2242,10 @@ mod tests {
         exchanges.remove(1);
         exchanges[1].responses.truncate(1);
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(serve_report_exchanges(listener, exchanges, done_rx));
+        let tws = FakeTws::start(|listener, done_rx| {
+            serve_report_exchanges(listener, exchanges, done_rx)
+        })
+        .await;
         let provider = default_provider();
         provider.insert_test_instrument(equity_aapl().into(), 265_598, 1);
         let context = IbReportContext::new(
@@ -2267,7 +2261,7 @@ mod tests {
             .unwrap();
 
         let (result, reports, orders) = tokio::time::timeout(Duration::from_secs(10), async {
-            let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+            let client = tws.connect(7).await;
             let report_client = IbReportClient::new(
                 Arc::clone(&client),
                 context,
@@ -2286,9 +2280,7 @@ mod tests {
                     command.ts_init,
                 )
                 .await;
-            client.disconnect().await;
-            done_tx.send(()).unwrap();
-            server.await.unwrap();
+            tws.close_after(&client).await;
             (result, reports, orders)
         })
         .await
@@ -2328,20 +2320,20 @@ mod tests {
             .iter()
             .map(|frame| strip_primary_exchange(frame))
             .collect();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
 
-        let server = tokio::spawn(serve_listing_venue(
-            listener,
-            ListingReplies {
-                open_orders,
-                completed_orders,
-                primary_exchange,
-                ..Default::default()
-            },
-            done_rx,
-        ));
+        let tws = FakeTws::start(|listener, done_rx| {
+            serve_listing_venue(
+                listener,
+                ListingReplies {
+                    open_orders,
+                    completed_orders,
+                    primary_exchange,
+                    ..Default::default()
+                },
+                done_rx,
+            )
+        })
+        .await;
         let provider = Arc::new(default_provider());
         let (data_sender, mut data_receiver) = tokio::sync::mpsc::unbounded_channel();
         provider.set_reported_instrument_sender(data_sender.into());
@@ -2353,7 +2345,7 @@ mod tests {
 
         let (first, second, details_requests) =
             tokio::time::timeout(Duration::from_secs(10), async {
-                let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+                let client = tws.connect(7).await;
                 let report_client = IbReportClient::new(
                     Arc::clone(&client),
                     IbReportContext::new(
@@ -2375,8 +2367,8 @@ mod tests {
                     .await
                     .unwrap();
                 client.disconnect().await;
-                done_tx.send(()).unwrap();
-                (first, second, server.await.unwrap())
+                tws.done.send(()).unwrap();
+                (first, second, tws.server.await.unwrap())
             })
             .await
             .unwrap();
@@ -2422,18 +2414,17 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn test_fill_evidence_looks_up_listing_of_smart_stock_execution() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-        let server = tokio::spawn(serve_listing_venue(
-            listener,
-            ListingReplies {
-                primary_exchange: Some("NASDAQ"),
-                ..Default::default()
-            },
-            done_rx,
-        ));
+        let tws = FakeTws::start(|listener, done_rx| {
+            serve_listing_venue(
+                listener,
+                ListingReplies {
+                    primary_exchange: Some("NASDAQ"),
+                    ..Default::default()
+                },
+                done_rx,
+            )
+        })
+        .await;
         let provider = Arc::new(default_provider());
         let command = GenerateFillReportsBuilder::default()
             .ts_init(UnixNanos::new(1))
@@ -2441,7 +2432,7 @@ mod tests {
             .unwrap();
 
         let (evidence, details_requests) = tokio::time::timeout(Duration::from_secs(10), async {
-            let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+            let client = tws.connect(7).await;
             let report_client = IbReportClient::new(
                 Arc::clone(&client),
                 IbReportContext::new(
@@ -2456,8 +2447,8 @@ mod tests {
             );
             let evidence = report_client.generate_fill_evidence(command).await.unwrap();
             client.disconnect().await;
-            done_tx.send(()).unwrap();
-            (evidence, server.await.unwrap())
+            tws.done.send(()).unwrap();
+            (evidence, tws.server.await.unwrap())
         })
         .await
         .unwrap();
@@ -2492,9 +2483,6 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn test_position_reports_skip_forex_rows() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let mut eur_usd = Vec::new();
         proto_varint_field(&mut eur_usd, 1, 12_087_792);
         proto_bytes_field(&mut eur_usd, 2, b"EUR");
@@ -2503,15 +2491,18 @@ mod tests {
         proto_bytes_field(&mut eur_usd, 10, b"USD");
         proto_bytes_field(&mut eur_usd, 11, b"EUR.USD");
 
-        let server = tokio::spawn(serve_listing_venue(
-            listener,
-            ListingReplies {
-                primary_exchange: Some("NASDAQ"),
-                positions: vec![eur_usd, smart_stock_contract()],
-                ..Default::default()
-            },
-            done_rx,
-        ));
+        let tws = FakeTws::start(|listener, done_rx| {
+            serve_listing_venue(
+                listener,
+                ListingReplies {
+                    primary_exchange: Some("NASDAQ"),
+                    positions: vec![eur_usd, smart_stock_contract()],
+                    ..Default::default()
+                },
+                done_rx,
+            )
+        })
+        .await;
         let provider = Arc::new(default_provider());
         // Without the skip the row resolves to this pair and is reported
         provider.insert_test_instrument(audusd_sim().into(), 12_087_792, 1);
@@ -2521,7 +2512,7 @@ mod tests {
             .unwrap();
 
         let (reports, details_requests) = tokio::time::timeout(Duration::from_secs(10), async {
-            let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+            let client = tws.connect(7).await;
             let report_client = IbReportClient::new(
                 Arc::clone(&client),
                 IbReportContext::new(
@@ -2539,8 +2530,8 @@ mod tests {
                 .await
                 .unwrap();
             client.disconnect().await;
-            done_tx.send(()).unwrap();
-            (reports, server.await.unwrap())
+            tws.done.send(()).unwrap();
+            (reports, tws.server.await.unwrap())
         })
         .await
         .unwrap();
@@ -2556,19 +2547,18 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn test_position_reports_load_listing_of_smart_stock() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-        let server = tokio::spawn(serve_listing_venue(
-            listener,
-            ListingReplies {
-                primary_exchange: Some("NASDAQ"),
-                positions: vec![smart_stock_contract()],
-                ..Default::default()
-            },
-            done_rx,
-        ));
+        let tws = FakeTws::start(|listener, done_rx| {
+            serve_listing_venue(
+                listener,
+                ListingReplies {
+                    primary_exchange: Some("NASDAQ"),
+                    positions: vec![smart_stock_contract()],
+                    ..Default::default()
+                },
+                done_rx,
+            )
+        })
+        .await;
         let provider = Arc::new(default_provider());
         let command = GeneratePositionStatusReportsBuilder::default()
             .ts_init(UnixNanos::new(1))
@@ -2576,7 +2566,7 @@ mod tests {
             .unwrap();
 
         let reports = tokio::time::timeout(Duration::from_secs(10), async {
-            let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+            let client = tws.connect(7).await;
             let report_client = IbReportClient::new(
                 Arc::clone(&client),
                 IbReportContext::new(
@@ -2593,9 +2583,7 @@ mod tests {
                 .generate_position_status_reports(&command)
                 .await
                 .unwrap();
-            client.disconnect().await;
-            done_tx.send(()).unwrap();
-            server.await.unwrap();
+            tws.close_after(&client).await;
             reports
         })
         .await
@@ -2773,12 +2761,10 @@ mod tests {
             request_body: None,
             responses: vec![proto_frame(261, &position), proto_frame(262, &[])],
         });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(crate::stubs::serve_ib_exchanges(
-            listener, exchanges, done_rx,
-        ));
+        let tws = FakeTws::start(|listener, done_rx| {
+            crate::stubs::serve_ib_exchanges(listener, exchanges, done_rx)
+        })
+        .await;
 
         let config = InteractiveBrokersInstrumentProviderConfig::default();
         let provider = Arc::new(InteractiveBrokersInstrumentProvider::new(config).unwrap());
@@ -2819,7 +2805,7 @@ mod tests {
         command.instrument_id = Some(position_id);
 
         let reports = tokio::time::timeout(Duration::from_secs(10), async {
-            let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+            let client = tws.connect(7).await;
             let context = IbReportContext::new(
                 provider,
                 AccountId::from("IB-DU123"),
@@ -2839,9 +2825,7 @@ mod tests {
                 .generate_position_status_reports(&command)
                 .await
                 .unwrap();
-            client.disconnect().await;
-            done_tx.send(()).unwrap();
-            server.await.unwrap();
+            tws.close_after(&client).await;
             reports
         })
         .await
@@ -3205,10 +3189,7 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn test_position_reports_fail_when_positions_never_end_while_trickling() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(serve_endless_positions(listener, done_rx));
+        let tws = FakeTws::start(serve_endless_positions).await;
         let provider = Arc::new(default_provider());
         let timeout = Duration::from_millis(500);
         let cmd = GeneratePositionStatusReportsBuilder::default()
@@ -3217,7 +3198,7 @@ mod tests {
             .unwrap();
 
         let error = tokio::time::timeout(Duration::from_secs(10), async {
-            let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+            let client = tws.connect(7).await;
             let report_client = IbReportClient::new(
                 Arc::clone(&client),
                 IbReportContext::new(
@@ -3235,9 +3216,7 @@ mod tests {
                 .await
                 .map(|_| ())
                 .unwrap_err();
-            client.disconnect().await;
-            done_tx.send(()).unwrap();
-            server.await.unwrap();
+            tws.close_after(&client).await;
             error
         })
         .await
@@ -3255,15 +3234,14 @@ mod tests {
     #[case::executions("executions")]
     #[tokio::test]
     async fn test_reports_fail_when_tws_never_ends_the_request(#[case] read: &str) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(serve_unanswering_venue(listener, done_rx, None));
+        let tws =
+            FakeTws::start(|listener, done_rx| serve_unanswering_venue(listener, done_rx, None))
+                .await;
         let provider = Arc::new(default_provider());
         let timeout = Duration::from_millis(300);
 
         let error = tokio::time::timeout(Duration::from_secs(10), async {
-            let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+            let client = tws.connect(7).await;
             let report_client = IbReportClient::new(
                 Arc::clone(&client),
                 IbReportContext::new(
@@ -3297,9 +3275,7 @@ mod tests {
                     .map(|_| ())
                     .unwrap_err()
             };
-            client.disconnect().await;
-            done_tx.send(()).unwrap();
-            server.await.unwrap();
+            tws.close_after(&client).await;
             error
         })
         .await
@@ -3316,11 +3292,11 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn test_position_reports_fail_when_positions_are_unavailable() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let notice = error_frame(-1, 2151, "Positions info is not available yet.");
-        let server = tokio::spawn(serve_unanswering_venue(listener, done_rx, Some(notice)));
+        let tws = FakeTws::start(|listener, done_rx| {
+            serve_unanswering_venue(listener, done_rx, Some(notice))
+        })
+        .await;
         let provider = Arc::new(default_provider());
         let cmd = GeneratePositionStatusReportsBuilder::default()
             .ts_init(UnixNanos::new(1))
@@ -3328,7 +3304,7 @@ mod tests {
             .unwrap();
 
         let error = tokio::time::timeout(Duration::from_secs(10), async {
-            let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+            let client = tws.connect(7).await;
             let report_client = IbReportClient::new(
                 Arc::clone(&client),
                 IbReportContext::new(
@@ -3346,9 +3322,7 @@ mod tests {
                 .await
                 .map(|_| ())
                 .unwrap_err();
-            client.disconnect().await;
-            done_tx.send(()).unwrap();
-            server.await.unwrap();
+            tws.close_after(&client).await;
             error
         })
         .await

@@ -961,9 +961,9 @@ mod tests {
     use crate::{
         config::InteractiveBrokersInstrumentProviderConfig,
         stubs::{
-            accept_fake_tws, currency_pair, default_provider, error_frame, frame_message_id,
-            historical_batch_frames, proto_bytes_field, proto_varint_field, proto_varint_value,
-            read_ib_frame, with_ib_replay,
+            FakeTws, accept_fake_tws, currency_pair, default_provider, error_frame,
+            frame_message_id, historical_batch_frames, proto_bytes_field, proto_varint_field,
+            proto_varint_value, read_ib_frame, with_ib_replay,
         },
     };
 
@@ -2057,10 +2057,10 @@ mod tests {
         #[case] expected_error: &str,
         #[case] expected_requests: &[i32],
     ) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(serve_unknown_contracts(listener, done_rx, 200));
+        let tws =
+            FakeTws::start(|listener, done_rx| serve_unknown_contracts(listener, done_rx, 200))
+                .await;
+        let port = tws.address.port();
         let handle = shared_client::get_or_connect(
             "127.0.0.1",
             port,
@@ -2115,8 +2115,7 @@ mod tests {
         .await
         .unwrap();
         drop(client);
-        done_tx.send(()).unwrap();
-        let requests = server.await.unwrap();
+        let requests = tws.close().await;
 
         assert_eq!(error.to_string(), expected_error);
         assert_eq!(requests, expected_requests);
@@ -2135,10 +2134,10 @@ mod tests {
         #[case] code: i32,
         #[case] expected_requests: &[i32],
     ) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(serve_unknown_contracts(listener, done_rx, code));
+        let tws =
+            FakeTws::start(|listener, done_rx| serve_unknown_contracts(listener, done_rx, code))
+                .await;
+        let port = tws.address.port();
         let handle = shared_client::get_or_connect(
             "127.0.0.1",
             port,
@@ -2205,8 +2204,7 @@ mod tests {
             .unwrap();
         }
         drop(client);
-        done_tx.send(()).unwrap();
-        let requests = server.await.unwrap();
+        let requests = tws.close().await;
 
         assert_eq!(requests, expected_requests);
     }

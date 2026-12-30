@@ -43,7 +43,7 @@ use crate::{
     },
     config::{InteractiveBrokersInstrumentProviderConfig, SymbologyMethod},
     providers::instruments::{ContractSource, InteractiveBrokersInstrumentProvider},
-    stubs::{contract_data_frames, default_provider, stock_contract},
+    stubs::{FakeTws, contract_data_frames, default_provider, stock_contract},
 };
 
 fn create_test_option_spread(instrument_id: InstrumentId) -> OptionSpread {
@@ -837,10 +837,7 @@ async fn test_unloaded_contract_gets_one_id_from_every_source(
     #[case] exchange: &str,
     #[case] expected: &str,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(serve_listed_contracts(listener, done_rx));
+    let tws = FakeTws::start(serve_listed_contracts).await;
     let provider = default_provider();
     let mut sap = equity_aapl();
     sap.id = InstrumentId::from("SAP.IBIS");
@@ -865,9 +862,7 @@ async fn test_unloaded_contract_gets_one_id_from_every_source(
     };
 
     let resolved = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        let client = ibapi::Client::connect(&address.to_string(), 7)
-            .await
-            .unwrap();
+        let client = tws.connect(7).await;
         let resolved = match source {
             ReportedBy::Details => {
                 let details = client
@@ -923,9 +918,7 @@ async fn test_unloaded_contract_gets_one_id_from_every_source(
                     .unwrap()
             }
         };
-        client.disconnect().await;
-        done_tx.send(()).unwrap();
-        server.await.unwrap();
+        tws.close_after(&client).await;
         resolved
     })
     .await
@@ -1137,23 +1130,19 @@ async fn serve_sap_refused_on_smart(
 #[rstest]
 #[tokio::test]
 async fn test_execution_lookup_names_listing_not_fill_venue() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(serve_sap_refused_on_smart(listener, 200, true, done_rx));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_sap_refused_on_smart(listener, 200, true, done_rx)
+    })
+    .await;
     let provider = default_provider();
     let execution = sap_execution_contract();
 
     let resolved = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        let client = ibapi::Client::connect(&address.to_string(), 7)
-            .await
-            .unwrap();
+        let client = tws.connect(7).await;
         provider
             .load_reported_contracts(&client, [&execution], std::time::Duration::from_secs(2))
             .await;
-        client.disconnect().await;
-        done_tx.send(()).unwrap();
-        server.await.unwrap();
+        tws.close_after(&client).await;
         provider.resolve_instrument_id_for_contract(&execution, ContractSource::Execution)
     })
     .await
@@ -1172,20 +1161,16 @@ async fn test_contract_lookup_remembers_only_no_definition(
     #[case] refusal: i32,
     #[case] expected_requests: &[&str],
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(serve_sap_refused_on_smart(
-        listener, refusal, false, done_rx,
-    ));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_sap_refused_on_smart(listener, refusal, false, done_rx)
+    })
+    .await;
     let provider = default_provider();
     let execution = sap_execution_contract();
 
     let deadline = std::time::Duration::from_secs(10);
     let client = tokio::time::timeout(deadline, async {
-        let client = ibapi::Client::connect(&address.to_string(), 7)
-            .await
-            .unwrap();
+        let client = tws.connect(7).await;
 
         for _ in 0..2 {
             provider
@@ -1204,8 +1189,8 @@ async fn test_contract_lookup_remembers_only_no_definition(
             .load_reported_contracts(&client, [&execution], std::time::Duration::from_secs(2))
             .await;
         client.disconnect().await;
-        done_tx.send(()).unwrap();
-        server.await.unwrap()
+        tws.done.send(()).unwrap();
+        tws.server.await.unwrap()
     })
     .await
     .unwrap();

@@ -41,7 +41,7 @@ use crate::{
         streams::tests::{disabled_monitor, notice, stream_context},
     },
     stubs::{
-        ChannelSubscription, WARNINGS, accept_fake_tws, error_frame, frame_message_id,
+        ChannelSubscription, FakeTws, WARNINGS, accept_fake_tws, error_frame, frame_message_id,
         historical_batch_frames, historical_update_frame, proto_varint_value, read_ib_frame,
     },
 };
@@ -339,17 +339,11 @@ async fn serve_bars_gap(
 // then the bar after it
 #[tokio::test]
 async fn test_historical_bars_reopen_after_10182_from_last_sent_bar() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
     let now_secs = get_atomic_clock_realtime().get_time_ns().as_u64() / 1_000_000_000;
     let first_open = (now_secs - now_secs % 60) as i64;
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(serve_bars_outage(listener, first_open, done_rx));
-    let client = Arc::new(
-        ibapi::Client::connect(&address.to_string(), 7)
-            .await
-            .unwrap(),
-    );
+    let tws =
+        FakeTws::start(|listener, done_rx| serve_bars_outage(listener, first_open, done_rx)).await;
+    let client = tws.connect(7).await;
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     let cancellation_token = CancellationToken::new();
     let bar_type = BarType::from("EUR/USD.IDEALPRO-1-MINUTE-MID-EXTERNAL");
@@ -384,8 +378,7 @@ async fn test_historical_bars_reopen_after_10182_from_last_sent_bar() {
     .unwrap();
     // Give a second reopen time to show before the stream stops
     tokio::time::sleep(Duration::from_millis(300)).await;
-    done_tx.send(()).unwrap();
-    let (requests_while_broken, requests_after_ok) = server.await.unwrap();
+    let (requests_while_broken, requests_after_ok) = tws.close().await;
     cancellation_token.cancel();
     task.await.unwrap().unwrap();
     client.disconnect().await;
@@ -513,15 +506,12 @@ async fn run_bars_link_outage(
     published: usize,
     reopens: bool,
 ) -> (Vec<f64>, Vec<i32>, Vec<i32>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
     let now_secs = get_atomic_clock_realtime().get_time_ns().as_u64() / 1_000_000_000;
     let minute = (now_secs - now_secs % 60) as i64;
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let requested = Arc::new(tokio::sync::Notify::new());
     let replayed = Arc::clone(&requested);
 
-    let server = tokio::spawn(async move {
+    let tws = FakeTws::start(|listener, done_rx| async move {
         let mut socket = accept_fake_tws(&listener).await;
 
         if broken_at_open {
@@ -529,12 +519,9 @@ async fn run_bars_link_outage(
         }
 
         serve_bars_link_outage(socket, steps, replay, minute, replayed, done_rx).await
-    });
-    let client = Arc::new(
-        ibapi::Client::connect(&address.to_string(), 7)
-            .await
-            .unwrap(),
-    );
+    })
+    .await;
+    let client = tws.connect(7).await;
 
     if broken_at_open {
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -588,8 +575,7 @@ async fn run_bars_link_outage(
     while let Ok(DataEvent::Data(Data::Bar(bar))) = receiver.try_recv() {
         closes.push(bar.close.as_f64());
     }
-    done_tx.send(()).unwrap();
-    let (during, after) = server.await.unwrap();
+    let (during, after) = tws.close().await;
     cancellation_token.cancel();
     task.await.unwrap().unwrap();
     client.disconnect().await;
@@ -885,23 +871,13 @@ async fn test_historical_bars_correct_session_last_bar_once(
     #[case] replayed_final: f64,
     #[case] notices: usize,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
     let forming_open = last_closed_five_second_bar();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
 
-    let server = tokio::spawn(serve_bars_session_close(
-        listener,
-        forming_open,
-        replayed_final,
-        notices,
-        done_rx,
-    ));
-    let client = Arc::new(
-        ibapi::Client::connect(&address.to_string(), 7)
-            .await
-            .unwrap(),
-    );
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_bars_session_close(listener, forming_open, replayed_final, notices, done_rx)
+    })
+    .await;
+    let client = tws.connect(7).await;
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     let cancellation_token = CancellationToken::new();
     let bar_type = BarType::from("EUR/USD.IDEALPRO-5-SECOND-MID-EXTERNAL");
@@ -925,8 +901,7 @@ async fn test_historical_bars_correct_session_last_bar_once(
 
     // The window after the last replay is the behavior under test
     tokio::time::sleep(Duration::from_secs(20 + 2 * notices as u64)).await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close().await;
     cancellation_token.cancel();
     task.await.unwrap().unwrap();
     client.disconnect().await;
@@ -967,26 +942,22 @@ async fn test_historical_bars_publish_replayed_final_after_gap(
     #[case] notice_late: bool,
     #[case] replayed_final: f64,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
     let forming_open = last_closed_five_second_bar();
     let (first_bar_tx, first_bar_rx) = tokio::sync::oneshot::channel();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
 
-    let server = tokio::spawn(serve_bars_gap(
-        listener,
-        forming_open,
-        gap,
-        notice_late,
-        replayed_final,
-        first_bar_rx,
-        done_rx,
-    ));
-    let client = Arc::new(
-        ibapi::Client::connect(&address.to_string(), 7)
-            .await
-            .unwrap(),
-    );
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_bars_gap(
+            listener,
+            forming_open,
+            gap,
+            notice_late,
+            replayed_final,
+            first_bar_rx,
+            done_rx,
+        )
+    })
+    .await;
+    let client = tws.connect(7).await;
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     let cancellation_token = CancellationToken::new();
     let bar_type = BarType::from("EUR/USD.IDEALPRO-5-SECOND-MID-EXTERNAL");
@@ -1047,8 +1018,7 @@ async fn test_historical_bars_publish_replayed_final_after_gap(
             bars.push((bar.ts_event.as_u64() / 1_000_000_000, bar.close.as_f64()));
         }
     }
-    done_tx.send(()).unwrap();
-    let (before_reopen, _) = server.await.unwrap();
+    let (before_reopen, _) = tws.close().await;
     cancellation_token.cancel();
     task.await.unwrap().unwrap();
     client.disconnect().await;
@@ -1153,16 +1123,12 @@ async fn serve_bars_unconfirmed_farm(
 #[rstest]
 #[tokio::test]
 async fn test_historical_bars_take_batch_of_reopen_after_unconfirmed_farm() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
     let forming_open = last_closed_five_second_bar() + 5;
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(serve_bars_unconfirmed_farm(listener, forming_open, done_rx));
-    let client = Arc::new(
-        ibapi::Client::connect(&address.to_string(), 7)
-            .await
-            .unwrap(),
-    );
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_bars_unconfirmed_farm(listener, forming_open, done_rx)
+    })
+    .await;
+    let client = tws.connect(7).await;
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     let cancellation_token = CancellationToken::new();
     let bar_type = BarType::from("EUR/USD.IDEALPRO-5-SECOND-MID-EXTERNAL");
@@ -1202,8 +1168,7 @@ async fn test_historical_bars_take_batch_of_reopen_after_unconfirmed_farm() {
             bars.push((bar.ts_event.as_u64() / 1_000_000_000, bar.close.as_f64()));
         }
     }
-    done_tx.send(()).unwrap();
-    let later = server.await.unwrap();
+    let later = tws.close().await;
     cancellation_token.cancel();
     task.await.unwrap().unwrap();
     client.disconnect().await;
@@ -1274,15 +1239,11 @@ async fn serve_bars_reopen_unanswered(
 async fn test_historical_bars_warn_when_reopened_request_sends_no_bars(#[case] farm_ok: bool) {
     log::set_logger(&WARNINGS).expect("no other test installs a logger");
     log::set_max_level(log::LevelFilter::Warn);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(serve_bars_reopen_unanswered(listener, farm_ok, done_rx));
-    let client = Arc::new(
-        ibapi::Client::connect(&address.to_string(), 7)
-            .await
-            .unwrap(),
-    );
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_bars_reopen_unanswered(listener, farm_ok, done_rx)
+    })
+    .await;
+    let client = tws.connect(7).await;
     let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     let cancellation_token = CancellationToken::new();
     let bar_type = BarType::from("EUR/USD.IDEALPRO-5-SECOND-MID-EXTERNAL");
@@ -1336,8 +1297,7 @@ async fn test_historical_bars_warn_when_reopened_request_sends_no_bars(#[case] f
     }
     cancellation_token.cancel();
     task.await.unwrap().unwrap();
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close().await;
     client.disconnect().await;
 
     let expected = if farm_ok {
@@ -1355,19 +1315,13 @@ async fn test_historical_bars_warn_when_reopened_request_sends_no_bars(#[case] f
 async fn test_historical_bars_warn_when_reconnect_marker_follows_open_signal() {
     log::set_logger(&WARNINGS).expect("no other test installs a logger");
     log::set_max_level(log::LevelFilter::Warn);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
 
-    let server = tokio::spawn(async move {
+    let tws = FakeTws::start(|listener, done_rx| async move {
         let _socket = accept_fake_tws(&listener).await;
         let _ = done_rx.await;
-    });
-    let client = Arc::new(
-        ibapi::Client::connect(&address.to_string(), 7)
-            .await
-            .unwrap(),
-    );
+    })
+    .await;
+    let client = tws.connect(7).await;
     let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     let cancellation_token = CancellationToken::new();
     let bar_type = minute_bar_type();
@@ -1419,9 +1373,7 @@ async fn test_historical_bars_warn_when_reconnect_marker_follows_open_signal() {
 
     cancellation_token.cancel();
     assert!(matches!(process.await.unwrap(), StreamAction::Stop));
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&client).await;
 
     assert_eq!(
         *WARNINGS.0.lock().unwrap(),
@@ -1498,19 +1450,12 @@ fn realtime_data(open_secs: i64, close: f64) -> SubscriptionItem<RealtimeBar> {
 
 #[tokio::test]
 async fn test_process_realtime_bar_stream_emits_bar() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-
-    let server = tokio::spawn(async move {
+    let tws = FakeTws::start(|listener, done_rx| async move {
         let _socket = accept_fake_tws(&listener).await;
         let _ = done_rx.await;
-    });
-    let client = Arc::new(
-        ibapi::Client::connect(&address.to_string(), 7)
-            .await
-            .unwrap(),
-    );
+    })
+    .await;
+    let client = tws.connect(7).await;
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     let (bar_sender, bar_receiver) = tokio::sync::mpsc::unbounded_channel();
     let mut subscription = ChannelSubscription::new(bar_receiver);
@@ -1548,9 +1493,7 @@ async fn test_process_realtime_bar_stream_emits_bar() {
     )
     .await
     .unwrap();
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&client).await;
 
     let Some(DataEvent::Data(Data::Bar(bar))) = receiver.recv().await else {
         panic!("expected a bar event");
@@ -2797,19 +2740,12 @@ async fn test_historical_bar_stream_rewinds_expired_bars_after_gap(
     #[case] item: Result<SubscriptionItem<HistoricalDataFrame>, ibapi::Error>,
     #[case] rewinds: bool,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-
-    let server = tokio::spawn(async move {
+    let tws = FakeTws::start(|listener, done_rx| async move {
         let _socket = accept_fake_tws(&listener).await;
         let _ = done_rx.await;
-    });
-    let client = Arc::new(
-        ibapi::Client::connect(&address.to_string(), 7)
-            .await
-            .unwrap(),
-    );
+    })
+    .await;
+    let client = tws.connect(7).await;
     let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     let cancellation_token = CancellationToken::new();
     let context = stream_context(
@@ -2837,9 +2773,7 @@ async fn test_historical_bar_stream_rewinds_expired_bars_after_gap(
     )
     .await
     .unwrap();
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&client).await;
 
     let state = stream_state.lock().await;
     assert!(matches!(action, StreamAction::Ended));
@@ -2851,19 +2785,12 @@ async fn test_historical_bar_stream_rewinds_expired_bars_after_gap(
 #[rstest]
 #[tokio::test]
 async fn test_historical_bar_stream_holds_forming_bar_from_interrupted_batch() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-
-    let server = tokio::spawn(async move {
+    let tws = FakeTws::start(|listener, done_rx| async move {
         let _socket = accept_fake_tws(&listener).await;
         let _ = done_rx.await;
-    });
-    let client = Arc::new(
-        ibapi::Client::connect(&address.to_string(), 7)
-            .await
-            .unwrap(),
-    );
+    })
+    .await;
+    let client = tws.connect(7).await;
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     let cancellation = CancellationToken::new();
     let context = stream_context(
@@ -2904,9 +2831,7 @@ async fn test_historical_bar_stream_holds_forming_bar_from_interrupted_batch() {
     assert!(poll!(&mut process).is_pending());
     cancellation.cancel();
     assert!(matches!(process.await.unwrap(), StreamAction::Stop));
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&client).await;
 
     let DataEvent::Data(Data::Bar(bar)) = receiver.try_recv().unwrap() else {
         panic!("expected the completed bar from the interrupted batch");
@@ -2937,17 +2862,14 @@ async fn test_historical_bar_stream_orders_buffered_updates(
 ) {
     use ibapi::{contracts::Contract, notices::NoticeEvent};
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
     let (queue_tx, queue_rx) = tokio::sync::oneshot::channel();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
     let (recover_tx, recover_rx) = tokio::sync::oneshot::channel();
     let reopens = notice_offset == Some(0);
     let other_request = notice_offset == Some(1);
     let recover_after_close = reopens && !forming;
     let forming_open = time::OffsetDateTime::now_utc().unix_timestamp() + 120;
 
-    let server = tokio::spawn(async move {
+    let tws = FakeTws::start(|listener, done_rx| async move {
         let mut socket = accept_fake_tws(&listener).await;
         let request = read_ib_frame(&mut socket).await.unwrap();
         assert_eq!(frame_message_id(&request), 220);
@@ -3037,13 +2959,10 @@ async fn test_historical_bar_stream_orders_buffered_updates(
             }
         }
         let _ = done_rx.await;
-    });
+    })
+    .await;
 
-    let client = Arc::new(
-        ibapi::Client::connect(&address.to_string(), 7)
-            .await
-            .unwrap(),
-    );
+    let client = tws.connect(7).await;
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     let cancellation = CancellationToken::new();
     let context = stream_context(
@@ -3135,9 +3054,9 @@ async fn test_historical_bar_stream_orders_buffered_updates(
     })
     .await
     .unwrap();
-    done_tx.send(()).unwrap();
+    tws.done.send(()).unwrap();
     client.disconnect().await;
-    server.await.unwrap();
+    tws.server.await.unwrap();
 
     assert!(matches!(action, StreamAction::Ended));
     let expected: Vec<_> = expected
@@ -3297,19 +3216,12 @@ async fn test_historical_bar_stream_corrects_grace_completed_bar_after_reconnect
     #[case] replayed_final: f64,
     #[case] expected: &[&str],
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-
-    let server = tokio::spawn(async move {
+    let tws = FakeTws::start(|listener, done_rx| async move {
         let _socket = accept_fake_tws(&listener).await;
         let _ = done_rx.await;
-    });
-    let client = Arc::new(
-        ibapi::Client::connect(&address.to_string(), 7)
-            .await
-            .unwrap(),
-    );
+    })
+    .await;
+    let client = tws.connect(7).await;
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     let cancellation = CancellationToken::new();
     let context = stream_context(
@@ -3368,9 +3280,7 @@ async fn test_historical_bar_stream_corrects_grace_completed_bar_after_reconnect
     })
     .await
     .unwrap();
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&client).await;
 
     let mut published = vec![grace];
     while let Ok(event) = receiver.try_recv() {

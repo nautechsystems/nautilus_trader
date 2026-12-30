@@ -1360,9 +1360,9 @@ mod tests {
         subscribe_pnl, wait_reopen_delay,
     };
     use crate::stubs::{
-        accept_fake_tws, account_ledger_frames, account_ledger_row, error_frame, frame_message_id,
-        proto_bytes_field, proto_frame, proto_varint_field, proto_varint_value, read_ib_frame,
-        serve_unanswering_venue,
+        FakeTws, accept_fake_tws, account_ledger_frames, account_ledger_row, error_frame,
+        frame_message_id, proto_bytes_field, proto_frame, proto_varint_field, proto_varint_value,
+        read_ib_frame, serve_unanswering_venue,
     };
 
     // Reads that TWS never ends fail at the request timeout instead of holding connect: the
@@ -1377,17 +1377,16 @@ mod tests {
         #[case] read: &str,
         #[case] notice_code: Option<i32>,
     ) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let notice =
             notice_code.map(|code| error_frame(-1, code, "Positions info is not available yet."));
 
-        let server = tokio::spawn(serve_unanswering_venue(listener, done_rx, notice));
+        let tws =
+            FakeTws::start(|listener, done_rx| serve_unanswering_venue(listener, done_rx, notice))
+                .await;
         let timeout = std::time::Duration::from_millis(300);
 
         let error = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+            let client = tws.connect(7).await;
             let error = match read {
                 "positions" => open_position_contracts(&client, Ustr::from("DU123"), timeout)
                     .await
@@ -1406,9 +1405,7 @@ mod tests {
                         .unwrap_err()
                 }
             };
-            client.disconnect().await;
-            done_tx.send(()).unwrap();
-            server.await.unwrap();
+            tws.close_after(&client).await;
             error
         })
         .await
@@ -1425,14 +1422,13 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn test_account_updates_dumps_after_an_abandoned_dump_fail_at_timeout() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(serve_unanswering_venue(listener, done_rx, None));
+        let tws =
+            FakeTws::start(|listener, done_rx| serve_unanswering_venue(listener, done_rx, None))
+                .await;
         let timeout = std::time::Duration::from_millis(300);
 
         let results = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+            let client = tws.connect(7).await;
             let mut info = IndexMap::new();
             let mut results = Vec::new();
 
@@ -1442,9 +1438,7 @@ mod tests {
                     .map_err(|e| e.to_string());
                 results.push(result);
             }
-            client.disconnect().await;
-            done_tx.send(()).unwrap();
-            server.await.unwrap();
+            tws.close_after(&client).await;
             results
         })
         .await
@@ -1461,14 +1455,14 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn test_position_contracts_fail_when_positions_are_unavailable() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let notice = error_frame(-1, 2151, "Positions info is not available yet.");
-        let server = tokio::spawn(serve_unanswering_venue(listener, done_rx, Some(notice)));
+        let tws = FakeTws::start(|listener, done_rx| {
+            serve_unanswering_venue(listener, done_rx, Some(notice))
+        })
+        .await;
 
         let error = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+            let client = tws.connect(7).await;
             let error = open_position_contracts(
                 &client,
                 Ustr::from("DU123"),
@@ -1476,9 +1470,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-            client.disconnect().await;
-            done_tx.send(()).unwrap();
-            server.await.unwrap();
+            tws.close_after(&client).await;
             error
         })
         .await
@@ -1769,21 +1761,13 @@ mod tests {
     // and requested again, and its snapshots continue
     #[tokio::test]
     async fn test_account_summary_requests_again_after_data_lost() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let (first_consumed_tx, first_consumed_rx) = tokio::sync::oneshot::channel();
 
-        let server = tokio::spawn(serve_account_summary_data_lost(
-            listener,
-            first_consumed_rx,
-            done_rx,
-        ));
-        let client = std::sync::Arc::new(
-            ibapi::Client::connect(&address.to_string(), 7)
-                .await
-                .unwrap(),
-        );
+        let tws = FakeTws::start(|listener, done_rx| {
+            serve_account_summary_data_lost(listener, first_consumed_rx, done_rx)
+        })
+        .await;
+        let client = tws.connect(7).await;
         let mut snapshots = subscribe_account_summary_snapshots(&client).await.unwrap();
         let first = tokio::time::timeout(std::time::Duration::from_secs(10), snapshots.next())
             .await
@@ -1815,8 +1799,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["200.00"]
         );
-        done_tx.send(()).unwrap();
-        let later_requests = server.await.unwrap();
+        let later_requests = tws.close().await;
         client.disconnect().await;
 
         assert_eq!(later_requests, vec![63, 262]);
@@ -1925,11 +1908,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_account_summary_stream_yields_snapshot() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-
-        let server = tokio::spawn(async move {
+        let tws = FakeTws::start(|listener, done_rx| async move {
             let mut socket = accept_fake_tws(&listener).await;
             let (request_id, _) = read_account_summary_request(&mut socket).await;
             send_account_summary(
@@ -1939,12 +1918,12 @@ mod tests {
             )
             .await;
             let _ = done_rx.await;
-        });
-        let (client, mut stream) = connect_summary_stream(address).await;
+        })
+        .await;
+        let (client, mut stream) = connect_summary_stream(tws.address).await;
 
         let item = next_item(&mut stream).await;
-        done_tx.send(()).unwrap();
-        server.await.unwrap();
+        tws.close().await;
         client.disconnect().await;
 
         let snapshot = item.unwrap().unwrap();
@@ -1957,12 +1936,9 @@ mod tests {
     // The dropped session took the request with it, so no cancel precedes the new request
     #[tokio::test]
     async fn test_account_summary_stream_reopens_after_connection_lost() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
         let (consumed_tx, consumed_rx) = tokio::sync::oneshot::channel::<()>();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
 
-        let server = tokio::spawn(async move {
+        let tws = FakeTws::start(|listener, done_rx| async move {
             let mut socket = accept_fake_tws(&listener).await;
             let (request_id, _) = read_account_summary_request(&mut socket).await;
             send_account_summary(&mut socket, request_id, &[("NetLiquidation", "100.00")]).await;
@@ -1974,15 +1950,15 @@ mod tests {
             send_account_summary(&mut socket, request_id, &[("NetLiquidation", "200.00")]).await;
             let _ = done_rx.await;
             before
-        });
-        let (client, mut stream) = connect_summary_stream(address).await;
+        })
+        .await;
+        let (client, mut stream) = connect_summary_stream(tws.address).await;
 
         let first = next_item(&mut stream).await;
         consumed_tx.send(()).unwrap();
         let gap = next_item(&mut stream).await;
         let second = next_item(&mut stream).await;
-        done_tx.send(()).unwrap();
-        let before = server.await.unwrap();
+        let before = tws.close().await;
         client.disconnect().await;
 
         assert_eq!(
@@ -2069,16 +2045,13 @@ mod tests {
     // The client closes its notice stream at shutdown, which ends a delay that would last an hour
     #[tokio::test]
     async fn test_account_summary_stream_delay_ends_at_client_shutdown() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-
-        let server = tokio::spawn(async move {
+        let tws = FakeTws::start(|listener, done_rx| async move {
             let mut socket = accept_fake_tws(&listener).await;
             read_account_summary_request(&mut socket).await;
             let _ = done_rx.await;
-        });
-        let (client, mut stream) = connect_summary_stream(address).await;
+        })
+        .await;
+        let (client, mut stream) = connect_summary_stream(tws.address).await;
 
         let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             tokio::join!(
@@ -2088,8 +2061,7 @@ mod tests {
         })
         .await
         .unwrap();
-        done_tx.send(()).unwrap();
-        server.await.unwrap();
+        tws.close().await;
 
         assert!(matches!(result, Err(ibapi::Error::Shutdown)));
     }
@@ -2101,12 +2073,9 @@ mod tests {
     async fn test_account_summary_recovers_after_server_ends_a_request(#[case] retry: bool) {
         use tokio::io::AsyncWriteExt;
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
         let (consumed_tx, consumed_rx) = tokio::sync::oneshot::channel::<()>();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
 
-        let server = tokio::spawn(async move {
+        let tws = FakeTws::start(|listener, done_rx| async move {
             let mut socket = accept_fake_tws(&listener).await;
             let (request, _) = read_account_summary_request(&mut socket).await;
             send_account_summary(&mut socket, request, &[("NetLiquidation", "100.00")]).await;
@@ -2135,8 +2104,9 @@ mod tests {
 
             send_account_summary(&mut socket, request, &[("NetLiquidation", "200.00")]).await;
             done_rx.await.unwrap();
-        });
-        let (client, mut stream) = connect_summary_stream(address).await;
+        })
+        .await;
+        let (client, mut stream) = connect_summary_stream(tws.address).await;
         let first = next_item(&mut stream).await.unwrap().unwrap();
         consumed_tx.send(()).unwrap();
         let snapshot = tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -2154,19 +2124,14 @@ mod tests {
             snapshot.as_ref().map(snapshot_rows),
             Some(vec![("NetLiquidation", "200.00")]),
         );
-        done_tx.send(()).unwrap();
-        server.await.unwrap();
+        tws.close().await;
         client.disconnect().await;
     }
 
     // The request rejection is an error item, which ends the stream
     #[tokio::test]
     async fn test_account_summary_stream_ends_after_an_error_item() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-
-        let server = tokio::spawn(async move {
+        let tws = FakeTws::start(|listener, done_rx| async move {
             use tokio::io::AsyncWriteExt;
 
             let mut socket = accept_fake_tws(&listener).await;
@@ -2176,13 +2141,13 @@ mod tests {
                 .await
                 .unwrap();
             let _ = done_rx.await;
-        });
-        let (client, mut stream) = connect_summary_stream(address).await;
+        })
+        .await;
+        let (client, mut stream) = connect_summary_stream(tws.address).await;
 
         let error = next_item(&mut stream).await;
         let after = next_item(&mut stream).await;
-        done_tx.send(()).unwrap();
-        server.await.unwrap();
+        tws.close().await;
         client.disconnect().await;
 
         let error = error.unwrap().unwrap_err();
@@ -2280,12 +2245,9 @@ mod tests {
         // client's channel capacity
         const NOTICE_CAPACITY: usize = 1_024;
         const MARKER: &str = "Test notices sent";
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
         let (consumed_tx, consumed_rx) = tokio::sync::oneshot::channel::<()>();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
 
-        let server = tokio::spawn(async move {
+        let tws = FakeTws::start(|listener, done_rx| async move {
             let mut socket = accept_fake_tws(&listener).await;
             let (request_id, _) = read_account_summary_request(&mut socket).await;
             send_account_summary(&mut socket, request_id, &[("NetLiquidation", "100.00")]).await;
@@ -2310,8 +2272,9 @@ mod tests {
             send_account_summary(&mut socket, request_id, &[("NetLiquidation", "200.00")]).await;
             let _ = done_rx.await;
             before
-        });
-        let (client, mut stream) = connect_summary_stream(address).await;
+        })
+        .await;
+        let (client, mut stream) = connect_summary_stream(tws.address).await;
         let mut observer = client.notice_stream();
 
         let first = next_item(&mut stream).await;
@@ -2325,8 +2288,7 @@ mod tests {
         let gap = next_item(&mut stream).await;
         let open_after_gap = stream.is_open();
         let second = next_item(&mut stream).await;
-        done_tx.send(()).unwrap();
-        let before = server.await.unwrap();
+        let before = tws.close().await;
         client.disconnect().await;
 
         assert!(first.unwrap().is_ok());

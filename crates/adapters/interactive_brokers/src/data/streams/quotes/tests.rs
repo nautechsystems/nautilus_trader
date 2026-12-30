@@ -45,8 +45,8 @@ use crate::{
     },
     data_types::InteractiveBrokersSubscriptionIdle,
     stubs::{
-        accept_fake_tws, error_frame, frame_message_id, proto_bytes_field, proto_double_field,
-        proto_frame, proto_varint_field, proto_varint_value, read_ib_frame,
+        FakeTws, accept_fake_tws, error_frame, frame_message_id, proto_bytes_field,
+        proto_double_field, proto_frame, proto_varint_field, proto_varint_value, read_ib_frame,
     },
 };
 
@@ -112,33 +112,28 @@ async fn serve_market_data_outage(
 // again, and drops the sides cached from the old request. A 1102 sends nothing
 #[tokio::test]
 async fn test_quote_stream_requests_again_after_data_lost() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_data_lost(
-        listener,
-        201,
-        |id| {
-            vec![
-                tick_price_frame(id, 1, 1.0950, "1000000"),
-                tick_price_frame(id, 2, 1.0951, "2000000"),
-                tick_price_frame(id, 1, 1.0960, "3000000"),
-            ]
-        },
-        |id| {
-            vec![
-                tick_price_frame(id, 2, 1.0952, "4000000"),
-                tick_price_frame(id, 1, 1.0951, "5000000"),
-            ]
-        },
-        done_rx,
-    ));
-    let client = Arc::new(
-        ibapi::Client::connect(&address.to_string(), 7)
-            .await
-            .unwrap(),
-    );
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_data_lost(
+            listener,
+            201,
+            |id| {
+                vec![
+                    tick_price_frame(id, 1, 1.0950, "1000000"),
+                    tick_price_frame(id, 2, 1.0951, "2000000"),
+                    tick_price_frame(id, 1, 1.0960, "3000000"),
+                ]
+            },
+            |id| {
+                vec![
+                    tick_price_frame(id, 2, 1.0952, "4000000"),
+                    tick_price_frame(id, 1, 1.0951, "5000000"),
+                ]
+            },
+            done_rx,
+        )
+    })
+    .await;
+    let client = tws.connect(7).await;
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     let cancellation_token = CancellationToken::new();
 
@@ -173,8 +168,7 @@ async fn test_quote_stream_requests_again_after_data_lost() {
     .await
     .unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
-    done_tx.send(()).unwrap();
-    let later_requests = server.await.unwrap();
+    let later_requests = tws.close().await;
     cancellation_token.cancel();
     task.await.unwrap().unwrap();
     client.disconnect().await;
@@ -349,22 +343,17 @@ fn call_open_interest_frame(request_id: i32) -> Vec<u8> {
 // requested again: open interest alone publishes no greeks until IB computes them again
 #[tokio::test]
 async fn test_option_greeks_stream_drops_cached_greeks_on_reopen() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_data_lost(
-        listener,
-        201,
-        |id| vec![model_option_frame(id)],
-        |id| vec![call_open_interest_frame(id)],
-        done_rx,
-    ));
-    let client = Arc::new(
-        ibapi::Client::connect(&address.to_string(), 7)
-            .await
-            .unwrap(),
-    );
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_data_lost(
+            listener,
+            201,
+            |id| vec![model_option_frame(id)],
+            |id| vec![call_open_interest_frame(id)],
+            done_rx,
+        )
+    })
+    .await;
+    let client = tws.connect(7).await;
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     let cancellation_token = CancellationToken::new();
     let contract = ibapi::contracts::Contract {
@@ -386,8 +375,7 @@ async fn test_option_greeks_stream_drops_cached_greeks_on_reopen() {
     ));
 
     tokio::time::sleep(Duration::from_millis(800)).await;
-    done_tx.send(()).unwrap();
-    let later_requests = server.await.unwrap();
+    let later_requests = tws.close().await;
     cancellation_token.cancel();
     task.await.unwrap().unwrap();
     client.disconnect().await;
@@ -407,15 +395,8 @@ async fn test_option_greeks_stream_drops_cached_greeks_on_reopen() {
 // the client sends no cancel and no new request, and the quotes TWS resumes reach the engine
 #[tokio::test]
 async fn test_quote_stream_keeps_its_request_across_farm_outage() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(serve_market_data_outage(listener, done_rx));
-    let client = Arc::new(
-        ibapi::Client::connect(&address.to_string(), 7)
-            .await
-            .unwrap(),
-    );
+    let tws = FakeTws::start(serve_market_data_outage).await;
+    let client = tws.connect(7).await;
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     let cancellation_token = CancellationToken::new();
     let instrument_id = InstrumentId::from("EUR/USD.IDEALPRO");
@@ -455,8 +436,7 @@ async fn test_quote_stream_keeps_its_request_across_farm_outage() {
     .await
     .unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
-    done_tx.send(()).unwrap();
-    let later_requests = server.await.unwrap();
+    let later_requests = tws.close().await;
     let still_running = !task.is_finished();
     cancellation_token.cancel();
     task.await.unwrap().unwrap();

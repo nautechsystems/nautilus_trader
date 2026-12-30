@@ -37,7 +37,7 @@ use crate::{
             disabled_monitor, instrument_id, notice, serve_data_lost, stream_context,
         },
     },
-    stubs::{ChannelSubscription, currency_pair, depth_frame},
+    stubs::{ChannelSubscription, FakeTws, currency_pair, depth_frame},
 };
 
 fn no_recovery() -> DepthRecovery {
@@ -331,22 +331,17 @@ async fn test_depth_sequence_carries_over_to_replacement_request() {
 // book before the new request's rows. A 1102 sends nothing
 #[tokio::test]
 async fn test_depth_stream_requests_again_after_data_lost() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_data_lost(
-        listener,
-        210,
-        |id| vec![depth_frame(id, 1, 1.0950, "1000000")],
-        |id| vec![depth_frame(id, 1, 1.0960, "2000000")],
-        done_rx,
-    ));
-    let client = Arc::new(
-        ibapi::Client::connect(&address.to_string(), 7)
-            .await
-            .unwrap(),
-    );
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_data_lost(
+            listener,
+            210,
+            |id| vec![depth_frame(id, 1, 1.0950, "1000000")],
+            |id| vec![depth_frame(id, 1, 1.0960, "2000000")],
+            done_rx,
+        )
+    })
+    .await;
+    let client = tws.connect(7).await;
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     let cancellation_token = CancellationToken::new();
 
@@ -377,8 +372,7 @@ async fn test_depth_stream_requests_again_after_data_lost() {
     .await
     .unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
-    done_tx.send(()).unwrap();
-    let later_requests = server.await.unwrap();
+    let later_requests = tws.close().await;
     cancellation_token.cancel();
     task.await.unwrap().unwrap();
     client.disconnect().await;

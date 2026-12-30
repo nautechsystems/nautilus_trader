@@ -446,6 +446,51 @@ pub(crate) async fn serve_unanswering_venue(
     }
 }
 
+/// A fake TWS that serves one test on a port of its own.
+pub(crate) struct FakeTws<T> {
+    pub(crate) address: std::net::SocketAddr,
+    pub(crate) done: tokio::sync::oneshot::Sender<()>,
+    pub(crate) server: tokio::task::JoinHandle<T>,
+}
+
+impl<T: Send + 'static> FakeTws<T> {
+    /// Spawns `serve` on a new listener, with the signal `close` sends it.
+    pub(crate) async fn start<F>(
+        serve: impl FnOnce(tokio::net::TcpListener, tokio::sync::oneshot::Receiver<()>) -> F,
+    ) -> Self
+    where
+        F: Future<Output = T> + Send + 'static,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (done, done_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(serve(listener, done_rx)); // tokio-import-ok
+        Self {
+            address,
+            done,
+            server,
+        }
+    }
+
+    /// Connects a client as `client_id`.
+    pub(crate) async fn connect(&self, client_id: i32) -> std::sync::Arc<ibapi::Client> {
+        let address = self.address.to_string();
+        std::sync::Arc::new(ibapi::Client::connect(&address, client_id).await.unwrap())
+    }
+
+    /// Disconnects `client`, then closes.
+    pub(crate) async fn close_after(self, client: &ibapi::Client) -> T {
+        client.disconnect().await;
+        self.close().await
+    }
+
+    /// Lets the server return, and returns what it returned.
+    pub(crate) async fn close(self) -> T {
+        self.done.send(()).unwrap();
+        self.server.await.unwrap()
+    }
+}
+
 /// The warnings and errors logged since a test installed this logger.
 pub(crate) struct WarningCapture(pub(crate) std::sync::Mutex<Vec<String>>);
 

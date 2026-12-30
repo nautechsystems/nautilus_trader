@@ -125,7 +125,7 @@ use crate::{
     factories::{InteractiveBrokersDataClientFactory, InteractiveBrokersExecutionClientFactory},
     providers::instruments::OCC_LISTING_BY_ID,
     stubs::{
-        ChannelSubscription, accept_fake_tws, accept_fake_tws_with_accounts,
+        ChannelSubscription, FakeTws, accept_fake_tws, accept_fake_tws_with_accounts,
         accept_fake_tws_with_startup_frames, account_ledger_frames, account_ledger_row,
         contract_data_frames, default_provider, error_frame, frame_message_id, future_contract,
         option_contract, proto_bytes_field, proto_double_field, proto_frame, proto_varint_field,
@@ -348,6 +348,36 @@ fn insert_tracked_order(orders: &OrderTracker, order_id: i32, order: TrackedOrde
     state.active_orders.insert(order_id, order);
 }
 
+impl FakeTws<Vec<i32>> {
+    async fn order_lists(
+        open_orders: Vec<Vec<u8>>,
+        completed_orders: Vec<Vec<u8>>,
+        executions: impl FnMut(i32) -> Vec<Vec<u8>> + Send + 'static,
+    ) -> Self {
+        Self::start(|listener, done| {
+            serve_order_lists_venue(listener, open_orders, completed_orders, executions, done)
+        })
+        .await
+    }
+}
+
+// Connects the shared client of the fake TWS on `port`
+async fn connect_shared_client(
+    port: u16,
+    client_id: i32,
+) -> crate::common::shared_client::SharedClientHandle {
+    crate::common::shared_client::get_or_connect(
+        "127.0.0.1",
+        port,
+        client_id,
+        5,
+        Duration::from_secs(5),
+        Some(0),
+    )
+    .await
+    .unwrap()
+}
+
 // Waits for every task of `tasks` to finish
 async fn wait_for_tasks(tasks: &TaskGroup) {
     while !tasks.all_finished() {
@@ -429,6 +459,13 @@ impl SessionFixture {
             tasks,
             recovery: Arc::default(),
         });
+    }
+
+    // Gives the session venue access through `client`, and returns the group of its tasks
+    fn start_venue(&mut self, client: &Arc<Client>) -> TaskGroup {
+        let tasks = TaskGroup::new();
+        self.set_venue(client, tasks.spawner().unwrap());
+        tasks
     }
 
     async fn handle_update(&self, update: &OrderUpdate) -> anyhow::Result<()> {
@@ -2062,17 +2099,12 @@ async fn order_notice_161_only_rejects_a_pending_cancel(
     #[case] listed_status: &str,
     #[case] cancel_rejected: bool,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
+    let tws = FakeTws::order_lists(
         vec![stock_order_frame(7108, 9_108, listed_status, false)],
         Vec::new(),
         no_execution_frames,
-        done_rx,
-    ));
+    )
+    .await;
     let mut fixture = SessionFixture::with_account(7, "DU123");
     let order_id = 7108;
     let client_order_id = ClientOrderId::from("O-CANCEL-REJECT");
@@ -2103,7 +2135,7 @@ async fn order_notice_161_only_rejects_a_pending_cancel(
         order.perm_id = 9_108;
     }
     let tasks = TaskGroup::new();
-    let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+    let client = tws.connect(7).await;
     fixture.set_venue(&client, tasks.spawner().unwrap());
 
     let notice = order_notice(
@@ -2135,9 +2167,7 @@ async fn order_notice_161_only_rejects_a_pending_cancel(
     tokio::time::timeout(Duration::from_secs(10), wait_for_tasks(&tasks))
         .await
         .unwrap();
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&client).await;
 
     if cancel_rejected {
         let event = fixture.events.next_cancel_rejected();
@@ -2174,17 +2204,7 @@ async fn order_notice_161_never_rejects_the_order(
     #[case] accepted: bool,
     #[case] pending_cancel: bool,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
-        Vec::new(),
-        Vec::new(),
-        no_execution_frames,
-        done_rx,
-    ));
+    let tws = FakeTws::order_lists(Vec::new(), Vec::new(), no_execution_frames).await;
     let mut fixture = SessionFixture::new();
     let order_id = 7110;
     let client_order_id = ClientOrderId::from("O-CANCEL-161");
@@ -2194,7 +2214,7 @@ async fn order_notice_161_never_rejects_the_order(
         order.pending_cancel = pending_cancel;
     });
     let tasks = TaskGroup::new();
-    let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+    let client = tws.connect(7).await;
     fixture.set_venue(&client, tasks.spawner().unwrap());
     let notice = order_notice(
         order_id,
@@ -2213,9 +2233,7 @@ async fn order_notice_161_never_rejects_the_order(
         .cancel();
 
     wait_for_tasks(&tasks).await;
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&client).await;
 
     fixture.events.assert_no_event();
     assert_eq!(checks, 1);
@@ -6140,17 +6158,12 @@ async fn fill_of_order_published_canceled_opens_position() {
 #[tokio::test]
 async fn query_order_keeps_order_with_unconfirmed_cancel() {
     const ORDER_ID: i32 = QUERY_COMBO_ORDER_ID;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
 
-    let server = tokio::spawn(serve_order_query_venue(
-        listener,
-        Vec::new(),
-        no_execution_frames,
-        done_rx,
-    ));
-    let (client, mut receiver, spread_id) = create_query_test_client(port).await;
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_order_query_venue(listener, Vec::new(), no_execution_frames, done_rx)
+    })
+    .await;
+    let (client, mut receiver, spread_id) = create_query_test_client(tws.address.port()).await;
     let fixture = SessionFixture::for_client(&client);
     let client_order_id = ClientOrderId::from("O-COMBO");
     Box::pin(cancel_without_permanent_id(
@@ -6174,9 +6187,7 @@ async fn query_order_keeps_order_with_unconfirmed_cancel() {
     )
     .await
     .unwrap();
-    client.ib_client.as_ref().unwrap().disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(client.ib_client.as_ref().unwrap()).await;
 
     let events: Vec<_> = receiver.drain_events().iter().map(event_label).collect();
     assert_eq!(events, Vec::<&str>::new());
@@ -6188,16 +6199,11 @@ async fn query_order_keeps_order_with_unconfirmed_cancel() {
 #[tokio::test]
 async fn query_order_keeps_partly_filled_order_with_unconfirmed_cancel() {
     const ORDER_ID: i32 = QUERY_COMBO_ORDER_ID;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
 
-    let server = tokio::spawn(serve_order_query_venue(
-        listener,
-        Vec::new(),
-        combo_execution_frames,
-        done_rx,
-    ));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_order_query_venue(listener, Vec::new(), combo_execution_frames, done_rx)
+    })
+    .await;
     let cache = Rc::new(RefCell::new(Cache::default()));
     let order = OrderTestBuilder::new(OrderType::Limit)
         .instrument_id(create_test_option_spread().id)
@@ -6211,7 +6217,8 @@ async fn query_order_keeps_partly_filled_order_with_unconfirmed_cancel() {
         .borrow_mut()
         .add_order(order, None, Some(*IB_CLIENT_ID), false)
         .unwrap();
-    let (client, mut receiver, spread_id) = connect_query_test_client(port, cache).await;
+    let (client, mut receiver, spread_id) =
+        connect_query_test_client(tws.address.port(), cache).await;
     let fixture = SessionFixture::for_client(&client);
     let client_order_id = ClientOrderId::from("O-COMBO");
     Box::pin(cancel_without_permanent_id(
@@ -6234,9 +6241,7 @@ async fn query_order_keeps_partly_filled_order_with_unconfirmed_cancel() {
     )
     .await
     .unwrap();
-    client.ib_client.as_ref().unwrap().disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(client.ib_client.as_ref().unwrap()).await;
 
     let events = receiver.drain_events();
     let [ExecutionEvent::Order(OrderEventAny::Filled(fill))] = events.as_slice() else {
@@ -6255,26 +6260,17 @@ async fn order_recovery_cancels_again_order_listed_after_unconfirmed_cancel(
     #[case] cancel_pending: bool,
 ) {
     const ORDER_ID: i32 = 55;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let row =
         stock_order_frame_with_identity(ORDER_ID, 9_200, "Submitted", false, 1, "001", "O-HELD-55");
     let status = order_status_frame(ORDER_ID, 9_200, "Submitted", "", "0", 1);
 
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
-        vec![row, status],
-        Vec::new(),
-        no_execution_frames,
-        done_rx,
-    ));
+    let tws = FakeTws::order_lists(vec![row, status], Vec::new(), no_execution_frames).await;
     let mut fixture = SessionFixture::new();
     fixture
         .provider()
         .insert_test_instrument(equity_aapl().into(), 265_598, 1);
     let tasks = TaskGroup::new();
-    let client = Arc::new(Client::connect(&address.to_string(), 1).await.unwrap());
+    let client = tws.connect(1).await;
     fixture.set_venue(&client, tasks.spawner().unwrap());
     let client_order_id = ClientOrderId::from("O-HELD-55");
     Box::pin(cancel_without_permanent_id(
@@ -6297,9 +6293,7 @@ async fn order_recovery_cancels_again_order_listed_after_unconfirmed_cancel(
     tokio::time::timeout(Duration::from_secs(10), wait_for_tasks(&tasks))
         .await
         .unwrap();
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    let requests = server.await.unwrap();
+    let requests = tws.close_after(&client).await;
 
     let venue_order_id = VenueOrderId::from("PERM-9200");
     assert_eq!(
@@ -6330,9 +6324,6 @@ async fn order_recovery_cancels_again_order_listed_after_unconfirmed_cancel(
 #[tokio::test]
 async fn reports_leave_out_cancelled_row_of_order_with_unconfirmed_cancel() {
     const ORDER_ID: i32 = 55;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let row = stock_order_frame_with_identity(
         ORDER_ID,
         0,
@@ -6344,14 +6335,8 @@ async fn reports_leave_out_cancelled_row_of_order_with_unconfirmed_cancel() {
     );
     let status = order_status_frame(ORDER_ID, 0, "ApiCancelled", "", "0", 1);
 
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
-        vec![row, status],
-        Vec::new(),
-        no_execution_frames,
-        done_rx,
-    ));
-    let (client, mut receiver, _) = create_query_test_client(port).await;
+    let tws = FakeTws::order_lists(vec![row, status], Vec::new(), no_execution_frames).await;
+    let (client, mut receiver, _) = create_query_test_client(tws.address.port()).await;
     client
         .instrument_provider
         .insert_test_instrument(equity_aapl().into(), 265_598, 1);
@@ -6379,9 +6364,7 @@ async fn reports_leave_out_cancelled_row_of_order_with_unconfirmed_cancel() {
         .unwrap();
     let mass_status = client.generate_mass_status(None).await.unwrap().unwrap();
 
-    client.ib_client.as_ref().unwrap().disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(client.ib_client.as_ref().unwrap()).await;
     assert_eq!(reports, []);
     assert!(mass_status.order_reports().is_empty());
     assert!(receiver.drain_events().is_empty());
@@ -7927,8 +7910,6 @@ async fn presence_check_replays_deferred_terms_before_a_competing_live_echo() {
     let mut latest = deferred;
     latest.order.limit_price = Some(103.0);
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
     let row = stock_order_frame_with_identity(
         ORDER_ID,
         PERM_ID,
@@ -7938,18 +7919,10 @@ async fn presence_check_replays_deferred_terms_before_a_competing_live_echo() {
         "DU123",
         client_order_id.as_str(),
     );
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
 
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
-        vec![row],
-        Vec::new(),
-        no_execution_frames,
-        done_rx,
-    ));
-    let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
-    let tasks = TaskGroup::new();
-    fixture.set_venue(&client, tasks.spawner().unwrap());
+    let tws = FakeTws::order_lists(vec![row], Vec::new(), no_execution_frames).await;
+    let client = tws.connect(7).await;
+    let _tasks = fixture.start_venue(&client);
 
     let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
     let (competing_tx, competing_rx) = std::sync::mpsc::channel();
@@ -7997,9 +7970,7 @@ async fn presence_check_replays_deferred_terms_before_a_competing_live_echo() {
             .await
             .unwrap()
             .unwrap();
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    let requests = server.await.unwrap();
+    let requests = tws.close_after(&client).await;
 
     let accepted = fixture.events.next_accepted();
     assert_eq!(accepted.client_order_id, client_order_id);
@@ -10883,9 +10854,6 @@ async fn test_restored_fill_replay_keeps_tracked_quantity() {
             .unwrap();
     }
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let replies: Vec<(i32, ScriptedReply)> = vec![
         (
             REQUEST_OPEN_ORDERS,
@@ -10963,12 +10931,11 @@ async fn test_restored_fill_replay_keeps_tracked_quantity() {
         ),
     ];
 
-    let server = tokio::spawn(serve_scripted_recovery_venue(listener, replies, done_rx));
-    let socket = Arc::new(
-        Client::connect(&address.to_string(), NATIVE_CLIENT_ID)
-            .await
-            .unwrap(),
-    );
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_scripted_recovery_venue(listener, replies, done_rx)
+    })
+    .await;
+    let socket = tws.connect(NATIVE_CLIENT_ID).await;
     assert_eq!(
         client.get_highest_open_order_id(&socket).await.unwrap(),
         Some(ORDER_ID)
@@ -11007,9 +10974,7 @@ async fn test_restored_fill_replay_keeps_tracked_quantity() {
     };
     fixture.status(&status, 1).await;
     wait_for_tasks_within(&tasks, Duration::from_secs(12)).await;
-    socket.disconnect().await;
-    done_tx.send(()).unwrap();
-    let requests = server.await.unwrap();
+    let requests = tws.close_after(&socket).await;
 
     let expected_seed = (dec!(6), &AHashSet::from([trade_a]));
     assert_eq!(
@@ -11482,18 +11447,7 @@ async fn test_cancel_order_routes_permanent_id(
         }
         (reads, cancels)
     });
-    client.ib_client = Some(
-        crate::common::shared_client::get_or_connect(
-            "127.0.0.1",
-            port,
-            client.config.client_id,
-            5,
-            Duration::from_secs(5),
-            Some(0),
-        )
-        .await
-        .unwrap(),
-    );
+    client.ib_client = Some(connect_shared_client(port, client.config.client_id).await);
     client.session_established.store(true, Ordering::Relaxed);
     *client.next_order_id.lock() = 57;
     if rebound {
@@ -11645,8 +11599,7 @@ async fn test_cancel_refusal_arrives_before_the_send_completes() {
             .await
             .unwrap(),
     );
-    let tasks = TaskGroup::new();
-    fixture.set_venue(&client, tasks.spawner().unwrap());
+    let tasks = fixture.start_venue(&client);
     let mut updates = client.order_update_stream().await.unwrap();
 
     let (cancel, ()) = tokio::time::timeout(Duration::from_secs(5), async {
@@ -13940,17 +13893,14 @@ async fn test_process_order_update_stream_reconnect_gap_rejects_no_order() {
 #[rstest]
 #[tokio::test]
 async fn test_notice_event_reconnect_gap_steps_the_unconfirmed_orders_link() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-
-    let server = tokio::spawn(async move {
+    let fake_tws = FakeTws::start(|listener, done_rx| async move {
         let _socket = accept_fake_tws(&listener).await;
         let _ = done_rx.await;
-    });
+    })
+    .await;
     let mut fixture = SessionFixture::new();
     let tasks = TaskGroup::new();
-    let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+    let client = fake_tws.connect(7).await;
     fixture.set_venue(&client, tasks.spawner().unwrap());
     let held = UnconfirmedLink {
         tws: UnconfirmedTws::Up,
@@ -13967,9 +13917,7 @@ async fn test_notice_event_reconnect_gap_steps_the_unconfirmed_orders_link() {
     let stepped = fixture.orders().lock().unwrap().unconfirmed.link;
     assert_eq!(stepped, UnconfirmedLink::of(&client.link_state()));
     assert_ne!(stepped, held);
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    fake_tws.close_after(&client).await;
 }
 
 // TWS puts the type of the message that went over the rate in an error 100's ID (209 for contract
@@ -13977,12 +13925,9 @@ async fn test_notice_event_reconnect_gap_steps_the_unconfirmed_orders_link() {
 #[rstest]
 #[tokio::test]
 async fn test_message_rate_error_leaves_the_order_with_the_same_id() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
     let (subscribed, ready) = tokio::sync::oneshot::channel();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
 
-    let server = tokio::spawn(async move {
+    let tws = FakeTws::start(|listener, done_rx| async move {
         let mut socket = accept_fake_tws(&listener).await;
         ready.await.unwrap();
 
@@ -13999,7 +13944,8 @@ async fn test_message_rate_error_leaves_the_order_with_the_same_id() {
             socket.write_all(&frame).await.unwrap();
         }
         let _ = done_rx.await;
-    });
+    })
+    .await;
     let mut fixture = SessionFixture::new();
     let client_order_id = ClientOrderId::from("O-RATE");
     insert_tracked_order(
@@ -14009,7 +13955,7 @@ async fn test_message_rate_error_leaves_the_order_with_the_same_id() {
     );
 
     tokio::time::timeout(Duration::from_secs(10), async {
-        let client = Client::connect(&address.to_string(), 7).await.unwrap();
+        let client = tws.connect(7).await;
         let mut updates = client.order_update_stream().await.unwrap();
         let mut notices = client.notice_stream();
         subscribed.send(()).unwrap();
@@ -14064,9 +14010,7 @@ async fn test_message_rate_error_leaves_the_order_with_the_same_id() {
         }
         assert_eq!(global_notices, [(100, None), (2104, None)]);
 
-        client.disconnect().await;
-        done_tx.send(()).unwrap();
-        server.await.unwrap();
+        tws.close_after(&client).await;
     })
     .await
     .unwrap();
@@ -14129,16 +14073,11 @@ async fn test_order_update_stream_recovers_active_orders_after_missed_updates(
         (completed_orders.request, completed_orders.responses),
         (REQUEST_EXECUTIONS, Vec::new()),
     ];
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
 
-    let server = tokio::spawn(serve_recovery_venue(
-        listener,
-        exchanges.remove(0),
-        replies,
-        done_rx,
-    ));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_recovery_venue(listener, exchanges.remove(0), replies, done_rx)
+    })
+    .await;
 
     let instrument = equity_aapl();
     let instrument_id = instrument.id;
@@ -14162,7 +14101,7 @@ async fn test_order_update_stream_recovers_active_orders_after_missed_updates(
     let tasks = TaskGroup::new();
 
     tokio::time::timeout(Duration::from_secs(10), async {
-        let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+        let client = tws.connect(7).await;
         fixture.set_venue(&client, tasks.spawner().unwrap());
 
         if rebound_stream {
@@ -14202,9 +14141,7 @@ async fn test_order_update_stream_recovers_active_orders_after_missed_updates(
 
             wait_for_tasks(&tasks).await;
         }
-        client.disconnect().await;
-        done_tx.send(()).unwrap();
-        server.await.unwrap();
+        tws.close_after(&client).await;
     })
     .await
     .unwrap();
@@ -14361,10 +14298,10 @@ async fn test_notice_after_acceptance_resolves_order_listed_cancelled(
         (REQUEST_OPEN_ORDERS, open_orders.responses),
         (completed_orders.request, completed_orders.responses),
     ];
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(serve_recovery_venue(listener, start_api, replies, done_rx));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_recovery_venue(listener, start_api, replies, done_rx)
+    })
+    .await;
 
     let order_id = 1;
     let client_order_id = ClientOrderId::from("O-ENTRY");
@@ -14376,7 +14313,7 @@ async fn test_notice_after_acceptance_resolves_order_listed_cancelled(
     let tasks = TaskGroup::new();
 
     tokio::time::timeout(Duration::from_secs(10), async {
-        let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+        let client = tws.connect(7).await;
         fixture.set_venue(&client, tasks.spawner().unwrap());
         let notice = order_notice(order_id, notice_code, REJECTION_NOTICE);
 
@@ -14386,9 +14323,7 @@ async fn test_notice_after_acceptance_resolves_order_listed_cancelled(
             .unwrap();
 
         wait_for_tasks(&tasks).await;
-        client.disconnect().await;
-        done_tx.send(()).unwrap();
-        server.await.unwrap();
+        tws.close_after(&client).await;
     })
     .await
     .unwrap();
@@ -15565,8 +15500,7 @@ async fn test_link_restore_does_not_write_recovery_requests_to_replacement_socke
         let client = Arc::new(Client::connect(&address, 7).await.unwrap());
         let mut notices = client.notice_stream();
         let mut fixture = track_order_for_recovery();
-        let tasks = TaskGroup::new();
-        fixture.set_venue(&client, tasks.spawner().unwrap());
+        let tasks = fixture.start_venue(&client);
         let checked_generation = client.restored_outages().socket;
         subscribed.send(()).unwrap();
         apply_recovery_notice(&fixture, &mut notices, 1100).await;
@@ -15904,17 +15838,11 @@ async fn test_order_recovery_runs_one_pass_at_a_time() {
     let start_api = exchanges.remove(0);
     let open_orders = exchanges.remove(0);
     let completed_orders = exchanges.remove(0);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
 
-    let server = tokio::spawn(serve_counting_recovery_venue(
-        listener,
-        start_api,
-        open_orders,
-        completed_orders,
-        done_rx,
-    ));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_counting_recovery_venue(listener, start_api, open_orders, completed_orders, done_rx)
+    })
+    .await;
     let instrument = equity_aapl();
     let mut fixture = SessionFixture::with_account(7, "DU123");
     fixture
@@ -15928,7 +15856,7 @@ async fn test_order_recovery_runs_one_pass_at_a_time() {
     let passes = tokio::time::timeout(
         Duration::from_secs(10),
         Box::pin(async {
-            let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+            let client = tws.connect(7).await;
             fixture.set_venue(&client, tasks.spawner().unwrap());
             let lag = || Ok(SubscriptionItem::Gap(Gap::Lagged { skipped: 3 }));
             let mut subscription = futures_util::stream::iter([lag(), lag(), lag()]);
@@ -15937,8 +15865,8 @@ async fn test_order_recovery_runs_one_pass_at_a_time() {
 
             wait_for_tasks(&tasks).await;
             client.disconnect().await;
-            done_tx.send(()).unwrap();
-            server.await.unwrap()
+            tws.done.send(()).unwrap();
+            tws.server.await.unwrap()
         }),
     )
     .await
@@ -15973,17 +15901,11 @@ async fn test_order_recovery_reply_lag_starts_at_most_one_pass(
     let pair = open_orders.responses.clone();
     open_orders.responses = (0..orders).flat_map(|_| pair.clone()).collect();
     open_orders.responses.push(end);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
 
-    let server = tokio::spawn(serve_counting_recovery_venue(
-        listener,
-        start_api,
-        open_orders,
-        completed_orders,
-        done_rx,
-    ));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_counting_recovery_venue(listener, start_api, open_orders, completed_orders, done_rx)
+    })
+    .await;
     let instrument = equity_aapl();
     let mut fixture = SessionFixture::with_account(7, "DU123");
     fixture
@@ -15997,7 +15919,7 @@ async fn test_order_recovery_reply_lag_starts_at_most_one_pass(
     let counted = tokio::time::timeout(
         Duration::from_secs(60),
         Box::pin(async {
-            let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+            let client = tws.connect(7).await;
             fixture.set_venue(&client, tasks.spawner().unwrap());
             let updates = client.order_update_stream().await.unwrap();
             let first =
@@ -16020,8 +15942,8 @@ async fn test_order_recovery_reply_lag_starts_at_most_one_pass(
             drop(subscription);
             let _ = tokio::time::timeout(Duration::from_secs(10), wait_for_tasks(&tasks)).await;
             client.disconnect().await;
-            done_tx.send(()).unwrap();
-            server.await.unwrap()
+            tws.done.send(()).unwrap();
+            tws.server.await.unwrap()
         }),
     )
     .await
@@ -16040,11 +15962,7 @@ async fn test_order_recovery_reply_lag_starts_at_most_one_pass(
 async fn test_notice_stream_lag_does_not_lose_a_1104(#[case] farm_notices: usize) {
     use tokio::io::AsyncWriteExt;
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-
-    let server = tokio::spawn(async move {
+    let tws = FakeTws::start(|listener, done_rx| async move {
         let mut socket = accept_fake_tws(&listener).await;
         socket
             .write_all(&error_frame(-1, 1104, "Pending to create 1 orders: 55"))
@@ -16062,8 +15980,9 @@ async fn test_notice_stream_lag_does_not_lose_a_1104(#[case] farm_notices: usize
                 .unwrap();
         }
         let _ = done_rx.await;
-    });
-    let client = Client::connect(&address.to_string(), 7).await.unwrap();
+    })
+    .await;
+    let client = tws.connect(7).await;
     let mut notices = client.notice_stream();
     let fixture = SessionFixture::with_account(7, "DU123");
     let order = create_tracked_order_context(ClientOrderId::from("O-NAMED-55"), equity_aapl().id);
@@ -16081,9 +16000,7 @@ async fn test_notice_stream_lag_does_not_lose_a_1104(#[case] farm_notices: usize
             .handle_notice_event(&event, UnixNanos::new(1))
             .unwrap();
     }
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&client).await;
 
     assert_eq!(lagged, farm_notices > 1_000);
     assert!(fixture.orders().lock().unwrap().unconfirmed.contains(55));
@@ -17357,17 +17274,12 @@ async fn test_held_leg_discard_confirms_on_the_202_with_the_permanent_id_of_its_
 #[rstest]
 #[tokio::test]
 async fn test_a_dropped_202_is_settled_by_the_check_of_the_status_that_follows() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
+    let tws = FakeTws::order_lists(
         Vec::new(),
         vec![stock_order_frame(11, 101, "Cancelled", true)],
         no_execution_frames,
-        done_rx,
-    ));
+    )
+    .await;
     let mut fixture = SessionFixture::with_account(7, "DU123");
     let parent_id = ClientOrderId::from("O-SWEEP-11");
     let mut parent = create_tracked_order_context(parent_id, equity_aapl().id);
@@ -17394,7 +17306,7 @@ async fn test_a_dropped_202_is_settled_by_the_check_of_the_status_that_follows()
         assert!(state.order_notice_route_ambiguous(11));
     }
     let tasks = TaskGroup::new();
-    let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+    let client = tws.connect(7).await;
     fixture.set_venue(&client, tasks.spawner().unwrap());
 
     fixture.notice(
@@ -17419,9 +17331,7 @@ async fn test_a_dropped_202_is_settled_by_the_check_of_the_status_that_follows()
     tokio::time::timeout(Duration::from_secs(10), wait_for_tasks(&tasks))
         .await
         .unwrap();
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&client).await;
 
     let canceled = fixture.events.next_canceled();
     assert_eq!(after_202, 0);
@@ -17457,8 +17367,7 @@ async fn test_a_repeated_status_is_read_again_after_its_check_failed() {
         equity_aapl().id,
         |_| {},
     );
-    let tasks = TaskGroup::new();
-    fixture.set_venue(&client, tasks.spawner().unwrap());
+    let tasks = fixture.start_venue(&client);
 
     for _ in 0..2 {
         fixture
@@ -17777,9 +17686,6 @@ async fn test_reconnect_reads_pair_each_open_row_with_its_status(
     #[case] paired: bool,
     #[case] held: bool,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let completed_orders = if completed_unmodeled {
         vec![stock_order_frame_with_text(
             7200,
@@ -17798,13 +17704,7 @@ async fn test_reconnect_reads_pair_each_open_row_with_its_status(
         Vec::new()
     };
 
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
-        open_orders,
-        completed_orders,
-        no_execution_frames,
-        done_rx,
-    ));
+    let tws = FakeTws::order_lists(open_orders, completed_orders, no_execution_frames).await;
     let fixture = SessionFixture::with_account(7, "DU123");
     fixture.track(
         7200,
@@ -17820,14 +17720,12 @@ async fn test_reconnect_reads_pair_each_open_row_with_its_status(
         .get_mut(&7200)
         .unwrap()
         .pending = None;
-    let client = Client::connect(&address.to_string(), 7).await.unwrap();
+    let client = tws.connect(7).await;
 
     let rows = read_client_orders(&client, Duration::from_secs(5))
         .await
         .unwrap();
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&client).await;
     let start = tokio::time::Instant::now();
     let mut state = fixture.orders().lock().unwrap();
     let _ = state
@@ -17873,17 +17771,7 @@ async fn test_status_only_api_pending_counts_as_a_listed_row(
     #[case] statuses: Vec<Option<i32>>,
     #[case] class: ListedIs,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
-        open_orders,
-        Vec::new(),
-        no_execution_frames,
-        done_rx,
-    ));
+    let tws = FakeTws::order_lists(open_orders, Vec::new(), no_execution_frames).await;
     let fixture = SessionFixture::with_account(7, "DU123");
     fixture.track(
         7200,
@@ -17899,14 +17787,12 @@ async fn test_status_only_api_pending_counts_as_a_listed_row(
         .get_mut(&7200)
         .unwrap()
         .pending = None;
-    let client = Client::connect(&address.to_string(), 7).await.unwrap();
+    let client = tws.connect(7).await;
 
     let rows = read_client_orders(&client, Duration::from_secs(5))
         .await
         .unwrap();
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&client).await;
     let start = tokio::time::Instant::now();
     let mut state = fixture.orders().lock().unwrap();
     let _ = state
@@ -18126,21 +18012,16 @@ fn cancel_notice(code: i32) -> Notice {
 #[rstest]
 #[tokio::test]
 async fn test_checks_that_settle_a_cancel_are_not_held_back_by_the_cooldown() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
+    let tws = FakeTws::order_lists(
         vec![stock_order_frame(7200, 9_200, "Submitted", false)],
         Vec::new(),
         no_execution_frames,
-        done_rx,
-    ));
+    )
+    .await;
     let mut fixture = SessionFixture::with_account(7, "DU123");
     order_with_cancel_pending(&fixture);
     let tasks = TaskGroup::new();
-    let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+    let client = tws.connect(7).await;
     fixture.set_venue(&client, tasks.spawner().unwrap());
     let mut rejected = Vec::new();
     let mut started = Vec::new();
@@ -18161,9 +18042,7 @@ async fn test_checks_that_settle_a_cancel_are_not_held_back_by_the_cooldown() {
         );
         reopen_cancel(&fixture);
     }
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&client).await;
 
     assert_eq!(
         (rejected, started),
@@ -18236,13 +18115,11 @@ async fn test_presence_check_leaves_the_order_working_when_the_read_times_out(
     #[case] cancel: bool,
     #[case] expected_events: &[&str],
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(serve_unanswering_venue(listener, done_rx, None));
+    let tws =
+        FakeTws::start(|listener, done_rx| serve_unanswering_venue(listener, done_rx, None)).await;
     let mut fixture = SessionFixture::with_account(7, "DU123");
     let tasks = TaskGroup::new();
-    let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+    let client = tws.connect(7).await;
     fixture.set_venue(&client, tasks.spawner().unwrap());
     fixture.session.venue.as_mut().unwrap().request_timeout_secs = 1;
 
@@ -18273,9 +18150,7 @@ async fn test_presence_check_leaves_the_order_working_when_the_read_times_out(
     tokio::time::timeout(Duration::from_secs(20), wait_for_tasks(&tasks))
         .await
         .unwrap();
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&client).await;
 
     let events: Vec<_> = fixture
         .events
@@ -18451,17 +18326,7 @@ async fn test_rejection_code_after_an_advisory_reads_ibs_lists(
     #[case] advisory: bool,
     #[case] checks: usize,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
-        Vec::new(),
-        Vec::new(),
-        no_execution_frames,
-        done_rx,
-    ));
+    let tws = FakeTws::order_lists(Vec::new(), Vec::new(), no_execution_frames).await;
     let mut fixture = SessionFixture::with_account(7, "DU123");
     fixture.track(
         7200,
@@ -18470,7 +18335,7 @@ async fn test_rejection_code_after_an_advisory_reads_ibs_lists(
         |_| {},
     );
     let tasks = TaskGroup::new();
-    let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+    let client = tws.connect(7).await;
     fixture.set_venue(&client, tasks.spawner().unwrap());
 
     if advisory {
@@ -18491,9 +18356,7 @@ async fn test_rejection_code_after_an_advisory_reads_ibs_lists(
     tokio::time::timeout(Duration::from_secs(10), wait_for_tasks(&tasks))
         .await
         .unwrap();
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&client).await;
 
     let rejected = fixture.events.next_rejected();
     fixture.events.assert_no_event();
@@ -18521,17 +18384,12 @@ async fn test_rejection_code_after_an_advisory_reads_ibs_lists(
 #[rstest]
 #[tokio::test]
 async fn test_presence_checks_without_a_reason_keep_a_cooldown() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
+    let tws = FakeTws::order_lists(
         vec![stock_order_frame(7200, 9_200, "Submitted", false)],
         Vec::new(),
         no_execution_frames,
-        done_rx,
-    ));
+    )
+    .await;
     let mut fixture = SessionFixture::with_account(7, "DU123");
     fixture.track(
         7200,
@@ -18545,7 +18403,7 @@ async fn test_presence_checks_without_a_reason_keep_a_cooldown() {
         },
     );
     let tasks = TaskGroup::new();
-    let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+    let client = tws.connect(7).await;
     fixture.set_venue(&client, tasks.spawner().unwrap());
     let notice = order_notice(7200, 135, "Order not found");
     let mut started = Vec::new();
@@ -18567,9 +18425,7 @@ async fn test_presence_checks_without_a_reason_keep_a_cooldown() {
     tokio::time::timeout(Duration::from_secs(10), wait_for_tasks(&tasks))
         .await
         .unwrap();
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&client).await;
 
     assert_eq!(started, [1, 1, 2, 2]);
     fixture.events.assert_no_event();
@@ -20956,21 +20812,21 @@ async fn test_cancel_incarnation_group_archived_during_refresh_sends_nothing() {
     let open_orders_end = exchanges[1].responses.last().unwrap().clone();
     let completed_orders_end = exchanges[2].responses.last().unwrap().clone();
     let start_api = exchanges.into_iter().next().unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
     let (archived_tx, archived_rx) = tokio::sync::oneshot::channel();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
 
-    let server = tokio::spawn(serve_refresh_venue(
-        listener,
-        start_api,
-        open_orders_end,
-        completed_orders_end,
-        started_tx,
-        archived_rx,
-        done_rx,
-    ));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_refresh_venue(
+            listener,
+            start_api,
+            open_orders_end,
+            completed_orders_end,
+            started_tx,
+            archived_rx,
+            done_rx,
+        )
+    })
+    .await;
 
     let mut fixture = SessionFixture::with_account(NATIVE_CLIENT_ID, "DU123");
     let parent_id = ClientOrderId::from("O-PRIMARY");
@@ -20997,7 +20853,7 @@ async fn test_cancel_incarnation_group_archived_during_refresh_sends_nothing() {
     }
 
     let outcome = tokio::time::timeout(Duration::from_secs(10), async {
-        let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+        let client = tws.connect(7).await;
         let archive = async {
             started_rx.await.unwrap();
             let mut state = fixture.orders().lock().unwrap();
@@ -21023,9 +20879,7 @@ async fn test_cancel_incarnation_group_archived_during_refresh_sends_nothing() {
             ),
             archive
         );
-        client.disconnect().await;
-        done_tx.send(()).unwrap();
-        server.await.unwrap();
+        tws.close_after(&client).await;
         outcome
     })
     .await
@@ -22120,9 +21974,6 @@ fn spread_order_report_ignores_a_cached_zero_permanent_id() {
 #[case::completed_order(true)]
 #[tokio::test]
 async fn spread_mass_status_uses_broker_identity_over_order_reference(#[case] completed: bool) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let row = combo_open_order_frame_with_ref("Filled", 1, 1, "O-123:hedge");
     let (open_orders, completed_orders) = if completed {
         (Vec::new(), vec![combo_completed_frame(&row)])
@@ -22130,15 +21981,13 @@ async fn spread_mass_status_uses_broker_identity_over_order_reference(#[case] co
         (vec![row], Vec::new())
     };
 
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
-        open_orders,
-        completed_orders,
-        |id| combo_fill_frames(id, Some("O-123:hedge"), true),
-        done_rx,
-    ));
+    let tws = FakeTws::order_lists(open_orders, completed_orders, |id| {
+        combo_fill_frames(id, Some("O-123:hedge"), true)
+    })
+    .await;
     let cache = Rc::new(RefCell::new(Cache::default()));
-    let (client, _events, spread_id) = connect_query_test_client(port, cache.clone()).await;
+    let (client, _events, spread_id) =
+        connect_query_test_client(tws.address.port(), cache.clone()).await;
     let account_id = client.core.account_id;
     let parent_id = ClientOrderId::from("O-123");
     let hedge_id = ClientOrderId::from("O-123:hedge");
@@ -22189,9 +22038,7 @@ async fn spread_mass_status_uses_broker_identity_over_order_reference(#[case] co
     }
     let hedge_before = cache.borrow().order_owned(&hedge_id).unwrap();
     let mass_status = client.generate_mass_status(None).await.unwrap().unwrap();
-    client.ib_client.as_ref().unwrap().disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(client.ib_client.as_ref().unwrap()).await;
 
     let clock = Rc::new(RefCell::new(VirtualClock::new()));
     let mut engine = ExecutionEngine::new(clock.clone(), cache.clone(), None);
@@ -23474,21 +23321,15 @@ async fn test_mass_status_handles_unresolved_open_bag_by_status(
     #[case] status: &str,
     #[case] expected_error: Option<&str>,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
+    let tws = FakeTws::order_lists(
         vec![order_frame_with_unresolved_bag(status, false)],
         vec![],
         no_execution_frames,
-        done_rx,
-    ));
-    let (client, _, _) = create_query_test_client(port).await;
+    )
+    .await;
+    let (client, _, _) = create_query_test_client(tws.address.port()).await;
     let result = client.generate_mass_status(Some(60)).await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close().await;
 
     if let Some(expected) = expected_error {
         assert_eq!(result.unwrap_err().to_string(), expected);
@@ -23509,25 +23350,15 @@ async fn test_startup_report_window_reflects_skipped_completed_orders(
 ) {
     const LOOKBACK_MINS: u64 = 60;
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let completed_orders = skipped_completed_order
         .then(|| order_frame_with_unresolved_bag("Filled", true))
         .into_iter()
         .collect();
 
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
-        vec![],
-        completed_orders,
-        no_execution_frames,
-        done_rx,
-    ));
-    let (client, _, _) = create_query_test_client(port).await;
+    let tws = FakeTws::order_lists(vec![], completed_orders, no_execution_frames).await;
+    let (client, _, _) = create_query_test_client(tws.address.port()).await;
     let mass_status = client.generate_mass_status(Some(LOOKBACK_MINS)).await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close().await;
 
     let mass_status = mass_status.unwrap().unwrap();
     let lookback = DurationNanos::from_mins(LOOKBACK_MINS);
@@ -23570,9 +23401,6 @@ async fn test_startup_handles_missing_expected_commission(
     #[case] completed_status: Option<&str>,
     #[case] expected_error: Option<&str>,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let order_frame =
         |status, completed| stock_order_frame(61, ROUTED_ORDER_PERM_ID, status, completed);
     let open_orders = open_status
@@ -23584,19 +23412,17 @@ async fn test_startup_handles_missing_expected_commission(
         .into_iter()
         .collect();
 
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
+    let tws = FakeTws::order_lists(
         open_orders,
         completed_orders,
         aapl_arca_execution_without_commission,
-        done_rx,
-    ));
-    let (client, _, _) = create_query_test_client(port).await;
+    )
+    .await;
+    let (client, _, _) = create_query_test_client(tws.address.port()).await;
     insert_aapl_routes(&client.instrument_provider);
     let lookback_mins = commission_test_lookback();
     let result = client.generate_mass_status(Some(lookback_mins)).await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close().await;
 
     if let Some(expected) = expected_error {
         assert_eq!(result.unwrap_err().to_string(), expected);
@@ -23627,9 +23453,6 @@ async fn test_startup_uses_newer_terminal_evidence_for_working_order(
     #[case] account: &str,
     #[case] expected: Option<OrderStatus>,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let open = stock_order_frame_with_text(
         61,
         ROUTED_ORDER_PERM_ID,
@@ -23657,20 +23480,18 @@ async fn test_startup_uses_newer_terminal_evidence_for_working_order(
         None,
     );
 
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
+    let tws = FakeTws::order_lists(
         vec![open],
         vec![completed],
         aapl_arca_execution_without_commission,
-        done_rx,
-    ));
-    let (client, _, _) = create_query_test_client(port).await;
+    )
+    .await;
+    let (client, _, _) = create_query_test_client(tws.address.port()).await;
     insert_aapl_routes(&client.instrument_provider);
     let result = client
         .generate_mass_status(Some(commission_test_lookback()))
         .await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close().await;
 
     if let Some(expected) = expected {
         let mass_status = result.unwrap().unwrap();
@@ -23692,21 +23513,15 @@ async fn test_startup_uses_newer_terminal_evidence_for_working_order(
 #[rstest]
 #[tokio::test]
 async fn test_startup_skips_unresolved_open_order_confirmed_terminal() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
+    let tws = FakeTws::order_lists(
         vec![order_frame_with_unresolved_bag("Submitted", false)],
         vec![order_frame_with_unresolved_bag("Cancelled", true)],
         no_execution_frames,
-        done_rx,
-    ));
-    let (client, _, _) = create_query_test_client(port).await;
+    )
+    .await;
+    let (client, _, _) = create_query_test_client(tws.address.port()).await;
     let result = client.generate_mass_status(Some(60)).await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close().await;
 
     let mass_status = result.unwrap().unwrap();
     assert!(mass_status.order_reports().is_empty());
@@ -23740,23 +23555,14 @@ async fn test_startup_uses_cached_terminal_order_for_missing_fee(
     #[case] aged_out: bool,
     #[case] error: Option<&str>,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let open = (!aged_out)
         .then(|| stock_order_frame(61, ROUTED_ORDER_PERM_ID, "Submitted", false))
         .into_iter()
         .collect();
 
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
-        open,
-        vec![],
-        aapl_arca_execution_without_commission,
-        done_rx,
-    ));
+    let tws = FakeTws::order_lists(open, vec![], aapl_arca_execution_without_commission).await;
     let cache = Rc::new(RefCell::new(Cache::default()));
-    let (client, _, _) = connect_query_test_client(port, cache.clone()).await;
+    let (client, _, _) = connect_query_test_client(tws.address.port(), cache.clone()).await;
     insert_aapl_routes(&client.instrument_provider);
     let account = AccountId::from(cached_account);
     let id = VenueOrderId::from(cached_venue_id);
@@ -23784,8 +23590,7 @@ async fn test_startup_uses_cached_terminal_order_for_missing_fee(
     let result = client
         .generate_mass_status(Some(commission_test_lookback()))
         .await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close().await;
 
     if let Some(error) = error {
         assert_eq!(result.unwrap_err().to_string(), error);
@@ -23808,30 +23613,21 @@ async fn test_startup_uses_unresolved_terminal_bag_for_leg_missing_fee(
     #[case] account: &str,
     #[case] pass: bool,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let mut completed =
         stock_order_frame_with_identity(0, TEST_COMBO_PERM_ID, "Filled", true, 0, account, "O-BAG");
     replace_order_frame_security_type(&mut completed, b"BAG");
 
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
-        vec![],
-        vec![completed],
-        |id| {
-            let mut rows = combo_execution_frames(id);
-            assert_eq!(frame_message_id(&rows.remove(3)[4..]), 259);
-            rows
-        },
-        done_rx,
-    ));
-    let (client, _, spread_id) = create_query_test_client(port).await;
+    let tws = FakeTws::order_lists(vec![], vec![completed], |id| {
+        let mut rows = combo_execution_frames(id);
+        assert_eq!(frame_message_id(&rows.remove(3)[4..]), 259);
+        rows
+    })
+    .await;
+    let (client, _, spread_id) = create_query_test_client(tws.address.port()).await;
     let result = client
         .generate_mass_status(Some(commission_test_lookback()))
         .await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close().await;
 
     if pass {
         let mass_status = result.unwrap().unwrap();
@@ -23871,9 +23667,6 @@ async fn test_startup_uses_unresolved_terminal_bag_for_leg_missing_fee(
 async fn test_startup_respects_security_type_filter_on_account_wide_orders(#[case] excluded: bool) {
     let _ = log::set_logger(&RECOVERY_WARNINGS);
     log::set_max_level(log::LevelFilter::Warn);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let mut open = stock_order_frame_with_identity(
         17_923,
         51_923,
@@ -23885,14 +23678,8 @@ async fn test_startup_respects_security_type_filter_on_account_wide_orders(#[cas
     );
     replace_order_frame_security_type(&mut open, b"OPT");
 
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
-        vec![open],
-        vec![],
-        no_execution_frames,
-        done_rx,
-    ));
-    let (mut client, _, _) = create_query_test_client(port).await;
+    let tws = FakeTws::order_lists(vec![open], vec![], no_execution_frames).await;
+    let (mut client, _, _) = create_query_test_client(tws.address.port()).await;
     client.config.fetch_all_open_orders = true;
     client.instrument_provider = Arc::new(
         InteractiveBrokersInstrumentProvider::new(InteractiveBrokersInstrumentProviderConfig {
@@ -23909,8 +23696,7 @@ async fn test_startup_respects_security_type_filter_on_account_wide_orders(#[cas
     );
 
     let result = client.generate_mass_status(Some(60)).await;
-    done_tx.send(()).unwrap();
-    let requests = server.await.unwrap();
+    let requests = tws.close().await;
 
     assert!(requests.contains(&REQUEST_ALL_OPEN_ORDERS));
 
@@ -23953,27 +23739,19 @@ fn aapl_arca_execution_without_commission(request_id: i32) -> Vec<Vec<u8>> {
 #[case::standalone(false)]
 #[tokio::test]
 async fn test_fill_reports_reread_executions_for_missing_commission(#[case] startup: bool) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let completed = stock_order_frame(61, ROUTED_ORDER_PERM_ID, "Filled", true);
     let mut reads = 0;
 
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
-        vec![],
-        vec![completed],
-        move |request_id| {
-            reads += 1;
-            if reads == 1 {
-                aapl_arca_execution_without_commission(request_id)
-            } else {
-                aapl_arca_execution_frames(request_id)
-            }
-        },
-        done_rx,
-    ));
-    let (client, _, _) = create_query_test_client(port).await;
+    let tws = FakeTws::order_lists(vec![], vec![completed], move |request_id| {
+        reads += 1;
+        if reads == 1 {
+            aapl_arca_execution_without_commission(request_id)
+        } else {
+            aapl_arca_execution_frames(request_id)
+        }
+    })
+    .await;
+    let (client, _, _) = create_query_test_client(tws.address.port()).await;
     insert_aapl_routes(&client.instrument_provider);
     let lookback_mins = commission_test_lookback();
     let (fills, complete) = if startup {
@@ -23993,8 +23771,7 @@ async fn test_fill_reports_reread_executions_for_missing_commission(#[case] star
             .unwrap();
         (reports, None)
     };
-    done_tx.send(()).unwrap();
-    let requests = server.await.unwrap();
+    let requests = tws.close().await;
     let [fill] = fills.as_slice() else {
         panic!("expected one fill");
     };
@@ -24014,27 +23791,19 @@ async fn test_fill_reports_reread_executions_for_missing_commission(#[case] star
 #[rstest]
 #[tokio::test]
 async fn test_order_details_rereads_executions_for_missing_commission() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let completed = stock_order_frame(61, ROUTED_ORDER_PERM_ID, "Filled", true);
     let mut reads = 0;
 
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
-        vec![],
-        vec![completed],
-        move |request_id| {
-            reads += 1;
-            if reads == 1 {
-                aapl_arca_execution_without_commission(request_id)
-            } else {
-                aapl_arca_execution_frames(request_id)
-            }
-        },
-        done_rx,
-    ));
-    let ib = Client::connect(&address.to_string(), 7).await.unwrap();
+    let tws = FakeTws::order_lists(vec![], vec![completed], move |request_id| {
+        reads += 1;
+        if reads == 1 {
+            aapl_arca_execution_without_commission(request_id)
+        } else {
+            aapl_arca_execution_frames(request_id)
+        }
+    })
+    .await;
+    let ib = tws.connect(7).await;
     let fixture = SessionFixture::with_account(7, "DU123");
     insert_aapl_routes(fixture.provider());
     let details = fixture
@@ -24049,9 +23818,7 @@ async fn test_order_details_rereads_executions_for_missing_commission() {
             None,
         )
         .await;
-    ib.disconnect().await;
-    done_tx.send(()).unwrap();
-    let requests = server.await.unwrap();
+    let requests = tws.close_after(&ib).await;
     let (_, fills) = details.unwrap().unwrap();
     let fills = identify_fills(fills);
     let [fill] = fills.as_slice() else {
@@ -24112,11 +23879,7 @@ async fn interrupted_executions_fail_report_collection(#[case] mass_status: bool
 #[rstest]
 #[tokio::test]
 async fn execution_report_retries_after_reconnect() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(async move {
+    let tws = FakeTws::start(|listener, done_rx| async move {
         let mut socket = accept_fake_tws(&listener).await;
         let first = read_ib_frame(&mut socket).await.unwrap();
         assert_eq!(frame_message_id(&first), REQUEST_EXECUTIONS);
@@ -24136,10 +23899,11 @@ async fn execution_report_retries_after_reconnect() {
             socket.write_all(&row).await.unwrap();
         }
         let _ = done_rx.await;
-    });
+    })
+    .await;
     let socket = Arc::new(
         Client::builder()
-            .address(address.to_string())
+            .address(tws.address.to_string())
             .client_id(7)
             .max_reconnect_attempts(2)
             .connect()
@@ -24159,9 +23923,9 @@ async fn execution_report_retries_after_reconnect() {
         .generate_fill_evidence(create_test_fills_cmd())
         .await;
     socket.disconnect().await;
-    let _ = done_tx.send(());
+    let _ = tws.done.send(());
     let evidence = result.expect("the execution dump must succeed after reconnect");
-    server.await.unwrap();
+    tws.server.await.unwrap();
 
     assert_eq!(evidence.reports.len(), 1);
     assert_eq!(
@@ -24182,11 +23946,7 @@ async fn position_report_retries_incomplete_snapshots(
     #[case] expect_success: bool,
     #[case] expire_retry_budget: bool,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(async move {
+    let tws = FakeTws::start(|listener, done_rx| async move {
         let mut socket = accept_fake_tws(&listener).await;
         let mut done_rx = done_rx;
         let mut requests = 0;
@@ -24237,10 +23997,11 @@ async fn position_report_retries_incomplete_snapshots(
             }
         }
         requests
-    });
+    })
+    .await;
     let socket = Arc::new(
         Client::builder()
-            .address(address.to_string())
+            .address(tws.address.to_string())
             .client_id(7)
             .channel_capacity(2)
             .connect()
@@ -24275,8 +24036,7 @@ async fn position_report_retries_incomplete_snapshots(
         } => panic!("the position replay did not finish"),
     };
     tokio::time::resume();
-    done_tx.send(()).unwrap();
-    let requests = server.await.unwrap();
+    let requests = tws.close().await;
     socket.disconnect().await;
 
     if expect_success {
@@ -24461,20 +24221,21 @@ async fn test_generate_position_status_reports_omits_unresolvable_positions() {
         proto_bytes_field(&mut contract, 10, b"EUR");
         contract
     };
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
 
-    let server = tokio::spawn(serve_positions_venue(
-        listener,
-        start_api,
-        vec![
-            (warrant(700_001), b"5", 1.25),
-            (aapl_contract_proto(b"SMART"), b"100", 150.0),
-            (warrant(700_002), b"0", 0.0),
-        ],
-        done_rx,
-    ));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_positions_venue(
+            listener,
+            start_api,
+            vec![
+                (warrant(700_001), b"5", 1.25),
+                (aapl_contract_proto(b"SMART"), b"100", 150.0),
+                (warrant(700_002), b"0", 0.0),
+            ],
+            done_rx,
+        )
+    })
+    .await;
+    let port = tws.address.port();
 
     let instrument_provider = Arc::new(
         InteractiveBrokersInstrumentProvider::new(InteractiveBrokersInstrumentProviderConfig {
@@ -24512,22 +24273,10 @@ async fn test_generate_position_status_reports_omits_unresolvable_positions() {
         .unwrap();
 
     let reports = tokio::time::timeout(Duration::from_secs(10), async {
-        client.ib_client = Some(
-            crate::common::shared_client::get_or_connect(
-                "127.0.0.1",
-                port,
-                7,
-                5,
-                Duration::from_secs(5),
-                Some(0),
-            )
-            .await
-            .unwrap(),
-        );
+        client.ib_client = Some(connect_shared_client(port, 7).await);
         let reports = client.generate_position_status_reports(&cmd).await.unwrap();
         client.ib_client.take().unwrap().disconnect().await;
-        done_tx.send(()).unwrap();
-        server.await.unwrap();
+        tws.close().await;
         reports
     })
     .await
@@ -24556,16 +24305,17 @@ async fn test_generate_position_status_reports_fails_on_unanswered_contract_deta
     ))
     .unwrap();
     let start_api = exchanges.into_iter().next().unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
 
-    let server = tokio::spawn(serve_positions_venue(
-        listener,
-        start_api,
-        vec![(aapl_contract_proto(b"NASDAQ"), b"100", 150.0)],
-        done_rx,
-    ));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_positions_venue(
+            listener,
+            start_api,
+            vec![(aapl_contract_proto(b"NASDAQ"), b"100", 150.0)],
+            done_rx,
+        )
+    })
+    .await;
+    let port = tws.address.port();
     let core = ExecutionClientCore::new(
         TraderId::from("TESTER-001"),
         *IB_CLIENT_ID,
@@ -24591,22 +24341,10 @@ async fn test_generate_position_status_reports_fails_on_unanswered_contract_deta
         .unwrap();
 
     let result = tokio::time::timeout(Duration::from_secs(10), async {
-        client.ib_client = Some(
-            crate::common::shared_client::get_or_connect(
-                "127.0.0.1",
-                port,
-                7,
-                5,
-                Duration::from_secs(5),
-                Some(0),
-            )
-            .await
-            .unwrap(),
-        );
+        client.ib_client = Some(connect_shared_client(port, 7).await);
         let result = client.generate_position_status_reports(&cmd).await;
         client.ib_client.take().unwrap().disconnect().await;
-        done_tx.send(()).unwrap();
-        server.await.unwrap();
+        tws.close().await;
         result
     })
     .await
@@ -24649,16 +24387,17 @@ async fn test_generate_position_status_reports_attributes_routed_stock_position(
     proto_bytes_field(&mut sap_contract, 8, b"IBIS");
     proto_bytes_field(&mut sap_contract, 10, b"EUR");
     proto_bytes_field(&mut sap_contract, 11, b"SAP");
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
 
-    let server = tokio::spawn(serve_positions_venue(
-        listener,
-        start_api,
-        vec![(sap_contract, b"3", 180.0)],
-        done_rx,
-    ));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_positions_venue(
+            listener,
+            start_api,
+            vec![(sap_contract, b"3", 180.0)],
+            done_rx,
+        )
+    })
+    .await;
+    let port = tws.address.port();
 
     let instrument_provider = create_test_instrument_provider();
     let account_id = AccountId::from("IB-DU123");
@@ -24749,22 +24488,10 @@ async fn test_generate_position_status_reports_attributes_routed_stock_position(
         .unwrap();
 
     let reports = tokio::time::timeout(Duration::from_secs(10), async {
-        client.ib_client = Some(
-            crate::common::shared_client::get_or_connect(
-                "127.0.0.1",
-                port,
-                7,
-                5,
-                Duration::from_secs(5),
-                Some(0),
-            )
-            .await
-            .unwrap(),
-        );
+        client.ib_client = Some(connect_shared_client(port, 7).await);
         let reports = client.generate_position_status_reports(&cmd).await.unwrap();
         client.ib_client.take().unwrap().disconnect().await;
-        done_tx.send(()).unwrap();
-        server.await.unwrap();
+        tws.close().await;
         reports
     })
     .await
@@ -24982,18 +24709,7 @@ async fn test_occ_alias_position_reports(
     });
 
     let reports = tokio::time::timeout(Duration::from_secs(10), async {
-        client.ib_client = Some(
-            crate::common::shared_client::get_or_connect(
-                "127.0.0.1",
-                port,
-                7,
-                5,
-                Duration::from_secs(5),
-                Some(0),
-            )
-            .await
-            .unwrap(),
-        );
+        client.ib_client = Some(connect_shared_client(port, 7).await);
 
         if targeted {
             let cmd = GeneratePositionStatusReportsBuilder::default()
@@ -25065,17 +24781,18 @@ async fn test_generate_mass_status_resolves_fills_after_loading_position_instrum
     .unwrap();
     let open_orders_end = exchanges[1].responses.last().unwrap().clone();
     let completed_orders_end = exchanges[2].responses.last().unwrap().clone();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
 
-    let server = tokio::spawn(serve_mass_status_venue(
-        listener,
-        exchanges.remove(0),
-        open_orders_end,
-        completed_orders_end,
-        done_rx,
-    ));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_mass_status_venue(
+            listener,
+            exchanges.remove(0),
+            open_orders_end,
+            completed_orders_end,
+            done_rx,
+        )
+    })
+    .await;
+    let port = tws.address.port();
 
     let cache = Rc::new(RefCell::new(Cache::default()));
     let core = ExecutionClientCore::new(
@@ -25099,22 +24816,10 @@ async fn test_generate_mass_status_resolves_fills_after_loading_position_instrum
     .unwrap();
 
     let mass_status = tokio::time::timeout(Duration::from_secs(10), async {
-        client.ib_client = Some(
-            crate::common::shared_client::get_or_connect(
-                "127.0.0.1",
-                port,
-                7,
-                5,
-                Duration::from_secs(5),
-                Some(0),
-            )
-            .await
-            .unwrap(),
-        );
+        client.ib_client = Some(connect_shared_client(port, 7).await);
         let mass_status = client.generate_mass_status(None).await.unwrap().unwrap();
         client.ib_client.take().unwrap().disconnect().await;
-        done_tx.send(()).unwrap();
-        server.await.unwrap();
+        tws.close().await;
         mass_status
     })
     .await
@@ -25504,18 +25209,7 @@ async fn test_submit_uses_order_id_floor_after_all_open_orders(
         order_ids
     });
     client.config.fetch_all_open_orders = true;
-    client.ib_client = Some(
-        crate::common::shared_client::get_or_connect(
-            "127.0.0.1",
-            port,
-            client.config.client_id,
-            5,
-            Duration::from_secs(5),
-            Some(0),
-        )
-        .await
-        .unwrap(),
-    );
+    client.ib_client = Some(connect_shared_client(port, client.config.client_id).await);
     let socket = client.ib_client.as_ref().unwrap().as_arc();
     client.session_established.store(true, Ordering::Relaxed);
     *client.next_order_id.lock() = 1_000_001;
@@ -25692,16 +25386,15 @@ async fn test_refused_reservation_preserves_the_last_order_id() {
 #[rstest]
 #[tokio::test]
 async fn test_order_details_with_fills_reports_combo_fill() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_order_query_venue(
-        listener,
-        vec![combo_open_order_frame("Filled")],
-        combo_execution_frames,
-        done_rx,
-    ));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_order_query_venue(
+            listener,
+            vec![combo_open_order_frame("Filled")],
+            combo_execution_frames,
+            done_rx,
+        )
+    })
+    .await;
     let fixture = SessionFixture::with_account(7, "DU123");
     insert_test_spread_legs(fixture.provider());
     let spread = create_test_option_spread();
@@ -25711,7 +25404,7 @@ async fn test_order_details_with_fills_reports_combo_fill() {
         .insert_test_instrument(InstrumentAny::from(spread), 54321, 1);
 
     let details = tokio::time::timeout(Duration::from_secs(10), async {
-        let client = Client::connect(&address.to_string(), 7).await.unwrap();
+        let client = tws.connect(7).await;
         let details = fixture
             .session
             .order_details_with_fills(
@@ -25724,9 +25417,7 @@ async fn test_order_details_with_fills_reports_combo_fill() {
                 None,
             )
             .await;
-        client.disconnect().await;
-        done_tx.send(()).unwrap();
-        server.await.unwrap();
+        tws.close_after(&client).await;
         details
     })
     .await
@@ -25817,17 +25508,17 @@ async fn test_order_details_with_fills_fails_on_plain_fill_without_commission() 
         "../../../test_data/order_report_responses.json"
     ))
     .unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let open_orders = exchanges[1].responses[..1].to_vec();
 
-    let server = tokio::spawn(serve_order_query_venue(
-        listener,
-        open_orders,
-        stock_execution_without_commission_frames,
-        done_rx,
-    ));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_order_query_venue(
+            listener,
+            open_orders,
+            stock_execution_without_commission_frames,
+            done_rx,
+        )
+    })
+    .await;
     let fixture = SessionFixture::with_account(7, "DU123");
     let instrument = equity_aapl();
     let instrument_id = instrument.id;
@@ -25841,7 +25532,7 @@ async fn test_order_details_with_fills_fails_on_plain_fill_without_commission() 
     );
 
     let details = tokio::time::timeout(Duration::from_secs(10), async {
-        let client = Client::connect(&address.to_string(), 7).await.unwrap();
+        let client = tws.connect(7).await;
         let details = fixture
             .session
             .order_details_with_fills(
@@ -25854,9 +25545,7 @@ async fn test_order_details_with_fills_fails_on_plain_fill_without_commission() 
                 None,
             )
             .await;
-        client.disconnect().await;
-        done_tx.send(()).unwrap();
-        server.await.unwrap();
+        tws.close_after(&client).await;
         details
     })
     .await
@@ -25955,18 +25644,7 @@ async fn connect_query_test_client(
         instrument_provider,
     )
     .unwrap();
-    client.ib_client = Some(
-        crate::common::shared_client::get_or_connect(
-            "127.0.0.1",
-            port,
-            7,
-            5,
-            Duration::from_secs(5),
-            Some(0),
-        )
-        .await
-        .unwrap(),
-    );
+    client.ib_client = Some(connect_shared_client(port, 7).await);
     (client, rx, spread_id)
 }
 
@@ -26386,16 +26064,13 @@ async fn test_order_listing_and_working_frame_share_first_acceptance(
     #[case] expected_status: OrderStatus,
     #[case] deferred_echo: bool,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
     let (executions_seen, execution_request) = tokio::sync::oneshot::channel();
     let (release_executions, executions_released) = tokio::sync::oneshot::channel();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let partial = expected_status == OrderStatus::PartiallyFilled;
     let listed_filled = partial || listing == AcceptanceListing::Targeted;
     let row = combo_open_order_frame_with_quantities("Submitted", 2, u32::from(listed_filled));
 
-    let server = tokio::spawn(async move {
+    let tws = FakeTws::start(|listener, done_rx| async move {
         let mut socket = accept_fake_tws(&listener).await;
         let mut listings = 0;
         let mut executions_seen = Some(executions_seen);
@@ -26441,10 +26116,12 @@ async fn test_order_listing_and_working_frame_share_first_acceptance(
                 request => panic!("Unexpected request: {request}"),
             }
         }
-    });
+    })
+    .await;
 
     let cache = Rc::new(RefCell::new(Cache::default()));
-    let (client, mut events, spread_id) = connect_query_test_client(port, cache.clone()).await;
+    let (client, mut events, spread_id) =
+        connect_query_test_client(tws.address.port(), cache.clone()).await;
     let account_id = client.core.account_id;
     let id = ClientOrderId::from("O-COMBO");
     let venue_id = VenueOrderId::from(format!("PERM-{TEST_COMBO_PERM_ID}").as_str());
@@ -26611,9 +26288,9 @@ async fn test_order_listing_and_working_frame_share_first_acceptance(
         }
     }
 
-    done_tx.send(()).unwrap();
+    tws.done.send(()).unwrap();
     assert_eq!(
-        server.await.unwrap(),
+        tws.server.await.unwrap(),
         if listing == AcceptanceListing::Targeted {
             2
         } else {
@@ -26683,9 +26360,6 @@ async fn test_query_order_held_submission(
     let (mut client, mut events, cache) = create_test_execution_client();
     let client_order_id = ClientOrderId::from("O-HELD");
     let venue_order_id = VenueOrderId::from("PERM-2055");
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let open_orders = listing
         .map(|listed_status| {
             stock_order_frame_with_identity(
@@ -26701,12 +26375,11 @@ async fn test_query_order_held_submission(
         .into_iter()
         .collect();
 
-    let server = tokio::spawn(serve_order_query_venue(
-        listener,
-        open_orders,
-        no_execution_frames,
-        done_rx,
-    ));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_order_query_venue(listener, open_orders, no_execution_frames, done_rx)
+    })
+    .await;
+    let port = tws.address.port();
 
     let clock = Rc::new(RefCell::new(VirtualClock::new()));
     let instrument = equity_aapl();
@@ -26718,18 +26391,7 @@ async fn test_query_order_held_submission(
         .instrument_provider
         .insert_test_instrument(instrument.clone().into(), 265_598, 1);
 
-    client.ib_client = Some(
-        crate::common::shared_client::get_or_connect(
-            "127.0.0.1",
-            port,
-            client.config.client_id,
-            5,
-            Duration::from_secs(5),
-            Some(0),
-        )
-        .await
-        .unwrap(),
-    );
+    client.ib_client = Some(connect_shared_client(port, client.config.client_id).await);
     client.session_established.store(true, Ordering::Relaxed);
     *client.next_order_id.lock() = ORDER_ID;
 
@@ -26906,9 +26568,7 @@ async fn test_query_order_held_submission(
         OrderStatus::Accepted
     );
 
-    client.ib_client.as_ref().unwrap().disconnect().await;
-    done_tx.send(()).unwrap();
-    let requests = server.await.unwrap();
+    let requests = tws.close_after(client.ib_client.as_ref().unwrap()).await;
 
     assert_eq!(
         requests
@@ -26939,25 +26599,24 @@ async fn test_query_order_reports_combo_status(
     #[case] executions: u32,
     #[case] expected_status: OrderStatus,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_order_query_venue(
-        listener,
-        vec![combo_open_order_frame_with_quantities(
-            status,
-            quantity,
-            u32::from(status == "Filled"),
-        )],
-        if executions == 0 {
-            no_execution_frames
-        } else {
-            combo_execution_frames
-        },
-        done_rx,
-    ));
-    let (client, mut receiver, spread_id) = create_query_test_client(port).await;
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_order_query_venue(
+            listener,
+            vec![combo_open_order_frame_with_quantities(
+                status,
+                quantity,
+                u32::from(status == "Filled"),
+            )],
+            if executions == 0 {
+                no_execution_frames
+            } else {
+                combo_execution_frames
+            },
+            done_rx,
+        )
+    })
+    .await;
+    let (client, mut receiver, spread_id) = create_query_test_client(tws.address.port()).await;
 
     client
         .query_order(create_query_order(spread_id, "O-COMBO"))
@@ -26966,9 +26625,7 @@ async fn test_query_order_reports_combo_status(
         .await
         .unwrap()
         .unwrap();
-    client.ib_client.as_ref().unwrap().disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(client.ib_client.as_ref().unwrap()).await;
 
     let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) = event else {
         panic!("the combo order must be reported with its fills, was {event:?}");
@@ -27138,17 +26795,16 @@ fn pending_cancel_order_frames(_: i32) -> Vec<Vec<u8>> {
 #[rstest]
 #[tokio::test]
 async fn test_query_order_closes_filled_combo_with_refused_leg() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_order_query_venue(
-        listener,
-        vec![combo_open_order_frame("Filled")],
-        combo_execution_frames_without_leg_with_order_ref_and_unloaded_long_leg,
-        done_rx,
-    ));
-    let (client, mut receiver, spread_id) = create_query_test_client(port).await;
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_order_query_venue(
+            listener,
+            vec![combo_open_order_frame("Filled")],
+            combo_execution_frames_without_leg_with_order_ref_and_unloaded_long_leg,
+            done_rx,
+        )
+    })
+    .await;
+    let (client, mut receiver, spread_id) = create_query_test_client(tws.address.port()).await;
     client
         .instrument_provider
         .insert_test_contract_lookup(12_346, None);
@@ -27161,9 +26817,7 @@ async fn test_query_order_closes_filled_combo_with_refused_leg() {
         .await
         .unwrap()
         .unwrap();
-    client.ib_client.as_ref().unwrap().disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(client.ib_client.as_ref().unwrap()).await;
 
     let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) = event else {
         panic!("the combo order must be reported with its fills, was {event:?}");
@@ -27234,17 +26888,7 @@ async fn test_order_pending_creation_notices(
     #[case] presence_checks: usize,
     #[case] remembered: bool,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
-        Vec::new(),
-        Vec::new(),
-        no_execution_frames,
-        done_rx,
-    ));
+    let tws = FakeTws::order_lists(Vec::new(), Vec::new(), no_execution_frames).await;
     let instrument = equity_aapl();
     let instrument_id = instrument.id;
     let mut fixture = SessionFixture::with_account(NATIVE_CLIENT_ID, "DU123");
@@ -27256,7 +26900,7 @@ async fn test_order_pending_creation_notices(
     insert_tracked_order(fixture.orders(), 55, order);
     let tasks = TaskGroup::new();
 
-    let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+    let client = tws.connect(7).await;
     fixture.set_venue(&client, tasks.spawner().unwrap());
 
     for notice in notices {
@@ -27321,9 +26965,7 @@ async fn test_order_pending_creation_notices(
         .cancel();
 
     wait_for_tasks(&tasks).await;
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&client).await;
 
     let mut rejections = Vec::new();
 
@@ -27346,17 +26988,7 @@ async fn test_order_pending_creation_notices(
 #[rstest]
 #[tokio::test]
 async fn test_refused_cancel_of_unaccepted_order_does_not_reject_it() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
-        Vec::new(),
-        Vec::new(),
-        no_execution_frames,
-        done_rx,
-    ));
+    let tws = FakeTws::order_lists(Vec::new(), Vec::new(), no_execution_frames).await;
     let mut fixture = SessionFixture::with_account(NATIVE_CLIENT_ID, "DU123");
     let mut order =
         create_tracked_order_context(ClientOrderId::from("O-SWEEP-55"), equity_aapl().id);
@@ -27365,7 +26997,7 @@ async fn test_refused_cancel_of_unaccepted_order_does_not_reject_it() {
     let tasks = TaskGroup::new();
 
     let requests = tokio::time::timeout(Duration::from_secs(10), async {
-        let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+        let client = tws.connect(7).await;
         fixture.set_venue(&client, tasks.spawner().unwrap());
         fixture.notice(
             &order_notice(
@@ -27378,8 +27010,8 @@ async fn test_refused_cancel_of_unaccepted_order_does_not_reject_it() {
 
         wait_for_tasks(&tasks).await;
         client.disconnect().await;
-        done_tx.send(()).unwrap();
-        server.await.unwrap()
+        tws.done.send(()).unwrap();
+        tws.server.await.unwrap()
     })
     .await
     .unwrap();
@@ -27810,17 +27442,16 @@ fn assert_closed(orders: &OrderTracker, order_id: i32, client_order_id: &str) {
 #[rstest]
 #[tokio::test]
 async fn test_query_order_closes_terminal_order() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_order_query_venue(
-        listener,
-        vec![combo_open_order_frame("Filled")],
-        combo_execution_frames,
-        done_rx,
-    ));
-    let (client, mut receiver, spread_id) = create_query_test_client(port).await;
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_order_query_venue(
+            listener,
+            vec![combo_open_order_frame("Filled")],
+            combo_execution_frames,
+            done_rx,
+        )
+    })
+    .await;
+    let (client, mut receiver, spread_id) = create_query_test_client(tws.address.port()).await;
     track_query_combo_order(&client, spread_id);
 
     client
@@ -27830,9 +27461,7 @@ async fn test_query_order_closes_terminal_order() {
         .await
         .unwrap()
         .unwrap();
-    client.ib_client.as_ref().unwrap().disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(client.ib_client.as_ref().unwrap()).await;
 
     assert!(matches!(
         event,
@@ -27846,9 +27475,6 @@ async fn test_query_order_closes_terminal_order() {
 #[rstest]
 #[tokio::test]
 async fn query_order_retries_failed_terminal_execution_read() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let mut reads = 0;
     let executions = move |id| {
         reads += 1;
@@ -27860,14 +27486,13 @@ async fn query_order_retries_failed_terminal_execution_read() {
         }
     };
 
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
+    let tws = FakeTws::order_lists(
         vec![combo_open_order_frame("Filled")],
         Vec::new(),
         executions,
-        done_rx,
-    ));
-    let (client, mut receiver, spread_id) = create_query_test_client(port).await;
+    )
+    .await;
+    let (client, mut receiver, spread_id) = create_query_test_client(tws.address.port()).await;
     track_query_combo_order(&client, spread_id);
 
     client
@@ -27877,9 +27502,7 @@ async fn query_order_retries_failed_terminal_execution_read() {
         .await
         .unwrap()
         .unwrap();
-    client.ib_client.as_ref().unwrap().disconnect().await;
-    done_tx.send(()).unwrap();
-    let requests = server.await.unwrap();
+    let requests = tws.close_after(client.ib_client.as_ref().unwrap()).await;
 
     let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) = event else {
         panic!("Expected terminal bundle: {event:?}")
@@ -28087,18 +27710,18 @@ async fn test_terminal_recovery_status_only_then_successful_query() {
 #[rstest]
 #[tokio::test]
 async fn test_terminal_recovery_startup_keeps_one_tracking_record() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_order_query_venue(
-        listener,
-        vec![combo_open_order_frame_with_quantities("Submitted", 2, 0)],
-        no_execution_frames,
-        done_rx,
-    ));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_order_query_venue(
+            listener,
+            vec![combo_open_order_frame_with_quantities("Submitted", 2, 0)],
+            no_execution_frames,
+            done_rx,
+        )
+    })
+    .await;
     let cache = Rc::new(RefCell::new(Cache::default()));
-    let (mut client, _, spread_id) = connect_query_test_client(port, cache.clone()).await;
+    let (mut client, _, spread_id) =
+        connect_query_test_client(tws.address.port(), cache.clone()).await;
     client.config.client_id = 7;
     let id = ClientOrderId::from("O-COMBO");
     let venue_id = ib_venue_order_id(QUERY_COMBO_ORDER_ID, TEST_COMBO_PERM_ID);
@@ -28166,9 +27789,7 @@ async fn test_terminal_recovery_startup_keeps_one_tracking_record() {
         .unwrap()
         .cancellation
         .cancel();
-    venue.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&venue).await;
     wait_for_tasks_within(&tasks, Duration::from_secs(5)).await;
 
     assert_eq!(filled, Decimal::ONE);
@@ -28179,13 +27800,9 @@ async fn test_terminal_recovery_startup_keeps_one_tracking_record() {
 #[rstest]
 #[tokio::test]
 async fn test_terminal_recovery_mass_status_uses_retry_evidence() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let mut reads = 0;
 
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
+    let tws = FakeTws::order_lists(
         vec![combo_open_order_frame("Filled")],
         Vec::new(),
         move |id| {
@@ -28196,10 +27813,11 @@ async fn test_terminal_recovery_mass_status_uses_retry_evidence() {
                 combo_execution_frames(id)
             }
         },
-        done_rx,
-    ));
+    )
+    .await;
     let cache = Rc::new(RefCell::new(Cache::default()));
-    let (client, _events, spread_id) = connect_query_test_client(port, cache.clone()).await;
+    let (client, _events, spread_id) =
+        connect_query_test_client(tws.address.port(), cache.clone()).await;
     let id = ClientOrderId::from("O-COMBO");
     let venue_id = ib_venue_order_id(QUERY_COMBO_ORDER_ID, TEST_COMBO_PERM_ID);
     let mut order = OrderTestBuilder::new(OrderType::Limit)
@@ -28254,9 +27872,7 @@ async fn test_terminal_recovery_mass_status_uses_retry_evidence() {
         .unwrap()
         .cancellation
         .cancel();
-    venue.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&venue).await;
     wait_for_tasks_within(&tasks, Duration::from_secs(5)).await;
 
     let reports = mass.order_reports();
@@ -28515,13 +28131,9 @@ async fn test_terminal_recovery_keeps_newest_cumulative_snapshot() {
 #[case::retry_fee(false)]
 #[tokio::test]
 async fn test_terminal_recovery_upgrades_held_commission(#[case] live_fee: bool) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let mut reads = 0;
 
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
+    let tws = FakeTws::order_lists(
         Vec::new(),
         reduced_filled_order_frames(0)[..1].to_vec(),
         move |id| {
@@ -28542,15 +28154,15 @@ async fn test_terminal_recovery_upgrades_held_commission(#[case] live_fee: bool)
             ));
             rows
         },
-        done_rx,
-    ));
+    )
+    .await;
     let mut fixture = SessionFixture::with_account(7, "DU123");
     let mut order = insert_swept_order(&fixture);
     order.perm_id = 10;
     order.set_accepted(true);
     insert_tracked_order(fixture.orders(), 1, order);
     let tasks = TaskGroup::new();
-    let venue = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+    let venue = tws.connect(7).await;
     fixture.set_venue(&venue, tasks.spawner().unwrap());
     fixture
         .status(
@@ -28634,9 +28246,7 @@ async fn test_terminal_recovery_upgrades_held_commission(#[case] live_fee: bool)
     }
 
     wait_for_tasks_within(&tasks, Duration::from_secs(20)).await;
-    venue.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&venue).await;
     let ExecutionReport::OrderWithFills(report, fills) = fixture.events.next_report() else {
         panic!("Expected terminal bundle");
     };
@@ -28835,13 +28445,13 @@ async fn test_terminal_recovery_delayed_read_cancellation_retains_tracking() {
 #[rstest]
 #[tokio::test]
 async fn test_terminal_recovery_status_only_finishes_on_live_execution() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(serve_scripted_recovery_venue(listener, Vec::new(), done_rx));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_scripted_recovery_venue(listener, Vec::new(), done_rx)
+    })
+    .await;
     let mut fixture = track_order_for_recovery();
     let tasks = TaskGroup::new();
-    let venue = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+    let venue = tws.connect(7).await;
     fixture.set_venue(&venue, tasks.spawner().unwrap());
 
     fixture
@@ -28883,8 +28493,8 @@ async fn test_terminal_recovery_status_only_finishes_on_live_execution() {
         .cancellation
         .cancel();
     venue.disconnect().await;
-    done_tx.send(()).unwrap();
-    assert!(server.await.unwrap().is_empty());
+    tws.done.send(()).unwrap();
+    assert!(tws.server.await.unwrap().is_empty());
     wait_for_tasks_within(&tasks, Duration::from_secs(5)).await;
 }
 
@@ -29019,18 +28629,7 @@ async fn test_terminal_recovery_mass_status_waits_for_resumed_retry() {
         },
         done_rx,
     ));
-    client.ib_client = Some(
-        crate::common::shared_client::get_or_connect(
-            "127.0.0.1",
-            port,
-            7,
-            5,
-            Duration::from_secs(5),
-            Some(0),
-        )
-        .await
-        .unwrap(),
-    );
+    client.ib_client = Some(connect_shared_client(port, 7).await);
     let venue = client.ib_client.as_ref().unwrap().as_arc().clone();
     let tasks = TaskGroup::new();
     fixture.set_venue(&venue, tasks.spawner().unwrap());
@@ -29076,32 +28675,31 @@ async fn test_terminal_recovery_mass_status_waits_for_resumed_retry() {
 #[rstest]
 #[tokio::test]
 async fn test_terminal_recovery_defers_independent_order_status_reports() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_order_query_venue(
-        listener,
-        vec![
-            combo_open_order_frame("Filled"),
-            stock_order_frame_with_text(
-                2,
-                20,
-                "Submitted",
-                false,
-                7,
-                "DU123",
-                "O-OTHER",
-                "",
-                "",
-                0.0,
-                None,
-            ),
-        ],
-        no_execution_frames,
-        done_rx,
-    ));
-    let (client, _, spread_id) = create_query_test_client(port).await;
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_order_query_venue(
+            listener,
+            vec![
+                combo_open_order_frame("Filled"),
+                stock_order_frame_with_text(
+                    2,
+                    20,
+                    "Submitted",
+                    false,
+                    7,
+                    "DU123",
+                    "O-OTHER",
+                    "",
+                    "",
+                    0.0,
+                    None,
+                ),
+            ],
+            no_execution_frames,
+            done_rx,
+        )
+    })
+    .await;
+    let (client, _, spread_id) = create_query_test_client(tws.address.port()).await;
     client
         .instrument_provider
         .insert_test_instrument(equity_aapl().into(), 265_598, 1);
@@ -29156,9 +28754,7 @@ async fn test_terminal_recovery_defers_independent_order_status_reports() {
         .unwrap()
         .cancellation
         .cancel();
-    venue.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&venue).await;
     wait_for_tasks_within(&tasks, Duration::from_secs(5)).await;
 
     for e in [direct, deferred] {
@@ -29189,12 +28785,7 @@ async fn test_terminal_recovery_defers_independent_order_status_reports() {
 #[rstest]
 #[tokio::test]
 async fn test_terminal_recovery_mass_status_includes_queued_status_only_fill() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
+    let tws = FakeTws::order_lists(
         vec![stock_order_frame_with_text(
             1,
             10,
@@ -29210,24 +28801,14 @@ async fn test_terminal_recovery_mass_status_includes_queued_status_only_fill() {
         )],
         Vec::new(),
         no_execution_frames,
-        done_rx,
-    ));
+    )
+    .await;
+    let port = tws.address.port();
     let (mut client, _, cache) =
         create_test_execution_client_for_account(AccountId::from("IB-DU123"));
     client.config.client_id = 7;
     client.config.request_timeout = 2;
-    client.ib_client = Some(
-        crate::common::shared_client::get_or_connect(
-            "127.0.0.1",
-            port,
-            7,
-            5,
-            Duration::from_secs(5),
-            Some(0),
-        )
-        .await
-        .unwrap(),
-    );
+    client.ib_client = Some(connect_shared_client(port, 7).await);
     let instrument = equity_aapl();
     let instrument_id = instrument.id;
     client
@@ -29328,9 +28909,7 @@ async fn test_terminal_recovery_mass_status_includes_queued_status_only_fill() {
         .unwrap()
         .cancellation
         .cancel();
-    venue.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&venue).await;
     wait_for_tasks_within(&tasks, Duration::from_secs(5)).await;
 
     let fills = mass.fill_reports();
@@ -29746,12 +29325,12 @@ fn test_terminal_recovery_rejection_notice_skips_pending_order() {
 #[rstest]
 #[tokio::test]
 async fn test_terminal_recovery_retry_skips_record_staged_after_its_read() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(serve_scripted_recovery_venue(listener, Vec::new(), done_rx));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_scripted_recovery_venue(listener, Vec::new(), done_rx)
+    })
+    .await;
     let mut fixture = track_order_for_recovery();
-    let venue = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+    let venue = tws.connect(7).await;
     let read_seq = fixture
         .orders()
         .lock()
@@ -29770,10 +29349,10 @@ async fn test_terminal_recovery_retry_skips_record_staged_after_its_read() {
         )
         .await;
     venue.disconnect().await;
-    done_tx.send(()).unwrap();
+    tws.done.send(()).unwrap();
 
     assert!(done);
-    assert!(server.await.unwrap().is_empty());
+    assert!(tws.server.await.unwrap().is_empty());
     assert!(
         fixture
             .orders()
@@ -29789,17 +29368,16 @@ async fn test_terminal_recovery_retry_skips_record_staged_after_its_read() {
 #[rstest]
 #[tokio::test]
 async fn test_query_order_sends_fills_when_terminal_merge_fails() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_order_query_venue(
-        listener,
-        vec![combo_open_order_frame("Filled")],
-        combo_execution_frames,
-        done_rx,
-    ));
-    let (client, mut receiver, spread_id) = create_query_test_client(port).await;
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_order_query_venue(
+            listener,
+            vec![combo_open_order_frame("Filled")],
+            combo_execution_frames,
+            done_rx,
+        )
+    })
+    .await;
+    let (client, mut receiver, spread_id) = create_query_test_client(tws.address.port()).await;
     track_query_combo_order(&client, spread_id);
     {
         // The closed order's client order ID now routes to another IB order ID, so staging the
@@ -29818,9 +29396,7 @@ async fn test_query_order_sends_fills_when_terminal_merge_fails() {
         .await
         .unwrap()
         .unwrap();
-    client.ib_client.as_ref().unwrap().disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(client.ib_client.as_ref().unwrap()).await;
 
     let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) = event else {
         panic!("Expected the queried order with its fills: {event:?}");
@@ -29851,17 +29427,11 @@ async fn test_query_order_sends_fills_when_terminal_merge_fails() {
 #[rstest]
 #[tokio::test]
 async fn test_query_order_closes_order_inferred_cancelled() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_order_query_venue(
-        listener,
-        Vec::new(),
-        no_execution_frames,
-        done_rx,
-    ));
-    let (client, mut receiver, spread_id) = create_query_test_client(port).await;
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_order_query_venue(listener, Vec::new(), no_execution_frames, done_rx)
+    })
+    .await;
+    let (client, mut receiver, spread_id) = create_query_test_client(tws.address.port()).await;
     track_query_combo_order(&client, spread_id);
     client
         .orders
@@ -29879,9 +29449,7 @@ async fn test_query_order_closes_order_inferred_cancelled() {
         .await
         .unwrap()
         .unwrap();
-    client.ib_client.as_ref().unwrap().disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(client.ib_client.as_ref().unwrap()).await;
 
     assert!(matches!(
         event,
@@ -29895,18 +29463,13 @@ async fn test_query_order_closes_order_inferred_cancelled() {
 #[rstest]
 #[tokio::test]
 async fn test_query_order_cancels_the_remainder_of_a_partly_filled_order() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_order_query_venue(
-        listener,
-        Vec::new(),
-        combo_execution_frames,
-        done_rx,
-    ));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_order_query_venue(listener, Vec::new(), combo_execution_frames, done_rx)
+    })
+    .await;
     let cache = Rc::new(RefCell::new(Cache::default()));
-    let (client, mut receiver, spread_id) = connect_query_test_client(port, cache.clone()).await;
+    let (client, mut receiver, spread_id) =
+        connect_query_test_client(tws.address.port(), cache.clone()).await;
     let cached = OrderTestBuilder::new(OrderType::Limit)
         .instrument_id(spread_id)
         .client_order_id(ClientOrderId::from("O-COMBO"))
@@ -29940,9 +29503,7 @@ async fn test_query_order_cancels_the_remainder_of_a_partly_filled_order() {
                 .unwrap(),
         );
     }
-    client.ib_client.as_ref().unwrap().disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(client.ib_client.as_ref().unwrap()).await;
 
     let [
         ExecutionEvent::Order(OrderEventAny::Filled(filled)),
@@ -29983,17 +29544,11 @@ async fn test_query_order_cancels_the_remainder_of_a_partly_filled_order() {
 #[rstest]
 #[tokio::test]
 async fn test_query_order_infers_no_cancel_when_the_executions_read_times_out() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_order_query_venue(
-        listener,
-        Vec::new(),
-        |_| Vec::new(),
-        done_rx,
-    ));
-    let (client, mut receiver, spread_id) = create_query_test_client(port).await;
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_order_query_venue(listener, Vec::new(), |_| Vec::new(), done_rx)
+    })
+    .await;
+    let (client, mut receiver, spread_id) = create_query_test_client(tws.address.port()).await;
     track_query_combo_order(&client, spread_id);
     client
         .orders
@@ -30015,9 +29570,7 @@ async fn test_query_order_infers_no_cancel_when_the_executions_read_times_out() 
     )
     .await
     .unwrap();
-    client.ib_client.as_ref().unwrap().disconnect().await;
-    done_tx.send(()).unwrap();
-    let requests = server.await.unwrap();
+    let requests = tws.close_after(client.ib_client.as_ref().unwrap()).await;
 
     let events: Vec<_> = receiver.drain_events().iter().map(event_label).collect();
     let state = client.orders.lock().unwrap();
@@ -30048,29 +29601,21 @@ async fn test_query_order_concludes_nothing_from_executions_read_over_a_link_los
     #[case] listed: bool,
     #[case] codes: &'static [i32],
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let open = if listed {
         vec![combo_open_order_frame_with_quantities("Submitted", 2, 1)]
     } else {
         Vec::new()
     };
 
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
-        open,
-        Vec::new(),
-        move |request_id| {
-            codes
-                .iter()
-                .map(|&code| error_frame(-1, code, "TWS connectivity"))
-                .chain(no_execution_frames(request_id))
-                .collect()
-        },
-        done_rx,
-    ));
-    let (client, mut receiver, spread_id) = create_query_test_client(port).await;
+    let tws = FakeTws::order_lists(open, Vec::new(), move |request_id| {
+        codes
+            .iter()
+            .map(|&code| error_frame(-1, code, "TWS connectivity"))
+            .chain(no_execution_frames(request_id))
+            .collect()
+    })
+    .await;
+    let (client, mut receiver, spread_id) = create_query_test_client(tws.address.port()).await;
     track_query_combo_order(&client, spread_id);
     client
         .orders
@@ -30090,9 +29635,7 @@ async fn test_query_order_concludes_nothing_from_executions_read_over_a_link_los
     )
     .await
     .unwrap();
-    client.ib_client.as_ref().unwrap().disconnect().await;
-    done_tx.send(()).unwrap();
-    let requests = server.await.unwrap();
+    let requests = tws.close_after(client.ib_client.as_ref().unwrap()).await;
 
     let events: Vec<_> = receiver.drain_events().iter().map(event_label).collect();
     let state = client.orders.lock().unwrap();
@@ -30113,13 +29656,10 @@ async fn test_query_order_concludes_nothing_from_executions_read_over_a_link_los
 #[rstest]
 #[tokio::test]
 async fn test_ambiguous_cancel_lookup_does_not_repeat_live_cancellation() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
     let (query_tx, query_rx) = tokio::sync::oneshot::channel();
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
 
-    let server = tokio::spawn(async move {
+    let tws = FakeTws::start(|listener, done_rx| async move {
         let mut socket = accept_fake_tws(&listener).await;
         while let Some(frame) = read_ib_frame(&mut socket).await {
             match frame_message_id(&frame) {
@@ -30138,8 +29678,9 @@ async fn test_ambiguous_cancel_lookup_does_not_repeat_live_cancellation() {
             .unwrap();
         socket.write_all(&proto_frame(302, &[])).await.unwrap();
         done_rx.await.unwrap();
-    });
-    let (client, mut receiver, spread_id) = create_query_test_client(port).await;
+    })
+    .await;
+    let (client, mut receiver, spread_id) = create_query_test_client(tws.address.port()).await;
     track_query_combo_order(&client, spread_id);
     {
         let mut state = client.orders.lock().unwrap();
@@ -30189,9 +29730,7 @@ async fn test_ambiguous_cancel_lookup_does_not_repeat_live_cancellation() {
 
     let (result, ()) = tokio::join!(lookup, live_cancel);
     result.unwrap();
-    ib_client.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(ib_client).await;
 
     let ingress = Rc::new(RefCell::new(Vec::new()));
     let observed = Rc::clone(&ingress);
@@ -30227,12 +29766,7 @@ async fn test_resolve_ambiguous_cancel_closes_canceled_order(
     #[case] duplicate_route: Option<i32>,
     #[case] filled: u32,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
+    let tws = FakeTws::order_lists(
         Vec::new(),
         vec![if filled == 0 {
             combo_cancelled_completed_frame()
@@ -30244,9 +29778,9 @@ async fn test_resolve_ambiguous_cancel_closes_canceled_order(
             ))
         }],
         no_execution_frames,
-        done_rx,
-    ));
-    let (client, mut receiver, spread_id) = create_query_test_client(port).await;
+    )
+    .await;
+    let (client, mut receiver, spread_id) = create_query_test_client(tws.address.port()).await;
     let order = if let Some(route) = duplicate_route {
         track_recovered_duplicate(&client, spread_id, route)
     } else {
@@ -30283,9 +29817,7 @@ async fn test_resolve_ambiguous_cancel_closes_canceled_order(
             .await
             .unwrap();
     }
-    client.ib_client.as_ref().unwrap().disconnect().await;
-    done_tx.send(()).unwrap();
-    let requests = server.await.unwrap();
+    let requests = tws.close_after(client.ib_client.as_ref().unwrap()).await;
     let canceled = receiver.next_canceled();
     assert_eq!(canceled.client_order_id, client_order_id);
     assert_eq!(canceled.venue_order_id, Some(venue_order_id));
@@ -30330,21 +29862,17 @@ async fn test_resolve_ambiguous_cancel_closes_canceled_order(
 async fn ambiguous_cancel_leaves_duplicate_with_unreported_fills_for_live_status(
     #[case] route: i32,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
+    let tws = FakeTws::order_lists(
         Vec::new(),
         vec![combo_completed_frame(
             &combo_open_order_frame_with_quantities("Cancelled", 6, 4),
         )],
         |id| combo_fill_frames_with_quantity(id, None, false, true, b"4"),
-        done_rx,
-    ));
+    )
+    .await;
     let cache = Rc::new(RefCell::new(Cache::default()));
-    let (client, mut receiver, spread_id) = connect_query_test_client(port, cache.clone()).await;
+    let (client, mut receiver, spread_id) =
+        connect_query_test_client(tws.address.port(), cache.clone()).await;
     let order = track_recovered_duplicate(&client, spread_id, route);
     let client_order_id = order.client_order_id();
     let target = IbOrderSelector::PermId(TEST_COMBO_PERM_ID);
@@ -30420,9 +29948,7 @@ async fn ambiguous_cancel_leaves_duplicate_with_unreported_fills_for_live_status
         assert_eq!(member.filled_resolved, 4.0);
         assert!(member.terminal);
     }
-    socket.disconnect().await;
-    done_tx.send(()).unwrap();
-    let requests = server.await.unwrap();
+    let requests = tws.close_after(socket).await;
     assert_eq!(
         requests,
         [
@@ -30560,17 +30086,13 @@ async fn test_filled_status_without_executions_recovers_the_fills() {
         "../../../test_data/order_report_responses.json"
     ))
     .unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
 
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
+    let tws = FakeTws::order_lists(
         Vec::new(),
         exchanges[2].responses[..1].to_vec(),
         recovered_execution_frames,
-        done_rx,
-    ));
+    )
+    .await;
     let instrument = equity_aapl();
     let instrument_id = instrument.id;
     let mut fixture = SessionFixture::with_account(7, "DU123");
@@ -30591,14 +30113,12 @@ async fn test_filled_status_without_executions_recovers_the_fills() {
     };
 
     let (inferred, recovered) = tokio::time::timeout(Duration::from_secs(20), async {
-        let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+        let client = tws.connect(7).await;
         fixture.set_venue(&client, tasks.spawner().unwrap());
         fixture.status(&status, 1).await;
         let inferred = fixture.events.try_recv().ok();
         let recovered = fixture.events.recv().await.unwrap();
-        client.disconnect().await;
-        done_tx.send(()).unwrap();
-        server.await.unwrap();
+        tws.close_after(&client).await;
         (inferred, recovered)
     })
     .await
@@ -30676,18 +30196,14 @@ async fn modify_of_cash_quantity_order_is_refused_before_tws(
     #[case] price: Option<Price>,
 ) {
     const ORDER_ID: i32 = 55;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let client_order_id = ClientOrderId::from("O-CASH-55");
 
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
+    let tws = FakeTws::order_lists(
         vec![cash_order_frame(ORDER_ID, 9_200, client_order_id.as_str())],
         Vec::new(),
         no_execution_frames,
-        done_rx,
-    ));
+    )
+    .await;
     let fixture = SessionFixture::new();
     let pair = InstrumentAny::CurrencyPair(nautilus_model::instruments::stubs::default_fx_ccy(
         Symbol::from("EUR/USD"),
@@ -30697,11 +30213,7 @@ async fn modify_of_cash_quantity_order_is_refused_before_tws(
         .provider()
         .insert_test_instrument(pair.clone(), 12_087_792, 1);
     fixture.track(ORDER_ID, client_order_id, pair.id(), |_| {});
-    let client = Arc::new(
-        Client::connect(&address.to_string(), NATIVE_CLIENT_ID)
-            .await
-            .unwrap(),
-    );
+    let client = tws.connect(NATIVE_CLIENT_ID).await;
     let modify = ModifyOrder::new(
         TraderId::from("TRADER-001"),
         Some(*IB_CLIENT_ID),
@@ -30725,9 +30237,7 @@ async fn modify_of_cash_quantity_order_is_refused_before_tws(
         .await
         .unwrap_err();
 
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    let requests = server.await.unwrap();
+    let requests = tws.close_after(&client).await;
     assert_eq!(
         format!("{error:#}"),
         "IB does not support modifying a cash-quantity order; cancel it and submit a new one"
@@ -30946,10 +30456,10 @@ async fn serve_slow_recovery_venue(
 #[tokio::test]
 async fn test_order_recovery_reads_each_list_once() {
     const ORDER_COUNT: i32 = 50;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(serve_slow_recovery_venue(listener, ORDER_COUNT, done_rx));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_slow_recovery_venue(listener, ORDER_COUNT, done_rx)
+    })
+    .await;
     let instrument = equity_aapl();
     let mut fixture = SessionFixture::with_account(7, "DU123");
     fixture
@@ -30968,7 +30478,7 @@ async fn test_order_recovery_reads_each_list_once() {
     let tasks = TaskGroup::new();
 
     let requests = tokio::time::timeout(Duration::from_secs(60), async {
-        let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+        let client = tws.connect(7).await;
         let spawner = tasks.spawner().unwrap();
         fixture.session.venue = Some(NoticeVenueContext {
             client: Arc::clone(&client),
@@ -30986,8 +30496,8 @@ async fn test_order_recovery_reads_each_list_once() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         client.disconnect().await;
-        done_tx.send(()).unwrap();
-        server.await.unwrap()
+        tws.done.send(()).unwrap();
+        tws.server.await.unwrap()
     })
     .await
     .unwrap();
@@ -31025,16 +30535,15 @@ async fn test_order_details_with_fills_on_combo_fill_missing_a_leg(
     #[case] executions: fn(i32) -> Vec<Vec<u8>>,
     #[case] resolved: bool,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_order_query_venue(
-        listener,
-        vec![combo_open_order_frame("Filled")],
-        executions,
-        done_rx,
-    ));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_order_query_venue(
+            listener,
+            vec![combo_open_order_frame("Filled")],
+            executions,
+            done_rx,
+        )
+    })
+    .await;
     let fixture = SessionFixture::with_account(7, "DU123");
     insert_test_spread_legs(fixture.provider());
     let spread = create_test_option_spread();
@@ -31044,7 +30553,7 @@ async fn test_order_details_with_fills_on_combo_fill_missing_a_leg(
         .insert_test_instrument(InstrumentAny::from(spread), 54321, 1);
 
     let details = tokio::time::timeout(Duration::from_secs(10), async {
-        let client = Client::connect(&address.to_string(), 7).await.unwrap();
+        let client = tws.connect(7).await;
         let details = fixture
             .session
             .order_details_with_fills(
@@ -31057,9 +30566,7 @@ async fn test_order_details_with_fills_on_combo_fill_missing_a_leg(
                 None,
             )
             .await;
-        client.disconnect().await;
-        done_tx.send(()).unwrap();
-        server.await.unwrap();
+        tws.close_after(&client).await;
         details
     })
     .await
@@ -31090,17 +30597,7 @@ async fn test_order_details_with_fills_on_combo_fill_missing_a_leg(
 #[rstest]
 #[tokio::test]
 async fn test_filled_status_with_fills_sent_recovers_nothing() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
-        Vec::new(),
-        Vec::new(),
-        no_execution_frames,
-        done_rx,
-    ));
+    let tws = FakeTws::order_lists(Vec::new(), Vec::new(), no_execution_frames).await;
     let instrument = equity_aapl();
     let instrument_id = instrument.id;
     let mut fixture = SessionFixture::with_account(7, "DU123");
@@ -31120,7 +30617,7 @@ async fn test_filled_status_with_fills_sent_recovers_nothing() {
         ..create_test_order_status(1, "Filled")
     };
 
-    let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+    let client = tws.connect(7).await;
     fixture.set_venue(&client, tasks.spawner().unwrap());
     fixture.status(&status, 1).await;
     // The execution follows the status by 0.9 s and its commission report comes 5.6 s later,
@@ -31150,9 +30647,7 @@ async fn test_filled_status_with_fills_sent_recovers_nothing() {
         }
     })
     .await;
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    let requests = server.await.unwrap();
+    let requests = tws.close_after(&client).await;
 
     assert!(finished.is_ok());
     assert!(requests.is_empty(), "recovery requested {requests:?}");
@@ -31240,10 +30735,10 @@ async fn test_recovery_of_combo_with_unloaded_leg(
     #[case] missed_updates: bool,
     #[case] leg_listed: bool,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(serve_combo_recovery_venue(listener, leg_listed, done_rx));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_combo_recovery_venue(listener, leg_listed, done_rx)
+    })
+    .await;
     let mut fixture = SessionFixture::with_account(7, "DU123");
     insert_test_spread_legs(fixture.provider());
     let spread = create_test_option_spread();
@@ -31258,7 +30753,7 @@ async fn test_recovery_of_combo_with_unloaded_leg(
     let tasks = TaskGroup::new();
 
     let recovered = tokio::time::timeout(Duration::from_secs(20), async {
-        let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+        let client = tws.connect(7).await;
         fixture.set_venue(&client, tasks.spawner().unwrap());
 
         if missed_updates {
@@ -31281,9 +30776,7 @@ async fn test_recovery_of_combo_with_unloaded_leg(
                 break (report, fills);
             }
         };
-        client.disconnect().await;
-        done_tx.send(()).unwrap();
-        server.await.unwrap();
+        tws.close_after(&client).await;
         recovered
     })
     .await
@@ -31425,29 +30918,29 @@ async fn serve_unloaded_contract_venue_slowly(
 #[rstest]
 #[tokio::test]
 async fn startup_reconciles_positions_after_preload_times_out() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let mut position = Vec::new();
     proto_bytes_field(&mut position, 1, b"DU123");
     proto_bytes_field(&mut position, 2, &aapl_contract_proto(b"SMART"));
     proto_bytes_field(&mut position, 3, b"3");
     proto_double_field(&mut position, 4, 150.0);
 
-    let server = tokio::spawn(serve_unloaded_contract_venue_slowly(
-        listener,
-        Vec::new(),
-        Duration::ZERO,
-        b"DU123",
-        Some(proto_frame(261, &position)),
-        done_rx,
-    ));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_unloaded_contract_venue_slowly(
+            listener,
+            Vec::new(),
+            Duration::ZERO,
+            b"DU123",
+            Some(proto_frame(261, &position)),
+            done_rx,
+        )
+    })
+    .await;
     let (mut client, _events, cache) =
         create_test_execution_client_for_account(AccountId::from("IB-DU123"));
     let (data_sender, _data_receiver) = tokio::sync::mpsc::unbounded_channel();
     replace_data_event_sender(data_sender);
     client.config.host = String::from("127.0.0.1");
-    client.config.port = port;
+    client.config.port = tws.address.port();
     client.config.client_id = 7;
     client.config.request_timeout = 1;
 
@@ -31492,8 +30985,7 @@ async fn startup_reconciles_positions_after_preload_times_out() {
     let published_at_return = published.borrow().clone();
     let cached_at_return = cache.borrow().instrument(&instrument_id).is_some();
     client.disconnect().await.unwrap();
-    done_tx.send(()).unwrap();
-    let requests = server.await.unwrap();
+    let requests = tws.close().await;
 
     let clock = Rc::new(RefCell::new(VirtualClock::new()));
     let mut manager = ExecutionManager::new(
@@ -31525,16 +31017,16 @@ async fn startup_reconciles_positions_after_preload_times_out() {
 // a 1100 rather than never
 #[tokio::test]
 async fn test_execution_client_connect_starts_tws_link_unknown() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(serve_unloaded_contract_venue(listener, Vec::new(), done_rx));
+    let fake_tws = FakeTws::start(|listener, done_rx| {
+        serve_unloaded_contract_venue(listener, Vec::new(), done_rx)
+    })
+    .await;
     let (mut client, _receiver, cache) =
         create_test_execution_client_for_account(AccountId::from("IB-DU123"));
     let (data_sender, _data_receiver) = tokio::sync::mpsc::unbounded_channel();
     replace_data_event_sender(data_sender);
     client.config.host = String::from("127.0.0.1");
-    client.config.port = port;
+    client.config.port = fake_tws.address.port();
     client.config.client_id = 7;
     client.config.request_timeout = 2;
     let lost_at = tokio::time::Instant::now();
@@ -31574,8 +31066,7 @@ async fn test_execution_client_connect_starts_tws_link_unknown() {
     let after_connect = tokio::time::Instant::now();
     let wake_after_connect = client.orders.lock().unwrap().unconfirmed.next_wake();
     client.disconnect().await.unwrap();
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    fake_tws.close().await;
 
     assert_eq!(wake_while_lost, Some(lost_at + Duration::from_secs(600)));
     let wake_after_connect = wake_after_connect.unwrap();
@@ -31679,17 +31170,17 @@ async fn test_execution_client_reconnect_makes_tws_link_unknown() {
 
 #[tokio::test]
 async fn test_execution_client_connect_clears_lookup_failures() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(serve_unloaded_contract_venue(listener, Vec::new(), done_rx));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_unloaded_contract_venue(listener, Vec::new(), done_rx)
+    })
+    .await;
     let (mut client, _receiver, cache) =
         create_test_execution_client_for_account(AccountId::from("IB-DU123"));
     let (data_sender, _data_receiver) = tokio::sync::mpsc::unbounded_channel();
     replace_data_event_sender(data_sender);
 
     client.config.host = String::from("127.0.0.1");
-    client.config.port = port;
+    client.config.port = tws.address.port();
     client.config.client_id = 7;
     client.config.request_timeout = 2;
     let contract_id = 1_234;
@@ -31710,8 +31201,7 @@ async fn test_execution_client_connect_clears_lookup_failures() {
         .contract_id_unloadable(contract_id);
     let connected = client.is_connected();
     client.disconnect().await.unwrap();
-    done_tx.send(()).unwrap();
-    let requests = server.await.unwrap();
+    let requests = tws.close().await;
 
     assert!(connected);
     assert!(unloadable_before_connect);
@@ -31725,16 +31215,15 @@ async fn test_execution_client_connect_clears_lookup_failures() {
 #[rstest]
 #[tokio::test]
 async fn test_connect_publishes_instruments_of_orders_on_unloaded_contracts() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_unloaded_contract_venue(
-        listener,
-        vec![stock_order_frame(5, 5_005, "Submitted", false)],
-        done_rx,
-    ));
-    let (client, _receiver, _) = create_query_test_client(port).await;
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_unloaded_contract_venue(
+            listener,
+            vec![stock_order_frame(5, 5_005, "Submitted", false)],
+            done_rx,
+        )
+    })
+    .await;
+    let (client, _receiver, _) = create_query_test_client(tws.address.port()).await;
     let (data_sender, mut data_receiver) = tokio::sync::mpsc::unbounded_channel();
     replace_data_event_sender(data_sender);
     client
@@ -31746,9 +31235,7 @@ async fn test_connect_publishes_instruments_of_orders_on_unloaded_contracts() {
     client
         .publish_order_and_fill_instruments(&ib_client, &executions)
         .await;
-    ib_client.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&ib_client).await;
 
     let mut published = Vec::new();
 
@@ -31769,23 +31256,23 @@ async fn test_connect_publishes_instruments_of_orders_on_unloaded_contracts() {
 #[rstest]
 #[tokio::test]
 async fn test_data_client_resolves_instrument_loaded_by_execution_client() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_unloaded_contract_venue(
-        listener,
-        vec![stock_order_frame_with_identity(
-            5,
-            5_005,
-            "Submitted",
-            false,
-            7,
-            "DU123",
-            "O-LATE-INSTRUMENT",
-        )],
-        done_rx,
-    ));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_unloaded_contract_venue(
+            listener,
+            vec![stock_order_frame_with_identity(
+                5,
+                5_005,
+                "Submitted",
+                false,
+                7,
+                "DU123",
+                "O-LATE-INSTRUMENT",
+            )],
+            done_rx,
+        )
+    })
+    .await;
+    let port = tws.address.port();
     let (data_sender, mut data_receiver) = tokio::sync::mpsc::unbounded_channel();
     replace_data_event_sender(data_sender);
     let (exec_sender, _exec_receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -31849,8 +31336,7 @@ async fn test_data_client_resolves_instrument_loaded_by_execution_client() {
         ));
         execution.disconnect().await.unwrap();
         data.disconnect().await.unwrap();
-        done_tx.send(()).unwrap();
-        let requests = server.await.unwrap();
+        let requests = tws.close().await;
         assert_eq!(
             requests.iter().filter(|&&request| request == 209).count(),
             1
@@ -31867,10 +31353,10 @@ async fn test_data_client_resolves_instrument_loaded_by_execution_client() {
 #[rstest]
 #[tokio::test]
 async fn test_untracked_execution_on_unloaded_contract_loads_its_instrument() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(serve_unloaded_contract_venue(listener, Vec::new(), done_rx));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_unloaded_contract_venue(listener, Vec::new(), done_rx)
+    })
+    .await;
     let mut fixture = SessionFixture::with_account(7, "DU123");
     let (data_sender, mut data_receiver) = tokio::sync::mpsc::unbounded_channel();
     fixture
@@ -31884,7 +31370,7 @@ async fn test_untracked_execution_on_unloaded_contract_loads_its_instrument() {
     exec_data.execution.order_ref = String::new();
     exec_data.contract.exchange = Exchange::from("IEX");
 
-    let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+    let client = tws.connect(7).await;
     fixture.set_venue(&client, tasks.spawner().unwrap());
     fixture
         .session
@@ -31895,9 +31381,7 @@ async fn test_untracked_execution_on_unloaded_contract_loads_its_instrument() {
         .await
         .unwrap()
         .unwrap();
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&client).await;
 
     let Some(DataEvent::Data(Data::Instrument(instrument))) = data_receiver.try_recv().ok() else {
         panic!("the instrument must be published before the fill");
@@ -31928,18 +31412,17 @@ async fn test_untracked_execution_on_unloaded_contract_loads_its_instrument() {
 #[rstest]
 #[tokio::test]
 async fn test_late_commission_report_reaches_fill_while_its_contract_loads() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_unloaded_contract_venue_slowly(
-        listener,
-        Vec::new(),
-        Duration::from_millis(500),
-        b"DU123",
-        None,
-        done_rx,
-    ));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_unloaded_contract_venue_slowly(
+            listener,
+            Vec::new(),
+            Duration::from_millis(500),
+            b"DU123",
+            None,
+            done_rx,
+        )
+    })
+    .await;
     let mut fixture = SessionFixture::with_account(7, "DU123");
     let tasks = TaskGroup::new();
     let mut exec_data = create_test_stock_execution_data(265_598, 41, "EXEC-LATE-LOADING");
@@ -31949,7 +31432,7 @@ async fn test_late_commission_report_reaches_fill_while_its_contract_loads() {
     exec_data.execution.order_ref = String::new();
     exec_data.contract.exchange = Exchange::from("IEX");
 
-    let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+    let client = tws.connect(7).await;
     fixture.set_venue(&client, tasks.spawner().unwrap());
     fixture
         .handle_update(&OrderUpdate::ExecutionData(exec_data))
@@ -31974,9 +31457,7 @@ async fn test_late_commission_report_reaches_fill_while_its_contract_loads() {
         .await
         .unwrap()
         .unwrap();
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&client).await;
 
     let ExecutionEvent::Report(ExecutionReport::Fill(fill)) = event else {
         panic!("the fill must be reported, was {event:?}");
@@ -32080,18 +31561,13 @@ async fn test_fill_reports_name_fill_by_its_orders_instrument(
     #[case] instrument: Option<&str>,
     #[case] expected_fill: bool,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
+    let tws = FakeTws::order_lists(
         vec![aapl_arca_open_order_frame()],
         Vec::new(),
         aapl_arca_execution_frames,
-        done_rx,
-    ));
-    let (client, _receiver, _) = create_query_test_client(port).await;
+    )
+    .await;
+    let (client, _receiver, _) = create_query_test_client(tws.address.port()).await;
     insert_aapl_routes(&client.instrument_provider);
     let cmd = GenerateFillReportsBuilder::default()
         .ts_init(UnixNanos::new(1))
@@ -32100,9 +31576,7 @@ async fn test_fill_reports_name_fill_by_its_orders_instrument(
         .unwrap();
 
     let fills = client.generate_fill_reports(cmd).await.unwrap();
-    client.ib_client.as_ref().unwrap().disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(client.ib_client.as_ref().unwrap()).await;
 
     let fills: Vec<_> = fills
         .iter()
@@ -32128,9 +31602,6 @@ async fn completed_order_supersedes_open_order_with_same_permanent_id(
     #[case] completed_id: i32,
     #[case] bracket: bool,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let mut open = vec![stock_order_frame(61, 404, "Submitted", false)];
     if bracket {
         open.push(stock_order_frame_with_text(
@@ -32161,8 +31632,7 @@ async fn completed_order_supersedes_open_order_with_same_permanent_id(
         ));
     }
 
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
+    let tws = FakeTws::order_lists(
         open,
         vec![stock_order_frame_with_text(
             completed_id,
@@ -32178,9 +31648,9 @@ async fn completed_order_supersedes_open_order_with_same_permanent_id(
             None,
         )],
         no_execution_frames,
-        done_rx,
-    ));
-    let (client, _, _) = create_query_test_client(port).await;
+    )
+    .await;
+    let (client, _, _) = create_query_test_client(tws.address.port()).await;
     insert_aapl_routes(&client.instrument_provider);
     let cmd = GenerateOrderStatusReportsBuilder::default()
         .ts_init(UnixNanos::new(1))
@@ -32188,9 +31658,7 @@ async fn completed_order_supersedes_open_order_with_same_permanent_id(
         .build()
         .unwrap();
     let reports = client.generate_order_status_reports(&cmd).await.unwrap();
-    client.ib_client.as_ref().unwrap().disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(client.ib_client.as_ref().unwrap()).await;
 
     assert_eq!(reports.len(), if bracket { 3 } else { 1 });
     assert_eq!(reports[0].venue_order_id, VenueOrderId::from("PERM-404"));
@@ -32253,11 +31721,8 @@ async fn serve_executions_without_order_lists(
 #[rstest]
 #[tokio::test]
 async fn test_fill_reports_survive_unreadable_order_lists() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(serve_executions_without_order_lists(listener, done_rx));
-    let (client, _receiver, _) = create_query_test_client(port).await;
+    let tws = FakeTws::start(serve_executions_without_order_lists).await;
+    let (client, _receiver, _) = create_query_test_client(tws.address.port()).await;
     insert_aapl_routes(&client.instrument_provider);
     let cmd = GenerateFillReportsBuilder::default()
         .ts_init(UnixNanos::new(1))
@@ -32265,9 +31730,7 @@ async fn test_fill_reports_survive_unreadable_order_lists() {
         .unwrap();
 
     let fills = client.generate_fill_reports(cmd).await;
-    client.ib_client.as_ref().unwrap().disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(client.ib_client.as_ref().unwrap()).await;
 
     let fills: Vec<_> = fills
         .unwrap()
@@ -32288,21 +31751,16 @@ async fn test_fill_reports_survive_unreadable_order_lists() {
 #[rstest]
 #[tokio::test]
 async fn test_held_fill_resolution_names_fill_by_its_orders_instrument() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
+    let tws = FakeTws::order_lists(
         vec![aapl_arca_open_order_frame()],
         Vec::new(),
         aapl_arca_execution_frames,
-        done_rx,
-    ));
+    )
+    .await;
     let mut fixture = SessionFixture::with_account(7, "DU123");
     insert_aapl_routes(fixture.provider());
 
-    let client = Client::connect(&address.to_string(), 7).await.unwrap();
+    let client = tws.connect(7).await;
     fixture
         .session
         .resolve_held_fills(
@@ -32316,9 +31774,7 @@ async fn test_held_fill_resolution_names_fill_by_its_orders_instrument() {
         )
         .await
         .unwrap();
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&client).await;
 
     let ExecutionReport::OrderWithFills(report, fills) = fixture.events.next_report() else {
         panic!("the order must be reported with its fills");
@@ -32343,10 +31799,11 @@ async fn connect_rejects_account_absent_from_handshake(
     #[case] configured_account: Option<&str>,
     #[case] expected_code: &str,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(serve_scripted_recovery_venue(listener, Vec::new(), done_rx));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_scripted_recovery_venue(listener, Vec::new(), done_rx)
+    })
+    .await;
+    let port = tws.address.port();
     let (data_sender, _data_receiver) = tokio::sync::mpsc::unbounded_channel();
     replace_data_event_sender(data_sender);
     let (exec_sender, _exec_receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -32369,8 +31826,7 @@ async fn connect_rejects_account_absent_from_handshake(
         )
         .unwrap();
     let result = client.connect().await;
-    done_tx.send(()).unwrap();
-    let requests = server.await.unwrap();
+    let requests = tws.close().await;
 
     assert_eq!(
         result.unwrap_err().to_string(),
@@ -32407,28 +31863,27 @@ fn register_account(cache: &Rc<RefCell<Cache>>, account_id: AccountId) {
 #[rstest]
 #[tokio::test]
 async fn connect_fails_without_initial_account_summary() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_scripted_recovery_venue(
-        listener,
-        vec![
-            (208, (Duration::ZERO, Some(next_valid_id_frames))),
-            (
-                REQUEST_OPEN_ORDERS,
-                (Duration::ZERO, Some(no_open_order_frames)),
-            ),
-            (299, (Duration::ZERO, Some(no_completed_order_frames))),
-        ],
-        done_rx,
-    ));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_scripted_recovery_venue(
+            listener,
+            vec![
+                (208, (Duration::ZERO, Some(next_valid_id_frames))),
+                (
+                    REQUEST_OPEN_ORDERS,
+                    (Duration::ZERO, Some(no_open_order_frames)),
+                ),
+                (299, (Duration::ZERO, Some(no_completed_order_frames))),
+            ],
+            done_rx,
+        )
+    })
+    .await;
     let (mut client, _events, _cache) =
         create_test_execution_client_for_account(AccountId::from("IB-DU123"));
     let (data_sender, _data_receiver) = tokio::sync::mpsc::unbounded_channel();
     replace_data_event_sender(data_sender);
     client.config.host = "127.0.0.1".to_string();
-    client.config.port = port;
+    client.config.port = tws.address.port();
     client.config.client_id = 7;
     client.config.request_timeout = 1;
 
@@ -32436,8 +31891,7 @@ async fn connect_fails_without_initial_account_summary() {
         .await
         .unwrap();
 
-    done_tx.send(()).unwrap();
-    let requests = server.await.unwrap();
+    let requests = tws.close().await;
     let error = format!("{:#}", result.unwrap_err());
     assert!(
         error.starts_with("Failed to receive the initial IB account state: "),
@@ -32450,16 +31904,16 @@ async fn connect_fails_without_initial_account_summary() {
 #[rstest]
 #[tokio::test]
 async fn connect_waits_until_the_account_is_registered() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(serve_unloaded_contract_venue(listener, Vec::new(), done_rx));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_unloaded_contract_venue(listener, Vec::new(), done_rx)
+    })
+    .await;
     let (mut client, mut events, cache) =
         create_test_execution_client_for_account(AccountId::from("IB-DU123"));
     let (data_sender, _data_receiver) = tokio::sync::mpsc::unbounded_channel();
     replace_data_event_sender(data_sender);
     client.config.host = "127.0.0.1".to_string();
-    client.config.port = port;
+    client.config.port = tws.address.port();
     client.config.request_timeout = 2;
     let account_id = client.core.account_id;
     {
@@ -32492,30 +31946,28 @@ async fn connect_waits_until_the_account_is_registered() {
             .unwrap();
     }
     client.disconnect().await.unwrap();
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close().await;
 }
 
 #[rstest]
 #[tokio::test]
 async fn connect_continues_when_handshake_advertises_no_accounts() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_unloaded_contract_venue_slowly(
-        listener,
-        Vec::new(),
-        Duration::ZERO,
-        b"",
-        None,
-        done_rx,
-    ));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_unloaded_contract_venue_slowly(
+            listener,
+            Vec::new(),
+            Duration::ZERO,
+            b"",
+            None,
+            done_rx,
+        )
+    })
+    .await;
     let (mut client, _events, cache) = create_test_execution_client();
     let (data_sender, _data_receiver) = tokio::sync::mpsc::unbounded_channel();
     replace_data_event_sender(data_sender);
     client.config.host = "127.0.0.1".to_string();
-    client.config.port = port;
+    client.config.port = tws.address.port();
     client.config.client_id = 7;
     client.config.request_timeout = 2;
     register_account(&cache, client.core.account_id);
@@ -32532,8 +31984,7 @@ async fn connect_continues_when_handshake_advertises_no_accounts() {
         );
         client.disconnect().await.unwrap();
     }
-    done_tx.send(()).unwrap();
-    let requests = server.await.unwrap();
+    let requests = tws.close().await;
 
     result.expect("an empty handshake account list must allow startup");
     assert!(connected);
@@ -32548,39 +31999,38 @@ async fn query_account_merges_only_complete_supplemental_updates(
     #[case] supplemental_ends: bool,
     #[case] expected_net_liquidation: &str,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_scripted_recovery_venue(
-        listener,
-        vec![
-            (
-                REQUEST_ACCOUNT_SUMMARY,
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_scripted_recovery_venue(
+            listener,
+            vec![
                 (
-                    Duration::from_millis(100),
-                    Some(query_account_summary_frames),
+                    REQUEST_ACCOUNT_SUMMARY,
+                    (
+                        Duration::from_millis(100),
+                        Some(query_account_summary_frames),
+                    ),
                 ),
-            ),
-            (
-                REQUEST_ACCOUNT_LEDGER,
-                (Duration::ZERO, Some(query_account_ledger_frames)),
-            ),
-            (
-                206,
                 (
-                    Duration::ZERO,
-                    Some(if supplemental_ends {
-                        complete_account_update_frames
-                    } else {
-                        partial_account_update_frames
-                    }),
+                    REQUEST_ACCOUNT_LEDGER,
+                    (Duration::ZERO, Some(query_account_ledger_frames)),
                 ),
-            ),
-        ],
-        done_rx,
-    ));
-    let (client, mut events, _) = create_query_test_client(port).await;
+                (
+                    206,
+                    (
+                        Duration::ZERO,
+                        Some(if supplemental_ends {
+                            complete_account_update_frames
+                        } else {
+                            partial_account_update_frames
+                        }),
+                    ),
+                ),
+            ],
+            done_rx,
+        )
+    })
+    .await;
+    let (client, mut events, _) = create_query_test_client(tws.address.port()).await;
     client
         .query_account(QueryAccount::new(
             client.core.trader_id,
@@ -32595,9 +32045,7 @@ async fn query_account_merges_only_complete_supplemental_updates(
         .unwrap();
     wait_for_tasks_within(&client.pending_tasks, Duration::from_secs(5)).await;
     let observed = events.drain_events();
-    client.ib_client.as_ref().unwrap().disconnect().await;
-    done_tx.send(()).unwrap();
-    let requests = server.await.unwrap();
+    let requests = tws.close_after(client.ib_client.as_ref().unwrap()).await;
 
     assert!(
         requests.contains(&206),
@@ -32784,19 +32232,16 @@ async fn concurrent_account_queries_take_turns_at_the_summary_slot(
     #[case] unanswered: usize,
     #[case] expected_states: usize,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(serve_account_queries(listener, unanswered, done_rx));
-    let (client, mut events, _) = create_query_test_client(port).await;
+    let tws =
+        FakeTws::start(|listener, done_rx| serve_account_queries(listener, unanswered, done_rx))
+            .await;
+    let (client, mut events, _) = create_query_test_client(tws.address.port()).await;
 
     client.query_account(create_query_account(&client)).unwrap();
     client.query_account(create_query_account(&client)).unwrap();
     wait_for_tasks_within(&client.pending_tasks, Duration::from_secs(10)).await;
     let observed = events.drain_events();
-    client.ib_client.as_ref().unwrap().disconnect().await;
-    done_tx.send(()).unwrap();
-    let requests = server.await.unwrap();
+    let requests = tws.close_after(client.ib_client.as_ref().unwrap()).await;
 
     assert_eq!(
         requests,
@@ -32828,11 +32273,8 @@ async fn concurrent_account_queries_take_turns_at_the_summary_slot(
 #[rstest]
 #[tokio::test]
 async fn disconnect_ends_running_and_waiting_account_queries() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(serve_account_queries(listener, 2, done_rx));
-    let (mut client, mut events, _) = create_query_test_client(port).await;
+    let tws = FakeTws::start(|listener, done_rx| serve_account_queries(listener, 2, done_rx)).await;
+    let (mut client, mut events, _) = create_query_test_client(tws.address.port()).await;
     client.config.request_timeout = 60;
 
     client.query_account(create_query_account(&client)).unwrap();
@@ -32840,8 +32282,7 @@ async fn disconnect_ends_running_and_waiting_account_queries() {
     client.stop().unwrap();
     let disconnected = tokio::time::timeout(Duration::from_secs(20), client.disconnect()).await;
     let observed = events.drain_events();
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close().await;
 
     disconnected
         .expect("disconnect must not wait for the queries")
@@ -32853,10 +32294,11 @@ async fn disconnect_ends_running_and_waiting_account_queries() {
 #[rstest]
 #[tokio::test]
 async fn submit_order_denies_non_array_conditions_without_sending() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(serve_scripted_recovery_venue(listener, Vec::new(), done_rx));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_scripted_recovery_venue(listener, Vec::new(), done_rx)
+    })
+    .await;
+    let port = tws.address.port();
     let (mut client, mut events, cache) = create_test_execution_client();
     client.ib_client = Some(
         crate::common::shared_client::get_or_connect(
@@ -32916,8 +32358,8 @@ async fn submit_order_denies_non_array_conditions_without_sending() {
         ),
         "expected OrderDenied for malformed conditions, received {event:?}"
     );
-    done_tx.send(()).unwrap();
-    assert_eq!(server.await.unwrap(), Vec::<i32>::new());
+    tws.done.send(()).unwrap();
+    assert_eq!(tws.server.await.unwrap(), Vec::<i32>::new());
 }
 
 // A venue reply: the delay before it, and the frames for the request's ID, or none at all
@@ -33022,9 +32464,6 @@ async fn linked_order_list_reconnect_recovers_ambiguous_final_child(
     #[case] rows: &[(i32, i64, i32, &str, &str)],
     #[case] recovered: bool,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let (completed_status, executions) = if open_first {
         ("Cancelled", no_execution_frames as fn(i32) -> Vec<Vec<u8>>)
     } else {
@@ -33061,9 +32500,7 @@ async fn linked_order_list_reconnect_recovers_ambiguous_final_child(
         Vec::new()
     };
 
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener, open, completed, executions, done_rx,
-    ));
+    let tws = FakeTws::order_lists(open, completed, executions).await;
     let mut fixture = SessionFixture::with_account(7, "DU123");
     let instrument = equity_aapl();
     let instrument_id = instrument.id;
@@ -33111,15 +32548,13 @@ async fn linked_order_list_reconnect_recovers_ambiguous_final_child(
     );
 
     let tasks = TaskGroup::new();
-    let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+    let client = tws.connect(7).await;
     fixture.set_venue(&client, tasks.spawner().unwrap());
     let mut notices = futures_util::stream::iter([Ok(SubscriptionItem::Gap(Gap::Reconnected))]);
     fixture.process(&mut notices).await;
     wait_for_tasks_within(&tasks, Duration::from_secs(5)).await;
     assert!(tasks.all_finished());
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    let requests = server.await.unwrap();
+    let requests = tws.close_after(&client).await;
 
     assert_eq!(
         requests,
@@ -33280,14 +32715,14 @@ async fn run_order_recovery(
 ) -> Vec<i32> {
     let _ = log::set_logger(&RECOVERY_WARNINGS);
     log::set_max_level(log::LevelFilter::Info);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(serve_scripted_recovery_venue(listener, replies, done_rx));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_scripted_recovery_venue(listener, replies, done_rx)
+    })
+    .await;
     let tasks = TaskGroup::new();
 
     tokio::time::timeout(Duration::from_secs(20), async {
-        let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+        let client = tws.connect(7).await;
         let spawner = tasks.spawner().unwrap();
         fixture.session.venue = Some(NoticeVenueContext {
             client: Arc::clone(&client),
@@ -33304,8 +32739,7 @@ async fn run_order_recovery(
         while !tasks.all_finished() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        done_tx.send(()).unwrap();
-        let requests = server.await.unwrap();
+        let requests = tws.close().await;
         client.disconnect().await;
         requests
     })
@@ -35299,9 +34733,6 @@ fn held_swept_fill(execution_id: &str, commission: f64) -> HeldFill {
 #[rstest]
 #[tokio::test]
 async fn test_held_fill_is_emitted_with_its_resolved_order() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let replies = vec![
         (
             REQUEST_ALL_OPEN_ORDERS,
@@ -35320,7 +34751,10 @@ async fn test_held_fill_is_emitted_with_its_resolved_order() {
         ),
     ];
 
-    let server = tokio::spawn(serve_scripted_recovery_venue(listener, replies, done_rx));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_scripted_recovery_venue(listener, replies, done_rx)
+    })
+    .await;
     let mut fixture = SessionFixture::with_account(7, "DU123");
     drop(insert_swept_order(&fixture));
     let target = IbOrderSelector::PermId(10);
@@ -35330,7 +34764,7 @@ async fn test_held_fill_is_emitted_with_its_resolved_order() {
         state.hold_fill(target, Some(held_swept_fill("EXEC-HELD-MISSED", 0.75)));
     }
 
-    let client = Client::connect(&address.to_string(), 7).await.unwrap();
+    let client = tws.connect(7).await;
     fixture
         .session
         .resolve_held_fills(
@@ -35344,9 +34778,7 @@ async fn test_held_fill_is_emitted_with_its_resolved_order() {
         )
         .await
         .unwrap();
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&client).await;
 
     let ExecutionReport::OrderWithFills(report, fills) = fixture.events.next_report() else {
         panic!("the order must be reported with its fills");
@@ -35381,11 +34813,11 @@ async fn test_held_fill_is_emitted_with_its_resolved_order() {
 async fn test_held_fill_is_emitted_as_a_plain_report_when_its_order_is_not_resolved(
     #[case] open_orders_reply: Option<fn(i32) -> Vec<Vec<u8>>>,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let replies = vec![(REQUEST_ALL_OPEN_ORDERS, (Duration::ZERO, open_orders_reply))];
-    let server = tokio::spawn(serve_scripted_recovery_venue(listener, replies, done_rx));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_scripted_recovery_venue(listener, replies, done_rx)
+    })
+    .await;
     let mut fixture = SessionFixture::with_account(7, "DU123");
     drop(insert_swept_order(&fixture));
     let target = IbOrderSelector::PermId(10);
@@ -35395,7 +34827,7 @@ async fn test_held_fill_is_emitted_as_a_plain_report_when_its_order_is_not_resol
         .unwrap()
         .hold_fill(target, Some(held_swept_fill("EXEC-HELD-PLAIN", 0.75)));
 
-    let client = Client::connect(&address.to_string(), 7).await.unwrap();
+    let client = tws.connect(7).await;
     fixture
         .session
         .resolve_held_fills(
@@ -35409,9 +34841,7 @@ async fn test_held_fill_is_emitted_as_a_plain_report_when_its_order_is_not_resol
         )
         .await
         .unwrap();
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&client).await;
 
     let ExecutionReport::Fill(fill) = fixture.events.next_report() else {
         panic!("the held fill must go out as a plain report");
@@ -35433,14 +34863,14 @@ async fn test_held_fill_is_emitted_as_a_plain_report_when_its_order_is_not_resol
 #[rstest]
 #[tokio::test]
 async fn test_held_fill_is_emitted_at_shutdown() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(serve_scripted_recovery_venue(listener, Vec::new(), done_rx));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_scripted_recovery_venue(listener, Vec::new(), done_rx)
+    })
+    .await;
     let mut fixture = SessionFixture::with_account(7, "DU123");
     drop(insert_swept_order(&fixture));
     let tasks = TaskGroup::new();
-    let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+    let client = tws.connect(7).await;
     fixture.set_venue(&client, tasks.spawner().unwrap());
     let held = held_swept_fill("EXEC-HELD-SHUTDOWN", 0.75);
 
@@ -35468,9 +34898,7 @@ async fn test_held_fill_is_emitted_at_shutdown() {
     tokio::time::timeout(Duration::from_secs(10), wait_for_tasks(&tasks))
         .await
         .unwrap();
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&client).await;
 
     let ExecutionReport::Fill(fill) = fixture.events.next_report() else {
         panic!("the held fill must go out as a plain report");
@@ -35620,17 +35048,16 @@ async fn test_held_fills_go_out_within_their_time(
     #[case] expected: &[(&str, u64)],
     #[case] details_requests: usize,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_slow_contract_venue(
-        listener,
-        None,
-        no_execution_frames,
-        details_delay_ms.map(Duration::from_millis),
-        done_rx,
-    ));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_slow_contract_venue(
+            listener,
+            None,
+            no_execution_frames,
+            details_delay_ms.map(Duration::from_millis),
+            done_rx,
+        )
+    })
+    .await;
     let _ = log::set_logger(&RECOVERY_WARNINGS);
     log::set_max_level(log::LevelFilter::Warn);
     let mut fixture = SessionFixture::with_account(7, "DU123");
@@ -35649,7 +35076,7 @@ async fn test_held_fills_go_out_within_their_time(
             Some(held_fill_on_contract(execution_id, *contract_id)),
         );
     }
-    let client = Client::connect(&address.to_string(), 7).await.unwrap();
+    let client = tws.connect(7).await;
     tokio::time::pause();
     let start = tokio::time::Instant::now();
     let seen = std::cell::RefCell::new(Vec::new());
@@ -35705,9 +35132,7 @@ async fn test_held_fills_go_out_within_their_time(
             held_fill_label(&event),
         ));
     }
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    let requests = server.await.unwrap();
+    let requests = tws.close_after(&client).await;
 
     assert_eq!(
         requests
@@ -35736,24 +35161,18 @@ async fn test_held_fills_go_out_within_their_time(
 async fn test_held_fill_forwarded_by_another_task_ends_the_wait_for_its_load() {
     let _ = log::set_logger(&RECOVERY_WARNINGS);
     log::set_max_level(log::LevelFilter::Warn);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
 
-    let server = tokio::spawn(serve_slow_contract_venue(
-        listener,
-        None,
-        no_execution_frames,
-        None,
-        done_rx,
-    ));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_slow_contract_venue(listener, None, no_execution_frames, None, done_rx)
+    })
+    .await;
     let mut fixture = SessionFixture::with_account(7, "DU123");
     let target = IbOrderSelector::PermId(10);
     fixture.orders().lock().unwrap().hold_fill(
         target,
         Some(held_fill_on_contract("EXEC-FORWARDED", 265_598)),
     );
-    let client = Client::connect(&address.to_string(), 7).await.unwrap();
+    let client = tws.connect(7).await;
     tokio::time::pause();
     let session = &fixture.session;
     let resolve = session.resolve_held_fills(
@@ -35781,9 +35200,7 @@ async fn test_held_fill_forwarded_by_another_task_ends_the_wait_for_its_load() {
     .await
     .expect("the resolution ends");
     tokio::time::resume();
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    let requests = server.await.unwrap();
+    let requests = tws.close_after(&client).await;
 
     assert_eq!(
         requests
@@ -35822,28 +35239,28 @@ async fn test_order_query_that_failed_is_run_again_after_a_slow_contract_load(
 ) {
     let _ = log::set_logger(&RECOVERY_WARNINGS);
     log::set_max_level(log::LevelFilter::Warn);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
 
-    let server = tokio::spawn(serve_slow_contract_venue(
-        listener,
-        Some(working_entry_order_frames as fn(i32) -> Vec<Vec<u8>>),
-        if lists_fill {
-            recovered_execution_frames
-        } else {
-            no_execution_frames
-        },
-        Some(Duration::from_millis(load_delay_ms)),
-        done_rx,
-    ));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_slow_contract_venue(
+            listener,
+            Some(working_entry_order_frames as fn(i32) -> Vec<Vec<u8>>),
+            if lists_fill {
+                recovered_execution_frames
+            } else {
+                no_execution_frames
+            },
+            Some(Duration::from_millis(load_delay_ms)),
+            done_rx,
+        )
+    })
+    .await;
     let mut fixture = SessionFixture::with_account(7, "DU123");
     let target = IbOrderSelector::PermId(10);
     fixture.orders().lock().unwrap().hold_fill(
         target,
         Some(held_fill_on_contract(RECOVERED_EXECUTION_ID, 265_598)),
     );
-    let client = Client::connect(&address.to_string(), 7).await.unwrap();
+    let client = tws.connect(7).await;
 
     tokio::time::timeout(
         Duration::from_secs(60),
@@ -35860,9 +35277,7 @@ async fn test_order_query_that_failed_is_run_again_after_a_slow_contract_load(
     .await
     .expect("the resolution ends")
     .unwrap();
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    let requests = server.await.unwrap();
+    let requests = tws.close_after(&client).await;
 
     let ExecutionReport::OrderWithFills(report, fills) = fixture.events.next_report() else {
         panic!("the order must be reported with its fills");
@@ -35949,10 +35364,10 @@ fn test_hold_fill_starts_a_resolution_when_every_held_fill_is_queried(
 async fn test_held_fill_of_a_contract_that_cannot_load_is_dropped_with_an_error() {
     let _ = log::set_logger(&RECOVERY_WARNINGS);
     log::set_max_level(log::LevelFilter::Warn);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(serve_scripted_recovery_venue(listener, Vec::new(), done_rx));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_scripted_recovery_venue(listener, Vec::new(), done_rx)
+    })
+    .await;
     let mut fixture = SessionFixture::with_account(7, "DU123");
     let target = IbOrderSelector::PermId(10);
     fixture
@@ -35961,7 +35376,7 @@ async fn test_held_fill_of_a_contract_that_cannot_load_is_dropped_with_an_error(
         .unwrap()
         .hold_fill(target, Some(held_fill_on_contract("EXEC-NO-LOAD", 777)));
 
-    let client = Client::connect(&address.to_string(), 7).await.unwrap();
+    let client = tws.connect(7).await;
     fixture
         .session
         .resolve_held_fills(
@@ -35975,9 +35390,7 @@ async fn test_held_fill_of_a_contract_that_cannot_load_is_dropped_with_an_error(
         )
         .await
         .unwrap();
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&client).await;
 
     assert_eq!(
         recovery_logs("EXEC-NO-LOAD"),
@@ -36325,10 +35738,10 @@ async fn test_unlisted_order_is_kept_for_the_state_it_changed_to(
 #[rstest]
 #[tokio::test]
 async fn test_missing_fills_recovery_skips_order_without_permanent_id() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(serve_scripted_recovery_venue(listener, Vec::new(), done_rx));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_scripted_recovery_venue(listener, Vec::new(), done_rx)
+    })
+    .await;
     let instrument = equity_aapl();
     let mut fixture = SessionFixture::with_account(7, "DU123");
     fixture
@@ -36350,14 +35763,14 @@ async fn test_missing_fills_recovery_skips_order_without_permanent_id() {
     log::set_max_level(log::LevelFilter::Warn);
 
     let requests = tokio::time::timeout(Duration::from_secs(20), async {
-        let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+        let client = tws.connect(7).await;
         fixture.set_venue(&client, tasks.spawner().unwrap());
         fixture.status(&status, 1).await;
 
         wait_for_tasks(&tasks).await;
         client.disconnect().await;
-        done_tx.send(()).unwrap();
-        server.await.unwrap()
+        tws.done.send(()).unwrap();
+        tws.server.await.unwrap()
     })
     .await
     .unwrap();
@@ -36387,12 +35800,7 @@ async fn test_missing_fills_recovery_skips_order_without_permanent_id() {
 #[rstest]
 #[tokio::test]
 async fn test_terminal_recovery_filled_status_binds_late_permanent_id() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
+    let tws = FakeTws::order_lists(
         Vec::new(),
         reduced_filled_order_frames(0)[..1].to_vec(),
         |id| {
@@ -36405,14 +35813,14 @@ async fn test_terminal_recovery_filled_status_binds_late_permanent_id() {
                 (RECOVERED_EXECUTION_ID, b"3", b"4"),
             )
         },
-        done_rx,
-    ));
+    )
+    .await;
     let mut fixture = SessionFixture::with_account(7, "DU123");
     let mut order = insert_swept_order(&fixture);
     order.set_accepted(true);
     insert_tracked_order(fixture.orders(), 1, order);
     let tasks = TaskGroup::new();
-    let venue = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+    let venue = tws.connect(7).await;
     fixture.set_venue(&venue, tasks.spawner().unwrap());
     fixture
         .status(
@@ -36441,9 +35849,7 @@ async fn test_terminal_recovery_filled_status_binds_late_permanent_id() {
         .unwrap();
 
     wait_for_tasks_within(&tasks, Duration::from_secs(20)).await;
-    venue.disconnect().await;
-    done_tx.send(()).unwrap();
-    let requests = server.await.unwrap();
+    let requests = tws.close_after(&venue).await;
 
     assert_eq!(
         fixture.events.next_filled().trade_id,
@@ -36791,17 +36197,12 @@ impl TrackedOrder {
 #[rstest]
 #[tokio::test]
 async fn test_open_order_check_keeps_an_order_listed_inactive() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let row = stock_order_frame_with_identity(1, 10, "Inactive", false, 7, "DU123", "O-INACTIVE");
 
-    let server = tokio::spawn(serve_order_query_venue(
-        listener,
-        vec![row],
-        |_| Vec::new(),
-        done_rx,
-    ));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_order_query_venue(listener, vec![row], |_| Vec::new(), done_rx)
+    })
+    .await;
     let command = GenerateOrderStatusReportsBuilder::default()
         .ts_init(UnixNanos::new(1))
         .open_only(true)
@@ -36809,14 +36210,13 @@ async fn test_open_order_check_keeps_an_order_listed_inactive() {
         .unwrap();
 
     let reports = tokio::time::timeout(Duration::from_secs(10), async {
-        let (mut client, _, _) = create_query_test_client(port).await;
+        let (mut client, _, _) = create_query_test_client(tws.address.port()).await;
         client
             .instrument_provider
             .insert_test_instrument(equity_aapl().into(), 265_598, 1);
         let reports = client.generate_order_status_reports(&command).await;
         client.disconnect().await.unwrap();
-        done_tx.send(()).unwrap();
-        server.await.unwrap();
+        tws.close().await;
         reports.unwrap()
     })
     .await
@@ -36890,27 +36290,19 @@ async fn test_mass_status_accepts_an_unmarked_option_expiry_without_an_order(
     #[case] price: f64,
     #[case] starts: bool,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
-        vec![],
-        vec![],
-        move |request_id| option_expiry_execution_frames(request_id, last_trade_date, price),
-        done_rx,
-    ));
+    let tws = FakeTws::order_lists(vec![], vec![], move |request_id| {
+        option_expiry_execution_frames(request_id, last_trade_date, price)
+    })
+    .await;
 
     let mass = tokio::time::timeout(Duration::from_secs(10), async {
-        let (mut client, _, _) = create_query_test_client(port).await;
+        let (mut client, _, _) = create_query_test_client(tws.address.port()).await;
         insert_aapl_routes(&client.instrument_provider);
         let mass = client
             .generate_mass_status(Some(commission_test_lookback()))
             .await;
         client.disconnect().await.unwrap();
-        done_tx.send(()).unwrap();
-        server.await.unwrap();
+        tws.close().await;
         mass
     })
     .await
@@ -36947,17 +36339,7 @@ async fn test_mass_status_accepts_an_unmarked_option_expiry_without_an_order(
 #[rstest]
 #[tokio::test]
 async fn test_unmarked_option_expiry_execution_is_reported_without_an_order() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
-        vec![],
-        vec![],
-        |_| Vec::new(),
-        done_rx,
-    ));
+    let tws = FakeTws::order_lists(vec![], vec![], |_| Vec::new()).await;
     let mut fixture = SessionFixture::with_account(7, "DU123");
     fixture
         .provider()
@@ -36968,7 +36350,7 @@ async fn test_unmarked_option_expiry_execution_is_reported_without_an_order() {
     let tasks = TaskGroup::new();
 
     let fill = tokio::time::timeout(Duration::from_secs(10), async {
-        let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
+        let client = tws.connect(7).await;
         fixture.set_venue(&client, tasks.spawner().unwrap());
         fixture
             .handle_update(&OrderUpdate::ExecutionData(exec_data))
@@ -36986,9 +36368,7 @@ async fn test_unmarked_option_expiry_execution_is_reported_without_an_order() {
             .unwrap();
         let event = fixture.events.recv().await.unwrap();
         tasks.begin_shutdown();
-        client.disconnect().await;
-        done_tx.send(()).unwrap();
-        server.await.unwrap();
+        tws.close_after(&client).await;
 
         let ExecutionEvent::Report(ExecutionReport::Fill(fill)) = event else {
             panic!("expected a fill report, was {event:?}");
@@ -37084,9 +36464,6 @@ fn report_identities<'a>(
 async fn reports_do_not_identify_orders_by_a_shared_order_reference(
     #[case] cached_tag: Option<&str>,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let open = |order_id: i32, order_ref: &str| {
         stock_order_frame_with_identity(
             order_id,
@@ -37125,8 +36502,7 @@ async fn reports_do_not_identify_orders_by_a_shared_order_reference(
         None,
     );
 
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
+    let tws = FakeTws::order_lists(
         vec![
             open(1, "tag"),
             open(2, "tag"),
@@ -37137,8 +36513,8 @@ async fn reports_do_not_identify_orders_by_a_shared_order_reference(
         ],
         vec![completed],
         |request_id| tagged_execution_frames(request_id, &[(107, "tag"), (108, "tag")]),
-        done_rx,
-    ));
+    )
+    .await;
     let cache = Rc::new(RefCell::new(Cache::default()));
     {
         let mut cache = cache.borrow_mut();
@@ -37149,7 +36525,7 @@ async fn reports_do_not_identify_orders_by_a_shared_order_reference(
             cache_tagged_order(&mut cache, "tag", Some(venue_order_id));
         }
     }
-    let (client, _receiver, _) = connect_query_test_client(port, cache).await;
+    let (client, _receiver, _) = connect_query_test_client(tws.address.port(), cache).await;
     client
         .instrument_provider
         .insert_test_instrument(equity_aapl().into(), 265_598, 1);
@@ -37170,9 +36546,7 @@ async fn reports_do_not_identify_orders_by_a_shared_order_reference(
         .unwrap();
     let fill_reports = client.generate_fill_reports(fills_command).await.unwrap();
 
-    client.ib_client.as_ref().unwrap().disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(client.ib_client.as_ref().unwrap()).await;
 
     let tagged = cached_tag.map(|_| "tag");
     let identities = |orders: &[(&str, Option<&str>)]| {
@@ -37235,33 +36609,21 @@ async fn reports_do_not_identify_orders_by_a_shared_order_reference(
 #[rstest]
 #[tokio::test]
 async fn mass_status_names_legs_of_a_combo_with_a_shared_order_reference_by_venue_order_id() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
-        Vec::new(),
-        Vec::new(),
-        |request_id| {
-            let mut frames =
-                combo_fill_frames_with_quantity(request_id, Some("tag"), true, true, b"1");
-            frames.pop();
-            frames.extend(tagged_execution_frames(request_id, &[(107, "tag")]));
-            frames
-        },
-        done_rx,
-    ));
-    let (client, _receiver, _) = create_query_test_client(port).await;
+    let tws = FakeTws::order_lists(Vec::new(), Vec::new(), |request_id| {
+        let mut frames = combo_fill_frames_with_quantity(request_id, Some("tag"), true, true, b"1");
+        frames.pop();
+        frames.extend(tagged_execution_frames(request_id, &[(107, "tag")]));
+        frames
+    })
+    .await;
+    let (client, _receiver, _) = create_query_test_client(tws.address.port()).await;
     client
         .instrument_provider
         .insert_test_instrument(equity_aapl().into(), 265_598, 1);
 
     let mass_status = client.generate_mass_status(None).await.unwrap().unwrap();
 
-    client.ib_client.as_ref().unwrap().disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(client.ib_client.as_ref().unwrap()).await;
 
     let fill_reports = mass_status.fill_reports();
     let mut identities: Vec<(String, Option<String>)> = fill_reports
@@ -37341,9 +36703,6 @@ async fn cancel_not_found_of_an_order_finished_while_disconnected_keeps_its_fill
             }
         })
         .collect();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let completed = stock_order_frame_with_quantity(
         ORDER_ID,
         PERM_ID,
@@ -37360,45 +36719,45 @@ async fn cancel_not_found_of_an_order_finished_while_disconnected_keeps_its_fill
     );
     let mut reads = 0;
 
-    let server = tokio::spawn(serve_order_lists_venue_completing(
-        listener,
-        Vec::new(),
-        vec![completed],
-        if matches!(later_reads, LaterReads::ListsSilent | LaterReads::Silent) {
-            1
-        } else {
-            usize::MAX
-        },
-        move |request_id| {
-            reads += 1;
-            let mut frames = stock_execution_frames(
-                request_id,
-                ORDER_ID as u64,
-                PERM_ID as u64,
-                "O-FINISHED",
-                NATIVE_CLIENT_ID as u64,
-                ("0001.106.01", b"1", b"1"),
-            );
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_order_lists_venue_completing(
+            listener,
+            Vec::new(),
+            vec![completed],
+            if matches!(later_reads, LaterReads::ListsSilent | LaterReads::Silent) {
+                1
+            } else {
+                usize::MAX
+            },
+            move |request_id| {
+                reads += 1;
+                let mut frames = stock_execution_frames(
+                    request_id,
+                    ORDER_ID as u64,
+                    PERM_ID as u64,
+                    "O-FINISHED",
+                    NATIVE_CLIENT_ID as u64,
+                    ("0001.106.01", b"1", b"1"),
+                );
 
-            if executions_silent {
-                return Vec::new();
-            }
+                if executions_silent {
+                    return Vec::new();
+                }
 
-            if filled == 0.0 || (reads == 1 && later_reads == LaterReads::FirstExecutionsEmpty) {
-                frames.drain(..2);
-            } else if reads == 1 && later_reads == LaterReads::FirstWithoutCommission {
-                frames.remove(1);
-            }
-            frames
-        },
-        tokio::sync::mpsc::unbounded_channel().1,
-        done_rx,
-    ));
-    let client = Arc::new(
-        Client::connect(&address.to_string(), NATIVE_CLIENT_ID)
-            .await
-            .unwrap(),
-    );
+                if filled == 0.0 || (reads == 1 && later_reads == LaterReads::FirstExecutionsEmpty)
+                {
+                    frames.drain(..2);
+                } else if reads == 1 && later_reads == LaterReads::FirstWithoutCommission {
+                    frames.remove(1);
+                }
+                frames
+            },
+            tokio::sync::mpsc::unbounded_channel().1,
+            done_rx,
+        )
+    })
+    .await;
+    let client = tws.connect(NATIVE_CLIENT_ID).await;
     let mut fixture = SessionFixture::with_account(NATIVE_CLIENT_ID, "DU123");
     fixture
         .provider()
@@ -37416,8 +36775,7 @@ async fn cancel_not_found_of_an_order_finished_while_disconnected_keeps_its_fill
     order.pending_cancel = true;
     order.open_request(OrderRequest::Cancel);
     insert_tracked_order(fixture.orders(), ORDER_ID, order);
-    let tasks = TaskGroup::new();
-    fixture.set_venue(&client, tasks.spawner().unwrap());
+    let tasks = fixture.start_venue(&client);
     let message = if code == 10147 {
         "OrderId 55 that needs to be cancelled is not found.".to_string()
     } else {
@@ -37461,9 +36819,7 @@ async fn cancel_not_found_of_an_order_finished_while_disconnected_keeps_its_fill
     tokio::time::resume();
 
     tasks.begin_shutdown();
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&client).await;
 
     assert!(!timed_out, "{events:?}");
     assert_eq!(events, expected);
@@ -37489,9 +36845,6 @@ async fn cancel_not_found_of_an_order_finished_while_disconnected_keeps_its_fill
 async fn cancelled_listing_of_a_partly_filled_order_recovers_its_fills(#[case] named: bool) {
     const ORDER_ID: i32 = 55;
     const PERM_ID: i64 = 106;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let completed = stock_order_frame_with_quantity(
         ORDER_ID,
         PERM_ID,
@@ -37506,27 +36859,18 @@ async fn cancelled_listing_of_a_partly_filled_order_recovers_its_fills(#[case] n
         1.0,
         None,
     );
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
-        Vec::new(),
-        vec![completed],
-        |request_id| {
-            stock_execution_frames(
-                request_id,
-                ORDER_ID as u64,
-                PERM_ID as u64,
-                "O-FINISHED",
-                NATIVE_CLIENT_ID as u64,
-                ("0001.106.01", b"1", b"1"),
-            )
-        },
-        done_rx,
-    ));
-    let client = Arc::new(
-        Client::connect(&address.to_string(), NATIVE_CLIENT_ID)
-            .await
-            .unwrap(),
-    );
+    let tws = FakeTws::order_lists(Vec::new(), vec![completed], |request_id| {
+        stock_execution_frames(
+            request_id,
+            ORDER_ID as u64,
+            PERM_ID as u64,
+            "O-FINISHED",
+            NATIVE_CLIENT_ID as u64,
+            ("0001.106.01", b"1", b"1"),
+        )
+    })
+    .await;
+    let client = tws.connect(NATIVE_CLIENT_ID).await;
     let mut fixture = SessionFixture::with_account(NATIVE_CLIENT_ID, "DU123");
     fixture
         .provider()
@@ -37540,8 +36884,7 @@ async fn cancelled_listing_of_a_partly_filled_order_recovers_its_fills(#[case] n
         order.last_status = Some(create_test_order_status(ORDER_ID, "Submitted"));
     }
     insert_tracked_order(fixture.orders(), ORDER_ID, order);
-    let tasks = TaskGroup::new();
-    fixture.set_venue(&client, tasks.spawner().unwrap());
+    let tasks = fixture.start_venue(&client);
 
     if named {
         fixture.notice(&system_notice(1104, "Pending to create 1 orders: 55"), 2);
@@ -37572,9 +36915,7 @@ async fn cancelled_listing_of_a_partly_filled_order_recovers_its_fills(#[case] n
     tokio::time::timeout(Duration::from_secs(30), wait_for_tasks(&tasks))
         .await
         .unwrap();
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&client).await;
 
     let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) = event else {
         panic!("Expected the cancelled order with its fill: {event:?}");
@@ -37608,12 +36949,7 @@ async fn test_ambiguous_cancel_recovers_the_fills_of_a_cancelled_listing(
     #[case] listed: bool,
     #[case] expected_fills: usize,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
+    let tws = FakeTws::order_lists(
         Vec::new(),
         vec![combo_completed_frame(
             &combo_open_order_frame_with_quantities("Cancelled", 6, 4),
@@ -37625,9 +36961,9 @@ async fn test_ambiguous_cancel_recovers_the_fills_of_a_cancelled_listing(
                 no_execution_frames(request_id)
             }
         },
-        done_rx,
-    ));
-    let (client, mut receiver, spread_id) = create_query_test_client(port).await;
+    )
+    .await;
+    let (client, mut receiver, spread_id) = create_query_test_client(tws.address.port()).await;
     track_query_combo_order(&client, spread_id);
     let order = OrderTestBuilder::new(OrderType::Limit)
         .instrument_id(spread_id)
@@ -37663,9 +36999,7 @@ async fn test_ambiguous_cancel_recovers_the_fills_of_a_cancelled_listing(
         .await
         .unwrap()
         .unwrap();
-    socket.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(socket).await;
 
     let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) = event else {
         panic!("Expected the cancelled order: {event:?}");
@@ -37695,9 +37029,6 @@ async fn test_ambiguous_cancel_recovers_the_fills_of_a_cancelled_listing(
 async fn recovery_of_a_working_order_leaves_only_the_execution_without_commission() {
     const ORDER_ID: i32 = 55;
     const PERM_ID: i64 = 106;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let open = stock_order_frame_with_quantity(
         ORDER_ID,
         PERM_ID,
@@ -37713,40 +37044,31 @@ async fn recovery_of_a_working_order_leaves_only_the_execution_without_commissio
         None,
     );
     let mut reads = 0;
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
-        vec![open],
-        Vec::new(),
-        move |request_id| {
-            reads += 1;
-            let execution = |fill| {
-                stock_execution_frames(
-                    request_id,
-                    ORDER_ID as u64,
-                    PERM_ID as u64,
-                    "O-WORKING",
-                    NATIVE_CLIENT_ID as u64,
-                    fill,
-                )
-            };
-            let mut frames = execution(("0001.106.01", b"1", b"1"));
-            frames.pop();
-            let mut second = execution(("0001.107.01", b"1", b"2"));
+    let tws = FakeTws::order_lists(vec![open], Vec::new(), move |request_id| {
+        reads += 1;
+        let execution = |fill| {
+            stock_execution_frames(
+                request_id,
+                ORDER_ID as u64,
+                PERM_ID as u64,
+                "O-WORKING",
+                NATIVE_CLIENT_ID as u64,
+                fill,
+            )
+        };
+        let mut frames = execution(("0001.106.01", b"1", b"1"));
+        frames.pop();
+        let mut second = execution(("0001.107.01", b"1", b"2"));
 
-            // The first read lacks the second execution's commission report
-            if reads == 1 {
-                second.remove(1);
-            }
-            frames.extend(second);
-            frames
-        },
-        done_rx,
-    ));
-    let client = Arc::new(
-        Client::connect(&address.to_string(), NATIVE_CLIENT_ID)
-            .await
-            .unwrap(),
-    );
+        // The first read lacks the second execution's commission report
+        if reads == 1 {
+            second.remove(1);
+        }
+        frames.extend(second);
+        frames
+    })
+    .await;
+    let client = tws.connect(NATIVE_CLIENT_ID).await;
     let mut fixture = SessionFixture::with_account(NATIVE_CLIENT_ID, "DU123");
     fixture
         .provider()
@@ -37755,8 +37077,7 @@ async fn recovery_of_a_working_order_leaves_only_the_execution_without_commissio
         create_tracked_order_context(ClientOrderId::from("O-WORKING"), equity_aapl().id);
     order.perm_id = PERM_ID;
     insert_tracked_order(fixture.orders(), ORDER_ID, order);
-    let tasks = TaskGroup::new();
-    fixture.set_venue(&client, tasks.spawner().unwrap());
+    let tasks = fixture.start_venue(&client);
     let mut passes = Vec::new();
 
     for _ in 0..2 {
@@ -37778,9 +37099,7 @@ async fn recovery_of_a_working_order_leaves_only_the_execution_without_commissio
                 .collect::<Vec<_>>(),
         );
     }
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&client).await;
 
     assert_eq!(
         passes,
@@ -37870,9 +37189,6 @@ async fn listed_end_without_executions_books_only_a_priced_fill(
         OrderType::StopMarket => ("STP", None),
         _ => ("MKT", None),
     };
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let completed = stock_order_frame_with_terms(
         ORDER_ID,
         PERM_ID,
@@ -37890,29 +37206,20 @@ async fn listed_end_without_executions_books_only_a_priced_fill(
         limit_price,
     );
 
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
-        Vec::new(),
-        vec![completed],
-        |request_id| {
-            let mut frames = stock_execution_frames(
-                request_id,
-                ORDER_ID as u64,
-                PERM_ID as u64,
-                "O-PRICE",
-                NATIVE_CLIENT_ID as u64,
-                ("0001.106.01", b"1", b"1"),
-            );
-            frames.drain(..2);
-            frames
-        },
-        done_rx,
-    ));
-    let client = Arc::new(
-        Client::connect(&address.to_string(), NATIVE_CLIENT_ID)
-            .await
-            .unwrap(),
-    );
+    let tws = FakeTws::order_lists(Vec::new(), vec![completed], |request_id| {
+        let mut frames = stock_execution_frames(
+            request_id,
+            ORDER_ID as u64,
+            PERM_ID as u64,
+            "O-PRICE",
+            NATIVE_CLIENT_ID as u64,
+            ("0001.106.01", b"1", b"1"),
+        );
+        frames.drain(..2);
+        frames
+    })
+    .await;
+    let client = tws.connect(NATIVE_CLIENT_ID).await;
     let mut fixture = SessionFixture::with_account(NATIVE_CLIENT_ID, "DU123");
     fixture
         .provider()
@@ -37931,8 +37238,7 @@ async fn listed_end_without_executions_books_only_a_priced_fill(
     order.pending_cancel = true;
     order.open_request(OrderRequest::Cancel);
     insert_tracked_order(fixture.orders(), ORDER_ID, order);
-    let tasks = TaskGroup::new();
-    fixture.set_venue(&client, tasks.spawner().unwrap());
+    let tasks = fixture.start_venue(&client);
     let refusal = order_notice(
         ORDER_ID,
         10147,
@@ -37968,9 +37274,7 @@ async fn listed_end_without_executions_books_only_a_priced_fill(
     tokio::time::resume();
 
     tasks.begin_shutdown();
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&client).await;
 
     let cache = Rc::new(RefCell::new(Cache::default()));
     cache
@@ -38055,58 +37359,54 @@ async fn unlisted_fills_are_read_again_while_the_order_stays_open(
     log::set_max_level(log::LevelFilter::Warn);
     let client_order_id =
         ClientOrderId::from(format!("O-PARTS-{link_lost}-{}-{}", fills.len(), fills[0]).as_str());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let (push, pushed) = tokio::sync::mpsc::unbounded_channel();
     let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let restored = Arc::new(AtomicBool::new(!link_lost));
     let (counted, link_restored) = (Arc::clone(&reads), Arc::clone(&restored));
 
-    let server = tokio::spawn(serve_order_lists_venue_completing(
-        listener,
-        Vec::new(),
-        Vec::new(),
-        usize::MAX,
-        move |request_id| {
-            let read = counted.fetch_add(1, Ordering::SeqCst);
-            let frames = |execution_id, cumulative| {
-                stock_execution_frames(
-                    request_id,
-                    ORDER_ID as u64,
-                    106,
-                    client_order_id.as_str(),
-                    NATIVE_CLIENT_ID as u64,
-                    (execution_id, b"1", cumulative),
-                )
-            };
-            let mut answer = frames("0001.106.01", b"1");
-            let end = answer.pop().unwrap();
-
-            if !link_restored.load(Ordering::SeqCst) {
-                // TWS holds a request it receives before it reports the loss
-                return if read == 0 {
-                    vec![error_frame(-1, 1100, "Link lost")]
-                } else {
-                    vec![end]
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_order_lists_venue_completing(
+            listener,
+            Vec::new(),
+            Vec::new(),
+            usize::MAX,
+            move |request_id| {
+                let read = counted.fetch_add(1, Ordering::SeqCst);
+                let frames = |execution_id, cumulative| {
+                    stock_execution_frames(
+                        request_id,
+                        ORDER_ID as u64,
+                        106,
+                        client_order_id.as_str(),
+                        NATIVE_CLIENT_ID as u64,
+                        (execution_id, b"1", cumulative),
+                    )
                 };
-            }
-            let read = read - usize::from(link_lost);
+                let mut answer = frames("0001.106.01", b"1");
+                let end = answer.pop().unwrap();
 
-            if fills[read.min(fills.len() - 1)] == 2 {
-                answer.extend(frames("0001.106.02", b"2").into_iter().take(2));
-            }
-            answer.push(end);
-            answer
-        },
-        pushed,
-        done_rx,
-    ));
-    let client = Arc::new(
-        Client::connect(&address.to_string(), NATIVE_CLIENT_ID)
-            .await
-            .unwrap(),
-    );
+                if !link_restored.load(Ordering::SeqCst) {
+                    // TWS holds a request it receives before it reports the loss
+                    return if read == 0 {
+                        vec![error_frame(-1, 1100, "Link lost")]
+                    } else {
+                        vec![end]
+                    };
+                }
+                let read = read - usize::from(link_lost);
+
+                if fills[read.min(fills.len() - 1)] == 2 {
+                    answer.extend(frames("0001.106.02", b"2").into_iter().take(2));
+                }
+                answer.push(end);
+                answer
+            },
+            pushed,
+            done_rx,
+        )
+    })
+    .await;
+    let client = tws.connect(NATIVE_CLIENT_ID).await;
     let mut fixture = SessionFixture::with_account(NATIVE_CLIENT_ID, "DU123");
     fixture
         .provider()
@@ -38123,8 +37423,7 @@ async fn unlisted_fills_are_read_again_while_the_order_stays_open(
         .lock()
         .unwrap()
         .record_execution_seen(&data.execution);
-    let tasks = TaskGroup::new();
-    fixture.set_venue(&client, tasks.spawner().unwrap());
+    let tasks = fixture.start_venue(&client);
     let refusal = order_notice(
         ORDER_ID,
         10147,
@@ -38180,9 +37479,7 @@ async fn unlisted_fills_are_read_again_while_the_order_stays_open(
 
     let filled = filled();
     tasks.begin_shutdown();
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&client).await;
 
     assert_eq!(
         (reads.load(Ordering::SeqCst), filled),
@@ -38214,42 +37511,30 @@ async fn cancel_not_found_never_rejects_an_order_with_an_execution(
     #[case] expected: &[&str],
 ) {
     const ORDER_ID: i32 = 55;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let mut unanswered = silent_reads;
 
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
-        Vec::new(),
-        Vec::new(),
-        move |request_id| {
-            let mut frames = stock_execution_frames(
-                request_id,
-                ORDER_ID as u64,
-                106,
-                "O-UNLISTED",
-                NATIVE_CLIENT_ID as u64,
-                ("0001.106.01", b"1", b"1"),
-            );
+    let tws = FakeTws::order_lists(Vec::new(), Vec::new(), move |request_id| {
+        let mut frames = stock_execution_frames(
+            request_id,
+            ORDER_ID as u64,
+            106,
+            "O-UNLISTED",
+            NATIVE_CLIENT_ID as u64,
+            ("0001.106.01", b"1", b"1"),
+        );
 
-            if unanswered > 0 {
-                unanswered -= 1;
-                return Vec::new();
-            }
+        if unanswered > 0 {
+            unanswered -= 1;
+            return Vec::new();
+        }
 
-            if !executed {
-                frames.drain(..2);
-            }
-            frames
-        },
-        done_rx,
-    ));
-    let client = Arc::new(
-        Client::connect(&address.to_string(), NATIVE_CLIENT_ID)
-            .await
-            .unwrap(),
-    );
+        if !executed {
+            frames.drain(..2);
+        }
+        frames
+    })
+    .await;
+    let client = tws.connect(NATIVE_CLIENT_ID).await;
     let mut fixture = SessionFixture::with_account(NATIVE_CLIENT_ID, "DU123");
     fixture
         .provider()
@@ -38269,8 +37554,7 @@ async fn cancel_not_found_never_rejects_an_order_with_an_execution(
             .unwrap()
             .record_execution_seen(&data.execution);
     }
-    let tasks = TaskGroup::new();
-    fixture.set_venue(&client, tasks.spawner().unwrap());
+    let tasks = fixture.start_venue(&client);
     let refusal = order_notice(
         ORDER_ID,
         10147,
@@ -38301,9 +37585,7 @@ async fn cancel_not_found_never_rejects_an_order_with_an_execution(
     tokio::time::resume();
 
     tasks.begin_shutdown();
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&client).await;
 
     assert_eq!(events, expected);
 }
@@ -38343,9 +37625,6 @@ async fn live_fills_of_another_order_never_take_the_reference_of_our_order(
     owner: TagOwner,
     #[values(true, false)] listed: bool,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let rows = if listed {
         vec![stock_order_frame_with_identity(
             8,
@@ -38360,21 +37639,16 @@ async fn live_fills_of_another_order_never_take_the_reference_of_our_order(
         Vec::new()
     };
 
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
-        rows,
-        Vec::new(),
-        |request_id| {
-            stock_execution_frames(request_id, 8, 108, "tag", 9, ("0001.108.01", b"1", b"1"))
-        },
-        done_rx,
-    ));
+    let tws = FakeTws::order_lists(rows, Vec::new(), |request_id| {
+        stock_execution_frames(request_id, 8, 108, "tag", 9, ("0001.108.01", b"1", b"1"))
+    })
+    .await;
     let cache = Rc::new(RefCell::new(Cache::default()));
 
     if matches!(owner, TagOwner::CachedAtConnect | TagOwner::CachedAtReport) {
         cache_tagged_order(&mut cache.borrow_mut(), "tag", Some("PERM-102"));
     }
-    let (client, _receiver, _) = connect_query_test_client(port, cache).await;
+    let (client, _receiver, _) = connect_query_test_client(tws.address.port(), cache).await;
     client
         .instrument_provider
         .insert_test_instrument(equity_aapl().into(), 265_598, 1);
@@ -38402,9 +37676,7 @@ async fn live_fills_of_another_order_never_take_the_reference_of_our_order(
     let identities = live_fill_identities(&mut fixture, 9, 8, 108, "tag").await;
 
     tasks.begin_shutdown();
-    socket.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&socket).await;
 
     let report = listed.then(|| "order PERM-108 None".to_string());
     let expected: Vec<String> = report
@@ -38420,9 +37692,6 @@ async fn live_fills_of_another_order_never_take_the_reference_of_our_order(
 async fn live_fills_do_not_identify_orders_by_a_shared_order_reference(
     #[values(true, false)] listed: bool,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let orders = [(7, 107, "tag"), (8, 108, "tag"), (9, 109, "O-SOLO")];
     let rows = if listed {
         orders
@@ -38443,43 +37712,33 @@ async fn live_fills_do_not_identify_orders_by_a_shared_order_reference(
         Vec::new()
     };
 
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
-        rows,
-        Vec::new(),
-        move |request_id| {
-            let mut frames = Vec::new();
-            let mut end = None;
+    let tws = FakeTws::order_lists(rows, Vec::new(), move |request_id| {
+        let mut frames = Vec::new();
+        let mut end = None;
 
-            for (order_id, perm_id, order_ref) in orders {
-                let execution_id = format!("0001.{perm_id}.01");
-                let mut rows = stock_execution_frames(
-                    request_id,
-                    order_id as u64,
-                    perm_id as u64,
-                    order_ref,
-                    9,
-                    (&execution_id, b"1", b"1"),
-                );
-                end = rows.pop();
-                frames.extend(rows);
-            }
-            frames.extend(end);
-            frames
-        },
-        done_rx,
-    ));
-    let client = Arc::new(
-        Client::connect(&address.to_string(), NATIVE_CLIENT_ID)
-            .await
-            .unwrap(),
-    );
+        for (order_id, perm_id, order_ref) in orders {
+            let execution_id = format!("0001.{perm_id}.01");
+            let mut rows = stock_execution_frames(
+                request_id,
+                order_id as u64,
+                perm_id as u64,
+                order_ref,
+                9,
+                (&execution_id, b"1", b"1"),
+            );
+            end = rows.pop();
+            frames.extend(rows);
+        }
+        frames.extend(end);
+        frames
+    })
+    .await;
+    let client = tws.connect(NATIVE_CLIENT_ID).await;
     let mut fixture = SessionFixture::with_account(NATIVE_CLIENT_ID, "DU123");
     fixture
         .provider()
         .insert_test_instrument(equity_aapl().into(), 265_598, 1);
-    let tasks = TaskGroup::new();
-    fixture.set_venue(&client, tasks.spawner().unwrap());
+    let tasks = fixture.start_venue(&client);
 
     let mut identities = Vec::new();
 
@@ -38489,9 +37748,7 @@ async fn live_fills_do_not_identify_orders_by_a_shared_order_reference(
     }
 
     tasks.begin_shutdown();
-    client.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&client).await;
 
     let expected: Vec<String> = [
         ("PERM-107", "tag"),
@@ -38655,9 +37912,6 @@ async fn single_order_report_finds_an_order_without_a_client_order_id(
     #[case] client_order_id: Option<&str>,
     #[case] venue_order_id: Option<&str>,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let open = |order_id: i32| {
         stock_order_frame_with_identity(
             order_id,
@@ -38670,14 +37924,8 @@ async fn single_order_report_finds_an_order_without_a_client_order_id(
         )
     };
 
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
-        vec![open(1), open(2)],
-        Vec::new(),
-        |_| Vec::new(),
-        done_rx,
-    ));
-    let (client, _receiver, _) = create_query_test_client(port).await;
+    let tws = FakeTws::order_lists(vec![open(1), open(2)], Vec::new(), |_| Vec::new()).await;
+    let (client, _receiver, _) = create_query_test_client(tws.address.port()).await;
     client
         .instrument_provider
         .insert_test_instrument(equity_aapl().into(), 265_598, 1);
@@ -38694,9 +37942,7 @@ async fn single_order_report_finds_an_order_without_a_client_order_id(
 
     let report = client.generate_order_status_report(&command).await.unwrap();
 
-    client.ib_client.as_ref().unwrap().disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(client.ib_client.as_ref().unwrap()).await;
 
     assert_eq!(
         report.map(|report| (report.venue_order_id, report.client_order_id)),
@@ -38794,12 +38040,7 @@ fn unconfirmed_cancel_goes_again_for_the_row_of_its_order(#[case] client_order_i
 #[rstest]
 #[tokio::test]
 async fn connect_restores_an_order_named_by_its_venue_order_id() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
+    let tws = FakeTws::order_lists(
         vec![stock_order_frame_with_identity(
             8,
             108,
@@ -38811,19 +38052,17 @@ async fn connect_restores_an_order_named_by_its_venue_order_id() {
         )],
         Vec::new(),
         |_| Vec::new(),
-        done_rx,
-    ));
+    )
+    .await;
     let cache = Rc::new(RefCell::new(Cache::default()));
     cache_tagged_order(&mut cache.borrow_mut(), "PERM-108", Some("PERM-108"));
-    let (mut client, _receiver, _) = connect_query_test_client(port, cache).await;
+    let (mut client, _receiver, _) = connect_query_test_client(tws.address.port(), cache).await;
     client.config.client_id = 7;
     let socket = Arc::clone(client.ib_client.as_ref().unwrap().as_arc());
 
     client.get_highest_open_order_id(&socket).await.unwrap();
 
-    socket.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&socket).await;
     let state = client.orders.lock().unwrap();
     assert_eq!(
         state
@@ -38874,41 +38113,32 @@ async fn reconcile_tag_rows(
     executions: &'static [(u64, u64, u64)],
     queried: Option<ClientOrderId>,
 ) -> std::collections::BTreeMap<String, Option<String>> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let tws = FakeTws::order_lists(open, completed, move |request_id| {
+        let mut frames = Vec::new();
+        let end = stock_execution_frames(request_id, 0, 0, "", 0, ("", b"1", b"1")).pop();
 
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
-        open,
-        completed,
-        move |request_id| {
-            let mut frames = Vec::new();
-            let end = stock_execution_frames(request_id, 0, 0, "", 0, ("", b"1", b"1")).pop();
-
-            for &(client_id, order_id, perm_id) in executions {
-                let execution_id = format!("0001.{perm_id}.01");
-                let mut rows = stock_execution_frames(
-                    request_id,
-                    order_id,
-                    perm_id,
-                    "tag",
-                    client_id,
-                    (&execution_id, b"1", b"1"),
-                );
-                rows.pop();
-                frames.extend(rows);
-            }
-            frames.extend(end);
-            frames
-        },
-        done_rx,
-    ));
+        for &(client_id, order_id, perm_id) in executions {
+            let execution_id = format!("0001.{perm_id}.01");
+            let mut rows = stock_execution_frames(
+                request_id,
+                order_id,
+                perm_id,
+                "tag",
+                client_id,
+                (&execution_id, b"1", b"1"),
+            );
+            rows.pop();
+            frames.extend(rows);
+        }
+        frames.extend(end);
+        frames
+    })
+    .await;
     cache
         .borrow_mut()
         .add_instrument(InstrumentAny::from(equity_aapl()))
         .unwrap();
-    let (client, _receiver, _) = connect_query_test_client(port, cache.clone()).await;
+    let (client, _receiver, _) = connect_query_test_client(tws.address.port(), cache.clone()).await;
     client
         .instrument_provider
         .insert_test_instrument(equity_aapl().into(), 265_598, 1);
@@ -38933,9 +38163,7 @@ async fn reconcile_tag_rows(
     } else {
         (client.generate_mass_status(None).await.unwrap(), None)
     };
-    ib.disconnect().await;
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close_after(&ib).await;
 
     let reports: Vec<_> = mass
         .iter()
@@ -40274,11 +39502,12 @@ async fn start_node_with(
     seed: impl FnOnce(&Rc<RefCell<Cache>>, &[InstrumentAny]),
     add: impl FnOnce(&mut LiveNode),
 ) -> (anyhow::Result<()>, StartedState, SavedCache) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let (live_tx, live_rx) = tokio::sync::mpsc::unbounded_channel();
-    let server = tokio::spawn(serve_startup_venue(listener, run.venue, live_rx, done_rx));
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_startup_venue(listener, run.venue, live_rx, done_rx)
+    })
+    .await;
+    let port = tws.address.port();
     let (provider, instruments) = startup_instruments();
     let config = LiveNodeConfig {
         exec_engine: LiveExecutionEngineConfig {
@@ -40344,8 +39573,7 @@ async fn start_node_with(
     let state = StartedState::of(&cache);
     let saved = SavedCache::of(&cache);
     node.dispose();
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close().await;
     (result, state, saved)
 }
 
@@ -41253,19 +40481,15 @@ async fn test_leg_fill_without_a_commission_report_is_published_with_a_warning()
 #[rstest]
 #[tokio::test]
 async fn test_mass_status_publishes_no_cached_combo_leg_fill() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-    let server = tokio::spawn(serve_order_lists_venue(
-        listener,
+    let tws = FakeTws::order_lists(
         vec![combo_open_order_frame("Submitted")],
         Vec::new(),
         combo_execution_frames,
-        done_rx,
-    ));
+    )
+    .await;
     let cache = Rc::new(RefCell::new(Cache::default()));
-    let (client, mut events, spread_id) = connect_query_test_client(port, cache.clone()).await;
+    let (client, mut events, spread_id) =
+        connect_query_test_client(tws.address.port(), cache.clone()).await;
     let order = VenueOrder {
         order_id: QUERY_COMBO_ORDER_ID,
         ..combo_order("O-COMBO", TEST_COMBO_PERM_ID, "BUY", 1.0)
@@ -41275,8 +40499,7 @@ async fn test_mass_status_publishes_no_cached_combo_leg_fill() {
 
     client.generate_mass_status(None).await.unwrap();
 
-    done_tx.send(()).unwrap();
-    server.await.unwrap();
+    tws.close().await;
 
     while let Ok(event) = events.try_recv() {
         assert!(
