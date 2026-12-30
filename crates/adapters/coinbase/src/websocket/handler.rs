@@ -3098,6 +3098,40 @@ pub(crate) mod tests {
     }
 
     #[rstest]
+    fn test_handle_user_event_ignores_unrecognized_trigger_status() {
+        let mut message: serde_json::Value =
+            serde_json::from_str(&load_test_fixture("ws_user.json")).unwrap();
+        let orders = message["events"][0]["orders"].as_array_mut().unwrap();
+        let mut unrecognized = orders[0].clone();
+        unrecognized["order_id"] = "unrecognized".into();
+        unrecognized["trigger_status"] = "NEW_VALUE".into();
+        orders.insert(0, unrecognized);
+        let mut handler = test_handler();
+        handler.set_account_id(AccountId::new("COINBASE-001"));
+        handler
+            .instruments
+            .insert(btc_usd_instrument().id(), btc_usd_instrument());
+
+        let first = handler.handle_text(&message.to_string());
+
+        let mut reports: Vec<_> = first
+            .into_iter()
+            .chain(handler.buffer.drain(..).rev())
+            .map(|msg| match msg {
+                NautilusWsMessage::UserOrder(carrier) => carrier.report,
+                other => panic!("expected UserOrder, was {other:?}"),
+            })
+            .collect();
+
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0].venue_order_id.as_str(), "unrecognized");
+        reports[0].venue_order_id = reports[1].venue_order_id;
+        reports[0].report_id = reports[1].report_id;
+        reports[0].ts_init = reports[1].ts_init;
+        assert_eq!(reports[0], reports[1]);
+    }
+
+    #[rstest]
     fn test_handle_user_event_emits_user_order_update() {
         use nautilus_model::{
             enums::{OrderSide, OrderStatus},

@@ -621,6 +621,20 @@ Direct bulk reports and unbounded mass status fail if any page of a required ord
 fails. The adapter rejects a page that requires a valid proof token (`proof_token_required: true`),
 even if the page is empty. See [Bounded mass status](#bounded-mass-status) for partial history.
 
+Reports show `BRACKET` and `TAKE_PROFIT_STOP_LOSS` orders as `LIMIT`.
+
+#### Unrecognized order and fill values
+
+When Coinbase returns a value that the adapter does not recognize, the result depends on the field:
+
+- **Trigger status and order placement source.** The adapter ignores the value.
+- **Fill liquidity indicator.** The adapter keeps the fill and sets its liquidity side to
+  `NO_LIQUIDITY_SIDE`, as for `UNKNOWN_LIQUIDITY_INDICATOR`.
+- **Order status, order type, and time in force.** The adapter rejects the whole REST response or
+  `user` channel message, including its valid orders. A rejected REST response counts as a failed
+  query for bulk reports, [bounded mass status](#bounded-mass-status), and
+  [fill recovery](#user-websocket-channel).
+
 ### Spot trading limitations
 
 - MARKET FOK is not accepted on spot. Coinbase documents `market_market_fok` as perpetuals-only and rejects it

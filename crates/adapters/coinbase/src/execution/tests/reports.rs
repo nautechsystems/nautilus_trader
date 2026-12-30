@@ -29,12 +29,19 @@ use nautilus_common::{
 use nautilus_core::{DurationNanos, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::ExecutionClientCore;
 use nautilus_model::{
-    enums::{AccountType, LiquiditySide, OmsType, OrderSide, OrderStatus, PositionSide},
-    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, TraderId, VenueOrderId},
+    enums::{
+        AccountType, LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType, PositionSide,
+        TimeInForce,
+    },
+    identifiers::{
+        AccountId, ClientId, ClientOrderId, InstrumentId, TradeId, TraderId, VenueOrderId,
+    },
+    reports::{FillReport, OrderStatusReport},
     types::{Money, Price, Quantity},
 };
 use parking_lot::Mutex;
 use rstest::rstest;
+use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 use url::form_urlencoded;
@@ -150,6 +157,14 @@ impl ReportsVenue {
 
     pub(super) fn load_spot(&mut self) {
         let product = serde_json::from_str(&load_test_fixture("http_product.json")).unwrap();
+        self.client
+            .on_instrument(parse_instrument(&product, UnixNanos::default()).unwrap());
+    }
+
+    fn load_future(&mut self) {
+        let products: Value =
+            serde_json::from_str(&load_test_fixture("http_products_future.json")).unwrap();
+        let product = serde_json::from_value(products["products"][0].clone()).unwrap();
         self.client
             .on_instrument(parse_instrument(&product, UnixNanos::default()).unwrap());
     }
@@ -370,6 +385,257 @@ async fn test_targeted_client_order_id_skips_sibling_before_selecting_report() {
     );
     assert_eq!(report.order_status, OrderStatus::Accepted);
     assert_eq!(*venue.requests.lock(), ["/orders/historical/batch"]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_sandbox_order_history_reports_every_row() {
+    let page = serde_json::from_str(&load_test_fixture("http_orders_sandbox.json")).unwrap();
+    let mut venue =
+        ReportsVenue::new(AccountType::Cash, [("/orders/historical/batch", page)]).await;
+    venue.load_spot();
+    let account_id = venue.client.account_id();
+
+    let reports = venue
+        .client
+        .http_client
+        .request_order_status_reports(account_id, None, false, None, None, None)
+        .await
+        .unwrap();
+
+    let expected = [
+        (
+            "spot_order_1",
+            "aa934bbb-1261-4d9f-8556-f7273aa0f5b3",
+            OrderSide::Sell,
+            OrderStatus::Canceled,
+            ("1.00000000", "0.00000000"),
+            ("70000.44", None),
+            ("2024-07-18T19:06:32.135980Z", "2024-07-18T19:06:32.135980Z"),
+            Some("User requested cancel"),
+        ),
+        (
+            "spot_order_2",
+            "ff6e8dad-22c4-422d-bbf2-3c55b70e42d2",
+            OrderSide::Sell,
+            OrderStatus::Accepted,
+            ("1.00000000", "0.00000000"),
+            ("70000.44", None),
+            ("2024-06-28T15:16:47.696748Z", "2024-06-28T15:16:47.696748Z"),
+            None,
+        ),
+        (
+            "originating_order",
+            "c6981abf-a8b4-4209-b33f-2aa6ee8cd72f",
+            OrderSide::Buy,
+            OrderStatus::PartiallyFilled,
+            ("0.05000000", "0.01000000"),
+            ("99900.83", Some(dec!(99900.83))),
+            ("2024-12-11T18:36:12.323813Z", "2024-12-11T18:36:14.410774Z"),
+            None,
+        ),
+        (
+            "attached_order",
+            "3daff354-c513-4c9d-869e-6ebf223364f4",
+            OrderSide::Sell,
+            OrderStatus::Filled,
+            ("0.05000000", "0.05000000"),
+            ("99990.00", Some(dec!(99990))),
+            ("2024-12-11T18:36:18.184309Z", "2024-12-11T18:36:23.430757Z"),
+            None,
+        ),
+    ];
+
+    assert_eq!(reports.len(), expected.len());
+
+    for (report, row) in reports.into_iter().zip(expected) {
+        let (client_order_id, venue_order_id, side, status, sizes, prices, times, reason) = row;
+        let mut expected = OrderStatusReport::new(
+            account_id,
+            instrument_id(CASH_PRODUCT),
+            Some(ClientOrderId::from(client_order_id)),
+            VenueOrderId::from(venue_order_id),
+            Some(side),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            status,
+            Quantity::from(sizes.0),
+            Quantity::from(sizes.1),
+            parse_rfc3339_timestamp(times.0).unwrap(),
+            parse_rfc3339_timestamp(times.1).unwrap(),
+            report.ts_init,
+            Some(report.report_id),
+        )
+        .with_price(Price::from(prices.0));
+        expected.avg_px = prices.1;
+        expected.cancel_reason = reason.map(ToString::to_string);
+
+        assert_eq!(report, expected);
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_sandbox_fill_history_reports_every_row() {
+    let page = serde_json::from_str(&load_test_fixture("http_fills_sandbox.json")).unwrap();
+    let mut venue =
+        ReportsVenue::new(AccountType::Cash, [("/orders/historical/fills", page)]).await;
+    venue.load_spot();
+    let account_id = venue.client.account_id();
+
+    let reports = venue
+        .client
+        .http_client
+        .request_fill_reports(account_id, None, None, None, None, None)
+        .await
+        .unwrap();
+
+    let expected = [
+        (
+            "37f17b89-cd9e-41eb-9187-2df6aa72f895",
+            "d006d1e0-cf64-4cdf-8fe1-8441221cd96f",
+            OrderSide::Sell,
+            ("0.00137199", "70000.44", "0.38 USD"),
+            LiquiditySide::Maker,
+            "2024-06-27T20:32:06.568973Z",
+        ),
+        (
+            "439e8aa4-47ab-48f6-bb44-33907960e92f",
+            "0b639999-60d1-4b9c-bf2e-90b3b5f48dfd",
+            OrderSide::Buy,
+            ("1.00000000", "60000.44", "480.00 USD"),
+            LiquiditySide::NoLiquiditySide,
+            "2024-06-18T19:59:10.102220957Z",
+        ),
+        (
+            "48c3142a-3601-40b0-bb42-ac88872fe40a",
+            "2a013f5a-f8e1-4f73-b15b-336fcf4d88d6",
+            OrderSide::Buy,
+            ("1.00000000", "61000.44", "488.00 USD"),
+            LiquiditySide::NoLiquiditySide,
+            "2024-06-18T19:58:42.263681859Z",
+        ),
+    ];
+
+    assert_eq!(reports.len(), expected.len());
+
+    for (report, row) in reports.into_iter().zip(expected) {
+        let (venue_order_id, trade_id, side, (qty, px, commission), liquidity_side, time) = row;
+
+        let expected = FillReport::new(
+            account_id,
+            instrument_id(CASH_PRODUCT),
+            VenueOrderId::from(venue_order_id),
+            TradeId::from(trade_id),
+            side,
+            Quantity::from(qty),
+            Price::from(px),
+            Money::from(commission),
+            liquidity_side,
+            None,
+            None,
+            parse_rfc3339_timestamp(time).unwrap(),
+            report.ts_init,
+            Some(report.report_id),
+        );
+
+        assert_eq!(report, expected);
+    }
+}
+
+#[rstest]
+#[case::trigger_status("trigger_status")]
+#[case::placement_source("order_placement_source")]
+#[tokio::test]
+async fn test_order_history_ignores_unrecognized_annotation(
+    #[case] field: &str,
+    #[values(AccountType::Cash, AccountType::Margin)] account_type: AccountType,
+) {
+    let (product_id, product_type) = match account_type {
+        AccountType::Margin => (CFM_PRODUCT, "FUTURE"),
+        _ => (CASH_PRODUCT, "SPOT"),
+    };
+
+    let supported = order(product_id, product_type, "OPEN", ORDER_ID);
+    let sibling = order(product_id, product_type, "CANCELLED", "sibling");
+    let mut unrecognized = supported.clone();
+    unrecognized[field] = json!("NEW_VALUE");
+    let mut pages = Vec::new();
+
+    for row in [supported, unrecognized] {
+        let page = json!({"orders": [row, sibling.clone()]});
+        let mut venue = ReportsVenue::new(account_type, [("/orders/historical/batch", page)]).await;
+        venue.load_spot();
+        venue.load_future();
+        let reports = venue
+            .client
+            .http_client
+            .request_order_status_reports(venue.client.account_id(), None, false, None, None, None)
+            .await
+            .unwrap();
+        pages.push(reports);
+    }
+
+    let mut expected = pages.remove(0);
+    let reports = pages.remove(0);
+    for (expected, report) in expected.iter_mut().zip(&reports) {
+        expected.report_id = report.report_id;
+        expected.ts_init = report.ts_init;
+    }
+
+    assert_eq!(expected.len(), 2);
+    assert_eq!(reports, expected);
+}
+
+#[rstest]
+#[case::documented("UNKNOWN_LIQUIDITY_INDICATOR")]
+#[case::existing("UNKNOWN")]
+#[case::unrecognized("NEW_VALUE")]
+#[tokio::test]
+async fn test_fill_history_keeps_fill_without_liquidity_side(
+    #[case] indicator: &str,
+    #[values(AccountType::Cash, AccountType::Margin)] account_type: AccountType,
+) {
+    let product_id = match account_type {
+        AccountType::Margin => CFM_PRODUCT,
+        _ => CASH_PRODUCT,
+    };
+
+    let mut supported: Value = serde_json::from_str(&load_test_fixture("http_fills.json")).unwrap();
+    for fill in supported["fills"].as_array_mut().unwrap() {
+        fill["product_id"] = json!(product_id);
+        fill["size"] = json!("3");
+        fill["price"] = json!("45125");
+    }
+
+    let mut changed = supported.clone();
+    changed["fills"][0]["liquidity_indicator"] = json!(indicator);
+    let mut pages = Vec::new();
+
+    for page in [supported, changed] {
+        let mut venue = ReportsVenue::new(account_type, [("/orders/historical/fills", page)]).await;
+        venue.load_spot();
+        venue.load_future();
+        let reports = venue
+            .client
+            .http_client
+            .request_fill_reports(venue.client.account_id(), None, None, None, None, None)
+            .await
+            .unwrap();
+        pages.push(reports);
+    }
+
+    let mut expected = pages.remove(0);
+    let reports = pages.remove(0);
+    for (expected, report) in expected.iter_mut().zip(&reports) {
+        expected.report_id = report.report_id;
+        expected.ts_init = report.ts_init;
+    }
+
+    assert_eq!(expected.len(), 2);
+    assert_eq!(expected[0].liquidity_side, LiquiditySide::Maker);
+    expected[0].liquidity_side = LiquiditySide::NoLiquiditySide;
+    assert_eq!(reports, expected);
 }
 
 #[rstest]

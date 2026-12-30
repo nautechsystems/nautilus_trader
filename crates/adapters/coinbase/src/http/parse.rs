@@ -740,8 +740,8 @@ pub fn parse_liquidity_side(indicator: &CoinbaseLiquidityIndicator) -> Liquidity
 
 /// Converts a Coinbase order type to the Nautilus [`OrderType`].
 ///
-/// Coinbase uses `BRACKET` on history endpoints for multi-leg orders. Nautilus
-/// has no bracket order type, so the parser falls back to [`OrderType::Limit`].
+/// Maps `BRACKET` and `TAKE_PROFIT_STOP_LOSS` to [`OrderType::Limit`] because Nautilus has no
+/// bracket order type.
 pub fn parse_order_type(order_type: CoinbaseOrderType) -> OrderType {
     match order_type {
         CoinbaseOrderType::Market => OrderType::Market,
@@ -750,6 +750,7 @@ pub fn parse_order_type(order_type: CoinbaseOrderType) -> OrderType {
         CoinbaseOrderType::StopLimit => OrderType::StopLimit,
         CoinbaseOrderType::Liquidation => OrderType::Market,
         CoinbaseOrderType::Bracket
+        | CoinbaseOrderType::TakeProfitStopLoss
         | CoinbaseOrderType::Twap
         | CoinbaseOrderType::RollOpen
         | CoinbaseOrderType::RollClose
@@ -2264,6 +2265,7 @@ mod tests {
     #[case(CoinbaseOrderType::Stop, OrderType::StopMarket)]
     #[case(CoinbaseOrderType::StopLimit, OrderType::StopLimit)]
     #[case(CoinbaseOrderType::Bracket, OrderType::Limit)]
+    #[case(CoinbaseOrderType::TakeProfitStopLoss, OrderType::Limit)]
     #[case(CoinbaseOrderType::Twap, OrderType::Limit)]
     #[case(CoinbaseOrderType::RollOpen, OrderType::Limit)]
     #[case(CoinbaseOrderType::RollClose, OrderType::Limit)]
