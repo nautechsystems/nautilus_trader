@@ -870,6 +870,33 @@ fn test_book_get_avg_px_qty_for_exposure_spans_levels() {
 }
 
 #[rstest]
+#[case(&["1.13", "1.12"], "1.13", (1.13, 1.0, 1.13))]
+#[case(&["1.08", "1.07"], "1.08", (1.08, 1.0, 1.08))]
+#[case(&["1.13"], "1.13", (1.13, 1.0, 1.13))]
+#[case(&["1.13", "1.12"], "2.25", (1.125, 2.0, 1.12))]
+fn test_book_get_avg_px_qty_for_exposure_exact_level_boundary(
+    #[case] prices: &[&str],
+    #[case] target: &str,
+    #[case] expected: (f64, f64, f64),
+) {
+    let instrument_id = InstrumentId::from("AAPL.XNAS");
+    let mut book = OrderBook::new(instrument_id, BookType::L2_MBP);
+    for (i, price) in prices.iter().enumerate() {
+        let order = BookOrder::new(
+            OrderSide::Buy,
+            Price::from(*price),
+            Quantity::from(1),
+            (i + 1) as u64,
+        );
+        book.add(order, 0, (i + 1) as u64, ((i + 1) as u64).into());
+    }
+
+    let result = book.get_avg_px_qty_for_exposure(Quantity::from(target), OrderSide::Sell);
+
+    assert_eq!(result, expected);
+}
+
+#[rstest]
 fn test_get_levels_for_price_returns_crossed_levels() {
     let book = create_book_with_levels(
         &[],

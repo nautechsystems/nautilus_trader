@@ -27,7 +27,10 @@ pub use crate::defi::orderbook::{
     get_avg_px_for_quantity, get_avg_px_qty_for_exposure, get_worst_px_for_quantity,
 };
 #[cfg(not(feature = "defi"))]
-use crate::types::{fixed::FIXED_SCALAR, quantity::QuantityRaw};
+use crate::types::{
+    fixed::{FIXED_SCALAR, FIXED_SCALAR_RAW},
+    quantity::QuantityRaw,
+};
 use crate::{
     enums::{BookType, OrderSide},
     orderbook::BookIntegrityError,
@@ -197,6 +200,8 @@ pub fn get_avg_px_qty_for_exposure(
         .map_or(0.0, |(price, _)| price.value.as_f64());
 
     let target_exposure_raw = target_exposure.raw() as f64;
+    let mut exact_remaining_scaled =
+        u128::from(target_exposure.raw()).checked_mul(u128::from(FIXED_SCALAR_RAW));
 
     for (book_price, level) in levels {
         let price = book_price.value.as_f64();
@@ -204,9 +209,34 @@ pub fn get_avg_px_qty_for_exposure(
             continue;
         }
 
-        let level_exposure = price * level.size_raw() as f64;
-        let exposure_this_level = level_exposure.min(target_exposure_raw - cumulative_exposure);
-        let size_this_level = (exposure_this_level / price).floor() as QuantityRaw;
+        let price_raw = book_price.value.raw;
+        let size_this_level = if let (Some(rem), true) = (exact_remaining_scaled, price_raw > 0) {
+            let price_u = price_raw as u128;
+            let level_size_u = u128::from(level.size_raw());
+            if let Some(level_exp) = price_u.checked_mul(level_size_u) {
+                let (size_u, next_rem) = if level_exp <= rem {
+                    (level_size_u, rem - level_exp)
+                } else {
+                    let size_u = rem / price_u;
+                    (size_u, rem - price_u * size_u)
+                };
+                exact_remaining_scaled = Some(next_rem);
+                size_u as QuantityRaw
+            } else {
+                // Overflowed u128 multiplication; fall back to f64 for remaining levels.
+                exact_remaining_scaled = None;
+                let level_exposure = price * level.size_raw() as f64;
+                let exposure_this_level =
+                    level_exposure.min(target_exposure_raw - cumulative_exposure);
+                (exposure_this_level / price).floor() as QuantityRaw
+            }
+        } else {
+            exact_remaining_scaled = None;
+            let level_exposure = price * level.size_raw() as f64;
+            let exposure_this_level = level_exposure.min(target_exposure_raw - cumulative_exposure);
+            (exposure_this_level / price).floor() as QuantityRaw
+        };
+
         if size_this_level == 0 {
             continue;
         }
@@ -215,7 +245,10 @@ pub fn get_avg_px_qty_for_exposure(
         cumulative_exposure += price * size_this_level as f64;
         cumulative_size_raw += size_this_level;
 
-        if cumulative_exposure >= target_exposure_raw {
+        if exact_remaining_scaled.map_or_else(
+            || cumulative_exposure >= target_exposure_raw,
+            |rem| rem == 0,
+        ) {
             break;
         }
     }
