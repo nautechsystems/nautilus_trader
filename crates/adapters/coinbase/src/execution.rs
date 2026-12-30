@@ -9547,10 +9547,10 @@ mod tests {
             None,
         );
 
-        let submitted = factory.generate_order_submitted(order, ts_accepted);
+        let submitted = factory.generate_order_submitted(order, ts_accepted, None);
         order.apply(submitted).unwrap();
         let accepted =
-            factory.generate_order_accepted(order, venue_order_id, ts_accepted, ts_accepted);
+            factory.generate_order_accepted(order, venue_order_id, ts_accepted, ts_accepted, None);
         order.apply(accepted).unwrap();
     }
 
