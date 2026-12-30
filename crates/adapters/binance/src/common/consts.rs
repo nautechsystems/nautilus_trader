@@ -211,7 +211,7 @@ pub struct BinanceRateLimitQuota {
 }
 
 pub(crate) const BINANCE_SPOT_REQUEST_WEIGHT_PER_MINUTE: NonZeroU32 =
-    NonZeroU32::new(1_200).expect("non-zero");
+    NonZeroU32::new(6_000).expect("non-zero");
 
 pub(crate) const BINANCE_SPOT_DEPTH_DEFAULT: u32 = 100;
 pub(crate) const BINANCE_SPOT_DEPTH_MAX: u32 = 7500;

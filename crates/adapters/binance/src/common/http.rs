@@ -758,7 +758,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::spot(HttpScopeProduct::Standard(BinanceProductType::Spot), 1_200, 20)]
+    #[case::spot(HttpScopeProduct::Standard(BinanceProductType::Spot), 6_000, 20)]
     #[case::usd_m(HttpScopeProduct::Standard(BinanceProductType::UsdM), 2_400, 40)]
     #[case::coin_m(HttpScopeProduct::Standard(BinanceProductType::CoinM), 2_400, 40)]
     #[case::papi(HttpScopeProduct::Papi, 6_000, 3_000)]
@@ -920,7 +920,7 @@ mod tests {
         );
         let wall = Duration::from_secs(60);
         let result = backoff.poll_admission(
-            (1_201, 0),
+            (6_001, 0),
             false,
             None,
             || wall,
@@ -929,12 +929,12 @@ mod tests {
 
         assert!(
             matches!(result, Poll::Ready(Err(HttpClientError::Error(message)))
-            if message == "Rate limit reservation weight 1201 exceeds burst capacity 1200")
+            if message == "Rate limit reservation weight 6001 exceeds burst capacity 6000")
         );
     }
 
     #[rstest]
-    #[case::spot_weight(HttpScopeProduct::Standard(BinanceProductType::Spot), 1_200, 0, None)]
+    #[case::spot_weight(HttpScopeProduct::Standard(BinanceProductType::Spot), 6_000, 0, None)]
     #[case::futures_weight(HttpScopeProduct::Standard(BinanceProductType::UsdM), 2_400, 0, None)]
     #[case::futures_orders(HttpScopeProduct::Standard(BinanceProductType::CoinM), 0, 1_200, None)]
     #[case::futures_fallback(
