@@ -1415,7 +1415,7 @@ the entry alone and holds the TP/SL children locally until the entry's first fil
 - **In-flight checks**: A live node tracks each held child as an unacknowledged submission. When
   its retries run out, it logs a `Submission recovery exhausted` warning and leaves the child unchanged.
 
-#### Bracket recovery after a restart
+#### Bracket recovery when the execution client connects
 
 When the cache contains an order list and all its orders, the adapter restores the held children on
 connect. It looks up each held child by CLOID. If unsent children remain and the cache holds no fill
@@ -1445,8 +1445,16 @@ for the entry, it looks up the entry too. If a lookup fails, the connection fail
 - **Child quantity**: The adapter submits a child for its full quantity, even when a sibling at the
   venue partially filled while the adapter was disconnected. The child is reduce-only, but it can
   close part of a position that other orders opened in the same instrument.
-- **Child price**: The adapter prices a restored `STOP_MARKET` or `MARKET_IF_TOUCHED` child from the
-  configured slippage. It does not keep a `market_order_slippage_bps` override from the submission.
+- The **child price** for an unsent `STOP_MARKET` or `MARKET_IF_TOUCHED` order the bracket still needs
+  follows these rules.
+  - An explicit **`protection_price`** on a `STOP_MARKET` order takes precedence. The client skips
+    slippage pricing and logs no slippage warning.
+  - On **reconnect**, the same execution client matches the held child by parent ID, child ID, and
+    initialization ID. It reuses the child's slippage, including any `market_order_slippage_bps`
+    override from `SubmitOrderList`. The derived limit price stays the same if the trigger price and
+    price precision are unchanged.
+  - With **no matching held order**, as after a process restart with only cached orders, the client
+    uses configured slippage and logs a warning with the child ID and slippage in basis points.
 
 The adapter does not restore:
 
@@ -1483,14 +1491,15 @@ The execution client emits `OrderDenied` with `VALIDATION_FAILED`, or `OrderModi
 and does not send the order when:
 
 - **The override is invalid**: It must be an integer in `[0, 4294967295]`, whatever the order type.
-- **The derived limit price is not positive**: `MARKET`, `STOP_MARKET`, and `MARKET_IF_TOUCHED` sells need a
-  buffer below 10,000 bps, from the override or the configuration. A smaller buffer also fails if a low price
+- **The derived limit price is not positive**: Sells priced from slippage need a buffer below
+  10,000 bps, from the override or the configuration. A smaller buffer also fails if a low price
   rounds down to zero. The adapter sets no lower maximum for buys.
 
-For `STOP_MARKET` and `MARKET_IF_TOUCHED`, which have no limit price, the adapter derives one from the trigger
-price with the same buffer. It applies the [significant-figure rule](#price-normalization), then
-rounds up to the decimal limit for buys and down for sells. This guarantees `limit_px >= trigger_px` for buys and
-`limit_px <= trigger_px` for sells.
+For `MARKET_IF_TOUCHED` orders and `STOP_MARKET` orders without a `protection_price`, the adapter derives
+the limit price from the trigger price with the same buffer. It applies the
+[significant-figure rule](#price-normalization), then rounds up to the decimal limit for buys and down for
+sells. With price normalization enabled, the prices sent to the venue satisfy `limit_px >= trigger_px`
+for buys and `limit_px <= trigger_px` for sells.
 
 :::info
 **Market orders require cached quote data.** Without a cached quote the adapter emits
