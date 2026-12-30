@@ -13,6 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+mod config;
 mod fee;
 mod fill;
 mod latency;
