@@ -42,6 +42,7 @@ use nautilus_model::{
     enums::OrderSide,
     identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId},
     instruments::{Instrument, InstrumentAny},
+    reports::{FillReport, OrderStatusReport},
 };
 use nautilus_network::{
     ConnectionUrl,
@@ -2183,6 +2184,33 @@ impl DeribitWebSocketClient {
             .map_err(|e| DeribitWsError::Send(e.to_string()))?;
 
         Ok(())
+    }
+
+    /// Queues an order found by an HTTP lookup for the task that handles private messages and
+    /// command replies.
+    ///
+    /// `fills` must belong to the order in `report` and total at least its filled quantity and at most
+    /// its quantity. The client drops recent fills that it already reported. For an order that it
+    /// submitted, it also drops:
+    ///
+    /// - A working `report` and its `fills`, if the client already knows that the order was accepted or
+    ///   closed.
+    /// - Any `report` and its `fills`, if only one of the two order IDs in `report` matches the order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the command fails to send.
+    pub fn report_order(
+        &self,
+        report: OrderStatusReport,
+        fills: Vec<FillReport>,
+    ) -> DeribitWsResult<()> {
+        self.command_sender()
+            .send(HandlerCommand::ReportOrder {
+                report: Box::new(report),
+                fills,
+            })
+            .map_err(|e| DeribitWsError::Send(e.to_string()))
     }
 
     fn command_sender(&self) -> RwLockReadGuard<'_, CommandSender> {

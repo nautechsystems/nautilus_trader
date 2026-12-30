@@ -917,8 +917,9 @@ On affected instruments, a speed bump briefly holds an order that would match im
 
 The execution client subscribes to `user.orders`, `user.trades`, and `user.portfolio` (balance and
 margin), not to Deribit's combined `user.changes` channel, so no position push reaches the adapter.
-Live position state is maintained by Nautilus from the fills on `user.trades`, and
-`private/get_positions` supplies the venue snapshot that reconciliation compares against.
+Live position state is maintained by Nautilus from the fills on `user.trades` and in
+[order queries](#orders-without-a-venue-order-id), and `private/get_positions` supplies the venue
+snapshot that reconciliation compares against.
 
 The execution client publishes portfolio changes per currency, including explicit zero balances.
 It clears a currency's account-wide margin entry when both margin requirements are zero and
@@ -953,6 +954,49 @@ positions every 30 seconds, independently of startup reconciliation.
 | Query order history  | ✓         | Historical order data.         |
 | Order status updates | ✓         | Real-time order state changes. |
 | Trade history        | ✓         | Execution and fill reports.    |
+
+`QueryOrder` with a venue order ID sends `private/get_order_state` over the WebSocket.
+
+#### Orders without a venue order ID
+
+An order can lack a venue order ID, for example when Deribit's reply to its submission is lost.
+`QueryOrder` then searches for the order over HTTP:
+
+1. The adapter searches the open orders and recent order history of the command's instrument for a
+   Deribit `label` equal to the client order ID.
+1. If the order is in the cache, the adapter ignores orders on another instrument or side, and older
+   orders. An order is older if Deribit created it more than 5 seconds before the cached submit time.
+   If the local clock runs more than 5 seconds ahead of Deribit's, the adapter can also ignore the
+   queried order.
+1. If the order has fills, the adapter reads its trades. For a combo order, these are the combo's own
+   trades, not its leg trades.
+1. The adapter reports the order status and any trades that it has not reported yet. A trade that
+   also arrives on `user.trades` counts once.
+
+**Superseded status**: the adapter drops a working status, with its trades, if the same client session
+submitted the order and already knows that Deribit accepted or closed it.
+
+In the cases below, the adapter logs a warning with the client order ID and reports nothing. You can
+query the order again:
+
+- **Order lookup**: a request fails, the search does not leave exactly one order, or the adapter does
+  not support an order that uses the client order ID, such as a trailing stop order.
+- **Order identity**: the client session already knows the venue order ID under another client order
+  ID, or the client order ID under another venue order ID.
+- **Fill lookup**: a request fails, or the trades found total less than the order's filled quantity or
+  more than its quantity.
+
+Some orders can stay unresolved, however often you repeat the query:
+
+- **Triggered stop orders**: when a stop or take-profit order triggers, Deribit creates a new order
+  with its own order ID. A lookup may not resolve an order that triggered while its submit reply was
+  lost.
+- **Reused client order IDs**: if the same client session still tracks an earlier order with the same
+  client order ID, a lookup cannot resolve the new order. Use a unique ID for each order.
+- **Older closed orders**: Deribit removes closed orders from [recent history][deribit-retention]
+  after 30 minutes. The adapter does not search older records.
+
+[deribit-retention]: https://docs.deribit.com/articles/accessing-historical-trades-orders
 
 ### Contingent orders
 
@@ -1315,7 +1359,7 @@ active orders regardless of age.
 - It keeps available reports and marks history incomplete if an in-window closed history order cannot be
   parsed, an in-window closed order or fill lacks a cached instrument, or a fill lacks an order
   report. It also marks history incomplete if the cutoff is at least 30 minutes old when report
-  collection ends because of Deribit's [recent closed-order retention](https://docs.deribit.com/articles/accessing-historical-trades-orders).
+  collection ends because of Deribit's [recent closed-order retention][deribit-retention].
 - A fill parse error, including a commission conversion error, fails the request.
 - If a successful position snapshot omits an instrument in the order or fill reports, the adapter
   emits an explicit flat report when the cache has an open position or the adapter skipped an
