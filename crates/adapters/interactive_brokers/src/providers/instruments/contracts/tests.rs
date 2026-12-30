@@ -2531,6 +2531,185 @@ async fn test_initialize_with_client_retry_requests_refused_configured_id_again(
     );
 }
 
+// Answers each contract details request (209) as TWS answers the startup loads of a chain: a
+// request by contract ID with the contract of that ID, a futures or options query with its row,
+// and a futures query for another symbol or exchange with error 200. Returns each request's
+// security type, symbol, and exchange
+async fn serve_chain_contract_details(
+    listener: tokio::net::TcpListener,
+    by_id: (i32, &'static str, &'static str, &'static str),
+) -> Vec<(String, String, String)> {
+    use tokio::io::AsyncWriteExt;
+
+    use crate::stubs::{
+        accept_fake_tws, error_frame, frame_message_id, proto_bytes_field, proto_double_field,
+        proto_frame, proto_varint_field, read_ib_frame,
+    };
+
+    let mut socket = accept_fake_tws(&listener).await;
+    let mut requested = Vec::new();
+
+    while let Some(frame_bytes) = read_ib_frame(&mut socket).await {
+        if frame_message_id(&frame_bytes) != 209 {
+            continue;
+        }
+        let body = &frame_bytes[4..];
+        let mut pos = 1;
+        let request_id = read_proto_varint(body, &mut pos);
+        assert_eq!(body[pos], 0x12);
+        pos += 1;
+        let length = read_proto_varint(body, &mut pos) as usize;
+        let by_contract_id = body[pos] == 0x08;
+        let mut fields = proto_string_fields(&body[pos..pos + length]);
+        let mut field = |number| fields.remove(&number).unwrap_or_default();
+        let request = (field(3), field(2), field(8));
+
+        let row = match (request.0.as_str(), request.1.as_str(), request.2.as_str()) {
+            _ if by_contract_id => Some(by_id),
+            ("FUT", "ES", "CME") => Some((515_416_632, "ES", "FUT", "CME")),
+            ("OPT", "AAPL", _) => Some((900_001, "AAPL", "OPT", "SMART")),
+            ("FOP", "ES", _) => Some((900_002, "ES", "FOP", "CME")),
+            _ => None,
+        };
+        requested.push(request);
+
+        let Some((contract_id, symbol, security_type, exchange)) = row else {
+            socket
+                .write_all(&error_frame(
+                    request_id as i32,
+                    200,
+                    "No security definition has been found for the request",
+                ))
+                .await
+                .unwrap();
+            continue;
+        };
+        let (local, underlying_id, multiplier) = match security_type {
+            "STK" => ("AAPL", 0, 1.0),
+            "FUT" | "CONTFUT" => ("ESH7", 0, 50.0),
+            "OPT" => ("AAPL  270115P00155000", 265_598, 100.0),
+            _ => ("EW3F7 P5000", 515_416_632, 50.0),
+        };
+        let mut contract = Vec::new();
+        proto_varint_field(&mut contract, 1, contract_id as u64);
+        proto_bytes_field(&mut contract, 2, symbol.as_bytes());
+        proto_bytes_field(&mut contract, 3, security_type.as_bytes());
+
+        if security_type != "STK" {
+            proto_bytes_field(&mut contract, 4, b"20270319");
+        }
+
+        if matches!(security_type, "OPT" | "FOP") {
+            proto_double_field(&mut contract, 5, 155.0);
+            proto_bytes_field(&mut contract, 6, b"P");
+        }
+        proto_double_field(&mut contract, 7, multiplier);
+        proto_bytes_field(&mut contract, 8, exchange.as_bytes());
+
+        if security_type == "STK" {
+            proto_bytes_field(&mut contract, 9, b"NASDAQ");
+        }
+        proto_bytes_field(&mut contract, 10, b"USD");
+        proto_bytes_field(&mut contract, 11, local.as_bytes());
+        proto_bytes_field(&mut contract, 12, symbol.as_bytes());
+        let mut details = Vec::new();
+        proto_bytes_field(&mut details, 1, symbol.as_bytes());
+        proto_bytes_field(&mut details, 2, b"0.01");
+        proto_bytes_field(&mut details, 4, exchange.as_bytes());
+        proto_varint_field(&mut details, 5, 1);
+        proto_varint_field(&mut details, 6, underlying_id);
+        proto_bytes_field(&mut details, 19, symbol.as_bytes());
+        proto_bytes_field(&mut details, 24, b"1");
+        proto_bytes_field(&mut details, 25, b"1");
+        let mut data = Vec::new();
+        proto_varint_field(&mut data, 1, request_id);
+        proto_bytes_field(&mut data, 2, &contract);
+        proto_bytes_field(&mut data, 3, &details);
+        let mut end = Vec::new();
+        proto_varint_field(&mut end, 1, request_id);
+
+        for response in [proto_frame(210, &data), proto_frame(252, &end)] {
+            socket.write_all(&response).await.unwrap();
+        }
+    }
+    requested
+}
+
+// Startup takes what a configured contract lacks from TWS: a futures chain given by contract ID
+// alone is qualified first, and an options chain without an exchange is asked for, and returns
+// its IDs, by the underlying's exchange and symbol
+#[rstest]
+#[case::futures_chain_by_contract_id(
+    serde_json::json!({"conId": 515_416_632}),
+    true,
+    (515_416_632, "ES", "FUT", "CME"),
+    &[("", "", ""), ("FUT", "ES", "CME")],
+    &[515_416_632],
+)]
+#[case::options_chain_without_exchange(
+    serde_json::json!({"conId": 265_598}),
+    false,
+    (265_598, "AAPL", "STK", "SMART"),
+    &[("", "", ""), ("OPT", "AAPL", "SMART")],
+    &[265_598, 900_001],
+)]
+#[case::options_chain_of_continuous_future_without_exchange(
+    serde_json::json!({"conId": 515_416_632, "secType": "CONTFUT"}),
+    false,
+    (515_416_632, "ES", "CONTFUT", "CME"),
+    &[("CONTFUT", "", ""), ("FUT", "ES", "CME"), ("FOP", "ES", "CME")],
+    &[900_002],
+)]
+#[tokio::test]
+async fn test_initialize_with_client_completes_chain_contract_from_tws(
+    #[case] spec: serde_json::Value,
+    #[case] futures_chain: bool,
+    #[case] by_id: (i32, &'static str, &'static str, &'static str),
+    #[case] expected_requests: &[(&str, &str, &str)],
+    #[case] expected_contract_ids: &[i32],
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(serve_chain_contract_details(listener, by_id));
+    let provider =
+        InteractiveBrokersInstrumentProvider::new(InteractiveBrokersInstrumentProviderConfig {
+            load_contracts: vec![ConfiguredContract::from(
+                crate::common::contracts::parse_requested_contract(&spec).unwrap(),
+            )],
+            build_futures_chain: Some(futures_chain),
+            build_options_chain: Some(!futures_chain),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let client = ibapi::Client::connect(&address.to_string(), 7)
+        .await
+        .unwrap();
+    let loaded = provider.initialize_with_client(&client).await;
+    client.disconnect().await;
+    let requests = server.await.unwrap();
+
+    let requests: Vec<_> = requests
+        .iter()
+        .map(|(kind, symbol, exchange)| (kind.as_str(), symbol.as_str(), exchange.as_str()))
+        .collect();
+    let mut contract_ids: Vec<_> = loaded
+        .unwrap_or_default()
+        .iter()
+        .map(|id| {
+            provider
+                .instrument_id_to_ib_contract(id)
+                .unwrap()
+                .contract_id
+        })
+        .collect();
+    contract_ids.sort_unstable();
+    assert_eq!(
+        (requests.as_slice(), contract_ids.as_slice()),
+        (expected_requests, expected_contract_ids)
+    );
+}
+
 // An ID that a fallback on an earlier exchange of a venue would find and the ID's own request
 // finds on a later exchange loads from the later exchange: CLZ26.GLBX takes NYMEX's CLZ6, not
 // a contract CBOT answers by trading class and contract month

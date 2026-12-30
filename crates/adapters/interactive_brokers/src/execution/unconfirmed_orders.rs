@@ -393,7 +393,7 @@
 //!   pairs of the 63,504 that a full product would step.
 //! - **Checks**: exactly one row holds for each subject (`walk`), the actions are the rows' by
 //!   value (`action_holds`) and performable by the stepper, and the state equals the rows' changes
-//!   replayed by `replay`. The count of combinations is exact: 1,282,976 per link state.
+//!   replayed by `replay`. The count of combinations is exact: 1,331,552 per link state.
 //! - **What is independent**: `replay` applies each change as its doc states it, `walk` restates
 //!   the fan-out order, and `action_holds` states each action's value, all written apart from the
 //!   machine's code. `walk` shares the rest with the machine: it matches rows with

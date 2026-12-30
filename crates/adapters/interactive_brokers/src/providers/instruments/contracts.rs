@@ -564,15 +564,18 @@ impl InteractiveBrokersInstrumentProvider {
         let options_chain_exchange = json_string(spec, KEY_OPTIONS_CHAIN_EXCHANGE)
             .or_else(|| json_string(spec, KEY_OPTIONS_CHAIN_EXCHANGE_ALT));
 
+        // A contract given by ID alone names no symbol for a futures chain query, so TWS
+        // qualifies it first
         let chain_contract = if contract.security_type == Some(SecurityType::ContinuousFuture)
             && (build_futures_chain || build_options_chain)
+            || build_futures_chain && contract.contract_id > 0
         {
             match client.contract_details(contract).fetch().await {
                 Ok(details_vec) => details_vec
                     .into_iter()
                     .next().map_or_else(|| contract.clone(), |details| {
                         log::debug!(
-                            "Qualified continuous future contract {}.{} as local_symbol={} trading_class={} con_id={}",
+                            "Qualified chain contract {}.{} as local_symbol={} trading_class={} con_id={}",
                             contract.symbol.as_str(),
                             contract.exchange.as_str(),
                             details.contract.local_symbol.as_str(),
@@ -582,12 +585,10 @@ impl InteractiveBrokersInstrumentProvider {
                         details.contract
                     }),
                 Err(e) if e.is_connection_lost() => {
-                    return Err(e).context("Failed to qualify continuous future contract");
+                    return Err(e).context("Failed to qualify chain contract");
                 }
                 Err(e) => {
-                    log::warn!(
-                        "Failed to qualify continuous future contract {contract:?}: {e}"
-                    );
+                    log::warn!("Failed to qualify chain contract {contract:?}: {e}");
                     contract.clone()
                 }
             }
@@ -626,9 +627,9 @@ impl InteractiveBrokersInstrumentProvider {
             let expiry_max = expiry_bound_from_days(max_expiry_days);
             // Options list on the requested exchange, which can differ from the exchange the
             // underlying resolves to (SPY requested on SMART resolves to ARCA)
-            let options_exchange = options_chain_exchange
+            let requested_exchange = options_chain_exchange
                 .as_deref()
-                .unwrap_or_else(|| contract.exchange.as_str());
+                .or_else(|| (!contract.exchange.is_empty()).then_some(contract.exchange.as_str()));
             let mut underlyings = Vec::new();
 
             if contract.security_type == Some(SecurityType::ContinuousFuture) {
@@ -648,7 +649,7 @@ impl InteractiveBrokersInstrumentProvider {
 
                 underlyings.extend(
                     self.cached_contracts_for(
-                        contract.symbol.as_str(),
+                        chain_contract.symbol.as_str(),
                         chain_contract.exchange.as_str(),
                         &[SecurityType::Future],
                     )
@@ -664,6 +665,8 @@ impl InteractiveBrokersInstrumentProvider {
             }
 
             for underlying in underlyings {
+                let options_exchange =
+                    requested_exchange.unwrap_or_else(|| underlying.exchange.as_str());
                 let loaded = self
                     .fetch_option_chain_by_range(
                         client,
@@ -679,13 +682,12 @@ impl InteractiveBrokersInstrumentProvider {
                     underlying.symbol.as_str(),
                     underlying.exchange.as_str(),
                 );
+                loaded_ids.extend(self.cached_contract_ids_for(
+                    underlying.symbol.as_str(),
+                    options_exchange,
+                    &[SecurityType::Option, SecurityType::FuturesOption],
+                ));
             }
-
-            loaded_ids.extend(self.cached_contract_ids_for(
-                contract.symbol.as_str(),
-                options_exchange,
-                &[SecurityType::Option, SecurityType::FuturesOption],
-            ));
         }
 
         if !build_futures_chain

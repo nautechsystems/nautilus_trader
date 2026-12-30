@@ -496,8 +496,6 @@ pub(super) struct OrderTrackerState {
     /// Execution IDs of combo leg fills a mass status left to the position reports, whose later
     /// copies would count them twice.
     pub(super) leg_fills_left_to_positions: FifoCache<String, 10_000>,
-    /// IB order IDs of orders whose cancel TWS refused, which can have finished while the node was
-    /// disconnected.
     /// Execution IDs whose commission report came with the pending fee, so the warning for an
     /// execution that expires without a real report can say so.
     pub(super) pending_commission_reports: FifoCache<String, 1_000>,
