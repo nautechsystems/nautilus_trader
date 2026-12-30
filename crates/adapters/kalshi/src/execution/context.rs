@@ -324,6 +324,7 @@ impl PrivateState {
         hold: Decimal,
         position_qty: Option<Decimal>,
         emitter: &ExecutionEventEmitter,
+        causation_id: Option<UUID4>,
     ) -> anyhow::Result<()> {
         let id = order.client_order_id();
         anyhow::ensure!(
@@ -332,7 +333,8 @@ impl PrivateState {
         );
         self.check_reduction(order, position_qty)?;
         let now = get_atomic_clock_realtime().get_time_ns();
-        let event = OrderEventAny::Submitted(OrderSubmitted::new(
+
+        let submitted = OrderSubmitted::new(
             order.trader_id(),
             order.strategy_id(),
             order.instrument_id(),
@@ -341,7 +343,10 @@ impl PrivateState {
             UUID4::new(),
             now,
             now,
-        ));
+            causation_id,
+        );
+
+        let event = OrderEventAny::Submitted(submitted);
         let mut next = order.clone();
         next.apply(event.clone())?;
         self.ledger.reserve(id, hold)?;
@@ -470,6 +475,7 @@ impl PrivateState {
         order: &mut OrderAny,
         reason: &str,
         emitter: &ExecutionEventEmitter,
+        causation_id: Option<UUID4>,
     ) -> anyhow::Result<()> {
         let id = order.client_order_id();
         if let Some(prior) = self.orders.get(&id)
@@ -480,7 +486,8 @@ impl PrivateState {
         }
 
         let now = get_atomic_clock_realtime().get_time_ns();
-        let event = OrderEventAny::Denied(OrderDenied::new(
+
+        let denied = OrderDenied::new(
             order.trader_id(),
             order.strategy_id(),
             order.instrument_id(),
@@ -489,7 +496,10 @@ impl PrivateState {
             UUID4::new(),
             now,
             now,
-        ));
+            causation_id,
+        );
+
+        let event = OrderEventAny::Denied(denied);
         order.apply(event.clone())?;
 
         self.orders.insert(
@@ -511,6 +521,7 @@ impl PrivateState {
         ts_event: UnixNanos,
         filled: Decimal,
         emitter: &ExecutionEventEmitter,
+        causation_id: Option<UUID4>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.bindings
@@ -538,7 +549,8 @@ impl PrivateState {
 
         if !already_resolved {
             let now = get_atomic_clock_realtime().get_time_ns();
-            let event = OrderEventAny::Accepted(OrderAccepted::new(
+
+            let accepted = OrderAccepted::new(
                 order.trader_id(),
                 order.strategy_id(),
                 order.instrument_id(),
@@ -549,7 +561,10 @@ impl PrivateState {
                 ts_event,
                 now,
                 false,
-            ));
+                causation_id,
+            );
+
+            let event = OrderEventAny::Accepted(accepted);
             let mut next = order.clone();
             next.apply(event.clone())?;
             emitter.try_send_order_event(event)?;
@@ -621,6 +636,7 @@ impl PrivateState {
         reason: &str,
         due_post_only: bool,
         emitter: &ExecutionEventEmitter,
+        causation_id: Option<UUID4>,
     ) -> anyhow::Result<()> {
         let context = self
             .orders
@@ -632,7 +648,8 @@ impl PrivateState {
         );
         let order = &context.order;
         let now = get_atomic_clock_realtime().get_time_ns();
-        let event = OrderEventAny::Rejected(OrderRejected::new(
+
+        let rejected = OrderRejected::new(
             order.trader_id(),
             order.strategy_id(),
             order.instrument_id(),
@@ -644,7 +661,10 @@ impl PrivateState {
             now,
             false,
             due_post_only,
-        ));
+            causation_id,
+        );
+
+        let event = OrderEventAny::Rejected(rejected);
         let mut next = order.clone();
         next.apply(event.clone())?;
         emitter.try_send_order_event(event)?;
@@ -1627,6 +1647,7 @@ impl PrivateState {
                 ts_accepted,
                 ts_init,
                 false,
+                None,
             );
 
             let event = OrderEventAny::Accepted(accepted);
@@ -1654,6 +1675,10 @@ impl PrivateState {
                 None,
                 None,
                 false,
+                self.mutations
+                    .get(&id)
+                    .filter(|pending| pending.matches_update(quantity, price))
+                    .map(|pending| pending.causation_id),
             );
 
             let event = OrderEventAny::Updated(update);
@@ -1702,6 +1727,7 @@ impl PrivateState {
                     None,
                     Some(fill.commission),
                     None,
+                    None,
                 );
 
                 let event = OrderEventAny::Filled(filled);
@@ -1739,6 +1765,10 @@ impl PrivateState {
                 Some(venue_id),
                 Some(emitter.account_id()),
                 None,
+                self.mutations
+                    .get(&id)
+                    .filter(|pending| pending.matches_cancel())
+                    .map(|pending| pending.causation_id),
             );
 
             let event = OrderEventAny::Canceled(canceled);
@@ -3212,6 +3242,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::from(1),
             UnixNanos::from(2),
+            None,
         );
 
         order.apply(OrderEventAny::Submitted(submitted)).unwrap();
@@ -3275,6 +3306,7 @@ mod tests {
                     Decimal::new(75, 2),
                     None,
                     &submission.emitter,
+                    Some(submission.command_id),
                 )
                 .unwrap();
             assert_eq!(
@@ -3409,7 +3441,7 @@ mod tests {
         let balance = state.ledger.balance().unwrap();
         let (emitter, mut output) = emitter();
         state
-            .deny_submission(&mut order, "local validation", &emitter)
+            .deny_submission(&mut order, "local validation", &emitter, None)
             .unwrap();
         assert_eq!(order.status(), OrderStatus::Denied);
         assert_eq!(
@@ -3435,7 +3467,7 @@ mod tests {
         let mut state = state(order, &instrument);
         let (emitter, mut output) = emitter();
         state
-            .reject_submission(id, "Post-only order would cross", true, &emitter)
+            .reject_submission(id, "Post-only order would cross", true, &emitter, None)
             .unwrap();
         let mut source = source(&instrument, OrderSide::Buy);
         source.status = VenueStatus::Canceled;
@@ -3466,7 +3498,7 @@ mod tests {
         let mut state = state(order, &instrument);
         let (emitter, _output) = emitter();
         state
-            .reject_submission(id, "Post-only order would cross", true, &emitter)
+            .reject_submission(id, "Post-only order would cross", true, &emitter, None)
             .unwrap();
         let mut source = source(&instrument, OrderSide::Buy);
         source.status = status;
@@ -3489,7 +3521,7 @@ mod tests {
         let mut state = state(order, &instrument);
         let (emitter, _output) = emitter();
         state
-            .reject_submission(id, submit::NOT_SENT_REASON, false, &emitter)
+            .reject_submission(id, submit::NOT_SENT_REASON, false, &emitter, None)
             .unwrap();
         let rejected = state.orders[&id].order.clone();
 
@@ -3504,6 +3536,7 @@ mod tests {
             UnixNanos::from(rejected.ts_last().as_u64() + 2),
             rejected.venue_order_id(),
             Some(emitter.account_id()),
+            None,
         );
 
         let mut rejected = rejected;
@@ -3540,7 +3573,7 @@ mod tests {
             .build();
         let (emitter, mut output) = emitter();
         state
-            .deny_submission(&mut local, "late local validation", &emitter)
+            .deny_submission(&mut local, "late local validation", &emitter, None)
             .unwrap();
         assert_eq!(local.status(), OrderStatus::Submitted);
         assert_eq!(state.orders[&local.client_order_id()].order, submitted);
@@ -3558,7 +3591,14 @@ mod tests {
         let held = state.ledger.balance().unwrap();
         let venue_id = VenueOrderId::from("ack-venue");
         state
-            .acknowledge(id, venue_id, UnixNanos::from(3), Decimal::ZERO, &emitter)
+            .acknowledge(
+                id,
+                venue_id,
+                UnixNanos::from(3),
+                Decimal::ZERO,
+                &emitter,
+                None,
+            )
             .unwrap();
         let accepted = output.try_recv().unwrap();
         assert!(matches!(
@@ -3566,7 +3606,14 @@ mod tests {
             ExecutionEvent::Order(OrderEventAny::Accepted(_))
         ));
         state
-            .acknowledge(id, venue_id, UnixNanos::from(4), Decimal::ZERO, &emitter)
+            .acknowledge(
+                id,
+                venue_id,
+                UnixNanos::from(4),
+                Decimal::ZERO,
+                &emitter,
+                None,
+            )
             .unwrap();
         assert_eq!(
             state
@@ -3575,7 +3622,8 @@ mod tests {
                     VenueOrderId::from("other-venue"),
                     UnixNanos::from(5),
                     Decimal::ZERO,
-                    &emitter
+                    &emitter,
+                    None,
                 )
                 .unwrap_err()
                 .to_string(),
@@ -3583,7 +3631,7 @@ mod tests {
         );
         assert_eq!(
             state
-                .reject_submission(id, "late failure", false, &emitter)
+                .reject_submission(id, "late failure", false, &emitter, None)
                 .unwrap_err()
                 .to_string(),
             "Kalshi submission already has venue evidence"
@@ -3652,7 +3700,8 @@ mod tests {
                 accepted.event_id,
                 timestamp(&source.created_time).unwrap(),
                 UnixNanos::from(543),
-                false
+                false,
+                None,
             )
         );
         assert_eq!(
@@ -3672,7 +3721,8 @@ mod tests {
                 Some(Price::from("0.600100")),
                 None,
                 None,
-                false
+                false,
+                None,
             )
         );
         assert_eq!(
@@ -3697,7 +3747,8 @@ mod tests {
                 false,
                 None,
                 Some(report.commission),
-                None
+                None,
+                None,
             )
         );
         let plan = state
@@ -4098,6 +4149,7 @@ mod tests {
             id,
             PendingMutation {
                 command_id,
+                causation_id: command_id,
                 started: UnixNanos::from(2),
                 dispatched: true,
                 acknowledgement: None,
@@ -4195,12 +4247,13 @@ mod tests {
                 UnixNanos::from(2),
                 UnixNanos::from(2),
                 false,
+                None,
             )))
             .unwrap();
         let command_id = UUID4::new();
 
         if amendment {
-            let mut pending = OrderPendingUpdate::new(
+            let pending = OrderPendingUpdate::new(
                 order.trader_id(),
                 order.strategy_id(),
                 instrument.id,
@@ -4212,12 +4265,12 @@ mod tests {
                 false,
                 order.venue_order_id(),
                 None,
+                Some(command_id),
             );
 
-            pending.causation_id = Some(command_id);
             order.apply(OrderEventAny::PendingUpdate(pending)).unwrap();
         } else {
-            let mut pending = OrderPendingCancel::new(
+            let pending = OrderPendingCancel::new(
                 order.trader_id(),
                 order.strategy_id(),
                 instrument.id,
@@ -4228,9 +4281,9 @@ mod tests {
                 UnixNanos::from(3),
                 false,
                 order.venue_order_id(),
+                Some(command_id),
             );
 
-            pending.causation_id = Some(command_id);
             order.apply(OrderEventAny::PendingCancel(pending)).unwrap();
         }
 
@@ -4240,6 +4293,7 @@ mod tests {
                 id,
                 PendingMutation {
                     command_id,
+                    causation_id: command_id,
                     started: UnixNanos::from(3),
                     dispatched: true,
                     acknowledgement: None,
@@ -4308,10 +4362,11 @@ mod tests {
                     UnixNanos::from(2),
                     UnixNanos::from(2),
                     false,
+                    None,
                 )))
                 .unwrap();
 
-            let mut pending = OrderPendingUpdate::new(
+            let pending = OrderPendingUpdate::new(
                 order.trader_id(),
                 order.strategy_id(),
                 instrument.id,
@@ -4323,9 +4378,9 @@ mod tests {
                 false,
                 order.venue_order_id(),
                 None,
+                Some(command_id),
             );
 
-            pending.causation_id = Some(command_id);
             order.apply(OrderEventAny::PendingUpdate(pending)).unwrap();
         }
 
@@ -4337,6 +4392,7 @@ mod tests {
                 id,
                 PendingMutation {
                     command_id,
+                    causation_id: command_id,
                     started: UnixNanos::from(2),
                     dispatched: true,
                     acknowledgement: None,
@@ -4548,6 +4604,7 @@ mod tests {
                 UnixNanos::from(546),
                 source.fill_count_fp.0,
                 &emitter,
+                None,
             )
             .unwrap();
         assert!(!state.notices_orders.contains_key(&venue_id));
@@ -4598,6 +4655,7 @@ mod tests {
             timestamp(&source.created_time).unwrap(),
             UnixNanos::from(9),
             false,
+            None,
         );
 
         if acknowledged {
@@ -4910,6 +4968,7 @@ mod tests {
                     ts_event,
                     Decimal::ZERO,
                     &emitter,
+                    None,
                 )
                 .unwrap();
         }
@@ -5234,6 +5293,7 @@ mod tests {
                 UnixNanos::from(600),
                 Decimal::ZERO,
                 &emitter,
+                None,
             )
             .unwrap();
         let replanned = state
@@ -5283,6 +5343,7 @@ mod tests {
                 false,
                 order.venue_order_id(),
                 None,
+                None,
             ))
         } else {
             OrderEventAny::PendingCancel(OrderPendingCancel::new(
@@ -5296,6 +5357,7 @@ mod tests {
                 UnixNanos::from(544),
                 false,
                 order.venue_order_id(),
+                None,
             ))
         };
 
@@ -5682,6 +5744,7 @@ mod tests {
                 timestamp(&resting.created_time).unwrap(),
                 Decimal::ZERO,
                 &emitter,
+                None,
             )
             .unwrap();
         assert!(matches!(
@@ -5863,10 +5926,24 @@ mod tests {
         let (emitter, mut output) = emitter();
         let accepted_at = timestamp(&resting.created_time).unwrap();
         state
-            .acknowledge(client_a, venue_a, accepted_at, Decimal::ZERO, &emitter)
+            .acknowledge(
+                client_a,
+                venue_a,
+                accepted_at,
+                Decimal::ZERO,
+                &emitter,
+                None,
+            )
             .unwrap();
         state
-            .acknowledge(client_b, venue_b, accepted_at, Decimal::ZERO, &emitter)
+            .acknowledge(
+                client_b,
+                venue_b,
+                accepted_at,
+                Decimal::ZERO,
+                &emitter,
+                None,
+            )
             .unwrap();
         assert!(matches!(
             output.try_recv().unwrap(),
@@ -7587,6 +7664,7 @@ mod tests {
             accepted,
             accepted,
             false,
+            None,
         );
 
         original.apply(OrderEventAny::Accepted(event)).unwrap();
@@ -8098,6 +8176,7 @@ mod tests {
                         Decimal::ONE,
                         Some(position_qty),
                         &emitter,
+                        None,
                     );
                     (order, result.is_ok())
                 })
@@ -8136,10 +8215,17 @@ mod tests {
                 "definitive venue rejection",
                 false,
                 &emitter,
+                None,
             )
             .unwrap();
         state
-            .submit(&mut denied, Decimal::ONE, Some(position_qty), &emitter)
+            .submit(
+                &mut denied,
+                Decimal::ONE,
+                Some(position_qty),
+                &emitter,
+                None,
+            )
             .unwrap();
         assert_eq!(
             state.ledger.balance().unwrap().locked.as_decimal(),
@@ -8186,10 +8272,10 @@ mod tests {
         let (emitter, mut output) = emitter();
 
         state
-            .submit(&mut order, Decimal::ONE, None, &emitter)
+            .submit(&mut order, Decimal::ONE, None, &emitter, None)
             .unwrap();
         state
-            .reject_submission(order.client_order_id(), "rejected", false, &emitter)
+            .reject_submission(order.client_order_id(), "rejected", false, &emitter, None)
             .unwrap();
 
         assert!(matches!(
@@ -8227,7 +8313,7 @@ mod tests {
         let (emitter, mut output) = emitter();
 
         state
-            .submit(&mut order, Decimal::ONE, None, &emitter)
+            .submit(&mut order, Decimal::ONE, None, &emitter, None)
             .unwrap();
 
         let ExecutionEvent::Account(account) = output.try_recv().unwrap() else {
@@ -8261,7 +8347,7 @@ mod tests {
             .unwrap();
         let (emitter, mut output) = emitter();
         state
-            .submit(&mut order, Decimal::ONE, None, &emitter)
+            .submit(&mut order, Decimal::ONE, None, &emitter, None)
             .unwrap();
         let mut source = source(&instrument, OrderSide::Buy);
         source.status = VenueStatus::Canceled;
@@ -8282,6 +8368,7 @@ mod tests {
                     UnixNanos::from(order.ts_last().as_u64() + 1_000_000_000),
                     Decimal::ZERO,
                     &emitter,
+                    None,
                 )
                 .unwrap();
         }
@@ -8301,6 +8388,7 @@ mod tests {
                 order.ts_last(),
                 Decimal::ZERO,
                 &emitter,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -8457,6 +8545,7 @@ mod tests {
                 UnixNanos::from(3),
                 Decimal::ZERO,
                 &emitter,
+                None,
             )
             .unwrap();
         output.try_recv().unwrap();
@@ -8473,6 +8562,7 @@ mod tests {
             UnixNanos::from(4),
             None,
             None,
+            None,
         );
 
         let mut next = old.clone();
@@ -8481,6 +8571,7 @@ mod tests {
             order.client_order_id(),
             PendingMutation {
                 command_id: next.command_id,
+                causation_id: next.command_id,
                 started: UnixNanos::from(5),
                 dispatched: true,
                 acknowledgement: None,
@@ -8490,7 +8581,7 @@ mod tests {
 
         private
             .resolve_mutation(
-                &Command::Cancel(old),
+                &Command::Cancel(old, None),
                 &current,
                 "Old failure",
                 false,
@@ -8505,7 +8596,7 @@ mod tests {
         );
         private
             .resolve_mutation(
-                &Command::Cancel(next.clone()),
+                &Command::Cancel(next.clone(), None),
                 &current,
                 "Invalid parameters",
                 false,
@@ -8549,6 +8640,7 @@ mod tests {
                 UnixNanos::from(3),
                 Decimal::ZERO,
                 &emitter,
+                None,
             )
             .unwrap();
         output.try_recv().unwrap();
@@ -8556,7 +8648,7 @@ mod tests {
 
         let command_id = UUID4::new();
 
-        let mut pending = OrderPendingCancel::new(
+        let pending = OrderPendingCancel::new(
             order.trader_id(),
             order.strategy_id(),
             definition.id,
@@ -8567,9 +8659,9 @@ mod tests {
             UnixNanos::from(20),
             false,
             accepted.venue_order_id(),
+            Some(command_id),
         );
 
-        pending.causation_id = Some(command_id);
         private
             .orders
             .get_mut(&id)
@@ -8577,22 +8669,27 @@ mod tests {
             .order
             .apply(OrderEventAny::PendingCancel(pending))
             .unwrap();
-        let command = Command::Cancel(CancelOrder::new(
-            order.trader_id(),
+        let command = Command::Cancel(
+            CancelOrder::new(
+                order.trader_id(),
+                None,
+                order.strategy_id(),
+                definition.id,
+                id,
+                accepted.venue_order_id(),
+                command_id,
+                UnixNanos::from(20),
+                None,
+                None,
+                None,
+            ),
             None,
-            order.strategy_id(),
-            definition.id,
-            id,
-            accepted.venue_order_id(),
-            command_id,
-            UnixNanos::from(20),
-            None,
-            None,
-        ));
+        );
         private.mutations.insert(
             id,
             PendingMutation {
                 command_id: command.id(),
+                causation_id: command.causation_id(),
                 started: UnixNanos::from(20),
                 dispatched: false,
                 acknowledgement: None,
@@ -8636,5 +8733,92 @@ mod tests {
             private.ledger.balance().unwrap().locked.as_decimal(),
             Decimal::ZERO
         );
+    }
+
+    #[rstest]
+    fn test_derived_cancel_refusal_resolves_child_command_id(#[values(false, true)] denied: bool) {
+        let definition = instrument();
+        let order = submitted(&definition, OrderSide::Buy, "derived-cancel");
+        let mut private = state(order.clone(), &definition);
+        let (emitter, mut output) = emitter();
+        let id = order.client_order_id();
+        private.ledger.reserve(id, Decimal::new(12, 1)).unwrap();
+        private
+            .acknowledge(
+                id,
+                "venue-a".into(),
+                UnixNanos::from(3),
+                Decimal::ZERO,
+                &emitter,
+                None,
+            )
+            .unwrap();
+        output.try_recv().unwrap();
+        let accepted = private.orders[&id].order.clone();
+
+        let batch_id = UUID4::new();
+        let child_command_id = UUID4::new();
+
+        let pending = OrderPendingCancel::new(
+            order.trader_id(),
+            order.strategy_id(),
+            definition.id,
+            id,
+            Some(emitter.account_id()),
+            UUID4::new(),
+            UnixNanos::from(20),
+            UnixNanos::from(20),
+            false,
+            accepted.venue_order_id(),
+            Some(child_command_id),
+        );
+
+        private
+            .orders
+            .get_mut(&id)
+            .unwrap()
+            .order
+            .apply(OrderEventAny::PendingCancel(pending))
+            .unwrap();
+
+        let command = Command::Cancel(
+            CancelOrder::new(
+                order.trader_id(),
+                None,
+                order.strategy_id(),
+                definition.id,
+                id,
+                accepted.venue_order_id(),
+                child_command_id,
+                UnixNanos::from(20),
+                None,
+                None,
+                Some(batch_id),
+            ),
+            None,
+        );
+        private.mutations.insert(
+            id,
+            PendingMutation {
+                command_id: command.id(),
+                causation_id: command.causation_id(),
+                started: UnixNanos::from(20),
+                dispatched: true,
+                acknowledgement: None,
+                terms: None,
+            },
+        );
+
+        private
+            .resolve_mutation(&command, &accepted, "Cancel refused", denied, &emitter)
+            .unwrap();
+
+        let ExecutionEvent::Order(event) = output.try_recv().unwrap() else {
+            panic!("expected cancel refusal event");
+        };
+
+        assert_eq!(event.causation_id(), Some(child_command_id));
+        assert_ne!(event.causation_id(), Some(batch_id));
+        assert_eq!(private.orders[&id].order.status(), OrderStatus::Accepted);
     }
 }

@@ -43,7 +43,7 @@ use nautilus_model::{
     data::{Data, InstrumentClose},
     enums::{InstrumentCloseType, OmsType, OrderSide, OrderStatus, PositionSide},
     events::{OrderEventAny, OrderFilled},
-    identifiers::{AccountId, InstrumentId, StrategyId, TradeId, VenueOrderId},
+    identifiers::{AccountId, InstrumentId, PositionId, StrategyId, TradeId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     orders::Order,
     position::{Position, PositionReplayEvent},
@@ -501,8 +501,18 @@ async fn collect_settlement(
         u32::from(lifecycle.price_decimals),
     );
 
-    let order_command =
-        GenerateOrderStatusReports::new(UUID4::new(), now, false, Some(id), None, None, None, None);
+    let order_command = GenerateOrderStatusReports::new(
+        UUID4::new(),
+        now,
+        false,
+        Some(id),
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+
     let mut orders = client.collect_order_status_reports(&order_command).await;
     if let Some(e) = orders.error.take() {
         return Err(e);
@@ -528,6 +538,7 @@ async fn collect_settlement(
         start.is_none().then_some(id),
         None,
         start,
+        None,
         None,
         None,
         None,
@@ -853,11 +864,7 @@ impl SettlementEvidence {
             }
 
             if !applied {
-                projected += if fill.order_side == OrderSide::Buy {
-                    qty
-                } else {
-                    -qty
-                };
+                projected += signed_qty(fill.order_side, qty);
             }
         }
 
@@ -1105,38 +1112,20 @@ fn positions_hold_order_fills(cache: &Cache, id: InstrumentId, account_id: Accou
     for order in cache.orders_refs(None, Some(&id), None, Some(&account_id), None) {
         let linked_id = cache.position_id(&order.client_order_id());
 
-        for event in order.events() {
+        fills.extend(order.events().iter().filter_map(|event| {
             let OrderEventAny::Filled(fill) = event else {
-                continue;
+                return None;
             };
 
-            let sequence = fill_order(fill.ts_event, fill.trade_id);
-
-            if positioned.contains(&(fill.venue_order_id, fill.trade_id)) {
-                if is_synthetic_position_fill(cache, fill) {
-                    fills.push((sequence, None));
-                }
-            } else if positions.iter().any(|position| {
-                position.is_open()
-                    && position.strategy_id == fill.strategy_id
-                    && linked_id.is_none_or(|id| position.id == *id)
-                    && follows_opening(cache, position, fill.ts_event, fill.trade_id)
-            }) {
-                let qty = match fill.order_side {
-                    OrderSide::Buy => fill.last_qty.as_decimal(),
-                    OrderSide::Sell => -fill.last_qty.as_decimal(),
-                };
-
-                fills.push((sequence, Some(qty)));
-            }
-        }
+            classify_order_fill_for_positions(cache, &positions, &positioned, linked_id, fill)
+        }));
     }
 
     fills.sort_unstable();
     let mut missing: Option<Decimal> = None;
 
-    for (_, qty) in fills {
-        match qty {
+    for entry in fills {
+        match entry.missing_qty {
             Some(qty) => *missing.get_or_insert_default() += qty,
             None if missing.is_some_and(|qty| qty.is_zero()) => return false,
             None => missing = None,
@@ -1144,6 +1133,48 @@ fn positions_hold_order_fills(cache: &Cache, id: InstrumentId, account_id: Accou
     }
 
     missing.is_none()
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct PositionFillOrderEntry {
+    sequence: (UnixNanos, Option<u128>),
+    missing_qty: Option<Decimal>,
+}
+
+fn classify_order_fill_for_positions(
+    cache: &Cache,
+    positions: &[PositionRef<'_>],
+    positioned: &AHashSet<(VenueOrderId, TradeId)>,
+    linked_id: Option<&PositionId>,
+    fill: &OrderFilled,
+) -> Option<PositionFillOrderEntry> {
+    let sequence = fill_order(fill.ts_event, fill.trade_id);
+
+    if positioned.contains(&(fill.venue_order_id, fill.trade_id)) {
+        return is_synthetic_position_fill(cache, fill).then_some(PositionFillOrderEntry {
+            sequence,
+            missing_qty: None,
+        });
+    }
+
+    let covered = positions.iter().any(|position| {
+        position.is_open()
+            && position.strategy_id == fill.strategy_id
+            && linked_id.is_none_or(|id| position.id == *id)
+            && follows_opening(cache, position, fill.ts_event, fill.trade_id)
+    });
+
+    covered.then(|| PositionFillOrderEntry {
+        sequence,
+        missing_qty: Some(signed_qty(fill.order_side, fill.last_qty.as_decimal())),
+    })
+}
+
+fn signed_qty(side: OrderSide, qty: Decimal) -> Decimal {
+    match side {
+        OrderSide::Buy => qty,
+        OrderSide::Sell => -qty,
+    }
 }
 
 // A position that reconciliation opened already includes every fill the venue had by then
@@ -2852,6 +2883,7 @@ mod tests {
             UnixNanos::default(),
             false,
             true,
+            None,
         );
 
         cache
@@ -3396,6 +3428,7 @@ mod tests {
             payout_time,
             false,
             Some(instrument_id),
+            None,
             None,
             None,
             None,

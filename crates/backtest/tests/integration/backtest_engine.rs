@@ -9412,6 +9412,7 @@ fn prepare_call_option_expiry_timer(
                 Some(position_id),
                 Some(Money::from("0 USD")),
                 None,
+                None,
             ),
         );
 

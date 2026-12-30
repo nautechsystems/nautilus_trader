@@ -32,7 +32,7 @@ impl OrderPendingUpdate {
     /// trading venue.
     #[expect(clippy::too_many_arguments)]
     #[new]
-    #[pyo3(signature = (trader_id, strategy_id, instrument_id, client_order_id, account_id, event_id, ts_event, ts_init, reconciliation, venue_order_id=None, quantity=None))]
+    #[pyo3(signature = (trader_id, strategy_id, instrument_id, client_order_id, account_id, event_id, ts_event, ts_init, reconciliation, venue_order_id=None, quantity=None, causation_id=None))]
     fn py_new(
         trader_id: TraderId,
         strategy_id: StrategyId,
@@ -45,6 +45,7 @@ impl OrderPendingUpdate {
         reconciliation: bool,
         venue_order_id: Option<VenueOrderId>,
         quantity: Option<Quantity>,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self::new(
             trader_id,
@@ -58,6 +59,7 @@ impl OrderPendingUpdate {
             reconciliation,
             venue_order_id,
             quantity,
+            causation_id,
         )
     }
 

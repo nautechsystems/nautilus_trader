@@ -219,6 +219,7 @@ fn measure_format(config: &Run<'_>) {
         (TS_BASE + 138).into(),
         None,
         None,
+        None,
     ));
     let mut updated = OrderUpdatedSpec::builder()
         .event_id(UUID4::new())

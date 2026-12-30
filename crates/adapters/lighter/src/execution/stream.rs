@@ -14,15 +14,19 @@
 // -------------------------------------------------------------------------------------------------
 
 use std::{
-    sync::{Arc, atomic::Ordering},
+    borrow::Cow,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use nautilus_common::{live::dst::time, messages::ExecutionReport};
-use nautilus_core::{UUID4, UnixNanos};
-use nautilus_live::ExecutionEventEmitter;
+use nautilus_core::{UUID4, UnixNanos, time::AtomicTime};
+use nautilus_live::{ExecutionEventEmitter, task::TaskSpawner};
 use nautilus_model::{
     enums::{OrderStatus, PositionSide},
     events::{OrderAccepted, OrderEventAny, OrderFilled, OrderTriggered},
@@ -32,15 +36,17 @@ use nautilus_model::{
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
     types::Quantity,
 };
+use parking_lot::Mutex;
 use rust_decimal::Decimal;
 use tokio_util::sync::CancellationToken;
 
 use super::{
     LOG_TARGET, LighterExecutionClient, auth_token_rotation_channels,
     binary_options::{
-        handle_ws_bo_position_snapshot, handle_ws_bo_position_update, is_binary_option_instrument,
-        is_binary_option_market, is_binary_option_order, is_binary_option_settlement_trade,
-        spawn_binary_option_reconnect_refresh, sync_binary_option_order_collateral,
+        BinaryOptionExecutionState, handle_ws_bo_position_snapshot, handle_ws_bo_position_update,
+        is_binary_option_instrument, is_binary_option_market, is_binary_option_order,
+        is_binary_option_settlement_trade, spawn_binary_option_reconnect_refresh,
+        sync_binary_option_order_collateral,
     },
     probes::{
         AckedOrderProbeContext, dispatch_deferred_order, handle_account_tx,
@@ -63,11 +69,18 @@ use super::{
 };
 use crate::{
     collateral::CollateralOrderKey,
-    common::{enums::LighterOrderStatus, symbol::MarketRegistry},
-    http::models::{LighterOrder, LighterTrade},
+    common::{
+        credential::Credential, enums::LighterOrderStatus, settlement::BinaryOptionCloseBarrier,
+        symbol::MarketRegistry,
+    },
+    config::LighterBinaryOptionsConfig,
+    http::{
+        client::LighterHttpClient,
+        models::{LighterOrder, LighterTrade},
+    },
     signing::{auth_token::build_auth_token_for, tx::MAX_ORDER_VERSION},
     websocket::{
-        client::TaskRetentionGuard,
+        client::{LighterWebSocketClient, TaskRetentionGuard},
         dispatch::{
             DeferredOrderEvents, LIGHTER_INSTRUMENT_CACHE, ObservedChildFill, OrderIdentity,
             PendingOrderAction, PendingSendTxKind, PendingTerminal, UnownedOrder,
@@ -75,7 +88,7 @@ use crate::{
         },
         messages::{
             AccountStream, ExecutionReport as LighterExecutionReport, LighterMarketSelection,
-            NautilusWsMessage,
+            NautilusWsMessage, SendTxRejectionSource,
         },
         parse::{
             OpenFrameContext, ParsedOrderEvent, is_order_triggered, lighter_order_shape,
@@ -88,6 +101,102 @@ use crate::{
 
 impl LighterExecutionClient {
     pub(super) async fn spawn_ws_consumer(&mut self) -> anyhow::Result<()> {
+        let ws_client = self.connect_execution_ws().await?;
+
+        let pending_tasks = self
+            .pending_tasks
+            .spawner()
+            .context("Lighter task admission is closed")?;
+
+        let orders_cached = {
+            let cache = self.core.cache();
+            cache
+                .orders_open_refs(
+                    Some(&self.core.venue),
+                    None,
+                    None,
+                    Some(&self.core.account_id),
+                    None,
+                )
+                .into_iter()
+                .map(|order| order.clone())
+                .collect()
+        };
+
+        self.dispatch.seed_order_restorations(orders_cached);
+
+        let nonce_refresh_retry = NonceRefreshRetry {
+            http_client: self.http_client.clone(),
+            dispatch: self.dispatch.clone(),
+            credential: self.credential.clone(),
+            submission_gate: Arc::clone(&self.nonce_submission_gate),
+            ready_connection_epoch: Arc::clone(&self.nonce_ready_connection_epoch),
+            scheduled_cancel_notify: Arc::clone(&self.scheduled_cancel_notify),
+            ws_client: ws_client.clone(),
+            cancellation_token: self.cancellation_token.clone(),
+            pending_tasks: pending_tasks.clone(),
+        };
+
+        let child_context = self
+            .credential
+            .as_ref()
+            .map(|credential| AckedOrderProbeContext {
+                http_client: self.http_client.clone(),
+                registry: Arc::clone(&self.registry),
+                credential: credential.clone(),
+                dispatch: self.dispatch.clone(),
+                account_id: self.core.account_id,
+                clock: self.clock,
+                emitter: self.emitter.clone(),
+                connection_epoch: ws_client.connection_epoch_atomic(),
+                cancellation_token: self.cancellation_token.clone(),
+                pending_tasks: pending_tasks.clone(),
+            });
+
+        if let Some(context) = child_context.clone() {
+            self.terminal_producers_stopped = CancellationToken::new();
+
+            self.terminal_recovery_handle.spawn(run_terminal_recovery(
+                context,
+                self.terminal_producers_stopped.clone(),
+            ))?;
+        }
+
+        let consumer = WsStreamConsumer {
+            ws_client,
+            cancellation_token: self.cancellation_token.clone(),
+            emitter: self.emitter.clone(),
+            dispatch: self.dispatch.clone(),
+            credential: self.credential.clone(),
+            http_client: self.http_client.clone(),
+            registry: Arc::clone(&self.registry),
+            binary_option_state: self.binary_option_state.clone(),
+            bo_config: self.binary_options_config().cloned(),
+            close_barrier: self
+                .binary_option_close_registration
+                .as_ref()
+                .map(|_| Arc::clone(&self.dispatch.bo_settlement)),
+            auth_refresh_notify: Arc::clone(&self.auth_refresh_notify),
+            nonce_submission_gate: Arc::clone(&self.nonce_submission_gate),
+            nonce_ready_connection_epoch: Arc::clone(&self.nonce_ready_connection_epoch),
+            scheduled_cancel_notify: Arc::clone(&self.scheduled_cancel_notify),
+            pending_tasks,
+            account_id: self.core.account_id,
+            clock: self.clock,
+            nonce_refresh_retry,
+            child_context,
+        };
+
+        self.ws_stream_handle.spawn(consumer.run())?;
+
+        if let Some(credential) = &self.credential {
+            self.spawn_auth_token_refresh(credential.clone())?;
+        }
+
+        Ok(())
+    }
+
+    async fn connect_execution_ws(&mut self) -> anyhow::Result<LighterWebSocketClient> {
         // Local clone owns the handler `task_handle` until post-connect
         // setup succeeds. Transferring earlier would leave failures unable
         // to drain the task through the clone's `disconnect()`.
@@ -185,619 +294,604 @@ impl LighterExecutionClient {
 
         let mut ws_client = ws_guard.disarm();
         self.ws_client.set_task_slot(ws_client.take_task_slot());
+        Ok(ws_client)
+    }
+}
 
-        let cancellation_token = self.cancellation_token.clone();
-        let emitter = self.emitter.clone();
-        let dispatch = self.dispatch.clone();
-        let credential_for_loop = self.credential.clone();
-        let http_client_for_loop = self.http_client.clone();
-        let registry_for_loop = Arc::clone(&self.registry);
-        let binary_option_state_for_loop = self.binary_option_state.clone();
-        let bo_config_for_loop = self.binary_options_config().cloned();
-        let close_barrier = self
-            .binary_option_close_registration
-            .as_ref()
-            .map(|_| Arc::clone(&self.dispatch.bo_settlement));
-        let auth_refresh_notify = Arc::clone(&self.auth_refresh_notify);
-        let nonce_submission_gate = Arc::clone(&self.nonce_submission_gate);
-        let nonce_ready_connection_epoch = Arc::clone(&self.nonce_ready_connection_epoch);
-        let scheduled_cancel_notify = Arc::clone(&self.scheduled_cancel_notify);
-        let pending_tasks_for_loop = self
-            .pending_tasks
-            .spawner()
-            .context("Lighter task admission is closed")?;
-        let account_id_for_loop = self.core.account_id;
-        let clock_for_loop = self.clock;
+struct WsStreamConsumer {
+    ws_client: LighterWebSocketClient,
+    cancellation_token: CancellationToken,
+    emitter: ExecutionEventEmitter,
+    dispatch: WsDispatchState,
+    credential: Option<Credential>,
+    http_client: LighterHttpClient,
+    registry: Arc<MarketRegistry>,
+    binary_option_state: BinaryOptionExecutionState,
+    bo_config: Option<LighterBinaryOptionsConfig>,
+    close_barrier: Option<Arc<Mutex<BinaryOptionCloseBarrier>>>,
+    auth_refresh_notify: Arc<tokio::sync::Notify>,
+    nonce_submission_gate: Arc<tokio::sync::RwLock<()>>,
+    nonce_ready_connection_epoch: Arc<AtomicU64>,
+    scheduled_cancel_notify: Arc<tokio::sync::Notify>,
+    pending_tasks: TaskSpawner,
+    account_id: AccountId,
+    clock: &'static AtomicTime,
+    nonce_refresh_retry: NonceRefreshRetry,
+    child_context: Option<AckedOrderProbeContext>,
+}
 
-        let orders_cached = {
-            let cache = self.core.cache();
-            cache
-                .orders_open_refs(
-                    Some(&self.core.venue),
-                    None,
-                    None,
-                    Some(&self.core.account_id),
-                    None,
-                )
-                .into_iter()
-                .map(|order| order.clone())
-                .collect()
-        };
+impl WsStreamConsumer {
+    async fn run(mut self) {
+        log::debug!(target: LOG_TARGET, "Lighter execution WebSocket consumption loop started");
 
-        dispatch.seed_order_restorations(orders_cached);
-
-        let nonce_refresh_retry = NonceRefreshRetry {
-            http_client: self.http_client.clone(),
-            dispatch: self.dispatch.clone(),
-            credential: self.credential.clone(),
-            submission_gate: Arc::clone(&self.nonce_submission_gate),
-            ready_connection_epoch: Arc::clone(&self.nonce_ready_connection_epoch),
-            scheduled_cancel_notify: Arc::clone(&self.scheduled_cancel_notify),
-            ws_client: ws_client.clone(),
-            cancellation_token: self.cancellation_token.clone(),
-            pending_tasks: pending_tasks_for_loop.clone(),
-        };
-
-        let child_context = credential_for_loop
-            .as_ref()
-            .map(|credential| AckedOrderProbeContext {
-                http_client: http_client_for_loop.clone(),
-                registry: Arc::clone(&registry_for_loop),
-                credential: credential.clone(),
-                dispatch: dispatch.clone(),
-                account_id: account_id_for_loop,
-                clock: clock_for_loop,
-                emitter: emitter.clone(),
-                connection_epoch: ws_client.connection_epoch_atomic(),
-                cancellation_token: cancellation_token.clone(),
-                pending_tasks: pending_tasks_for_loop.clone(),
-            });
-
-        if let Some(context) = child_context.clone() {
-            self.terminal_producers_stopped = CancellationToken::new();
-
-            self.terminal_recovery_handle.spawn(run_terminal_recovery(
-                context,
-                self.terminal_producers_stopped.clone(),
-            ))?;
-        }
-
-        self.ws_stream_handle.spawn(async move {
-            log::debug!(target: LOG_TARGET, "Lighter execution WebSocket consumption loop started");
-
-            loop {
-                tokio::select! {
-                    biased;
-                    () = cancellation_token.cancelled() => {
-                        log::debug!(target: LOG_TARGET, "Lighter execution consumption loop cancelled");
-                        break;
-                    }
-                    msg_opt = ws_client.next_event() => {
-                        match msg_opt {
-                            Some(NautilusWsMessage::ExecutionReports(reports)) => {
-                                let mut order_count = 0_usize;
-                                let mut fill_count = 0_usize;
-                                let trader_id = emitter.trader_id();
-                                let account_index = credential_for_loop
-                                    .as_ref()
-                                    .map(|c| c.account_index());
-
-                                for report in reports {
-                                    match report {
-                                        LighterExecutionReport::Order(order) => {
-                                            order_count += 1;
-                                            dispatch_ws_order_with_recovery(
-                                                &order,
-                                                &dispatch,
-                                                &emitter,
-                                                &registry_for_loop,
-                                                account_id_for_loop,
-                                                account_index,
-                                                clock_for_loop.get_time_ns(),
-                                                child_context.as_ref(),
-                                            );
-                                        }
-                                        LighterExecutionReport::Fill(trade) => {
-                                            fill_count += 1;
-                                            dispatch_lighter_trade(
-                                                &trade,
-                                                &dispatch,
-                                                &emitter,
-                                                &registry_for_loop,
-                                                account_id_for_loop,
-                                                trader_id,
-                                                account_index,
-                                                clock_for_loop.get_time_ns(),
-                                            );
-                                        }
-                                        LighterExecutionReport::Settlement(trade) => {
-                                            if record_settlement_if_owned(&dispatch, &trade, account_index) {
-                                                log::debug!(
-                                                    target: LOG_TARGET, "Lighter binary option settlement receipt recorded: \
-                                                     market_id={} trade_id={} price={} usd_amount={}",
-                                                    trade.market_id,
-                                                    trade.trade_id,
-                                                    trade.price,
-                                                    trade.usd_amount,
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-
-                                if let Some(context) = &child_context {
-                                    spawn_child_recoveries(context);
-                                }
+        loop {
+            tokio::select! {
+                biased;
+                () = self.cancellation_token.cancelled() => {
+                    log::debug!(target: LOG_TARGET, "Lighter execution consumption loop cancelled");
+                    break;
+                }
+                msg_opt = self.ws_client.next_event() => {
+                    if let Some(msg) = msg_opt {
+                        self.handle_message(msg).await;
+                    } else {
+                        log::debug!(target: LOG_TARGET, "Lighter execution next_event returned None");
+                        tokio::select! {
+                            biased;
+                            () = self.cancellation_token.cancelled() => {
                                 log::debug!(
-                                    target: LOG_TARGET, "Lighter execution batch: orders={order_count} fills={fill_count}",
+                                    target: LOG_TARGET, "Lighter execution consumption loop cancelled"
                                 );
+                                break;
                             }
-                            Some(NautilusWsMessage::AccountOrdersSnapshot(orders)) => {
-                                let account_index = credential_for_loop
-                                    .as_ref()
-                                    .map(|c| c.account_index());
-                                handle_ws_account_orders_snapshot(
-                                    &orders,
-                                    &dispatch,
-                                    &emitter,
-                                    &registry_for_loop,
-                                    account_id_for_loop,
-                                    account_index,
-                                    clock_for_loop.get_time_ns(),
-                                    child_context.as_ref(),
-                                );
-                            }
-                            Some(NautilusWsMessage::AccountTx { connection_epoch, txs }) => {
-                                if let Some(context) = &child_context {
-                                    handle_account_tx(connection_epoch, &txs, context);
-                                }
-                            }
-                            Some(NautilusWsMessage::PositionSnapshot {
-                                reports,
-                                skipped_market_ids,
-                            }) => {
-                                // Replace even when empty, but keep rows the
-                                // handler could not parse or map.
-                                for r in &reports {
-                                    if let Some(idx) =
-                                        registry_for_loop.market_index(&r.instrument_id)
-                                    {
-                                        dispatch.note_active_market(idx);
-                                    }
-                                }
-                                let position_count = reports.len();
-                                let retained_positions: Vec<InstrumentId> = skipped_market_ids
-                                    .iter()
-                                    .filter_map(|market_id| {
-                                        registry_for_loop.instrument_id(*market_id)
-                                    })
-                                    .collect();
-                                let removed = dispatch.replace_position_snapshot(
-                                    &reports,
-                                    &retained_positions,
-                                    &skipped_market_ids,
-                                );
-                                log::debug!(
-                                    target: LOG_TARGET, "Lighter position snapshot: positions={position_count}, skipped_markets={}, removed={}",
-                                    skipped_market_ids.len(),
-                                    removed.len(),
-                                );
-                                emit_lighter_position_reports(
-                                    reports,
-                                    removed,
-                                    &emitter,
-                                    account_id_for_loop,
-                                    clock_for_loop.get_time_ns(),
-                                );
-                            }
-                            Some(NautilusWsMessage::PositionUpdate {
-                                reports,
-                                closed_market_ids,
-                                skipped_market_ids,
-                            }) => {
-                                let mut covered_market_ids = closed_market_ids.clone();
-
-                                for report in &reports {
-                                    if let Some(market_id) =
-                                        registry_for_loop.market_index(&report.instrument_id)
-                                    {
-                                        dispatch.note_active_market(market_id);
-                                        covered_market_ids.push(market_id);
-                                    }
-                                }
-                                let position_count = reports.len();
-                                let closed_positions: Vec<InstrumentId> = closed_market_ids
-                                    .iter()
-                                    .filter_map(|market_id| {
-                                        registry_for_loop.instrument_id(*market_id)
-                                    })
-                                    .collect();
-                                let removed = dispatch.apply_position_update(
-                                    &reports,
-                                    &closed_positions,
-                                    &covered_market_ids,
-                                    &skipped_market_ids,
-                                );
-                                log::debug!(
-                                    target: LOG_TARGET, "Lighter position update: positions={position_count}, closed_markets={}, skipped_markets={}, removed={}",
-                                    closed_market_ids.len(),
-                                    skipped_market_ids.len(),
-                                    removed.len(),
-                                );
-                                emit_lighter_position_reports(
-                                    reports,
-                                    removed,
-                                    &emitter,
-                                    account_id_for_loop,
-                                    clock_for_loop.get_time_ns(),
-                                );
-                            }
-                            Some(NautilusWsMessage::BinaryOptionPositionSnapshot {
-                                reports,
-                                positions,
-                                closed_market_ids,
-                                skipped_market_ids,
-                            }) if bo_config_for_loop.is_some() => {
-                                handle_ws_bo_position_snapshot(
-                                    reports,
-                                    &positions,
-                                    &closed_market_ids,
-                                    &skipped_market_ids,
-                                    &binary_option_state_for_loop,
-                                    &dispatch,
-                                    &emitter,
-                                    &registry_for_loop,
-                                    account_id_for_loop,
-                                    clock_for_loop.get_time_ns(),
-                                );
-                            }
-                            Some(NautilusWsMessage::BinaryOptionPositionUpdate {
-                                reports,
-                                positions,
-                                closed_market_ids,
-                                skipped_market_ids,
-                            }) if bo_config_for_loop.is_some() => {
-                                handle_ws_bo_position_update(
-                                    reports,
-                                    &positions,
-                                    &closed_market_ids,
-                                    &skipped_market_ids,
-                                    &binary_option_state_for_loop,
-                                    &dispatch,
-                                    &emitter,
-                                    &registry_for_loop,
-                                    account_id_for_loop,
-                                    clock_for_loop.get_time_ns(),
-                                );
-                            }
-                            Some(NautilusWsMessage::BinaryOptionPositionMalformed {
-                                is_snapshot,
-                            }) if bo_config_for_loop.is_some() => {
-                                dispatch.invalidate_bo_position_snapshot();
-                                dispatch.bo_collateral.invalidate_positions(is_snapshot);
-                            }
-                            Some(
-                                NautilusWsMessage::BinaryOptionPositionSnapshot { .. }
-                                | NautilusWsMessage::BinaryOptionPositionUpdate { .. }
-                                | NautilusWsMessage::BinaryOptionPositionMalformed { .. },
-                            ) => {}
-                            Some(NautilusWsMessage::AccountState(state)) => {
-                                log::debug!(
-                                    target: LOG_TARGET, "Lighter AccountState: balances={} margins={}",
-                                    state.balances.len(),
-                                    state.margins.len(),
-                                );
-                                // Cache so query_account can serve a recent
-                                // snapshot without a REST round-trip; Lighter
-                                // does not currently expose a REST account
-                                // endpoint that would make a fresh fetch
-                                // possible.
-                                dispatch.cache_account_state((*state).clone());
-                                emitter.send_account_state(*state);
-                            }
-                            Some(NautilusWsMessage::Reconnected { connection_epoch }) => {
-                                close_barrier.as_ref().inspect(|barrier| {
-                                    barrier.lock().invalidate_authorizations();
-                                });
-                                dispatch.terminals_recover.notify_one();
-                                dispatch.invalidate_position_snapshot();
-                                dispatch.bo_collateral.reset_for_reconnect();
-                                dispatch.stop_cancel_probes_before(connection_epoch);
-                                nonce_ready_connection_epoch.store(
-                                    NONCE_CONNECTION_EPOCH_UNAVAILABLE,
-                                    Ordering::Release,
-                                );
-                                // Subscriptions are restored by
-                                // `LighterWebSocketClient`'s reconnect logic;
-                                // the execution context is preserved by the
-                                // handler across reconnects. Refresh the nonce
-                                // baseline since the venue's expected next
-                                // nonce may have advanced while we were
-                                // disconnected.
-                                log::debug!(target: LOG_TARGET, "Lighter WebSocket reconnected (execution stream)");
-                                auth_refresh_notify.notify_one();
-
-                                // No cache touch here: the next venue
-                                // `account_all_positions` snapshot is
-                                // authoritative and drives the diff. A
-                                // synthetic flat from the lifecycle would
-                                // produce a false close+reopen on a healthy
-                                // flap. Until that snapshot restores coverage,
-                                // position reports fail and mass status omits
-                                // the retained perpetual rows.
-
-                                let refresh_guard = nonce_submission_gate.write().await;
-                                let disconnected_epoch = connection_epoch.saturating_sub(1);
-                                let stale: Vec<_> = dispatch.pending_sendtx.lock().iter()
-                                    .filter(|pending| pending.connection_epoch == disconnected_epoch)
-                                    .cloned()
-                                    .collect();
-                                warn_pending_sendtx_unknown(&stale, "reconnect");
-
-                                if let Some(context) = &child_context {
-                                    for pending in &stale {
-                                        if matches!(pending.kind, PendingSendTxKind::Create { .. }) {
-                                            spawn_order_probe(pending, context.clone(), true);
-                                        }
-                                    }
-                                    dispatch.retain_unanswered_creates(stale);
-                                    spawn_reconnected_delayed_probes(
-                                        &dispatch,
-                                        disconnected_epoch,
-                                        clock_for_loop.get_time_ns(),
-                                        context,
-                                    );
-                                }
-                                spawn_binary_option_reconnect_refresh(
-                                    bo_config_for_loop.as_ref(),
-                                    &http_client_for_loop,
-                                    &registry_for_loop,
-                                    &ws_client,
-                                    &binary_option_state_for_loop,
-                                    clock_for_loop,
-                                    &pending_tasks_for_loop,
-                                );
-
-                                if let Some(credential) = &credential_for_loop {
-                                    match refresh_nonce_baseline(
-                                        &dispatch, &http_client_for_loop, credential, connection_epoch,
-                                        clock_for_loop.get_time_ns(),
-                                    ).await {
-                                        Ok(next_nonce) => {
-                                            nonce_ready_connection_epoch
-                                                .store(connection_epoch, Ordering::Release);
-                                            drop(refresh_guard);
-                                            scheduled_cancel_notify.notify_one();
-                                            log::debug!(
-                                                target: LOG_TARGET, "Refreshed Lighter nonce after reconnect: \
-                                                 account_index={}, next_nonce={}",
-                                                credential.account_index(),
-                                                next_nonce,
-                                            );
-                                        }
-                                        Err(e) => {
-                                            log::warn!(
-                                                target: LOG_TARGET, "Failed to refresh Lighter nonce after reconnect: {e}",
-                                            );
-                                            nonce_refresh_retry
-                                                .clone()
-                                                .spawn(connection_epoch);
-                                        }
-                                    }
-                                }
-                            }
-                            Some(message @ (NautilusWsMessage::SendTxAck { .. } | NautilusWsMessage::SendTxBatchResult { .. })) => {
-                                let account_index = credential_for_loop.as_ref().map(|c| c.account_index());
-                                let now = clock_for_loop.get_time_ns();
-                                let acked = match message {
-                                    NautilusWsMessage::SendTxAck { connection_epoch, tx_hash, code, metadata } => {
-                                        handle_send_tx_ack_with_delay(
-                                            &dispatch,
-                                            account_index,
-                                            connection_epoch,
-                                            code,
-                                            tx_hash.as_deref(),
-                                            metadata.predicted_execution_time_ms,
-                                            now,
-                                        )
-                                        .into_iter()
-                                        .collect::<Vec<_>>()
-                                    }
-                                    NautilusWsMessage::SendTxBatchResult { connection_epoch, id, code, message, tx_hashes, metadata } => {
-                                        let (acked, resync) = handle_send_tx_batch_result(
-                                            &dispatch, &emitter, account_index, connection_epoch,
-                                            now, &id, code, &message, &tx_hashes,
-                                            metadata.predicted_execution_time_ms,
-                                        );
-
-                                        if resync
-                                            && ws_client.connection_epoch() == connection_epoch
-                                            && nonce_ready_connection_epoch.swap(
-                                                NONCE_CONNECTION_EPOCH_UNAVAILABLE,
-                                                Ordering::AcqRel,
-                                            ) == connection_epoch
-                                        {
-                                            nonce_refresh_retry.clone().spawn(connection_epoch);
-                                        }
-                                        acked
-                                    }
-                                    _ => unreachable!("matched transaction response"),
-                                };
-
-                                for pending in acked {
-                                    let Some(credential) = credential_for_loop.clone() else { continue; };
-
-                                    if matches!(pending.kind, PendingSendTxKind::Modify { .. }) { continue; }
-                                    spawn_order_probe(
-                                        &pending,
-                                        AckedOrderProbeContext {
-                                            http_client: http_client_for_loop.clone(),
-                                            registry: Arc::clone(&registry_for_loop),
-                                            credential,
-                                            dispatch: dispatch.clone(),
-                                            account_id: account_id_for_loop,
-                                            clock: clock_for_loop,
-                                            emitter: emitter.clone(),
-                                            connection_epoch: ws_client.connection_epoch_atomic(),
-                                            cancellation_token: cancellation_token.clone(),
-                                            pending_tasks: pending_tasks_for_loop.clone(),
-                                        },
-                                        pending.nonce_hold_until.is_none()
-                                            && matches!(pending.kind, PendingSendTxKind::Create { .. }),
-                                    );
-                                }
-                            }
-                            Some(NautilusWsMessage::SendTxRejected {
-                                connection_epoch,
-                                source,
-                                code,
-                                message,
-                                tx_hash,
-                            }) => {
-                                let account_index = credential_for_loop
-                                    .as_ref()
-                                    .map(|c| c.account_index());
-                                let needs_nonce_resync = handle_send_tx_rejection_for_connection(
-                                    &dispatch,
-                                    &emitter,
-                                    account_index,
-                                    connection_epoch,
-                                    clock_for_loop.get_time_ns(),
-                                    source,
-                                    code,
-                                    &message,
-                                    tx_hash.as_deref(),
-                                );
-
-                                // Invalid nonce means the sequential stream is
-                                // wedged on a burned nonce; only a hard refresh
-                                // moves allocation back down.
-                                if needs_nonce_resync
-                                    && let Some(credential) = &credential_for_loop
-                                {
-                                    if ws_client.connection_epoch() != connection_epoch {
-                                        log::warn!(
-                                            target: LOG_TARGET, "Skipping stale Lighter nonce rejection from connection \
-                                             epoch {connection_epoch}",
-                                        );
-                                        continue;
-                                    }
-                                    if nonce_ready_connection_epoch.swap(
-                                        NONCE_CONNECTION_EPOCH_UNAVAILABLE,
-                                        Ordering::AcqRel,
-                                    ) != connection_epoch {
-                                        continue;
-                                    }
-                                    let _refresh_guard = nonce_submission_gate.write().await;
-
-                                    match refresh_nonce_baseline(
-                                        &dispatch, &http_client_for_loop, credential, connection_epoch,
-                                        clock_for_loop.get_time_ns(),
-                                    ).await {
-                                        Ok(next_nonce) => {
-                                            nonce_ready_connection_epoch
-                                                .store(connection_epoch, Ordering::Release);
-                                            log::debug!(
-                                                target: LOG_TARGET, "Hard-refreshed Lighter nonce after invalid-nonce \
-                                                 rejection: account_index={}, next_nonce={}",
-                                                credential.account_index(),
-                                                next_nonce,
-                                            );
-                                        }
-                                        Err(e) => {
-                                            log::warn!(
-                                                target: LOG_TARGET, "Failed to refresh Lighter nonce after \
-                                                 invalid-nonce rejection: {e}",
-                                            );
-                                            nonce_refresh_retry
-                                                .clone()
-                                                .spawn(connection_epoch);
-                                        }
-                                    }
-                                }
-                            }
-                            Some(NautilusWsMessage::Raw(value)) => {
-                                log::debug!(target: LOG_TARGET, "Unhandled Lighter raw frame on execution stream: {value}");
-                            }
-                            Some(NautilusWsMessage::AccountStreamFirstFrame(stream)) => {
-                                // FIFO with preceding reports on the same
-                                // channel: any typed reports the handler
-                                // emitted for this frame have already been
-                                // applied by the cases above, so marking
-                                // here is safe to unblock `await_all`.
-                                dispatch.bo_collateral.mark_stream_synced(stream);
-                                match stream {
-                                    AccountStream::Orders => {
-                                        dispatch.account_streams_ready.mark_orders();
-                                    }
-                                    AccountStream::Trades => {
-                                        dispatch.account_streams_ready.mark_trades();
-                                    }
-                                    AccountStream::Positions => {
-                                        dispatch.account_streams_ready.mark_positions();
-                                    }
-                                    AccountStream::Assets => {
-                                        dispatch.account_streams_ready.mark_assets();
-                                    }
-                                    AccountStream::UserStats => {
-                                        dispatch.account_streams_ready.mark_user_stats();
-                                    }
-                                }
-                            }
-                            Some(NautilusWsMessage::BinaryOptionMarketStats { stats, .. }) => {
-                                if let Some(instrument_id) =
-                                    registry_for_loop.instrument_id(stats.market_id)
-                                {
-                                    binary_option_state_for_loop
-                                        .apply_market_stats(instrument_id, &stats);
-                                }
-                            }
-                            Some(NautilusWsMessage::BinaryOptionMarketStatsSubscriptionFailed {
-                                market_id,
-                            }) => {
-                                log::warn!(
-                                    target: LOG_TARGET, "Lighter execution bo_market_stats subscription failed: market_id={market_id}",
-                                );
-                            }
-                            // Public market data variants reach the execution
-                            // stream only if the user shares a websocket clone
-                            // with the data client (no production caller does).
-                            Some(
-                                NautilusWsMessage::Trades(_)
-                                | NautilusWsMessage::Quote(_)
-                                | NautilusWsMessage::Deltas(_)
-                                | NautilusWsMessage::Depth(_)
-                                | NautilusWsMessage::Bar(_)
-                                | NautilusWsMessage::MarkPrice(_)
-                                | NautilusWsMessage::IndexPrice(_)
-                                | NautilusWsMessage::FundingRate(_),
-                            ) => {}
-                            None => {
-                                log::debug!(target: LOG_TARGET, "Lighter execution next_event returned None");
-                                tokio::select! {
-                                    biased;
-                                    () = cancellation_token.cancelled() => {
-                                        log::debug!(
-                                            target: LOG_TARGET, "Lighter execution consumption loop cancelled"
-                                        );
-                                        break;
-                                    }
-                                    () = time::sleep(Duration::from_secs(1)) => {}
-                                }
-                            }
+                            () = time::sleep(Duration::from_secs(1)) => {}
                         }
                     }
                 }
             }
-
-            log::debug!(target: LOG_TARGET, "Lighter execution WebSocket consumption loop finished");
-        })?;
-
-        if let Some(credential) = &self.credential {
-            self.spawn_auth_token_refresh(credential.clone())?;
         }
 
-        Ok(())
+        log::debug!(target: LOG_TARGET, "Lighter execution WebSocket consumption loop finished");
+    }
+
+    async fn handle_message(&self, msg: NautilusWsMessage) {
+        match msg {
+            NautilusWsMessage::ExecutionReports(reports) => self.handle_execution_reports(reports),
+            NautilusWsMessage::AccountOrdersSnapshot(orders) => {
+                let account_index = self.credential.as_ref().map(Credential::account_index);
+                handle_ws_account_orders_snapshot(
+                    &orders,
+                    &self.dispatch,
+                    &self.emitter,
+                    &self.registry,
+                    self.account_id,
+                    account_index,
+                    self.clock.get_time_ns(),
+                    self.child_context.as_ref(),
+                );
+            }
+            NautilusWsMessage::AccountTx {
+                connection_epoch,
+                txs,
+            } => {
+                if let Some(context) = &self.child_context {
+                    handle_account_tx(connection_epoch, &txs, context);
+                }
+            }
+            NautilusWsMessage::PositionSnapshot {
+                reports,
+                skipped_market_ids,
+            } => self.handle_position_snapshot(reports, &skipped_market_ids),
+            NautilusWsMessage::PositionUpdate {
+                reports,
+                closed_market_ids,
+                skipped_market_ids,
+            } => self.handle_position_update(reports, &closed_market_ids, &skipped_market_ids),
+            NautilusWsMessage::BinaryOptionPositionSnapshot {
+                reports,
+                positions,
+                closed_market_ids,
+                skipped_market_ids,
+            } if self.bo_config.is_some() => {
+                handle_ws_bo_position_snapshot(
+                    reports,
+                    &positions,
+                    &closed_market_ids,
+                    &skipped_market_ids,
+                    &self.binary_option_state,
+                    &self.dispatch,
+                    &self.emitter,
+                    &self.registry,
+                    self.account_id,
+                    self.clock.get_time_ns(),
+                );
+            }
+            NautilusWsMessage::BinaryOptionPositionUpdate {
+                reports,
+                positions,
+                closed_market_ids,
+                skipped_market_ids,
+            } if self.bo_config.is_some() => {
+                handle_ws_bo_position_update(
+                    reports,
+                    &positions,
+                    &closed_market_ids,
+                    &skipped_market_ids,
+                    &self.binary_option_state,
+                    &self.dispatch,
+                    &self.emitter,
+                    &self.registry,
+                    self.account_id,
+                    self.clock.get_time_ns(),
+                );
+            }
+            NautilusWsMessage::BinaryOptionPositionMalformed { is_snapshot }
+                if self.bo_config.is_some() =>
+            {
+                self.dispatch.invalidate_bo_position_snapshot();
+                self.dispatch
+                    .bo_collateral
+                    .invalidate_positions(is_snapshot);
+            }
+            NautilusWsMessage::BinaryOptionPositionSnapshot { .. }
+            | NautilusWsMessage::BinaryOptionPositionUpdate { .. }
+            | NautilusWsMessage::BinaryOptionPositionMalformed { .. } => {}
+            NautilusWsMessage::AccountState(state) => {
+                log::debug!(
+                    target: LOG_TARGET, "Lighter AccountState: balances={} margins={}",
+                    state.balances.len(),
+                    state.margins.len(),
+                );
+                // Cache so query_account can serve a recent snapshot without a REST
+                // round-trip; Lighter does not currently expose a REST account
+                // endpoint that would make a fresh fetch possible.
+                self.dispatch.cache_account_state((*state).clone());
+                self.emitter.send_account_state(*state);
+            }
+            NautilusWsMessage::Reconnected { connection_epoch } => {
+                self.handle_reconnected(connection_epoch).await;
+            }
+            message @ (NautilusWsMessage::SendTxAck { .. }
+            | NautilusWsMessage::SendTxBatchResult { .. }) => {
+                self.handle_send_tx_response(message);
+            }
+            NautilusWsMessage::SendTxRejected {
+                connection_epoch,
+                source,
+                code,
+                message,
+                tx_hash,
+            } => {
+                self.handle_send_tx_rejected(
+                    connection_epoch,
+                    source,
+                    code,
+                    &message,
+                    tx_hash.as_deref(),
+                )
+                .await;
+            }
+            NautilusWsMessage::Raw(value) => {
+                log::debug!(target: LOG_TARGET, "Unhandled Lighter raw frame on execution stream: {value}");
+            }
+            NautilusWsMessage::AccountStreamFirstFrame(stream) => {
+                // FIFO with preceding reports on the same channel: any typed reports
+                // the handler emitted for this frame have already been applied by the
+                // cases above, so marking here is safe to unblock `await_all`.
+                self.dispatch.bo_collateral.mark_stream_synced(stream);
+
+                match stream {
+                    AccountStream::Orders => self.dispatch.account_streams_ready.mark_orders(),
+                    AccountStream::Trades => self.dispatch.account_streams_ready.mark_trades(),
+                    AccountStream::Positions => {
+                        self.dispatch.account_streams_ready.mark_positions();
+                    }
+                    AccountStream::Assets => self.dispatch.account_streams_ready.mark_assets(),
+                    AccountStream::UserStats => {
+                        self.dispatch.account_streams_ready.mark_user_stats();
+                    }
+                }
+            }
+            NautilusWsMessage::BinaryOptionMarketStats { stats, .. } => {
+                if let Some(instrument_id) = self.registry.instrument_id(stats.market_id) {
+                    self.binary_option_state
+                        .apply_market_stats(instrument_id, &stats);
+                }
+            }
+            NautilusWsMessage::BinaryOptionMarketStatsSubscriptionFailed { market_id } => {
+                log::warn!(
+                    target: LOG_TARGET, "Lighter execution bo_market_stats subscription failed: market_id={market_id}",
+                );
+            }
+            // Public market data variants reach the execution stream only if the user
+            // shares a websocket clone with the data client (no production caller does).
+            NautilusWsMessage::Trades(_)
+            | NautilusWsMessage::Quote(_)
+            | NautilusWsMessage::Deltas(_)
+            | NautilusWsMessage::Depth(_)
+            | NautilusWsMessage::Bar(_)
+            | NautilusWsMessage::MarkPrice(_)
+            | NautilusWsMessage::IndexPrice(_)
+            | NautilusWsMessage::FundingRate(_) => {}
+        }
+    }
+
+    fn handle_execution_reports(&self, reports: Vec<LighterExecutionReport>) {
+        let mut order_count = 0_usize;
+        let mut fill_count = 0_usize;
+        let trader_id = self.emitter.trader_id();
+        let account_index = self.credential.as_ref().map(Credential::account_index);
+
+        for report in reports {
+            match report {
+                LighterExecutionReport::Order(order) => {
+                    order_count += 1;
+                    dispatch_ws_order_with_recovery(
+                        &order,
+                        &self.dispatch,
+                        &self.emitter,
+                        &self.registry,
+                        self.account_id,
+                        account_index,
+                        self.clock.get_time_ns(),
+                        self.child_context.as_ref(),
+                    );
+                }
+                LighterExecutionReport::Fill(trade) => {
+                    fill_count += 1;
+                    dispatch_lighter_trade(
+                        &trade,
+                        &self.dispatch,
+                        &self.emitter,
+                        &self.registry,
+                        self.account_id,
+                        trader_id,
+                        account_index,
+                        self.clock.get_time_ns(),
+                    );
+                }
+                LighterExecutionReport::Settlement(trade) => {
+                    if record_settlement_if_owned(&self.dispatch, &trade, account_index) {
+                        log::debug!(
+                            target: LOG_TARGET, "Lighter binary option settlement receipt recorded: \
+                             market_id={} trade_id={} price={} usd_amount={}",
+                            trade.market_id,
+                            trade.trade_id,
+                            trade.price,
+                            trade.usd_amount,
+                        );
+                    }
+                }
+            }
+        }
+
+        if let Some(context) = &self.child_context {
+            spawn_child_recoveries(context);
+        }
+
+        log::debug!(
+            target: LOG_TARGET, "Lighter execution batch: orders={order_count} fills={fill_count}",
+        );
+    }
+
+    fn handle_position_snapshot(
+        &self,
+        reports: Vec<PositionStatusReport>,
+        skipped_market_ids: &[i64],
+    ) {
+        // Replace even when empty, but keep rows the handler could not parse or map.
+        for report in &reports {
+            if let Some(idx) = self.registry.market_index(&report.instrument_id) {
+                self.dispatch.note_active_market(idx);
+            }
+        }
+
+        let position_count = reports.len();
+        let retained_positions: Vec<InstrumentId> = skipped_market_ids
+            .iter()
+            .filter_map(|market_id| self.registry.instrument_id(*market_id))
+            .collect();
+        let removed = self.dispatch.replace_position_snapshot(
+            &reports,
+            &retained_positions,
+            skipped_market_ids,
+        );
+        log::debug!(
+            target: LOG_TARGET, "Lighter position snapshot: positions={position_count}, skipped_markets={}, removed={}",
+            skipped_market_ids.len(),
+            removed.len(),
+        );
+        emit_lighter_position_reports(
+            reports,
+            removed,
+            &self.emitter,
+            self.account_id,
+            self.clock.get_time_ns(),
+        );
+    }
+
+    fn handle_position_update(
+        &self,
+        reports: Vec<PositionStatusReport>,
+        closed_market_ids: &[i64],
+        skipped_market_ids: &[i64],
+    ) {
+        let mut covered_market_ids = closed_market_ids.to_vec();
+
+        for report in &reports {
+            if let Some(market_id) = self.registry.market_index(&report.instrument_id) {
+                self.dispatch.note_active_market(market_id);
+                covered_market_ids.push(market_id);
+            }
+        }
+
+        let position_count = reports.len();
+        let closed_positions: Vec<InstrumentId> = closed_market_ids
+            .iter()
+            .filter_map(|market_id| self.registry.instrument_id(*market_id))
+            .collect();
+        let removed = self.dispatch.apply_position_update(
+            &reports,
+            &closed_positions,
+            &covered_market_ids,
+            skipped_market_ids,
+        );
+        log::debug!(
+            target: LOG_TARGET, "Lighter position update: positions={position_count}, closed_markets={}, skipped_markets={}, removed={}",
+            closed_market_ids.len(),
+            skipped_market_ids.len(),
+            removed.len(),
+        );
+        emit_lighter_position_reports(
+            reports,
+            removed,
+            &self.emitter,
+            self.account_id,
+            self.clock.get_time_ns(),
+        );
+    }
+
+    async fn handle_reconnected(&self, connection_epoch: u64) {
+        if let Some(barrier) = &self.close_barrier {
+            barrier.lock().invalidate_authorizations();
+        }
+
+        self.dispatch.terminals_recover.notify_one();
+        self.dispatch.invalidate_position_snapshot();
+        self.dispatch.bo_collateral.reset_for_reconnect();
+        self.dispatch.stop_cancel_probes_before(connection_epoch);
+        self.nonce_ready_connection_epoch
+            .store(NONCE_CONNECTION_EPOCH_UNAVAILABLE, Ordering::Release);
+        // Subscriptions are restored by `LighterWebSocketClient`'s reconnect logic;
+        // the execution context is preserved by the handler across reconnects.
+        // Refresh the nonce baseline since the venue's expected next nonce may
+        // have advanced while we were disconnected.
+        log::debug!(target: LOG_TARGET, "Lighter WebSocket reconnected (execution stream)");
+        self.auth_refresh_notify.notify_one();
+
+        // No cache touch here: the next venue `account_all_positions` snapshot is
+        // authoritative and drives the diff. A synthetic flat from the lifecycle
+        // would produce a false close+reopen on a healthy flap. Until that snapshot
+        // restores coverage, position reports fail and mass status omits the
+        // retained perpetual rows.
+        let refresh_guard = self.nonce_submission_gate.write().await;
+        let disconnected_epoch = connection_epoch.saturating_sub(1);
+        let stale: Vec<_> = self
+            .dispatch
+            .pending_sendtx
+            .lock()
+            .iter()
+            .filter(|pending| pending.connection_epoch == disconnected_epoch)
+            .cloned()
+            .collect();
+        warn_pending_sendtx_unknown(&stale, "reconnect");
+
+        if let Some(context) = &self.child_context {
+            for pending in &stale {
+                if matches!(pending.kind, PendingSendTxKind::Create { .. }) {
+                    spawn_order_probe(pending, context.clone(), true);
+                }
+            }
+
+            self.dispatch.retain_unanswered_creates(stale);
+            spawn_reconnected_delayed_probes(
+                &self.dispatch,
+                disconnected_epoch,
+                self.clock.get_time_ns(),
+                context,
+            );
+        }
+
+        spawn_binary_option_reconnect_refresh(
+            self.bo_config.as_ref(),
+            &self.http_client,
+            &self.registry,
+            &self.ws_client,
+            &self.binary_option_state,
+            self.clock,
+            &self.pending_tasks,
+        );
+
+        if let Some(credential) = &self.credential {
+            self.refresh_nonce_or_retry(
+                credential,
+                connection_epoch,
+                refresh_guard,
+                true,
+                "Refreshed Lighter nonce after reconnect",
+                "Failed to refresh Lighter nonce after reconnect",
+            )
+            .await;
+        }
+    }
+
+    fn handle_send_tx_response(&self, message: NautilusWsMessage) {
+        let account_index = self.credential.as_ref().map(Credential::account_index);
+        let now = self.clock.get_time_ns();
+
+        let acked = match message {
+            NautilusWsMessage::SendTxAck {
+                connection_epoch,
+                tx_hash,
+                code,
+                metadata,
+            } => handle_send_tx_ack_with_delay(
+                &self.dispatch,
+                account_index,
+                connection_epoch,
+                code,
+                tx_hash.as_deref(),
+                metadata.predicted_execution_time_ms,
+                now,
+            )
+            .into_iter()
+            .collect::<Vec<_>>(),
+            NautilusWsMessage::SendTxBatchResult {
+                connection_epoch,
+                id,
+                code,
+                message,
+                tx_hashes,
+                metadata,
+            } => {
+                let (acked, resync) = handle_send_tx_batch_result(
+                    &self.dispatch,
+                    &self.emitter,
+                    account_index,
+                    connection_epoch,
+                    now,
+                    &id,
+                    code,
+                    &message,
+                    &tx_hashes,
+                    metadata.predicted_execution_time_ms,
+                );
+
+                if resync
+                    && self.ws_client.connection_epoch() == connection_epoch
+                    && self
+                        .nonce_ready_connection_epoch
+                        .swap(NONCE_CONNECTION_EPOCH_UNAVAILABLE, Ordering::AcqRel)
+                        == connection_epoch
+                {
+                    self.nonce_refresh_retry.clone().spawn(connection_epoch);
+                }
+
+                acked
+            }
+            _ => unreachable!("matched transaction response"),
+        };
+
+        let Some(context) = &self.child_context else {
+            return;
+        };
+
+        for pending in acked {
+            if matches!(pending.kind, PendingSendTxKind::Modify { .. }) {
+                continue;
+            }
+
+            spawn_order_probe(
+                &pending,
+                context.clone(),
+                pending.nonce_hold_until.is_none()
+                    && matches!(pending.kind, PendingSendTxKind::Create { .. }),
+            );
+        }
+    }
+
+    async fn handle_send_tx_rejected(
+        &self,
+        connection_epoch: u64,
+        source: SendTxRejectionSource,
+        code: Option<i64>,
+        message: &str,
+        tx_hash: Option<&str>,
+    ) {
+        let account_index = self.credential.as_ref().map(Credential::account_index);
+        let needs_nonce_resync = handle_send_tx_rejection_for_connection(
+            &self.dispatch,
+            &self.emitter,
+            account_index,
+            connection_epoch,
+            self.clock.get_time_ns(),
+            source,
+            code,
+            message,
+            tx_hash,
+        );
+
+        // Invalid nonce means the sequential stream is wedged on a burned nonce;
+        // only a hard refresh moves allocation back down.
+        let Some(credential) = self.credential.as_ref().filter(|_| needs_nonce_resync) else {
+            return;
+        };
+
+        if self.ws_client.connection_epoch() != connection_epoch {
+            log::warn!(
+                target: LOG_TARGET, "Skipping stale Lighter nonce rejection from connection epoch {connection_epoch}",
+            );
+            return;
+        }
+
+        if self
+            .nonce_ready_connection_epoch
+            .swap(NONCE_CONNECTION_EPOCH_UNAVAILABLE, Ordering::AcqRel)
+            != connection_epoch
+        {
+            return;
+        }
+
+        let refresh_guard = self.nonce_submission_gate.write().await;
+        self.refresh_nonce_or_retry(
+            credential,
+            connection_epoch,
+            refresh_guard,
+            false,
+            "Hard-refreshed Lighter nonce after invalid-nonce rejection",
+            "Failed to refresh Lighter nonce after invalid-nonce rejection",
+        )
+        .await;
+    }
+
+    async fn refresh_nonce_or_retry(
+        &self,
+        credential: &Credential,
+        connection_epoch: u64,
+        refresh_guard: tokio::sync::RwLockWriteGuard<'_, ()>,
+        notify_scheduled_cancel: bool,
+        success_label: &str,
+        failure_label: &str,
+    ) {
+        match refresh_nonce_baseline(
+            &self.dispatch,
+            &self.http_client,
+            credential,
+            connection_epoch,
+            self.clock.get_time_ns(),
+        )
+        .await
+        {
+            Ok(next_nonce) => {
+                self.nonce_ready_connection_epoch
+                    .store(connection_epoch, Ordering::Release);
+                drop(refresh_guard);
+
+                if notify_scheduled_cancel {
+                    self.scheduled_cancel_notify.notify_one();
+                }
+
+                log::debug!(
+                    target: LOG_TARGET, "{success_label}: account_index={}, next_nonce={next_nonce}",
+                    credential.account_index(),
+                );
+            }
+            Err(e) => {
+                log::warn!(target: LOG_TARGET, "{failure_label}: {e}");
+
+                self.nonce_refresh_retry.clone().spawn(connection_epoch);
+            }
+        }
     }
 }
 
@@ -928,7 +1022,7 @@ fn dispatch_ws_order_with_recovery(
 /// when the cloid is known, otherwise fall back to the existing
 /// [`OrderStatusReport`] flow used for externally-managed orders.
 pub(super) fn dispatch_lighter_order(
-    order: &crate::http::models::LighterOrder,
+    order: &LighterOrder,
     dispatch: &WsDispatchState,
     emitter: &ExecutionEventEmitter,
     registry: &Arc<MarketRegistry>,
@@ -947,33 +1041,9 @@ pub(super) fn dispatch_lighter_order(
 
     let mut events = dispatch.order_events.lock();
 
-    let instrument_id = match registry.instrument_id(order.market_index) {
-        Some(id) => id,
-        None => {
-            if is_binary_option_order(order) {
-                sync_binary_option_order_collateral(order, None, None, dispatch, registry);
-            }
-
-            log::debug!(
-                target: LOG_TARGET, "Lighter order frame dropped: no instrument for market_index={}",
-                order.market_index,
-            );
-            return;
-        }
-    };
-
-    dispatch.note_active_market(order.market_index);
-
-    let instrument = match LIGHTER_INSTRUMENT_CACHE.get(&instrument_id) {
-        Some(inst) => inst.value().clone(),
-        None => {
-            if is_binary_option_order(order) {
-                sync_binary_option_order_collateral(order, None, None, dispatch, registry);
-            }
-
-            log::debug!(target: LOG_TARGET, "Lighter order frame dropped: instrument {instrument_id} not in cache",);
-            return;
-        }
+    let Some((instrument_id, instrument)) = resolve_order_instrument(order, dispatch, registry)
+    else {
+        return;
     };
 
     let venue_order_id = VenueOrderId::new(order.order_id.as_str());
@@ -1009,18 +1079,10 @@ pub(super) fn dispatch_lighter_order(
         return;
     }
 
-    let stale = order.order_version.is_some_and(|version| {
-        Some(order.owner_account_index) == account_index
-            && (identity.client_order_index == order.client_order_index
-                || identity.child_fill_baseline().is_some())
-            && identity
-                .record_order_version(venue_order_id, Some(version))
-                .is_some_and(|previous| version < previous)
-    });
+    let stale_working = is_stale_order_version(order, &identity, venue_order_id, account_index)
+        && order.status.is_working();
 
-    if !(stale && order.status.is_working())
-        && !(order.status.is_terminal() && dispatch.has_pending_modify(&cloid))
-    {
+    if !stale_working && !(order.status.is_terminal() && dispatch.has_pending_modify(&cloid)) {
         sync_binary_option_order_collateral(
             order,
             Some(cloid),
@@ -1034,7 +1096,7 @@ pub(super) fn dispatch_lighter_order(
         return;
     }
 
-    if stale && order.status.is_working() {
+    if stale_working {
         if dispatch.pending_order_action(&cloid) != Some(PendingOrderAction::Cancel) {
             dispatch_deferred_order(cloid, order, dispatch, emitter);
         }
@@ -1054,6 +1116,56 @@ pub(super) fn dispatch_lighter_order(
         emitter.trader_id(),
         ts_init,
     );
+}
+
+fn resolve_order_instrument(
+    order: &LighterOrder,
+    dispatch: &WsDispatchState,
+    registry: &Arc<MarketRegistry>,
+) -> Option<(InstrumentId, InstrumentAny)> {
+    let Some(instrument_id) = registry.instrument_id(order.market_index) else {
+        if is_binary_option_order(order) {
+            sync_binary_option_order_collateral(order, None, None, dispatch, registry);
+        }
+
+        log::debug!(
+            target: LOG_TARGET, "Lighter order frame dropped: no instrument for market_index={}",
+            order.market_index,
+        );
+        return None;
+    };
+
+    dispatch.note_active_market(order.market_index);
+
+    let Some(instrument) = LIGHTER_INSTRUMENT_CACHE
+        .get(&instrument_id)
+        .map(|entry| entry.value().clone())
+    else {
+        if is_binary_option_order(order) {
+            sync_binary_option_order_collateral(order, None, None, dispatch, registry);
+        }
+
+        log::debug!(target: LOG_TARGET, "Lighter order frame dropped: instrument {instrument_id} not in cache",);
+        return None;
+    };
+
+    Some((instrument_id, instrument))
+}
+
+fn is_stale_order_version(
+    order: &LighterOrder,
+    identity: &OrderIdentity,
+    venue_order_id: VenueOrderId,
+    account_index: Option<i64>,
+) -> bool {
+    order.order_version.is_some_and(|version| {
+        Some(order.owner_account_index) == account_index
+            && (identity.client_order_index == order.client_order_index
+                || identity.child_fill_baseline().is_some())
+            && identity
+                .record_order_version(venue_order_id, Some(version))
+                .is_some_and(|previous| version < previous)
+    })
 }
 
 fn defer_owned_order(
@@ -1679,7 +1791,7 @@ pub(super) fn dispatch_lighter_trade(
         return;
     }
 
-    let resolved_cloid = dispatch.resolve_live_trade_cloid(raw_client_id.as_str(), venue_order_id);
+    let resolved_cloid = dispatch.resolve_live_trade_cloid(raw_client_id.as_ref(), venue_order_id);
 
     let identity = resolved_cloid.and_then(|cid| {
         dispatch
@@ -1736,24 +1848,15 @@ pub(super) fn dispatch_lighter_trade(
     );
 }
 
-fn trade_client_id(trade: &LighterTrade, user_is_bidder: bool) -> (String, i64) {
-    if user_is_bidder {
-        (
-            trade
-                .bid_client_id_str
-                .as_deref()
-                .map_or_else(|| trade.bid_client_id.to_string(), str::to_string),
-            trade.bid_client_id,
-        )
+fn trade_client_id(trade: &LighterTrade, user_is_bidder: bool) -> (Cow<'_, str>, i64) {
+    let (raw, numeric) = if user_is_bidder {
+        (trade.bid_client_id_str.as_deref(), trade.bid_client_id)
     } else {
-        (
-            trade
-                .ask_client_id_str
-                .as_deref()
-                .map_or_else(|| trade.ask_client_id.to_string(), str::to_string),
-            trade.ask_client_id,
-        )
-    }
+        (trade.ask_client_id_str.as_deref(), trade.ask_client_id)
+    };
+
+    let text = raw.map_or_else(|| Cow::Owned(numeric.to_string()), Cow::Borrowed);
+    (text, numeric)
 }
 
 #[expect(
@@ -1883,6 +1986,7 @@ pub(super) fn ensure_fill_triggered(
             false,
             Some(filled.venue_order_id),
             Some(filled.account_id),
+            None,
         );
 
         emitter.send_order_event(OrderEventAny::Triggered(triggered));
@@ -1895,10 +1999,6 @@ pub(super) fn ensure_fill_triggered(
 #[expect(
     clippy::too_many_arguments,
     reason = "shared cleanup point across the typed-event variants"
-)]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "event is destructured into typed OrderEventAny variants that consume the payload"
 )]
 pub(super) fn dispatch_tracked_order_event(
     event: ParsedOrderEvent,
@@ -1938,15 +2038,21 @@ pub(super) fn dispatch_tracked_order_event(
             );
             OrderEventAny::Triggered(e)
         }
-        ParsedOrderEvent::Updated(e) => {
+        ParsedOrderEvent::Updated(parsed) => {
             // Modify-as-restate: the venue echoes the post-modify order as
             // `Open`; `accepted_was_emitted` already gated parsing to
             // produce `Updated` instead of duplicate `Accepted`. No need
             // to re-synthesize the accept here.
-            dispatch.clear_pending_modify_if_update(&cloid, e.quantity, e.price, e.trigger_price);
+            let causation_id = dispatch.clear_pending_modify_if_update(
+                &cloid,
+                parsed.quantity,
+                parsed.price,
+                parsed.trigger_price,
+            );
+            let event = parsed.into_event(causation_id);
             dispatch.bo_collateral.clear_pending_modify(&cloid);
-            dispatch.publish_update(cloid, identity, e.event_id);
-            OrderEventAny::Updated(e)
+            dispatch.publish_update(cloid, identity, event.event_id);
+            OrderEventAny::Updated(event)
         }
         ParsedOrderEvent::UpdatedThenTriggered { updated, triggered } => {
             if !dispatch.mark_triggered_emitted(cloid) {
@@ -1964,17 +2070,18 @@ pub(super) fn dispatch_tracked_order_event(
                 dispatch,
                 ts_init,
             );
-            dispatch.clear_pending_modify_if_update(
+            let causation_id = dispatch.clear_pending_modify_if_update(
                 &cloid,
                 updated.quantity,
                 updated.price,
                 updated.trigger_price,
             );
+            let updated = updated.into_event(causation_id);
             dispatch.publish_update(cloid, identity, updated.event_id);
             emitter.send_order_event(OrderEventAny::Updated(updated));
             OrderEventAny::Triggered(triggered)
         }
-        ParsedOrderEvent::Canceled(e) => {
+        ParsedOrderEvent::Canceled(parsed) => {
             ensure_accepted_emitted(
                 cloid,
                 venue_order_id,
@@ -1985,7 +2092,9 @@ pub(super) fn dispatch_tracked_order_event(
                 dispatch,
                 ts_init,
             );
-            OrderEventAny::Canceled(e)
+            let pending_cause = dispatch.take_unambiguous_cancel_command(&cloid);
+            let causation_id = parsed.reason.is_none().then_some(pending_cause).flatten();
+            OrderEventAny::Canceled(parsed.into_event(causation_id))
         }
         ParsedOrderEvent::Expired(e) => {
             ensure_accepted_emitted(
@@ -2045,6 +2154,7 @@ pub(super) fn ensure_accepted_emitted(
         ts_init,
         ts_init,
         false,
+        None,
     );
 
     emitter.send_order_event(OrderEventAny::Accepted(accepted));
@@ -2067,7 +2177,7 @@ mod tests {
     use nautilus_model::{
         enums::{LiquiditySide, OrderSide, OrderStatus, OrderType, TimeInForce},
         events::{OrderAccepted, OrderEventAny, OrderFilled, OrderPendingCancel},
-        identifiers::{ClientOrderId, InstrumentId, PositionId, TradeId, VenueOrderId},
+        identifiers::{ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, VenueOrderId},
         orders::{
             LIMIT_ORDER_TYPES, Order, OrderTestBuilder, STOP_ORDER_TYPES, TRIGGERABLE_ORDER_TYPES,
             stubs::TestOrderEventStubs,
@@ -2161,6 +2271,7 @@ mod tests {
             Some(cancel_venue),
             UUID4::new(),
             UnixNanos::from(2),
+            None,
             None,
             None,
         );
@@ -2565,6 +2676,7 @@ mod tests {
                 UnixNanos::default(),
                 false,
                 None,
+                None,
             )))
             .unwrap();
 
@@ -2713,6 +2825,7 @@ mod tests {
             Some(Price::from("2390.00")),
             UUID4::new(),
             UnixNanos::from(2),
+            None,
             None,
             None,
         );
@@ -2995,6 +3108,7 @@ mod tests {
                 UnixNanos::from(1),
                 None,
                 None,
+                None,
             );
 
             assert!(rig.dispatch.set_pending_modify_action(&command));
@@ -3167,6 +3281,7 @@ mod tests {
             None,
             Some(Money::from("0 USDC")),
             None,
+            None,
         );
 
         cache
@@ -3252,6 +3367,7 @@ mod tests {
             (!distinct_cloid).then_some(venue_id),
             command_id,
             UnixNanos::from(1),
+            None,
             None,
             None,
         );
@@ -3353,6 +3469,7 @@ mod tests {
             None,
             UUID4::new(),
             UnixNanos::from(1),
+            None,
             None,
             None,
         );
@@ -3626,6 +3743,7 @@ mod tests {
                 UnixNanos::from(1),
                 UnixNanos::from(1),
                 false,
+                None,
             )))
             .unwrap();
         rig.dispatch.seed_order_restorations(vec![order.clone()]);
@@ -4825,6 +4943,7 @@ mod tests {
                             None,
                             Some(report.commission),
                             None,
+                            None,
                         ));
                     }
                 }
@@ -5131,5 +5250,418 @@ mod tests {
         let events = client.dispatch.order_events.lock();
         assert_eq!(events[&rig.cloid].fills.len(), 1);
         assert_eq!(events[&rig.cloid].fills[0].trade_id, trade_id);
+    }
+
+    #[tokio::test]
+    async fn ws_stream_consumer_handle_send_tx_rejected_ignores_stale_epoch_and_retries_failed_refresh()
+     {
+        use std::{
+            sync::atomic::{AtomicUsize, Ordering},
+            time::Duration,
+        };
+
+        use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
+        use tokio::net::TcpListener;
+
+        use super::{NONCE_CONNECTION_EPOCH_UNAVAILABLE, WsStreamConsumer};
+        use crate::{
+            execution::{
+                fixtures::{create_execution_client_with_config, test_config},
+                transactions::NonceRefreshRetry,
+            },
+            websocket::SendTxRejectionSource,
+        };
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let release_retry = Arc::new(tokio::sync::Notify::new());
+
+        let app = Router::new()
+            .route(
+                "/api/v1/nextNonce",
+                get(
+                    |State((attempts, release_retry)): State<(
+                        Arc<AtomicUsize>,
+                        Arc<tokio::sync::Notify>,
+                    )>| async move {
+                        let call = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                        if call == 1 {
+                            // Non-retryable venue error bypasses HTTP RetryManager so
+                            // `refresh_nonce_or_retry` hits its `Err` arm and spawns `NonceRefreshRetry`.
+                            (
+                                StatusCode::BAD_REQUEST,
+                                Json(serde_json::json!({"code": 400, "message": "temporary failure"})),
+                            )
+                        } else {
+                            release_retry.notified().await;
+
+                            (
+                                StatusCode::OK,
+                                Json(serde_json::json!({"code": 200, "nonce": 77})),
+                            )
+                        }
+                    },
+                ),
+            )
+            .with_state((attempts.clone(), release_retry.clone()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut config = test_config();
+        config.base_url_http = Some(format!("http://{addr}"));
+        config.http_timeout_secs = 10;
+        let (client, _cache, _rx) = create_execution_client_with_config(config);
+        let live_epoch = client.ws_client.connection_epoch();
+        client
+            .nonce_ready_connection_epoch
+            .store(live_epoch, Ordering::Release);
+
+        let pending_tasks = client.pending_tasks.spawner().unwrap();
+
+        let nonce_refresh_retry = NonceRefreshRetry {
+            http_client: client.http_client.clone(),
+            dispatch: client.dispatch.clone(),
+            credential: client.credential.clone(),
+            submission_gate: Arc::clone(&client.nonce_submission_gate),
+            ready_connection_epoch: Arc::clone(&client.nonce_ready_connection_epoch),
+            scheduled_cancel_notify: Arc::clone(&client.scheduled_cancel_notify),
+            ws_client: client.ws_client.clone(),
+            cancellation_token: client.cancellation_token.clone(),
+            pending_tasks: pending_tasks.clone(),
+        };
+
+        let consumer = WsStreamConsumer {
+            ws_client: client.ws_client.clone(),
+            cancellation_token: client.cancellation_token.clone(),
+            emitter: client.emitter.clone(),
+            dispatch: client.dispatch.clone(),
+            credential: client.credential.clone(),
+            http_client: client.http_client.clone(),
+            registry: Arc::clone(&client.registry),
+            binary_option_state: client.binary_option_state.clone(),
+            bo_config: None,
+            close_barrier: None,
+            auth_refresh_notify: Arc::clone(&client.auth_refresh_notify),
+            nonce_submission_gate: Arc::clone(&client.nonce_submission_gate),
+            nonce_ready_connection_epoch: Arc::clone(&client.nonce_ready_connection_epoch),
+            scheduled_cancel_notify: Arc::clone(&client.scheduled_cancel_notify),
+            pending_tasks,
+            account_id: client.core.account_id,
+            clock: client.clock,
+            nonce_refresh_retry,
+            child_context: None,
+        };
+
+        // Stale epoch rejection must leave live epoch ready and make zero HTTP requests.
+        consumer
+            .handle_send_tx_rejected(
+                live_epoch.wrapping_add(1),
+                SendTxRejectionSource::Ack,
+                Some(21_104),
+                "invalid nonce",
+                None,
+            )
+            .await;
+        assert_eq!(
+            client.nonce_ready_connection_epoch.load(Ordering::Acquire),
+            live_epoch,
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 0);
+
+        // Live epoch rejection where initial HTTP refresh fails must leave epoch unavailable,
+        // spawn NonceRefreshRetry, and recover on retry.
+        consumer
+            .handle_send_tx_rejected(
+                live_epoch,
+                SendTxRejectionSource::Ack,
+                Some(21_104),
+                "invalid nonce",
+                None,
+            )
+            .await;
+
+        assert_eq!(
+            client.nonce_ready_connection_epoch.load(Ordering::Acquire),
+            NONCE_CONNECTION_EPOCH_UNAVAILABLE,
+        );
+        release_retry.notify_one();
+
+        nautilus_common::testing::wait_until_async(
+            || async {
+                client.nonce_ready_connection_epoch.load(Ordering::Acquire) == live_epoch
+                    && client
+                        .dispatch
+                        .nonce_manager
+                        .baseline(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+                        == Some(76)
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+
+        server.abort();
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            client
+                .dispatch
+                .nonce_manager
+                .baseline(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX),
+            Some(76),
+        );
+    }
+
+    #[rstest]
+    fn test_liquidation_cancel_stays_uncorrelated_with_pending_cancel() {
+        let (mut rig, _, _, mut frame) = reduce_order_replay();
+        let cancel_cmd = UUID4::new();
+        rig.dispatch
+            .register_cancel_command(rig.cloid, cancel_cmd, true);
+
+        frame.status = LighterOrderStatus::CanceledLiquidation;
+        frame.remaining_base_amount = Decimal::ZERO;
+        frame.updated_at += 1_000;
+
+        dispatch_reduce_frame(&rig, &frame, false);
+
+        let events = drain_events(&mut rig.rx);
+
+        let canceled = events
+            .iter()
+            .find_map(|event| match event {
+                ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) => Some(canceled),
+                _ => None,
+            })
+            .expect("expected OrderCanceled for liquidation");
+
+        assert!(canceled.reason.is_some());
+        assert_eq!(canceled.causation_id, None);
+        assert_eq!(
+            rig.dispatch.take_unambiguous_cancel_command(&rig.cloid),
+            None,
+        );
+    }
+
+    #[rstest]
+    fn test_unsent_queued_cancel_stays_uncorrelated_on_plain_venue_cancel() {
+        let (mut rig, _, _, mut frame) = reduce_order_replay();
+        let queued_cmd = UUID4::new();
+        rig.dispatch
+            .register_cancel_command(rig.cloid, queued_cmd, true);
+
+        frame.status = LighterOrderStatus::Canceled;
+        frame.remaining_base_amount = Decimal::ZERO;
+        frame.updated_at += 1_000;
+
+        dispatch_reduce_frame(&rig, &frame, false);
+
+        let events = drain_events(&mut rig.rx);
+
+        let canceled = events
+            .iter()
+            .find_map(|event| match event {
+                ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) => Some(canceled),
+                _ => None,
+            })
+            .expect("expected OrderCanceled");
+
+        assert_eq!(canceled.reason, None);
+        assert_eq!(canceled.causation_id, None);
+    }
+
+    #[rstest]
+    fn test_promoted_cancel_correlates_plain_venue_cancel() {
+        let (mut rig, _, _, mut frame) = reduce_order_replay();
+        let cancel_cmd = UUID4::new();
+        rig.dispatch
+            .register_cancel_command(rig.cloid, cancel_cmd, true);
+        assert!(
+            rig.dispatch
+                .promote_pending_cancel(&rig.cloid, cancel_cmd, 1, 7, true)
+        );
+
+        frame.status = LighterOrderStatus::Canceled;
+        frame.remaining_base_amount = Decimal::ZERO;
+        frame.updated_at += 1_000;
+
+        dispatch_reduce_frame(&rig, &frame, false);
+
+        let events = drain_events(&mut rig.rx);
+
+        let canceled = events
+            .iter()
+            .find_map(|event| match event {
+                ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) => Some(canceled),
+                _ => None,
+            })
+            .expect("expected OrderCanceled");
+
+        assert_eq!(canceled.reason, None);
+        assert_eq!(canceled.causation_id, Some(cancel_cmd));
+    }
+
+    #[rstest]
+    fn test_overlapping_promoted_cancels_leave_venue_cancel_uncorrelated() {
+        let (mut rig, _, _, mut frame) = reduce_order_replay();
+        let cancel_a = UUID4::new();
+        let cancel_b = UUID4::new();
+        rig.dispatch
+            .register_cancel_command(rig.cloid, cancel_a, true);
+        assert!(
+            rig.dispatch
+                .promote_pending_cancel(&rig.cloid, cancel_a, 1, 7, true)
+        );
+        rig.dispatch
+            .register_cancel_command(rig.cloid, cancel_b, true);
+        assert!(
+            rig.dispatch
+                .promote_pending_cancel(&rig.cloid, cancel_b, 1, 8, true)
+        );
+
+        frame.status = LighterOrderStatus::Canceled;
+        frame.remaining_base_amount = Decimal::ZERO;
+        frame.updated_at += 1_000;
+
+        dispatch_reduce_frame(&rig, &frame, false);
+
+        let events = drain_events(&mut rig.rx);
+
+        let canceled = events
+            .iter()
+            .find_map(|event| match event {
+                ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) => Some(canceled),
+                _ => None,
+            })
+            .expect("expected OrderCanceled");
+
+        assert_eq!(canceled.reason, None);
+        assert_eq!(canceled.causation_id, None);
+    }
+
+    #[rstest]
+    fn test_enqueued_unpromoted_cancel_stays_uncorrelated_on_plain_venue_cancel() {
+        let (mut rig, _, _, mut frame) = reduce_order_replay();
+        let enqueued_cmd = UUID4::new();
+        rig.dispatch
+            .register_cancel_command(rig.cloid, enqueued_cmd, true);
+        rig.dispatch.enqueue_pending_sendtx(PendingSendTx {
+            batch_id: None,
+            connection_epoch: 1,
+            kind: PendingSendTxKind::Cancel {
+                command_id: Some(enqueued_cmd),
+                emit_cancel_rejected: true,
+                strategy_id: StrategyId::from("S-001"),
+                instrument_id: rig.instrument_id,
+                client_order_id: rig.cloid,
+                venue_order_id: None,
+            },
+            submitted_at: UnixNanos::from(1_000),
+            expected_delay_ms: 0,
+            nonce: 9,
+            nonce_hold_until: None,
+            nonce_allocation_id: 1,
+            api_key_index: 0,
+            tx_hash: "enqueued-not-promoted-hash".to_string(),
+        });
+
+        frame.status = LighterOrderStatus::Canceled;
+        frame.remaining_base_amount = Decimal::ZERO;
+        frame.updated_at += 1_000;
+
+        dispatch_reduce_frame(&rig, &frame, false);
+
+        let events = drain_events(&mut rig.rx);
+
+        let canceled = events
+            .iter()
+            .find_map(|event| match event {
+                ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) => Some(canceled),
+                _ => None,
+            })
+            .expect("expected OrderCanceled");
+
+        assert_eq!(canceled.reason, None);
+        assert_eq!(canceled.causation_id, None);
+    }
+
+    #[rstest]
+    fn test_promoted_cancel_with_distinct_queued_cancel_stays_uncorrelated() {
+        let (mut rig, _, _, mut frame) = reduce_order_replay();
+        let promoted_cmd = UUID4::new();
+        let queued_cmd = UUID4::new();
+        rig.dispatch
+            .register_cancel_command(rig.cloid, promoted_cmd, true);
+        assert!(
+            rig.dispatch
+                .promote_pending_cancel(&rig.cloid, promoted_cmd, 1, 7, true)
+        );
+        rig.dispatch
+            .register_cancel_command(rig.cloid, queued_cmd, true);
+
+        frame.status = LighterOrderStatus::Canceled;
+        frame.remaining_base_amount = Decimal::ZERO;
+        frame.updated_at += 1_000;
+
+        dispatch_reduce_frame(&rig, &frame, false);
+
+        let events = drain_events(&mut rig.rx);
+
+        let canceled = events
+            .iter()
+            .find_map(|event| match event {
+                ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) => Some(canceled),
+                _ => None,
+            })
+            .expect("expected OrderCanceled");
+
+        assert_eq!(canceled.reason, None);
+        assert_eq!(canceled.causation_id, None);
+    }
+
+    #[rstest]
+    #[case::after_promotion(false)]
+    #[case::before_registration(true)]
+    fn test_promoted_cancel_with_unattributed_oco_peer_cancel_stays_uncorrelated(
+        #[case] mark_before_registration: bool,
+    ) {
+        let (mut rig, _, _, mut frame) = reduce_order_replay();
+        let promoted_cmd = UUID4::new();
+
+        if mark_before_registration {
+            rig.dispatch.mark_cancel_ambiguous(&rig.cloid);
+        }
+
+        rig.dispatch
+            .register_cancel_command(rig.cloid, promoted_cmd, true);
+        assert!(
+            rig.dispatch
+                .promote_pending_cancel(&rig.cloid, promoted_cmd, 1, 7, true)
+        );
+
+        if !mark_before_registration {
+            rig.dispatch.mark_cancel_ambiguous(&rig.cloid);
+        }
+
+        frame.status = LighterOrderStatus::Canceled;
+        frame.remaining_base_amount = Decimal::ZERO;
+        frame.updated_at += 1_000;
+
+        dispatch_reduce_frame(&rig, &frame, false);
+
+        let events = drain_events(&mut rig.rx);
+
+        let canceled = events
+            .iter()
+            .find_map(|event| match event {
+                ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) => Some(canceled),
+                _ => None,
+            })
+            .expect("expected OrderCanceled");
+
+        assert_eq!(canceled.reason, None);
+        assert_eq!(canceled.causation_id, None);
     }
 }

@@ -221,23 +221,20 @@ impl Quantity {
     /// - A non-sentinel `raw` contains fractional digits beyond `precision`.
     #[inline]
     pub fn from_raw_checked(raw: QuantityRaw, precision: u8) -> CorrectnessResult<Self> {
-        if raw == QUANTITY_UNDEF && precision != 0 {
-            return Err(CorrectnessError::PredicateViolation {
-                message: "`precision` must be 0 when `raw` is QUANTITY_UNDEF".to_string(),
-            });
-        }
-
-        if raw != QUANTITY_UNDEF && raw > QUANTITY_RAW_MAX {
-            return Err(CorrectnessError::PredicateViolation {
-                message: format!("raw value {raw} exceeds QUANTITY_RAW_MAX={QUANTITY_RAW_MAX}"),
-            });
-        }
-
-        check_fixed_precision(precision)?;
-        if raw != QUANTITY_UNDEF {
+        // QUANTITY_UNDEF exceeds the maximum, so regular quantities need only one range check
+        if raw <= QUANTITY_RAW_MAX {
+            check_fixed_precision(precision)?;
             check_fixed_raw(raw, precision).map_err(|e| CorrectnessError::PredicateViolation {
                 message: e.to_string(),
             })?;
+        } else if raw != QUANTITY_UNDEF {
+            return Err(CorrectnessError::PredicateViolation {
+                message: format!("raw value {raw} exceeds QUANTITY_RAW_MAX={QUANTITY_RAW_MAX}"),
+            });
+        } else if precision != 0 {
+            return Err(CorrectnessError::PredicateViolation {
+                message: "`precision` must be 0 when `raw` is QUANTITY_UNDEF".to_string(),
+            });
         }
 
         Ok(Self { raw, precision })
@@ -1364,6 +1361,24 @@ mod tests {
             error.to_string(),
             "`precision` must be 0 when `raw` is QUANTITY_UNDEF"
         );
+    }
+
+    #[rstest]
+    #[case(QUANTITY_UNDEF, "`precision` must be 0 when `raw` is QUANTITY_UNDEF".to_string())]
+    #[case(
+        QUANTITY_RAW_MAX + 1,
+        format!(
+            "raw value {} exceeds QUANTITY_RAW_MAX={QUANTITY_RAW_MAX}",
+            QUANTITY_RAW_MAX + 1
+        )
+    )]
+    fn test_from_raw_checked_rejects_invalid_raw_before_precision(
+        #[case] raw: QuantityRaw,
+        #[case] message: String,
+    ) {
+        let error = Quantity::from_raw_checked(raw, MAX_PRECISION + 1).unwrap_err();
+
+        assert_eq!(error, CorrectnessError::PredicateViolation { message });
     }
 
     #[rstest]

@@ -492,7 +492,7 @@ fn bench_dispatch_status_modified(c: &mut Criterion) {
                 state.register_context(order_context(cid));
                 state.record_venue_order_id(cid, old_voi);
                 state.insert_accepted(cid);
-                state.mark_pending_modify(cid, old_voi, Quantity::from("0.001"));
+                state.mark_pending_modify(cid, old_voi, Quantity::from("0.001"), None);
                 state
             },
             |state| {

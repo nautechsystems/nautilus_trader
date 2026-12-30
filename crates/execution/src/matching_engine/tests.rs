@@ -1581,6 +1581,7 @@ fn test_reduce_only_linked_order_matches_position_by_amended_quantity() {
             UnixNanos::default(),
             None,
             None,
+            None,
         ),
         account_id,
     );
@@ -1660,6 +1661,7 @@ fn test_pending_modify_updates_acknowledge_individually_and_reset() {
                 UnixNanos::from(1),
                 None,
                 None,
+                None,
             ),
             AccountId::from("ACCOUNT-001"),
         );
@@ -1693,6 +1695,7 @@ fn test_pending_modify_updates_acknowledge_individually_and_reset() {
             None,
             UUID4::new(),
             UnixNanos::from(3),
+            None,
             None,
             None,
         ),
@@ -2617,6 +2620,7 @@ fn test_l2_custom_book_empty_market_before_acceptance(
                 UUID4::new(),
                 UnixNanos::default(),
                 UnixNanos::default(),
+                None,
             )))
             .unwrap();
     }
@@ -3302,6 +3306,7 @@ fn test_modify_rejects_trigger_at_market(
         2.into(),
         None,
         None,
+        None,
     );
 
     engine.process_modify(&command, account_id);
@@ -3371,6 +3376,7 @@ fn test_modify_reindexes_queue_position(
         None,
         UUID4::new(),
         UnixNanos::from(3),
+        None,
         None,
         None,
     );
@@ -3535,6 +3541,7 @@ fn test_modify_order_priority_reset(
             None,
             UUID4::new(),
             4.into(),
+            None,
             None,
             None,
         ),
@@ -3884,6 +3891,7 @@ fn run_queue_amend_case(
             2.into(),
             None,
             None,
+            None,
         ),
         account_id,
     );
@@ -4080,6 +4088,7 @@ fn test_modify_order_priority_without_queue_tracking(
                 2.into(),
                 None,
                 None,
+                None,
             ),
             AccountId::from("SIM-001"),
         );
@@ -4164,6 +4173,7 @@ fn test_modify_order_priority_preserves_rejected_and_internal_queue(
                 None,
                 UUID4::new(),
                 3.into(),
+                None,
                 None,
                 None,
             ),
@@ -4267,6 +4277,7 @@ fn test_modify_order_priority_with_deferred_acceptance(
             3.into(),
             None,
             None,
+            None,
         ),
         AccountId::from("SIM-001"),
     );
@@ -4341,6 +4352,7 @@ fn test_modify_order_priority_resets_partially_filled_remainder(
             None,
             UUID4::new(),
             3.into(),
+            None,
             None,
             None,
         ),
@@ -4435,6 +4447,7 @@ fn test_modify_order_priority_triggered_limit_trigger_change(
             Some(Price::from("1503.00")),
             UUID4::new(),
             3.into(),
+            None,
             None,
             None,
         ),
@@ -4551,6 +4564,7 @@ fn test_modify_order_priority_uses_effective_qty(
             None,
             UUID4::new(),
             3.into(),
+            None,
             None,
             None,
         ),
@@ -7035,6 +7049,7 @@ fn test_parent_modify_does_not_resize_canceled_oto_child() {
             2.into(),
             None,
             None,
+            None,
         ),
         account_id,
     );
@@ -7118,6 +7133,7 @@ fn test_triggered_sell_maker_modified_below_trigger_keeps_trigger_fill_price() {
             None,
             UUID4::new(),
             4.into(),
+            None,
             None,
             None,
         ),

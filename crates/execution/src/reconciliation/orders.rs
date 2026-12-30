@@ -18,18 +18,17 @@
 //! Event construction, order state reconciliation, and fill reconciliation. Venue-sourced
 //! reports become zero or more `OrderEventAny`s that are safe to apply to the local order model.
 
-use std::{borrow::Cow, collections::HashSet};
+use std::{borrow::Cow, cmp::Ordering, collections::HashSet};
 
-use ahash::AHashMap;
 use nautilus_common::enums::LogColor;
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
-    enums::{LiquiditySide, OrderStatus, OrderType},
+    enums::{LiquiditySide, OrderSide, OrderStatus, OrderType},
     events::{
         OrderAccepted, OrderCanceled, OrderEventAny, OrderExpired, OrderFillVoided, OrderFilled,
         OrderInitialized, OrderRejected, OrderTriggered, OrderUpdated,
     },
-    identifiers::{AccountId, ClientOrderId, PositionId, TradeId, VenueOrderId},
+    identifiers::{AccountId, PositionId, TradeId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     orders::{
         LIMIT_ORDER_TYPES, Order, OrderAny, RECONCILIATION_PRICE_UNKNOWN_TAG,
@@ -42,7 +41,7 @@ use rust_decimal::Decimal;
 use ustr::Ustr;
 
 use super::{
-    ids::create_inferred_reconciliation_trade_id,
+    ids::{create_inferred_reconciliation_trade_id, external_position_id},
     positions::{cap_price_at_instrument_max, is_within_single_unit_tolerance},
     reconciliation_price,
 };
@@ -126,13 +125,11 @@ fn generate_reconciliation_order_events_inner(
     commission: Option<Money>,
 ) -> Vec<OrderEventAny> {
     if is_superseded_terminal_report(order, report) {
-        let _ = reconcile_order_report(order, report, instrument, ts_now);
+        log_superseded_terminal_report(order, report);
         return Vec::new();
     }
 
-    if report.filled_qty < order.filled_qty()
-        && !fill_qty_within_tolerance(report.filled_qty, order.filled_qty())
-    {
+    if has_material_fill_decrease(order, report) {
         return reconcile_fill_decrease(order, report, instrument, ts_now, allow_fill_decrease);
     }
 
@@ -312,7 +309,7 @@ pub fn generate_reconciliation_order_pre_fill_events(
     events
 }
 
-fn prepare_reconciliation_order(
+pub(super) fn prepare_reconciliation_order(
     order: &OrderAny,
     report: &OrderStatusReport,
     ts_now: UnixNanos,
@@ -332,13 +329,7 @@ fn prepare_reconciliation_order(
         events.push(accepted);
     }
 
-    if report_is_confirmed_state(report)
-        && (is_working(working.status())
-            || (working.has_pending_update_command() || working.has_pending_quantity_upsizes())
-                && is_working(report.order_status)
-            || pending_terminal_quantity_update(&working, report))
-        && should_reconciliation_update(&working, report)
-    {
+    if can_pre_apply_reconciliation_update(&working, report) {
         let updated = create_reconciliation_updated(&working, report, ts_now);
         if let Err(e) = working.apply(updated.clone()) {
             log::warn!(
@@ -357,6 +348,14 @@ fn prepare_reconciliation_order(
     }
 
     (working, events)
+}
+
+fn can_pre_apply_reconciliation_update(order: &OrderAny, report: &OrderStatusReport) -> bool {
+    report_is_confirmed_state(report)
+        && (is_working(order.status())
+            || (has_pending_amendment(order) && is_working(report.order_status))
+            || pending_terminal_quantity_update(order, report))
+        && should_reconciliation_update(order, report)
 }
 
 fn create_reconciliation_pre_trigger(
@@ -414,52 +413,7 @@ pub fn reconcile_order_report_with_commission(
     ts_now: UnixNanos,
     commission: Option<Money>,
 ) -> Option<OrderEventAny> {
-    if matches!(
-        report.order_status,
-        OrderStatus::PendingUpdate | OrderStatus::PendingCancel
-    ) {
-        log::debug!(
-            "Order {} venue report in pending state: {:?}",
-            order.client_order_id(),
-            report.order_status,
-        );
-        return None;
-    }
-
-    if matches!(
-        report.order_status,
-        OrderStatus::Initialized
-            | OrderStatus::Submitted
-            | OrderStatus::Denied
-            | OrderStatus::Emulated
-            | OrderStatus::Released
-    ) {
-        log::warn!(
-            "Unexpected order status in venue report for {}: {:?}",
-            order.client_order_id(),
-            report.order_status
-        );
-        return None;
-    }
-
-    if is_unchanged_accepted_report_during_pending_command(order, report) {
-        log::debug!(
-            "Order {} remains inflight while venue reports an unchanged accepted snapshot",
-            order.client_order_id(),
-        );
-        return None;
-    }
-
-    if is_superseded_terminal_report(order, report) {
-        let cached_venue_order_id = order.venue_order_id().unwrap_or(report.venue_order_id);
-        log::info!(
-            "Suppressing {:?} for {} on previously-promoted venue_order_id {}: \
-             current venue_order_id is {}",
-            report.order_status,
-            order.client_order_id(),
-            report.venue_order_id,
-            cached_venue_order_id,
-        );
+    if is_ignored_order_report(order, report) {
         return None;
     }
 
@@ -486,40 +440,17 @@ pub fn reconcile_order_report_with_commission(
             report.cancel_reason.as_deref(),
             ts_now,
             ts_now,
+            Some(report.report_id),
         )),
-        OrderStatus::Triggered
-            if order.status() == OrderStatus::PendingCancel
-                && order.is_triggered() == Some(true) =>
-        {
-            log::debug!(
-                "Order {} remains pending cancel with its trigger already recorded",
-                order.client_order_id(),
-            );
-            None
-        }
-        OrderStatus::Triggered => {
-            if TRIGGERABLE_ORDER_TYPES.contains(&order.order_type()) {
-                Some(create_reconciliation_triggered(order, report, ts_now))
-            } else {
-                log::debug!(
-                    "Skipping OrderTriggered for {} order {}: market-style stops have no TRIGGERED state",
-                    order.order_type(),
-                    order.client_order_id(),
-                );
-                None
-            }
-        }
+        OrderStatus::Triggered => reconcile_triggered_report(order, report, ts_now),
         OrderStatus::Canceled => Some(create_reconciliation_canceled(order, report, ts_now)),
         OrderStatus::Expired => Some(create_reconciliation_expired(order, report, ts_now)),
-
         OrderStatus::PartiallyFilled | OrderStatus::Filled => {
             reconcile_fill_quantity_mismatch(order, report, instrument, ts_now, commission)
         }
-
         OrderStatus::Voided => {
             create_reconciliation_terminal_fill_void(order, report, instrument, ts_now)
         }
-
         OrderStatus::PendingUpdate
         | OrderStatus::PendingCancel
         | OrderStatus::Initialized
@@ -528,6 +459,76 @@ pub fn reconcile_order_report_with_commission(
         | OrderStatus::Emulated
         | OrderStatus::Released => None,
     }
+}
+
+fn is_ignored_order_report(order: &OrderAny, report: &OrderStatusReport) -> bool {
+    if matches!(
+        report.order_status,
+        OrderStatus::PendingUpdate | OrderStatus::PendingCancel
+    ) {
+        log::debug!(
+            "Order {} venue report in pending state: {:?}",
+            order.client_order_id(),
+            report.order_status,
+        );
+        return true;
+    }
+
+    if matches!(
+        report.order_status,
+        OrderStatus::Initialized
+            | OrderStatus::Submitted
+            | OrderStatus::Denied
+            | OrderStatus::Emulated
+            | OrderStatus::Released
+    ) {
+        log::warn!(
+            "Unexpected order status in venue report for {}: {:?}",
+            order.client_order_id(),
+            report.order_status
+        );
+        return true;
+    }
+
+    if is_unchanged_accepted_report_during_pending_command(order, report) {
+        log::debug!(
+            "Order {} remains inflight while venue reports an unchanged accepted snapshot",
+            order.client_order_id(),
+        );
+        return true;
+    }
+
+    if is_superseded_terminal_report(order, report) {
+        log_superseded_terminal_report(order, report);
+        return true;
+    }
+
+    false
+}
+
+fn reconcile_triggered_report(
+    order: &OrderAny,
+    report: &OrderStatusReport,
+    ts_now: UnixNanos,
+) -> Option<OrderEventAny> {
+    if order.status() == OrderStatus::PendingCancel && order.is_triggered() == Some(true) {
+        log::debug!(
+            "Order {} remains pending cancel with its trigger already recorded",
+            order.client_order_id(),
+        );
+        return None;
+    }
+
+    if TRIGGERABLE_ORDER_TYPES.contains(&order.order_type()) {
+        return Some(create_reconciliation_triggered(order, report, ts_now));
+    }
+
+    log::debug!(
+        "Skipping OrderTriggered for {} order {}: market-style stops have no TRIGGERED state",
+        order.order_type(),
+        order.client_order_id(),
+    );
+    None
 }
 
 fn reconcile_accepted_report(
@@ -550,8 +551,7 @@ fn reconcile_accepted_report(
     if (matches!(
         order.status(),
         OrderStatus::Accepted | OrderStatus::PendingUpdate
-    ) || (order.status() == OrderStatus::PendingCancel
-        && (order.has_pending_update_command() || order.has_pending_quantity_upsizes())))
+    ) || (order.status() == OrderStatus::PendingCancel && has_pending_amendment(order)))
         && should_reconciliation_update(order, report)
     {
         return Some(create_reconciliation_updated(order, report, ts_now));
@@ -634,7 +634,7 @@ pub fn generate_external_order_status_events_with_commission(
     ts_now: UnixNanos,
     commission: Option<Money>,
 ) -> Vec<OrderEventAny> {
-    let accepted = OrderEventAny::Accepted(OrderAccepted::new(
+    let accepted = OrderAccepted::new(
         order.trader_id(),
         order.strategy_id(),
         order.instrument_id(),
@@ -645,7 +645,10 @@ pub fn generate_external_order_status_events_with_commission(
         report.ts_accepted,
         ts_now,
         true, // reconciliation
-    ));
+        Some(report.report_id),
+    );
+
+    let accepted = OrderEventAny::Accepted(accepted);
 
     match report.order_status {
         // A pending venue cancel establishes acceptance without a local cancel command
@@ -696,6 +699,7 @@ pub fn generate_external_order_status_events_with_commission(
                 report.cancel_reason.as_deref(),
                 report.ts_last,
                 ts_now,
+                Some(report.report_id),
             )]
         }
         _ => {
@@ -809,40 +813,8 @@ fn create_reconciliation_fill_voids(
 
         let removed = remaining.min(effective);
         let voided_qty = prior_qty + removed;
-        let commission_voided = fill.commission.and_then(|commission| {
-            let fraction = voided_qty.as_decimal() / fill.last_qty.as_decimal();
-            Money::from_decimal(commission.as_decimal() * fraction, commission.currency).ok()
-        });
-        let mut event = OrderFillVoided::new(
-            fill.trader_id,
-            fill.strategy_id,
-            fill.instrument_id,
-            fill.client_order_id,
-            fill.venue_order_id,
-            fill.account_id,
-            Ustr::from(&format!(
-                "reconciliation-{}-{}",
-                report.report_id, fill.trade_id
-            )),
-            fill.trade_id,
-            voided_qty,
-            commission_voided,
-            fill.order_side,
-            fill.order_type,
-            fill.last_px,
-            fill.currency,
-            fill.liquidity_side,
-            fill.position_id,
-            report.cancel_reason.as_deref().map(Ustr::from),
-            None,
-            UUID4::new(),
-            report.ts_last,
-            ts_now,
-            true,
-            is_working(report.order_status),
-        );
-        event.causation_id = Some(report.report_id);
-        corrections.push(OrderEventAny::FillVoided(event));
+        let event = create_fill_void_event(fill, report, voided_qty, ts_now);
+        corrections.push(event);
         remaining = remaining - removed;
     }
 
@@ -854,7 +826,52 @@ fn create_reconciliation_fill_voids(
         );
         return Vec::new();
     }
+
     corrections
+}
+
+fn create_fill_void_event(
+    fill: &OrderFilled,
+    report: &OrderStatusReport,
+    voided_qty: Quantity,
+    ts_now: UnixNanos,
+) -> OrderEventAny {
+    let commission_voided = fill.commission.and_then(|commission| {
+        let fraction = voided_qty.as_decimal() / fill.last_qty.as_decimal();
+        Money::from_decimal(commission.as_decimal() * fraction, commission.currency).ok()
+    });
+
+    let event = OrderFillVoided::new(
+        fill.trader_id,
+        fill.strategy_id,
+        fill.instrument_id,
+        fill.client_order_id,
+        fill.venue_order_id,
+        fill.account_id,
+        Ustr::from(&format!(
+            "reconciliation-{}-{}",
+            report.report_id, fill.trade_id
+        )),
+        fill.trade_id,
+        voided_qty,
+        commission_voided,
+        fill.order_side,
+        fill.order_type,
+        fill.last_px,
+        fill.currency,
+        fill.liquidity_side,
+        fill.position_id,
+        report.cancel_reason.as_deref().map(Ustr::from),
+        None,
+        UUID4::new(),
+        report.ts_last,
+        ts_now,
+        true,
+        is_working(report.order_status),
+        Some(report.report_id),
+    );
+
+    OrderEventAny::FillVoided(event)
 }
 
 /// Creates a fill void reversing the remaining leaves of a terminally voided order.
@@ -878,7 +895,7 @@ fn create_reconciliation_terminal_fill_void(
     let last_px = resolve_fill_price(order, report, instrument)
         .unwrap_or_else(|| Price::zero(instrument.price_precision()));
 
-    let mut event = OrderFillVoided::new(
+    let event = OrderFillVoided::new(
         order.trader_id(),
         order.strategy_id(),
         order.instrument_id(),
@@ -902,8 +919,9 @@ fn create_reconciliation_terminal_fill_void(
         ts_now,
         true,
         false,
+        Some(report.report_id),
     );
-    event.causation_id = Some(report.report_id);
+
     Some(OrderEventAny::FillVoided(event))
 }
 
@@ -914,31 +932,41 @@ fn create_external_terminal_event(
     ts_now: UnixNanos,
 ) -> OrderEventAny {
     match report.order_status {
-        OrderStatus::Canceled => OrderEventAny::Canceled(OrderCanceled::new(
-            order.trader_id(),
-            order.strategy_id(),
-            order.instrument_id(),
-            order.client_order_id(),
-            UUID4::new(),
-            report.ts_last,
-            ts_now,
-            true, // reconciliation
-            Some(report.venue_order_id),
-            Some(account_id),
-            report.cancel_reason.as_deref().map(Ustr::from),
-        )),
-        OrderStatus::Expired => OrderEventAny::Expired(OrderExpired::new(
-            order.trader_id(),
-            order.strategy_id(),
-            order.instrument_id(),
-            order.client_order_id(),
-            UUID4::new(),
-            report.ts_last,
-            ts_now,
-            true, // reconciliation
-            Some(report.venue_order_id),
-            Some(account_id),
-        )),
+        OrderStatus::Canceled => {
+            let event = OrderCanceled::new(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                order.client_order_id(),
+                UUID4::new(),
+                report.ts_last,
+                ts_now,
+                true, // reconciliation
+                Some(report.venue_order_id),
+                Some(account_id),
+                report.cancel_reason.as_deref().map(Ustr::from),
+                Some(report.report_id),
+            );
+
+            OrderEventAny::Canceled(event)
+        }
+        OrderStatus::Expired => {
+            let event = OrderExpired::new(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                order.client_order_id(),
+                UUID4::new(),
+                report.ts_last,
+                ts_now,
+                true, // reconciliation
+                Some(report.venue_order_id),
+                Some(account_id),
+                Some(report.report_id),
+            );
+
+            OrderEventAny::Expired(event)
+        }
         status => unreachable!("cannot create external terminal event for {status}"),
     }
 }
@@ -968,15 +996,7 @@ pub fn reconcile_fill_report(
         return None;
     }
 
-    if order.is_fill_report_order()
-        && (report.instrument_id != order.instrument_id()
-            || report.order_side != order.order_side()
-            || Some(report.account_id) != order.account_id()
-            || Some(report.venue_order_id) != order.venue_order_id()
-            || report
-                .client_order_id
-                .is_some_and(|id| id != order.client_order_id()))
-    {
+    if order.is_fill_report_order() && !fill_report_matches_order_identity(order, report) {
         log::warn!(
             "Skipping fill report with mismatched identity for {}",
             order.client_order_id()
@@ -1006,7 +1026,7 @@ pub fn reconcile_fill_report(
         report.trade_id,
     );
 
-    Some(OrderEventAny::Filled(OrderFilled::new(
+    let filled = OrderFilled::new(
         order.trader_id(),
         order.strategy_id(),
         order.instrument_id(),
@@ -1027,7 +1047,20 @@ pub fn reconcile_fill_report(
         report.venue_position_id,
         Some(report.commission),
         None,
-    )))
+        Some(report.report_id),
+    );
+
+    Some(OrderEventAny::Filled(filled))
+}
+
+fn fill_report_matches_order_identity(order: &OrderAny, report: &FillReport) -> bool {
+    report.instrument_id == order.instrument_id()
+        && report.order_side == order.order_side()
+        && Some(report.account_id) == order.account_id()
+        && Some(report.venue_order_id) == order.venue_order_id()
+        && report
+            .client_order_id
+            .is_none_or(|id| id == order.client_order_id())
 }
 
 fn fill_report_rejected_by_overfill(
@@ -1085,20 +1118,7 @@ fn fill_report_rejected_by_overfill(
 /// snapshot (for example, a Filled report that omits price but supplies
 /// `avg_px`) does not trigger a spurious `OrderUpdated`.
 pub fn should_reconciliation_update(order: &OrderAny, report: &OrderStatusReport) -> bool {
-    // A working report cannot confirm a quantity at or below what is already filled,
-    // nor confirm a pending amendment with lagging fills or an older timestamp.
-    if is_working(report.order_status)
-        && ((!order.filled_qty().is_zero() && report.quantity <= order.filled_qty())
-            || ((order.has_pending_update_command() || order.has_pending_quantity_upsizes())
-                && ((report.filled_qty < order.filled_qty()
-                    && !fill_qty_within_tolerance(report.filled_qty, order.filled_qty()))
-                    || order.events_ref().iter().any(|event| {
-                        matches!(
-                            event,
-                            OrderEventAny::Updated(updated) if updated.ts_event > report.ts_last
-                        )
-                    }))))
-    {
+    if is_stale_working_report(order, report) {
         return false;
     }
 
@@ -1123,6 +1143,22 @@ pub fn should_reconciliation_update(order: &OrderAny, report: &OrderStatusReport
     }
 }
 
+// A working report cannot confirm a quantity at or below what is already filled,
+// nor confirm a pending amendment with lagging fills or an older timestamp.
+fn is_stale_working_report(order: &OrderAny, report: &OrderStatusReport) -> bool {
+    if !is_working(report.order_status) {
+        return false;
+    }
+
+    if !order.filled_qty().is_zero() && report.quantity <= order.filled_qty() {
+        return true;
+    }
+
+    has_pending_amendment(order)
+        && (has_material_fill_decrease(order, report)
+            || has_later_order_update(order, report.ts_last))
+}
+
 /// Preserves later confirmed amendments for clients requiring authoritative fills.
 #[must_use]
 pub fn preserve_order_amendment<'a>(
@@ -1130,13 +1166,10 @@ pub fn preserve_order_amendment<'a>(
     report: &'a OrderStatusReport,
     requires_authoritative_fills: bool,
 ) -> Cow<'a, OrderStatusReport> {
-    if !requires_authoritative_fills || !should_reconciliation_update(order, report) {
-        return Cow::Borrowed(report);
-    }
-
-    if !order.events_ref().iter().any(|event| {
-        matches!(event, OrderEventAny::Updated(updated) if updated.ts_event > report.ts_last)
-    }) {
+    if !requires_authoritative_fills
+        || !should_reconciliation_update(order, report)
+        || !has_later_order_update(order, report.ts_last)
+    {
         return Cow::Borrowed(report);
     }
 
@@ -1156,7 +1189,7 @@ pub(super) fn create_reconciliation_accepted(
 ) -> OrderEventAny {
     let account_id = order.account_id().unwrap_or(report.account_id);
 
-    OrderEventAny::Accepted(OrderAccepted::new(
+    let event = OrderAccepted::new(
         order.trader_id(),
         order.strategy_id(),
         order.instrument_id(),
@@ -1167,7 +1200,10 @@ pub(super) fn create_reconciliation_accepted(
         report.ts_accepted,
         ts_now,
         true, // reconciliation
-    ))
+        Some(report.report_id),
+    );
+
+    OrderEventAny::Accepted(event)
 }
 
 /// Creates an `OrderRejected` event for reconciliation.
@@ -1183,6 +1219,7 @@ pub fn create_reconciliation_rejected(
         reason,
         ts_now,
         ts_now,
+        None,
     ))
 }
 
@@ -1192,10 +1229,11 @@ fn create_rejected(
     reason: Option<&str>,
     ts_event: UnixNanos,
     ts_now: UnixNanos,
+    causation_id: Option<UUID4>,
 ) -> OrderEventAny {
     let reason = reason.unwrap_or("UNKNOWN");
 
-    OrderEventAny::Rejected(OrderRejected::new(
+    let event = OrderRejected::new(
         order.trader_id(),
         order.strategy_id(),
         order.instrument_id(),
@@ -1207,7 +1245,10 @@ fn create_rejected(
         ts_now,
         true, // reconciliation
         reason_indicates_post_only_rejection(reason),
-    ))
+        causation_id,
+    );
+
+    OrderEventAny::Rejected(event)
 }
 
 fn reason_indicates_post_only_rejection(reason: &str) -> bool {
@@ -1232,7 +1273,7 @@ pub fn create_reconciliation_triggered(
     report: &OrderStatusReport,
     ts_now: UnixNanos,
 ) -> OrderEventAny {
-    OrderEventAny::Triggered(OrderTriggered::new(
+    let event = OrderTriggered::new(
         order.trader_id(),
         order.strategy_id(),
         order.instrument_id(),
@@ -1243,7 +1284,10 @@ pub fn create_reconciliation_triggered(
         true, // reconciliation
         order.venue_order_id().or(Some(report.venue_order_id)),
         order.account_id().or(Some(report.account_id)),
-    ))
+        Some(report.report_id),
+    );
+
+    OrderEventAny::Triggered(event)
 }
 
 /// Creates an `OrderCanceled` event for reconciliation.
@@ -1253,7 +1297,7 @@ pub(super) fn create_reconciliation_canceled(
     report: &OrderStatusReport,
     ts_now: UnixNanos,
 ) -> OrderEventAny {
-    OrderEventAny::Canceled(OrderCanceled::new(
+    let event = OrderCanceled::new(
         order.trader_id(),
         order.strategy_id(),
         order.instrument_id(),
@@ -1265,7 +1309,10 @@ pub(super) fn create_reconciliation_canceled(
         order.venue_order_id(),
         order.account_id(),
         report.cancel_reason.as_deref().map(Ustr::from),
-    ))
+        Some(report.report_id),
+    );
+
+    OrderEventAny::Canceled(event)
 }
 
 /// Creates an `OrderExpired` event for reconciliation.
@@ -1275,7 +1322,7 @@ pub(super) fn create_reconciliation_expired(
     report: &OrderStatusReport,
     ts_now: UnixNanos,
 ) -> OrderEventAny {
-    OrderEventAny::Expired(OrderExpired::new(
+    let event = OrderExpired::new(
         order.trader_id(),
         order.strategy_id(),
         order.instrument_id(),
@@ -1286,7 +1333,10 @@ pub(super) fn create_reconciliation_expired(
         true, // reconciliation
         order.venue_order_id(),
         order.account_id(),
-    ))
+        Some(report.report_id),
+    );
+
+    OrderEventAny::Expired(event)
 }
 
 /// Creates an `OrderUpdated` event for reconciliation.
@@ -1337,6 +1387,7 @@ pub(super) fn create_reconciliation_updated(
         trigger_price,
         None, // protection_price
         order.is_quote_quantity(),
+        None,
     ))
 }
 
@@ -1363,8 +1414,7 @@ pub(super) fn create_inferred_fill(
         );
     }
 
-    let Some((last_px, liquidity_side)) =
-        inferred_fill_price_and_liquidity(order, report, instrument)
+    let Some(price_and_liquidity) = inferred_fill_price_and_liquidity(order, report, instrument)
     else {
         log::warn!(
             "Cannot create inferred fill for {}: no avg_px, report price, or order price",
@@ -1374,309 +1424,18 @@ pub(super) fn create_inferred_fill(
         return None;
     };
 
-    let position_id = reconciliation_position_id(report, instrument);
-    let trade_id = create_inferred_reconciliation_trade_id(
+    Some(build_inferred_fill_event(
+        order,
+        report,
         account_id,
-        order.instrument_id(),
-        order.client_order_id(),
-        Some(report.venue_order_id),
-        order_side,
-        order.order_type(),
-        report.filled_qty,
-        report.filled_qty,
-        last_px,
-        position_id,
-        report.ts_last,
-    );
-
-    Some(OrderEventAny::Filled(OrderFilled::new(
-        order.trader_id(),
-        order.strategy_id(),
-        order.instrument_id(),
-        order.client_order_id(),
         report.venue_order_id,
-        account_id,
-        trade_id,
         order_side,
-        order.order_type(),
+        instrument,
         report.filled_qty,
-        last_px,
-        instrument.quote_currency(),
-        liquidity_side,
-        UUID4::new(),
-        report.ts_last,
+        price_and_liquidity,
         ts_now,
-        true, // reconciliation
-        report.venue_position_id,
         commission,
-        None,
-    )))
-}
-
-/// Tracks fills included in a position snapshot but missing from the corresponding orders.
-#[derive(Clone, Debug, Default)]
-pub struct SnapshotFills {
-    orders: AHashMap<ClientOrderId, SnapshotFill>,
-}
-
-impl SnapshotFills {
-    /// Records the reported quantity missing from the order.
-    ///
-    /// The caller must first verify that the position snapshot includes this quantity.
-    pub fn record(
-        &mut self,
-        order: &OrderAny,
-        report: &OrderStatusReport,
-        correction_id: UUID4,
-        allow_overfills: bool,
-    ) {
-        if !SnapshotFill::matches_order(order, report) {
-            return;
-        }
-
-        let (booked, avg_px) = order.fill_totals_through(report.ts_last);
-        if booked >= report.filled_qty {
-            return;
-        }
-
-        let mut fill = SnapshotFill {
-            init_id: order.init_id(),
-            correction_id,
-            event_count: order.events_ref().len(),
-            allow_overfills,
-            venue_order_id: report.venue_order_id,
-            qty: report.filled_qty,
-            avg_px: report.avg_px,
-            ts_last: report.ts_last,
-        };
-
-        fill.subtract(booked, avg_px);
-        self.orders.insert(order.client_order_id(), fill);
-    }
-
-    /// Infers the confirmed quantity already included in the position snapshot.
-    #[must_use]
-    pub fn infer(
-        &self,
-        order: &OrderAny,
-        report: &OrderStatusReport,
-        instrument: &InstrumentAny,
-        ts_now: UnixNanos,
-    ) -> Option<OrderEventAny> {
-        let snapshot = self.get(order, report.venue_order_id)?;
-
-        if !SnapshotFill::matches_order(order, report)
-            || report.filled_qty <= order.filled_qty()
-            || !matches!(
-                report.order_status,
-                OrderStatus::Canceled
-                    | OrderStatus::Expired
-                    | OrderStatus::PartiallyFilled
-                    | OrderStatus::Filled
-            )
-        {
-            return None;
-        }
-
-        let missing = report.filled_qty - order.filled_qty();
-        let split = missing > snapshot.qty;
-
-        if !snapshot.allow_overfills
-            && (report.filled_qty > report.quantity
-                || (order.is_closed() && order.calculate_overfill(missing).is_positive()))
-        {
-            return None;
-        }
-
-        // A partial inference on a closed order prevents polling from recovering later trades
-        if order.is_closed()
-            && matches!(
-                report.order_status,
-                OrderStatus::PartiallyFilled | OrderStatus::Filled
-            )
-            && (split || report.filled_qty < order.quantity())
-        {
-            return None;
-        }
-
-        if split && snapshot.would_close_order(order, report, ts_now) {
-            log::warn!(
-                "Splitting the fill for {} would close the order before the remaining {} \
-                 can apply. Reconciling the full quantity, check the position",
-                order.client_order_id(),
-                missing - snapshot.qty,
-            );
-            return None;
-        }
-
-        let mut covered = report.clone();
-        covered.ts_last = snapshot.ts_last;
-        if split || report.avg_px.is_none() {
-            let qty = missing.min(snapshot.qty);
-            covered.filled_qty = order.filled_qty() + qty;
-            covered.avg_px = snapshot
-                .avg_px
-                .filter(|px| valid_fill_price(*px, instrument))
-                .or(report.avg_px.filter(|px| valid_fill_price(*px, instrument)));
-            return create_inferred_fill_for_qty(
-                order,
-                &covered,
-                &report.account_id,
-                instrument,
-                qty,
-                ts_now,
-                None,
-            );
-        }
-
-        create_incremental_inferred_fill(
-            order,
-            &covered,
-            &report.account_id,
-            instrument,
-            ts_now,
-            None,
-        )
-    }
-
-    fn get(&self, order: &OrderAny, venue_order_id: VenueOrderId) -> Option<SnapshotFill> {
-        self.orders
-            .get(&order.client_order_id())
-            .filter(|snapshot| {
-                snapshot.init_id == order.init_id() && snapshot.venue_order_id == venue_order_id
-            })
-            .copied()
-    }
-
-    pub(crate) fn covers_restatement(&self, order: &OrderAny, fill: &OrderFilled) -> bool {
-        let Some(snapshot) = self.get(order, fill.venue_order_id) else {
-            return false;
-        };
-
-        // Only the original execution can consume part of the recorded quantity
-        for (index, event) in order.events_ref().iter().enumerate() {
-            if let OrderEventAny::Filled(original) = event
-                && original.trade_id == fill.trade_id
-            {
-                return index >= snapshot.event_count
-                    && original.ts_event <= snapshot.ts_last
-                    && original.position_id.is_none();
-            }
-        }
-
-        false
-    }
-
-    /// Returns whether all recorded fills have been accounted for.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.orders.is_empty()
-    }
-
-    /// Returns the missing quantity and the event ID of the position correction that includes it.
-    #[must_use]
-    pub fn remaining(
-        &self,
-        order: &OrderAny,
-        venue_order_id: VenueOrderId,
-        ts_event: UnixNanos,
-    ) -> Option<(Quantity, UUID4)> {
-        self.get(order, venue_order_id)
-            .filter(|snapshot| ts_event <= snapshot.ts_last)
-            .map(|snapshot| (snapshot.qty, snapshot.correction_id))
-    }
-
-    pub(crate) fn apply(
-        &mut self,
-        id: ClientOrderId,
-        fill: &OrderFilled,
-        previous_px: Option<Price>,
-    ) {
-        let orders = &mut self.orders;
-        if let Some(snapshot) = orders.get_mut(&id) {
-            if let Some(previous_px) = previous_px {
-                snapshot.avg_px = snapshot.avg_px.and_then(|avg| {
-                    let delta = previous_px
-                        .as_decimal()
-                        .checked_sub(fill.last_px.as_decimal())?;
-                    let adjustment = delta
-                        .checked_mul(fill.last_qty.as_decimal())?
-                        .checked_div(snapshot.qty.as_decimal())?;
-                    avg.checked_add(adjustment)
-                });
-            } else if fill.last_qty >= snapshot.qty {
-                orders.remove(&id);
-            } else {
-                snapshot.subtract(fill.last_qty, Some(fill.last_px.as_decimal()));
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct SnapshotFill {
-    init_id: UUID4,
-    correction_id: UUID4,
-    event_count: usize,
-    allow_overfills: bool,
-    venue_order_id: VenueOrderId,
-    qty: Quantity,
-    avg_px: Option<Decimal>,
-    ts_last: UnixNanos,
-}
-
-impl SnapshotFill {
-    // Only executions already reflected in the snapshot reduce the missing quantity
-    fn subtract(&mut self, qty: Quantity, avg_px: Option<Decimal>) {
-        if qty.is_zero() {
-            return;
-        }
-
-        let remaining = self.qty - qty;
-        self.avg_px = self.avg_px.and_then(|px| {
-            let total = px.checked_mul(self.qty.as_decimal())?;
-            let booked = avg_px?.checked_mul(qty.as_decimal())?;
-            total
-                .checked_sub(booked)?
-                .checked_div(remaining.as_decimal())
-        });
-
-        self.qty = remaining;
-    }
-
-    fn would_close_order(
-        &self,
-        order: &OrderAny,
-        report: &OrderStatusReport,
-        ts_now: UnixNanos,
-    ) -> bool {
-        let leaves = if report.quantity == order.quantity() {
-            order.leaves_qty()
-        } else {
-            prepare_reconciliation_order(order, report, ts_now)
-                .0
-                .leaves_qty()
-        };
-
-        self.qty >= leaves
-    }
-
-    fn matches_order(order: &OrderAny, report: &OrderStatusReport) -> bool {
-        !order.is_fill_report_order()
-            && report.venue_position_id.is_none()
-            && report.client_order_id.is_none_or(|id| {
-                id == order.client_order_id() || id.as_str() == report.venue_order_id.as_str()
-            })
-            && match order.venue_order_id() {
-                Some(id) => id == report.venue_order_id,
-                None => order.status() == OrderStatus::Submitted,
-            }
-            && order.account_id() == Some(report.account_id)
-            && order.instrument_id() == report.instrument_id
-            && report
-                .order_side
-                .is_none_or(|side| side == order.order_side())
-    }
+    ))
 }
 
 /// Creates an inferred fill for the quantity difference between order and report.
@@ -1826,8 +1585,43 @@ fn create_cached_inferred_fill(
     ts_now: UnixNanos,
     commission: Option<Money>,
 ) -> OrderEventAny {
-    let order_side = order.order_side();
     let venue_order_id = order.venue_order_id().unwrap_or(report.venue_order_id);
+
+    log::info!(
+        color = LogColor::Blue as u8;
+        "Generated inferred fill for {}: qty={}, px={}",
+        order.client_order_id(),
+        last_qty,
+        last_px,
+    );
+
+    build_inferred_fill_event(
+        order,
+        report,
+        account_id,
+        venue_order_id,
+        order.order_side(),
+        instrument,
+        last_qty,
+        (last_px, liquidity_side),
+        ts_now,
+        commission,
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+fn build_inferred_fill_event(
+    order: &OrderAny,
+    report: &OrderStatusReport,
+    account_id: AccountId,
+    venue_order_id: VenueOrderId,
+    order_side: OrderSide,
+    instrument: &InstrumentAny,
+    last_qty: Quantity,
+    (last_px, liquidity_side): (Price, LiquiditySide),
+    ts_now: UnixNanos,
+    commission: Option<Money>,
+) -> OrderEventAny {
     let position_id = reconciliation_position_id(report, instrument);
     let trade_id = create_inferred_reconciliation_trade_id(
         account_id,
@@ -1843,15 +1637,7 @@ fn create_cached_inferred_fill(
         report.ts_last,
     );
 
-    log::info!(
-        color = LogColor::Blue as u8;
-        "Generated inferred fill for {}: qty={}, px={}",
-        order.client_order_id(),
-        last_qty,
-        last_px,
-    );
-
-    OrderEventAny::Filled(OrderFilled::new(
+    let filled = OrderFilled::new(
         order.trader_id(),
         order.strategy_id(),
         order.instrument_id(),
@@ -1872,7 +1658,41 @@ fn create_cached_inferred_fill(
         report.venue_position_id,
         commission,
         None,
-    ))
+        Some(report.report_id),
+    );
+
+    OrderEventAny::Filled(filled)
+}
+
+fn has_pending_amendment(order: &OrderAny) -> bool {
+    order.has_pending_update_command() || order.has_pending_quantity_upsizes()
+}
+
+fn has_material_fill_decrease(order: &OrderAny, report: &OrderStatusReport) -> bool {
+    report.filled_qty < order.filled_qty()
+        && !fill_qty_within_tolerance(report.filled_qty, order.filled_qty())
+}
+
+fn has_later_order_update(order: &OrderAny, ts_last: UnixNanos) -> bool {
+    order.events_ref().iter().any(|event| {
+        matches!(
+            event,
+            OrderEventAny::Updated(updated) if updated.ts_event > ts_last
+        )
+    })
+}
+
+fn log_superseded_terminal_report(order: &OrderAny, report: &OrderStatusReport) {
+    let cached_venue_order_id = order.venue_order_id().unwrap_or(report.venue_order_id);
+
+    log::info!(
+        "Suppressing {:?} for {} on previously-promoted venue_order_id {}: \
+         current venue_order_id is {}",
+        report.order_status,
+        order.client_order_id(),
+        report.venue_order_id,
+        cached_venue_order_id,
+    );
 }
 
 fn report_is_confirmed_state(report: &OrderStatusReport) -> bool {
@@ -1894,7 +1714,7 @@ fn is_working(status: OrderStatus) -> bool {
     )
 }
 
-pub(crate) fn is_superseded_terminal_report(order: &OrderAny, report: &OrderStatusReport) -> bool {
+fn is_superseded_terminal_report(order: &OrderAny, report: &OrderStatusReport) -> bool {
     if !matches!(
         report.order_status,
         OrderStatus::Canceled | OrderStatus::Expired | OrderStatus::Filled
@@ -1970,33 +1790,43 @@ fn reconcile_fill_quantity_mismatch(
 ) -> Option<OrderEventAny> {
     let order_filled_qty = order.filled_qty();
     let report_filled_qty = report.filled_qty;
-
-    if report_filled_qty < order_filled_qty {
-        // Venue cumulative below cached: apply no event so cached state is
-        // preserved. Suppress sub-unit gaps as precision noise.
-        if fill_qty_within_tolerance(report_filled_qty, order_filled_qty) {
-            return None;
-        }
-
-        log::warn!(
-            "Fill qty mismatch for {} ({}): cached={}, venue={}, order_qty={} (venue < cached)",
-            order.client_order_id(),
-            report.venue_order_id,
-            order_filled_qty,
-            report_filled_qty,
-            order.quantity(),
-        );
-        return None;
-    }
-
-    if report_filled_qty > order_filled_qty {
-        // Check if order is already closed - skip inferred fill to avoid invalid state
-        // (matching Python behavior in _handle_fill_quantity_mismatch)
-        if order.is_closed() {
-            if fill_qty_within_tolerance(report_filled_qty, order_filled_qty) {
-                return None;
+    match report_filled_qty.cmp(&order_filled_qty) {
+        Ordering::Less => {
+            // Venue cumulative below cached: apply no event so cached state is
+            // preserved. Suppress sub-unit gaps as precision noise.
+            if !fill_qty_within_tolerance(report_filled_qty, order_filled_qty) {
+                log::warn!(
+                    "Fill qty mismatch for {} ({}): cached={}, venue={}, order_qty={} (venue < cached)",
+                    order.client_order_id(),
+                    report.venue_order_id,
+                    order_filled_qty,
+                    report_filled_qty,
+                    order.quantity(),
+                );
             }
 
+            None
+        }
+        Ordering::Greater => {
+            reconcile_excess_venue_fill_qty(order, report, instrument, ts_now, commission)
+        }
+        Ordering::Equal => reconcile_matching_fill_qty_status_mismatch(order, report, ts_now),
+    }
+}
+
+fn reconcile_excess_venue_fill_qty(
+    order: &OrderAny,
+    report: &OrderStatusReport,
+    instrument: Option<&InstrumentAny>,
+    ts_now: UnixNanos,
+    commission: Option<Money>,
+) -> Option<OrderEventAny> {
+    let order_filled_qty = order.filled_qty();
+    let report_filled_qty = report.filled_qty;
+
+    // Skip inferred fill on closed orders to avoid invalid state transitions
+    if order.is_closed() {
+        if !fill_qty_within_tolerance(report_filled_qty, order_filled_qty) {
             log::debug!(
                 "{} {} already closed but reported difference in filled_qty: \
                 report={}, cached={}, skipping inferred fill generation for closed order",
@@ -2005,59 +1835,57 @@ fn reconcile_fill_quantity_mismatch(
                 report_filled_qty,
                 order_filled_qty,
             );
-            return None;
         }
 
-        // Venue has more fills - generate inferred fill for the difference
-        let Some(instrument) = instrument else {
-            log::warn!(
-                "Cannot generate inferred fill for {}: instrument not available",
-                order.client_order_id()
-            );
-            return None;
-        };
-
-        let account_id = order.account_id()?;
-        return create_incremental_inferred_fill(
-            order,
-            report,
-            &account_id,
-            instrument,
-            ts_now,
-            commission,
-        );
+        return None;
     }
 
-    // Quantities match but status differs: if the venue confirmed a terminal Filled state
-    // (including a reduced quantity or lost ModifyRejected after an early fill) or changed
-    // working terms, emit OrderUpdated so the local state machine can transition; do not
-    // synthesize a fill since filled_qty already matches.
-    if order.status() != report.order_status {
-        if (!order.is_closed() && is_terminal_fill_status_confirmation(order, report))
-            || should_reconciliation_update(order, report)
-        {
-            log::info!(
-                "Status mismatch with matching fill qty for {}: local={:?}, venue={:?}, \
-                 filled_qty={}, updating quantity {}->{}",
-                order.client_order_id(),
-                order.status(),
-                report.order_status,
-                report.filled_qty,
-                order.quantity(),
-                report.quantity,
-            );
-            return Some(create_reconciliation_updated(order, report, ts_now));
-        }
-
+    let Some(instrument) = instrument else {
         log::warn!(
-            "Status mismatch with matching fill qty for {}: local={:?}, venue={:?}, filled_qty={}",
+            "Cannot generate inferred fill for {}: instrument not available",
+            order.client_order_id()
+        );
+        return None;
+    };
+
+    let account_id = order.account_id()?;
+    create_incremental_inferred_fill(order, report, &account_id, instrument, ts_now, commission)
+}
+
+fn reconcile_matching_fill_qty_status_mismatch(
+    order: &OrderAny,
+    report: &OrderStatusReport,
+    ts_now: UnixNanos,
+) -> Option<OrderEventAny> {
+    if order.status() == report.order_status {
+        return None;
+    }
+
+    // Emit OrderUpdated so the local state machine can transition on terminal Filled
+    // confirmation or changed working terms without synthesizing a fill.
+    if (!order.is_closed() && is_terminal_fill_status_confirmation(order, report))
+        || should_reconciliation_update(order, report)
+    {
+        log::info!(
+            "Status mismatch with matching fill qty for {}: local={:?}, venue={:?}, \
+             filled_qty={}, updating quantity {}->{}",
             order.client_order_id(),
             order.status(),
             report.order_status,
-            report.filled_qty
+            report.filled_qty,
+            order.quantity(),
+            report.quantity,
         );
+        return Some(create_reconciliation_updated(order, report, ts_now));
     }
 
+    log::warn!(
+        "Status mismatch with matching fill qty for {}: local={:?}, venue={:?}, filled_qty={}",
+        order.client_order_id(),
+        order.status(),
+        report.order_status,
+        report.filled_qty
+    );
     None
 }
 
@@ -2100,56 +1928,54 @@ fn calculate_incremental_fill_price(
     }
 
     // Incremental fill - calculate price using weighted average
-    if let Some(report_avg_px) = report.avg_px {
-        let last_px_decimal = match order.avg_px() {
-            // No previous average to difference against
-            None => report_avg_px,
-            Some(order_avg_px) => {
-                let report_filled_qty = report.filled_qty;
-                let last_qty = report_filled_qty - order_filled_qty;
+    let Some(report_avg_px) = report.avg_px else {
+        return resolve_fill_price(order, report, instrument);
+    };
 
-                let report_notional = report_avg_px * report_filled_qty.as_decimal();
-                let order_notional = order_avg_px * order_filled_qty.as_decimal();
-                let last_notional = report_notional - order_notional;
-                let back_solved = last_notional / last_qty.as_decimal();
-                if valid_fill_price(back_solved, instrument) {
-                    back_solved
-                } else {
-                    if !valid_fill_price(report_avg_px, instrument) {
-                        log::warn!(
-                            "Cannot price inferred fill for {}: both the calculated price \
-                             {back_solved} and venue average {report_avg_px} are invalid",
-                            order.client_order_id(),
-                        );
+    let last_px_decimal = match order.avg_px() {
+        // No previous average to difference against
+        None => report_avg_px,
+        Some(order_avg_px) => {
+            let report_filled_qty = report.filled_qty;
+            let last_qty = report_filled_qty - order_filled_qty;
 
-                        return None;
-                    }
-
-                    log::warn!(
-                        "Invalid back-solved fill price {back_solved} for {}, using venue average {report_avg_px}",
-                        order.client_order_id(),
-                    );
-
-                    report_avg_px
-                }
-            }
-        };
-
-        return reconciliation_price(last_px_decimal, instrument)
-            .inspect_err(|e| {
+            let report_notional = report_avg_px * report_filled_qty.as_decimal();
+            let order_notional = order_avg_px * order_filled_qty.as_decimal();
+            let last_notional = report_notional - order_notional;
+            let back_solved = last_notional / last_qty.as_decimal();
+            if valid_fill_price(back_solved, instrument) {
+                back_solved
+            } else if !valid_fill_price(report_avg_px, instrument) {
                 log::warn!(
-                    "Cannot price {} from incremental {last_px_decimal}, falling back: {e}",
+                    "Cannot price inferred fill for {}: both the calculated price \
+                     {back_solved} and venue average {report_avg_px} are invalid",
                     order.client_order_id(),
                 );
-            })
-            .ok()
-            .or_else(|| resolve_fill_price(order, report, instrument));
-    }
 
-    resolve_fill_price(order, report, instrument)
+                return None;
+            } else {
+                log::warn!(
+                    "Invalid back-solved fill price {back_solved} for {}, using venue average {report_avg_px}",
+                    order.client_order_id(),
+                );
+
+                report_avg_px
+            }
+        }
+    };
+
+    reconciliation_price(last_px_decimal, instrument)
+        .inspect_err(|e| {
+            log::warn!(
+                "Cannot price {} from incremental {last_px_decimal}, falling back: {e}",
+                order.client_order_id(),
+            );
+        })
+        .ok()
+        .or_else(|| resolve_fill_price(order, report, instrument))
 }
 
-fn valid_fill_price(price: Decimal, instrument: &InstrumentAny) -> bool {
+pub(super) fn valid_fill_price(price: Decimal, instrument: &InstrumentAny) -> bool {
     if instrument
         .instrument_class()
         .divides_notional_by_price(instrument.is_inverse())
@@ -2216,5 +2042,5 @@ fn reconciliation_position_id(
 ) -> PositionId {
     report
         .venue_position_id
-        .unwrap_or_else(|| PositionId::new(format!("{}-EXTERNAL", instrument.id())))
+        .unwrap_or_else(|| external_position_id(instrument.id()))
 }

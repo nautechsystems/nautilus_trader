@@ -99,10 +99,9 @@ impl ReportsVenue {
                     .cloned();
 
                 async move {
-                    response.map_or_else(
-                        || (StatusCode::NOT_FOUND, axum::Json(Value::Null)),
-                        |body| (StatusCode::OK, axum::Json(body)),
-                    )
+                    response.map_or((StatusCode::NOT_FOUND, axum::Json(Value::Null)), |body| {
+                        (StatusCode::OK, axum::Json(body))
+                    })
                 }
             }
         }));

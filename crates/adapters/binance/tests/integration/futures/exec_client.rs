@@ -2798,6 +2798,7 @@ async fn test_submit_order_generates_submitted_event() {
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     );
 
     client.submit_order(submit_cmd).unwrap();
@@ -3344,6 +3345,7 @@ async fn test_submit_trailing_stop_order_uses_activate_price_and_precise_callbac
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     );
 
     client.submit_order(submit_cmd).unwrap();
@@ -3436,6 +3438,7 @@ async fn test_submit_algo_order_in_hedge_mode_omits_reduce_only() {
         None,
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
     );
 
@@ -3763,6 +3766,7 @@ async fn test_cancel_all_orders_completes() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     // Futures cancel_all returns success code via HTTP; cancel events arrive through WS
@@ -3787,6 +3791,7 @@ async fn test_unsided_cancel_all_hits_cancel_all_endpoint() {
             None,
             nautilus_core::UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -3860,6 +3865,7 @@ async fn test_cancel_order_completes() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     // Futures cancel queues an async HTTP task. The actual OrderCanceled event
@@ -4017,6 +4023,13 @@ async fn test_late_modify_rejection_before_acceptance() {
         OrderStatus::Submitted
     );
     assert_eq!(cache.borrow().order(&cid).unwrap().venue_order_id(), None);
+    let mut first = modify_order_command(cid);
+    first.venue_order_id = None;
+    first.quantity = Some(Quantity::from("0.003"));
+    first.price = Some(Price::from("52000.00"));
+    let mut second = modify_order_command(cid);
+    second.venue_order_id = None;
+
     engine.process(&OrderEventAny::PendingUpdate(
         OrderPendingUpdateSpec::builder()
             .trader_id(order.trader_id())
@@ -4024,19 +4037,14 @@ async fn test_late_modify_rejection_before_acceptance() {
             .instrument_id(order.instrument_id())
             .client_order_id(cid)
             .account_id(account_id)
+            .causation_id(second.command_id)
             .build(),
     ));
 
-    let mut first = modify_order_command(cid);
-    first.venue_order_id = None;
-    first.quantity = Some(Quantity::from("0.003"));
-    first.price = Some(Price::from("52000.00"));
     engine.execute(TradingCommand::ModifyOrder(first));
     tokio::time::timeout(Duration::from_secs(5), request_received.notified())
         .await
         .unwrap();
-    let mut second = modify_order_command(cid);
-    second.venue_order_id = None;
     engine.execute(TradingCommand::ModifyOrder(second));
 
     let ExecutionEvent::Order(updated) = recv_until(&mut rx, |event| {
@@ -4167,6 +4175,7 @@ async fn test_modify_order_completes() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.modify_order(modify_cmd).unwrap();
@@ -4559,6 +4568,7 @@ async fn test_shutdown_reports_ambiguous_cancel_until_terminal_evidence(
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .unwrap(),
         "all" => client
@@ -4570,6 +4580,7 @@ async fn test_shutdown_reports_ambiguous_cancel_until_terminal_evidence(
                 None,
                 nautilus_core::UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -4750,6 +4761,7 @@ async fn test_shutdown_preserves_ambiguous_submit_list_during_cancel_all(
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .unwrap();
     wait_for_command_requests(&requests, 2).await;
@@ -4875,6 +4887,7 @@ async fn test_shutdown_retains_explicit_external_cancel(#[values(false, true)] t
             Some(OrderSide::Buy),
             nautilus_core::UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -5070,6 +5083,7 @@ async fn test_shutdown_verifies_inferred_terminal_against_venue(
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .unwrap();
     wait_for_command_requests(&request_count, 1).await;
@@ -5231,6 +5245,7 @@ async fn test_shutdown_preserves_ambiguous_cancel_after_fallback_or_other_reject
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .unwrap();
         wait_for_command_requests(&request_count, 1).await;
@@ -5265,6 +5280,7 @@ async fn test_shutdown_preserves_ambiguous_cancel_after_fallback_or_other_reject
                 vec![command],
                 nautilus_core::UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -5367,6 +5383,7 @@ async fn test_cancel_order_http_local_venue_order_id_parse_failure_falls_back_to
         Some(VenueOrderId::from("not-a-number")),
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -5999,6 +6016,7 @@ async fn test_batch_cancel_failure_preserves_owning_strategies(
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             )
         })
         .collect::<Vec<_>>();
@@ -6108,6 +6126,7 @@ async fn test_sided_cancel_all_routes_matching_side_through_batch(
             order_side,
             nautilus_core::UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -6235,6 +6254,7 @@ async fn test_sided_cancel_all_routes_algo_orders_individually() {
             Some(OrderSide::Buy),
             nautilus_core::UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -6407,6 +6427,7 @@ async fn test_sided_cancel_all_scopes_requests_and_events_to_account(
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .unwrap();
 
@@ -6503,6 +6524,7 @@ async fn test_sided_cancel_all_with_empty_cache_sends_nothing() {
             Some(OrderSide::Buy),
             nautilus_core::UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -6642,6 +6664,7 @@ async fn test_query_order_uses_binance_symbol_for_futures_symbol() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     client.query_order(cmd).unwrap();
@@ -6707,6 +6730,7 @@ async fn test_delivery_reports_use_raw_binance_symbol() {
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .unwrap();
     let query = wait_for_query(&captured_queries, "order").await;
@@ -6721,6 +6745,7 @@ async fn test_delivery_reports_use_raw_binance_symbol() {
             None,
             None,
             None,
+            None,
         ))
         .await
         .unwrap();
@@ -6731,6 +6756,7 @@ async fn test_delivery_reports_use_raw_binance_symbol() {
             nautilus_core::UUID4::new(),
             UnixNanos::default(),
             Some(instrument_id),
+            None,
             None,
             None,
             None,
@@ -6772,6 +6798,7 @@ async fn test_delivery_reconciliation_emits_open_order_and_position_reports() {
             None,
             None,
             None,
+            None,
         ))
         .await
         .unwrap();
@@ -6779,6 +6806,7 @@ async fn test_delivery_reconciliation_emits_open_order_and_position_reports() {
         .generate_position_status_reports(&GeneratePositionStatusReports::new(
             nautilus_core::UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
             None,
@@ -6837,6 +6865,7 @@ async fn test_open_reconciliation_applies_only_explicit_load_id_scope(
             None,
             None,
             None,
+            None,
         ))
         .await;
 
@@ -6887,6 +6916,7 @@ async fn test_bounded_mass_status_marks_unresolved_historical_fills_incomplete()
             UnixNanos::default(),
             UnixNanos::default(),
             false,
+            None,
         )))
         .unwrap();
 
@@ -6936,6 +6966,7 @@ async fn test_futures_reconciliation_rejects_spot_identity_before_query() {
             None,
             None,
             None,
+            None,
         ))
         .await
         .unwrap();
@@ -6945,6 +6976,7 @@ async fn test_futures_reconciliation_rejects_spot_identity_before_query() {
             UnixNanos::default(),
             true,
             Some(spot_id),
+            None,
             None,
             None,
             None,
@@ -7000,6 +7032,7 @@ async fn test_historical_reconciliation_skips_unresolved_instrument_before_query
             Some(VenueOrderId::from("12345")),
             None,
             None,
+            None,
         ))
         .await
         .unwrap_err();
@@ -7013,6 +7046,7 @@ async fn test_historical_reconciliation_skips_unresolved_instrument_before_query
             None,
             None,
             None,
+            None,
         ))
         .await
         .unwrap();
@@ -7021,6 +7055,7 @@ async fn test_historical_reconciliation_skips_unresolved_instrument_before_query
             nautilus_core::UUID4::new(),
             UnixNanos::default(),
             Some(instrument_id),
+            None,
             None,
             None,
             None,
@@ -7073,6 +7108,7 @@ async fn test_position_reconciliation_rejects_unresolved_instrument_before_query
             None,
             None,
             None,
+            None,
         ))
         .await
         .unwrap_err();
@@ -7116,6 +7152,7 @@ async fn test_historical_algo_report_bypasses_regular_order_id_collision(
         None,
         Some(venue_order_id),
         Some(algo_order_query_params()),
+        None,
         None,
     );
 
@@ -7195,6 +7232,7 @@ async fn test_historical_algo_report_rejects_non_matching_history_result() {
         Some(VenueOrderId::from("123456789")),
         Some(algo_order_query_params()),
         None,
+        None,
     );
 
     let result = client.generate_order_status_report(&report).await.unwrap();
@@ -7243,6 +7281,7 @@ async fn test_historical_algo_report_client_id_not_found_returns_none() {
         None,
         None,
         None,
+        None,
     );
 
     let result = client.generate_order_status_report(&report).await.unwrap();
@@ -7287,6 +7326,7 @@ async fn test_unknown_order_id_collision_does_not_query_algo_by_venue_id() {
         Some(test_instrument_id()),
         Some(ClientOrderId::from("unknown-order-id")),
         Some(VenueOrderId::from("123456789")),
+        None,
         None,
         None,
     );
@@ -7342,6 +7382,7 @@ async fn test_cached_regular_order_id_collision_skips_algo_fallback() {
         Some(VenueOrderId::from("123456789")),
         None,
         None,
+        None,
     );
 
     let result = client.generate_order_status_report(&report).await.unwrap();
@@ -7383,6 +7424,7 @@ async fn test_algo_report_by_client_id_enriches_from_actual_order() {
         UnixNanos::default(),
         Some(test_instrument_id()),
         Some(ClientOrderId::from("test-algo-order-1")),
+        None,
         None,
         None,
         None,
@@ -7444,6 +7486,7 @@ async fn test_algo_report_by_client_id_falls_back_when_actual_order_enrichment_f
         None,
         None,
         None,
+        None,
     );
 
     let result = client
@@ -7497,6 +7540,7 @@ async fn test_algo_report_falls_back_when_actual_order_conversion_fails() {
         UnixNanos::default(),
         Some(test_instrument_id()),
         Some(ClientOrderId::from("test-algo-order-1")),
+        None,
         None,
         None,
         None,
@@ -7564,6 +7608,7 @@ async fn test_cached_algo_actual_order_id_uses_client_id_fallback() {
         Some(actual_order_id),
         None,
         None,
+        None,
     );
 
     let result = client.generate_order_status_report(&report).await.unwrap();
@@ -7615,6 +7660,7 @@ async fn test_query_order_bypasses_regular_order_id_collision() {
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
         Some(algo_order_query_params()),
+        None,
         None,
     );
 
@@ -7705,6 +7751,7 @@ async fn test_query_order_cached_algo_actual_id_uses_client_id_fallback() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     client.query_order(command).unwrap();
@@ -7767,6 +7814,7 @@ async fn test_query_order_cached_regular_id_collision_skips_algo_fallback() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     client.query_order(command).unwrap();
@@ -7807,6 +7855,7 @@ async fn test_report_generation_uses_binance_symbol_for_futures_symbol() {
         Some(VenueOrderId::from("12345")),
         None,
         None,
+        None,
     );
 
     client
@@ -7820,6 +7869,7 @@ async fn test_report_generation_uses_binance_symbol_for_futures_symbol() {
         UnixNanos::default(),
         true,
         Some(instrument_id),
+        None,
         None,
         None,
         None,
@@ -7846,6 +7896,7 @@ async fn test_report_generation_uses_binance_symbol_for_futures_symbol() {
         None,
         None,
         None,
+        None,
     );
 
     let task = client
@@ -7864,6 +7915,7 @@ async fn test_report_generation_uses_binance_symbol_for_futures_symbol() {
         None,
         None,
         None,
+        None,
     );
 
     client.generate_fill_reports(fills).await.unwrap();
@@ -7873,6 +7925,7 @@ async fn test_report_generation_uses_binance_symbol_for_futures_symbol() {
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
         Some(instrument_id),
+        None,
         None,
         None,
         None,
@@ -7925,6 +7978,7 @@ async fn test_generate_mass_status_includes_stable_fill_identity(
             UnixNanos::default(),
             UnixNanos::default(),
             false,
+            None,
         );
         cache
             .borrow_mut()
@@ -7950,6 +8004,7 @@ async fn test_generate_mass_status_includes_stable_fill_identity(
             UnixNanos::default(),
             UnixNanos::default(),
             false,
+            None,
         );
         cache
             .borrow_mut()
@@ -8403,6 +8458,7 @@ async fn test_generate_open_order_reports_restores_close_position_quantities() {
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
         true,
+        None,
         None,
         None,
         None,
@@ -9789,6 +9845,7 @@ fn update_cached_venue_order_id(
         None,
         None,
         false,
+        None,
     );
 
     cache
@@ -9999,6 +10056,7 @@ async fn test_mass_status_fails_on_required_commission(
             Some(end),
             None,
             None,
+            None,
         );
 
         let direct = client
@@ -10057,6 +10115,7 @@ async fn test_fill_reports_distinguish_excluded_and_unresolved_instruments(
             nautilus_core::UUID4::new(),
             get_atomic_clock_realtime().get_time_ns(),
             Some(instrument),
+            None,
             None,
             None,
             None,
@@ -10172,6 +10231,7 @@ async fn test_generate_fill_reports_filters_venue_order_id(
         bounded.then_some(now),
         None,
         None,
+        None,
     );
 
     let reports = client.generate_fill_reports(command.clone()).await.unwrap();
@@ -10267,6 +10327,7 @@ async fn test_generate_fill_reports_enforces_complete_history_boundary(
             Some(end),
             None,
             None,
+            None,
         ))
         .await;
 
@@ -10322,6 +10383,7 @@ async fn test_generate_fill_reports_rejects_end_only_range() {
             Some(UnixNanos::from(1_800_000_000_000_000_000)),
             None,
             None,
+            None,
         ))
         .await;
 
@@ -10370,6 +10432,7 @@ async fn test_generate_fill_reports_rejects_stale_command_boundary() {
             None,
             Some(start),
             Some(start + DurationNanos::from_millis(1)),
+            None,
             None,
             None,
         ))
@@ -10634,6 +10697,7 @@ async fn test_report_generation_without_instrument_matches_raw_symbol_responses(
         None,
         None,
         None,
+        None,
     );
 
     let order_reports = client
@@ -10660,6 +10724,7 @@ async fn test_report_generation_without_instrument_matches_raw_symbol_responses(
             None,
             None,
             None,
+            None,
         ))
         .await
         .unwrap();
@@ -10673,6 +10738,7 @@ async fn test_report_generation_without_instrument_matches_raw_symbol_responses(
     let positions = GeneratePositionStatusReports::new(
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
         None,
@@ -10726,6 +10792,7 @@ async fn test_position_report_generation_preserves_hedge_legs(
         .generate_position_status_reports(&GeneratePositionStatusReports::new(
             nautilus_core::UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
             None,
@@ -10960,6 +11027,7 @@ async fn test_position_report_task_uses_instrument_update_during_collection() {
         None,
         None,
         None,
+        None,
     );
 
     let task = client
@@ -11012,6 +11080,7 @@ async fn test_position_report_task_matches_inline_and_checks_cache_at_finish() {
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
         Some(test_instrument_id()),
+        None,
         None,
         None,
         None,
@@ -11132,6 +11201,7 @@ async fn test_position_report_failures_warn_with_count_and_mass_status_counts_he
     let command = GeneratePositionStatusReports::new(
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
         None,
@@ -11640,6 +11710,7 @@ fn add_triggered_stop_market_order_to_cache(
         UnixNanos::default(),
         UnixNanos::default(),
         true,
+        None,
     );
     order_any.apply(OrderEventAny::Accepted(accepted)).unwrap();
     let updated = OrderUpdated::new(
@@ -11658,6 +11729,7 @@ fn add_triggered_stop_market_order_to_cache(
         Some(Price::from("45000.00")),
         None,
         false,
+        None,
     );
     order_any.apply(OrderEventAny::Updated(updated)).unwrap();
 
@@ -11857,6 +11929,7 @@ fn submit_order_command_with_params(order: &OrderAny, params: Option<Params>) ->
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     )
 }
 
@@ -11885,6 +11958,7 @@ fn submit_order_list_command(orders: &[OrderAny]) -> SubmitOrderList {
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     )
 }
 
@@ -11900,6 +11974,7 @@ fn cancel_order_command(client_order_id: ClientOrderId) -> CancelOrder {
         UnixNanos::default(),
         None,
         None,
+        None,
     )
 }
 
@@ -11913,6 +11988,7 @@ fn cancel_order_command_without_venue_id(client_order_id: ClientOrderId) -> Canc
         None,
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     )
@@ -11931,6 +12007,7 @@ fn modify_order_command(client_order_id: ClientOrderId) -> ModifyOrder {
         None,
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     )
@@ -11954,6 +12031,7 @@ fn batch_cancel_order_command_from_cancels(cancels: Vec<CancelOrder>) -> BatchCa
         cancels,
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     )
@@ -12219,6 +12297,7 @@ async fn test_cancel_order_ws_uses_binance_symbol_for_futures_symbol() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     client.cancel_order(cancel_cmd).unwrap();
@@ -12388,6 +12467,7 @@ async fn test_cancel_order_ws_rejection_emits_cancel_rejected() {
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     );
 
     client.submit_order(submit_cmd).unwrap();
@@ -12403,6 +12483,7 @@ async fn test_cancel_order_ws_rejection_emits_cancel_rejected() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.cancel_order(cancel_cmd).unwrap();
@@ -12453,6 +12534,7 @@ async fn test_cancel_order_ws_local_venue_order_id_parse_failure_does_not_emit_c
         Some(VenueOrderId::from("not-a-number")),
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -12549,6 +12631,7 @@ async fn test_modify_order_ws_rejection_emits_modify_rejected() {
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     );
 
     client.submit_order(submit_cmd).unwrap();
@@ -12567,6 +12650,7 @@ async fn test_modify_order_ws_rejection_emits_modify_rejected() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.modify_order(modify_cmd).unwrap();
@@ -12722,6 +12806,7 @@ async fn test_submit_order_with_price_match_sends_price_match_and_omits_price() 
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     );
 
     client.submit_order(submit_cmd).unwrap();
@@ -13027,6 +13112,7 @@ async fn test_connect_restores_active_order_ownership(
                     None,
                     None,
                     false,
+                    None,
                 );
                 assert_eq!(event, expected);
             }
@@ -13052,6 +13138,7 @@ async fn test_connect_restores_active_order_ownership(
                     Some(PositionId::from(format!("{instrument}-LONG"))),
                     Some(Money::from("0 USDT")),
                     None,
+                    None,
                 );
 
                 assert_eq!(event, expected);
@@ -13068,6 +13155,7 @@ async fn test_connect_restores_active_order_ownership(
                     false,
                     Some(VenueOrderId::from("8886774")),
                     Some(account_id),
+                    None,
                     None,
                 );
                 assert_eq!(event, expected);
@@ -13278,6 +13366,7 @@ async fn test_query_account_does_not_block_within_runtime() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     let result = client.query_account(cmd);

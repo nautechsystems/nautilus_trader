@@ -325,6 +325,7 @@ async fn test_live_execution_cancel_on_disconnect() {
             UnixNanos::default(),
             None,
             None,
+            None,
         ))?;
         let updated = live_order_event(&mut events, client_order_id).await?;
 

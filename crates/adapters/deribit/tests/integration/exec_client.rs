@@ -1253,6 +1253,7 @@ async fn test_exec_portfolio_applies_explicit_zero_and_preserves_other_margins(
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .unwrap();
     apply_next_account_state(&mut rx, &cache).await;
@@ -2305,6 +2306,7 @@ async fn test_generate_order_status_report(
         venue_id.then_some(venue_order_id),
         None,
         None,
+        None,
     );
 
     let result = client.generate_order_status_report(&cmd).await;
@@ -2402,6 +2404,7 @@ async fn test_order_lookup_by_client_id_filters_history(
         None,
         None,
         None,
+        None,
     );
 
     let result = client.generate_order_status_report(&command).await;
@@ -2461,6 +2464,7 @@ async fn test_generate_order_status_report_requires_identifier() {
         UUID4::new(),
         UnixNanos::default(),
         Some(test_instrument_id()),
+        None,
         None,
         None,
         None,
@@ -2548,6 +2552,7 @@ async fn test_report_tasks_match_inline_fields() {
         Some(venue_order_id),
         None,
         None,
+        None,
     );
 
     let bulk = GenerateOrderStatusReports::new(
@@ -2555,6 +2560,7 @@ async fn test_report_tasks_match_inline_fields() {
         UnixNanos::default(),
         true,
         Some(btc),
+        None,
         None,
         None,
         None,
@@ -2640,6 +2646,7 @@ async fn test_report_tasks_match_inline_errors() {
         None,
         None,
         None,
+        None,
     );
 
     let inline_error = unconnected_client
@@ -2675,6 +2682,7 @@ async fn test_report_tasks_match_inline_errors() {
         Some(test_instrument_id()),
         None,
         Some(VenueOrderId::from("DERIBIT-ORDER-1")),
+        None,
         None,
         None,
     );
@@ -2758,6 +2766,7 @@ async fn test_report_tasks_apply_reconciliation_scope() {
         UnixNanos::default(),
         None,
         Some(ClientOrderId::from("BTC-OPEN")),
+        None,
         None,
         None,
         None,
@@ -3754,6 +3763,7 @@ async fn test_local_batch_cancel_validation_failure_emits_cancel_denied() {
         UnixNanos::default(),
         None,
         None,
+        None,
     ));
     assert!(result.is_ok());
 
@@ -4301,6 +4311,7 @@ fn submit_order_command(order: &OrderAny) -> SubmitOrder {
         UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     )
 }
 
@@ -4328,6 +4339,7 @@ fn submit_order_list_command(order_list_id: &str, orders: &[OrderAny]) -> Submit
         UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     )
 }
 
@@ -4341,6 +4353,7 @@ fn cancel_order_command(client_order_id: ClientOrderId) -> CancelOrder {
         Some(VenueOrderId::from("DERIBIT-ORDER-1")),
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     )
@@ -4370,6 +4383,7 @@ fn sized_modify_order_command(client_order_id: ClientOrderId, quantity: Quantity
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     )
@@ -4405,6 +4419,7 @@ fn cancel_all_orders_command() -> CancelAllOrders {
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     )
@@ -4560,6 +4575,7 @@ fn fill_command(
         UnixNanos::default(),
         instrument_id,
         venue_order_id,
+        None,
         None,
         None,
         None,
@@ -4843,6 +4859,7 @@ fn order_reports_command(open_only: bool) -> GenerateOrderStatusReports {
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -4851,6 +4868,7 @@ fn position_reports_command(instrument_id: Option<InstrumentId>) -> GeneratePosi
         UUID4::new(),
         UnixNanos::default(),
         instrument_id,
+        None,
         None,
         None,
         None,

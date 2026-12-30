@@ -697,16 +697,14 @@ impl LighterRawHttpClient {
             }
 
             // HTTP 405 is a Lighter rate-limit status like 429 per the docs, not a method error
-            if status == 429 || status == 405 {
+            if matches!(status, 405 | 429) {
                 return Err(LighterHttpError::RateLimit {
                     message: body,
                     retry_after,
                 });
             }
 
-            if let Ok(result) = serde_json::from_slice::<LighterResultCode>(&response.body)
-                && result.code != 200
-            {
+            if let Ok(result) = serde_json::from_slice::<LighterResultCode>(&response.body) {
                 Self::result_code_error(
                     result.code,
                     result.message.as_deref(),
@@ -761,7 +759,10 @@ impl LighterRawHttpClient {
                 message: message.unwrap_or("Lighter rate limit exceeded").to_string(),
                 retry_after,
             }),
-            code => Err(venue_error(code, message, default_message)),
+            code => Err(LighterHttpError::Venue {
+                code: i64::from(code),
+                message: message.unwrap_or(default_message).to_string(),
+            }),
         }
     }
 
@@ -839,7 +840,7 @@ fn multipart_form_bytes(fields: &[(&str, String)]) -> Vec<u8> {
 /// Nautilus domain data. Order-book discovery populates the shared [`MarketRegistry`].
 #[derive(Clone, Debug)]
 pub struct LighterHttpClient {
-    pub(crate) inner: Arc<LighterRawHttpClient>,
+    inner: Arc<LighterRawHttpClient>,
     market_registry: Arc<MarketRegistry>,
     clock: &'static AtomicTime,
 }
@@ -1006,7 +1007,7 @@ impl LighterHttpClient {
         config: &LighterBinaryOptionsConfig,
     ) -> LighterHttpResult<Vec<(InstrumentAny, LighterMarketStatus)>> {
         let events = self.fetch_binary_option_events(config).await?;
-        self.parse_binary_option_events(&events, Some(config), true)
+        self.parse_binary_option_events(&events, Some(config))
     }
 
     /// Recovers eligible binary option instruments (including inactive or settled markets) by
@@ -1033,7 +1034,7 @@ impl LighterHttpClient {
         };
 
         let events = self.fetch_binary_option_events(&recovery_config).await?;
-        self.parse_binary_option_events(&events, Some(&recovery_config), true)
+        self.parse_binary_option_events(&events, Some(&recovery_config))
     }
 
     pub(crate) async fn fetch_binary_option_events(
@@ -1056,13 +1057,12 @@ impl LighterHttpClient {
         self.request_events(&query).await
     }
 
-    pub(crate) fn parse_binary_option_events(
+    fn parse_binary_option_events(
         &self,
         events: &[LighterEvent],
         config: Option<&LighterBinaryOptionsConfig>,
-        apply: bool,
     ) -> LighterHttpResult<Vec<(InstrumentAny, LighterMarketStatus)>> {
-        self.parse_binary_option_events_with_lifecycle(events, config, apply)
+        self.parse_binary_option_events_with_lifecycle(events, config, true)
             .map(|items| {
                 items
                     .into_iter()
@@ -1092,20 +1092,10 @@ impl LighterHttpClient {
         apply: bool,
         ts_init: UnixNanos,
     ) -> LighterHttpResult<Vec<(InstrumentAny, BinaryOptionBookLifecycle)>> {
-        let detached;
-
-        let registry = if apply {
-            self.market_registry.as_ref()
-        } else {
-            detached = MarketRegistry::new_with_venue_and_settlement_currency(
-                self.market_registry.venue(),
-                self.market_registry.settlement_currency(),
-            );
-            &detached
-        };
-
-        parse_binary_option_events_with_lifecycle(registry, events, config, ts_init)
-            .map_err(LighterHttpError::from)
+        self.with_registry(apply, |registry| {
+            parse_binary_option_events_with_lifecycle(registry, events, config, ts_init)
+                .map_err(LighterHttpError::from)
+        })
     }
 
     async fn paginate_events_query(
@@ -1509,7 +1499,15 @@ impl LighterHttpClient {
         }
 
         let market_id = self.market_index(instrument)?;
-        let start_ms = start_nanos.map(|ns| (ns.as_u64() / 1_000_000) as i64);
+        let start_ms = start_nanos.map(|ns| ns.as_millis().cast_signed());
+
+        let filter = BinaryOptionTradePageFilter {
+            instrument,
+            start_nanos,
+            end_nanos,
+            limit,
+        };
+
         let mut cursor: Option<String> = None;
         let mut seen_cursors = AHashSet::new();
         let mut seen_trade_ids = AHashSet::<TradeId>::new();
@@ -1529,13 +1527,6 @@ impl LighterHttpClient {
 
             let response = self.inner.get_trades(&query).await?;
             if !response.trades.is_empty() {
-                let filter = BinaryOptionTradePageFilter {
-                    instrument,
-                    start_nanos,
-                    end_nanos,
-                    limit,
-                };
-
                 let (oldest_ms, limit_reached) = collect_binary_option_trade_page(
                     &response.trades,
                     &filter,
@@ -1553,15 +1544,10 @@ impl LighterHttpClient {
                 }
             }
 
-            let Some(next) = response.next_cursor else {
+            let Some(next) = response.next_cursor.filter(|cursor| !cursor.is_empty()) else {
                 reached_end = true;
                 break;
             };
-
-            if next.is_empty() {
-                reached_end = true;
-                break;
-            }
 
             if !seen_cursors.insert(next.clone()) {
                 return Err(LighterHttpError::Parse(format!(
@@ -1844,8 +1830,14 @@ impl LighterHttpClient {
     ///
     /// Returns an error if the request fails or supported markets contain no valid instruments.
     pub async fn request_instruments(&self) -> LighterHttpResult<Vec<InstrumentAny>> {
-        self.request_instruments_for_query(&LighterOrderBookDetailsQuery::default())
+        self.request_instruments_with_status()
             .await
+            .map(|instruments| {
+                instruments
+                    .into_iter()
+                    .map(|(instrument, _)| instrument)
+                    .collect()
+            })
     }
 
     /// Requests all instruments and their market statuses from Lighter order book metadata.
@@ -1856,8 +1848,11 @@ impl LighterHttpClient {
     pub async fn request_instruments_with_status(
         &self,
     ) -> LighterHttpResult<Vec<(InstrumentAny, LighterMarketStatus)>> {
-        self.request_instruments_with_status_for_query(&LighterOrderBookDetailsQuery::default())
-            .await
+        let response = self
+            .inner
+            .get_order_book_details(&LighterOrderBookDetailsQuery::default())
+            .await?;
+        self.parse_instrument_details(&response, true)
     }
 
     /// Requests a single instrument from Lighter order book metadata.
@@ -1958,53 +1953,33 @@ impl LighterHttpClient {
         .map_err(LighterHttpError::from)
     }
 
-    async fn request_instruments_for_query(
-        &self,
-        query: &LighterOrderBookDetailsQuery,
-    ) -> LighterHttpResult<Vec<InstrumentAny>> {
-        self.request_instruments_with_status_for_query(query)
-            .await
-            .map(|instruments| {
-                instruments
-                    .into_iter()
-                    .map(|(instrument, _)| instrument)
-                    .collect()
-            })
-    }
-
-    async fn request_instruments_with_status_for_query(
-        &self,
-        query: &LighterOrderBookDetailsQuery,
-    ) -> LighterHttpResult<Vec<(InstrumentAny, LighterMarketStatus)>> {
-        let response = self.inner.get_order_book_details(query).await?;
-        self.parse_instrument_details(&response, true)
-    }
-
     pub(crate) fn parse_instrument_details(
         &self,
         response: &LighterOrderBookDetails,
         apply: bool,
     ) -> LighterHttpResult<Vec<(InstrumentAny, LighterMarketStatus)>> {
-        let detached;
+        let ts_init = self.generate_ts_init();
+        self.with_registry(apply, |registry| {
+            parse_order_book_details_instruments_with_status(
+                registry,
+                &response.order_book_details,
+                &response.spot_order_book_details,
+                ts_init,
+            )
+            .map_err(LighterHttpError::from)
+        })
+    }
 
-        let registry = if apply {
-            self.market_registry.as_ref()
+    fn with_registry<T>(&self, apply: bool, f: impl FnOnce(&MarketRegistry) -> T) -> T {
+        if apply {
+            f(self.market_registry.as_ref())
         } else {
-            detached = MarketRegistry::new_with_venue_and_settlement_currency(
+            let detached = MarketRegistry::new_with_venue_and_settlement_currency(
                 self.market_registry.venue(),
                 self.market_registry.settlement_currency(),
             );
-            &detached
-        };
-
-        let ts_init = self.generate_ts_init();
-        parse_order_book_details_instruments_with_status(
-            registry,
-            &response.order_book_details,
-            &response.spot_order_book_details,
-            ts_init,
-        )
-        .map_err(LighterHttpError::from)
+            f(&detached)
+        }
     }
 
     fn parse_trades(
@@ -2298,13 +2273,6 @@ impl HistoryRange {
     }
 }
 
-fn venue_error(code: i32, message: Option<&str>, default_message: &str) -> LighterHttpError {
-    LighterHttpError::Venue {
-        code: i64::from(code),
-        message: message.unwrap_or(default_message).to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use nautilus_model::{
@@ -2479,5 +2447,180 @@ mod tests {
         assert_eq!(ticks[0].ts_init, ticks[0].ts_event);
         assert_eq!(ticks[1].trade_id.as_str(), "102");
         assert_eq!(ticks[1].ts_init, ticks[1].ts_event);
+    }
+
+    #[rstest]
+    fn test_parse_response_non_2xx_with_code_200_falls_through_to_http_error() {
+        use nautilus_network::http::{HttpStatus, StatusCode};
+        use tokio_util::bytes::Bytes;
+
+        let response = HttpResponse {
+            status: HttpStatus::new(StatusCode::BAD_REQUEST),
+            headers: HashMap::new(),
+            body: Bytes::from_static(br#"{"code":200,"message":"ok"}"#),
+        };
+
+        let err = LighterRawHttpClient::parse_response::<LighterOrderBookDetails>(&response)
+            .expect_err("non-2xx response must fail even with code 200 body");
+
+        match err {
+            LighterHttpError::Http { status, body, .. } => {
+                assert_eq!(status, 400);
+                assert_eq!(body, r#"{"code":200,"message":"ok"}"#);
+            }
+            other => panic!("expected Http error, was {other:?}"),
+        }
+    }
+
+    #[rstest]
+    fn test_with_registry_detached_preserves_deployment_and_leaves_live_registry_empty() {
+        use nautilus_model::{identifiers::Venue, types::Currency};
+
+        use crate::common::{deployment, enums::LighterDeployment};
+
+        let deployment_kind = LighterDeployment::Robinhood;
+        let expected_venue = deployment::venue(deployment_kind);
+        let expected_settlement = deployment::settlement_currency(deployment_kind);
+
+        let registry = Arc::new(MarketRegistry::new_with_venue_and_settlement_currency(
+            expected_venue,
+            expected_settlement,
+        ));
+
+        let raw_client =
+            LighterRawHttpClient::new(LighterEnvironment::Mainnet, None, 10, None).unwrap();
+        let client = LighterHttpClient::from_raw_with_registry(raw_client, registry);
+
+        let details_fixture = include_str!("../../test_data/http_order_book_details.json");
+        let details: LighterOrderBookDetails = serde_json::from_str(details_fixture).unwrap();
+        let parsed_details = client.parse_instrument_details(&details, false).unwrap();
+        assert!(!parsed_details.is_empty());
+        assert_eq!(parsed_details[0].0.id().venue, expected_venue);
+        assert_eq!(
+            parsed_details[0].0.settlement_currency(),
+            expected_settlement,
+        );
+        assert!(client.market_registry().is_empty());
+
+        let events_fixture = include_str!("../../test_data/http_binary_option_events.json");
+        let events: LighterEvents = serde_json::from_str(events_fixture).unwrap();
+        let custom_bo_venue = Venue::new("LIGHTER_BO_TEST");
+
+        let bo_registry = Arc::new(MarketRegistry::new_with_venue_and_settlement_currency(
+            custom_bo_venue,
+            Currency::USDC(),
+        ));
+
+        let bo_raw =
+            LighterRawHttpClient::new(LighterEnvironment::Mainnet, None, 10, None).unwrap();
+        let bo_client = LighterHttpClient::from_raw_with_registry(bo_raw, bo_registry);
+        let parsed_bo = bo_client
+            .parse_binary_option_events_with_lifecycle(&events.events, None, false)
+            .unwrap();
+        assert!(!parsed_bo.is_empty());
+        assert_eq!(parsed_bo[0].0.id().venue, custom_bo_venue);
+        assert_eq!(parsed_bo[0].0.settlement_currency(), Currency::USDC());
+        assert!(bo_client.market_registry().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_request_binary_option_trades_stops_before_second_page_when_oldest_precedes_start()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::{Json, Router, extract::State, routing::get};
+        use tokio::net::TcpListener;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let app = Router::new()
+            .route(
+                "/api/v1/trades",
+                get(|State(calls): State<Arc<AtomicUsize>>| async move {
+                    let count = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    assert_eq!(count, 1, "must stop before requesting page 2");
+                    Json(serde_json::json!({
+                        "code": 200,
+                        "next_cursor": "unused-page-2",
+                        "trades": [
+                            {
+                                "trade_id": 202,
+                                "tx_hash": "0x202",
+                                "type": "trade",
+                                "market_id": 4331,
+                                "size": "1.0",
+                                "price": "0.520",
+                                "usd_amount": "0.520",
+                                "ask_id": 1,
+                                "bid_id": 2,
+                                "ask_client_id": 0,
+                                "bid_client_id": 0,
+                                "ask_account_id": 1,
+                                "bid_account_id": 2,
+                                "is_maker_ask": true,
+                                "block_height": 100,
+                                "timestamp": 3_000,
+                                "transaction_time": 3_000_000
+                            },
+                            {
+                                "trade_id": 201,
+                                "tx_hash": "0x201",
+                                "type": "trade",
+                                "market_id": 4331,
+                                "size": "1.0",
+                                "price": "0.510",
+                                "usd_amount": "0.510",
+                                "ask_id": 3,
+                                "bid_id": 4,
+                                "ask_client_id": 0,
+                                "bid_client_id": 0,
+                                "ask_account_id": 1,
+                                "bid_account_id": 2,
+                                "is_maker_ask": true,
+                                "block_height": 99,
+                                "timestamp": 1_000,
+                                "transaction_time": 1_000_000
+                            }
+                        ]
+                    }))
+                }),
+            )
+            .with_state(calls.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = LighterHttpClient::new(
+            LighterEnvironment::Mainnet,
+            Some(format!("http://{addr}")),
+            10,
+            None,
+        )
+        .unwrap();
+        let fixture = include_str!("../../test_data/http_binary_option_events.json");
+        let events: LighterEvents = serde_json::from_str(fixture).unwrap();
+        let parsed = client
+            .parse_binary_option_events_with_lifecycle(&events.events, None, true)
+            .unwrap();
+        let (bo_instrument, _) = &parsed[0];
+
+        let ticks = client
+            .request_binary_option_trades(
+                bo_instrument,
+                Some(UnixNanos::from_millis(2_000)),
+                Some(UnixNanos::from_millis(4_000)),
+                None,
+            )
+            .await
+            .unwrap();
+
+        server.abort();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ticks.len(), 1);
+        assert_eq!(ticks[0].trade_id.as_str(), "202");
     }
 }

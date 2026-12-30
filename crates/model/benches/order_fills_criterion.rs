@@ -82,6 +82,7 @@ fn accepted_market_order(quantity: Quantity) -> MarketOrder {
         UnixNanos::default(),
         UnixNanos::default(),
         false,
+        None,
     );
 
     order.apply(OrderEventAny::Accepted(accepted)).unwrap();
@@ -110,6 +111,7 @@ fn fill_events(count: u64) -> Vec<OrderEventAny> {
                 i.into(),
                 i.into(),
                 false,
+                None,
                 None,
                 None,
                 None,

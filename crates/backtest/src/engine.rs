@@ -4440,6 +4440,7 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         ));
         let message = TradingCommandMessage::new(TURN_COMMAND_ENDPOINT.into(), command);
         SyncTradingCommandSender.execute(message);
@@ -4519,6 +4520,7 @@ mod tests {
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
         )));
     }
@@ -5199,6 +5201,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::default(),
             None,
+            None,
         )));
 
         {
@@ -5258,6 +5261,7 @@ mod tests {
             UnixNanos::from(1),
             None,
             None,
+            None,
         )));
 
         {
@@ -5313,6 +5317,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::default(),
             None,
+            None,
         )));
         engine.drain_command_queues().unwrap();
 
@@ -5332,6 +5337,7 @@ mod tests {
                 None,
                 UUID4::new(),
                 UnixNanos::from(1),
+                None,
                 None,
                 None,
             )));
@@ -5466,6 +5472,7 @@ mod tests {
                 UUID4::new(),
                 UnixNanos::default(),
                 None,
+                None,
             )));
             engine.drain_command_queues().unwrap();
             exchange.borrow_mut().process(UnixNanos::default());
@@ -5503,6 +5510,7 @@ mod tests {
                     UnixNanos::from(1),
                     None,
                     None,
+                    None,
                 )
             })
             .collect();
@@ -5515,6 +5523,7 @@ mod tests {
             modifies,
             UUID4::new(),
             UnixNanos::from(1),
+            None,
             None,
             None,
         )));
@@ -5571,6 +5580,7 @@ mod tests {
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
         )));
         engine.drain_command_queues().unwrap();
@@ -7178,6 +7188,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::default(),
             None,
+            None,
         );
 
         engine
@@ -7242,6 +7253,7 @@ mod tests {
             UUID4::new(),
             0.into(),
             None, // correlation_id
+            None, // causation_id
         )
     }
 
@@ -7663,6 +7675,7 @@ mod tests {
                 None,
                 UUID4::new(),
                 ts_now,
+                None,
                 None,
                 None,
             )));

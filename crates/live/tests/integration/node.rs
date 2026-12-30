@@ -8044,6 +8044,7 @@ pub(crate) mod serial_tests {
                 UUID4::new(),
                 UnixNanos::default(),
                 None,
+                None,
             );
 
             driver_cache
@@ -8298,6 +8299,7 @@ pub(crate) mod serial_tests {
                 UUID4::new(),
                 UnixNanos::default(),
                 None,
+                None,
             );
 
             driver_cache
@@ -8332,6 +8334,7 @@ pub(crate) mod serial_tests {
                 None,
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
             );
 
@@ -8521,6 +8524,7 @@ pub(crate) mod serial_tests {
             UUID4::new(),
             UnixNanos::default(),
             None,
+            None,
         );
 
         {
@@ -8645,6 +8649,7 @@ pub(crate) mod serial_tests {
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
         );
 
@@ -8842,6 +8847,7 @@ pub(crate) mod serial_tests {
             UUID4::new(),
             UnixNanos::default(),
             None,
+            None,
         );
 
         {
@@ -9017,6 +9023,7 @@ pub(crate) mod serial_tests {
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
         );
 

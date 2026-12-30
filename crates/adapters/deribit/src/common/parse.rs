@@ -1394,6 +1394,90 @@ mod tests {
     }
 
     #[rstest]
+    #[case::inverse(
+        "http_get_instrument_option_inverse.json",
+        InstrumentId::from("BTC-29JAN27-48000-C.DERIBIT"),
+        true,
+        (Currency::BTC(), Currency::USD()),
+        1_794_704_640_000,
+        (dec!(0.0001), dec!(0.005), dec!(0.0005)),
+        Quantity::from("0.1")
+    )]
+    #[case::linear(
+        "http_get_instrument_option_linear.json",
+        InstrumentId::from("BTC_USDC-29JAN27-48000-C.DERIBIT"),
+        false,
+        (Currency::USDC(), Currency::USDC()),
+        1_795_680_049_000,
+        (dec!(5.0), dec!(3000), dec!(20.0)),
+        Quantity::from("0.01")
+    )]
+    fn test_parse_option_instrument_with_tick_size_steps(
+        #[case] fixture: &str,
+        #[case] instrument_id: InstrumentId,
+        #[case] is_inverse: bool,
+        #[case] (quote_currency, strike_currency): (Currency, Currency),
+        #[case] creation_ms: u64,
+        #[case] (tick_size, above_price, step_tick_size): (Decimal, Decimal, Decimal),
+        #[case] size_increment: Quantity,
+    ) {
+        let json = load_test_json(fixture);
+        let response: DeribitJsonRpcResponse<DeribitInstrument> =
+            serde_json::from_slice(json.as_bytes()).unwrap();
+        let definition = response.result.unwrap();
+        let steps = definition.tick_size_steps.as_ref().unwrap();
+        let ts_init = UnixNanos::new(1_798_572_284_000_000_000);
+        let ts_event = extract_server_timestamp(response.us_out).unwrap();
+
+        let Some(InstrumentAny::CryptoOption(option)) =
+            parse_deribit_instrument_any(&definition, ts_init, ts_event).unwrap()
+        else {
+            panic!("Expected CryptoOption for {instrument_id}");
+        };
+
+        assert_eq!(definition.tick_size, tick_size);
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].above_price, above_price);
+        assert_eq!(steps[0].tick_size, step_tick_size);
+        assert_eq!(option.id, instrument_id);
+        assert_eq!(option.raw_symbol, instrument_id.symbol);
+        assert_eq!(option.underlying, Currency::BTC());
+        assert_eq!(option.underlying_instrument_id, None);
+        assert_eq!(option.option_kind, OptionKind::Call);
+        assert_eq!(option.strike_price.as_decimal(), dec!(48000));
+        assert_eq!(option.strike_currency, strike_currency);
+        assert_eq!(option.quote_currency, quote_currency);
+        assert_eq!(option.settlement_currency, quote_currency);
+        assert_eq!(option.is_inverse, is_inverse);
+        assert_eq!(option.premium_style, None);
+        assert_eq!(option.exercise_style, Some(ExerciseStyle::European));
+        assert_eq!(option.settlement_type, None);
+        assert_eq!(option.activation_ns, UnixNanos::from_millis(creation_ms));
+        assert_eq!(
+            option.expiration_ns,
+            UnixNanos::from_millis(1_801_209_600_000)
+        );
+        assert_eq!(option.price_precision, tick_size.scale() as u8);
+        assert_eq!(option.size_precision, size_increment.precision);
+        assert_eq!(option.price_increment.as_decimal(), tick_size);
+        assert_eq!(option.size_increment, size_increment);
+        assert_eq!(option.multiplier, Quantity::from(1));
+        assert_eq!(option.lot_size, size_increment);
+        assert_eq!(option.max_quantity, None);
+        assert_eq!(option.min_quantity, Some(size_increment));
+        assert_eq!(option.max_notional, None);
+        assert_eq!(option.min_notional, None);
+        assert_eq!(option.max_price, None);
+        assert_eq!(option.min_price, None);
+        assert_eq!(option.margin_init, Decimal::ZERO);
+        assert_eq!(option.margin_maint, Decimal::ZERO);
+        assert_eq!(option.tick_scheme, None);
+        assert_eq!(option.info, None);
+        assert_eq!(option.ts_event, ts_event);
+        assert_eq!(option.ts_init, ts_init);
+    }
+
+    #[rstest]
     fn test_parse_account_state_with_positions() {
         let json_data = load_test_json("http_get_account_summaries.json");
         let response: DeribitJsonRpcResponse<DeribitAccountSummariesResponse> =

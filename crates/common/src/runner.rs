@@ -1151,6 +1151,7 @@ mod tests {
             UnixNanos::from(1),
             None,
             None,
+            None,
         ));
         let message =
             TradingCommandMessage::new(MessagingSwitchboard::exec_engine_execute(), command);

@@ -241,8 +241,18 @@ async fn test_exec_client_retries_empty_instruments_on_reconnect() {
 
     client.start().unwrap();
     client.connect().await.unwrap();
-    let command =
-        GeneratePositionStatusReports::new(UUID4::new(), 0.into(), None, None, None, None, None);
+
+    let command = GeneratePositionStatusReports::new(
+        UUID4::new(),
+        0.into(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+
     let reports = client.generate_position_status_reports(&command).await;
     client.disconnect().await.unwrap();
     client.stop().unwrap();
@@ -615,6 +625,7 @@ async fn test_connect_restores_order_before_first_stream_fill(
         UUID4::new(),
         UnixNanos::from(11),
         UnixNanos::from(12),
+        None,
     );
     cache
         .borrow_mut()
@@ -633,6 +644,7 @@ async fn test_connect_restores_order_before_first_stream_fill(
             UnixNanos::from(13),
             UnixNanos::from(14),
             false,
+            None,
         );
         cache
             .borrow_mut()
@@ -833,6 +845,7 @@ async fn test_reconciled_acceptance_suppresses_duplicate_stream_acceptance() {
         1.into(),
         2.into(),
         true,
+        None,
     ));
     msgbus::publish_order_event("events.order.S-001".into(), &accepted);
     let mut fill = load_test_data("ws_order_partially_filled.json");
@@ -892,6 +905,7 @@ async fn test_reconciled_acceptance_suppresses_duplicate_stream_acceptance() {
         3.into(),
         4.into(),
         true,
+        None,
     ));
     msgbus::publish_order_event("events.order.S-001".into(), &accepted);
     client.connect().await.unwrap();
@@ -1217,6 +1231,7 @@ async fn test_query_account_does_not_block_within_runtime() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client
@@ -1347,6 +1362,7 @@ async fn test_generate_order_status_reports_cleans_terminal_tracking(
         None,
         None,
         None,
+        None,
     );
 
     let single_cmd = GenerateOrderStatusReport::new(
@@ -1355,6 +1371,7 @@ async fn test_generate_order_status_reports_cleans_terminal_tracking(
         Some(InstrumentId::from("EURUSD-PERP.AX")),
         Some(filled_client_order_id),
         Some(filled_venue_order_id),
+        None,
         None,
         None,
     );
@@ -2033,6 +2050,7 @@ async fn test_live_authoritative_reconciliation_sandbox() {
         Some(VenueOrderId::new(&order.oid)),
         None,
         None,
+        None,
     );
     let report = client
         .generate_order_status_report(&command)
@@ -2057,6 +2075,7 @@ async fn test_live_authoritative_reconciliation_sandbox() {
             None,
             None,
             None,
+            None,
         ))
         .await
         .unwrap();
@@ -2070,6 +2089,7 @@ async fn test_live_authoritative_reconciliation_sandbox() {
             Some(VenueOrderId::new("O-00000000000000000000000000")),
             None,
             None,
+            None,
         ))
         .await
         .unwrap();
@@ -2079,6 +2099,7 @@ async fn test_live_authoritative_reconciliation_sandbox() {
         .generate_position_status_reports(&GeneratePositionStatusReports::new(
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
             None,
@@ -2136,12 +2157,25 @@ async fn test_live_report_tasks_sandbox() {
         Some(VenueOrderId::from("O-01ARZ3NDEKTSV4RRFFQ69G5FAV")),
         None,
         None,
+        None,
     );
-    let orders =
-        GenerateOrderStatusReports::new(UUID4::new(), now, false, None, None, None, None, None);
-    let fills = GenerateFillReports::new(UUID4::new(), now, None, None, None, None, None, None);
+
+    let orders = GenerateOrderStatusReports::new(
+        UUID4::new(),
+        now,
+        false,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let fills =
+        GenerateFillReports::new(UUID4::new(), now, None, None, None, None, None, None, None);
     let positions =
-        GeneratePositionStatusReports::new(UUID4::new(), now, None, None, None, None, None);
+        GeneratePositionStatusReports::new(UUID4::new(), now, None, None, None, None, None, None);
     let task = client.generate_order_status_report_task(&single).unwrap();
     tokio::spawn(task.collection).await.unwrap();
     let single = (task.finish)().expect("sandbox single order reports");
@@ -2517,6 +2551,7 @@ async fn test_live_mass_status_recovers_cached_flat_position_sandbox() {
         None,
         None,
         None,
+        None,
     );
     let live_positions = client.generate_position_status_reports(&cmd).await.unwrap();
     assert!(
@@ -2788,6 +2823,7 @@ async fn test_startup_reconciles_ax_replaced_orders_by_venue_id(
                     None,
                     None,
                     false,
+                    None,
                 )))
                 .unwrap();
         } else {
@@ -2803,6 +2839,7 @@ async fn test_startup_reconciles_ax_replaced_orders_by_venue_id(
                     UnixNanos::default(),
                     false,
                     Some(parent_id),
+                    None,
                     None,
                 )))
                 .unwrap();
@@ -3528,6 +3565,7 @@ async fn test_generate_order_status_reports_open_only_uses_open_orders() {
         None,
         None,
         None,
+        None,
     );
     let reports = client.generate_order_status_reports(&cmd).await.unwrap();
 
@@ -3643,6 +3681,7 @@ async fn test_generate_order_status_reports_filters() {
         None,
         None,
         None,
+        None,
     );
     let reports = client
         .generate_order_status_reports(&cmd)
@@ -3660,6 +3699,7 @@ async fn test_generate_order_status_reports_filters() {
         None,
         None,
         None,
+        None,
     );
     let reports = client.generate_order_status_reports(&cmd).await.unwrap();
     assert_eq!(reports.len(), 1);
@@ -3669,6 +3709,7 @@ async fn test_generate_order_status_reports_filters() {
         UUID4::new(),
         UnixNanos::default(),
         true,
+        None,
         None,
         None,
         None,
@@ -3704,6 +3745,7 @@ async fn test_generate_order_status_reports_filters() {
         None,
         None,
         None,
+        None,
     );
     let reports = client.generate_order_status_reports(&cmd).await.unwrap();
     assert_eq!(reports.len(), 4);
@@ -3722,6 +3764,7 @@ async fn test_generate_order_status_reports_filters() {
         false,
         None,
         Some(UnixNanos::from(1_704_067_202_000_000_000_u64)),
+        None,
         None,
         None,
         None,
@@ -3777,6 +3820,7 @@ async fn test_generate_order_status_reports_reads_all_partial_pages() {
         UUID4::new(),
         UnixNanos::default(),
         false,
+        None,
         None,
         None,
         None,
@@ -3838,6 +3882,7 @@ async fn test_generate_order_status_reports_rejects_duplicate_order_ids() {
         None,
         None,
         None,
+        None,
     );
     let error = client
         .generate_order_status_reports(&cmd)
@@ -3882,6 +3927,7 @@ async fn test_generate_order_status_reports_rejects_repeated_cursor() {
         None,
         None,
         None,
+        None,
     );
     let error = client
         .generate_order_status_reports(&cmd)
@@ -3919,6 +3965,7 @@ async fn test_generate_order_status_reports_forwards_historical_bounds() {
         None,
         Some(start),
         Some(end),
+        None,
         None,
         None,
     );
@@ -4025,6 +4072,7 @@ async fn test_generate_fill_reports_filters() {
         None,
         None,
         None,
+        None,
     );
     let reports = client
         .generate_fill_reports(cmd)
@@ -4042,6 +4090,7 @@ async fn test_generate_fill_reports_filters() {
         None,
         None,
         None,
+        None,
     );
     let reports = client.generate_fill_reports(cmd).await.unwrap();
     assert_eq!(reports.len(), 1);
@@ -4053,6 +4102,7 @@ async fn test_generate_fill_reports_filters() {
         UnixNanos::default(),
         None,
         Some(VenueOrderId::new("OID-A")),
+        None,
         None,
         None,
         None,
@@ -4098,6 +4148,7 @@ async fn test_generate_fill_reports_reads_all_cursor_pages() {
     let cmd = GenerateFillReports::new(
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
         None,
@@ -4156,6 +4207,7 @@ async fn test_generate_fill_reports_rejects_duplicate_trade_ids() {
         None,
         None,
         None,
+        None,
     );
     let error = client.generate_fill_reports(cmd).await.unwrap_err();
 
@@ -4195,6 +4247,7 @@ async fn test_generate_fill_reports_rejects_ambiguous_fill_classification() {
     let cmd = GenerateFillReports::new(
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
         None,
@@ -4251,6 +4304,7 @@ async fn test_generate_fill_reports_rounds_sub_cent_fee_to_usd_precision() {
             None,
             None,
             None,
+            None,
         ))
         .await
         .expect("generate_fill_reports");
@@ -4292,6 +4346,7 @@ async fn test_generate_fill_reports_rejects_unrepresentable_fee() {
         .generate_fill_reports(GenerateFillReports::new(
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
             None,
@@ -4970,6 +5025,7 @@ async fn test_generate_position_status_reports_filters() {
         None,
         None,
         None,
+        None,
     );
 
     let reports = client
@@ -4991,6 +5047,7 @@ async fn test_generate_position_status_reports_filters() {
         UUID4::new(),
         UnixNanos::default(),
         Some(InstrumentId::from("XAU-PERP.AX")),
+        None,
         None,
         None,
         None,
@@ -5031,6 +5088,7 @@ async fn test_modify_order_without_venue_order_id_emits_denial() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     let command_id = cmd.command_id;
@@ -5079,6 +5137,7 @@ async fn test_modify_order_with_trigger_price_is_denied_before_http() {
         Some(Price::from("50000.00")),
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -5147,6 +5206,7 @@ async fn test_modify_order_with_fractional_quantity_is_denied_before_http() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     let command_id = cmd.command_id;
@@ -5203,6 +5263,7 @@ async fn test_modify_order_while_disconnected_emits_local_denial() {
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -5566,6 +5627,7 @@ async fn test_submit_order_list_forwards_self_trade_param_to_each_order() {
         Some(params),
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
     );
 
@@ -6092,6 +6154,7 @@ async fn test_submit_order_skips_closed_order() {
         UnixNanos::default(),
         false,
         false,
+        None,
     );
     order
         .apply(OrderEventAny::Rejected(rejected))

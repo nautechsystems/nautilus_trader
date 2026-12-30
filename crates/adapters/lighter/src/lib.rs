@@ -59,6 +59,7 @@
 //! - [Rust examples](https://github.com/nautechsystems/nautilus_trader/tree/develop/crates/adapters/lighter/examples)
 //! - [Python examples](https://github.com/nautechsystems/nautilus_trader/tree/develop/examples/live/lighter)
 
+#![recursion_limit = "256"]
 #![warn(rustc::all)]
 #![deny(unsafe_code)]
 #![deny(nonstandard_style)]

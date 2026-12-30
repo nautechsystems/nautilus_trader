@@ -47,6 +47,7 @@ from nautilus_trader.backtest import BacktestNode
 from nautilus_trader.backtest import BacktestRunConfig
 from nautilus_trader.backtest import BacktestVenueConfig
 from nautilus_trader.common import ImportableActorConfig
+from nautilus_trader.config import RiskEngineConfig
 from nautilus_trader.core import UUID4
 from nautilus_trader.execution import MakerTakerFeeModel
 from nautilus_trader.execution import StaticLatencyModel
@@ -541,6 +542,66 @@ def test_node_routes_orders_through_native_algorithm(
         assert {order.exec_algorithm_id for order in orders} == {algorithm_id}
         assert len({order.exec_spawn_id for order in orders}) == 1
         assert [order.is_primary for order in orders].count(True) == 1
+    finally:
+        node.dispose()
+
+
+@pytest.mark.parametrize("paced", [False, True])
+def test_split_child_rate_limit_in_backtest(tmp_path: Path, paced: bool) -> None:
+    """
+    Test that pacing avoids throttling and exhaustion denies only the unsent remainder.
+    """
+    engine = BacktestEngineConfig(
+        bypass_logging=True,
+        run_analysis=False,
+        risk_engine=RiskEngineConfig(max_order_submit_rate="1/00:00:01"),
+    )
+
+    node, config, instrument, quotes = _build_component_node(tmp_path, quote_count=6, engine=engine)
+
+    params = {
+        "max_child_qty": "0.04",
+        "max_retries": "1",
+        "retry_delay_secs": "0.25",
+        "retry_max_elapsed_secs": "2",
+    }
+
+    if paced:
+        params["min_interval_secs"] = "1"
+
+    try:
+        node.add_exec_algorithm(config.id, SplitAlgorithm(ExecutionAlgorithmConfig()))
+        node.add_strategy(
+            config.id,
+            RoutedOrderProbe(
+                RoutedOrderProbeConfig(
+                    instrument_id=str(instrument.id),
+                    trade_size="0.10000",
+                    exec_algorithm_id="SPLIT",
+                    exec_algorithm_params=params,
+                ),
+            ),
+        )
+        node.run()
+        orders = node.get_engine_cache(config.id).orders()
+        primary = next(order for order in orders if order.is_primary)
+        children = [order for order in orders if order.is_spawned]
+
+        assert {order.exec_spawn_id for order in orders} == {primary.client_order_id}
+        if paced:
+            assert sorted(order.ts_last for order in orders) == [
+                quote.ts_event for quote in quotes[:3]
+            ]
+            assert {order.status for order in orders} == {OrderStatus.FILLED}
+            assert primary.quantity.as_decimal() == Decimal("0.02")
+        else:
+            denied = [order for order in children if order.status == OrderStatus.DENIED]
+            assert len(children) == 3
+            assert len(denied) == 2
+            assert {order.last_event.reason for order in denied} == {"RATE_LIMIT_EXCEEDED"}
+            assert primary.last_event.reason == "RATE_LIMIT_RETRY_EXHAUSTED"
+            assert primary.quantity.as_decimal() == Decimal("0.06")
+            assert sum(order.filled_qty.as_decimal() for order in orders) == Decimal("0.04")
     finally:
         node.dispose()
 

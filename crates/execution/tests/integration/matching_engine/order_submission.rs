@@ -1994,6 +1994,7 @@ fn cancel_all_orders(instrument: &InstrumentAny) -> CancelAllOrders {
         UnixNanos::default(),
         None,
         None,
+        None,
     )
 }
 

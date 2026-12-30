@@ -259,22 +259,15 @@ impl TxInfoJson {
         tx: &UpdateLeverageTxInfo,
         signed: &impl AsRef<[u8]>,
     ) -> anyhow::Result<String> {
-        let attrs = tx.validated_attributes()?;
-        let mut out = String::with_capacity(256);
-        out.push('{');
-        write_ctx_lead(&mut out, tx.context);
-        write_kv_i64(&mut out, "MarketIndex", tx.market_index);
-        write_kv_u64(
-            &mut out,
-            "InitialMarginFraction",
-            u64::from(tx.initial_margin_fraction),
-        ); // u16 widens to u64
-        write_kv_u64(&mut out, "MarginMode", u64::from(tx.margin_mode));
-        write_ctx_tail(&mut out, tx.context);
-        write_sig(&mut out, signed);
-        write_attributes(&mut out, &attrs);
-        out.push('}');
-        Ok(out)
+        render_tx_info(tx, signed, 256, |out| {
+            write_kv_i64(out, "MarketIndex", tx.market_index);
+            write_kv_u64(
+                out,
+                "InitialMarginFraction",
+                u64::from(tx.initial_margin_fraction),
+            );
+            write_kv_u64(out, "MarginMode", u64::from(tx.margin_mode));
+        })
     }
 
     /// Render a signed `CreateOrder` to its JSON payload.
@@ -286,16 +279,9 @@ impl TxInfoJson {
         tx: &CreateOrderTxInfo,
         signed: &impl AsRef<[u8]>,
     ) -> anyhow::Result<String> {
-        let attrs = tx.validated_attributes()?;
-        let mut out = String::with_capacity(384);
-        out.push('{');
-        write_ctx_lead(&mut out, tx.context);
-        write_order_info(&mut out, &tx.order);
-        write_ctx_tail(&mut out, tx.context);
-        write_sig(&mut out, signed);
-        write_attributes(&mut out, &attrs);
-        out.push('}');
-        Ok(out)
+        render_tx_info(tx, signed, 384, |out| {
+            write_order_info(out, &tx.order);
+        })
     }
 
     /// Render a signed `CreateGroupedOrders` to its JSON payload.
@@ -307,30 +293,23 @@ impl TxInfoJson {
         tx: &CreateGroupedOrdersTxInfo,
         signed: &impl AsRef<[u8]>,
     ) -> anyhow::Result<String> {
-        let attrs = tx.validated_attributes()?;
-        let mut out = String::with_capacity(256 + tx.orders.len() * 256);
-        out.push('{');
-        write_ctx_lead(&mut out, tx.context);
-        write_kv_u64(&mut out, "GroupingType", u64::from(tx.grouping_type as u8));
-        out.push_str("\"Orders\":[");
+        render_tx_info(tx, signed, 256 + tx.orders.len() * 256, |out| {
+            write_kv_u64(out, "GroupingType", u64::from(tx.grouping_type as u8));
+            out.push_str("\"Orders\":[");
 
-        for (index, order) in tx.orders.iter().enumerate() {
-            if index != 0 {
-                out.push(',');
+            for (index, order) in tx.orders.iter().enumerate() {
+                if index != 0 {
+                    out.push(',');
+                }
+
+                out.push('{');
+                write_order_info(out, order);
+                out.pop();
+                out.push('}');
             }
 
-            out.push('{');
-            write_order_info(&mut out, order);
-            out.pop();
-            out.push('}');
-        }
-
-        out.push_str("],");
-        write_ctx_tail(&mut out, tx.context);
-        write_sig(&mut out, signed);
-        write_attributes(&mut out, &attrs);
-        out.push('}');
-        Ok(out)
+            out.push_str("],");
+        })
     }
 
     /// Render a signed `ModifyOrder` to its JSON payload.
@@ -342,20 +321,13 @@ impl TxInfoJson {
         tx: &ModifyOrderTxInfo,
         signed: &impl AsRef<[u8]>,
     ) -> anyhow::Result<String> {
-        let attrs = tx.validated_attributes()?;
-        let mut out = String::with_capacity(320);
-        out.push('{');
-        write_ctx_lead(&mut out, tx.context);
-        write_kv_i64(&mut out, "MarketIndex", tx.market_index);
-        write_kv_i64(&mut out, "Index", tx.index);
-        write_kv_i64(&mut out, "BaseAmount", tx.base_amount);
-        write_kv_u64(&mut out, "Price", u64::from(tx.price));
-        write_kv_u64(&mut out, "TriggerPrice", u64::from(tx.trigger_price));
-        write_ctx_tail(&mut out, tx.context);
-        write_sig(&mut out, signed);
-        write_attributes(&mut out, &attrs);
-        out.push('}');
-        Ok(out)
+        render_tx_info(tx, signed, 320, |out| {
+            write_kv_i64(out, "MarketIndex", tx.market_index);
+            write_kv_i64(out, "Index", tx.index);
+            write_kv_i64(out, "BaseAmount", tx.base_amount);
+            write_kv_u64(out, "Price", u64::from(tx.price));
+            write_kv_u64(out, "TriggerPrice", u64::from(tx.trigger_price));
+        })
     }
 
     /// Render a signed `CancelOrder` to its JSON payload.
@@ -367,17 +339,10 @@ impl TxInfoJson {
         tx: &CancelOrderTxInfo,
         signed: &impl AsRef<[u8]>,
     ) -> anyhow::Result<String> {
-        let attrs = tx.validated_attributes()?;
-        let mut out = String::with_capacity(256);
-        out.push('{');
-        write_ctx_lead(&mut out, tx.context);
-        write_kv_i64(&mut out, "MarketIndex", tx.market_index);
-        write_kv_i64(&mut out, "Index", tx.index);
-        write_ctx_tail(&mut out, tx.context);
-        write_sig(&mut out, signed);
-        write_attributes(&mut out, &attrs);
-        out.push('}');
-        Ok(out)
+        render_tx_info(tx, signed, 256, |out| {
+            write_kv_i64(out, "MarketIndex", tx.market_index);
+            write_kv_i64(out, "Index", tx.index);
+        })
     }
 
     /// Render a signed `CancelAllOrders` to its JSON payload.
@@ -389,17 +354,10 @@ impl TxInfoJson {
         tx: &CancelAllOrdersTxInfo,
         signed: &impl AsRef<[u8]>,
     ) -> anyhow::Result<String> {
-        let attrs = tx.validated_attributes()?;
-        let mut out = String::with_capacity(256);
-        out.push('{');
-        write_ctx_lead(&mut out, tx.context);
-        write_kv_u64(&mut out, "TimeInForce", u64::from(tx.time_in_force));
-        write_kv_i64(&mut out, "Time", tx.scheduled_time_ms);
-        write_ctx_tail(&mut out, tx.context);
-        write_sig(&mut out, signed);
-        write_attributes(&mut out, &attrs);
-        out.push('}');
-        Ok(out)
+        render_tx_info(tx, signed, 256, |out| {
+            write_kv_u64(out, "TimeInForce", u64::from(tx.time_in_force));
+            write_kv_i64(out, "Time", tx.scheduled_time_ms);
+        })
     }
 
     /// Render a signed `ApproveIntegrator` to its JSON payload.
@@ -453,6 +411,26 @@ impl TxInfoJson {
         out.push('}');
         Ok(out)
     }
+}
+
+#[inline]
+fn render_tx_info<T: LighterTx>(
+    tx: &T,
+    signed: &impl AsRef<[u8]>,
+    capacity: usize,
+    write_body: impl FnOnce(&mut String),
+) -> anyhow::Result<String> {
+    let attrs = tx.validated_attributes()?;
+    let ctx = tx.context();
+    let mut out = String::with_capacity(capacity);
+    out.push('{');
+    write_ctx_lead(&mut out, ctx);
+    write_body(&mut out);
+    write_ctx_tail(&mut out, ctx);
+    write_sig(&mut out, signed);
+    write_attributes(&mut out, &attrs);
+    out.push('}');
+    Ok(out)
 }
 
 fn write_ctx_lead(out: &mut String, ctx: TxContext) {

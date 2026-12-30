@@ -39,7 +39,7 @@ impl OrderFillVoided {
     /// a non-reopened correction is an authoritative terminal order void.
     #[expect(clippy::too_many_arguments)]
     #[new]
-    #[pyo3(signature = (trader_id, strategy_id, instrument_id, client_order_id, venue_order_id, account_id, correction_id, trade_id, voided_qty, order_side, order_type, last_px, currency, liquidity_side, event_id, ts_event, ts_init, reconciliation, is_reopened=false, commission_voided=None, position_id=None, reason=None, info=None))]
+    #[pyo3(signature = (trader_id, strategy_id, instrument_id, client_order_id, venue_order_id, account_id, correction_id, trade_id, voided_qty, order_side, order_type, last_px, currency, liquidity_side, event_id, ts_event, ts_init, reconciliation, is_reopened=false, commission_voided=None, position_id=None, reason=None, info=None, causation_id=None))]
     fn py_new(
         trader_id: TraderId,
         strategy_id: StrategyId,
@@ -64,6 +64,7 @@ impl OrderFillVoided {
         position_id: Option<PositionId>,
         reason: Option<&str>,
         info: Option<IndexMap<String, String>>,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self::new(
             trader_id,
@@ -89,6 +90,7 @@ impl OrderFillVoided {
             ts_init.into(),
             reconciliation,
             is_reopened,
+            causation_id,
         )
     }
 

@@ -2711,6 +2711,7 @@ async fn test_connect_restores_active_order_ownership(
                     None,
                     None,
                     false,
+                    None,
                 );
                 assert_eq!(event, expected);
             }
@@ -2736,6 +2737,7 @@ async fn test_connect_restores_active_order_ownership(
                     None,
                     Some(Money::from("0 USDT")),
                     None,
+                    None,
                 );
                 assert_eq!(event, expected);
             }
@@ -2751,6 +2753,7 @@ async fn test_connect_restores_active_order_ownership(
                     false,
                     Some(VenueOrderId::from("12345678")),
                     Some(account_id),
+                    None,
                     None,
                 );
                 assert_eq!(event, expected);
@@ -2861,6 +2864,7 @@ async fn test_connect_restores_order_canceled_after_offline_replacement(
         false,
         Some(current_id),
         Some(account_id),
+        None,
         None,
     );
     assert_eq!(event, expected);
@@ -3008,6 +3012,7 @@ async fn test_connect_restores_replacement_history(
                     None,
                     None,
                     false,
+                    None,
                 ))
             }
             ("filled", OrderEventAny::Filled(event)) => OrderEventAny::Filled(OrderFilled::new(
@@ -3031,6 +3036,7 @@ async fn test_connect_restores_replacement_history(
                 None,
                 Some(Money::from("0 USDT")),
                 None,
+                None,
             )),
             ("canceled", OrderEventAny::Canceled(event)) => {
                 OrderEventAny::Canceled(OrderCanceled::new(
@@ -3044,6 +3050,7 @@ async fn test_connect_restores_replacement_history(
                     false,
                     Some(current_id),
                     Some(account_id),
+                    None,
                     None,
                 ))
             }
@@ -3218,6 +3225,7 @@ async fn test_connect_restores_replacement_from_trade(
                     None,
                     None,
                     false,
+                    None,
                 ))
             }
             ("replacement_fill", OrderEventAny::Filled(event)) => {
@@ -3241,6 +3249,7 @@ async fn test_connect_restores_replacement_from_trade(
                     false,
                     None,
                     Some(Money::from("0.01 USDT")),
+                    None,
                     None,
                 ))
             }
@@ -3266,6 +3275,7 @@ async fn test_connect_restores_replacement_from_trade(
                     None,
                     Some(Money::from("0.01 USDT")),
                     None,
+                    None,
                 ))
             }
             ("canceled", OrderEventAny::Canceled(event)) => {
@@ -3280,6 +3290,7 @@ async fn test_connect_restores_replacement_from_trade(
                     false,
                     Some(current_id),
                     Some(account_id),
+                    None,
                     None,
                 ))
             }
@@ -3386,6 +3397,7 @@ async fn test_connect_restores_quote_qty_normalization(#[case] quote_qty: &str) 
         None,
         None,
         false,
+        None,
     );
     assert_eq!(event, expected);
     let normalized = cache
@@ -3424,6 +3436,7 @@ async fn test_connect_restores_quote_qty_normalization(#[case] quote_qty: &str) 
         false,
         None,
         Some(Money::from("0.01 USDT")),
+        None,
         None,
     );
     assert_eq!(event, expected);
@@ -4139,6 +4152,7 @@ async fn test_spot_order_report_tasks_match_inline() {
         None,
         None,
         None,
+        None,
     );
 
     let inline = client.generate_order_status_reports(&open).await.unwrap();
@@ -4179,6 +4193,7 @@ async fn test_generate_fill_reports_uses_supported_order_cursor_query() {
         Some(VenueOrderId::from("12345")),
         Some(UnixNanos::from(now_ns - 60_000_000_000)),
         Some(UnixNanos::from(now_ns)),
+        None,
         None,
         None,
     );
@@ -4248,6 +4263,7 @@ async fn test_generate_fill_reports_rejects_reversed_time_range() {
         None,
         Some(UnixNanos::from(now_ns)),
         Some(UnixNanos::from(now_ns - 1_000_000)),
+        None,
         None,
         None,
     );
@@ -5406,10 +5422,13 @@ async fn test_cancel_all_orders_suppresses_terminal_response_replay() {
             UnixNanos::default(),
             None,
             None,
+            None,
         )
     };
 
-    client.cancel_all_orders(command()).unwrap();
+    let first_command = command();
+    let first_command_id = first_command.command_id;
+    client.cancel_all_orders(first_command).unwrap();
     let event = recv_until(&mut rx, |event| matches!(event,
         ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) if canceled.client_order_id == cid
     )).await;
@@ -5430,6 +5449,7 @@ async fn test_cancel_all_orders_suppresses_terminal_response_replay() {
         Some(VenueOrderId::from("12345")),
         Some(account_id),
         None,
+        Some(first_command_id),
     );
     assert_eq!(canceled, expected);
     client.cancel_all_orders(command()).unwrap();
@@ -5487,6 +5507,7 @@ async fn test_cancel_all_orders_generates_canceled_events() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.cancel_all_orders(cancel_all_cmd).unwrap();
@@ -5541,6 +5562,7 @@ async fn test_cancel_all_orders_generates_canceled_events() {
             None,
             nautilus_core::UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -5614,6 +5636,7 @@ async fn test_cancel_order_generates_canceled_event() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.cancel_order(cancel_cmd).unwrap();
@@ -6290,6 +6313,7 @@ async fn assert_cancel_recovers_unbound_replacement(
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .unwrap();
     } else {
@@ -6298,6 +6322,7 @@ async fn assert_cancel_recovers_unbound_replacement(
             UnixNanos::default(),
             true,
             Some(test_instrument_id()),
+            None,
             None,
             None,
             None,
@@ -7727,6 +7752,7 @@ async fn test_reconcile_held_spot_replacement_chain(#[case] resolution: HeldSpot
                     UnixNanos::default(),
                     None,
                     None,
+                    None,
                 ))
                 .unwrap();
 
@@ -7751,6 +7777,7 @@ async fn test_reconcile_held_spot_replacement_chain(#[case] resolution: HeldSpot
                     None,
                     nautilus_core::UUID4::new(),
                     UnixNanos::default(),
+                    None,
                     None,
                     None,
                 ))
@@ -8733,6 +8760,7 @@ async fn test_local_cancel_failure_does_not_emit_cancel_rejected() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     client.cancel_order(cancel_cmd).unwrap();
@@ -8864,6 +8892,7 @@ async fn test_local_modify_failure_emits_modify_denied() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     client.modify_order(modify_cmd).unwrap();
@@ -8915,6 +8944,7 @@ async fn test_batch_cancel_failure_preserves_owning_strategies() {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             )
         })
         .collect::<Vec<_>>();
@@ -8928,6 +8958,7 @@ async fn test_batch_cancel_failure_preserves_owning_strategies() {
             cancels.clone(),
             nautilus_core::UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -9025,6 +9056,7 @@ async fn test_sided_cancel_all_cancels_matching_side_individually(
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .unwrap();
 
@@ -9092,6 +9124,7 @@ async fn test_sided_cancel_all_with_empty_cache_sends_nothing() {
             Some(OrderSide::Buy),
             nautilus_core::UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -9240,6 +9273,7 @@ async fn test_query_account_does_not_block_within_runtime() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     let result = client.query_account(query_cmd);
@@ -9284,6 +9318,7 @@ async fn test_query_order_missing_order_emits_no_order_report() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.query_order(query_cmd).unwrap();
@@ -9359,6 +9394,7 @@ async fn test_query_order_recovers_missing_spot_fill(
         Some(venue_order_id),
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -9575,6 +9611,7 @@ fn add_open_order_to_cache(
         UnixNanos::default(),
         UnixNanos::default(),
         false,
+        None,
     );
     cache
         .borrow_mut()
@@ -9670,6 +9707,7 @@ fn submit_order_command(order: &OrderAny) -> SubmitOrder {
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     )
 }
 
@@ -9717,6 +9755,7 @@ fn submit_order_list_command(orders: &[OrderAny]) -> SubmitOrderList {
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     )
 }
 
@@ -9730,6 +9769,7 @@ fn cancel_order_command(client_order_id: ClientOrderId) -> CancelOrder {
         Some(VenueOrderId::from("12345")),
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     )
@@ -9748,6 +9788,7 @@ fn modify_order_command(client_order_id: ClientOrderId) -> ModifyOrder {
         None,
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     )

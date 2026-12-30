@@ -52,7 +52,6 @@ use nautilus_model::{
     identifiers::AccountId,
     types::{AccountBalance, Currency},
 };
-use parking_lot::Mutex;
 use rust_decimal::Decimal;
 use ustr::Ustr;
 
@@ -73,7 +72,9 @@ use super::{
 /// the upsert semantics keep us correct if that ever changes.
 #[derive(Debug)]
 pub(crate) struct LighterAccountStateReconciler {
-    inner: Mutex<ReconcilerInner>,
+    assets: BTreeMap<Ustr, LighterAsset>,
+    user_stats: Option<LighterUserStats>,
+    assets_seen: bool,
     settlement_currency: Currency,
 }
 
@@ -83,14 +84,6 @@ impl Default for LighterAccountStateReconciler {
     }
 }
 
-#[derive(Debug, Default)]
-struct ReconcilerInner {
-    assets: BTreeMap<Ustr, LighterAsset>,
-    user_stats: Option<LighterUserStats>,
-    assets_seen: bool,
-    user_stats_seen: bool,
-}
-
 impl LighterAccountStateReconciler {
     pub(crate) fn new() -> Self {
         Self::new_with_settlement_currency(Currency::get_or_create_crypto("USDC"))
@@ -98,39 +91,36 @@ impl LighterAccountStateReconciler {
 
     pub(crate) fn new_with_settlement_currency(settlement_currency: Currency) -> Self {
         Self {
-            inner: Mutex::new(ReconcilerInner::default()),
+            assets: BTreeMap::new(),
+            user_stats: None,
+            assets_seen: false,
             settlement_currency,
         }
     }
 
     /// Clear all cached state. Use before re-subscribing on a new WS
     /// session so the next emission reflects only fresh frames.
-    pub(crate) fn reset(&self) {
-        let mut inner = self.inner.lock();
-        inner.assets.clear();
-        inner.user_stats = None;
-        inner.assets_seen = false;
-        inner.user_stats_seen = false;
+    pub(crate) fn reset(&mut self) {
+        self.assets.clear();
+        self.user_stats = None;
+        self.assets_seen = false;
     }
 
     /// Update the asset snapshot from an `account_all_assets` frame.
     ///
     /// Upsert per-key: each entry in `assets` overwrites any prior entry
     /// with the same key; keys absent from this frame are retained.
-    pub(crate) fn update_assets(&self, assets: &AHashMap<Ustr, LighterAsset>) {
-        let mut inner = self.inner.lock();
+    pub(crate) fn update_assets(&mut self, assets: &AHashMap<Ustr, LighterAsset>) {
         for (key, asset) in assets {
-            inner.assets.insert(*key, asset.clone());
+            self.assets.insert(*key, asset.clone());
         }
 
-        inner.assets_seen = true;
+        self.assets_seen = true;
     }
 
     /// Update the perp-rollup snapshot from a `user_stats` frame.
-    pub(crate) fn update_user_stats(&self, stats: &LighterUserStats) {
-        let mut inner = self.inner.lock();
-        inner.user_stats = Some(stats.clone());
-        inner.user_stats_seen = true;
+    pub(crate) fn update_user_stats(&mut self, stats: &LighterUserStats) {
+        self.user_stats = Some(stats.clone());
     }
 
     /// Build the unified [`AccountState`] from the current snapshots.
@@ -144,16 +134,15 @@ impl LighterAccountStateReconciler {
         ts_event: UnixNanos,
         ts_init: UnixNanos,
     ) -> Option<anyhow::Result<AccountState>> {
-        let inner = self.inner.lock();
-        if !inner.both_seen() {
+        if !self.assets_seen {
             return None;
         }
 
-        let stats = inner.user_stats.as_ref()?;
+        let stats = self.user_stats.as_ref()?;
 
-        let mut balances = Vec::with_capacity(inner.assets.len());
+        let mut balances = Vec::with_capacity(self.assets.len());
 
-        for asset in inner.assets.values() {
+        for asset in self.assets.values() {
             let mut balance = match account_balance_from_lighter_asset(asset) {
                 Ok(balance) => balance,
                 Err(e) => return Some(Err(e)),
@@ -187,12 +176,6 @@ impl LighterAccountStateReconciler {
         Some(Ok(build_unified_account_state(
             balances, margin, account_id, ts_event, ts_init,
         )))
-    }
-}
-
-impl ReconcilerInner {
-    fn both_seen(&self) -> bool {
-        self.assets_seen && self.user_stats_seen
     }
 }
 
@@ -249,24 +232,42 @@ mod tests {
 
     #[rstest]
     fn reconciler_refuses_emit_until_both_streams_seen() {
-        let r = LighterAccountStateReconciler::new();
+        let mut assets_first = LighterAccountStateReconciler::new();
         assert!(
-            r.build_state(account_id(), UnixNanos::default(), UnixNanos::default())
+            assets_first
+                .build_state(account_id(), UnixNanos::default(), UnixNanos::default())
                 .is_none()
         );
 
         // Only assets so far: still no emit.
-        r.update_assets(&asset_map(usdc_asset("10.0", "0.0", "40.0")));
+        assets_first.update_assets(&asset_map(usdc_asset("10.0", "0.0", "40.0")));
         assert!(
-            r.build_state(account_id(), UnixNanos::default(), UnixNanos::default())
+            assets_first
+                .build_state(account_id(), UnixNanos::default(), UnixNanos::default())
                 .is_none()
         );
 
         // user_stats lands: emit unblocked.
-        r.update_user_stats(&user_stats("40.0", "40.0", "0.0"));
-        let state = r
+        assets_first.update_user_stats(&user_stats("40.0", "40.0", "0.0"));
+        let state = assets_first
             .build_state(account_id(), UnixNanos::default(), UnixNanos::default())
             .expect("ready")
+            .expect("ok");
+        assert_eq!(state.account_type, AccountType::Margin);
+
+        // Symmetric check: only user_stats without assets must also withhold emission.
+        let mut stats_first = LighterAccountStateReconciler::new();
+        stats_first.update_user_stats(&user_stats("40.0", "40.0", "0.0"));
+        assert!(
+            stats_first
+                .build_state(account_id(), UnixNanos::default(), UnixNanos::default())
+                .is_none()
+        );
+
+        stats_first.update_assets(&asset_map(usdc_asset("10.0", "0.0", "40.0")));
+        let state = stats_first
+            .build_state(account_id(), UnixNanos::default(), UnixNanos::default())
+            .expect("ready after assets arrive")
             .expect("ok");
         assert_eq!(state.account_type, AccountType::Margin);
     }
@@ -275,7 +276,7 @@ mod tests {
     fn reconciler_emission_is_stream_order_invariant() {
         // Assets-first-then-stats and stats-first-then-assets must both
         // produce the same merged state.
-        let r1 = LighterAccountStateReconciler::new();
+        let mut r1 = LighterAccountStateReconciler::new();
         r1.update_assets(&asset_map(usdc_asset("10.0", "0.0", "40.0")));
         r1.update_user_stats(&user_stats("40.0", "40.0", "0.0"));
         let s1 = r1
@@ -283,7 +284,7 @@ mod tests {
             .expect("ready")
             .expect("ok");
 
-        let r2 = LighterAccountStateReconciler::new();
+        let mut r2 = LighterAccountStateReconciler::new();
         r2.update_user_stats(&user_stats("40.0", "40.0", "0.0"));
         r2.update_assets(&asset_map(usdc_asset("10.0", "0.0", "40.0")));
         let s2 = r2
@@ -300,7 +301,7 @@ mod tests {
     #[rstest]
     fn reconciler_merges_spot_and_perp_into_one_balance() {
         // Total includes spot funds, while venue availability bounds funding checks
-        let r = LighterAccountStateReconciler::new();
+        let mut r = LighterAccountStateReconciler::new();
         r.update_assets(&asset_map(usdc_asset("10.0", "0.0", "40.0")));
         r.update_user_stats(&user_stats("40.0", "40.0", "0.0"));
 
@@ -328,7 +329,7 @@ mod tests {
     #[rstest]
     fn reconciler_tracks_position_open_via_user_stats_drift() {
         // Venue availability reserves the position margin in the settlement balance
-        let r = LighterAccountStateReconciler::new();
+        let mut r = LighterAccountStateReconciler::new();
         r.update_assets(&asset_map(usdc_asset("10.0", "0.0", "40.0")));
         r.update_user_stats(&user_stats("40.0", "35.0", "12.50"));
 
@@ -359,7 +360,7 @@ mod tests {
         #[case] spot_locked: &str,
         #[case] expected_free: &str,
     ) {
-        let r = LighterAccountStateReconciler::new_with_settlement_currency(currency);
+        let mut r = LighterAccountStateReconciler::new_with_settlement_currency(currency);
         let mut asset = usdc_asset("100", spot_locked, "900");
         asset.symbol = Ustr::from(&currency.to_string());
         let mut assets = asset_map(asset);
@@ -417,7 +418,7 @@ mod tests {
 
     #[rstest]
     fn reconciler_uses_configured_settlement_currency_for_margin() {
-        let r = LighterAccountStateReconciler::new_with_settlement_currency(Currency::USDG());
+        let mut r = LighterAccountStateReconciler::new_with_settlement_currency(Currency::USDG());
         r.update_assets(&AHashMap::new());
         r.update_user_stats(&user_stats("40.0", "35.0", "12.50"));
 
@@ -449,7 +450,7 @@ mod tests {
             },
         );
 
-        let r = LighterAccountStateReconciler::new();
+        let mut r = LighterAccountStateReconciler::new();
         r.update_assets(&first_frame);
         r.update_user_stats(&user_stats("40.0", "40.0", "0.0"));
 
@@ -471,8 +472,22 @@ mod tests {
 
     #[rstest]
     fn reconciler_reset_clears_snapshots() {
-        let r = LighterAccountStateReconciler::new();
-        r.update_assets(&asset_map(usdc_asset("10.0", "0.0", "40.0")));
+        let mut r = LighterAccountStateReconciler::new();
+        let mut initial_assets = asset_map(usdc_asset("10.0", "0.0", "40.0"));
+        initial_assets.insert(
+            Ustr::from("1"),
+            LighterAsset {
+                symbol: Ustr::from("ETH"),
+                asset_id: 1,
+                balance: Decimal::from_str("2.5").unwrap(),
+                locked_balance: Decimal::ZERO,
+                margin_balance: Decimal::ZERO,
+                margin_mode: Ustr::from("disabled"),
+                multiplier: None,
+            },
+        );
+
+        r.update_assets(&initial_assets);
         r.update_user_stats(&user_stats("40.0", "40.0", "0.0"));
         assert!(
             r.build_state(account_id(), UnixNanos::default(), UnixNanos::default())
@@ -484,5 +499,28 @@ mod tests {
             r.build_state(account_id(), UnixNanos::default(), UnixNanos::default())
                 .is_none()
         );
+
+        // After reset, user_stats alone must remain blocked because assets_seen was cleared.
+        r.update_user_stats(&user_stats("40.0", "40.0", "0.0"));
+        assert!(
+            r.build_state(account_id(), UnixNanos::default(), UnixNanos::default())
+                .is_none()
+        );
+
+        // After another reset, fresh USDC-only assets + user_stats must not retain pre-reset ETH.
+        r.reset();
+        r.update_assets(&asset_map(usdc_asset("10.0", "0.0", "40.0")));
+        assert!(
+            r.build_state(account_id(), UnixNanos::default(), UnixNanos::default())
+                .is_none()
+        );
+
+        r.update_user_stats(&user_stats("40.0", "40.0", "0.0"));
+        let state = r
+            .build_state(account_id(), UnixNanos::default(), UnixNanos::default())
+            .expect("ready after both post-reset streams")
+            .expect("ok");
+        assert_eq!(state.balances.len(), 1);
+        assert_eq!(state.balances[0].currency.code.as_str(), "USDC");
     }
 }

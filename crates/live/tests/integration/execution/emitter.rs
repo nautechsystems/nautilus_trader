@@ -140,6 +140,7 @@ fn test_emit_order_filled_preserves_fields(
         commission,
         liquidity_side,
         ts_event,
+        None,
     );
 
     let ExecutionEvent::Order(OrderEventAny::Filled(actual)) = rx.try_recv().unwrap() else {
@@ -193,6 +194,7 @@ fn test_emit_order_updated_preserves_fields(mut emitter: ExecutionEventEmitter, 
         trigger_price,
         protection_price,
         ts_event,
+        None,
     );
 
     let ExecutionEvent::Order(OrderEventAny::Updated(actual)) = rx.try_recv().unwrap() else {
@@ -227,11 +229,11 @@ fn test_try_emit_order_submitted_reports_sender_errors(
     mut emitter: ExecutionEventEmitter,
     order: OrderAny,
 ) {
-    let uninitialized = emitter.try_emit_order_submitted(&order).unwrap_err();
+    let uninitialized = emitter.try_emit_order_submitted(&order, None).unwrap_err();
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     emitter.set_sender(tx);
     drop(rx);
-    let closed = emitter.try_emit_order_submitted(&order).unwrap_err();
+    let closed = emitter.try_emit_order_submitted(&order, None).unwrap_err();
 
     assert_eq!(
         uninitialized.to_string(),

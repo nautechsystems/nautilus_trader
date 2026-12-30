@@ -74,28 +74,8 @@ pub fn trailing_stop_calculate(
     // not yet materialized it stays `None` here so the offset candidate below becomes the
     // initial trigger on the first update (matches v1 `TrailingStopCalculator`).
     let mut trigger_price = trigger_px.or(order.trigger_price());
-
-    let maybe_move = |current: &mut Option<Price>,
-                      candidate: Price,
-                      better: fn(Price, Price) -> bool|
-     -> Option<Price> {
-        match current {
-            Some(p) if better(candidate, *p) => {
-                *current = Some(candidate);
-                Some(candidate)
-            }
-            None => {
-                *current = Some(candidate);
-                Some(candidate)
-            }
-            _ => None,
-        }
-    };
-
-    let better_price: fn(Price, Price) -> bool = match order_side {
-        OrderSide::Buy => |c, p| c < p,
-        OrderSide::Sell => |c, p| c > p,
-    };
+    let mut new_trigger_price = None;
+    let mut new_limit_price = None;
 
     let compute = |offset: Decimal, basis: Price| {
         trailing_stop_calculate_with_last(
@@ -112,45 +92,32 @@ pub fn trailing_stop_calculate(
             last.ok_or(TrailingStopError::MissingLast)?
         }
         TriggerType::Default | TriggerType::BidAsk | TriggerType::LastOrBidAsk => {
-            let (bid, ask) = (
-                bid.ok_or(TrailingStopError::MissingBid)?,
-                ask.ok_or(TrailingStopError::MissingAsk)?,
-            );
-
-            match order_side {
-                OrderSide::Buy => ask,
-                OrderSide::Sell => bid,
-            }
+            let bid = bid.ok_or(TrailingStopError::MissingBid)?;
+            let ask = ask.ok_or(TrailingStopError::MissingAsk)?;
+            quote_basis(order_side, bid, ask)
         }
         _ => return Err(TrailingStopError::UnsupportedTriggerType(trigger_type)),
     };
 
-    let cand_trigger = compute(trailing_offset, basis)?;
-    let mut new_trigger_price = maybe_move(&mut trigger_price, cand_trigger, better_price);
-    let mut new_limit_price = None;
+    let mut apply_basis = |basis: Price| -> Result<(), TrailingStopError> {
+        let cand_trigger = compute(trailing_offset, basis)?;
+        new_trigger_price = improve_trailing_price(&mut trigger_price, cand_trigger, order_side)
+            .or(new_trigger_price);
 
-    if let Some(limit_offset) = limit_offset {
-        let cand_limit = compute(limit_offset, basis)?;
-        new_limit_price = maybe_move(&mut limit_price, cand_limit, better_price);
-    }
-
-    if trigger_type != TriggerType::LastOrBidAsk {
-        return Ok((new_trigger_price, new_limit_price));
-    }
-
-    let last = last.ok_or(TrailingStopError::MissingLast)?;
-    let cand_trigger = compute(trailing_offset, last)?;
-    let updated = maybe_move(&mut trigger_price, cand_trigger, better_price);
-    if updated.is_some() {
-        new_trigger_price = updated;
-    }
-
-    if let Some(limit_offset) = limit_offset {
-        let cand_limit = compute(limit_offset, last)?;
-        let updated = maybe_move(&mut limit_price, cand_limit, better_price);
-        if updated.is_some() {
-            new_limit_price = updated;
+        if let Some(limit_offset) = limit_offset {
+            let cand_limit = compute(limit_offset, basis)?;
+            new_limit_price = improve_trailing_price(&mut limit_price, cand_limit, order_side)
+                .or(new_limit_price);
         }
+
+        Ok(())
+    };
+
+    apply_basis(basis)?;
+
+    if trigger_type == TriggerType::LastOrBidAsk {
+        let last = last.ok_or(TrailingStopError::MissingLast)?;
+        apply_basis(last)?;
     }
 
     Ok((new_trigger_price, new_limit_price))
@@ -224,11 +191,7 @@ pub fn trailing_stop_calculate_with_bid_ask(
     bid: Price,
     ask: Price,
 ) -> Result<Price, TrailingStopError> {
-    let basis = match side {
-        OrderSide::Buy => ask,
-        OrderSide::Sell => bid,
-    };
-
+    let basis = quote_basis(side, bid, ask);
     trailing_stop_calculate_with_last(price_increment, trailing_offset_type, side, offset, basis)
 }
 
@@ -262,4 +225,29 @@ impl From<CorrectnessError> for TrailingStopError {
     fn from(source: CorrectnessError) -> Self {
         Self::InvalidPrice(Box::new(source))
     }
+}
+
+const fn quote_basis(side: OrderSide, bid: Price, ask: Price) -> Price {
+    match side {
+        OrderSide::Buy => ask,
+        OrderSide::Sell => bid,
+    }
+}
+
+fn improve_trailing_price(
+    current: &mut Option<Price>,
+    candidate: Price,
+    side: OrderSide,
+) -> Option<Price> {
+    let is_better = current.is_none_or(|price| match side {
+        OrderSide::Buy => candidate < price,
+        OrderSide::Sell => candidate > price,
+    });
+
+    if !is_better {
+        return None;
+    }
+
+    *current = Some(candidate);
+    Some(candidate)
 }

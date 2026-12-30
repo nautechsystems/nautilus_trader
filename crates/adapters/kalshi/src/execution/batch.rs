@@ -753,6 +753,7 @@ mod tests {
                     Decimal::new(75, 2),
                     None,
                     &submission.emitter,
+                    Some(submission.command_id),
                 )
                 .unwrap();
             state.epoch = Some(submission.epoch);

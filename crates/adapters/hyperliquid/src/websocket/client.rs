@@ -77,7 +77,7 @@ use crate::{
             extract_error_message, extract_inner_error, extract_inner_errors,
             normalize_or_validate_wire_price, order_to_hyperliquid_request_with_optional_decimals,
             parse_outcome_symbol, time_in_force_to_hyperliquid_tif, validate_derived_price,
-            validate_order_time_in_force,
+            validate_order_instructions, validate_order_type_instructions,
         },
     },
     config::HyperliquidBookFeed,
@@ -952,11 +952,11 @@ impl HyperliquidWebSocketClient {
     /// order), or `None` when the venue deferred the order without an oid (for
     /// example a `waitingForFill` trigger child): the order stays `SUBMITTED`
     /// until the user-events stream delivers the first `OrderAccepted`.
-    /// An order whose time in force the venue cannot represent fails before posting.
     ///
     /// # Errors
     ///
-    /// Returns an error if the order is invalid, the request fails, or the venue rejects the order.
+    /// Returns an error if the order fails validation before posting, including an unsupported time in
+    /// force or post-only instruction. Request failures and venue rejections also return errors.
     #[allow(
         clippy::too_many_arguments,
         reason = "matches the Python and HTTP order submit surface"
@@ -1097,13 +1097,13 @@ impl HyperliquidWebSocketClient {
     /// order. Deferred trigger children of a `normalTpsl` bracket are absent
     /// from the result; they stay `SUBMITTED` until the user-events stream
     /// delivers an `OrderAccepted` with the real oid.
-    /// An order whose time in force the venue cannot represent prevents posting the batch.
     ///
     /// # Errors
     ///
-    /// Returns an error if any quantity is quote-denominated: this raw path has no cached market
-    /// data for a quote-to-base conversion, so such orders must be submitted through the execution
-    /// client instead.
+    /// Returns an error if any order cannot be validated or converted before posting, including
+    /// orders with a display quantity, a post-only trigger limit, or a quote-denominated quantity.
+    /// Only the execution client has the market data for quote-to-base conversion.
+    /// Request failures and venue rejections also return errors.
     pub async fn submit_orders(
         &self,
         signer: &HyperliquidHttpClient,
@@ -1121,12 +1121,8 @@ impl HyperliquidWebSocketClient {
                 )));
             }
 
-            validate_order_time_in_force(
-                order.order_type(),
-                order.time_in_force(),
-                order.is_post_only(),
-            )
-            .map_err(|e| HyperliquidError::bad_request(e.to_string()))?;
+            validate_order_instructions(order)
+                .map_err(|e| HyperliquidError::bad_request(e.to_string()))?;
             let instrument_id = order.instrument_id();
             let symbol = instrument_id.symbol.inner();
             let asset = signer.get_asset_index_for_symbol(symbol).ok_or_else(|| {
@@ -1466,7 +1462,9 @@ impl HyperliquidWebSocketClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if the venue cannot represent the replacement's time in force.
+    /// Returns an error if the modify target or replacement order fails validation before posting,
+    /// including an unsupported time in force or post-only instruction. Request failures and venue
+    /// rejections also return errors.
     #[allow(
         clippy::too_many_arguments,
         reason = "matches the Python and HTTP order modify surface"
@@ -3113,7 +3111,7 @@ fn hyperliquid_order_kind(
     normalize_prices_enabled: bool,
     price_precision: Option<u8>,
 ) -> HyperliquidResult<HyperliquidExchangeOrderKind> {
-    validate_order_time_in_force(order_type, time_in_force, post_only)
+    validate_order_type_instructions(order_type, time_in_force, post_only)
         .map_err(|e| HyperliquidError::bad_request(e.to_string()))?;
 
     match order_type {

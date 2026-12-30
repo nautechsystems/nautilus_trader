@@ -28,7 +28,7 @@ mod spread;
 mod tests;
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     cmp::min,
     fmt::Debug,
     mem,
@@ -173,6 +173,7 @@ pub struct OrderMatchingEngine {
     expiration_processed: bool,
     option_settlement_failed: bool,
     option_settlement_warning: Option<&'static str>,
+    causation_id: Cell<Option<UUID4>>,
 }
 
 impl Debug for OrderMatchingEngine {
@@ -274,6 +275,7 @@ impl OrderMatchingEngine {
             expiration_processed: false,
             option_settlement_failed: false,
             option_settlement_warning: None,
+            causation_id: Cell::new(None),
         }
     }
 
@@ -2381,6 +2383,48 @@ impl OrderMatchingEngine {
         ))
     }
 
+    fn with_causation<R>(
+        &mut self,
+        causation_id: Option<UUID4>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        struct CausationGuard<'a> {
+            engine: &'a mut OrderMatchingEngine,
+            previous: Option<UUID4>,
+        }
+
+        impl Drop for CausationGuard<'_> {
+            fn drop(&mut self) {
+                self.engine.causation_id.set(self.previous);
+            }
+        }
+
+        let previous = self.causation_id.replace(causation_id);
+
+        let guard = CausationGuard {
+            engine: self,
+            previous,
+        };
+
+        f(guard.engine)
+    }
+
+    /// Processes an order with an optional originating command or event causation ID.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an OTO child order references a missing or non-OTO parent.
+    pub fn process_order_with_causation(
+        &mut self,
+        order: &mut OrderAny,
+        account_id: AccountId,
+        causation_id: Option<UUID4>,
+    ) {
+        self.with_causation(causation_id, |engine| {
+            engine.process_order(order, account_id);
+        });
+    }
+
     /// Processes a new order submission.
     ///
     /// Validates the order against instrument precision, expiration, and contingency
@@ -2409,6 +2453,12 @@ impl OrderMatchingEngine {
     ///
     /// Panics if a released child references a missing or non-OTO parent.
     pub fn process_oto_command(&mut self, command: &OtoCommand) {
+        self.with_causation(command.causation_id(), |engine| {
+            engine.process_oto_command_inner(command);
+        });
+    }
+
+    fn process_oto_command_inner(&mut self, command: &OtoCommand) {
         match command {
             OtoCommand::Release {
                 client_order_id,
@@ -2490,6 +2540,23 @@ impl OrderMatchingEngine {
         }
     }
 
+    /// Resizes the OTO children of a parent matched by this engine against `quantity` under an
+    /// explicit originating `causation_id`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a linked child order is missing from the cache.
+    pub fn process_oto_resize_with_causation(
+        &mut self,
+        parent_order_id: ClientOrderId,
+        quantity: Quantity,
+        causation_id: Option<UUID4>,
+    ) {
+        self.with_causation(causation_id, |engine| {
+            engine.process_oto_resize(parent_order_id, quantity);
+        });
+    }
+
     fn process_order_received(
         &mut self,
         order: &mut OrderAny,
@@ -2514,11 +2581,13 @@ impl OrderMatchingEngine {
         // Expiration terminalizes other resting orders even without a fresh market tick
         // The arriving order receives its own rejection or contingent cancellation
         let ts_now = self.clock.borrow().timestamp_ns();
-        self.check_instrument_expiration(
-            ts_now,
-            self.config.defer_option_settlement,
-            &[order.client_order_id()],
-        );
+        self.with_causation(None, |engine| {
+            engine.check_instrument_expiration(
+                ts_now,
+                engine.config.defer_option_settlement,
+                &[order.client_order_id()],
+            );
+        });
 
         // The fill of an earlier order in its list can end or resize this one before it is received
         let Some(snapshot) = self.order_snapshot(order.client_order_id()) else {
@@ -3040,6 +3109,7 @@ impl OrderMatchingEngine {
             None,
             None,
             false,
+            self.causation_id.get(),
         );
         let event = OrderEventAny::Updated(update);
 
@@ -3235,6 +3305,12 @@ impl OrderMatchingEngine {
 
     /// Processes an order cancel command.
     pub fn process_cancel(&mut self, command: &CancelOrder, account_id: AccountId) {
+        self.with_causation(Some(command.command_id), |engine| {
+            engine.process_cancel_inner(command, account_id);
+        });
+    }
+
+    fn process_cancel_inner(&mut self, command: &CancelOrder, account_id: AccountId) {
         // A parked OTO child is held by this engine without being in the core
         if !self.core.order_exists(command.client_order_id)
             && !self
@@ -3316,6 +3392,18 @@ impl OrderMatchingEngine {
     /// Processes a cancel all orders command for an instrument, leaving `excluded` untouched,
     /// including when canceling an order cascades into its contingent orders.
     pub fn process_cancel_all_excluding(
+        &mut self,
+        command: &CancelAllOrders,
+        account_id: AccountId,
+        excluded: &[ClientOrderId],
+    ) {
+        let cancel_all_id = command.causation_id.unwrap_or(command.command_id);
+        self.with_causation(Some(cancel_all_id), |engine| {
+            engine.process_cancel_all_excluding_inner(command, account_id, excluded);
+        });
+    }
+
+    fn process_cancel_all_excluding_inner(
         &mut self,
         command: &CancelAllOrders,
         account_id: AccountId,
@@ -5852,7 +5940,7 @@ impl OrderMatchingEngine {
 
         let (venue_order_id, reduce_only_order_ids) =
             self.begin_order_fill(order, new_filled_qty, position);
-        self.generate_order_filled(
+        let fill_event_id = self.generate_order_filled(
             order,
             venue_order_id,
             venue_position_id,
@@ -5863,7 +5951,9 @@ impl OrderMatchingEngine {
             liquidity_side,
         );
 
-        self.complete_order_fill(order, venue_position_id, position, reduce_only_order_ids)
+        self.with_causation(Some(fill_event_id), |engine| {
+            engine.complete_order_fill(order, venue_position_id, position, reduce_only_order_ids)
+        })
     }
 
     fn cap_order_fill_quantity(
@@ -6075,6 +6165,7 @@ impl OrderMatchingEngine {
                 instrument_id: parent.instrument_id(),
                 parent_order_id: parent.client_order_id(),
                 quantity: parent.quantity(),
+                causation_id: self.causation_id.get(),
             },
         );
     }
@@ -6173,6 +6264,7 @@ impl OrderMatchingEngine {
             client_order_id: id,
             cancel_contingencies: false,
             excluded: Vec::new(),
+            causation_id: self.causation_id.get(),
         })
     }
 
@@ -6965,11 +7057,14 @@ impl OrderMatchingEngine {
     fn expire_order(&mut self, order: &OrderAny) {
         self.delete_core_order(order.client_order_id());
         self.remove_queue_position(order.client_order_id());
+        let event_id = UUID4::new();
         if self.config.support_contingent_orders && order.contingency_type().is_some() {
-            self.cancel_contingent_orders(order, &[]);
+            self.with_causation(Some(event_id), |engine| {
+                engine.cancel_contingent_orders(order, &[]);
+            });
         }
 
-        self.generate_order_expired(order);
+        self.generate_order_expired_with_id(order, event_id);
         self.purge_cached_filled_qty_if_closed(order.client_order_id());
     }
 
@@ -7014,12 +7109,14 @@ impl OrderMatchingEngine {
         }
 
         let venue_order_id = self.ids_generator.get_venue_order_id(order).unwrap();
-        self.generate_order_canceled(order, venue_order_id);
+        let canceled_event_id = self.generate_order_canceled(order, venue_order_id);
         if self.config.support_contingent_orders
             && order.contingency_type().is_some()
             && cancel_contingencies
         {
-            self.cancel_contingent_orders(order, excluded);
+            self.with_causation(Some(canceled_event_id), |engine| {
+                engine.cancel_contingent_orders(order, excluded);
+            });
         }
 
         // OTO children are sized from this order's fills, and OTO siblings count them, so keep
@@ -7043,11 +7140,33 @@ impl OrderMatchingEngine {
                 client_order_id: order.client_order_id(),
                 cancel_contingencies,
                 excluded: excluded.to_vec(),
+                causation_id: self.causation_id.get(),
             });
         }
     }
 
     fn update_order(
+        &mut self,
+        order: &OrderAny,
+        quantity: Option<Quantity>,
+        price: Option<Price>,
+        trigger_price: Option<Price>,
+        update_contingencies: Option<bool>,
+        causation_id: Option<UUID4>,
+    ) -> bool {
+        self.with_causation(causation_id, |engine| {
+            engine.update_order_inner(
+                order,
+                quantity,
+                price,
+                trigger_price,
+                update_contingencies,
+                causation_id,
+            )
+        })
+    }
+
+    fn update_order_inner(
         &mut self,
         order: &OrderAny,
         quantity: Option<Quantity>,
@@ -7314,6 +7433,7 @@ impl OrderMatchingEngine {
         }
 
         let event = self.create_order_triggered(&order);
+        let triggered_event_id = event.event_id();
 
         let order = match self.cache.borrow_mut().update_order(&event) {
             Ok(order) => order,
@@ -7326,9 +7446,25 @@ impl OrderMatchingEngine {
             }
         };
 
+        let fill_causation_id = self.causation_id.get();
         let order = self.order_snapshot(client_order_id).unwrap_or(order);
         self.dispatch_order_event(event);
 
+        self.with_causation(Some(triggered_event_id), |engine| {
+            engine.finish_triggered_limit_style_stop_order(
+                &order,
+                client_order_id,
+                fill_causation_id,
+            );
+        });
+    }
+
+    fn finish_triggered_limit_style_stop_order(
+        &mut self,
+        order: &OrderAny,
+        client_order_id: ClientOrderId,
+        fill_causation_id: Option<UUID4>,
+    ) {
         let trigger_price = order
             .trigger_price()
             .expect("Limit-style stop order must have a trigger price");
@@ -7360,7 +7496,10 @@ impl OrderMatchingEngine {
             }
 
             self.resync_core_entry(client_order_id);
-            self.fill_limit_order(client_order_id);
+            self.with_causation(fill_causation_id, |engine| {
+                engine.fill_limit_order(client_order_id);
+            });
+
             return;
         }
 
@@ -7372,7 +7511,7 @@ impl OrderMatchingEngine {
                     .borrow_mut()
                     .swap_remove(&client_order_id);
                 let event = self.create_order_rejected(
-                    &order,
+                    order,
                     format!(
                         "POST_ONLY {} {} order limit px of {} would have been a TAKER: bid={}, ask={}",
                         order.order_type(),
@@ -7404,7 +7543,10 @@ impl OrderMatchingEngine {
             }
 
             self.resync_core_entry(client_order_id);
-            self.fill_limit_order(client_order_id);
+            self.with_causation(fill_causation_id, |engine| {
+                engine.fill_limit_order(client_order_id);
+            });
+
             return;
         }
 
@@ -7413,7 +7555,7 @@ impl OrderMatchingEngine {
         }
 
         if matches!(order.time_in_force(), TimeInForce::Fok | TimeInForce::Ioc) {
-            self.cancel_order(&order, None);
+            self.cancel_order(order, None);
             return;
         }
 
@@ -7871,6 +8013,7 @@ impl OrderMatchingEngine {
                     parent_instrument_id: self.instrument.id(),
                     parent_order_id: parent.client_order_id(),
                     parent_quantity,
+                    causation_id: self.causation_id.get(),
                 });
         }
     }
@@ -7975,7 +8118,8 @@ impl OrderMatchingEngine {
 
     fn create_order_submitted(&self, order: &OrderAny, account_id: AccountId) -> OrderEventAny {
         let ts_now = self.clock.borrow().timestamp_ns();
-        OrderEventAny::Submitted(OrderSubmitted::new(
+
+        let event = OrderSubmitted::new(
             order.trader_id(),
             order.strategy_id(),
             order.instrument_id(),
@@ -7984,7 +8128,10 @@ impl OrderMatchingEngine {
             UUID4::new(),
             ts_now,
             ts_now,
-        ))
+            self.causation_id.get(),
+        );
+
+        OrderEventAny::Submitted(event)
     }
 
     fn generate_order_submitted(&self, order: &OrderAny, account_id: AccountId) {
@@ -8000,7 +8147,7 @@ impl OrderMatchingEngine {
 
         let due_post_only = reason.starts_with("POST_ONLY");
 
-        OrderEventAny::Rejected(OrderRejected::new(
+        let event = OrderRejected::new(
             order.trader_id(),
             order.strategy_id(),
             order.instrument_id(),
@@ -8012,7 +8159,10 @@ impl OrderMatchingEngine {
             ts_now,
             false,
             due_post_only,
-        ))
+            self.causation_id.get(),
+        );
+
+        OrderEventAny::Rejected(event)
     }
 
     fn generate_order_rejected(&mut self, order: &OrderAny, reason: Ustr) {
@@ -8051,7 +8201,8 @@ impl OrderMatchingEngine {
         account_id: AccountId,
     ) -> OrderEventAny {
         let ts_now = self.clock.borrow().timestamp_ns();
-        OrderEventAny::Accepted(OrderAccepted::new(
+
+        let event = OrderAccepted::new(
             order.trader_id(),
             order.strategy_id(),
             order.instrument_id(),
@@ -8062,7 +8213,10 @@ impl OrderMatchingEngine {
             ts_now,
             ts_now,
             false,
-        ))
+            self.causation_id.get(),
+        );
+
+        OrderEventAny::Accepted(event)
     }
 
     fn generate_order_accepted(&self, order: &OrderAny, venue_order_id: VenueOrderId) {
@@ -8084,7 +8238,7 @@ impl OrderMatchingEngine {
     ) {
         let ts_now = self.clock.borrow().timestamp_ns();
 
-        let mut event = OrderModifyRejected::new(
+        let event = OrderModifyRejected::new(
             trader_id,
             strategy_id,
             instrument_id,
@@ -8096,8 +8250,9 @@ impl OrderMatchingEngine {
             false,
             venue_order_id,
             account_id,
+            causation_id,
         );
-        event.causation_id = causation_id;
+
         self.dispatch_order_event(OrderEventAny::ModifyRejected(event));
     }
 
@@ -8115,7 +8270,7 @@ impl OrderMatchingEngine {
     ) {
         let ts_now = self.clock.borrow().timestamp_ns();
 
-        let mut event = OrderCancelRejected::new(
+        let event = OrderCancelRejected::new(
             trader_id,
             strategy_id,
             instrument_id,
@@ -8127,8 +8282,9 @@ impl OrderMatchingEngine {
             false,
             venue_order_id,
             Some(account_id),
+            causation_id,
         );
-        event.causation_id = causation_id;
+
         self.dispatch_order_event(OrderEventAny::CancelRejected(event));
     }
 
@@ -8143,7 +8299,7 @@ impl OrderMatchingEngine {
     ) {
         let ts_now = self.clock.borrow().timestamp_ns();
 
-        let mut event = OrderUpdated::new(
+        let event = OrderUpdated::new(
             order.trader_id(),
             order.strategy_id(),
             order.instrument_id(),
@@ -8159,9 +8315,9 @@ impl OrderMatchingEngine {
             trigger_price,
             protection_price,
             order.is_quote_quantity(),
+            causation_id.or_else(|| self.causation_id.get()),
         );
 
-        event.causation_id = causation_id;
         self.orders
             .pending_updates
             .borrow_mut()
@@ -8171,30 +8327,36 @@ impl OrderMatchingEngine {
         self.dispatch_order_event(OrderEventAny::Updated(event));
     }
 
-    fn generate_order_canceled(&mut self, order: &OrderAny, venue_order_id: VenueOrderId) {
+    fn generate_order_canceled(&mut self, order: &OrderAny, venue_order_id: VenueOrderId) -> UUID4 {
         let ts_now = self.clock.borrow().timestamp_ns();
         let account_id = order
             .account_id()
             .or_else(|| self.account_ids.get(&order.trader_id()).copied());
-        let event = OrderEventAny::Canceled(OrderCanceled::new(
+        let event_id = UUID4::new();
+
+        let event = OrderCanceled::new(
             order.trader_id(),
             order.strategy_id(),
             order.instrument_id(),
             order.client_order_id(),
-            UUID4::new(),
+            event_id,
             ts_now,
             ts_now,
             false,
             Some(venue_order_id),
             account_id,
             None,
-        ));
-        self.dispatch_terminal_event(order, event);
+            self.causation_id.get(),
+        );
+
+        self.dispatch_terminal_event(order, OrderEventAny::Canceled(event));
+        event_id
     }
 
     fn create_order_triggered(&self, order: &OrderAny) -> OrderEventAny {
         let ts_now = self.clock.borrow().timestamp_ns();
-        OrderEventAny::Triggered(OrderTriggered::new(
+
+        let event = OrderTriggered::new(
             order.trader_id(),
             order.strategy_id(),
             order.instrument_id(),
@@ -8205,24 +8367,30 @@ impl OrderMatchingEngine {
             false,
             order.venue_order_id(),
             order.account_id(),
-        ))
+            self.causation_id.get(),
+        );
+
+        OrderEventAny::Triggered(event)
     }
 
-    fn generate_order_expired(&mut self, order: &OrderAny) {
+    fn generate_order_expired_with_id(&mut self, order: &OrderAny, event_id: UUID4) {
         let ts_now = self.clock.borrow().timestamp_ns();
-        let event = OrderEventAny::Expired(OrderExpired::new(
+
+        let event = OrderExpired::new(
             order.trader_id(),
             order.strategy_id(),
             order.instrument_id(),
             order.client_order_id(),
-            UUID4::new(),
+            event_id,
             ts_now,
             ts_now,
             false,
             order.venue_order_id(),
             order.account_id(),
-        ));
-        self.dispatch_terminal_event(order, event);
+            self.causation_id.get(),
+        );
+
+        self.dispatch_terminal_event(order, OrderEventAny::Expired(event));
     }
 
     // Takes the order out of the book first, so that no later match, expiry or command finds it
@@ -8266,7 +8434,7 @@ impl OrderMatchingEngine {
         quote_currency: Currency,
         commission: Money,
         liquidity_side: LiquiditySide,
-    ) {
+    ) -> UUID4 {
         debug_assert!(
             last_qty <= order.quantity(),
             "Fill quantity {last_qty} exceeds order quantity {order_qty} for {client_order_id}",
@@ -8278,6 +8446,8 @@ impl OrderMatchingEngine {
         let account_id = order
             .account_id()
             .unwrap_or(self.account_ids.get(&order.trader_id()).unwrap().to_owned());
+
+        let event_id = UUID4::new();
 
         let fill = OrderFilled::new(
             order.trader_id(),
@@ -8293,17 +8463,19 @@ impl OrderMatchingEngine {
             last_px,
             quote_currency,
             liquidity_side,
-            UUID4::new(),
+            event_id,
             ts_now,
             ts_now,
             false,
             venue_position_id,
             Some(commission),
             None,
+            self.causation_id.get(),
         );
 
         self.record_pending_fill(&fill);
         self.dispatch_order_event(OrderEventAny::Filled(fill));
+        event_id
     }
 
     fn record_pending_fill(&mut self, fill: &OrderFilled) {

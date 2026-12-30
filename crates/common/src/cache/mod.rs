@@ -81,7 +81,7 @@ use filter::{FilterSources, intersect_pair_or_many};
 use index::CacheIndex;
 use indexmap::IndexMap;
 use nautilus_core::{
-    SharedCell, UnixNanos,
+    SharedCell, UUID4, UnixNanos,
     correctness::{
         check_key_not_in_map, check_predicate_false, check_slice_not_empty, check_valid_string_utf8,
     },
@@ -169,6 +169,7 @@ pub struct Cache {
     order_lists: AHashMap<OrderListId, OrderList>,
     orders_algorithm_handed_off: AHashSet<ClientOrderId>,
     orders_dispatched: AHashSet<ClientOrderId>,
+    cancel_all_derived_commands: AHashSet<UUID4>,
     orders_purged: PurgedOrders,
     positions: AHashMap<PositionId, SharedCell<Position>>,
     position_snapshots: AHashMap<PositionId, Vec<PositionSnapshotFrame>>,
@@ -216,6 +217,10 @@ impl Debug for Cache {
                 &self.orders_algorithm_handed_off,
             )
             .field("orders_dispatched", &self.orders_dispatched)
+            .field(
+                "cancel_all_derived_commands",
+                &self.cancel_all_derived_commands,
+            )
             .field("order_lists", &self.order_lists)
             .field("positions", &self.positions)
             .field("position_snapshots", &self.position_snapshots)
@@ -296,6 +301,7 @@ impl Cache {
             order_lists: AHashMap::new(),
             orders_algorithm_handed_off: AHashSet::new(),
             orders_dispatched: AHashSet::new(),
+            cancel_all_derived_commands: AHashSet::new(),
             orders_purged: PurgedOrders::default(),
             positions: AHashMap::new(),
             position_snapshots: AHashMap::new(),
@@ -1977,6 +1983,7 @@ impl Cache {
         self.order_lists.clear();
         self.orders_algorithm_handed_off.clear();
         self.orders_dispatched.clear();
+        self.cancel_all_derived_commands.clear();
         self.orders_purged.clear();
         self.positions.clear();
         self.position_snapshots.clear();
@@ -5746,6 +5753,16 @@ impl Cache {
     #[must_use]
     pub fn is_order_dispatched(&self, client_order_id: &ClientOrderId) -> bool {
         self.orders_dispatched.contains(client_order_id)
+    }
+
+    /// Records a derived `CancelOrder` command emitted after venue `CancelAllOrders`.
+    pub fn mark_cancel_all_derived_command(&mut self, command_id: UUID4) {
+        self.cancel_all_derived_commands.insert(command_id);
+    }
+
+    /// Consumes and returns whether `command_id` was derived from venue `CancelAllOrders`.
+    pub fn take_cancel_all_derived_command(&mut self, command_id: &UUID4) -> bool {
+        self.cancel_all_derived_commands.remove(command_id)
     }
 
     /// Returns whether an order with the `client_order_id` exists.

@@ -26,7 +26,7 @@ use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use nautilus_common::{live::dst::time, messages::execution::QueryOrder};
 use nautilus_core::{
-    UnixNanos,
+    UUID4, UnixNanos,
     time::{AtomicTime, get_atomic_clock_realtime},
 };
 use nautilus_live::{ExecutionEventEmitter, execution::failure::CommandFailure, task::TaskSpawner};
@@ -277,11 +277,12 @@ pub(super) fn spawn_order_probe(
     context: AckedOrderProbeContext,
     receipt_only: bool,
 ) {
-    if let PendingSendTxKind::CreateGroup { orders } = &pending.kind {
+    if let PendingSendTxKind::CreateGroup { command_id, orders } = &pending.kind {
         for (order, index) in orders {
             let mut leg = pending.clone();
 
             leg.kind = PendingSendTxKind::Create {
+                command_id: *command_id,
                 order: Box::new(order.clone()),
                 client_order_index: *index,
             };
@@ -400,93 +401,103 @@ pub(super) fn handle_account_tx(
 ) {
     for tx in txs {
         apply_create_supersession(tx, context);
+        release_terminal_delayed_nonce(tx, context);
 
-        // Release delayed holds on terminal non-create transactions only; delayed creates stay in
-        // `acked_delayed_txs` until their create identity resolves so reconnect probes can still
-        // emit terminal rejection/acceptance events.
-        if matches!(
-            tx.status,
-            LighterTxStatus::Executed | LighterTxStatus::Failed
-        ) && tx.account_index == Some(context.credential.account_index())
-            && tx.tx_type.is_some_and(|tx_type| {
-                tx_type != LighterTxType::CreateOrder as u8
-                    && tx_type != LighterTxType::CreateGroupedOrders as u8
-            })
-            && let (Some(api_key_index), Some(nonce)) = (tx.api_key_index, tx.nonce)
-        {
-            let released_pending =
-                context
-                    .dispatch
-                    .release_acked_delayed_nonce(api_key_index, nonce, &tx.hash);
-
-            if released_pending && tx.status == LighterTxStatus::Executed {
-                let _ = context.dispatch.nonce_manager.ack_success(
-                    context.credential.account_index(),
-                    api_key_index,
-                    nonce,
-                );
-            }
+        if connection_epoch == context.connection_epoch.load(Ordering::Acquire) {
+            apply_pending_modify_tx(tx, context);
         }
+    }
+}
 
-        if connection_epoch != context.connection_epoch.load(Ordering::Acquire) {
-            continue;
-        }
+fn release_terminal_delayed_nonce(tx: &LighterWsTx, context: &AckedOrderProbeContext) {
+    // Release delayed holds on terminal non-create transactions only; delayed creates stay in
+    // `acked_delayed_txs` until their create identity resolves so reconnect probes can still
+    // emit terminal rejection/acceptance events.
+    if !matches!(
+        tx.status,
+        LighterTxStatus::Executed | LighterTxStatus::Failed
+    ) || tx.account_index != Some(context.credential.account_index())
+        || !tx.tx_type.is_some_and(|tx_type| {
+            tx_type != LighterTxType::CreateOrder as u8
+                && tx_type != LighterTxType::CreateGroupedOrders as u8
+        })
+    {
+        return;
+    }
 
-        let Some(pending) = context.dispatch.pending_modify_by_hash(&tx.hash) else {
-            continue;
-        };
+    let (Some(api_key_index), Some(nonce)) = (tx.api_key_index, tx.nonce) else {
+        return;
+    };
 
-        let PendingSendTxKind::Modify {
-            client_order_id, ..
-        } = pending.kind
-        else {
-            unreachable!("pending modification owns a modify transaction")
-        };
-
-        let failure = match tx_application_error(tx.status, &tx.event_info) {
-            Ok(failure) => failure,
-            Err(e) => {
-                log::warn!(target: LOG_TARGET, "Lighter transaction update unavailable: {e}");
-                continue;
-            }
-        };
-
-        if failure.is_none() && tx.status != LighterTxStatus::Executed {
-            continue;
-        }
-
-        let _ = context.dispatch.nonce_manager.ack_success(
-            context.credential.account_index(),
-            pending.api_key_index,
-            pending.nonce,
-        );
-
-        if let Some(detail) = failure {
-            let reason = format!("Lighter modify transaction failed: {detail}");
-            reject_modify_order(
-                &context.dispatch,
-                &context.emitter,
-                &pending,
-                &CommandFailure::venue_rejected(&reason),
-                context.clock.get_time_ns(),
-                true,
-            );
-            continue;
-        }
-
+    let released_pending =
         context
             .dispatch
-            .set_pending_modify_executed(&client_order_id, &pending);
-        let order = context
-            .dispatch
-            .order_events
-            .lock()
-            .get(&client_order_id)
-            .and_then(|events| events.order.clone());
+            .release_acked_delayed_nonce(api_key_index, nonce, &tx.hash);
 
-        if let Some(order) = order {
-            confirm_executed_modify(&order, context);
+    if released_pending && tx.status == LighterTxStatus::Executed {
+        let _ = context.dispatch.nonce_manager.ack_success(
+            context.credential.account_index(),
+            api_key_index,
+            nonce,
+        );
+    }
+}
+
+fn apply_pending_modify_tx(tx: &LighterWsTx, context: &AckedOrderProbeContext) {
+    let Some(pending) = context.dispatch.pending_modify_by_hash(&tx.hash) else {
+        return;
+    };
+
+    let PendingSendTxKind::Modify {
+        client_order_id, ..
+    } = pending.kind
+    else {
+        unreachable!("pending modification owns a modify transaction")
+    };
+
+    let failure = match tx_application_error(tx.status, &tx.event_info) {
+        Ok(failure) => failure,
+        Err(e) => {
+            log::warn!(target: LOG_TARGET, "Lighter transaction update unavailable: {e}");
+            return;
         }
+    };
+
+    if failure.is_none() && tx.status != LighterTxStatus::Executed {
+        return;
+    }
+
+    let _ = context.dispatch.nonce_manager.ack_success(
+        context.credential.account_index(),
+        pending.api_key_index,
+        pending.nonce,
+    );
+
+    if let Some(detail) = failure {
+        let reason = format!("Lighter modify transaction failed: {detail}");
+        reject_modify_order(
+            &context.dispatch,
+            &context.emitter,
+            &pending,
+            &CommandFailure::venue_rejected(&reason),
+            context.clock.get_time_ns(),
+            true,
+        );
+        return;
+    }
+
+    context
+        .dispatch
+        .set_pending_modify_executed(&client_order_id, &pending);
+    let order = context
+        .dispatch
+        .order_events
+        .lock()
+        .get(&client_order_id)
+        .and_then(|events| events.order.clone());
+
+    if let Some(order) = order {
+        confirm_executed_modify(&order, context);
     }
 }
 
@@ -550,6 +561,8 @@ pub(super) fn reject_superseded_creates(
             continue;
         }
 
+        let command_id = tx.kind.create_command_id();
+
         for (order, index) in tx.kind.creates() {
             reject_create_order(
                 dispatch,
@@ -560,6 +573,7 @@ pub(super) fn reject_superseded_creates(
                 "Lighter create not applied: another transaction executed at its nonce",
                 ts_event,
                 false,
+                command_id,
                 None,
             );
         }
@@ -1073,14 +1087,24 @@ pub(super) async fn recover_acked_action_report(
         return Ok(true);
     }
 
+    finish_acked_cancel_report(pending, &order, &lookup, client_order_id, context).await
+}
+
+async fn finish_acked_cancel_report(
+    pending: &PendingSendTx,
+    order: &LighterOrder,
+    lookup: &OrderReportLookup,
+    client_order_id: ClientOrderId,
+    context: &AckedOrderProbeContext,
+) -> anyhow::Result<bool> {
     record_child_order_fills(
         &context.dispatch,
         &context.registry,
         &context.credential,
-        &order,
+        order,
     );
 
-    recover_report_fills(&order, context, true).await?;
+    recover_report_fills(order, context, true).await?;
 
     let events = context.dispatch.order_events.lock();
 
@@ -1108,7 +1132,7 @@ pub(super) async fn recover_acked_action_report(
     }
 
     let report = lookup.parse(
-        &order,
+        order,
         &context.registry,
         context.account_id,
         context.clock.get_time_ns(),
@@ -1148,7 +1172,7 @@ pub(super) async fn recover_acked_action_report(
         return Ok(true);
     }
 
-    if resolved {
+    let report = if resolved {
         context
             .dispatch
             .clear_pending_order_action(&client_order_id);
@@ -1160,9 +1184,6 @@ pub(super) async fn recover_acked_action_report(
             .dispatch
             .bo_collateral
             .release_external_order(&report.venue_order_id);
-    }
-
-    let report = if report.order_status.is_closed() {
         report
     } else {
         context.dispatch.preserve_pending_order_status(report)
@@ -1175,7 +1196,7 @@ pub(super) async fn recover_acked_action_report(
 pub(super) fn confirm_modify_order(
     pending: &PendingSendTx,
     context: &AckedOrderProbeContext,
-    order: &crate::http::models::LighterOrder,
+    order: &LighterOrder,
 ) -> anyhow::Result<()> {
     let PendingSendTxKind::Modify {
         command_id,
@@ -1273,8 +1294,8 @@ pub(super) fn confirm_modify_order(
         context.account_id,
         context.emitter.trader_id(),
         context.clock.get_time_ns(),
+        Some(command_id),
     )?;
-    updated.causation_id = Some(command_id);
     let effective_qty = effective_modify_quantity(order, &shape, &identity);
     if effective_qty != shape.quantity.as_decimal() {
         anyhow::ensure!(
@@ -1456,15 +1477,8 @@ pub(super) fn flush_modify_events(
                 dispatch_deferred_order(cloid, order, dispatch, emitter);
             }
         } else if !identity.has_inferred_fills()
-            && deferred
-                .order
-                .as_ref()
-                .is_some_and(|order| order.status.is_terminal())
+            && let Some(order) = deferred.order.take_if(|order| order.status.is_terminal())
         {
-            let order = deferred
-                .order
-                .take()
-                .expect("deferred terminal order exists");
             let mut terminals = dispatch.terminals_pending.lock();
 
             let terminal = terminals.entry(cloid).or_insert(PendingTerminal {
@@ -1505,7 +1519,7 @@ pub(super) fn flush_order_terminal(
 
 pub(super) fn dispatch_deferred_order(
     cloid: ClientOrderId,
-    order: &crate::http::models::LighterOrder,
+    order: &LighterOrder,
     dispatch: &WsDispatchState,
     emitter: &ExecutionEventEmitter,
 ) {
@@ -1523,7 +1537,7 @@ pub(super) fn dispatch_deferred_order(
 
     let ts_init = get_atomic_clock_realtime().get_time_ns();
 
-    if order.status == crate::common::enums::LighterOrderStatus::Filled {
+    if order.status == LighterOrderStatus::Filled {
         dispatch_owned_order(
             order,
             &instrument,
@@ -1583,17 +1597,8 @@ async fn probe_acked_create(
     probe: &AckedOrderProbe,
     context: &AckedOrderProbeContext,
 ) -> anyhow::Result<()> {
-    let AckedOrderProbe {
-        order,
-        client_order_index,
-        connection_epoch,
-        nonce,
-        api_key_index,
-        ..
-    } = probe;
-
-    let client_order_id = order.client_order_id();
-    let unanswered = connection_epoch.is_none();
+    let client_order_id = probe.order.client_order_id();
+    let unanswered = probe.connection_epoch.is_none();
     let mut transaction_executed = false;
 
     for attempt in 1..=ACKED_ORDER_PROBE_ATTEMPTS {
@@ -1601,37 +1606,8 @@ async fn probe_acked_create(
             return Ok(());
         }
 
-        if connection_epoch
-            .is_some_and(|epoch| context.connection_epoch.load(Ordering::Acquire) != epoch)
-        {
-            log::warn!(
-                target: LOG_TARGET, "Lighter acknowledged create outcome unresolved after reconnect for {client_order_id}; retaining identity for reconciliation",
-            );
-            return Ok(());
-        }
-
-        let pending = context.dispatch.create_submission_is_pending(
-            &client_order_id,
-            *client_order_index,
-            *nonce,
-        );
-        let resolved =
-            !pending || (!unanswered && probe_acked_create_report(probe, context, attempt).await);
-
-        if resolved
-            && !context
-                .dispatch
-                .has_other_unanswered_create(*api_key_index, *nonce, &probe.tx_hash)
-        {
-            return Ok(());
-        }
-
-        match probe_acked_create_tx(probe, context, attempt).await? {
-            ControlFlow::Break(Some(venue_order_id)) => {
-                bind_create_receipt(probe, context, venue_order_id, !order.is_post_only());
-                return Ok(());
-            }
-            ControlFlow::Break(None) => return Ok(()),
+        match probe_acked_create_once(probe, context, attempt).await? {
+            ControlFlow::Break(()) => return Ok(()),
             ControlFlow::Continue(executed) => transaction_executed |= executed,
         }
 
@@ -1647,8 +1623,8 @@ async fn probe_acked_create(
     if transaction_executed && !unanswered {
         let _ = context.dispatch.confirm_create_submission(
             &client_order_id,
-            *client_order_index,
-            *nonce,
+            probe.client_order_index,
+            probe.nonce,
         );
         log::warn!(
             target: LOG_TARGET, "Lighter acknowledged create transaction executed without a queryable order for {client_order_id}; retaining identity for reconciliation",
@@ -1660,6 +1636,52 @@ async fn probe_acked_create(
     }
 
     Ok(())
+}
+
+async fn probe_acked_create_once(
+    probe: &AckedOrderProbe,
+    context: &AckedOrderProbeContext,
+    attempt: usize,
+) -> anyhow::Result<ControlFlow<(), bool>> {
+    let client_order_id = probe.order.client_order_id();
+    let unanswered = probe.connection_epoch.is_none();
+
+    if probe
+        .connection_epoch
+        .is_some_and(|epoch| context.connection_epoch.load(Ordering::Acquire) != epoch)
+    {
+        log::warn!(
+            target: LOG_TARGET, "Lighter acknowledged create outcome unresolved after reconnect for {client_order_id}; retaining identity for reconciliation",
+        );
+        return Ok(ControlFlow::Break(()));
+    }
+
+    let pending = context.dispatch.create_submission_is_pending(
+        &client_order_id,
+        probe.client_order_index,
+        probe.nonce,
+    );
+    let resolved =
+        !pending || (!unanswered && probe_acked_create_report(probe, context, attempt).await);
+
+    if resolved
+        && !context.dispatch.has_other_unanswered_create(
+            probe.api_key_index,
+            probe.nonce,
+            &probe.tx_hash,
+        )
+    {
+        return Ok(ControlFlow::Break(()));
+    }
+
+    match probe_acked_create_tx(probe, context, attempt).await? {
+        ControlFlow::Break(Some(venue_order_id)) => {
+            bind_create_receipt(probe, context, venue_order_id, !probe.order.is_post_only());
+            Ok(ControlFlow::Break(()))
+        }
+        ControlFlow::Break(None) => Ok(ControlFlow::Break(())),
+        ControlFlow::Continue(executed) => Ok(ControlFlow::Continue(executed)),
+    }
 }
 
 pub(super) async fn probe_acked_create_report(
@@ -1734,6 +1756,7 @@ async fn probe_acked_create_tx(
     attempt: usize,
 ) -> anyhow::Result<ControlFlow<Option<VenueOrderId>, bool>> {
     let AckedOrderProbe {
+        command_id,
         order,
         client_order_index,
         connection_epoch,
@@ -1824,6 +1847,7 @@ async fn probe_acked_create_tx(
             &reason,
             context.clock.get_time_ns(),
             lighter_reason_indicates_post_only_rejection(detail),
+            *command_id,
             connection_epoch.map(|epoch| (context.connection_epoch.as_ref(), epoch)),
         );
         return Ok(ControlFlow::Break(None));
@@ -1981,7 +2005,7 @@ pub(super) struct AckedTxEvent {
 }
 
 fn validate_acked_create_tx(
-    tx: &crate::http::models::LighterTx,
+    tx: &LighterTx,
     account_index: i64,
     api_key_index: u8,
     client_order_index: i64,
@@ -2056,6 +2080,7 @@ fn acked_tx_error_detail(app_error: &str) -> &str {
 
 #[derive(Clone, Debug)]
 pub(super) struct AckedOrderProbe {
+    pub(super) command_id: Option<UUID4>,
     pub(super) order: Box<OrderAny>,
     pub(super) client_order_index: i64,
     // Receipt-only probes stay valid across connection epochs
@@ -2097,6 +2122,7 @@ impl AckedOrderProbe {
 
     pub(super) fn from_pending(pending: &PendingSendTx) -> Option<Self> {
         let PendingSendTxKind::Create {
+            command_id,
             order,
             client_order_index,
         } = &pending.kind
@@ -2105,6 +2131,7 @@ impl AckedOrderProbe {
         };
 
         Some(Self {
+            command_id: *command_id,
             order: order.clone(),
             client_order_index: *client_order_index,
             connection_epoch: Some(pending.connection_epoch),
@@ -2137,6 +2164,7 @@ fn reject_create_order(
     reason: &str,
     now: UnixNanos,
     due_post_only: bool,
+    causation_id: Option<UUID4>,
     connection_epoch: Option<(&AtomicU64, u64)>,
 ) -> bool {
     let cloid = order.client_order_id();
@@ -2147,7 +2175,7 @@ fn reject_create_order(
         return false;
     }
 
-    emitter.emit_order_rejected(order, reason, now, due_post_only);
+    emitter.emit_order_rejected(order, reason, now, due_post_only, causation_id);
     true
 }
 
@@ -2226,6 +2254,8 @@ pub(super) fn reject_pending_sendtx(
         );
     }
 
+    let command_id = pending.kind.create_command_id();
+
     for (order, client_order_index) in pending.kind.creates() {
         reject_create_order(
             dispatch,
@@ -2236,6 +2266,7 @@ pub(super) fn reject_pending_sendtx(
             reason,
             now,
             due_post_only,
+            command_id,
             None,
         );
     }
@@ -2838,6 +2869,7 @@ mod tests {
             UnixNanos::from(2),
             None,
             None,
+            None,
         );
 
         rig.dispatch.set_pending_modify_action(&command);
@@ -2953,6 +2985,7 @@ mod tests {
             None,
             UUID4::new(),
             UnixNanos::from(2),
+            None,
             None,
             None,
         );
@@ -3171,6 +3204,7 @@ mod tests {
             None,
             UUID4::new(),
             UnixNanos::from(2),
+            None,
             None,
             None,
         );
@@ -3398,6 +3432,7 @@ mod tests {
             UnixNanos::from(2),
             None,
             None,
+            None,
         );
 
         assert!(!client.admit_modify_order(&command));
@@ -3472,6 +3507,7 @@ mod tests {
             UnixNanos::default(),
             false,
             Some(instrument_id),
+            None,
             None,
             None,
             None,
@@ -3620,6 +3656,7 @@ mod tests {
             batch_id: None,
             connection_epoch: 0,
             kind: PendingSendTxKind::CreateGroup {
+                command_id: None,
                 orders: orders.to_vec(),
             },
             submitted_at: UnixNanos::default(),
@@ -4200,6 +4237,7 @@ mod tests {
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         );
@@ -5020,6 +5058,7 @@ mod tests {
             batch_id: None,
             connection_epoch: 0,
             kind: PendingSendTxKind::Create {
+                command_id: None,
                 order: Box::new(order),
                 client_order_index: prepared.client_order_index,
             },
@@ -5329,6 +5368,7 @@ mod tests {
             batch_id: None,
             connection_epoch: 0,
             kind: PendingSendTxKind::Create {
+                command_id: None,
                 order: Box::new(order.clone()),
                 client_order_index,
             },
@@ -5412,6 +5452,7 @@ mod tests {
             batch_id: None,
             connection_epoch: 0,
             kind: PendingSendTxKind::Create {
+                command_id: None,
                 order: Box::new(order.clone()),
                 client_order_index,
             },
@@ -7387,6 +7428,7 @@ mod tests {
             expected_delay_ms: 2_000,
             batch_id: None,
             kind: PendingSendTxKind::Create {
+                command_id: None,
                 order: Box::new(order),
                 client_order_index,
             },
@@ -7426,6 +7468,132 @@ mod tests {
             .take_acked_delayed_txs_to_probe(0, now_ms + 100);
         assert_eq!(to_probe.len(), 1);
         assert_eq!(to_probe[0].0.tx_hash, "create-fail-hash");
+    }
+
+    #[rstest]
+    #[case::executed_cancel(LighterTxType::CancelOrder, LighterTxStatus::Executed, false)]
+    #[case::failed_grouped_create(
+        LighterTxType::CreateGroupedOrders,
+        LighterTxStatus::Failed,
+        true
+    )]
+    fn test_release_terminal_delayed_nonce_handles_executed_cancel_and_grouped_create(
+        #[case] tx_type: LighterTxType,
+        #[case] status: LighterTxStatus,
+        #[case] expect_preserved_for_probe: bool,
+    ) {
+        let now_ms = 1_797_485_000_000_i64;
+        let (client, instrument, _cache, _rx) = binary_option_test_client(
+            LighterMarketStatus::Active,
+            false,
+            1_797_482_700_000,
+            1_797_490_800_000,
+            now_ms as u64,
+            "1000.000000",
+            Some(2_000),
+        );
+        let credential = client.credential.as_ref().unwrap();
+        let probe_ctx = client
+            .fanout_dispatch_context(credential)
+            .unwrap()
+            .probe_context();
+
+        let tx_hash = format!("delayed-tx-{}-{}", tx_type as u8, status as u8);
+        let nonce = client
+            .dispatch
+            .nonce_manager
+            .next_nonce(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX)
+            .unwrap();
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("BO-DELAYED-NONCE"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("10.0000"))
+            .price(Price::from("0.51"))
+            .build();
+        let client_order_index = client.dispatch.register_create_identity(&order).unwrap();
+
+        let pending = PendingSendTx {
+            connection_epoch: 0,
+            api_key_index: TEST_API_KEY_INDEX,
+            nonce,
+            nonce_allocation_id: 0,
+            tx_hash: tx_hash.clone(),
+            submitted_at: UnixNanos::from_millis(now_ms as u64),
+            nonce_hold_until: Some(now_ms + DEFAULT_TX_EXPIRY_MS),
+            expected_delay_ms: 2_000,
+            batch_id: None,
+            kind: if tx_type == LighterTxType::CancelOrder {
+                PendingSendTxKind::Cancel {
+                    client_order_id: order.client_order_id(),
+                    venue_order_id: Some(VenueOrderId::from("9001")),
+                    strategy_id: order.strategy_id(),
+                    instrument_id: instrument.id(),
+                    command_id: Some(UUID4::new()),
+                    emit_cancel_rejected: true,
+                }
+            } else {
+                PendingSendTxKind::Create {
+                    order: Box::new(order),
+                    client_order_index,
+                    command_id: None,
+                }
+            },
+        };
+
+        let _ = client.dispatch.enqueue_pending_sendtx_with_delay(
+            TEST_ACCOUNT_INDEX_I64,
+            pending,
+            now_ms,
+            2_000,
+        );
+
+        if expect_preserved_for_probe {
+            let _ = client.dispatch.ack_pending_sendtx_with_delay(
+                Some(TEST_ACCOUNT_INDEX_I64),
+                0,
+                Some(&tx_hash),
+                Some(now_ms + 2_000),
+                UnixNanos::from_millis(now_ms as u64 + 10),
+                MAX_TAKER_DELAY_MS,
+            );
+        } else {
+            assert_eq!(
+                client.dispatch.tx_delayed_exec_until_ms(&tx_hash),
+                Some(now_ms + 2_000),
+            );
+        }
+
+        let ws_tx: LighterWsTx = serde_json::from_value(serde_json::json!({
+            "hash": tx_hash,
+            "status": status as u8,
+            "event_info": "{}",
+            "type": tx_type as u8,
+            "account_index": TEST_ACCOUNT_INDEX_I64,
+            "api_key_index": TEST_API_KEY_INDEX,
+            "nonce": nonce,
+        }))
+        .unwrap();
+        handle_account_tx(0, &[ws_tx], &probe_ctx);
+
+        let to_probe = client
+            .dispatch
+            .take_acked_delayed_txs_to_probe(0, now_ms + 100);
+
+        if expect_preserved_for_probe {
+            assert_eq!(to_probe.len(), 1);
+            assert_eq!(to_probe[0].0.tx_hash, tx_hash);
+        } else {
+            assert!(to_probe.is_empty());
+            assert_eq!(client.dispatch.tx_delayed_exec_until_ms(&tx_hash), None);
+            assert_eq!(
+                client
+                    .dispatch
+                    .nonce_manager
+                    .baseline(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX),
+                Some(nonce),
+            );
+        }
     }
 
     #[rstest]

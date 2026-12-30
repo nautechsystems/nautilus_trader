@@ -58,6 +58,7 @@ fn test_first_receipt_releases_duplicate_submits(#[case] list: bool) {
             UUID4::new(),
             0.into(),
             None,
+            None,
         ))
     } else {
         TradingCommand::SubmitOrder(SubmitOrder::from_order(

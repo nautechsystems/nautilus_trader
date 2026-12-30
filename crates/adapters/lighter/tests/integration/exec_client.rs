@@ -1323,6 +1323,7 @@ async fn await_bo_position_coverage(
         None,
         None,
         None,
+        None,
     );
 
     wait_until_async(
@@ -1699,6 +1700,7 @@ fn cache_accepted_order(
         UnixNanos::default(),
         UnixNanos::default(),
         false,
+        None,
     ));
     cache
         .borrow_mut()
@@ -1726,6 +1728,7 @@ fn cache_pending_cancel_order(
         UnixNanos::default(),
         false,
         Some(venue_order_id),
+        None,
     ));
     cache
         .borrow_mut()
@@ -1771,6 +1774,7 @@ fn submit_order_list_command(orders: &[OrderAny], order_list_id: &str) -> Submit
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
     )
 }
@@ -2702,6 +2706,7 @@ async fn disconnected_fill_reports_verify_ecdsa_key(
         None,
         None,
         None,
+        None,
     );
 
     let error = generate_fill_reports(&client, command.clone(), worker)
@@ -2808,6 +2813,7 @@ async fn robinhood_mainnet_ecdsa_signs_order_and_cancel() {
             Some(venue_order_id),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -3049,6 +3055,7 @@ async fn connect_clears_prior_position_cache_across_reconnect() {
                         None,
                         None,
                         None,
+                        None,
                     ))
                     .await
                     .unwrap_or_default()
@@ -3071,6 +3078,7 @@ async fn connect_clears_prior_position_cache_across_reconnect() {
         .generate_position_status_reports(&GeneratePositionStatusReports::new(
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
             None,
@@ -4261,6 +4269,7 @@ async fn test_reconnect_during_create_probe_preserves_identity() {
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .expect("reconnect tickle");
     await_subscribe_count(&state, subscribe_count + 4).await;
@@ -4689,6 +4698,7 @@ async fn test_query_recovers_unanswered_ioc_on_connected_socket(#[case] scenario
             None,
             None,
             None,
+            None,
         );
 
         for worker in [false, true] {
@@ -5078,6 +5088,7 @@ fn query_submitted_order(client: &LighterExecutionClient, cloid: ClientOrderId) 
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .unwrap();
 }
@@ -5464,6 +5475,7 @@ async fn test_cancel_rejection_echoing_request_id_emits_cancel_rejected() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     client.cancel_order(cmd).expect("cancel_order");
@@ -5529,6 +5541,7 @@ async fn test_cancel_order_signs_cancel_sendtx() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     client.cancel_order(cmd).expect("cancel_order");
@@ -5578,6 +5591,7 @@ async fn cancel_before_acceptance(
         UnixNanos::default(),
         false,
         None,
+        None,
     ));
 
     for event in [&submitted, &pending_cancel] {
@@ -5595,6 +5609,7 @@ async fn cancel_before_acceptance(
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -5791,6 +5806,7 @@ async fn test_group_cancel_before_acceptance_targets_client_order_indexes(
             UnixNanos::default(),
             false,
             None,
+            None,
         ));
 
         if submitted_applied {
@@ -5815,6 +5831,7 @@ async fn test_group_cancel_before_acceptance_targets_client_order_indexes(
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .expect("cancel_all_orders");
     } else {
@@ -5832,6 +5849,7 @@ async fn test_group_cancel_before_acceptance_targets_client_order_indexes(
                     UnixNanos::default(),
                     None,
                     None,
+                    None,
                 )
             })
             .collect();
@@ -5845,6 +5863,7 @@ async fn test_group_cancel_before_acceptance_targets_client_order_indexes(
                 cancels,
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -5903,6 +5922,7 @@ async fn test_cancel_already_canceled_preserves_terminal_state(#[case] rejected:
         UnixNanos::default(),
         false,
         Some(venue_id),
+        None,
     ));
     cache.borrow_mut().update_order(&pending).unwrap();
     client
@@ -5915,6 +5935,7 @@ async fn test_cancel_already_canceled_preserves_terminal_state(#[case] rejected:
             Some(venue_id),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -5978,6 +5999,7 @@ async fn test_cancel_already_canceled_preserves_terminal_state(#[case] rejected:
                 Some(venue_id),
                 command_id,
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -6067,6 +6089,7 @@ async fn test_cancel_order_venue_rejection_emits_cancel_rejected_for_pending_can
         Some(venue_order_id),
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -6206,6 +6229,7 @@ async fn test_modify_order_signs_modify_sendtx(
                 UnixNanos::from(1),
                 UnixNanos::from(1),
                 false,
+                None,
             )))
             .unwrap();
     }
@@ -6224,6 +6248,7 @@ async fn test_modify_order_signs_modify_sendtx(
         UnixNanos::default(),
         order_version
             .map(|version| serde_json::from_value(json!({"order_version": version})).unwrap()),
+        None,
         None,
     );
 
@@ -6373,6 +6398,7 @@ async fn test_batch_modify_orders_shares_transport_and_child_outcomes(
             false,
             Some(voi),
             None,
+            None,
         ));
         cache.borrow_mut().update_order(&pending).unwrap();
         modifies.push(ModifyOrder::new(
@@ -6387,6 +6413,7 @@ async fn test_batch_modify_orders_shares_transport_and_child_outcomes(
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ));
@@ -6407,6 +6434,7 @@ async fn test_batch_modify_orders_shares_transport_and_child_outcomes(
             modifies.clone(),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -6564,6 +6592,7 @@ async fn test_modify_order_venue_rejection_emits_modify_rejected(
         UnixNanos::default(),
         order_version
             .map(|version| serde_json::from_value(json!({"order_version": version})).unwrap()),
+        None,
         None,
     );
 
@@ -7220,6 +7249,7 @@ async fn test_cancel_all_orders_batches_selected_open_orders() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     client
@@ -7281,6 +7311,7 @@ async fn test_cancel_all_orders_venue_rejection_preserves_open_order() {
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -7355,6 +7386,7 @@ async fn test_cancel_all_orders_preserves_live_updates(#[case] failed: bool) {
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -7461,6 +7493,7 @@ async fn test_cancel_all_orders_ignores_stale_terminal_probe() {
             UnixNanos::default(),
             None,
             None,
+            None,
         )
     };
 
@@ -7514,6 +7547,7 @@ async fn test_batch_cancel_recovers_terminal_rest_report(#[case] explicit: bool)
             UnixNanos::default(),
             false,
             Some(venue_id),
+            None,
         ));
         cache.borrow_mut().update_order(&event).unwrap();
     }
@@ -7550,9 +7584,11 @@ async fn test_batch_cancel_recovers_terminal_rest_report(#[case] explicit: bool)
                     UnixNanos::default(),
                     None,
                     None,
+                    None,
                 )],
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -7567,6 +7603,7 @@ async fn test_batch_cancel_recovers_terminal_rest_report(#[case] explicit: bool)
                 None,
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -7651,6 +7688,7 @@ async fn test_cancel_oco_member_cancels_both_siblings(#[case] mode: u8) {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     if mode == 0 {
@@ -7673,6 +7711,7 @@ async fn test_cancel_oco_member_cancels_both_siblings(#[case] mode: u8) {
             cancels,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         );
@@ -7737,6 +7776,7 @@ async fn test_batch_cancel_orders_shares_one_transport_batch() {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             )
         })
         .collect::<Vec<_>>();
@@ -7749,6 +7789,7 @@ async fn test_batch_cancel_orders_shares_one_transport_batch() {
         cancels,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -7829,6 +7870,7 @@ async fn test_batch_cancel_rejections_preserve_nonce_consumption(#[case] admitte
             UnixNanos::default(),
             None,
             None,
+            None,
         ));
     }
 
@@ -7841,6 +7883,7 @@ async fn test_batch_cancel_rejections_preserve_nonce_consumption(#[case] admitte
             cancels.clone(),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -7964,6 +8007,7 @@ async fn test_cancel_all_orders_batch_boundaries(
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .unwrap();
     await_send_tx_count(&state, baseline + expected_sizes.len()).await;
@@ -8036,6 +8080,7 @@ async fn test_cancel_all_orders_retain_unsigned_after_ack_gap(#[case] lost_acks:
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -8164,6 +8209,7 @@ async fn test_cancel_all_orders_retain_unsigned_concurrent_sides(#[case] disconn
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .unwrap();
     }
@@ -8272,6 +8318,7 @@ async fn test_cancel_all_orders_side_selection_shares_transport_batch(
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .unwrap();
     await_send_tx_count(&state, baseline + 1).await;
@@ -8337,6 +8384,7 @@ async fn test_reconnect_replays_and_immediately_refreshes_authenticated_subscrip
         Some(VenueOrderId::from("1")),
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     ));
@@ -8515,6 +8563,7 @@ async fn test_generate_mass_status_fans_out_active_inactive_position_and_trades(
                     .generate_position_status_reports(&GeneratePositionStatusReports::new(
                         UUID4::new(),
                         UnixNanos::default(),
+                        None,
                         None,
                         None,
                         None,
@@ -8717,6 +8766,7 @@ async fn test_order_reports_do_not_seed_market_after_end() {
             None,
             None,
             Some(UnixNanos::from_millis(end_ms)),
+            None,
             None,
             None,
         ))
@@ -9227,6 +9277,7 @@ async fn test_generate_bounded_mass_status_keeps_active_orders_when_history_is_i
                         None,
                         None,
                         None,
+                        None,
                     ))
                     .await
                     .is_ok_and(|reports| reports.len() == 1)
@@ -9289,6 +9340,7 @@ async fn test_generate_bounded_mass_status_keeps_active_orders_when_active_fetch
                     .generate_position_status_reports(&GeneratePositionStatusReports::new(
                         UUID4::new(),
                         UnixNanos::default(),
+                        None,
                         None,
                         None,
                         None,
@@ -9628,6 +9680,7 @@ async fn test_account_all_trades_dedupes_across_reconnect(#[case] shutdown: bool
             UnixNanos::default(),
             None,
             None,
+            None,
         ));
     }
 
@@ -9746,6 +9799,7 @@ async fn test_generate_reports_fixed_lifecycle_cutoff(
             end,
             None,
             None,
+            None,
         ),
         worker,
     )
@@ -9760,6 +9814,7 @@ async fn test_generate_reports_fixed_lifecycle_cutoff(
             None,
             start,
             end,
+            None,
             None,
             None,
         ),
@@ -9831,6 +9886,7 @@ async fn test_generate_fill_reports_keeps_recent_fill_on_start_boundary_page(
             None,
             None,
             None,
+            None,
         ),
         worker,
     )
@@ -9871,6 +9927,7 @@ async fn test_generate_fill_reports_dedupes_across_http_pages(#[values(false, tr
         GenerateFillReports::new(
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
             None,
@@ -9964,6 +10021,7 @@ async fn test_generate_fill_reports_skips_trade_seen_on_websocket(
             None,
             None,
             None,
+            None,
         ),
         worker,
     )
@@ -9994,6 +10052,7 @@ async fn test_generate_fill_reports_is_repeatable_for_reconciliation_source(
         GenerateFillReports::new(
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
             None,
@@ -10031,6 +10090,7 @@ async fn test_generate_fill_reports_rejects_repeated_cursor(#[values(false, true
         GenerateFillReports::new(
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
             None,
@@ -10146,6 +10206,7 @@ async fn test_commission_failure_fill_reports_recover_once(
             None,
             None,
             None,
+            None,
         )
     };
 
@@ -10236,6 +10297,7 @@ async fn test_commission_failure_targeted_order_defers_terminal_until_recovery(
         Some(eth_perp_id()),
         Some(cloid),
         Some(venue_order_id),
+        None,
         None,
         None,
     );
@@ -10478,6 +10540,7 @@ async fn test_generate_order_status_reports_rejects_repeated_inactive_cursor(
             None,
             None,
             None,
+            None,
         ),
         worker,
     )
@@ -10511,6 +10574,7 @@ async fn test_report_commands_reject_unknown_explicit_instrument_without_http_fa
             None,
             None,
             None,
+            None,
         ),
         worker,
     )
@@ -10527,6 +10591,7 @@ async fn test_report_commands_reject_unknown_explicit_instrument_without_http_fa
             None,
             None,
             None,
+            None,
         ),
         worker,
     )
@@ -10538,6 +10603,7 @@ async fn test_report_commands_reject_unknown_explicit_instrument_without_http_fa
             UUID4::new(),
             UnixNanos::default(),
             Some(unknown),
+            None,
             None,
             None,
             None,
@@ -10585,6 +10651,7 @@ async fn test_open_order_reports_fail_when_an_in_scope_row_cannot_be_parsed(
             None,
             None,
             None,
+            None,
         ),
         worker,
     )
@@ -10623,6 +10690,7 @@ async fn test_single_order_report_fails_when_matching_row_cannot_be_parsed(
             Some(eth_perp_id()),
             None,
             Some(venue_order_id),
+            None,
             None,
             None,
         ),
@@ -10703,6 +10771,7 @@ async fn test_generate_order_status_reports_excludes_order_before_identity_resto
             (!before_start).then_some(bound),
             None,
             None,
+            None,
         ),
         worker,
     )
@@ -10764,6 +10833,7 @@ async fn test_generate_order_status_report_rejects_repeated_inactive_cursor(
             Some(VenueOrderId::from("281476929510999")),
             None,
             None,
+            None,
         ),
         worker,
     )
@@ -10794,6 +10864,7 @@ async fn test_generate_order_status_report_client_index_does_not_search_inactive
             UnixNanos::default(),
             Some(eth_perp_id()),
             Some(ClientOrderId::from("O-NOT-FOUND")),
+            None,
             None,
             None,
             None,
@@ -10856,6 +10927,7 @@ async fn test_generate_order_status_report_resolves_single_active_client_index(
             None,
             None,
             None,
+            None,
         ),
         worker,
     )
@@ -10903,6 +10975,7 @@ async fn test_generate_order_status_report_preserves_pending_modify(
         UnixNanos::from(1),
         UnixNanos::from(1),
         false,
+        None,
     ));
     cache
         .borrow_mut()
@@ -10919,6 +10992,7 @@ async fn test_generate_order_status_report_preserves_pending_modify(
         UnixNanos::from(2),
         false,
         Some(venue_order_id),
+        None,
         None,
     ));
     cache
@@ -10942,6 +11016,7 @@ async fn test_generate_order_status_report_preserves_pending_modify(
         Some(eth_perp_id()),
         Some(client_order_id),
         Some(venue_order_id),
+        None,
         None,
         None,
     );
@@ -10968,6 +11043,7 @@ async fn test_generate_order_status_report_preserves_pending_modify(
             None,
             UUID4::new(),
             UnixNanos::from(3),
+            None,
             None,
             None,
         ))
@@ -11054,6 +11130,7 @@ async fn test_generate_order_status_report_rejects_ambiguous_active_client_index
             None,
             None,
             None,
+            None,
         ),
         worker,
     )
@@ -11085,6 +11162,7 @@ async fn test_order_status_reports_stop_repeated_active_market_seed_cursor(
             UUID4::new(),
             UnixNanos::default(),
             true,
+            None,
             None,
             None,
             None,
@@ -11174,6 +11252,7 @@ async fn test_account_all_positions_empty_update_retains_cached_position(
             None,
             None,
             None,
+            None,
         ),
         worker,
     )
@@ -11226,6 +11305,7 @@ async fn test_account_all_positions_flat_snapshot_clears_cache_and_emits_flat_re
                     &GeneratePositionStatusReports::new(
                         UUID4::new(),
                         UnixNanos::default(),
+                        None,
                         None,
                         None,
                         None,
@@ -11320,6 +11400,7 @@ async fn test_account_all_positions_flat_snapshot_clears_cache_and_emits_flat_re
             None,
             None,
             None,
+            None,
         ),
         worker,
     )
@@ -11391,6 +11472,7 @@ async fn test_account_all_positions_invalid_known_market_does_not_flatten_cached
                         None,
                         None,
                         None,
+                        None,
                     ),
                     worker,
                 )
@@ -11407,6 +11489,7 @@ async fn test_account_all_positions_invalid_known_market_does_not_flatten_cached
         &GeneratePositionStatusReports::new(
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
             None,
@@ -11476,6 +11559,7 @@ async fn test_bounded_mass_status_rejects_stale_position_coverage_after_reconnec
                         None,
                         None,
                         None,
+                        None,
                     ))
                     .await
                     .is_ok_and(|reports| reports.len() == 1)
@@ -11510,6 +11594,7 @@ async fn test_bounded_mass_status_rejects_stale_position_coverage_after_reconnec
         Some(VenueOrderId::from("1")),
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     ));
@@ -11603,6 +11688,7 @@ async fn test_account_all_positions_empty_snapshot_after_reconnect_flattens_prio
                         None,
                         None,
                         None,
+                        None,
                     ),
                     worker,
                 )
@@ -11640,6 +11726,7 @@ async fn test_account_all_positions_empty_snapshot_after_reconnect_flattens_prio
         Some(VenueOrderId::from("1")),
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     ));
@@ -11680,6 +11767,7 @@ async fn test_account_all_positions_empty_snapshot_after_reconnect_flattens_prio
         &GeneratePositionStatusReports::new(
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
             None,
@@ -11801,6 +11889,7 @@ async fn test_report_task_fields_match_inline() {
         None,
         None,
         None,
+        None,
     );
 
     let inline = client.generate_order_status_reports(&orders).await.unwrap();
@@ -11821,6 +11910,7 @@ async fn test_report_task_fields_match_inline() {
         Some(eth_perp_id()),
         None,
         Some(VenueOrderId::from("281476929510301")),
+        None,
         None,
         None,
     );
@@ -11849,6 +11939,7 @@ async fn test_report_task_fields_match_inline() {
         None,
         None,
         None,
+        None,
     );
 
     let inline = client.generate_fill_reports(fills.clone()).await.unwrap();
@@ -11865,6 +11956,7 @@ async fn test_report_task_fields_match_inline() {
     let positions = GeneratePositionStatusReports::new(
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
         None,
@@ -11907,6 +11999,7 @@ async fn test_fill_report_task_finalizes_against_current_live_delivery(
         UUID4::new(),
         UnixNanos::default(),
         Some(eth_perp_id()),
+        None,
         None,
         None,
         None,
@@ -11969,6 +12062,7 @@ async fn test_position_report_task_reads_snapshot_at_finish() {
         None,
         None,
         None,
+        None,
     );
 
     let task = client.generate_position_status_reports_task(&cmd).unwrap();
@@ -11998,6 +12092,7 @@ async fn test_fill_report_task_keeps_owned_instruments_during_update() {
         UUID4::new(),
         UnixNanos::default(),
         Some(eth_perp_id()),
+        None,
         None,
         None,
         None,
@@ -12065,6 +12160,7 @@ async fn test_report_task_rejects_receipt_after_disconnect(#[case] kind: u8) {
                 Some(VenueOrderId::from("281476929510301")),
                 None,
                 None,
+                None,
             );
 
             let task = client.generate_order_status_report_task(&cmd).unwrap();
@@ -12079,6 +12175,7 @@ async fn test_report_task_rejects_receipt_after_disconnect(#[case] kind: u8) {
                 UnixNanos::default(),
                 true,
                 Some(eth_perp_id()),
+                None,
                 None,
                 None,
                 None,
@@ -12101,6 +12198,7 @@ async fn test_report_task_rejects_receipt_after_disconnect(#[case] kind: u8) {
                 None,
                 None,
                 None,
+                None,
             );
 
             let task = client.generate_fill_reports_task(&cmd).unwrap();
@@ -12114,6 +12212,7 @@ async fn test_report_task_rejects_receipt_after_disconnect(#[case] kind: u8) {
                 UUID4::new(),
                 UnixNanos::default(),
                 Some(eth_perp_id()),
+                None,
                 None,
                 None,
                 None,
@@ -12157,6 +12256,7 @@ async fn test_bulk_report_task_records_discovered_markets_only_at_finish(
         None,
         None,
         None,
+        None,
     );
 
     let task = client.generate_order_status_reports_task(&scoped).unwrap();
@@ -12168,6 +12268,7 @@ async fn test_bulk_report_task_records_discovered_markets_only_at_finish(
         UUID4::new(),
         UnixNanos::default(),
         true,
+        None,
         None,
         None,
         None,
@@ -12249,6 +12350,7 @@ async fn test_bulk_report_task_restores_identity_from_current_cache() {
         None,
         None,
         None,
+        None,
     );
 
     let task = client.generate_order_status_reports_task(&cmd).unwrap();
@@ -12278,6 +12380,7 @@ async fn test_bulk_report_task_restores_identity_from_current_cache() {
             UnixNanos::from(1),
             UnixNanos::from(1),
             false,
+            None,
         )))
         .unwrap();
     let reports = (task.finish)().unwrap();
@@ -12440,6 +12543,7 @@ async fn test_order_batches_chunk_commands(
                     false,
                     Some(venues[i]),
                     None,
+                    None,
                 )))
                 .unwrap();
 
@@ -12472,6 +12576,7 @@ async fn test_order_batches_chunk_commands(
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             )
         })
         .collect();
@@ -12486,6 +12591,7 @@ async fn test_order_batches_chunk_commands(
             modifies.clone(),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -12560,6 +12666,7 @@ async fn test_order_batches_chunk_commands(
                     UnixNanos::default(),
                     false,
                     Some(venues[i]),
+                    None,
                 )))
                 .unwrap();
 
@@ -12572,6 +12679,7 @@ async fn test_order_batches_chunk_commands(
                 Some(venues[i]),
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             )
@@ -12594,6 +12702,7 @@ async fn test_order_batches_chunk_commands(
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ),
         );
     }
@@ -12608,6 +12717,7 @@ async fn test_order_batches_chunk_commands(
             cancels,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -13391,6 +13501,7 @@ async fn test_acknowledged_modify_failure_recovers_rejection(
             UnixNanos::default(),
             None,
             None,
+            None,
         )
     };
 
@@ -13450,6 +13561,7 @@ pub(super) fn modify_command(id: ClientOrderId, venue: VenueOrderId, price: &str
         UnixNanos::default(),
         None,
         None,
+        None,
     )
 }
 
@@ -13498,6 +13610,7 @@ async fn test_modify_order_rest_confirms_cached_target_and_records_version(#[cas
             UnixNanos::default(),
             UnixNanos::default(),
             false,
+            None,
         ));
         cache.borrow_mut().update_order(&submitted).unwrap();
         cache.borrow_mut().update_order(&accepted).unwrap();
@@ -13594,6 +13707,7 @@ async fn test_modify_order_rest_confirms_cached_target_and_records_version(#[cas
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .unwrap();
     await_send_tx_count(&state, base_send_txs + 3).await;
@@ -13651,6 +13765,7 @@ async fn test_modify_order_uses_owned_version_from_rest_fill(#[case] bound: bool
             UnixNanos::default(),
             Some(eth_perp_id()),
             Some(venue),
+            None,
             None,
             None,
             None,
@@ -13719,6 +13834,7 @@ async fn test_modify_order_restores_version_after_reconnect() {
         UnixNanos::from(4),
         true,
         Some(eth_perp_id()),
+        None,
         None,
         None,
         None,
@@ -13814,6 +13930,7 @@ async fn test_acknowledged_modify_batch_isolates_outcomes() {
                 .collect(),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -14063,6 +14180,7 @@ async fn test_acknowledged_modify_unavailable_retains_outcome() {
             Some(venue),
             None,
             None,
+            None,
         ))
         .await
         .unwrap()
@@ -14131,6 +14249,7 @@ async fn test_acknowledged_modify_partial_batch_reconnect_retains_old_outcomes(
             modifies.clone(),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -14728,6 +14847,7 @@ async fn test_native_group_partial_parent_fill_preserves_child_execution(
         None,
         None,
         None,
+        None,
     );
 
     *state.active_orders_response.lock().await = Some(http_orders_payload(&rows, None));
@@ -15092,6 +15212,7 @@ async fn shutdown_gap_fill_delivery_tracks_application(
         None,
         None,
         None,
+        None,
     );
 
     let reports = client.generate_fill_reports(command.clone()).await.unwrap();
@@ -15205,6 +15326,7 @@ async fn test_modify_reduce_remainder_after_http_restoration(
         UnixNanos::from(1),
         UnixNanos::from(1),
         false,
+        None,
     ));
     cache.borrow_mut().update_order(&accepted).unwrap();
 
@@ -15224,6 +15346,7 @@ async fn test_modify_reduce_remainder_after_http_restoration(
                 None,
                 None,
                 None,
+                None,
             );
 
             let mut reports = generate_order_status_reports(&client, &command, worker)
@@ -15238,6 +15361,7 @@ async fn test_modify_reduce_remainder_after_http_restoration(
                 Some(eth_perp_id()),
                 Some(cloid),
                 Some(venue),
+                None,
                 None,
                 None,
             );
@@ -15266,6 +15390,7 @@ async fn test_modify_reduce_remainder_after_http_restoration(
             None,
             UUID4::new(),
             UnixNanos::from(5),
+            None,
             None,
             None,
         ))
@@ -15312,6 +15437,7 @@ async fn test_resolved_single_cancel_probe_spends_no_rest_quota() {
         UnixNanos::default(),
         false,
         Some(venue_id),
+        None,
     ));
     cache.borrow_mut().update_order(&pending).unwrap();
     client
@@ -15324,6 +15450,7 @@ async fn test_resolved_single_cancel_probe_spends_no_rest_quota() {
             Some(venue_id),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -15388,6 +15515,7 @@ async fn test_streamed_cancel_stops_remaining_recovery_reads(#[case] stage: u8) 
         UnixNanos::default(),
         false,
         Some(venue),
+        None,
     ));
     cache.borrow_mut().update_order(&pending).unwrap();
     state
@@ -15420,6 +15548,7 @@ async fn test_streamed_cancel_stops_remaining_recovery_reads(#[case] stage: u8) 
             Some(venue),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -15524,6 +15653,7 @@ async fn test_executed_single_cancel_retries_until_terminal_status(#[case] worki
         UnixNanos::default(),
         false,
         Some(venue),
+        None,
     ));
     cache.borrow_mut().update_order(&pending).unwrap();
     let row = http_order_fixture(venue.as_str(), &index.to_string(), "open", "0.0000");
@@ -15571,6 +15701,7 @@ async fn test_executed_single_cancel_retries_until_terminal_status(#[case] worki
             Some(venue),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -16008,6 +16139,7 @@ async fn test_exec_discovers_binary_options_and_recovers_settled_instruments_for
             None,
             None,
             None,
+            None,
         ))
         .await
         .unwrap();
@@ -16047,6 +16179,7 @@ async fn test_exec_discovers_binary_options_and_recovers_settled_instruments_for
     let fill_cmd = GenerateFillReports::new(
         UUID4::new(),
         UnixNanos::from(10),
+        None,
         None,
         None,
         None,
@@ -16135,6 +16268,7 @@ async fn test_exec_recovers_expired_binary_option_for_scoped_order_and_settlemen
         None,
         None,
         None,
+        None,
     );
 
     assert!(
@@ -16153,6 +16287,7 @@ async fn test_exec_recovers_expired_binary_option_for_scoped_order_and_settlemen
         Some(order_bo_id),
         None,
         Some(VenueOrderId::from("123456")),
+        None,
         None,
         None,
     );
@@ -16185,6 +16320,7 @@ async fn test_exec_recovers_expired_binary_option_for_scoped_order_and_settlemen
         None,
         None,
         None,
+        None,
     );
 
     let empty_fills = generate_fill_reports(&client, out_of_window_cmd, true)
@@ -16199,6 +16335,7 @@ async fn test_exec_recovers_expired_binary_option_for_scoped_order_and_settlemen
     let fill_cmd = GenerateFillReports::new(
         UUID4::new(),
         UnixNanos::from(10),
+        None,
         None,
         None,
         None,
@@ -16225,6 +16362,7 @@ async fn test_exec_recovers_expired_binary_option_for_scoped_order_and_settlemen
     let perp_fill_cmd = GenerateFillReports::new(
         UUID4::new(),
         UnixNanos::from(10),
+        None,
         None,
         None,
         None,
@@ -16324,6 +16462,7 @@ async fn test_exec_binary_option_startup_mass_status_position_rejection_and_reco
         UUID4::new(),
         UnixNanos::from(10),
         Some(recovered_id),
+        None,
         None,
         None,
         None,
@@ -16676,6 +16815,7 @@ async fn test_exec_binary_option_order_lifecycle_fills_amendments_cancels_and_bo
             UUID4::new(),
             UnixNanos::from_millis(now_ms as u64),
             None,
+            None,
         ))
         .unwrap();
     assert!(matches!(
@@ -16714,6 +16854,7 @@ async fn test_exec_binary_option_order_lifecycle_fills_amendments_cancels_and_bo
             None,
             UUID4::new(),
             UnixNanos::from_millis(now_ms as u64),
+            None,
             None,
         ))
         .unwrap();
@@ -16801,6 +16942,7 @@ async fn test_exec_binary_option_order_lifecycle_fills_amendments_cancels_and_bo
             UUID4::new(),
             UnixNanos::from_millis(now_ms as u64),
             None,
+            None,
         ))
         .unwrap();
     let sell_submitted = next_order_event(&mut rx, Duration::from_secs(2))
@@ -16855,6 +16997,7 @@ async fn test_exec_binary_option_order_lifecycle_fills_amendments_cancels_and_bo
             None,
             UUID4::new(),
             UnixNanos::from_millis(now_ms as u64),
+            None,
             None,
             None,
         ))
@@ -16960,6 +17103,7 @@ async fn test_exec_binary_option_order_lifecycle_fills_amendments_cancels_and_bo
             UnixNanos::from_millis((now_ms + 1_100) as u64),
             None,
             None,
+            None,
         ))
         .unwrap();
     assert!(matches!(
@@ -16980,6 +17124,7 @@ async fn test_exec_binary_option_order_lifecycle_fills_amendments_cancels_and_bo
             Some(sell_venue_id),
             UUID4::new(),
             UnixNanos::from_millis((now_ms + 1_200) as u64),
+            None,
             None,
             None,
         ))
@@ -17098,6 +17243,7 @@ async fn test_exec_binary_option_reconnect_with_outstanding_delayed_taker_order(
             UUID4::new(),
             UnixNanos::from_millis(now_ms as u64),
             None,
+            None,
         ))
         .unwrap();
 
@@ -17161,6 +17307,7 @@ async fn test_exec_binary_option_reconnect_with_outstanding_delayed_taker_order(
             None,
             UUID4::new(),
             UnixNanos::from_millis((now_ms + 500) as u64),
+            None,
             None,
         ))
         .unwrap();
@@ -17391,6 +17538,7 @@ async fn test_exec_binary_option_collateral_reserves_positions_and_fee_accountin
             UUID4::new(),
             UnixNanos::from_millis(now_ms as u64),
             None,
+            None,
         ))
         .unwrap();
     assert!(matches!(
@@ -17428,6 +17576,7 @@ async fn test_exec_binary_option_collateral_reserves_positions_and_fee_accountin
             UUID4::new(),
             UnixNanos::from_millis(now_ms as u64),
             None,
+            None,
         ))
         .unwrap();
     assert!(matches!(
@@ -17461,6 +17610,7 @@ async fn test_exec_binary_option_collateral_reserves_positions_and_fee_accountin
             None,
             UUID4::new(),
             UnixNanos::from_millis(now_ms as u64),
+            None,
             None,
         ))
         .unwrap();
@@ -17517,6 +17667,7 @@ async fn test_exec_binary_option_collateral_reserves_positions_and_fee_accountin
             None,
             UUID4::new(),
             UnixNanos::from_millis(now_ms as u64),
+            None,
             None,
         ))
         .unwrap();
@@ -17705,6 +17856,7 @@ async fn test_exec_binary_option_collateral_reserves_positions_and_fee_accountin
             UUID4::new(),
             UnixNanos::from_millis(now_ms as u64),
             None,
+            None,
         ))
         .unwrap();
 
@@ -17830,6 +17982,7 @@ async fn test_exec_binary_option_batch_collateral_and_send_rejection_release() {
             UUID4::new(),
             UnixNanos::from_millis(now_ms as u64),
             None,
+            None,
         ))
         .unwrap();
 
@@ -17885,6 +18038,7 @@ async fn test_exec_binary_option_batch_collateral_and_send_rejection_release() {
             None,
             UUID4::new(),
             UnixNanos::from_millis(now_ms as u64),
+            None,
             None,
         ))
         .unwrap();
@@ -18020,6 +18174,7 @@ async fn test_exec_binary_option_rest_cancel_recovery_releases_collateral_withou
             UnixNanos::from_millis((now_ms - 5) as u64),
             None,
             None,
+            None,
         ))
         .unwrap();
     await_send_tx_count(&state, 1).await;
@@ -18064,6 +18219,7 @@ async fn test_exec_binary_option_rest_cancel_recovery_releases_collateral_withou
             None,
             UUID4::new(),
             UnixNanos::from_millis(now_ms as u64),
+            None,
             None,
         ))
         .unwrap();
@@ -18119,6 +18275,7 @@ async fn test_exec_binary_option_rest_cancel_recovery_releases_collateral_withou
             UnixNanos::from_millis((now_ms + 10) as u64),
             None,
             None,
+            None,
         ))
         .unwrap();
     await_send_tx_count(&state, 3).await;
@@ -18163,6 +18320,7 @@ async fn test_exec_binary_option_rest_cancel_recovery_releases_collateral_withou
             None,
             UUID4::new(),
             UnixNanos::from_millis((now_ms + 20) as u64),
+            None,
             None,
         ))
         .unwrap();
@@ -18460,6 +18618,7 @@ async fn test_exec_binary_option_positions_no_entry_reductions_reversals_and_exp
             None,
             None,
             None,
+            None,
         ))
         .await
         .expect("complete BO snapshot should succeed");
@@ -18568,6 +18727,7 @@ async fn test_exec_binary_option_mixed_snapshots_missing_empty_and_malformed_cov
             None,
             None,
             None,
+            None,
         ))
         .await
         .expect("perp coverage must be independent of missing bo_positions");
@@ -18583,6 +18743,7 @@ async fn test_exec_binary_option_mixed_snapshots_missing_empty_and_malformed_cov
                 None,
                 None,
                 None,
+                None,
             ))
             .await
             .is_err(),
@@ -18593,6 +18754,7 @@ async fn test_exec_binary_option_mixed_snapshots_missing_empty_and_malformed_cov
             .generate_position_status_reports(&GeneratePositionStatusReports::new(
                 UUID4::new(),
                 UnixNanos::from(10),
+                None,
                 None,
                 None,
                 None,
@@ -18646,6 +18808,7 @@ async fn test_exec_binary_option_mixed_snapshots_missing_empty_and_malformed_cov
             None,
             None,
             None,
+            None,
         ))
         .await
         .expect("perp scoped query must succeed");
@@ -18656,6 +18819,7 @@ async fn test_exec_binary_option_mixed_snapshots_missing_empty_and_malformed_cov
             UUID4::new(),
             UnixNanos::from(11),
             Some(bo_id),
+            None,
             None,
             None,
             None,
@@ -18671,6 +18835,7 @@ async fn test_exec_binary_option_mixed_snapshots_missing_empty_and_malformed_cov
             .generate_position_status_reports(&GeneratePositionStatusReports::new(
                 UUID4::new(),
                 UnixNanos::from(11),
+                None,
                 None,
                 None,
                 None,
@@ -18702,6 +18867,7 @@ async fn test_exec_binary_option_mixed_snapshots_missing_empty_and_malformed_cov
                 None,
                 None,
                 None,
+                None,
             ))
             .await
             .is_ok(),
@@ -18713,6 +18879,7 @@ async fn test_exec_binary_option_mixed_snapshots_missing_empty_and_malformed_cov
                 UUID4::new(),
                 UnixNanos::from(12),
                 Some(bo_id),
+                None,
                 None,
                 None,
                 None,
@@ -18797,6 +18964,7 @@ async fn test_exec_binary_option_mixed_snapshots_missing_empty_and_malformed_cov
             None,
             None,
             None,
+            None,
         ))
         .await
         .expect("empty bo_positions snapshot restores complete mixed coverage");
@@ -18866,6 +19034,7 @@ async fn test_exec_binary_option_settlement_receipt_routing_and_no_premature_fla
         UnixNanos::from_millis((now_ms - 120_000) as u64),
         false,
         Some(PositionId::new("BO-17815-POS")),
+        None,
         None,
         None,
     );
@@ -19014,6 +19183,7 @@ async fn test_exec_binary_option_settlement_receipt_routing_and_no_premature_fla
                     None,
                     None,
                     None,
+                    None,
                 ))
                 .await
                 .is_ok_and(|reports| reports.is_empty())
@@ -19058,6 +19228,7 @@ async fn test_exec_binary_option_settlement_receipt_routing_and_no_premature_fla
             None,
             None,
             None,
+            None,
         ))
         .await
         .expect_err("scoped query for evicted open cached payout BO must fail coverage");
@@ -19071,6 +19242,7 @@ async fn test_exec_binary_option_settlement_receipt_routing_and_no_premature_fla
         .generate_position_status_reports(&GeneratePositionStatusReports::new(
             UUID4::new(),
             UnixNanos::from_millis((now_ms + 11) as u64),
+            None,
             None,
             None,
             None,
@@ -19114,6 +19286,7 @@ async fn test_exec_binary_option_settlement_receipt_routing_and_no_premature_fla
             None,
             UUID4::new(),
             UnixNanos::from_millis((now_ms + 15) as u64),
+            None,
             None,
         ))
         .unwrap();
@@ -19168,6 +19341,7 @@ async fn test_exec_binary_option_settlement_receipt_routing_and_no_premature_fla
                     UUID4::new(),
                     UnixNanos::default(),
                     Some(bo_b),
+                    None,
                     None,
                     None,
                     None,
@@ -19343,6 +19517,7 @@ async fn test_exec_binary_option_settlement_receipt_routing_and_no_premature_fla
             None,
             None,
             None,
+            None,
         ))
         .await
         .expect_err("dropped pre-settlement position row must leave scoped coverage incomplete");
@@ -19408,6 +19583,7 @@ async fn test_exec_binary_option_startup_reports_position_history_during_payout(
         UnixNanos::from_millis((now_ms - 120_000) as u64),
         false,
         Some(PositionId::new("BO-17815-POS")),
+        None,
         None,
         None,
     );
@@ -19637,6 +19813,7 @@ async fn test_exec_binary_option_reconnect_during_fill_rest_ws_overlap_single_ex
             UUID4::new(),
             UnixNanos::from_millis(now_ms as u64),
             None,
+            None,
         ))
         .unwrap();
     let submitted = next_order_event(&mut rx, Duration::from_secs(2))
@@ -19749,6 +19926,7 @@ async fn test_exec_binary_option_reconnect_during_fill_rest_ws_overlap_single_ex
         None,
         None,
         None,
+        None,
     );
 
     wait_until_async(
@@ -19769,6 +19947,7 @@ async fn test_exec_binary_option_reconnect_during_fill_rest_ws_overlap_single_ex
             UUID4::new(),
             UnixNanos::from_millis((now_ms + 100) as u64),
             Some(bo_id),
+            None,
             None,
             None,
             None,
@@ -19858,6 +20037,7 @@ async fn test_exec_binary_option_rest_queries_reconcile_collateral_amendments_an
             UUID4::new(),
             UnixNanos::from_millis(now_ms as u64),
             None,
+            None,
         ))
         .unwrap();
     assert!(matches!(
@@ -19911,6 +20091,7 @@ async fn test_exec_binary_option_rest_queries_reconcile_collateral_amendments_an
             UnixNanos::from_millis((now_ms + 10) as u64),
             None,
             None,
+            None,
         ))
         .unwrap();
 
@@ -19953,6 +20134,7 @@ async fn test_exec_binary_option_rest_queries_reconcile_collateral_amendments_an
             None,
             UUID4::new(),
             UnixNanos::from_millis((now_ms + 20) as u64),
+            None,
             None,
         ))
         .unwrap();
@@ -20006,6 +20188,7 @@ async fn test_exec_binary_option_rest_queries_reconcile_collateral_amendments_an
             None,
             None,
             None,
+            None,
         ),
         true,
     )
@@ -20043,6 +20226,7 @@ async fn test_exec_binary_option_rest_queries_reconcile_collateral_amendments_an
             UUID4::new(),
             UnixNanos::from_millis((now_ms + 40) as u64),
             None,
+            None,
         ))
         .unwrap();
     assert!(matches!(
@@ -20072,6 +20256,7 @@ async fn test_exec_binary_option_rest_queries_reconcile_collateral_amendments_an
             Some(bo_id),
             Some(cloid_2),
             Some(voi_2),
+            None,
             None,
             None,
         ))
@@ -20104,6 +20289,7 @@ async fn test_exec_binary_option_rest_queries_reconcile_collateral_amendments_an
             None,
             UUID4::new(),
             UnixNanos::from_millis((now_ms + 50) as u64),
+            None,
             None,
         ))
         .unwrap();
@@ -20142,6 +20328,7 @@ async fn test_exec_binary_option_rest_queries_reconcile_collateral_amendments_an
             None,
             None,
             None,
+            None,
         ),
         true,
     )
@@ -20157,6 +20344,7 @@ async fn test_exec_binary_option_rest_queries_reconcile_collateral_amendments_an
             Some(bo_id),
             Some(cloid_3),
             Some(VenueOrderId::from("888888")),
+            None,
             None,
             None,
         ))
@@ -20189,6 +20377,7 @@ async fn test_exec_binary_option_rest_queries_reconcile_collateral_amendments_an
             UUID4::new(),
             UnixNanos::from_millis((now_ms + 54) as u64),
             None,
+            None,
         ))
         .unwrap();
     let guard_ev = next_order_event(&mut rx, Duration::from_secs(2)).await;
@@ -20220,6 +20409,7 @@ async fn test_exec_binary_option_rest_queries_reconcile_collateral_amendments_an
             None,
             None,
             None,
+            None,
         ),
         true,
     )
@@ -20244,6 +20434,7 @@ async fn test_exec_binary_option_rest_queries_reconcile_collateral_amendments_an
             Some(bo_id),
             None,
             Some(VenueOrderId::from("95999")),
+            None,
             None,
             None,
         ))
@@ -20275,6 +20466,7 @@ async fn test_exec_binary_option_rest_queries_reconcile_collateral_amendments_an
             None,
             UUID4::new(),
             UnixNanos::from_millis((now_ms + 62) as u64),
+            None,
             None,
         ))
         .unwrap();
@@ -20333,6 +20525,7 @@ async fn test_exec_binary_option_rest_queries_reconcile_collateral_amendments_an
             None,
             UUID4::new(),
             UnixNanos::from_millis((now_ms + 65) as u64),
+            None,
             None,
         ))
         .unwrap();
@@ -20419,6 +20612,7 @@ async fn test_exec_binary_option_reconnect_snapshot_prunes_expired_resting_and_p
             UUID4::new(),
             UnixNanos::from_millis(now_ms as u64),
             None,
+            None,
         ))
         .unwrap();
     assert!(matches!(
@@ -20483,6 +20677,7 @@ async fn test_exec_binary_option_reconnect_snapshot_prunes_expired_resting_and_p
             UUID4::new(),
             UnixNanos::from_millis((now_ms + 5) as u64),
             None,
+            None,
         ))
         .unwrap();
     assert!(matches!(
@@ -20546,6 +20741,7 @@ async fn test_exec_binary_option_reconnect_snapshot_prunes_expired_resting_and_p
                 UUID4::new(),
                 UnixNanos::from_millis((now_ms + 50) as u64),
                 None,
+                None,
             ))
             .unwrap();
         let ev = next_order_event(&mut rx, Duration::from_secs(2)).await;
@@ -20594,6 +20790,7 @@ async fn test_exec_binary_option_reconnect_snapshot_prunes_expired_resting_and_p
             None,
             UUID4::new(),
             UnixNanos::from_millis((now_ms + 60) as u64),
+            None,
             None,
         ))
         .unwrap();
@@ -20788,6 +20985,7 @@ async fn test_exec_binary_option_unbounded_startup_active_flat_and_late_discover
             UUID4::new(),
             UnixNanos::from_millis((now_ms + 5) as u64),
             None,
+            None,
         ))
         .unwrap();
     assert!(matches!(
@@ -20894,6 +21092,7 @@ async fn test_exec_binary_option_unbounded_startup_active_flat_and_late_discover
                     UUID4::new(),
                     UnixNanos::default(),
                     Some(active_bo),
+                    None,
                     None,
                     None,
                     None,

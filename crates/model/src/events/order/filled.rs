@@ -117,6 +117,7 @@ impl OrderFilled {
         position_id: Option<PositionId>,
         commission: Option<Money>,
         info: Option<IndexMap<Ustr, Ustr>>,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self {
             trader_id,
@@ -139,7 +140,7 @@ impl OrderFilled {
             position_id,
             commission,
             info,
-            causation_id: None,
+            causation_id,
         }
     }
 
@@ -516,6 +517,7 @@ mod tests {
             false,
             Some(PositionId::from("P-001")),
             Some(Money::new(2.5, Currency::USD())),
+            None,
             None,
         )
     }

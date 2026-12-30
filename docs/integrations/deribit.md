@@ -160,7 +160,7 @@ Deribit disallows `reduce_only` on both spot routes. See the
 [rules for all spot instruments](https://docs.deribit.com/articles/spot-trading-venues#what-applies-to-every-spot-instrument).
 To close a spot position, pass `reduce_only=False` to `close_position()` or `close_all_positions()`.
 For market exits in a strategy that trades only spot, set `market_exit_reduce_only=False`.
-See [Time in force](#time-in-force) for the restrictions on spot market orders.
+See [Time in force](#time-in-force) for spot market order restrictions and `FOK` on spot `LIMIT` orders.
 
 When present, Deribit's `is_cbe_routed` and `is_csr` flags are copied into instrument `info`.
 A spot pair is treated as routed to Coinbase Exchange if either key exists.
@@ -741,6 +741,24 @@ See [Spot](#spot) for additional restrictions on routed pairs.
 | `TRAILING_STOP_LIMIT`  | N/A                | -         | *Not supported by Deribit*.             |
 | `MARKET_TO_LIMIT`      | `market_limit`     | -         | *Not currently implemented*.            |
 
+### Option premium tick sizes
+
+For plain options, the adapter sets `price_increment` to the contract's base `tick_size`.
+It does not store Deribit's price-dependent `tick_size_steps` on the option or apply them to order prices.
+
+Check the premium before you submit or amend a limit order.
+
+1. Look up the contract by `instrument_name` and read the raw response from
+   [Deribit's `public/get_instrument`](https://docs.deribit.com/api-reference/market-data/public-get_instrument).
+1. Compare the premium with the `above_price` thresholds in `tick_size_steps`. Below the first threshold
+   or if there are no steps, use the base `tick_size`. Between thresholds or above the last one,
+   use the `tick_size` of the step with the highest threshold below the premium.
+1. Check that the premium is an exact multiple of that tick size.
+
+For example, if the base tick is `0.0001` BTC and the tick above `0.005` BTC is `0.0005` BTC,
+`0.0061` BTC fails the tick size check despite being a multiple of the base tick.
+The premium `0.0065` BTC passes because it equals 13 ticks of `0.0005` BTC.
+
 ### Execution instructions
 
 | Instruction      | Supported | Notes                                                                                   |
@@ -760,6 +778,15 @@ See [Spot](#spot) for additional restrictions on routed pairs.
 | `FOK`         | ✓         | Fill or kill (`fill_or_kill`). Limit-style orders only.                            |
 
 The adapter sends `time_in_force` on limit-style orders (`LIMIT`, `STOP_LIMIT`, and `LIMIT_IF_TOUCHED`).
+
+[Deribit's JSON-RPC rules][spot-order-rules] list `fill_or_kill` for **spot `LIMIT` orders** on both routes.
+The adapter allows `FOK` on these orders and sends `time_in_force=fill_or_kill`.
+
+The venue can still reject the order. On December 29, 2026, Deribit Testnet rejected a routed
+`BTC_USDC` limit sell with `FOK` and no `post_only`. The response gave the
+[general rejection code `11030`](https://docs.deribit.com/articles/spot-trading-venues#errors-and-rejections)
+(`other_reject`) with `time_in_force` as the reason.
+
 Market-style orders (`MARKET`, `STOP_MARKET`, and `MARKET_IF_TOUCHED`) follow these rules:
 
 - **Derivatives with `GTC`**: the adapter omits the field and Deribit applies `good_til_cancelled`. If the
@@ -768,12 +795,14 @@ Market-style orders (`MARKET`, `STOP_MARKET`, and `MARKET_IF_TOUCHED`) follow th
   A Nautilus `MARKET` order cannot use `GTD`.
 - **Derivatives with any other value**: the adapter denies the order. Deribit refuses `immediate_or_cancel`
   and `fill_or_kill` on these types. To use `IOC` or `FOK`, submit a `LIMIT` order.
-- **Spot**: the adapter omits the field on accepted orders, including `IOC`. It denies `FOK` because
-  omitting the field would lose the fill-or-kill guarantee. Both spot routes support `FOK` on `LIMIT` orders.
+- **Spot**: the adapter omits `time_in_force` on orders that pass validation, including `IOC`. It denies
+  `FOK` locally because omitting the field would lose the fill-or-kill guarantee.
 
 For spot `MARKET` orders, Deribit accepts an omitted `time_in_force` on both routes. It also
 accepts `good_til_cancelled` on its own matching engine and `immediate_or_cancel` on the Coinbase
-route. See the [Deribit JSON-RPC spot order rules](https://docs.deribit.com/articles/spot-trading-venues#json-rpc).
+route. See the [Deribit JSON-RPC spot order rules][spot-order-rules].
+
+[spot-order-rules]: https://docs.deribit.com/articles/spot-trading-venues#json-rpc
 
 :::note
 **GTD on Deribit**: Unlike other exchanges where GTD accepts an arbitrary expiry time,

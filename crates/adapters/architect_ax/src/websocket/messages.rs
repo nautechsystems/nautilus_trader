@@ -943,6 +943,8 @@ pub enum AxOrdersWsMessage {
         client_order_id: ClientOrderId,
         /// Reason the order was not submitted.
         reason: String,
+        /// Command ID that correlates the rejection with its submission.
+        command_id: Option<UUID4>,
     },
     /// Known-unsent cancel-order failure.
     CancelOrderError {

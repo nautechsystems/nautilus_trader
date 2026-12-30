@@ -1634,6 +1634,7 @@ mod tests {
                 UUID4::new(),
                 UnixNanos::from(1),
                 UnixNanos::from(1),
+                None,
             )))
             .unwrap();
         order
@@ -1648,6 +1649,7 @@ mod tests {
                 UnixNanos::from(timestamp(&source.last_update_time).unwrap().as_u64() + 1),
                 UnixNanos::from(2),
                 false,
+                None,
             )))
             .unwrap();
         private.state.lock().unwrap().restore(order);
@@ -1890,6 +1892,7 @@ mod tests {
                     UnixNanos::from(2),
                     UnixNanos::from(3),
                     false,
+                    None,
                 );
 
                 order.apply(OrderEventAny::Accepted(accepted)).unwrap();
@@ -2298,6 +2301,7 @@ mod tests {
                 UUID4::new(),
                 accepted,
                 accepted,
+                None,
             )))
             .unwrap();
         let mut state = private.state.lock().unwrap();
@@ -3214,6 +3218,7 @@ mod tests {
             UnixNanos::from(1),
             Some(id),
             Some(venue_id),
+            None,
             None,
             None,
             None,
@@ -4358,6 +4363,7 @@ mod tests {
                         accepted_at,
                         accepted_at,
                         false,
+                        None,
                     )))
                     .unwrap();
                 state.restore(order);

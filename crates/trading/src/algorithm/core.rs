@@ -25,7 +25,7 @@ use nautilus_common::{
     clock::Clock,
     msgbus::TypedHandler,
 };
-use nautilus_core::{Params, hex};
+use nautilus_core::{Params, UUID4, hex};
 use nautilus_model::{
     events::{OrderEventAny, PositionEvent},
     identifiers::{ActorId, ClientOrderId, ExecAlgorithmId, StrategyId, TraderId},
@@ -90,6 +90,7 @@ pub struct ExecutionAlgorithmCore {
     spawn_fill_debts: AHashMap<ClientOrderId, Quantity>,
     /// Maps primary order client IDs to the command params supplied at submission.
     submit_params: AHashMap<ClientOrderId, Params>,
+    submit_command_ids: AHashMap<ClientOrderId, UUID4>,
     /// The portfolio shared by the trader.
     portfolio: Option<Rc<RefCell<Portfolio>>>,
     /// Maps strategies to their event handlers for cleanup on reset.
@@ -138,6 +139,7 @@ impl Debug for ExecutionAlgorithmCore {
             .field("spawn_reductions", &self.spawn_reductions.len())
             .field("spawn_fill_debts", &self.spawn_fill_debts.len())
             .field("submit_params", &self.submit_params.len())
+            .field("submit_command_ids", &self.submit_command_ids.len())
             .field(
                 "strategy_event_handlers",
                 &self.strategy_event_handlers.len(),
@@ -173,6 +175,7 @@ impl ExecutionAlgorithmCore {
             spawn_reductions: AHashMap::new(),
             spawn_fill_debts: AHashMap::new(),
             submit_params: AHashMap::new(),
+            submit_command_ids: AHashMap::new(),
             portfolio: None,
             strategy_event_handlers: IndexMap::new(),
         }
@@ -354,6 +357,7 @@ impl ExecutionAlgorithmCore {
         self.spawn_reductions
             .retain(|_, reduction| reduction.primary_id != primary_id);
         self.spawn_fill_debts.remove(&primary_id);
+        self.submit_command_ids.remove(&primary_id);
     }
 
     /// Returns whether a primary submission is awaiting a non-local cached status.
@@ -400,6 +404,24 @@ impl ExecutionAlgorithmCore {
         self.submit_params.clear();
     }
 
+    /// Stores the originating submit command ID for a primary order if not already tracked.
+    pub fn remember_submit_command_id(&mut self, primary_id: ClientOrderId, command_id: UUID4) {
+        self.submit_command_ids
+            .entry(primary_id)
+            .or_insert(command_id);
+    }
+
+    /// Returns the originating submit command ID stored for a primary order, if any.
+    #[must_use]
+    pub fn submit_command_id(&self, primary_id: &ClientOrderId) -> Option<UUID4> {
+        self.submit_command_ids.get(primary_id).copied()
+    }
+
+    /// Removes the stored submit command ID for a primary order.
+    pub fn remove_submit_command_id(&mut self, primary_id: &ClientOrderId) {
+        self.submit_command_ids.remove(primary_id);
+    }
+
     /// Resets the core to its initial state.
     ///
     /// Note: This clears handler storage but does NOT unsubscribe from msgbus.
@@ -410,6 +432,7 @@ impl ExecutionAlgorithmCore {
         self.spawn_reductions.clear();
         self.spawn_fill_debts.clear();
         self.submit_params.clear();
+        self.submit_command_ids.clear();
         self.strategy_event_handlers.clear();
     }
 
@@ -646,6 +669,28 @@ mod tests {
 
         assert_eq!(core.submit_params(&primary1), None);
         assert_eq!(core.submit_params(&primary2), Some(params2));
+    }
+
+    #[rstest]
+    fn test_remember_submit_command_id_preserves_original_and_cleans_up() {
+        let mut core = ExecutionAlgorithmCore::new(create_test_config());
+        let primary = ClientOrderId::from("PRIMARY-CMD");
+        let original_cmd = UUID4::new();
+        let duplicate_cmd = UUID4::new();
+
+        core.remember_submit_command_id(primary, original_cmd);
+        core.remember_submit_command_id(primary, duplicate_cmd);
+        assert_eq!(core.submit_command_id(&primary), Some(original_cmd));
+
+        core.remove_submit_params(&primary);
+        assert_eq!(core.submit_command_id(&primary), Some(original_cmd));
+
+        core.remove_submit_command_id(&primary);
+        assert_eq!(core.submit_command_id(&primary), None);
+
+        core.remember_submit_command_id(primary, duplicate_cmd);
+        core.clear_primary_spawn_state(primary);
+        assert_eq!(core.submit_command_id(&primary), None);
     }
 
     #[rstest]

@@ -103,6 +103,26 @@ struct ResolvedBinaryOptionStatus {
     is_quoting: Option<bool>,
 }
 
+impl ResolvedBinaryOptionStatus {
+    const fn trading() -> Self {
+        Self {
+            action: MarketStatusAction::Trading,
+            reason: None,
+            is_trading: Some(true),
+            is_quoting: Some(true),
+        }
+    }
+
+    const fn non_trading(action: MarketStatusAction, reason: &'static str) -> Self {
+        Self {
+            action,
+            reason: Some(reason),
+            is_trading: Some(false),
+            is_quoting: Some(false),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct BinaryOptionLifecycleEntry {
     market_id: i64,
@@ -235,72 +255,42 @@ impl BinaryOptionLifecycleEntry {
     fn resolve_status(&self, now_ms: i64) -> Option<ResolvedBinaryOptionStatus> {
         match self.status {
             LighterMarketStatus::Unknown => None,
-            LighterMarketStatus::Settled => Some(ResolvedBinaryOptionStatus {
-                action: MarketStatusAction::NotAvailableForTrading,
-                reason: Some(REASON_SETTLED),
-                is_trading: Some(false),
-                is_quoting: Some(false),
-            }),
-            LighterMarketStatus::InSettlement => Some(ResolvedBinaryOptionStatus {
-                action: MarketStatusAction::PostClose,
-                reason: Some(REASON_IN_SETTLEMENT),
-                is_trading: Some(false),
-                is_quoting: Some(false),
-            }),
-            LighterMarketStatus::WaitingForSettlement => Some(ResolvedBinaryOptionStatus {
-                action: MarketStatusAction::Close,
-                reason: Some(REASON_WAITING_FOR_SETTLEMENT),
-                is_trading: Some(false),
-                is_quoting: Some(false),
-            }),
-            LighterMarketStatus::Inactive => {
-                if now_ms < self.start_ms {
-                    Some(ResolvedBinaryOptionStatus {
-                        action: MarketStatusAction::PreOpen,
-                        reason: Some(REASON_PRE_OPEN),
-                        is_trading: Some(false),
-                        is_quoting: Some(false),
-                    })
-                } else {
-                    Some(ResolvedBinaryOptionStatus {
-                        action: MarketStatusAction::NotAvailableForTrading,
-                        reason: Some(REASON_INACTIVE),
-                        is_trading: Some(false),
-                        is_quoting: Some(false),
-                    })
-                }
+            LighterMarketStatus::Settled => Some(ResolvedBinaryOptionStatus::non_trading(
+                MarketStatusAction::NotAvailableForTrading,
+                REASON_SETTLED,
+            )),
+            LighterMarketStatus::InSettlement => Some(ResolvedBinaryOptionStatus::non_trading(
+                MarketStatusAction::PostClose,
+                REASON_IN_SETTLEMENT,
+            )),
+            LighterMarketStatus::WaitingForSettlement => {
+                Some(ResolvedBinaryOptionStatus::non_trading(
+                    MarketStatusAction::Close,
+                    REASON_WAITING_FOR_SETTLEMENT,
+                ))
             }
-            LighterMarketStatus::Active => {
-                if now_ms < self.start_ms {
-                    Some(ResolvedBinaryOptionStatus {
-                        action: MarketStatusAction::PreOpen,
-                        reason: Some(REASON_PRE_OPEN),
-                        is_trading: Some(false),
-                        is_quoting: Some(false),
-                    })
-                } else if now_ms >= self.end_ms {
-                    Some(ResolvedBinaryOptionStatus {
-                        action: MarketStatusAction::Close,
-                        reason: Some(REASON_TRADING_WINDOW_ENDED),
-                        is_trading: Some(false),
-                        is_quoting: Some(false),
-                    })
-                } else if self.is_frozen {
-                    Some(ResolvedBinaryOptionStatus {
-                        action: MarketStatusAction::Pause,
-                        reason: Some(REASON_FROZEN),
-                        is_trading: Some(false),
-                        is_quoting: Some(false),
-                    })
-                } else {
-                    Some(ResolvedBinaryOptionStatus {
-                        action: MarketStatusAction::Trading,
-                        reason: None,
-                        is_trading: Some(true),
-                        is_quoting: Some(true),
-                    })
-                }
+            LighterMarketStatus::Inactive | LighterMarketStatus::Active
+                if now_ms < self.start_ms =>
+            {
+                Some(ResolvedBinaryOptionStatus::non_trading(
+                    MarketStatusAction::PreOpen,
+                    REASON_PRE_OPEN,
+                ))
             }
+            LighterMarketStatus::Inactive => Some(ResolvedBinaryOptionStatus::non_trading(
+                MarketStatusAction::NotAvailableForTrading,
+                REASON_INACTIVE,
+            )),
+            LighterMarketStatus::Active if now_ms >= self.end_ms => {
+                Some(ResolvedBinaryOptionStatus::non_trading(
+                    MarketStatusAction::Close,
+                    REASON_TRADING_WINDOW_ENDED,
+                ))
+            }
+            LighterMarketStatus::Active if self.is_frozen => Some(
+                ResolvedBinaryOptionStatus::non_trading(MarketStatusAction::Pause, REASON_FROZEN),
+            ),
+            LighterMarketStatus::Active => Some(ResolvedBinaryOptionStatus::trading()),
         }
     }
 
@@ -419,13 +409,13 @@ impl BinaryOptionLifecycle {
         self.entries.contains_key(instrument_id)
     }
 
-    pub(super) fn is_status_subscribed(&self, instrument_id: &InstrumentId) -> bool {
+    fn is_status_subscribed(&self, instrument_id: &InstrumentId) -> bool {
         self.subscriptions
             .get(instrument_id)
             .is_some_and(|sub| sub.flags.status)
     }
 
-    pub(super) fn is_close_subscribed(&self, instrument_id: &InstrumentId) -> bool {
+    fn is_close_subscribed(&self, instrument_id: &InstrumentId) -> bool {
         self.subscriptions
             .get(instrument_id)
             .is_some_and(|sub| sub.flags.close)
@@ -867,7 +857,7 @@ impl BinaryOptionLifecycle {
         rest_fetch_epoch: u64,
         emit_if_subscribed: bool,
     ) {
-        let now_ms = unix_nanos_to_millis(now);
+        let now_ms = now.as_millis().cast_signed();
         let rest_settled = lifecycle.status == LighterMarketStatus::Settled;
         let mut notify_window = false;
 
@@ -931,7 +921,7 @@ impl BinaryOptionLifecycle {
         timestamp_ms: u64,
         now: UnixNanos,
     ) -> Option<i64> {
-        let now_ms = unix_nanos_to_millis(now);
+        let now_ms = now.as_millis().cast_signed();
         let ts_event = parse_millis_to_nanos(timestamp_ms).unwrap_or(now);
 
         let mut refresh_market_id = None;
@@ -986,7 +976,7 @@ impl BinaryOptionLifecycle {
         kind: BinaryOptionLifecycleKind,
         now: UnixNanos,
     ) -> Option<i64> {
-        let now_ms = unix_nanos_to_millis(now);
+        let now_ms = now.as_millis().cast_signed();
         let mut entry = self.entries.get_mut(&instrument_id)?;
 
         match kind {
@@ -1020,7 +1010,7 @@ impl BinaryOptionLifecycle {
     /// Evaluates trading window open/close boundaries at `now` for all
     /// status-subscribed binary options and emits any newly reached transitions.
     pub(super) fn reconcile_windows(&self, sender: &EventSender<DataEvent>, now: UnixNanos) {
-        let now_ms = unix_nanos_to_millis(now);
+        let now_ms = now.as_millis().cast_signed();
         let mut subscribed_ids: Vec<InstrumentId> = self
             .subscriptions
             .iter()
@@ -1047,7 +1037,7 @@ impl BinaryOptionLifecycle {
     /// boundary among status-subscribed binary options, or `None` when none
     /// have future boundaries.
     pub(super) fn next_window_boundary_delay(&self, now: UnixNanos) -> Option<Duration> {
-        let now_ms = unix_nanos_to_millis(now);
+        let now_ms = now.as_millis().cast_signed();
         let subscribed_ids: Vec<InstrumentId> = self
             .subscriptions
             .iter()
@@ -1103,10 +1093,6 @@ const fn settlement_rank(status: LighterMarketStatus) -> u8 {
         | LighterMarketStatus::Inactive
         | LighterMarketStatus::Unknown => 0,
     }
-}
-
-fn unix_nanos_to_millis(ts: UnixNanos) -> i64 {
-    (ts.as_u64() / 1_000_000) as i64
 }
 
 fn send_binary_option_status(

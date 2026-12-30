@@ -18,7 +18,8 @@
 use std::collections::HashMap;
 
 use nautilus_core::python::{
-    clone_py_object, to_pynotimplemented_err, to_pyruntime_err, to_pytype_err,
+    IntoPyObjectNautilusExt, clone_py_object, to_pynotimplemented_err, to_pyruntime_err,
+    to_pytype_err,
 };
 use nautilus_model::{
     fees::MakerTakerFeeRates,
@@ -32,7 +33,7 @@ use nautilus_model::{
     types::{Money, Price, Quantity},
 };
 use pyo3::{
-    IntoPyObject, PyClass,
+    PyClass,
     prelude::*,
     types::{PyDict, PyTuple},
 };
@@ -85,63 +86,15 @@ impl PyFeeModel {
         _underlying_px: Option<Price>,
     ) -> PyResult<Money> {
         let py = slf.py();
-        let obj = match slf.into_pyobject(py) {
-            Ok(obj) => obj,
-            Err(e) => match e {},
-        };
-        obj.as_any()
+        slf.into_py_any_unwrap(py)
+            .bind(py)
             .call_method1(
                 "get_commission",
-                (order.clone(), fill_quantity, fill_px, instrument.clone()),
+                (order, fill_quantity, fill_px, instrument),
             )?
             .extract()
             .map_err(to_pyruntime_err)
     }
-}
-
-fn fee_args_to_any(
-    py: Python<'_>,
-    order: &Bound<'_, PyAny>,
-    instrument: &Bound<'_, PyAny>,
-) -> PyResult<(OrderAny, InstrumentAny)> {
-    let instrument_any =
-        pyobject_to_instrument_any(py, instrument.clone().unbind()).map_err(|_| {
-            let type_name = instrument
-                .get_type()
-                .name()
-                .map_or_else(|_| "unknown".to_string(), |name| name.to_string());
-            to_pytype_err(format!(
-                "`instrument` must be an `Instrument`, was `{type_name}`"
-            ))
-        })?;
-    let order_any = pyobject_to_order_any(py, order.clone().unbind()).map_err(|_| {
-        let type_name = order
-            .get_type()
-            .name()
-            .map_or_else(|_| "unknown".to_string(), |name| name.to_string());
-        to_pytype_err(format!("`order` must be an `Order`, was `{type_name}`"))
-    })?;
-    Ok((order_any, instrument_any))
-}
-
-fn call_fee_get_commission<M: FeeModel>(
-    model: &M,
-    order: &Bound<'_, PyAny>,
-    fill_quantity: Quantity,
-    fill_px: Price,
-    instrument: &Bound<'_, PyAny>,
-    underlying_px: Option<Price>,
-) -> PyResult<Money> {
-    let (order_any, instrument_any) = fee_args_to_any(order.py(), order, instrument)?;
-    model
-        .get_commission(
-            &order_any,
-            fill_quantity,
-            fill_px,
-            &instrument_any,
-            underlying_px,
-        )
-        .map_err(to_pyruntime_err)
 }
 
 #[derive(Debug)]
@@ -149,15 +102,15 @@ pub struct PythonFeeModel {
     obj: Py<PyAny>,
 }
 
-impl Clone for PythonFeeModel {
-    fn clone(&self) -> Self {
-        Self::new(clone_py_object(&self.obj))
-    }
-}
-
 impl PythonFeeModel {
     pub fn new(obj: Py<PyAny>) -> Self {
         Self { obj }
+    }
+}
+
+impl Clone for PythonFeeModel {
+    fn clone(&self) -> Self {
+        Self::new(clone_py_object(&self.obj))
     }
 }
 
@@ -194,26 +147,6 @@ impl FeeModel for PythonFeeModel {
         })
         .map_err(|e| anyhow::anyhow!("Python FeeModel.{method} failed: {e}"))
     }
-}
-
-fn has_method_override_before_base(
-    py: Python<'_>,
-    obj: &Bound<'_, PyAny>,
-    method_name: &str,
-) -> PyResult<bool> {
-    let base_type = py.get_type::<PyFeeModel>();
-    for cls in obj.get_type().getattr("__mro__")?.try_iter()? {
-        let cls = cls?;
-        if cls.is(base_type.as_any()) {
-            return Ok(false);
-        }
-
-        if cls.getattr("__dict__")?.contains(method_name)? {
-            return Ok(true);
-        }
-    }
-
-    Ok(false)
 }
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
@@ -257,19 +190,6 @@ impl FixedFeeModel {
     ) -> PyResult<Money> {
         call_fee_get_commission(self, order, fill_quantity, fill_px, instrument, None)
     }
-}
-
-fn resolve_fixed_fee_charge_commission_once(
-    charge_commission_once: Option<bool>,
-    change_commission_once: Option<bool>,
-) -> PyResult<Option<bool>> {
-    if charge_commission_once.is_some() && change_commission_once.is_some() {
-        return Err(to_pytype_err(
-            "Provide only one of `charge_commission_once` or `change_commission_once`",
-        ));
-    }
-
-    Ok(charge_commission_once.or(change_commission_once))
 }
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
@@ -525,28 +445,8 @@ impl TieredNotionalOptionFeeModel {
 /// Returns an error if `obj` is neither a supported built-in model nor a Python object with
 /// a `get_commission` method.
 pub fn pyobject_to_fee_model_any(obj: &Bound<'_, PyAny>) -> PyResult<FeeModelAny> {
-    if let Ok(m) = obj.extract::<PyRef<'_, FixedFeeModel>>() {
-        return Ok(FeeModelAny::Fixed((*m).clone()));
-    }
-
-    if let Ok(m) = obj.extract::<PyRef<'_, MakerTakerFeeModel>>() {
-        return Ok(FeeModelAny::MakerTaker((*m).clone()));
-    }
-
-    if let Ok(m) = obj.extract::<PyRef<'_, PerContractFeeModel>>() {
-        return Ok(FeeModelAny::PerContract((*m).clone()));
-    }
-
-    if let Ok(m) = obj.extract::<PyRef<'_, ProbabilityPriceFeeModel>>() {
-        return Ok(FeeModelAny::ProbabilityPrice((*m).clone()));
-    }
-
-    if let Ok(m) = obj.extract::<PyRef<'_, CappedOptionFeeModel>>() {
-        return Ok(FeeModelAny::CappedOption((*m).clone()));
-    }
-
-    if let Ok(m) = obj.extract::<PyRef<'_, TieredNotionalOptionFeeModel>>() {
-        return Ok(FeeModelAny::TieredNotionalOption((*m).clone()));
+    if let Some(model) = extract_builtin_fee_model(obj) {
+        return Ok(model);
     }
 
     if !obj.hasattr("get_commission")? {
@@ -571,6 +471,91 @@ pub fn pyobject_to_fee_model_handle(obj: &Bound<'_, PyAny>) -> PyResult<FeeModel
     pyobject_to_fee_model_any(obj).map(Into::into)
 }
 
+/// Converts a Rust [`FeeModelAny`] into its Python binding object.
+///
+/// # Errors
+///
+/// Returns an error if conversion to a Python object fails.
+pub fn fee_model_any_to_pyobject(py: Python<'_>, model: &FeeModelAny) -> PyResult<Py<PyAny>> {
+    convert_fee_model_to_pyobject(py, model)
+}
+
+fn has_method_override_before_base(
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+    method_name: &str,
+) -> PyResult<bool> {
+    let base_type = py.get_type::<PyFeeModel>();
+
+    for cls in obj.get_type().getattr("__mro__")?.try_iter()? {
+        let cls = cls?;
+        if cls.is(base_type.as_any()) {
+            return Ok(false);
+        }
+
+        if cls.getattr("__dict__")?.contains(method_name)? {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
+fn resolve_fixed_fee_charge_commission_once(
+    charge_commission_once: Option<bool>,
+    change_commission_once: Option<bool>,
+) -> PyResult<Option<bool>> {
+    if charge_commission_once.is_some() && change_commission_once.is_some() {
+        return Err(to_pytype_err(
+            "Provide only one of `charge_commission_once` or `change_commission_once`",
+        ));
+    }
+
+    Ok(charge_commission_once.or(change_commission_once))
+}
+
+fn call_fee_get_commission<M: FeeModel>(
+    model: &M,
+    order: &Bound<'_, PyAny>,
+    fill_quantity: Quantity,
+    fill_px: Price,
+    instrument: &Bound<'_, PyAny>,
+    underlying_px: Option<Price>,
+) -> PyResult<Money> {
+    let (order_any, instrument_any) = fee_args_to_any(order.py(), order, instrument)?;
+    model
+        .get_commission(
+            &order_any,
+            fill_quantity,
+            fill_px,
+            &instrument_any,
+            underlying_px,
+        )
+        .map_err(to_pyruntime_err)
+}
+
+fn fee_args_to_any(
+    py: Python<'_>,
+    order: &Bound<'_, PyAny>,
+    instrument: &Bound<'_, PyAny>,
+) -> PyResult<(OrderAny, InstrumentAny)> {
+    let instrument_any = pyobject_to_instrument_any(py, instrument.clone().unbind())
+        .map_err(|_| unexpected_arg_type_err("instrument", "Instrument", instrument))?;
+    let order_any = pyobject_to_order_any(py, order.clone().unbind())
+        .map_err(|_| unexpected_arg_type_err("order", "Order", order))?;
+    Ok((order_any, instrument_any))
+}
+
+fn unexpected_arg_type_err(arg: &str, expected: &str, obj: &Bound<'_, PyAny>) -> PyErr {
+    let type_name = obj
+        .get_type()
+        .name()
+        .map_or_else(|_| "unknown".to_string(), |name| name.to_string());
+    to_pytype_err(format!(
+        "`{arg}` must be an `{expected}`, was `{type_name}`"
+    ))
+}
+
 fn fee_model_into_py<T>(py: Python<'_>, model: T) -> PyResult<Py<PyAny>>
 where
     T: PyClass<BaseType = PyFeeModel>,
@@ -578,19 +563,34 @@ where
     Ok(Py::new(py, PyClassInitializer::from(PyFeeModel).add_subclass(model))?.into_any())
 }
 
-/// Converts a Rust [`FeeModelAny`] into its Python binding object.
-///
-/// # Errors
-///
-/// Returns an error if conversion to a Python object fails.
-pub fn fee_model_any_to_pyobject(py: Python<'_>, model: &FeeModelAny) -> PyResult<Py<PyAny>> {
-    match model {
-        FeeModelAny::Fixed(model) => fee_model_into_py(py, model.clone()),
-        FeeModelAny::MakerTaker(model) => fee_model_into_py(py, model.clone()),
-        FeeModelAny::PerContract(model) => fee_model_into_py(py, model.clone()),
-        FeeModelAny::ProbabilityPrice(model) => fee_model_into_py(py, model.clone()),
-        FeeModelAny::CappedOption(model) => fee_model_into_py(py, model.clone()),
-        FeeModelAny::TieredNotionalOption(model) => fee_model_into_py(py, model.clone()),
-        FeeModelAny::Python(model) => Ok(model.obj.clone_ref(py)),
-    }
+macro_rules! impl_builtin_fee_model_conversions {
+    ($($variant:ident => $ty:ty),+ $(,)?) => {
+        fn extract_builtin_fee_model(obj: &Bound<'_, PyAny>) -> Option<FeeModelAny> {
+            $(
+                if let Ok(model) = obj.extract::<PyRef<'_, $ty>>() {
+                    return Some(FeeModelAny::$variant((*model).clone()));
+                }
+            )+
+            None
+        }
+
+        fn convert_fee_model_to_pyobject(
+            py: Python<'_>,
+            model: &FeeModelAny,
+        ) -> PyResult<Py<PyAny>> {
+            match model {
+                $(FeeModelAny::$variant(m) => fee_model_into_py(py, m.clone()),)+
+                FeeModelAny::Python(m) => Ok(m.obj.clone_ref(py)),
+            }
+        }
+    };
 }
+
+impl_builtin_fee_model_conversions!(
+    Fixed => FixedFeeModel,
+    MakerTaker => MakerTakerFeeModel,
+    PerContract => PerContractFeeModel,
+    ProbabilityPrice => ProbabilityPriceFeeModel,
+    CappedOption => CappedOptionFeeModel,
+    TieredNotionalOption => TieredNotionalOptionFeeModel,
+);

@@ -493,21 +493,21 @@ fn test_continuous_reconciliation_does_not_suppress_changed_accepted_snapshot(
         panic!("changed accepted snapshot must not be suppressed, found {events:?}");
     };
 
-    assert_eq!(
-        *accepted,
-        OrderAccepted::new(
-            order.trader_id(),
-            order.strategy_id(),
-            order.instrument_id(),
-            client_order_id,
-            current_venue_order_id,
-            account_id,
-            accepted.event_id,
-            report.ts_accepted,
-            ts_now,
-            true,
-        ),
+    let expected = OrderAccepted::new(
+        order.trader_id(),
+        order.strategy_id(),
+        order.instrument_id(),
+        client_order_id,
+        current_venue_order_id,
+        account_id,
+        accepted.event_id,
+        report.ts_accepted,
+        ts_now,
+        true,
+        Some(report.report_id),
     );
+
+    assert_eq!(*accepted, expected);
 }
 
 #[rstest]

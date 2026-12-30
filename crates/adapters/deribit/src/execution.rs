@@ -442,6 +442,7 @@ impl DeribitExecutionClient {
         order: &OrderAny,
         params: DeribitOrderParams,
         task_name: &'static str,
+        causation_id: Option<UUID4>,
     ) {
         let client_order_id = order.client_order_id();
         let trader_id = order.trader_id();
@@ -462,6 +463,7 @@ impl DeribitExecutionClient {
             trader_id,
             strategy_id,
             instrument_id,
+            causation_id,
         );
 
         let dispatch = if order.is_reduce_only() {
@@ -506,6 +508,7 @@ impl DeribitExecutionClient {
                         reason,
                         clock.get_time_ns(),
                         false,
+                        causation_id,
                     );
                 });
             }
@@ -522,6 +525,7 @@ impl DeribitExecutionClient {
                 REASON_NOT_STARTED,
                 self.clock.get_time_ns(),
                 false,
+                causation_id,
             );
         }
     }
@@ -1451,12 +1455,19 @@ impl ExecutionClient for DeribitExecutionClient {
             Err(e) => {
                 let reason = e.downcast::<OrderDeniedReason>()?.to_string();
 
-                return try_emit_order_denied(&self.emitter, self.clock, &order, &reason);
+                return try_emit_order_denied(
+                    &self.emitter,
+                    self.clock,
+                    &order,
+                    &reason,
+                    Some(cmd.command_id),
+                );
             }
         };
 
-        self.emitter.try_emit_order_submitted(&order)?;
-        self.spawn_order_submit(&order, params, "submit_order");
+        self.emitter
+            .try_emit_order_submitted(&order, Some(cmd.command_id))?;
+        self.spawn_order_submit(&order, params, "submit_order", Some(cmd.command_id));
         Ok(())
     }
 
@@ -1505,7 +1516,13 @@ impl ExecutionClient for DeribitExecutionClient {
                         &list_reason
                     };
 
-                    try_emit_order_denied(&self.emitter, self.clock, order, reason)?;
+                    try_emit_order_denied(
+                        &self.emitter,
+                        self.clock,
+                        order,
+                        reason,
+                        Some(cmd.command_id),
+                    )?;
                 }
 
                 return Ok(());
@@ -1513,7 +1530,8 @@ impl ExecutionClient for DeribitExecutionClient {
         };
 
         for order in &orders {
-            self.emitter.try_emit_order_submitted(order)?;
+            self.emitter
+                .try_emit_order_submitted(order, Some(cmd.command_id))?;
         }
 
         log::debug!(
@@ -1524,7 +1542,12 @@ impl ExecutionClient for DeribitExecutionClient {
         );
 
         for (order, params) in orders.iter().zip(params) {
-            self.spawn_order_submit(order, params, "submit_order_list_item");
+            self.spawn_order_submit(
+                order,
+                params,
+                "submit_order_list_item",
+                Some(cmd.command_id),
+            );
         }
 
         Ok(())
@@ -1799,6 +1822,8 @@ impl ExecutionClient for DeribitExecutionClient {
                 .collect()
         };
 
+        let cancel_all_id = cmd.causation_id.unwrap_or(cmd.command_id);
+
         let orders_to_cancel: Vec<_> = open_orders
             .into_iter()
             .filter_map(|order| {
@@ -1807,7 +1832,7 @@ impl ExecutionClient for DeribitExecutionClient {
                         &order,
                         "venue_order_id required for cancel_order",
                         self.clock.get_time_ns(),
-                        Some(cmd.command_id),
+                        Some(cancel_all_id),
                     );
                     return None;
                 };
@@ -1846,7 +1871,7 @@ impl ExecutionClient for DeribitExecutionClient {
             let ws_client = self.ws_client.clone();
             let emitter = self.emitter.clone();
             let clock = self.clock;
-            let cause = cmd.command_id;
+            let cause = cancel_all_id;
             let venue_order_id_for_task = venue_order_id_str.clone();
 
             let future = async move {
@@ -2574,6 +2599,7 @@ fn try_emit_order_denied(
     clock: &AtomicTime,
     order: &OrderAny,
     reason: &str,
+    causation_id: Option<UUID4>,
 ) -> anyhow::Result<()> {
     let ts_init = clock.get_time_ns();
 
@@ -2586,6 +2612,7 @@ fn try_emit_order_denied(
         UUID4::new(),
         ts_init,
         ts_init,
+        causation_id,
     );
 
     emitter.try_send_order_event(OrderEventAny::Denied(event))
@@ -3571,6 +3598,7 @@ mod tests {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             );
 
             let error = deny_modify_command(&emitter, clock, &command, "not sent", Some(&order))
@@ -3586,6 +3614,7 @@ mod tests {
                 Some(command_venue_id),
                 command_id,
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             );
@@ -3680,6 +3709,7 @@ mod tests {
             false,
             None,
             Some(report.commission),
+            None,
             None,
         );
 
@@ -3873,6 +3903,7 @@ mod tests {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .unwrap();
 
@@ -3909,6 +3940,7 @@ mod tests {
                 Some(VenueOrderId::from("DERIBIT-ORDER-1")),
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -3957,6 +3989,7 @@ mod tests {
                     UnixNanos::default(),
                     None,
                     None,
+                    None,
                 ))
                 .unwrap();
         } else {
@@ -3970,6 +4003,7 @@ mod tests {
                     Some(venue_order_id),
                     UUID4::new(),
                     UnixNanos::default(),
+                    None,
                     None,
                     None,
                 ))
@@ -4021,9 +4055,11 @@ mod tests {
                     UnixNanos::default(),
                     None,
                     None,
+                    None,
                 )],
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -4068,6 +4104,7 @@ mod tests {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .unwrap();
 
@@ -4102,6 +4139,7 @@ mod tests {
                 UUID4::new(),
                 UnixNanos::from(1),
                 UnixNanos::from(2),
+                None,
             );
 
             cache
@@ -4113,7 +4151,8 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
         client.emitter.set_sender(tx);
 
-        submit_test_orders(&client, &orders, batch).unwrap();
+        let command_id = submit_test_orders(&client, &orders, batch).unwrap();
+
         let expected = if close_first {
             &orders[1..]
         } else if batch {
@@ -4137,6 +4176,7 @@ mod tests {
             match event {
                 ExecutionEvent::Order(OrderEventAny::Rejected(event)) => {
                     assert_eq!(event.reason.as_str(), "not authenticated");
+                    assert_eq!(event.causation_id, Some(command_id));
                     rejected.push(event.client_order_id);
                 }
                 other => panic!("Unexpected submission result: {other:?}"),
@@ -4155,7 +4195,7 @@ mod tests {
             assert_eq!(event.client_order_id, order.client_order_id());
             assert_eq!(event.account_id, client.core.account_id);
             assert_eq!(event.ts_event, event.ts_init);
-            assert_eq!(event.causation_id, None);
+            assert_eq!(event.causation_id, Some(command_id));
         }
     }
 
@@ -4278,6 +4318,7 @@ mod tests {
             order.trader_id(),
             order.strategy_id(),
             order.instrument_id(),
+            None,
         );
         DeferredSubmit::new(
             client.core,
@@ -4352,8 +4393,9 @@ mod tests {
         client: &DeribitExecutionClient,
         orders: &[OrderAny],
         batch: bool,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<UUID4> {
         let first = &orders[0];
+        let command_id = UUID4::new();
 
         if batch {
             let order_list = OrderList::new(
@@ -4376,10 +4418,11 @@ mod tests {
                 None,
                 None,
                 None,
-                UUID4::new(),
+                command_id,
                 UnixNanos::default(),
                 None,
-            ))
+                None,
+            ))?;
         } else {
             client.submit_order(SubmitOrder::new(
                 first.trader_id(),
@@ -4391,10 +4434,13 @@ mod tests {
                 None,
                 None,
                 None,
-                UUID4::new(),
+                command_id,
                 UnixNanos::default(),
                 None,
-            ))
+                None,
+            ))?;
         }
+
+        Ok(command_id)
     }
 }

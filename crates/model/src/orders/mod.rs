@@ -715,6 +715,11 @@ where
     T: Order,
 {
     fn from(order: &T) -> Self {
+        let causation_id = order.events().first().and_then(|event| match event {
+            OrderEventAny::Initialized(init) => init.causation_id,
+            _ => None,
+        });
+
         Self {
             trader_id: order.trader_id(),
             strategy_id: order.strategy_id(),
@@ -750,7 +755,7 @@ where
             ts_event: order.ts_init(),
             ts_init: order.ts_init(),
             reconciliation: false,
-            causation_id: None,
+            causation_id,
         }
     }
 }

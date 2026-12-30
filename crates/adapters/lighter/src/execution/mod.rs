@@ -85,9 +85,9 @@ use nautilus_model::{
     accounts::AccountAny,
     enums::{AccountType, OmsType},
     events::{OrderDeniedReason, OrderEventAny},
-    identifiers::{AccountId, ClientId, InstrumentId, Venue},
+    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, Venue, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
-    orders::Order,
+    orders::{Order, OrderAny},
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
     types::{AccountBalance, MarginBalance},
 };
@@ -104,7 +104,7 @@ use self::{
         cancel_order_from_cancel_all, grouped_submit_denial_reason, is_grouped_order,
         local_submit_denial_reason,
     },
-    probes::release_modify_events,
+    probes::AckedOrderProbeContext,
     recovery::{
         bind_cached_child_order, on_applied_fill, recover_terminal_reports, request_child_recovery,
         request_child_report_recoveries, spawn_child_recoveries,
@@ -116,8 +116,8 @@ use self::{
         resolve_order_report_lookup, restore_reconciled_order,
     },
     transactions::{
-        BatchOrderPlan, NONCE_CONNECTION_EPOCH_UNAVAILABLE, ReservedTxContext, TxDispatchGuard,
-        TxSendReservation, TxSendSequencer, classify_lighter_ws_command_failure,
+        BatchOrderPlan, CreateOrderPlan, NONCE_CONNECTION_EPOCH_UNAVAILABLE, ReservedTxContext,
+        TxDispatchGuard, TxSendReservation, TxSendSequencer, classify_lighter_ws_command_failure,
         command_failure_reason, lighter_http_error_is_definite_api_rejection, rollback_tx_dispatch,
         warn_pending_sendtx_unknown,
     },
@@ -149,7 +149,7 @@ use crate::{
     http::{
         client::{LighterHttpClient, LighterRawHttpClient},
         error::LighterHttpError,
-        models::{LighterAccountDetail, LighterSendTxRequest},
+        models::{LighterAccountDetail, LighterOrder, LighterSendTxRequest},
     },
     signing::{
         auth_token::build_auth_token_for,
@@ -1394,21 +1394,17 @@ where
             }
         }
 
-        let Some(remaining) = backoff.window.checked_sub(retry_started.elapsed()) else {
+        let Some(remaining) = backoff
+            .window
+            .checked_sub(retry_started.elapsed())
+            .filter(|remaining| !remaining.is_zero())
+        else {
             log::error!(
                 "Lighter auth-token rotation retry window exhausted: account_index={}, attempts={attempt}",
                 credential.account_index(),
             );
             return AuthTokenRefreshOutcome::Exhausted;
         };
-
-        if remaining.as_nanos() == 0 {
-            log::error!(
-                "Lighter auth-token rotation retry window exhausted: account_index={}, attempts={attempt}",
-                credential.account_index(),
-            );
-            return AuthTokenRefreshOutcome::Exhausted;
-        }
 
         let delay = retry_delay.min(remaining);
         log::warn!(
@@ -1475,7 +1471,7 @@ fn auth_token_refresh_next_delay(outcome: AuthTokenRefreshOutcome) -> Option<Dur
 }
 
 fn next_auth_token_refresh_retry_delay(current: Duration, max: Duration) -> Duration {
-    current.checked_mul(2).unwrap_or(max).min(max)
+    current.saturating_mul(2).min(max)
 }
 
 struct PreparedIntegratorApproval {
@@ -1606,6 +1602,168 @@ impl LighterExecutionClient {
             ws_client.cache_instrument(market_index, instrument);
         }
     }
+
+    async fn bootstrap_account_on_connect(&self) -> anyhow::Result<()> {
+        // Auto-approval is an HTTP transaction prepared before the replacement WebSocket exists
+        self.nonce_ready_connection_epoch
+            .store(self.ws_client.connection_epoch(), Ordering::Release);
+        let account_detail = self.fetch_account_detail().await;
+        if let Some(detail) = &account_detail {
+            self.log_account_tier(detail);
+
+            let _ = time::timeout(
+                REFERRAL_ATTRIBUTION_TIMEOUT,
+                self.apply_referral_attribution(detail),
+            )
+            .await;
+        }
+
+        self.recover_account_binary_options(account_detail.as_ref())
+            .await;
+
+        if let Err(e) = self.submit_integrator_auto_approval().await {
+            // Bail on venue 21149 ("integrator is not approved") so the
+            // operator catches it at startup rather than at first order.
+            // Other failures are tolerated: approval is account-scoped and
+            // may already be in place, or a reconnect can retry.
+            let is_unapproved = e.chain().any(|cause| {
+                matches!(
+                    cause.downcast_ref::<LighterHttpError>(),
+                    Some(LighterHttpError::Venue { code: 21149, .. }),
+                )
+            });
+
+            if is_unapproved {
+                self.nonce_ready_connection_epoch
+                    .store(NONCE_CONNECTION_EPOCH_UNAVAILABLE, Ordering::Release);
+                return Err(e.context(
+                    "Lighter account is not integrator-approved (venue 21149); \
+                     orders cannot be placed",
+                ));
+            }
+
+            log::warn!("Lighter integrator approval failed; continuing startup: {e:?}");
+        }
+
+        self.nonce_ready_connection_epoch
+            .store(NONCE_CONNECTION_EPOCH_UNAVAILABLE, Ordering::Release);
+
+        if let Err(e) = self.sync_nonce_from_venue().await {
+            log::debug!(
+                "Failed to sync Lighter nonce after integrator approval; continuing startup: {e:?}"
+            );
+        }
+
+        Ok(())
+    }
+
+    fn prepare_single_order_or_deny(
+        &self,
+        order: &OrderAny,
+        params: Option<&Params>,
+        command_id: UUID4,
+        action: &str,
+    ) -> Option<CreateOrderPlan> {
+        if order.is_closed() {
+            log::warn!("Cannot submit closed order {}", order.client_order_id());
+            return None;
+        }
+
+        let cached_instrument = self
+            .core
+            .cache()
+            .instrument(&order.instrument_id())
+            .cloned();
+
+        if let Some(reason) = local_submit_denial_reason(order, cached_instrument.as_ref()) {
+            self.emitter
+                .emit_order_denied(order, &reason.to_string(), Some(command_id));
+            return None;
+        }
+
+        match self.prepare_create_order_plan(order, params) {
+            Ok(mut plan) => {
+                plan.command_id = Some(command_id);
+                Some(plan)
+            }
+            Err(e) => {
+                let reason = OrderDeniedReason::ValidationFailed {
+                    detail: format!("Lighter {action} failed: {e}"),
+                };
+
+                self.emitter
+                    .emit_order_denied(order, &reason.to_string(), Some(command_id));
+                None
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared order-report completion coordinates reconciliation, collateral sync, and child recovery"
+)]
+fn finish_order_status_report(
+    collected: Option<(OrderReportLookup, LighterOrder)>,
+    core: &ExecutionClientCore,
+    dispatch: &WsDispatchState,
+    registry: &Arc<MarketRegistry>,
+    account_id: AccountId,
+    ts_init: UnixNanos,
+    client_order_id: Option<ClientOrderId>,
+    venue_order_id: Option<VenueOrderId>,
+    child_context: Option<&AckedOrderProbeContext>,
+) -> anyhow::Result<Option<OrderStatusReport>> {
+    let Some((lookup, order)) = collected else {
+        ensure_order_absence_ready(core, dispatch, client_order_id, venue_order_id)?;
+        return Ok(None);
+    };
+
+    let parsed = lookup.parse(&order, registry, account_id, ts_init, dispatch)?;
+    let report = &parsed.0;
+    let pending = core
+        .cache()
+        .client_order_id(&report.venue_order_id)
+        .copied()
+        .is_some_and(|cloid| dispatch.has_pending_modify(&cloid));
+
+    if !pending {
+        restore_reconciled_order(
+            core,
+            dispatch,
+            report.venue_order_id,
+            order.client_order_index,
+            report.order_status.is_closed(),
+        );
+        dispatch.record_order_reduction(
+            order.client_order_index,
+            report.venue_order_id,
+            order.initial_base_amount - report.quantity.as_decimal(),
+        );
+    }
+
+    dispatch.record_order_version(
+        order.client_order_index,
+        report.venue_order_id,
+        report.instrument_id,
+        order.order_version,
+    );
+
+    let verified_local_cloid = parsed.1;
+    let report = lookup.translate(dispatch, parsed);
+    sync_binary_option_rest_order_collateral(&order, verified_local_cloid, dispatch, registry);
+
+    if is_unowned_child_cancel(dispatch, order.client_order_index, &report) {
+        return Ok(None);
+    }
+
+    if let Some(context) = child_context {
+        request_child_recovery(core, context, &report);
+    }
+
+    let report = ensure_order_report_ready(core, dispatch, report)?;
+    dispatch.seed_accepted_from_report(&report);
+    Ok(Some(report))
 }
 
 #[async_trait(?Send)]
@@ -1790,56 +1948,7 @@ impl ExecutionClient for LighterExecutionClient {
             .await?;
         self.ensure_instruments_initialized_async().await?;
         self.refresh_nonce().await?;
-
-        // Auto-approval is an HTTP transaction prepared before the replacement WebSocket exists
-        self.nonce_ready_connection_epoch
-            .store(self.ws_client.connection_epoch(), Ordering::Release);
-        let account_detail = self.fetch_account_detail().await;
-        if let Some(detail) = &account_detail {
-            self.log_account_tier(detail);
-
-            let _ = time::timeout(
-                REFERRAL_ATTRIBUTION_TIMEOUT,
-                self.apply_referral_attribution(detail),
-            )
-            .await;
-        }
-
-        self.recover_account_binary_options(account_detail.as_ref())
-            .await;
-
-        if let Err(e) = self.submit_integrator_auto_approval().await {
-            // Bail on venue 21149 ("integrator is not approved") so the
-            // operator catches it at startup rather than at first order.
-            // Other failures are tolerated: approval is account-scoped and
-            // may already be in place, or a reconnect can retry.
-            let is_unapproved = e.chain().any(|cause| {
-                matches!(
-                    cause.downcast_ref::<LighterHttpError>(),
-                    Some(LighterHttpError::Venue { code: 21149, .. }),
-                )
-            });
-
-            if is_unapproved {
-                self.nonce_ready_connection_epoch
-                    .store(NONCE_CONNECTION_EPOCH_UNAVAILABLE, Ordering::Release);
-                return Err(e.context(
-                    "Lighter account is not integrator-approved (venue 21149); \
-                     orders cannot be placed",
-                ));
-            }
-
-            log::warn!("Lighter integrator approval failed; continuing startup: {e:?}");
-        }
-
-        self.nonce_ready_connection_epoch
-            .store(NONCE_CONNECTION_EPOCH_UNAVAILABLE, Ordering::Release);
-
-        if let Err(e) = self.sync_nonce_from_venue().await {
-            log::debug!(
-                "Failed to sync Lighter nonce after integrator approval; continuing startup: {e:?}"
-            );
-        }
+        self.bootstrap_account_on_connect().await?;
 
         self.subscribe_applied_fills();
 
@@ -1909,32 +2018,14 @@ impl ExecutionClient for LighterExecutionClient {
         })?;
 
         let order = self.core.cache().try_order_owned(&cmd.client_order_id)?;
-        if order.is_closed() {
-            log::warn!("Cannot submit closed order {}", order.client_order_id());
+
+        let Some(plan) = self.prepare_single_order_or_deny(
+            &order,
+            cmd.params.as_ref(),
+            cmd.command_id,
+            "submit_order",
+        ) else {
             return Ok(());
-        }
-
-        let cached_instrument = self
-            .core
-            .cache()
-            .instrument(&order.instrument_id())
-            .cloned();
-
-        if let Some(reason) = local_submit_denial_reason(&order, cached_instrument.as_ref()) {
-            self.emitter.emit_order_denied(&order, &reason.to_string());
-            return Ok(());
-        }
-
-        let plan = match self.prepare_create_order_plan(&order, cmd.params.as_ref()) {
-            Ok(plan) => plan,
-            Err(e) => {
-                let reason = OrderDeniedReason::ValidationFailed {
-                    detail: format!("Lighter submit_order failed: {e}"),
-                };
-
-                self.emitter.emit_order_denied(&order, &reason.to_string());
-                return Ok(());
-            }
         };
 
         if let Err(e) = self.dispatch_create_order_plan(&plan, credential) {
@@ -1942,7 +2033,8 @@ impl ExecutionClient for LighterExecutionClient {
                 detail: format!("Lighter submit_order failed: {e:#}"),
             };
 
-            self.emitter.emit_order_denied(&order, &reason.to_string());
+            self.emitter
+                .emit_order_denied(&order, &reason.to_string(), Some(cmd.command_id));
         }
 
         Ok(())
@@ -1962,7 +2054,13 @@ impl ExecutionClient for LighterExecutionClient {
         if orders.iter().any(is_grouped_order) {
             let result = self
                 .prepare_create_group_plan(&orders, cmd.params.as_ref())
-                .and_then(|plan| {
+                .and_then(|mut plan| {
+                    plan.command_id = Some(cmd.command_id);
+
+                    for leg in &mut plan.orders {
+                        leg.command_id = Some(cmd.command_id);
+                    }
+
                     let context = self.fanout_dispatch_context(credential)?;
                     self.spawn_task("submit_grouped_orders", async move {
                         context
@@ -1976,8 +2074,10 @@ impl ExecutionClient for LighterExecutionClient {
 
             if let Err(e) = result {
                 let reason = grouped_submit_denial_reason(&e);
+
                 for order in &orders {
-                    self.emitter.emit_order_denied(order, &reason);
+                    self.emitter
+                        .emit_order_denied(order, &reason, Some(cmd.command_id));
                 }
             }
 
@@ -1987,32 +2087,13 @@ impl ExecutionClient for LighterExecutionClient {
         let mut plans = Vec::with_capacity(orders.len());
 
         for order in orders {
-            if order.is_closed() {
-                log::warn!("Cannot submit closed order {}", order.client_order_id());
-                continue;
-            }
-
-            let cached_instrument = self
-                .core
-                .cache()
-                .instrument(&order.instrument_id())
-                .cloned();
-
-            if let Some(reason) = local_submit_denial_reason(&order, cached_instrument.as_ref()) {
-                self.emitter.emit_order_denied(&order, &reason.to_string());
-                continue;
-            }
-
-            match self.prepare_create_order_plan(&order, cmd.params.as_ref()) {
-                Ok(plan) => plans.push(plan),
-                Err(e) => {
-                    let reason = OrderDeniedReason::ValidationFailed {
-                        detail: format!("Lighter submit_order_list failed: {e}"),
-                    }
-                    .to_string();
-
-                    self.emitter.emit_order_denied(&order, &reason);
-                }
+            if let Some(plan) = self.prepare_single_order_or_deny(
+                &order,
+                cmd.params.as_ref(),
+                cmd.command_id,
+                "submit_order_list",
+            ) {
+                plans.push(plan);
             }
         }
 
@@ -2075,27 +2156,8 @@ impl ExecutionClient for LighterExecutionClient {
             match self.prepare_modify_order_plan(modify) {
                 Ok(plan) => plans.push(BatchOrderPlan::Modify(plan)),
                 Err(e) => {
-                    let mut events = self.dispatch.order_events.lock();
-                    self.dispatch.clear_pending_modify_if_command(
-                        &modify.client_order_id,
-                        modify.command_id,
-                    );
-                    self.emitter.emit_order_modify_denied_event(
-                        modify.strategy_id,
-                        modify.instrument_id,
-                        modify.client_order_id,
-                        modify.venue_order_id,
-                        &format!("Lighter modify_order failed: {e}"),
-                        self.clock.get_time_ns(),
-                        Some(modify.command_id),
-                    );
-
-                    release_modify_events(
-                        modify.client_order_id,
-                        &self.dispatch,
-                        &self.emitter,
-                        &mut events,
-                    );
+                    let reason = format!("Lighter modify_order failed: {e}");
+                    self.deny_admitted_modify_order(modify, &reason);
                 }
             }
         }
@@ -2138,6 +2200,8 @@ impl ExecutionClient for LighterExecutionClient {
                             command_id,
                             emit,
                         );
+                    } else {
+                        self.dispatch.mark_cancel_ambiguous(&plan.client_order_id);
                     }
 
                     BatchOrderPlan::Cancel(plan, emit)
@@ -2324,78 +2388,17 @@ impl ExecutionClient for LighterExecutionClient {
                     "Lighter report session stopped"
                 );
 
-                if collected.is_none() {
-                    ensure_order_absence_ready(&core, &dispatch, client_order_id, venue_order_id)?;
-                }
-
-                let report = collected
-                    .map(
-                        |(lookup, order)| -> anyhow::Result<Option<OrderStatusReport>> {
-                            let parsed = lookup.parse(
-                                &order,
-                                &registry,
-                                account_id,
-                                clock.get_time_ns(),
-                                &dispatch,
-                            )?;
-                            let report = &parsed.0;
-                            let pending = core
-                                .cache()
-                                .client_order_id(&report.venue_order_id)
-                                .copied()
-                                .is_some_and(|cloid| dispatch.has_pending_modify(&cloid));
-
-                            if !pending {
-                                restore_reconciled_order(
-                                    &core,
-                                    &dispatch,
-                                    report.venue_order_id,
-                                    order.client_order_index,
-                                    report.order_status.is_closed(),
-                                );
-                                dispatch.record_order_reduction(
-                                    order.client_order_index,
-                                    report.venue_order_id,
-                                    order.initial_base_amount - report.quantity.as_decimal(),
-                                );
-                            }
-
-                            dispatch.record_order_version(
-                                order.client_order_index,
-                                report.venue_order_id,
-                                report.instrument_id,
-                                order.order_version,
-                            );
-
-                            let verified_local_cloid = parsed.1;
-                            let report = lookup.translate(&dispatch, parsed);
-                            sync_binary_option_rest_order_collateral(
-                                &order,
-                                verified_local_cloid,
-                                &dispatch,
-                                &registry,
-                            );
-
-                            if is_unowned_child_cancel(&dispatch, order.client_order_index, &report)
-                            {
-                                return Ok(None);
-                            }
-
-                            if let Some(context) = &child_context {
-                                request_child_recovery(&core, context, &report);
-                            }
-
-                            ensure_order_report_ready(&core, &dispatch, report).map(Some)
-                        },
-                    )
-                    .transpose()?
-                    .flatten();
-
-                if let Some(report) = &report {
-                    dispatch.seed_accepted_from_report(report);
-                }
-
-                Ok(report)
+                finish_order_status_report(
+                    collected,
+                    &core,
+                    &dispatch,
+                    &registry,
+                    account_id,
+                    clock.get_time_ns(),
+                    client_order_id,
+                    venue_order_id,
+                    child_context.as_ref(),
+                )
             },
         ))
     }
@@ -2574,35 +2577,29 @@ impl ExecutionClient for LighterExecutionClient {
 
         self.bind_order_report_child(cmd);
 
-        if self.binary_options_config().is_some()
-            && let Some(instrument_id) = cmd.instrument_id
-        {
-            let data_sender = try_get_data_event_sender();
-            recover_binary_option_instrument_if_needed(
-                &self.http_client,
-                &self.registry,
-                &self.ws_client,
-                data_sender.as_ref(),
-                Some(&self.binary_option_state),
-                instrument_id,
-                None,
-            )
-            .await;
-        }
-
-        let lookup = OrderReportLookup::new(
+        let bo_ws_client = self
+            .binary_options_config()
+            .is_some()
+            .then(|| self.ws_client.clone());
+        let data_sender = try_get_data_event_sender();
+        let lookup = resolve_order_report_lookup(
+            &self.http_client,
             &self.registry,
+            bo_ws_client.as_ref(),
+            data_sender.as_ref(),
+            Some(&self.binary_option_state),
             &self.dispatch,
             cmd.instrument_id,
             cmd.client_order_id.as_ref(),
             cmd.venue_order_id.as_ref(),
-        )?;
+        )
+        .await?;
 
         let child_context = self.child_probe_context();
 
         self.verify_report_api_key().await?;
 
-        let report = if let Some(order) = collect_order_for_report(
+        let order = collect_order_for_report(
             &self.http_client,
             &self.registry,
             &self.dispatch,
@@ -2610,80 +2607,19 @@ impl ExecutionClient for LighterExecutionClient {
             &lookup,
             child_context.as_ref(),
         )
-        .await?
-        {
-            let parsed = lookup.parse(
-                &order,
-                &self.registry,
-                self.core.account_id,
-                self.clock.get_time_ns(),
-                &self.dispatch,
-            )?;
+        .await?;
 
-            if !self
-                .core
-                .cache()
-                .client_order_id(&parsed.0.venue_order_id)
-                .is_some_and(|cloid| self.dispatch.has_pending_modify(cloid))
-            {
-                restore_reconciled_order(
-                    &self.core,
-                    &self.dispatch,
-                    parsed.0.venue_order_id,
-                    order.client_order_index,
-                    parsed.0.order_status.is_closed(),
-                );
-                self.dispatch.record_order_reduction(
-                    order.client_order_index,
-                    parsed.0.venue_order_id,
-                    order.initial_base_amount - parsed.0.quantity.as_decimal(),
-                );
-            }
-
-            self.dispatch.record_order_version(
-                order.client_order_index,
-                parsed.0.venue_order_id,
-                parsed.0.instrument_id,
-                order.order_version,
-            );
-
-            let verified_local_cloid = parsed.1;
-            let report = lookup.translate(&self.dispatch, parsed);
-            sync_binary_option_rest_order_collateral(
-                &order,
-                verified_local_cloid,
-                &self.dispatch,
-                &self.registry,
-            );
-
-            if is_unowned_child_cancel(&self.dispatch, order.client_order_index, &report) {
-                return Ok(None);
-            }
-
-            if let Some(context) = &child_context {
-                request_child_recovery(&self.core, context, &report);
-            }
-
-            Some(ensure_order_report_ready(
-                &self.core,
-                &self.dispatch,
-                report,
-            )?)
-        } else {
-            ensure_order_absence_ready(
-                &self.core,
-                &self.dispatch,
-                cmd.client_order_id,
-                cmd.venue_order_id,
-            )?;
-            None
-        };
-
-        if let Some(report) = &report {
-            self.dispatch.seed_accepted_from_report(report);
-        }
-
-        Ok(report)
+        finish_order_status_report(
+            order.map(|order| (lookup, order)),
+            &self.core,
+            &self.dispatch,
+            &self.registry,
+            self.core.account_id,
+            self.clock.get_time_ns(),
+            cmd.client_order_id,
+            cmd.venue_order_id,
+            child_context.as_ref(),
+        )
     }
 
     async fn generate_order_status_reports(
@@ -2768,6 +2704,7 @@ impl ExecutionClient for LighterExecutionClient {
             None,
             None,
             None,
+            None,
         );
 
         order_cmd.log_receipt_level = LogLevel::Debug;
@@ -2781,10 +2718,19 @@ impl ExecutionClient for LighterExecutionClient {
             None,
             None,
             None,
+            None,
         );
 
-        let position_cmd =
-            GeneratePositionStatusReports::new(UUID4::new(), ts_init, None, None, None, None, None);
+        let position_cmd = GeneratePositionStatusReports::new(
+            UUID4::new(),
+            ts_init,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
 
         let startup_markets: AHashSet<_> = instrument_ids.iter().copied().collect();
 
@@ -3275,6 +3221,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::from(17),
             UnixNanos::from(23),
+            None,
         );
 
         emitter
@@ -3298,6 +3245,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::from(29),
             UnixNanos::from(31),
+            None,
         );
 
         emitter
@@ -4692,6 +4640,7 @@ mod fixtures {
             UnixNanos::default(),
             UnixNanos::default(),
             false,
+            None,
         ));
         cache.borrow_mut().update_order(&accepted).unwrap();
 
@@ -4723,7 +4672,7 @@ mod fixtures {
         venue_order_id: VenueOrderId,
         causation_id: Option<UUID4>,
     ) {
-        let mut pending_cancel = OrderPendingCancel::new(
+        let pending_cancel = OrderPendingCancel::new(
             trader_id(),
             strategy_id(),
             instrument_id,
@@ -4734,9 +4683,9 @@ mod fixtures {
             UnixNanos::default(),
             false,
             Some(venue_order_id),
+            causation_id,
         );
 
-        pending_cancel.causation_id = causation_id;
         cache
             .borrow_mut()
             .update_order(&OrderEventAny::PendingCancel(pending_cancel))
@@ -4771,6 +4720,7 @@ mod fixtures {
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
         )
     }
@@ -5214,6 +5164,7 @@ mod fixtures {
             batch_id: None,
             connection_epoch: 0,
             kind: PendingSendTxKind::Create {
+                command_id: None,
                 order: Box::new(order.clone()),
                 client_order_index,
             },
@@ -5342,6 +5293,7 @@ mod fixtures {
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         );
@@ -5562,6 +5514,7 @@ mod fixtures {
             UUID4::new(),
             UnixNanos::from(1),
             UnixNanos::from(1),
+            None,
         )));
         (rig, cache, engine, frame)
     }
@@ -5804,6 +5757,7 @@ mod fixtures {
             UnixNanos::default(),
             None,
             None,
+            None,
         )
     }
 
@@ -6029,6 +5983,7 @@ mod fixtures {
             Some(rig.instrument_id),
             Some(rig.cloid),
             Some(venue),
+            None,
             None,
             None,
         )

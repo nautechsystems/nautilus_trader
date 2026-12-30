@@ -30,7 +30,9 @@ use nautilus_model::{
         AccountState, OrderAccepted, OrderCanceled, OrderExpired, OrderFilled, OrderRejected,
         OrderTriggered, OrderUpdated,
     },
-    identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, TraderId, VenueOrderId},
+    identifiers::{
+        AccountId, ClientOrderId, InstrumentId, StrategyId, TradeId, TraderId, VenueOrderId,
+    },
     instruments::{BinaryOption, Instrument, InstrumentAny},
     orders::{LIMIT_ORDER_TYPES, STOP_ORDER_TYPES, TRIGGERABLE_ORDER_TYPES},
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
@@ -177,50 +179,12 @@ pub fn parse_ws_order_book_depth(
 ) -> anyhow::Result<OrderBookDepth> {
     let ts_event = parse_millis_to_nanos(timestamp_ms)?;
     let sequence = u64::try_from(book.nonce).context("negative Lighter book nonce")?;
-    let mut bids = [BookOrder::default(); DEPTH10_LEN];
-    let mut asks = [BookOrder::default(); DEPTH10_LEN];
-    let mut bid_counts = [0_u32; DEPTH10_LEN];
-    let mut ask_counts = [0_u32; DEPTH10_LEN];
-
-    for (idx, level) in book.bids.iter().take(DEPTH10_LEN).enumerate() {
-        bids[idx] = BookOrder::new(
-            OrderSide::Buy,
-            price_from_decimal(level.price, instrument.price_precision())?,
-            quantity_from_decimal(level.size, instrument.size_precision())?,
-            0,
-        );
-
-        bid_counts[idx] = 1;
-    }
-
-    for bid in bids.iter_mut().skip(book.bids.len().min(DEPTH10_LEN)) {
-        *bid = BookOrder::new(
-            OrderSide::Buy,
-            Price::zero(instrument.price_precision()),
-            Quantity::zero(instrument.size_precision()),
-            0,
-        );
-    }
-
-    for (idx, level) in book.asks.iter().take(DEPTH10_LEN).enumerate() {
-        asks[idx] = BookOrder::new(
-            OrderSide::Sell,
-            price_from_decimal(level.price, instrument.price_precision())?,
-            quantity_from_decimal(level.size, instrument.size_precision())?,
-            0,
-        );
-
-        ask_counts[idx] = 1;
-    }
-
-    for ask in asks.iter_mut().skip(book.asks.len().min(DEPTH10_LEN)) {
-        *ask = BookOrder::new(
-            OrderSide::Sell,
-            Price::zero(instrument.price_precision()),
-            Quantity::zero(instrument.size_precision()),
-            0,
-        );
-    }
+    let price_precision = instrument.price_precision();
+    let size_precision = instrument.size_precision();
+    let (bids, bid_counts) =
+        populate_depth_side(&book.bids, OrderSide::Buy, price_precision, size_precision)?;
+    let (asks, ask_counts) =
+        populate_depth_side(&book.asks, OrderSide::Sell, price_precision, size_precision)?;
 
     Ok(OrderBookDepth::new(
         instrument.id(),
@@ -233,6 +197,38 @@ pub fn parse_ws_order_book_depth(
         ts_event,
         ts_init,
     ))
+}
+
+fn populate_depth_side(
+    levels: &[LighterPriceLevel],
+    side: OrderSide,
+    price_precision: u8,
+    size_precision: u8,
+) -> anyhow::Result<([BookOrder; DEPTH10_LEN], [u32; DEPTH10_LEN])> {
+    let mut orders = [BookOrder::default(); DEPTH10_LEN];
+    let mut counts = [0_u32; DEPTH10_LEN];
+
+    for (idx, level) in levels.iter().take(DEPTH10_LEN).enumerate() {
+        orders[idx] = BookOrder::new(
+            side,
+            price_from_decimal(level.price, price_precision)?,
+            quantity_from_decimal(level.size, size_precision)?,
+            0,
+        );
+
+        counts[idx] = 1;
+    }
+
+    for order in orders.iter_mut().skip(levels.len().min(DEPTH10_LEN)) {
+        *order = BookOrder::new(
+            side,
+            Price::zero(price_precision),
+            Quantity::zero(size_precision),
+            0,
+        );
+    }
+
+    Ok((orders, counts))
 }
 
 /// Parses a Lighter ticker stream payload into a Nautilus [`QuoteTick`].
@@ -554,7 +550,7 @@ pub fn parse_ws_order_status_report(
         report = report.with_trigger_price(trigger_price);
     }
 
-    if order_type_requires_trigger_type(order_type) {
+    if STOP_ORDER_TYPES.contains(&order_type) {
         report = report.with_trigger_type(TriggerType::Default);
     }
 
@@ -589,18 +585,6 @@ pub(crate) fn is_order_triggered(order: &LighterOrder) -> bool {
                 )))
 }
 
-fn order_type_requires_trigger_type(order_type: OrderType) -> bool {
-    matches!(
-        order_type,
-        OrderType::StopMarket
-            | OrderType::StopLimit
-            | OrderType::MarketIfTouched
-            | OrderType::LimitIfTouched
-            | OrderType::TrailingStopMarket
-            | OrderType::TrailingStopLimit
-    )
-}
-
 /// Parses a Lighter account-trade payload into a [`FillReport`] when the trade
 /// involves the supplied account.
 ///
@@ -621,17 +605,61 @@ pub fn parse_ws_fill_report(
     account_id: AccountId,
     ts_init: UnixNanos,
 ) -> anyhow::Result<Option<FillReport>> {
+    let Some(fill) = parse_trade_fill(trade, account_index, instrument)? else {
+        return Ok(None);
+    };
+
+    let order_side = if fill.user_is_bidder {
+        OrderSide::Buy
+    } else {
+        OrderSide::Sell
+    };
+
+    let client_order_id = if fill.user_is_bidder {
+        client_order_id_from(trade.bid_client_id_str.as_deref(), trade.bid_client_id)
+    } else {
+        client_order_id_from(trade.ask_client_id_str.as_deref(), trade.ask_client_id)
+    };
+
+    Ok(Some(FillReport::new(
+        account_id,
+        instrument.id(),
+        fill.venue_order_id,
+        fill.trade_id,
+        order_side,
+        fill.last_qty,
+        fill.last_px,
+        fill.commission,
+        fill.liquidity_side,
+        client_order_id,
+        None, // venue_position_id: Lighter perps run NETTING (one position per market)
+        fill.ts_event,
+        ts_init,
+        Some(UUID4::new()),
+    )))
+}
+
+struct ParsedTradeFill {
+    user_is_bidder: bool,
+    liquidity_side: LiquiditySide,
+    venue_order_id: VenueOrderId,
+    trade_id: TradeId,
+    last_qty: Quantity,
+    last_px: Price,
+    commission: Money,
+    ts_event: UnixNanos,
+}
+
+fn parse_trade_fill(
+    trade: &LighterTrade,
+    account_index: i64,
+    instrument: &InstrumentAny,
+) -> anyhow::Result<Option<ParsedTradeFill>> {
     let user_is_bidder = trade.bid_account_id == account_index;
     let user_is_asker = trade.ask_account_id == account_index;
     if !user_is_bidder && !user_is_asker {
         return Ok(None);
     }
-
-    let order_side = if user_is_bidder {
-        OrderSide::Buy
-    } else {
-        OrderSide::Sell
-    };
 
     // `is_maker_ask` says which book side rested as the maker; combined with
     // which side the user filled, that determines whether the user provided
@@ -643,46 +671,30 @@ pub fn parse_ws_fill_report(
     };
 
     let venue_order_id = trade_venue_order_id(trade, user_is_bidder);
-
     let trade_id = parse_lighter_trade_id(trade)?;
-
     let last_qty = quantity_from_decimal(trade.size, instrument.size_precision())?;
     let last_px = price_from_decimal(trade.price, instrument.price_precision())?;
     let (fee_ticks, integrator_fee_ticks) = trade_fee_ticks(trade, liquidity_side);
-
     let commission = lighter_fee_to_commission(
         fee_ticks,
         integrator_fee_ticks,
         trade,
         instrument.quote_currency(),
     )?;
-
-    let client_order_id = if user_is_bidder {
-        client_order_id_from(trade.bid_client_id_str.as_deref(), trade.bid_client_id)
-    } else {
-        client_order_id_from(trade.ask_client_id_str.as_deref(), trade.ask_client_id)
-    };
-
     let timestamp_ms =
         u64::try_from(trade.timestamp).context("negative Lighter trade timestamp")?;
     let ts_event = parse_millis_to_nanos(timestamp_ms)?;
 
-    Ok(Some(FillReport::new(
-        account_id,
-        instrument.id(),
+    Ok(Some(ParsedTradeFill {
+        user_is_bidder,
+        liquidity_side,
         venue_order_id,
         trade_id,
-        order_side,
         last_qty,
         last_px,
         commission,
-        liquidity_side,
-        client_order_id,
-        None, // venue_position_id: Lighter perps run NETTING (one position per market)
         ts_event,
-        ts_init,
-        Some(UUID4::new()),
-    )))
+    }))
 }
 
 pub(crate) fn parse_lighter_trade_id(trade: &LighterTrade) -> anyhow::Result<TradeId> {
@@ -693,24 +705,97 @@ pub(crate) fn parse_lighter_trade_id(trade: &LighterTrade) -> anyhow::Result<Tra
     .context("invalid Lighter trade identifier")
 }
 
+/// Parsed `OrderUpdated` fields awaiting dispatch-time `causation_id` resolution.
+#[derive(Clone, Debug)]
+pub(crate) struct ParsedOrderUpdated {
+    pub(crate) trader_id: TraderId,
+    pub(crate) strategy_id: StrategyId,
+    pub(crate) instrument_id: InstrumentId,
+    pub(crate) client_order_id: ClientOrderId,
+    pub(crate) quantity: Quantity,
+    pub(crate) event_id: UUID4,
+    pub(crate) ts_event: UnixNanos,
+    pub(crate) ts_init: UnixNanos,
+    pub(crate) reconciliation: bool,
+    pub(crate) venue_order_id: Option<VenueOrderId>,
+    pub(crate) account_id: Option<AccountId>,
+    pub(crate) price: Option<Price>,
+    pub(crate) trigger_price: Option<Price>,
+}
+
+impl ParsedOrderUpdated {
+    pub(crate) fn into_event(self, causation_id: Option<UUID4>) -> OrderUpdated {
+        OrderUpdated::new(
+            self.trader_id,
+            self.strategy_id,
+            self.instrument_id,
+            self.client_order_id,
+            self.quantity,
+            self.event_id,
+            self.ts_event,
+            self.ts_init,
+            self.reconciliation,
+            self.venue_order_id,
+            self.account_id,
+            self.price,
+            self.trigger_price,
+            None,
+            false,
+            causation_id,
+        )
+    }
+}
+
+/// Parsed `OrderCanceled` fields awaiting dispatch-time `causation_id` resolution.
+#[derive(Clone, Debug)]
+pub(crate) struct ParsedOrderCanceled {
+    pub(crate) trader_id: TraderId,
+    pub(crate) strategy_id: StrategyId,
+    pub(crate) instrument_id: InstrumentId,
+    pub(crate) client_order_id: ClientOrderId,
+    pub(crate) event_id: UUID4,
+    pub(crate) ts_event: UnixNanos,
+    pub(crate) ts_init: UnixNanos,
+    pub(crate) venue_order_id: Option<VenueOrderId>,
+    pub(crate) account_id: Option<AccountId>,
+    pub(crate) reason: Option<Ustr>,
+}
+
+impl ParsedOrderCanceled {
+    pub(crate) fn into_event(self, causation_id: Option<UUID4>) -> OrderCanceled {
+        OrderCanceled::new(
+            self.trader_id,
+            self.strategy_id,
+            self.instrument_id,
+            self.client_order_id,
+            self.event_id,
+            self.ts_event,
+            self.ts_init,
+            false,
+            self.venue_order_id,
+            self.account_id,
+            self.reason,
+            causation_id,
+        )
+    }
+}
+
 /// Outcome of [`parse_lighter_order_event`] for tracked orders.
 ///
-/// Parses raw order events into typed intermediate events (see
-/// the execution
-/// consumption loop maps these into [`nautilus_model::events::OrderEventAny`]
-/// variants for tracked orders; untracked orders flow through the
-/// `OrderStatusReport` path instead.
+/// The execution consumption loop maps these intermediate events into
+/// [`nautilus_model::events::OrderEventAny`] variants for tracked orders;
+/// untracked orders flow through the `OrderStatusReport` path instead.
 #[derive(Clone, Debug)]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum ParsedOrderEvent {
     Accepted(OrderAccepted),
-    Canceled(OrderCanceled),
+    Canceled(ParsedOrderCanceled),
     Expired(OrderExpired),
     Triggered(OrderTriggered),
     Rejected(OrderRejected),
-    Updated(OrderUpdated),
+    Updated(ParsedOrderUpdated),
     UpdatedThenTriggered {
-        updated: OrderUpdated,
+        updated: ParsedOrderUpdated,
         triggered: OrderTriggered,
     },
 }
@@ -834,12 +919,8 @@ pub(crate) fn parse_lighter_order_event(
                 && TRIGGERABLE_ORDER_TYPES.contains(&identity.order_type)
                 && !open_ctx.triggered_already_emitted;
 
-            if fresh_trigger && open_ctx.accepted_already_emitted && open_ctx.shape_changed {
-                let updated = parse_lighter_order_updated(
-                    order, instrument, identity, cloid, account_id, trader_id, ts_init,
-                )?;
-
-                let triggered = OrderTriggered::new(
+            let make_triggered = || {
+                OrderTriggered::new(
                     trader_id,
                     identity.strategy_id,
                     identity.instrument_id,
@@ -850,25 +931,22 @@ pub(crate) fn parse_lighter_order_event(
                     false,
                     Some(venue_order_id),
                     Some(account_id),
-                );
+                    None,
+                )
+            };
+
+            if fresh_trigger && open_ctx.accepted_already_emitted && open_ctx.shape_changed {
+                let updated = parse_lighter_order_updated_data(
+                    order, instrument, identity, cloid, account_id, trader_id, ts_init,
+                )?;
+                let triggered = make_triggered();
 
                 Ok(Some(ParsedOrderEvent::UpdatedThenTriggered {
                     updated,
                     triggered,
                 }))
             } else if fresh_trigger {
-                let triggered = OrderTriggered::new(
-                    trader_id,
-                    identity.strategy_id,
-                    identity.instrument_id,
-                    cloid,
-                    UUID4::new(),
-                    ts_event,
-                    ts_init,
-                    false,
-                    Some(venue_order_id),
-                    Some(account_id),
-                );
+                let triggered = make_triggered();
 
                 Ok(Some(ParsedOrderEvent::Triggered(triggered)))
             } else if !open_ctx.accepted_already_emitted {
@@ -883,11 +961,12 @@ pub(crate) fn parse_lighter_order_event(
                     ts_accept,
                     ts_init,
                     false,
+                    None,
                 );
 
                 Ok(Some(ParsedOrderEvent::Accepted(accepted)))
             } else if open_ctx.shape_changed {
-                let updated = parse_lighter_order_updated(
+                let updated = parse_lighter_order_updated_data(
                     order, instrument, identity, cloid, account_id, trader_id, ts_init,
                 )?;
                 Ok(Some(ParsedOrderEvent::Updated(updated)))
@@ -897,7 +976,7 @@ pub(crate) fn parse_lighter_order_event(
         }
         LighterOrderStatus::Filled => {
             if open_ctx.accepted_already_emitted && open_ctx.shape_changed {
-                let updated = parse_lighter_order_updated(
+                let updated = parse_lighter_order_updated_data(
                     order, instrument, identity, cloid, account_id, trader_id, ts_init,
                 )?;
                 Ok(Some(ParsedOrderEvent::Updated(updated)))
@@ -917,6 +996,7 @@ pub(crate) fn parse_lighter_order_event(
                 false,
                 Some(venue_order_id),
                 Some(account_id),
+                None,
             );
 
             Ok(Some(ParsedOrderEvent::Expired(expired)))
@@ -936,6 +1016,7 @@ pub(crate) fn parse_lighter_order_event(
                 ts_init,
                 false,
                 true, // due_post_only
+                None,
             );
 
             Ok(Some(ParsedOrderEvent::Rejected(rejected)))
@@ -952,19 +1033,18 @@ pub(crate) fn parse_lighter_order_event(
         | LighterOrderStatus::CanceledChild
         | LighterOrderStatus::CanceledLiquidation
         | LighterOrderStatus::CanceledInvalidBalance => {
-            let canceled = OrderCanceled::new(
+            let canceled = ParsedOrderCanceled {
                 trader_id,
-                identity.strategy_id,
-                identity.instrument_id,
-                cloid,
-                UUID4::new(),
+                strategy_id: identity.strategy_id,
+                instrument_id: identity.instrument_id,
+                client_order_id: cloid,
+                event_id: UUID4::new(),
                 ts_event,
                 ts_init,
-                false,
-                Some(venue_order_id),
-                Some(account_id),
-                order.status.as_cancel_reason().map(Ustr::from),
-            );
+                venue_order_id: Some(venue_order_id),
+                account_id: Some(account_id),
+                reason: order.status.as_cancel_reason().map(Ustr::from),
+            };
 
             Ok(Some(ParsedOrderEvent::Canceled(canceled)))
         }
@@ -972,6 +1052,58 @@ pub(crate) fn parse_lighter_order_event(
     }
 }
 
+fn parse_lighter_order_updated_data(
+    order: &LighterOrder,
+    instrument: &InstrumentAny,
+    identity: &OrderIdentity,
+    cloid: ClientOrderId,
+    account_id: AccountId,
+    trader_id: TraderId,
+    ts_init: UnixNanos,
+) -> anyhow::Result<ParsedOrderUpdated> {
+    let shape = lighter_order_shape(order, instrument, identity.order_type)?;
+    parsed_order_updated_from_shape(
+        order, shape, identity, cloid, account_id, trader_id, ts_init,
+    )
+}
+
+fn parsed_order_updated_from_shape(
+    order: &LighterOrder,
+    shape: OrderShapeSnapshot,
+    identity: &OrderIdentity,
+    cloid: ClientOrderId,
+    account_id: AccountId,
+    trader_id: TraderId,
+    ts_init: UnixNanos,
+) -> anyhow::Result<ParsedOrderUpdated> {
+    let shape = identity.normalize_shape(shape);
+    let ts_event = parse_optional_order_timestamp(order.updated_at)?;
+    let venue_order_id = VenueOrderId::new(order.order_id.as_str());
+
+    // A terminal filled reduction must close an order even if an upsize is pending
+    let reconciliation = order.status == LighterOrderStatus::Filled
+        && shape.quantity.as_decimal() < order.initial_base_amount;
+    Ok(ParsedOrderUpdated {
+        trader_id,
+        strategy_id: identity.strategy_id,
+        instrument_id: identity.instrument_id,
+        client_order_id: cloid,
+        quantity: shape.quantity,
+        event_id: UUID4::new(),
+        ts_event,
+        ts_init,
+        reconciliation,
+        venue_order_id: Some(venue_order_id),
+        account_id: Some(account_id),
+        price: shape.price,
+        trigger_price: shape.trigger_price,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "order update construction threads identity, timestamps, and optional causation"
+)]
 pub(crate) fn parse_lighter_order_updated(
     order: &LighterOrder,
     instrument: &InstrumentAny,
@@ -980,13 +1112,18 @@ pub(crate) fn parse_lighter_order_updated(
     account_id: AccountId,
     trader_id: TraderId,
     ts_init: UnixNanos,
+    causation_id: Option<UUID4>,
 ) -> anyhow::Result<OrderUpdated> {
-    let shape = lighter_order_shape(order, instrument, identity.order_type)?;
-    order_updated_from_shape(
-        order, shape, identity, cloid, account_id, trader_id, ts_init,
-    )
+    Ok(parse_lighter_order_updated_data(
+        order, instrument, identity, cloid, account_id, trader_id, ts_init,
+    )?
+    .into_event(causation_id))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "order update construction threads identity, timestamps, and optional causation"
+)]
 pub(crate) fn order_updated_from_shape(
     order: &LighterOrder,
     shape: OrderShapeSnapshot,
@@ -995,31 +1132,12 @@ pub(crate) fn order_updated_from_shape(
     account_id: AccountId,
     trader_id: TraderId,
     ts_init: UnixNanos,
+    causation_id: Option<UUID4>,
 ) -> anyhow::Result<OrderUpdated> {
-    let shape = identity.normalize_shape(shape);
-    let ts_event = parse_optional_order_timestamp(order.updated_at)?;
-    let venue_order_id = VenueOrderId::new(order.order_id.as_str());
-
-    // A terminal filled reduction must close an order even if an upsize is pending
-    let reconciliation = order.status == LighterOrderStatus::Filled
-        && shape.quantity.as_decimal() < order.initial_base_amount;
-    Ok(OrderUpdated::new(
-        trader_id,
-        identity.strategy_id,
-        identity.instrument_id,
-        cloid,
-        shape.quantity,
-        UUID4::new(),
-        ts_event,
-        ts_init,
-        reconciliation,
-        Some(venue_order_id),
-        Some(account_id),
-        shape.price,
-        shape.trigger_price,
-        None,
-        false,
-    ))
+    Ok(parsed_order_updated_from_shape(
+        order, shape, identity, cloid, account_id, trader_id, ts_init,
+    )?
+    .into_event(causation_id))
 }
 
 /// Build an [`OrderFilled`] event from a Lighter `account_trades` payload,
@@ -1049,61 +1167,31 @@ pub(crate) fn parse_lighter_order_filled(
     account_index: i64,
     ts_init: UnixNanos,
 ) -> anyhow::Result<Option<OrderFilled>> {
-    let user_is_bidder = trade.bid_account_id == account_index;
-    let user_is_asker = trade.ask_account_id == account_index;
-    if !user_is_bidder && !user_is_asker {
+    let Some(fill) = parse_trade_fill(trade, account_index, instrument)? else {
         return Ok(None);
-    }
-
-    let liquidity_side = if user_is_asker == trade.is_maker_ask {
-        LiquiditySide::Maker
-    } else {
-        LiquiditySide::Taker
     };
-
-    let venue_order_id = trade_venue_order_id(trade, user_is_bidder);
-
-    let trade_id = match trade.trade_id_str.as_deref() {
-        Some(s) => TradeId::new_checked(s),
-        None => TradeId::new_checked(trade.trade_id.to_string()),
-    }
-    .context("invalid Lighter trade identifier")?;
-
-    let last_qty = quantity_from_decimal(trade.size, instrument.size_precision())?;
-    let last_px = price_from_decimal(trade.price, instrument.price_precision())?;
-    let (fee_ticks, integrator_fee_ticks) = trade_fee_ticks(trade, liquidity_side);
-
-    let commission = lighter_fee_to_commission(
-        fee_ticks,
-        integrator_fee_ticks,
-        trade,
-        instrument.quote_currency(),
-    )?;
-
-    let timestamp_ms =
-        u64::try_from(trade.timestamp).context("negative Lighter trade timestamp")?;
-    let ts_event = parse_millis_to_nanos(timestamp_ms)?;
 
     Ok(Some(OrderFilled::new(
         trader_id,
         identity.strategy_id,
         identity.instrument_id,
         cloid,
-        venue_order_id,
+        fill.venue_order_id,
         account_id,
-        trade_id,
+        fill.trade_id,
         identity.order_side,
         identity.order_type,
-        last_qty,
-        last_px,
+        fill.last_qty,
+        fill.last_px,
         instrument.quote_currency(),
-        liquidity_side,
+        fill.liquidity_side,
         UUID4::new(),
-        ts_event,
+        fill.ts_event,
         ts_init,
         false, // reconciliation
         None,  // venue_position_id: Lighter perps run NETTING
-        Some(commission),
+        Some(fill.commission),
+        None,
         None,
     )))
 }
@@ -1315,8 +1403,7 @@ pub fn margin_balance_from_user_stats_with_currency(
     let initial_dec = (stats.collateral - stats.available_balance).max(Decimal::ZERO);
     let initial = Money::from_decimal(initial_dec, settlement_currency)
         .map_err(|e| anyhow::anyhow!("failed to construct initial margin: {e}"))?;
-    let maintenance = Money::from_decimal(Decimal::ZERO, settlement_currency)
-        .map_err(|e| anyhow::anyhow!("failed to construct maintenance margin: {e}"))?;
+    let maintenance = Money::zero(settlement_currency);
     Ok(MarginBalance::new(initial, maintenance, None))
 }
 
@@ -1506,8 +1593,7 @@ pub(crate) fn trade_venue_order_id(trade: &LighterTrade, user_is_bidder: bool) -
 }
 
 /// Resolve a venue order id from the venue-provided string field, falling
-/// back to the numeric `i64` mirror when the string field is absent. Skips
-/// the `Option<String>::clone` the previous code paid on every fill.
+/// back to the numeric `i64` mirror when the string field is absent.
 fn venue_order_id_from(str_field: Option<&str>, numeric_fallback: i64) -> VenueOrderId {
     match str_field {
         Some(s) => VenueOrderId::new(s),
@@ -3563,8 +3649,68 @@ mod tests {
         .expect("trigger Ready after accept emits Triggered");
 
         match event {
-            ParsedOrderEvent::Triggered(_) => {}
+            ParsedOrderEvent::Triggered(triggered) => {
+                assert_eq!(triggered.trader_id, test_trader_id());
+                assert_eq!(triggered.strategy_id, StrategyId::from("S-TEST"));
+                assert_eq!(triggered.instrument_id, instrument.id());
+                assert_eq!(triggered.client_order_id, test_cloid());
+                assert_eq!(
+                    triggered.venue_order_id,
+                    Some(VenueOrderId::from("281476929510110")),
+                );
+                assert_eq!(triggered.account_id, Some(account_id()));
+                assert_eq!(triggered.ts_init, UnixNanos::from(7));
+            }
             other => panic!("expected Triggered, was {other:?}"),
+        }
+    }
+
+    #[rstest]
+    fn parse_lighter_order_event_emits_updated_then_triggered_on_shape_change_and_ready() {
+        let instrument = create_test_instrument();
+        let mut order = stub_order(LighterOrderStatus::Open);
+        order.order_type = LighterOrderKind::StopLossLimit;
+        order.initial_base_amount = Decimal::new(2, 1);
+        order.remaining_base_amount = Decimal::new(2, 1);
+        order.filled_base_amount = Decimal::ZERO;
+        order.price = Decimal::from(2400);
+        order.trigger_price = Decimal::from(2300);
+        order.trigger_status = LighterTriggerStatus::Ready;
+
+        let event = parse_lighter_order_event(
+            &order,
+            &instrument,
+            &test_identity_for(OrderType::StopLimit),
+            test_cloid(),
+            account_id(),
+            test_trader_id(),
+            OpenFrameContext {
+                accepted_already_emitted: true,
+                triggered_already_emitted: false,
+                shape_changed: true,
+            },
+            UnixNanos::from(7),
+        )
+        .unwrap()
+        .expect("shape change with fresh trigger Ready emits UpdatedThenTriggered");
+
+        match event {
+            ParsedOrderEvent::UpdatedThenTriggered { updated, triggered } => {
+                assert_eq!(updated.quantity, Quantity::from("0.2000"));
+                assert_eq!(updated.price, Some(Price::from("2400.00")));
+                assert_eq!(updated.trigger_price, Some(Price::from("2300.00")));
+                assert_eq!(triggered.trader_id, test_trader_id());
+                assert_eq!(triggered.strategy_id, StrategyId::from("S-TEST"));
+                assert_eq!(triggered.instrument_id, instrument.id());
+                assert_eq!(triggered.client_order_id, test_cloid());
+                assert_eq!(
+                    triggered.venue_order_id,
+                    Some(VenueOrderId::from("281476929510110")),
+                );
+                assert_eq!(triggered.account_id, Some(account_id()));
+                assert_eq!(triggered.ts_init, UnixNanos::from(7));
+            }
+            other => panic!("expected UpdatedThenTriggered, was {other:?}"),
         }
     }
 
@@ -3985,6 +4131,7 @@ mod tests {
             account_id(),
             test_trader_id(),
             UnixNanos::from(7),
+            None,
         )
         .unwrap();
 

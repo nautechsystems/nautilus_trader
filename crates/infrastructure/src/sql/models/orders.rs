@@ -235,7 +235,8 @@ impl<'r> FromRow<'r, PgRow> for OrderInitializedRow {
         let exec_spawn_id =
             read_optional_parsed_with(row, "exec_spawn_id", ClientOrderId::new_checked)?;
         let tags = tags_from_row(row);
-        let mut order_event = OrderInitialized::new_checked(
+        let causation_id = causation_id_from_row(row)?;
+        let order_event = OrderInitialized::new_checked(
             trader_id,
             strategy_id,
             instrument_id,
@@ -270,9 +271,9 @@ impl<'r> FromRow<'r, PgRow> for OrderInitializedRow {
             exec_algorithm_params,
             exec_spawn_id,
             tags,
+            causation_id,
         )
         .map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
-        order_event.causation_id = causation_id_from_row(row)?;
         Ok(Self(order_event))
     }
 }
@@ -290,7 +291,8 @@ impl<'r> FromRow<'r, PgRow> for OrderAcceptedRow {
         let ts_init = read_parsed(row, "ts_init")?;
         let reconciliation = row.try_get::<bool, _>("reconciliation")?;
         let causation_id = causation_id_from_row(row)?;
-        let mut order_event = OrderAccepted::new(
+
+        let order_event = OrderAccepted::new(
             trader_id,
             strategy_id,
             instrument_id,
@@ -301,8 +303,9 @@ impl<'r> FromRow<'r, PgRow> for OrderAcceptedRow {
             ts_event,
             ts_init,
             reconciliation,
+            causation_id,
         );
-        order_event.causation_id = causation_id;
+
         Ok(Self(order_event))
     }
 }
@@ -322,7 +325,7 @@ impl<'r> FromRow<'r, PgRow> for OrderCancelDeniedRow {
         let account_id = read_optional_parsed_with(row, "account_id", AccountId::new_checked)?;
         let causation_id = causation_id_from_row(row)?;
 
-        let mut order_event = OrderCancelDenied::new(
+        let order_event = OrderCancelDenied::new(
             trader_id,
             strategy_id,
             instrument_id,
@@ -333,8 +336,9 @@ impl<'r> FromRow<'r, PgRow> for OrderCancelDeniedRow {
             ts_init,
             venue_order_id,
             account_id,
+            causation_id,
         );
-        order_event.causation_id = causation_id;
+
         Ok(Self(order_event))
     }
 }
@@ -354,7 +358,8 @@ impl<'r> FromRow<'r, PgRow> for OrderCancelRejectedRow {
             read_optional_parsed_with(row, "venue_order_id", VenueOrderId::new_checked)?;
         let account_id = read_optional_parsed_with(row, "account_id", AccountId::new_checked)?;
         let causation_id = causation_id_from_row(row)?;
-        let mut order_event = OrderCancelRejected::new(
+
+        let order_event = OrderCancelRejected::new(
             trader_id,
             strategy_id,
             instrument_id,
@@ -366,8 +371,9 @@ impl<'r> FromRow<'r, PgRow> for OrderCancelRejectedRow {
             reconciliation,
             venue_order_id,
             account_id,
+            causation_id,
         );
-        order_event.causation_id = causation_id;
+
         Ok(Self(order_event))
     }
 }
@@ -387,7 +393,8 @@ impl<'r> FromRow<'r, PgRow> for OrderCanceledRow {
         let account_id = read_optional_parsed_with(row, "account_id", AccountId::new_checked)?;
         let reason = row.try_get::<Option<&str>, _>("reason")?.map(Ustr::from);
         let causation_id = causation_id_from_row(row)?;
-        let mut order_event = OrderCanceled::new(
+
+        let order_event = OrderCanceled::new(
             trader_id,
             strategy_id,
             instrument_id,
@@ -399,8 +406,9 @@ impl<'r> FromRow<'r, PgRow> for OrderCanceledRow {
             venue_order_id,
             account_id,
             reason,
+            causation_id,
         );
-        order_event.causation_id = causation_id;
+
         Ok(Self(order_event))
     }
 }
@@ -416,7 +424,8 @@ impl<'r> FromRow<'r, PgRow> for OrderDeniedRow {
         let ts_init = read_parsed(row, "ts_init")?;
         let reason = row.try_get::<&str, _>("reason").map(Ustr::from)?;
         let causation_id = causation_id_from_row(row)?;
-        let mut order_event = OrderDenied::new(
+
+        let order_event = OrderDenied::new(
             trader_id,
             strategy_id,
             instrument_id,
@@ -425,8 +434,9 @@ impl<'r> FromRow<'r, PgRow> for OrderDeniedRow {
             event_id,
             ts_event,
             ts_init,
+            causation_id,
         );
-        order_event.causation_id = causation_id;
+
         Ok(Self(order_event))
     }
 }
@@ -441,7 +451,8 @@ impl<'r> FromRow<'r, PgRow> for OrderEmulatedRow {
         let ts_event = read_parsed(row, "ts_event")?;
         let ts_init = read_parsed(row, "ts_init")?;
         let causation_id = causation_id_from_row(row)?;
-        let mut order_event = OrderEmulated::new(
+
+        let order_event = OrderEmulated::new(
             trader_id,
             strategy_id,
             instrument_id,
@@ -449,8 +460,9 @@ impl<'r> FromRow<'r, PgRow> for OrderEmulatedRow {
             event_id,
             ts_event,
             ts_init,
+            causation_id,
         );
-        order_event.causation_id = causation_id;
+
         Ok(Self(order_event))
     }
 }
@@ -469,7 +481,8 @@ impl<'r> FromRow<'r, PgRow> for OrderExpiredRow {
             read_optional_parsed_with(row, "venue_order_id", VenueOrderId::new_checked)?;
         let account_id = read_optional_parsed_with(row, "account_id", AccountId::new_checked)?;
         let causation_id = causation_id_from_row(row)?;
-        let mut order_event = OrderExpired::new(
+
+        let order_event = OrderExpired::new(
             trader_id,
             strategy_id,
             instrument_id,
@@ -480,8 +493,9 @@ impl<'r> FromRow<'r, PgRow> for OrderExpiredRow {
             reconciliation,
             venue_order_id,
             account_id,
+            causation_id,
         );
-        order_event.causation_id = causation_id;
+
         Ok(Self(order_event))
     }
 }
@@ -521,7 +535,8 @@ impl<'r> FromRow<'r, PgRow> for OrderFilledRow {
         let reconciliation = row.try_get::<bool, _>("reconciliation")?;
         let info = read_string_map(row, "info")?;
         let causation_id = causation_id_from_row(row)?;
-        let mut order_event = OrderFilled::new(
+
+        let order_event = OrderFilled::new(
             trader_id,
             strategy_id,
             instrument_id,
@@ -542,8 +557,9 @@ impl<'r> FromRow<'r, PgRow> for OrderFilledRow {
             position_id,
             commission,
             info,
+            causation_id,
         );
-        order_event.causation_id = causation_id;
+
         Ok(Self(order_event))
     }
 }
@@ -601,7 +617,8 @@ impl<'r> FromRow<'r, PgRow> for OrderFillVoidedRow {
             .try_get::<Option<bool>, _>("is_reopened")?
             .unwrap_or(false);
         let causation_id = causation_id_from_row(row)?;
-        let mut order_event = OrderFillVoided::new(
+
+        let order_event = OrderFillVoided::new(
             trader_id,
             strategy_id,
             instrument_id,
@@ -625,8 +642,9 @@ impl<'r> FromRow<'r, PgRow> for OrderFillVoidedRow {
             ts_init,
             reconciliation,
             is_reopened,
+            causation_id,
         );
-        order_event.causation_id = causation_id;
+
         Ok(Self(order_event))
     }
 }
@@ -646,7 +664,7 @@ impl<'r> FromRow<'r, PgRow> for OrderModifyDeniedRow {
         let account_id = read_optional_parsed_with(row, "account_id", AccountId::new_checked)?;
         let causation_id = causation_id_from_row(row)?;
 
-        let mut order_event = OrderModifyDenied::new(
+        let order_event = OrderModifyDenied::new(
             trader_id,
             strategy_id,
             instrument_id,
@@ -657,8 +675,9 @@ impl<'r> FromRow<'r, PgRow> for OrderModifyDeniedRow {
             ts_init,
             venue_order_id,
             account_id,
+            causation_id,
         );
-        order_event.causation_id = causation_id;
+
         Ok(Self(order_event))
     }
 }
@@ -678,7 +697,8 @@ impl<'r> FromRow<'r, PgRow> for OrderModifyRejectedRow {
             read_optional_parsed_with(row, "venue_order_id", VenueOrderId::new_checked)?;
         let account_id = read_optional_parsed_with(row, "account_id", AccountId::new_checked)?;
         let causation_id = causation_id_from_row(row)?;
-        let mut order_event = OrderModifyRejected::new(
+
+        let order_event = OrderModifyRejected::new(
             trader_id,
             strategy_id,
             instrument_id,
@@ -690,8 +710,9 @@ impl<'r> FromRow<'r, PgRow> for OrderModifyRejectedRow {
             reconciliation,
             venue_order_id,
             account_id,
+            causation_id,
         );
-        order_event.causation_id = causation_id;
+
         Ok(Self(order_event))
     }
 }
@@ -710,7 +731,8 @@ impl<'r> FromRow<'r, PgRow> for OrderPendingCancelRow {
             read_optional_parsed_with(row, "venue_order_id", VenueOrderId::new_checked)?;
         let account_id = read_optional_parsed_with(row, "account_id", AccountId::new_checked)?;
         let causation_id = causation_id_from_row(row)?;
-        let mut order_event = OrderPendingCancel::new(
+
+        let order_event = OrderPendingCancel::new(
             trader_id,
             strategy_id,
             instrument_id,
@@ -721,8 +743,9 @@ impl<'r> FromRow<'r, PgRow> for OrderPendingCancelRow {
             ts_init,
             reconciliation,
             venue_order_id,
+            causation_id,
         );
-        order_event.causation_id = causation_id;
+
         Ok(Self(order_event))
     }
 }
@@ -755,8 +778,9 @@ impl<'r> FromRow<'r, PgRow> for OrderPendingUpdateRow {
             reconciliation,
             venue_order_id,
             quantity,
-        )
-        .with_causation_id(causation_id);
+            causation_id,
+        );
+
         Ok(Self(order_event))
     }
 }
@@ -778,7 +802,8 @@ impl<'r> FromRow<'r, PgRow> for OrderRejectedRow {
             .try_get::<Option<bool>, _>("due_post_only")?
             .unwrap_or(false);
         let causation_id = causation_id_from_row(row)?;
-        let mut order_event = OrderRejected::new(
+
+        let order_event = OrderRejected::new(
             trader_id,
             strategy_id,
             instrument_id,
@@ -790,8 +815,9 @@ impl<'r> FromRow<'r, PgRow> for OrderRejectedRow {
             ts_init,
             reconciliation,
             due_post_only,
+            causation_id,
         );
-        order_event.causation_id = causation_id;
+
         Ok(Self(order_event))
     }
 }
@@ -815,7 +841,8 @@ impl<'r> FromRow<'r, PgRow> for OrderReleasedRow {
         })?;
 
         let causation_id = causation_id_from_row(row)?;
-        let mut order_event = OrderReleased::new(
+
+        let order_event = OrderReleased::new(
             trader_id,
             strategy_id,
             instrument_id,
@@ -824,8 +851,9 @@ impl<'r> FromRow<'r, PgRow> for OrderReleasedRow {
             event_id,
             ts_event,
             ts_init,
+            causation_id,
         );
-        order_event.causation_id = causation_id;
+
         Ok(Self(order_event))
     }
 }
@@ -841,7 +869,8 @@ impl<'r> FromRow<'r, PgRow> for OrderSubmittedRow {
         let ts_event = read_parsed(row, "ts_event")?;
         let ts_init = read_parsed(row, "ts_init")?;
         let causation_id = causation_id_from_row(row)?;
-        let mut order_event = OrderSubmitted::new(
+
+        let order_event = OrderSubmitted::new(
             trader_id,
             strategy_id,
             instrument_id,
@@ -850,8 +879,9 @@ impl<'r> FromRow<'r, PgRow> for OrderSubmittedRow {
             event_id,
             ts_event,
             ts_init,
+            causation_id,
         );
-        order_event.causation_id = causation_id;
+
         Ok(Self(order_event))
     }
 }
@@ -870,7 +900,8 @@ impl<'r> FromRow<'r, PgRow> for OrderTriggeredRow {
             read_optional_parsed_with(row, "venue_order_id", VenueOrderId::new_checked)?;
         let account_id = read_optional_parsed_with(row, "account_id", AccountId::new_checked)?;
         let causation_id = causation_id_from_row(row)?;
-        let mut order_event = OrderTriggered::new(
+
+        let order_event = OrderTriggered::new(
             trader_id,
             strategy_id,
             instrument_id,
@@ -881,8 +912,9 @@ impl<'r> FromRow<'r, PgRow> for OrderTriggeredRow {
             reconciliation,
             venue_order_id,
             account_id,
+            causation_id,
         );
-        order_event.causation_id = causation_id;
+
         Ok(Self(order_event))
     }
 }
@@ -906,7 +938,8 @@ impl<'r> FromRow<'r, PgRow> for OrderUpdatedRow {
         let protection_price = read_optional_parsed(row, "protection_price")?;
         let is_quote_quantity = row.try_get::<bool, _>("quote_quantity")?;
         let causation_id = causation_id_from_row(row)?;
-        let mut order_event = OrderUpdated::new(
+
+        let order_event = OrderUpdated::new(
             trader_id,
             strategy_id,
             instrument_id,
@@ -922,8 +955,9 @@ impl<'r> FromRow<'r, PgRow> for OrderUpdatedRow {
             trigger_price,
             protection_price,
             is_quote_quantity,
+            causation_id,
         );
-        order_event.causation_id = causation_id;
+
         Ok(Self(order_event))
     }
 }

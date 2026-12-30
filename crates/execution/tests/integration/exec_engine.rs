@@ -1713,6 +1713,7 @@ fn test_external_client_command_publishes_to_client_topic_and_skips_local_routin
         UnixNanos::default(),
         None,
         None,
+        None,
     );
     execution_engine.execute(TradingCommand::CancelAllOrders(command.clone()));
 
@@ -1765,6 +1766,7 @@ fn test_external_client_submit_order_publishes_only_while_eligible() {
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
     );
     let topic = format!("commands.trading.{external_client_id}");
@@ -1946,6 +1948,7 @@ fn test_cancel_all_orders_fans_out_with_one_resolved_client_and_shared_lineage()
         UnixNanos::default(),
         Some(params.clone()),
         Some(correlation_id),
+        None,
     )));
 
     let selected_cancel_all = selected_cancel_all.borrow();
@@ -2035,6 +2038,7 @@ fn test_batch_modify_orders_routes_to_client_batch_modify_orders(
                 ts_init,
                 None,
                 None,
+                None,
             ),
             ModifyOrder::new(
                 TraderId::test_default(),
@@ -2050,10 +2054,12 @@ fn test_batch_modify_orders_routes_to_client_batch_modify_orders(
                 ts_init,
                 None,
                 None,
+                None,
             ),
         ],
         UUID4::new(),
         ts_init,
+        None,
         None,
         None,
     );
@@ -2080,6 +2086,7 @@ fn test_counters_increment_and_reset(mut execution_engine: ExecutionEngine) {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     execution_engine.execute(TradingCommand::CancelAllOrders(command));
 
@@ -3328,6 +3335,7 @@ fn test_external_client_dispatch_preserves_order_in_later_submit_commands() {
         UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     );
     let fresh = OrderTestBuilder::new(OrderType::Limit)
         .instrument_id(instrument.id)
@@ -3354,6 +3362,7 @@ fn test_external_client_dispatch_preserves_order_in_later_submit_commands() {
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
     );
     let topic = format!("commands.trading.{external_client_id}");
@@ -12154,6 +12163,7 @@ fn test_submit_order_with_scoped_external_netting_position(
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
         ))
     } else {
@@ -24015,6 +24025,7 @@ fn test_modify_order_routes_by_account_issuer_before_instrument_venue(
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     execution_engine.execute(TradingCommand::ModifyOrder(modify_order));
@@ -24188,6 +24199,7 @@ fn test_command_with_no_client_denies_without_synthetic_pending(
             19.into(),
             None,
             None,
+            None,
         );
 
         if batch {
@@ -24199,6 +24211,7 @@ fn test_command_with_no_client_denies_without_synthetic_pending(
                 vec![command],
                 UUID4::new(),
                 23.into(),
+                None,
                 None,
                 None,
             ))
@@ -24217,6 +24230,7 @@ fn test_command_with_no_client_denies_without_synthetic_pending(
             19.into(),
             None,
             None,
+            None,
         );
 
         if batch {
@@ -24228,6 +24242,7 @@ fn test_command_with_no_client_denies_without_synthetic_pending(
                 vec![command],
                 UUID4::new(),
                 23.into(),
+                None,
                 None,
                 None,
             ))
@@ -28661,6 +28676,7 @@ fn test_execution_command_logging(
         ts_init,
         None,
         None,
+        None,
     );
 
     let cancel = CancelOrder::new(
@@ -28672,6 +28688,7 @@ fn test_execution_command_logging(
         None,
         command_id,
         ts_init,
+        None,
         None,
         None,
     );
@@ -28691,6 +28708,7 @@ fn test_execution_command_logging(
                 vec![modify],
                 command_id,
                 ts_init,
+                None,
                 None,
                 None,
             )),
@@ -28713,6 +28731,7 @@ fn test_execution_command_logging(
                 ts_init,
                 None,
                 None,
+                None,
             )),
             "canceling all orders",
             Level::Error,
@@ -28728,6 +28747,7 @@ fn test_execution_command_logging(
                 ts_init,
                 None,
                 None,
+                None,
             )),
             "batch canceling orders",
             Level::Error,
@@ -28739,6 +28759,7 @@ fn test_execution_command_logging(
                 AccountId::from("SYN-001"),
                 command_id,
                 ts_init,
+                None,
                 None,
                 None,
             )),
@@ -28755,6 +28776,7 @@ fn test_execution_command_logging(
                 None,
                 command_id,
                 ts_init,
+                None,
                 None,
                 None,
             )),

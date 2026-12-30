@@ -522,6 +522,7 @@ cross or immediately match. Other venue rejections leave it `false`.
 | `TRADING_STATE_REDUCING`                         | Trading is reducing; only eligible reduce-only submissions are permitted.             |
 | `MARKET_EXIT_IN_PROGRESS`                        | Market exit permits only reduce-only orders and orders tagged `MARKET_EXIT`.          |
 | `RATE_LIMIT_EXCEEDED`                            | The order submission rate limit was exceeded.                                         |
+| `RATE_LIMIT_RETRY_EXHAUSTED`                     | The retry limit or deadline prevents another attempt after a rate limit denial.       |
 | `STREAM_RECONCILING`                             | The execution stream is unavailable or recovering; retry after recovery.              |
 | `NO_EXECUTION_CLIENT`                            | No execution client was found for the routed command.                                 |
 | `CLIENT_VENUE_MISMATCH`                          | The execution client does not handle the order venue.                                 |

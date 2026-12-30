@@ -113,12 +113,41 @@ fn process_mass_status_for_reconciliation_inner(
         return Ok(reports);
     }
 
+    let result = resolve_mass_status_adjustment(
+        &reports.orders,
+        &mut snapshots,
+        &venue_position,
+        instrument,
+        tol,
+        divides_notional_by_price,
+        generate_synthetic_reports,
+    );
+
+    apply_fill_adjustment(
+        &mut reports,
+        result,
+        account_id,
+        instrument,
+        generate_synthetic_reports,
+    )?;
+
+    Ok(reports)
+}
+
+fn resolve_mass_status_adjustment(
+    orders: &IndexMap<VenueOrderId, OrderStatusReport>,
+    snapshots: &mut [FillSnapshot],
+    venue_position: &VenuePositionSnapshot,
+    instrument: &InstrumentAny,
+    tolerance: Decimal,
+    divides_notional_by_price: bool,
+    generate_synthetic_reports: bool,
+) -> FillAdjustmentResult {
     // Startup queues reported orders first and then orphan fills, retaining ties by queue order
     let replay_key = |fill: &FillSnapshot| {
         (
             fill.ts_event,
-            reports
-                .orders
+            orders
                 .get_index_of(&fill.venue_order_id)
                 .unwrap_or(usize::MAX),
         )
@@ -131,9 +160,9 @@ fn process_mass_status_for_reconciliation_inner(
     }
 
     let mut result = adjust_fills_for_partial_window(
-        &snapshots,
-        &venue_position,
-        tol,
+        snapshots,
+        venue_position,
+        tolerance,
         divides_notional_by_price,
         Some(inverse_reconciliation_price_ceiling(instrument)),
     );
@@ -142,11 +171,14 @@ fn process_mass_status_for_reconciliation_inner(
     if matches!(result, FillAdjustmentResult::ReplaceCurrentLifecycle { .. })
         && snapshots.iter().all(|fill| fill.px > Decimal::ZERO)
     {
-        snapshots.sort_by_key(replay_key);
-        let (qty, value) = simulate_position(&snapshots, divides_notional_by_price);
+        if !divides_notional_by_price {
+            snapshots.sort_by_key(replay_key);
+        }
+
+        let (qty, value) = simulate_position(snapshots.iter(), divides_notional_by_price);
 
         // Keep the real fills when startup replays them to the venue position
-        if check_position_match(qty, value, &venue_position, tol) {
+        if check_position_match(qty, value, venue_position, tolerance) {
             result = FillAdjustmentResult::NoAdjustment;
         }
     }
@@ -167,12 +199,22 @@ fn process_mass_status_for_reconciliation_inner(
         };
 
         if let Some((fill, fills)) = opening
-            && !match_inverse_opening_fill(fill, fills, &venue_position, tol, instrument)
+            && !match_inverse_opening_fill(fill, fills, venue_position, tolerance, instrument)
         {
             result = FillAdjustmentResult::NoAdjustment;
         }
     }
 
+    result
+}
+
+fn apply_fill_adjustment(
+    reports: &mut ReconciliationResult,
+    result: FillAdjustmentResult,
+    account_id: AccountId,
+    instrument: &InstrumentAny,
+    generate_synthetic_reports: bool,
+) -> anyhow::Result<()> {
     match result {
         FillAdjustmentResult::NoAdjustment => {}
 
@@ -206,7 +248,7 @@ fn process_mass_status_for_reconciliation_inner(
                 .retain(|id, _| reports.order_only_ids.contains(id));
             reports
                 .lifecycle_replacements
-                .insert(instrument_id, venue_order_id);
+                .insert(instrument.id(), venue_order_id);
             reports.orders.insert(venue_order_id, order);
             reports.fills.insert(venue_order_id, vec![fill]);
         }
@@ -215,44 +257,51 @@ fn process_mass_status_for_reconciliation_inner(
             last_zero_crossing_ts,
             current_lifecycle_fills: _,
         } => {
-            // Drop orders filled entirely before the current lifecycle. A spanning order keeps
-            // its earlier fills as order-only: they settle its filled quantity, not the position
-            reports.fills.retain(|_, fills| {
-                if !fills
-                    .iter()
-                    .any(|f| f.ts_event.as_u64() > last_zero_crossing_ts)
-                {
-                    return false;
-                }
-
-                reports.order_only_fill_keys.extend(
-                    fills
-                        .iter()
-                        .filter(|f| f.ts_event.as_u64() <= last_zero_crossing_ts)
-                        .map(|f| (f.account_id, f.instrument_id, f.trade_id)),
-                );
-                true
-            });
-
-            // Keep only orders that have fills or are still working
-            reports.orders.retain(|id, order| {
-                reports.fills.contains_key(id)
-                    || !matches!(
-                        order.order_status,
-                        OrderStatus::Denied
-                            | OrderStatus::Rejected
-                            | OrderStatus::Canceled
-                            | OrderStatus::Expired
-                            | OrderStatus::Filled
-                    )
-            });
+            filter_reports_to_current_lifecycle(reports, last_zero_crossing_ts);
         }
 
         FillAdjustmentResult::AddSyntheticOpening { .. }
         | FillAdjustmentResult::ReplaceCurrentLifecycle { .. } => {}
     }
 
-    Ok(reports)
+    Ok(())
+}
+
+fn filter_reports_to_current_lifecycle(
+    reports: &mut ReconciliationResult,
+    last_zero_crossing_ts: u64,
+) {
+    // Drop orders filled entirely before the current lifecycle. A spanning order keeps
+    // its earlier fills as order-only: they settle its filled quantity, not the position
+    reports.fills.retain(|_, fills| {
+        if !fills
+            .iter()
+            .any(|f| f.ts_event.as_u64() > last_zero_crossing_ts)
+        {
+            return false;
+        }
+
+        reports.order_only_fill_keys.extend(
+            fills
+                .iter()
+                .filter(|f| f.ts_event.as_u64() <= last_zero_crossing_ts)
+                .map(|f| (f.account_id, f.instrument_id, f.trade_id)),
+        );
+        true
+    });
+
+    // Keep only orders that have fills or are still working
+    reports.orders.retain(|id, order| {
+        reports.fills.contains_key(id)
+            || !matches!(
+                order.order_status,
+                OrderStatus::Denied
+                    | OrderStatus::Rejected
+                    | OrderStatus::Canceled
+                    | OrderStatus::Expired
+                    | OrderStatus::Filled
+            )
+    });
 }
 
 /// Adjust fills for partial reconciliation window to handle incomplete position lifecycles.
@@ -279,50 +328,14 @@ pub(super) fn adjust_fills_for_partial_window(
     // Prefer the last flat close. Only use the last flip if the position never went flat
     let boundary = detect_zero_crossings(fills).max_by_key(|(_, qty)| qty.is_zero());
     if let Some((index, qty)) = boundary {
-        let lifecycle_boundary_ts = fills[index].ts_event;
-
-        // A timestamp cutoff would drop a reopening fill tied with a flat close
-        if divides_notional_by_price
-            && qty.is_zero()
-            && fills
-                .get(index + 1)
-                .is_some_and(|fill| fill.ts_event == lifecycle_boundary_ts)
-        {
-            return FillAdjustmentResult::NoAdjustment;
-        }
-
-        // Get fills from current lifecycle (after lifecycle boundary)
-        let current_lifecycle_fills: Vec<FillSnapshot> = fills
-            .iter()
-            .filter(|f| f.ts_event > lifecycle_boundary_ts)
-            .cloned()
-            .collect();
-
-        let Some(first_fill) = current_lifecycle_fills.first() else {
-            return FillAdjustmentResult::NoAdjustment;
-        };
-
-        let (current_qty, current_value) =
-            simulate_position(&current_lifecycle_fills, divides_notional_by_price);
-
-        if check_position_match(current_qty, current_value, venue_position, tolerance) {
-            // Current lifecycle matches - filter out old lifecycles
-            return FillAdjustmentResult::FilterToCurrentLifecycle {
-                last_zero_crossing_ts: lifecycle_boundary_ts,
-                current_lifecycle_fills,
-            };
-        }
-
-        // Current lifecycle doesn't match - replace with synthetic fill
-        let synthetic_fill = FillSnapshot::new(
-            first_fill.venue_order_id,
-            position_to_order_side(venue_position.side),
-            venue_position.qty,
-            venue_position.avg_px,
-            first_fill.ts_event.saturating_sub(1), // Timestamp before first fill
+        return adjust_fills_after_lifecycle_boundary(
+            fills,
+            index,
+            qty,
+            venue_position,
+            tolerance,
+            divides_notional_by_price,
         );
-
-        return FillAdjustmentResult::ReplaceCurrentLifecycle { synthetic_fill };
     }
 
     let (oldest_qty, oldest_value) = simulate_position(fills, divides_notional_by_price);
@@ -353,6 +366,57 @@ pub(super) fn adjust_fills_for_partial_window(
         synthetic_fill,
         existing_fills: fills.to_vec(),
     }
+}
+
+fn adjust_fills_after_lifecycle_boundary(
+    fills: &[FillSnapshot],
+    index: usize,
+    qty: Decimal,
+    venue_position: &VenuePositionSnapshot,
+    tolerance: Decimal,
+    divides_notional_by_price: bool,
+) -> FillAdjustmentResult {
+    let lifecycle_boundary_ts = fills[index].ts_event;
+
+    // A timestamp cutoff would drop a reopening fill tied with a flat close
+    if divides_notional_by_price
+        && qty.is_zero()
+        && fills
+            .get(index + 1)
+            .is_some_and(|fill| fill.ts_event == lifecycle_boundary_ts)
+    {
+        return FillAdjustmentResult::NoAdjustment;
+    }
+
+    let current_lifecycle_fills: Vec<FillSnapshot> = fills
+        .iter()
+        .filter(|f| f.ts_event > lifecycle_boundary_ts)
+        .cloned()
+        .collect();
+
+    let Some(first_fill) = current_lifecycle_fills.first() else {
+        return FillAdjustmentResult::NoAdjustment;
+    };
+
+    let (current_qty, current_value) =
+        simulate_position(&current_lifecycle_fills, divides_notional_by_price);
+
+    if check_position_match(current_qty, current_value, venue_position, tolerance) {
+        return FillAdjustmentResult::FilterToCurrentLifecycle {
+            last_zero_crossing_ts: lifecycle_boundary_ts,
+            current_lifecycle_fills,
+        };
+    }
+
+    let synthetic_fill = FillSnapshot::new(
+        first_fill.venue_order_id,
+        position_to_order_side(venue_position.side),
+        venue_position.qty,
+        venue_position.avg_px,
+        first_fill.ts_event.saturating_sub(1),
+    );
+
+    FillAdjustmentResult::ReplaceCurrentLifecycle { synthetic_fill }
 }
 
 fn synthetic_opening_fill(
@@ -1045,23 +1109,16 @@ pub fn calculate_reconciliation_price(
         return None;
     }
 
-    // If current position is flat, the reconciliation price equals target avg price
-    if current_position_qty == Decimal::ZERO || current_position_avg_px.is_none() {
+    if current_position_qty.is_zero() {
         return Some(target_avg_px);
     }
 
-    let current_avg_px = current_position_avg_px?;
-
-    // Check if this is a flip scenario (sign change)
-    // In simulation, flips reset value to remaining * px, so reconciliation_px = target_avg_px
-    let is_flip = (current_position_qty > Decimal::ZERO) != (target_position_qty > Decimal::ZERO)
-        && target_position_qty != Decimal::ZERO;
-
-    if is_flip {
+    let Some(current_avg_px) = current_position_avg_px else {
         return Some(target_avg_px);
-    }
+    };
 
-    if target_position_qty.abs() < current_position_qty.abs() {
+    // Flips reset simulated value to remaining * px; reductions keep the existing average
+    if !is_same_side || target_position_qty.abs() < current_position_qty.abs() {
         return Some(target_avg_px);
     }
 
@@ -1085,12 +1142,7 @@ pub fn calculate_reconciliation_price(
         diff_value / qty_diff
     };
 
-    // Ensure price is positive
-    if reconciliation_px > Decimal::ZERO {
-        return Some(reconciliation_px);
-    }
-
-    None
+    (reconciliation_px > Decimal::ZERO).then_some(reconciliation_px)
 }
 
 fn keeps_current_avg_px(

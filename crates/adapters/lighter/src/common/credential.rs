@@ -216,8 +216,8 @@ impl Credential {
         deployment: LighterDeployment,
         environment: LighterEnvironment,
     ) -> anyhow::Result<Option<Self>> {
-        let (api_key_var, api_secret_var, account_index_var) =
-            credential_env_vars_for_deployment(deployment, environment);
+        let env_vars = credential_env_vars_for_deployment(deployment, environment);
+        let (api_key_var, api_secret_var, account_index_var) = env_vars;
 
         let private_key = private_key.filter(|s| !s.trim().is_empty());
 
@@ -227,9 +227,7 @@ impl Credential {
                 account_index,
                 private_key,
                 deployment,
-                api_key_var,
-                api_secret_var,
-                account_index_var,
+                env_vars,
             );
         }
 
@@ -243,9 +241,7 @@ impl Credential {
             account_index,
             api_secret,
             deployment,
-            api_key_var,
-            api_secret_var,
-            account_index_var,
+            env_vars,
         )
     }
 
@@ -336,10 +332,10 @@ fn credential_from_resolved_values(
     account_index: Option<u64>,
     api_secret: Option<String>,
     deployment: LighterDeployment,
-    api_key_var: &str,
-    api_secret_var: &str,
-    account_index_var: &str,
+    env_vars: (&str, &str, &str),
 ) -> anyhow::Result<Option<Credential>> {
+    let (api_key_var, api_secret_var, account_index_var) = env_vars;
+
     match (api_key_index, account_index, api_secret) {
         (Some(api_key_index), Some(account_index), Some(api_secret)) => Ok(Some(
             Credential::new_for_deployment(api_key_index, api_secret, account_index, deployment)?,
@@ -531,9 +527,11 @@ mod tests {
             None,
             Some(PRIVATE_KEY_HEX.to_string()),
             LighterDeployment::Lighter,
-            LIGHTER_API_KEY_INDEX_VAR,
-            LIGHTER_API_SECRET_VAR,
-            LIGHTER_ACCOUNT_INDEX_VAR,
+            (
+                LIGHTER_API_KEY_INDEX_VAR,
+                LIGHTER_API_SECRET_VAR,
+                LIGHTER_ACCOUNT_INDEX_VAR,
+            ),
         )
         .unwrap_err();
 

@@ -94,6 +94,7 @@ pub(super) fn create_submit_order(instrument: &CryptoPerpetual, order: &OrderAny
         UUID4::new(),
         0.into(),
         None, // correlation_id
+        None, // causation_id
     )
 }
 
@@ -296,6 +297,7 @@ pub(super) fn cache_emulated_oto_pair(
         UUID4::new(),
         0.into(),
         0.into(),
+        None,
     );
 
     child.apply(OrderEventAny::Emulated(emulated)).unwrap();

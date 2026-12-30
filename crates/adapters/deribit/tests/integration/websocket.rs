@@ -864,6 +864,7 @@ async fn test_order_command_send_failure_emits_one_rejection() {
     let handle = tokio::spawn(async move { handler.next().await });
     cmd_tx
         .send(HandlerCommand::Buy {
+            causation_id: None,
             params: DeribitOrderParams {
                 instrument_name: "BTC-PERPETUAL".to_string(),
                 amount: Decimal::new(1, 0),

@@ -139,6 +139,8 @@ pub struct OrderMatchingCore {
     pub ask: Option<Price>,
     /// The last price for the matching core.
     pub last: Option<Price>,
+    /// The mark price for the matching core.
+    pub mark: Option<Price>,
     fill_limit_inside_spread: bool,
     bid_limits: BTreeMap<Price, OrderBucket>,
     ask_limits: BTreeMap<Price, OrderBucket>,
@@ -147,7 +149,6 @@ pub struct OrderMatchingCore {
     pending_bid: SmallVec<[RestingOrder; 2]>,
     pending_ask: SmallVec<[RestingOrder; 2]>,
     order_index: AHashMap<ClientOrderId, (OrderSide, Option<(BookKind, Price)>)>,
-    pub(crate) mark: Option<Price>,
 }
 
 impl OrderMatchingCore {
@@ -160,6 +161,7 @@ impl OrderMatchingCore {
             bid: None,
             ask: None,
             last: None,
+            mark: None,
             fill_limit_inside_spread: false,
             bid_limits: BTreeMap::new(),
             ask_limits: BTreeMap::new(),
@@ -168,7 +170,6 @@ impl OrderMatchingCore {
             pending_bid: SmallVec::new(),
             pending_ask: SmallVec::new(),
             order_index: AHashMap::new(),
-            mark: None,
         }
     }
 
@@ -196,7 +197,12 @@ impl OrderMatchingCore {
     /// (lowest) first, then pending unkeyed orders. Borrowed view; for an
     /// owned snapshot use [`Self::get_orders_bid`].
     pub fn iter_bid_orders(&self) -> impl Iterator<Item = &RestingOrder> {
-        self.iter_bid_book_orders().chain(self.pending_bid.iter())
+        self.bid_limits
+            .values()
+            .rev()
+            .flatten()
+            .chain(self.bid_stops.values().flatten())
+            .chain(self.pending_bid.iter())
     }
 
     /// Iterates the ask-side orders in price-time priority without
@@ -204,7 +210,11 @@ impl OrderMatchingCore {
     /// (highest) first, then pending unkeyed orders. Borrowed view; for an
     /// owned snapshot use [`Self::get_orders_ask`].
     pub fn iter_ask_orders(&self) -> impl Iterator<Item = &RestingOrder> {
-        self.iter_ask_book_orders().chain(self.pending_ask.iter())
+        self.ask_limits
+            .values()
+            .flatten()
+            .chain(self.ask_stops.values().rev().flatten())
+            .chain(self.pending_ask.iter())
     }
 
     /// Iterates all orders without allocating, bids (best first) then asks
@@ -212,16 +222,6 @@ impl OrderMatchingCore {
     /// [`Self::get_orders`].
     pub fn iter_orders(&self) -> impl Iterator<Item = &RestingOrder> {
         self.iter_bid_orders().chain(self.iter_ask_orders())
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        // Duplicate inserts can leave matchable orders outside the ID index
-        self.bid_limits.is_empty()
-            && self.ask_limits.is_empty()
-            && self.bid_stops.is_empty()
-            && self.ask_stops.is_empty()
-            && self.pending_bid.is_empty()
-            && self.pending_ask.is_empty()
     }
 
     /// Returns the bid-side orders in price-time priority: limits best
@@ -254,6 +254,16 @@ impl OrderMatchingCore {
     #[must_use]
     pub fn order_exists(&self, client_order_id: ClientOrderId) -> bool {
         self.order_index.contains_key(&client_order_id)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        // Duplicate inserts can leave matchable orders outside the ID index
+        self.bid_limits.is_empty()
+            && self.ask_limits.is_empty()
+            && self.bid_stops.is_empty()
+            && self.ask_stops.is_empty()
+            && self.pending_bid.is_empty()
+            && self.pending_ask.is_empty()
     }
 
     /// Sets the last traded price.
@@ -381,26 +391,41 @@ impl OrderMatchingCore {
     /// Matches bid-side orders: limits best (highest) first, then stops
     /// nearest-trigger (lowest) first. FIFO within each price level.
     pub fn iterate_bids(&self) -> Vec<MatchAction> {
-        self.bid_limits
+        let limits = self
+            .bid_limits
             .iter()
             .rev()
             .take_while(|(price, _)| self.is_limit_fillable(OrderSide::Buy, **price))
             .flat_map(|(_, bucket)| bucket)
-            .chain(self.bid_stops.values().flatten())
-            .filter_map(|order| self.match_order(order))
-            .collect()
+            .map(|order| MatchAction::FillLimit(order.client_order_id));
+
+        let stops = self
+            .bid_stops
+            .values()
+            .flatten()
+            .filter_map(|order| self.match_stop_order(order));
+
+        limits.chain(stops).collect()
     }
 
     /// Matches ask-side orders: limits best (lowest) first, then stops
     /// nearest-trigger (highest) first. FIFO within each price level.
     pub fn iterate_asks(&self) -> Vec<MatchAction> {
-        self.ask_limits
+        let limits = self
+            .ask_limits
             .iter()
             .take_while(|(price, _)| self.is_limit_fillable(OrderSide::Sell, **price))
             .flat_map(|(_, bucket)| bucket)
-            .chain(self.ask_stops.values().rev().flatten())
-            .filter_map(|order| self.match_order(order))
-            .collect()
+            .map(|order| MatchAction::FillLimit(order.client_order_id));
+
+        let stops = self
+            .ask_stops
+            .values()
+            .rev()
+            .flatten()
+            .filter_map(|order| self.match_stop_order(order));
+
+        limits.chain(stops).collect()
     }
 
     /// Returns a [`MatchAction`] if the order matches the current market,
@@ -488,13 +513,13 @@ impl OrderMatchingCore {
             return false;
         }
 
-        if let (Some(bid), Some(ask)) = (self.bid, self.ask) {
-            match side {
-                OrderSide::Buy => price >= bid,
-                OrderSide::Sell => price <= ask,
-            }
-        } else {
-            false
+        let (Some(bid), Some(ask)) = (self.bid, self.ask) else {
+            return false;
+        };
+
+        match side {
+            OrderSide::Buy => price >= bid,
+            OrderSide::Sell => price <= ask,
         }
     }
 
@@ -534,21 +559,6 @@ impl OrderMatchingCore {
         }
     }
 
-    fn iter_bid_book_orders(&self) -> impl Iterator<Item = &RestingOrder> {
-        self.bid_limits
-            .values()
-            .rev()
-            .flatten()
-            .chain(self.bid_stops.values().flatten())
-    }
-
-    fn iter_ask_book_orders(&self) -> impl Iterator<Item = &RestingOrder> {
-        self.ask_limits
-            .values()
-            .flatten()
-            .chain(self.ask_stops.values().rev().flatten())
-    }
-
     fn locate(order: &RestingOrder) -> Option<(BookKind, Price)> {
         if let Some(price) = order.trigger_price {
             Some((BookKind::Stop, price))
@@ -584,11 +594,7 @@ impl OrderMatchingCore {
             ),
         };
 
-        if is_triggered {
-            Some(MatchAction::TriggerStop(order.client_order_id))
-        } else {
-            None
-        }
+        is_triggered.then_some(MatchAction::TriggerStop(order.client_order_id))
     }
 
     fn market_price_for_trigger(

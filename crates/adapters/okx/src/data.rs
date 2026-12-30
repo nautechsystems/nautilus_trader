@@ -70,9 +70,9 @@ use ustr::Ustr;
 
 use crate::{
     book::{
-        BookChannelScope, BookSequenceOutcome,
-        recovery::{spawn_recovery_monitor, spawn_recovery_task, start_recovery},
-        sync::BookSyncTracker,
+        BookChannelScope,
+        recovery::{spawn_recovery_monitor, spawn_recovery_task},
+        sync::{BookFrame, BookSyncTracker},
     },
     common::{
         consts::{
@@ -102,7 +102,7 @@ use crate::{
         query::GetSpreadsParams,
     },
     websocket::{
-        client::OKXWebSocketClient,
+        client::{OKXWebSocketClient, ws_channel_for_book},
         enums::OKXWsChannel,
         error::OKXWsError,
         handler::SnapshotGate,
@@ -435,64 +435,34 @@ impl OKXDataClient {
     }
 
     fn unsubscribe_book_channel(&self, instrument_id: InstrumentId) -> anyhow::Result<()> {
-        if self.http_client.is_spread(instrument_id) {
-            let ws = self.business_ws()?.clone();
-            self.book_channels.remove(&instrument_id);
-            self.book_sync.remove(instrument_id);
-            self.spawn_ws(
-                async move {
-                    ws.unsubscribe_spread_book(instrument_id)
-                        .await
-                        .context("spread book unsubscribe")
-                },
-                "spread book unsubscribe",
-            );
+        let (ws_client, channel) = if self.http_client.is_spread(instrument_id) {
+            (self.business_ws()?, OKXWsChannel::SprdBooks5)
+        } else {
+            let ws_client = self.public_ws()?;
 
-            return Ok(());
-        }
-
-        let ws = self.public_ws()?.clone();
-        let channel = self.book_channels.get_cloned(&instrument_id);
-        self.book_channels.remove(&instrument_id);
-        self.book_sync.remove(instrument_id);
-
-        self.spawn_ws(
-            async move {
-                match channel {
-                    Some(OKXBookChannel::Books50L2Tbt) => ws
-                        .unsubscribe_book50_l2_tbt(instrument_id)
-                        .await
-                        .context("books50-l2-tbt unsubscribe")?,
-                    Some(OKXBookChannel::BookL2Tbt) => ws
-                        .unsubscribe_book_l2_tbt(instrument_id)
-                        .await
-                        .context("books-l2-tbt unsubscribe")?,
-                    Some(OKXBookChannel::Book) => ws
-                        .unsubscribe_book(instrument_id)
-                        .await
-                        .context("book unsubscribe")?,
-                    Some(OKXBookChannel::BooksRpi) => ws
-                        .unsubscribe_book_rpi(instrument_id)
-                        .await
-                        .context("books-rpi unsubscribe")?,
-                    Some(OKXBookChannel::SprdBooks5) => ws
-                        .unsubscribe_book(instrument_id)
-                        .await
-                        .context("book unsubscribe")?,
-                    None => {
-                        log::warn!(
-                            "Book channel not found for {instrument_id}; unsubscribing fallback channel"
-                        );
-                        ws.unsubscribe_book(instrument_id)
-                            .await
-                            .context("book fallback unsubscribe")?;
-                    }
+            let channel = match self.book_channels.get_cloned(&instrument_id) {
+                Some(OKXBookChannel::SprdBooks5) => OKXWsChannel::Books,
+                Some(channel) => ws_channel_for_book(channel),
+                None => {
+                    log::warn!(
+                        "Book channel not found for {instrument_id}; unsubscribing fallback channel"
+                    );
+                    OKXWsChannel::Books
                 }
+            };
 
-                Ok(())
-            },
-            "order book unsubscribe",
-        );
+            (ws_client, channel)
+        };
+
+        self.book_channels.remove(&instrument_id);
+        let send_pending = self.book_sync.remove(instrument_id);
+
+        if self.tasks.is_open()
+            && let Err(e) =
+                ws_client.queue_book_unsubscription(instrument_id, channel, send_pending)
+        {
+            log::error!("Failed to queue book unsubscribe for {instrument_id}: {e}");
+        }
 
         Ok(())
     }
@@ -510,7 +480,7 @@ impl OKXDataClient {
             return Ok(());
         }
 
-        let ws = if channel == OKXBookChannel::SprdBooks5 {
+        let ws_client = if channel == OKXBookChannel::SprdBooks5 {
             self.business_ws()?.clone()
         } else {
             self.public_ws()?.clone()
@@ -526,11 +496,10 @@ impl OKXDataClient {
         let guard = cancel.clone().drop_guard();
         let tracker = self.book_sync.clone();
         let timeout = Duration::from_secs(self.config.book_snapshot_timeout_secs);
+        let send = ws_client.queue_book_subscription(instrument_id, channel, cancel.clone(), gate);
         spawn_task(&spawner.clone(), async move {
             let _guard = guard;
-            let result = ws
-                .subscribe_book_channel(instrument_id, channel, cancel.clone(), gate)
-                .await;
+            let result = send.await;
 
             if cancel.is_cancelled() {
                 return;
@@ -552,7 +521,14 @@ impl OKXDataClient {
             }
 
             if let Some(recovery) = tracker.claim_subscription_recovery(instrument_id, &cancel) {
-                spawn_recovery_task(instrument_id, channel, recovery, ws, timeout, &spawner);
+                spawn_recovery_task(
+                    instrument_id,
+                    channel,
+                    recovery,
+                    ws_client,
+                    timeout,
+                    &spawner,
+                );
             }
         });
 
@@ -777,6 +753,37 @@ impl OKXDataClient {
             BookChannelScope::Business => business_ws,
         };
 
+        let handle_book = |instrument_id, channel: &OKXWsChannel, frame| {
+            let claimed = book_sync.apply_frame(
+                book_channels,
+                instrument_id,
+                channel,
+                frame,
+                recovery_ws.is_some(),
+                |data| {
+                    if *channel == OKXWsChannel::SprdBooks5 && !book_deltas.contains(&instrument_id)
+                    {
+                        return;
+                    }
+
+                    for item in data {
+                        Self::send_data(data_sender, item);
+                    }
+                },
+            );
+
+            if let (Some((selected, recovery)), Some(ws_client)) = (claimed, recovery_ws) {
+                spawn_recovery_task(
+                    instrument_id,
+                    selected,
+                    recovery,
+                    ws_client.clone(),
+                    snapshot_timeout,
+                    tasks,
+                );
+            }
+        };
+
         match message {
             OKXWsMessage::BookData {
                 arg,
@@ -826,51 +833,22 @@ impl OKXDataClient {
                     })
                     .collect();
 
-                match parse_book_msg_vec(
+                let parsed = parse_book_msg_vec(
                     data,
                     &instrument.id(),
                     instrument.price_precision(),
                     instrument.size_precision(),
                     action,
                     ts_init,
-                ) {
-                    Ok(data_vec) => {
-                        let outcome = book_sync.validate_sequence_if_subscribed(
-                            book_channels,
-                            instrument.id(),
-                            action == OKXBookAction::Snapshot,
-                            &sequences,
-                            Instant::now(),
-                        );
+                );
 
-                        if !handle_book_sequence_outcome(
-                            outcome,
-                            instrument.id(),
-                            book_channels,
-                            book_sync,
-                            recovery_ws,
-                            snapshot_timeout,
-                            tasks,
-                        ) {
-                            return;
-                        }
+                let frame = BookFrame::Deltas {
+                    is_snapshot: action == OKXBookAction::Snapshot,
+                    sequences: &sequences,
+                    parsed,
+                };
 
-                        for data in data_vec {
-                            Self::send_data(data_sender, data);
-                        }
-                    }
-                    Err(e) => {
-                        log::error!("Failed to parse book data: {e}");
-                        start_recovery(
-                            instrument.id(),
-                            book_channels,
-                            book_sync,
-                            recovery_ws,
-                            snapshot_timeout,
-                            tasks,
-                        );
-                    }
-                }
+                handle_book(instrument.id(), &arg.channel, frame);
             }
             OKXWsMessage::RpiBookData { arg, action, data } => {
                 let Some(inst_id) = arg.inst_id else {
@@ -900,51 +878,22 @@ impl OKXDataClient {
                     })
                     .collect();
 
-                match parse_rpi_book_msg_vec(
+                let parsed = parse_rpi_book_msg_vec(
                     data,
                     &instrument.id(),
                     instrument.price_precision(),
                     instrument.size_precision(),
                     action,
                     ts_init,
-                ) {
-                    Ok(data_vec) => {
-                        let outcome = book_sync.validate_sequence_if_subscribed(
-                            book_channels,
-                            instrument.id(),
-                            action == OKXBookAction::Snapshot,
-                            &sequences,
-                            Instant::now(),
-                        );
+                );
 
-                        if !handle_book_sequence_outcome(
-                            outcome,
-                            instrument.id(),
-                            book_channels,
-                            book_sync,
-                            recovery_ws,
-                            snapshot_timeout,
-                            tasks,
-                        ) {
-                            return;
-                        }
+                let frame = BookFrame::Deltas {
+                    is_snapshot: action == OKXBookAction::Snapshot,
+                    sequences: &sequences,
+                    parsed,
+                };
 
-                        for data in data_vec {
-                            Self::send_data(data_sender, data);
-                        }
-                    }
-                    Err(e) => {
-                        log::error!("Failed to parse RPI book data: {e}");
-                        start_recovery(
-                            instrument.id(),
-                            book_channels,
-                            book_sync,
-                            recovery_ws,
-                            snapshot_timeout,
-                            tasks,
-                        );
-                    }
-                }
+                handle_book(instrument.id(), &arg.channel, frame);
             }
             OKXWsMessage::ChannelData {
                 channel,
@@ -1109,44 +1058,16 @@ impl OKXDataClient {
                         true,
                     );
 
-                    match parse_book_msg_vec(
+                    let parsed = parse_book_msg_vec(
                         msgs,
                         &instrument_id,
                         price_precision,
                         size_precision,
                         OKXBookAction::Snapshot,
                         ts_init,
-                    ) {
-                        Ok(data_vec) => {
-                            if !book_sync.record_snapshot_if_subscribed(
-                                book_channels,
-                                instrument_id,
-                                Instant::now(),
-                            ) {
-                                return;
-                            }
+                    );
 
-                            if !book_deltas.contains(&instrument_id) {
-                                return;
-                            }
-
-                            for data in data_vec {
-                                Self::send_data(data_sender, data);
-                            }
-                        }
-                        Err(e) => {
-                            log::error!("Failed to parse spread book data: {e}");
-                            start_recovery(
-                                instrument_id,
-                                book_channels,
-                                book_sync,
-                                recovery_ws,
-                                snapshot_timeout,
-                                tasks,
-                            );
-                        }
-                    }
-
+                    handle_book(instrument_id, &channel, BookFrame::Snapshot(parsed));
                     return;
                 }
 
@@ -1272,16 +1193,9 @@ impl OKXDataClient {
                 msg,
             } => {
                 let book_instrument_id = inst_id
-                    .filter(|_| channel.is_book())
+                    .filter(|_| channel.is_book() && channel != OKXWsChannel::Books5)
                     .and_then(|inst_id| instruments_by_symbol.get_cloned(&inst_id))
-                    .map(|instrument| instrument.id())
-                    .filter(|instrument_id| {
-                        book_channels
-                            .get_cloned(instrument_id)
-                            .is_some_and(|selected| {
-                                crate::websocket::client::ws_channel_for_book(selected) == channel
-                            })
-                    });
+                    .map(|instrument| instrument.id());
 
                 // Book recovery retries a rejected book subscription and reports its own failure
                 let Some(instrument_id) = book_instrument_id else {
@@ -1292,28 +1206,12 @@ impl OKXDataClient {
                     return;
                 };
 
-                log::warn!(
-                    "OKX rejected {channel:?} subscription for {instrument_id} (code={code}, \
-                     msg={msg}); recovering the book"
-                );
-
                 let error = OKXWsError::OkxError {
                     error_code: code,
                     message: msg,
                 };
 
-                if book_sync.reject_recovery(instrument_id, error) {
-                    return;
-                }
-
-                start_recovery(
-                    instrument_id,
-                    book_channels,
-                    book_sync,
-                    recovery_ws,
-                    snapshot_timeout,
-                    tasks,
-                );
+                handle_book(instrument_id, &channel, BookFrame::Rejected(error));
             }
             OKXWsMessage::Error(_) => {}
             OKXWsMessage::Reconnected => {
@@ -1777,32 +1675,6 @@ impl OKXDataClient {
             Ok(())
         } else {
             anyhow::bail!(errors.join("; "))
-        }
-    }
-}
-
-fn handle_book_sequence_outcome(
-    outcome: BookSequenceOutcome,
-    instrument_id: InstrumentId,
-    book_channels: &Arc<AtomicMap<InstrumentId, OKXBookChannel>>,
-    book_sync: &BookSyncTracker,
-    recovery_ws: Option<&OKXWebSocketClient>,
-    snapshot_timeout: Duration,
-    tasks: &TaskSpawner,
-) -> bool {
-    match outcome {
-        BookSequenceOutcome::Accept => true,
-        BookSequenceOutcome::Suppress => false,
-        BookSequenceOutcome::Recover => {
-            start_recovery(
-                instrument_id,
-                book_channels,
-                book_sync,
-                recovery_ws,
-                snapshot_timeout,
-                tasks,
-            );
-            false
         }
     }
 }
@@ -3494,10 +3366,13 @@ mod tests {
     };
     use nautilus_core::UUID4;
     use nautilus_live::{
+        book::recovery::BookRecoveryOutcome,
         node::{LiveNode, config::LiveNodeConfig},
         runner::AsyncRunner,
     };
     use nautilus_model::{
+        data::OrderBookDelta,
+        enums::{BookAction, OrderSide, RecordFlag},
         identifiers::Symbol,
         instruments::{
             CryptoFuture, CurrencyPair,
@@ -3512,6 +3387,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        book::{BookSequenceOutcome, BookSyncSignal, BookSyncSignalKind},
         common::{
             consts::OKX_CLIENT_ID,
             enums::{OKXContractType, OKXEnvironment},
@@ -4103,7 +3979,200 @@ mod tests {
     }
 
     #[rstest]
-    fn rpi_missing_recovery_transport_restores_on_next_snapshot() {
+    #[case::rpi(OKXBookChannel::Book, OKXBookChannel::BooksRpi)]
+    #[case::standard(OKXBookChannel::BooksRpi, OKXBookChannel::Book)]
+    #[case::vip_50(OKXBookChannel::BookL2Tbt, OKXBookChannel::Books50L2Tbt)]
+    #[case::vip_400(OKXBookChannel::Books50L2Tbt, OKXBookChannel::BookL2Tbt)]
+    fn book_switch_discards_previous_channel_after_gate_opens(
+        #[case] previous: OKXBookChannel,
+        #[case] selected: OKXBookChannel,
+    ) {
+        let id = InstrumentId::from("OMI-USD.OKX");
+        let channels = Arc::new(AtomicMap::new());
+        let tracker = BookSyncTracker::default();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let ws_client = OKXWebSocketClient::default();
+        let mut handle = book_handler(&channels, &tracker, sender.into(), Some(ws_client));
+        let now = Instant::now();
+        channels.insert(id, previous);
+        let retired = tracker.record_subscription(id, now, SnapshotGate::default());
+        channels.remove(&id);
+        tracker.remove(id);
+        let gate = SnapshotGate::default();
+        gate.lock().close();
+        channels.insert(id, selected);
+        let current = tracker.record_subscription(id, now, gate.clone());
+        gate.open();
+
+        let rejection = |channel| OKXWsMessage::SubscriptionFailed {
+            channel: ws_channel_for_book(channel),
+            inst_id: Some(id.symbol.inner()),
+            code: "60014".to_string(),
+            msg: "Temporary subscription failure".to_string(),
+        };
+
+        handle(book_frame(previous, true, "7"));
+        handle(book_frame(previous, false, "8"));
+        handle(book_frame(previous, true, "-1"));
+        handle(rejection(previous));
+
+        assert!(retired.is_cancelled());
+        assert!(!current.is_cancelled());
+        assert!(receiver.is_empty());
+
+        handle(book_frame(selected, true, "11"));
+        assert!(current.is_cancelled());
+        handle(book_frame(previous, false, "12"));
+        handle(book_frame(selected, false, "13"));
+
+        for (sequence, size, snapshot) in [(100, "11.000", true), (104, "13.000", false)] {
+            let DataEvent::Data(Data::BookDeltas(batch)) = receiver.try_recv().unwrap() else {
+                panic!("Expected book deltas");
+            };
+
+            let ts_event = UnixNanos::from(1_785_406_442_403_000_000);
+            let ts_init = UnixNanos::from(42);
+
+            let flags = if snapshot {
+                RecordFlag::F_SNAPSHOT as u8 | RecordFlag::F_LAST as u8
+            } else {
+                RecordFlag::F_LAST as u8
+            };
+
+            let action = if snapshot {
+                BookAction::Add
+            } else {
+                BookAction::Update
+            };
+
+            assert_eq!(batch.instrument_id, id);
+            assert_eq!(batch.flags, flags);
+            assert_eq!(batch.sequence, sequence);
+            assert_eq!(batch.ts_event, ts_event);
+            assert_eq!(batch.ts_init, ts_init);
+            assert_eq!(batch.deltas.len(), 1 + usize::from(snapshot));
+
+            if snapshot {
+                assert_eq!(
+                    batch.deltas[0],
+                    OrderBookDelta::clear(id, sequence, ts_event, ts_init)
+                );
+            }
+
+            let delta = batch.deltas.last().unwrap();
+            assert_eq!(delta.instrument_id, id);
+            assert_eq!(delta.action, action);
+            assert_eq!(delta.order.side, Some(OrderSide::Buy));
+            assert_eq!(delta.order.price, Price::from("0.0001512"));
+            assert_eq!(delta.order.size, Quantity::from(size));
+            assert_eq!(delta.order.order_id, 0);
+            assert_eq!(delta.flags, flags);
+            assert_eq!(delta.sequence, sequence);
+            assert_eq!(delta.ts_event, ts_event);
+            assert_eq!(delta.ts_init, ts_init);
+        }
+
+        assert!(receiver.is_empty());
+
+        let recovery = tracker.claim_recovery(id).unwrap();
+        handle(rejection(previous));
+        assert!(matches!(
+            *recovery.outcome.borrow(),
+            BookRecoveryOutcome::Pending
+        ));
+        handle(rejection(selected));
+        assert!(matches!(
+            &*recovery.outcome.borrow(),
+            BookRecoveryOutcome::Rejected(OKXWsError::OkxError { error_code, message })
+                if error_code == "60014" && message == "Temporary subscription failure"
+        ));
+
+        let pending = tracker.record_subscription(id, now, SnapshotGate::default());
+        handle(book_frame(selected, true, "-1"));
+
+        assert!(pending.is_cancelled());
+        assert!(receiver.is_empty());
+    }
+
+    #[rstest]
+    #[case::update(false)]
+    #[case::empty_snapshot(true)]
+    fn spread_snapshot_wait_requires_snapshot_row(#[case] snapshot: bool) {
+        let id = InstrumentId::from("OMI-USD.OKX");
+        let channel = OKXBookChannel::SprdBooks5;
+        let scope = BookChannelScope::Business;
+        let channels = Arc::new(AtomicMap::new());
+        channels.insert(id, channel);
+        let tracker = BookSyncTracker::default();
+        let now = Instant::now();
+        let timeout = Duration::from_secs(3);
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let ws_client = OKXWebSocketClient::default();
+        let mut handle = book_handler(&channels, &tracker, sender.into(), Some(ws_client));
+
+        let wait = tracker.record_subscription(id, now, SnapshotGate::default());
+        handle(book_frame(channel, true, "7"));
+        assert!(wait.is_cancelled());
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(DataEvent::Data(Data::BookDeltas(batch))) if batch.sequence == 100
+        ));
+
+        tracker.reset_sequences(&channels, scope);
+        assert_eq!(
+            tracker.seed_pending_snapshots(&channels, scope, timeout, now),
+            1
+        );
+        let mut frame = book_frame(channel, snapshot, "8");
+        if snapshot {
+            let OKXWsMessage::BookData { data, .. } = &mut frame else {
+                unreachable!();
+            };
+
+            data.clear();
+        }
+
+        handle(frame);
+
+        assert!(receiver.is_empty());
+        assert_eq!(
+            tracker.take_expired_snapshots(&channels, scope, now + timeout),
+            [BookSyncSignal {
+                instrument_id: id,
+                kind: BookSyncSignalKind::SnapshotMissing
+            }]
+        );
+    }
+
+    fn book_frame(channel: OKXBookChannel, snapshot: bool, size: &str) -> OKXWsMessage {
+        let mut frame: Value =
+            serde_json::from_str(&load_test_json("ws_books_rpi_snapshot.json")).unwrap();
+        frame["arg"]["channel"] = json!(ws_channel_for_book(channel));
+        frame["action"] = json!(if snapshot { "snapshot" } else { "update" });
+        let data = &mut frame["data"][0];
+        data["bids"].as_array_mut().unwrap().truncate(1);
+        data["bids"][0][1] = json!(size);
+        data["asks"].as_array_mut().unwrap().clear();
+        data["seqId"] = json!(if snapshot { 100 } else { 104 });
+        data["prevSeqId"] = json!(if snapshot { -1 } else { 100 });
+
+        match serde_json::from_value(frame).unwrap() {
+            OKXWsFrame::BookData { arg, action, data } => {
+                OKXWsMessage::BookData { arg, action, data }
+            }
+            OKXWsFrame::RpiBookData { arg, action, data } => {
+                OKXWsMessage::RpiBookData { arg, action, data }
+            }
+            other => panic!("Expected book data, received {other:?}"),
+        }
+    }
+
+    fn book_handler(
+        book_channels: &Arc<AtomicMap<InstrumentId, OKXBookChannel>>,
+        book_sync: &BookSyncTracker,
+        sender: EventSender<DataEvent>,
+        recovery_ws: Option<OKXWebSocketClient>,
+    ) -> impl FnMut(OKXWsMessage) {
         let instrument_id = InstrumentId::from("OMI-USD.OKX");
         let mut pair = currency_pair_btcusdt();
         pair.id = instrument_id;
@@ -4116,11 +4185,8 @@ mod tests {
 
         let instruments_by_symbol = Arc::new(AtomicMap::new());
         instruments_by_symbol.insert(Ustr::from("OMI-USD"), instrument);
-        let book_channels = Arc::new(AtomicMap::new());
-        book_channels.insert(instrument_id, OKXBookChannel::BooksRpi);
-        let book_sync = BookSyncTracker::default();
-        book_sync.record_subscription(instrument_id, Instant::now(), SnapshotGate::default());
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let book_deltas = AtomicSet::new();
+        book_deltas.insert(instrument_id);
         let http = offline_http_client();
         let update_lock = parking_lot::Mutex::default();
         let index_ticker_map = Arc::new(AtomicMap::new());
@@ -4130,6 +4196,44 @@ mod tests {
         let mut quote_cache = QuoteCache::new();
         let mut funding_cache = AHashMap::new();
 
+        let clock = AtomicTime::new(false, UnixNanos::from(42));
+        task_group.begin_shutdown();
+
+        move |message| {
+            OKXDataClient::handle_ws_message(
+                message,
+                &sender,
+                &instruments_by_symbol,
+                &http,
+                &OKXDataClientConfig::default(),
+                &update_lock,
+                book_channels,
+                book_sync,
+                &AtomicMap::new(),
+                &book_deltas,
+                recovery_ws.as_ref(),
+                None,
+                &mut quote_cache,
+                &mut funding_cache,
+                &index_ticker_map,
+                &option_greeks_subs,
+                BookChannelScope::Public,
+                Duration::ZERO,
+                &tasks,
+                &clock,
+            );
+        }
+    }
+
+    #[rstest]
+    fn rpi_missing_recovery_transport_restores_on_next_snapshot() {
+        let instrument_id = InstrumentId::from("OMI-USD.OKX");
+        let book_channels = Arc::new(AtomicMap::new());
+        book_channels.insert(instrument_id, OKXBookChannel::BooksRpi);
+        let book_sync = BookSyncTracker::default();
+        book_sync.record_subscription(instrument_id, Instant::now(), SnapshotGate::default());
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut handle = book_handler(&book_channels, &book_sync, sender.into(), None);
         let snapshot = rpi_book_message("ws_books_rpi_snapshot.json");
         let update = rpi_book_message("ws_books_rpi_update.json");
         let mut gap = rpi_book_message("ws_books_rpi_update.json");
@@ -4139,31 +4243,6 @@ mod tests {
         };
 
         data[0].prev_seq_id -= 1;
-
-        let mut handle = |message| {
-            OKXDataClient::handle_ws_message(
-                message,
-                &sender.clone().into(),
-                &instruments_by_symbol,
-                &http,
-                &OKXDataClientConfig::default(),
-                &update_lock,
-                &book_channels,
-                &book_sync,
-                &AtomicMap::new(),
-                &AtomicSet::new(),
-                None,
-                None,
-                &mut quote_cache,
-                &mut funding_cache,
-                &index_ticker_map,
-                &option_greeks_subs,
-                BookChannelScope::Public,
-                Duration::ZERO,
-                &tasks,
-                get_atomic_clock_realtime(),
-            );
-        };
 
         handle(snapshot);
         assert!(matches!(receiver.try_recv(), Ok(DataEvent::Data(_))));

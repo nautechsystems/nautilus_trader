@@ -503,7 +503,7 @@ impl LighterExecutionClient {
             attempted: AHashSet::new(),
         };
 
-        loop {
+        let converged = loop {
             let notifier = self.dispatch.startup_evidence_changed.notified();
             tokio::pin!(notifier);
             notifier.as_mut().enable();
@@ -516,7 +516,7 @@ impl LighterExecutionClient {
                 )
             });
 
-            let (mut positions, mut complete, mut coverage) = self.cached_position_reports(cmd)?;
+            let (positions, mut complete, coverage) = self.cached_position_reports(cmd)?;
             if fills.reports.len() != rest_count {
                 self.retain_mass_status_orders(orders, fills, &mut complete);
             }
@@ -565,7 +565,7 @@ impl LighterExecutionClient {
 
             let paired = combine_startup_fills(orders, &mut executed, &mut live_fills, &included);
             let paired_ids: AHashSet<_> = paired.iter().map(|fill| fill.trade_id).collect();
-            let mut opening =
+            let opening =
                 self.startup_opening_positions(initial, &positions, &coverage, &live_fills);
             let queued = live_fills
                 .values()
@@ -614,62 +614,96 @@ impl LighterExecutionClient {
                 continue;
             }
 
-            // A retained perpetual row is not a current position; payouts need the binary option row
-            let mut omitted = BTreeSet::new();
-            let mut keep_current = |id: InstrumentId| {
-                let keep =
-                    is_binary_option_instrument(id) || self.covers_startup_market(&coverage, id);
-                if !keep && (scope.is_empty() || scope.contains(&id)) {
-                    omitted.insert(id);
-                }
-                keep
+            break StartupConvergedPositions {
+                positions,
+                complete,
+                coverage,
+                paired,
+                paired_ids,
+                opening,
+                queued,
+                live_fills,
             };
-            positions.retain(|report| keep_current(report.instrument_id));
-            opening.retain(|report| keep_current(report.instrument_id));
+        };
 
-            if !omitted.is_empty() {
-                complete = false;
-                log::warn!(
-                    target: LOG_TARGET, "Lighter startup omits positions without current venue data: {}",
-                    omitted.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "),
-                );
+        self.finalize_startup_positions(cmd.ts_init, scope, orders, fills, converged)
+    }
+
+    fn finalize_startup_positions(
+        &self,
+        ts_init: UnixNanos,
+        scope: &AHashSet<InstrumentId>,
+        orders: &mut Vec<OrderStatusReport>,
+        fills: &mut FillSweep,
+        converged: StartupConvergedPositions<'_>,
+    ) -> anyhow::Result<(Vec<PositionStatusReport>, bool, PositionSnapshotCoverage)> {
+        let StartupConvergedPositions {
+            mut positions,
+            mut complete,
+            mut coverage,
+            paired,
+            paired_ids,
+            mut opening,
+            queued,
+            live_fills,
+        } = converged;
+
+        // A retained perpetual row is not a current position; payouts need the binary option row
+        let mut omitted = BTreeSet::new();
+
+        let mut keep_current = |id: InstrumentId| {
+            let keep = is_binary_option_instrument(id) || self.covers_startup_market(&coverage, id);
+            if !keep && (scope.is_empty() || scope.contains(&id)) {
+                omitted.insert(id);
             }
 
-            let touched = paired.iter().map(|fill| fill.instrument_id);
-            complete &= self.add_flat_mass_status_positions(
-                &mut positions,
-                &coverage,
-                touched,
-                cmd.ts_init,
-                self.clock.get_time_ns(),
+            keep
+        };
+
+        positions.retain(|report| keep_current(report.instrument_id));
+        opening.retain(|report| keep_current(report.instrument_id));
+
+        if !omitted.is_empty() {
+            complete = false;
+            log::warn!(
+                target: LOG_TARGET, "Lighter startup omits positions without current venue data: {}",
+                omitted.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "),
             );
-            fills
-                .reports
-                .retain(|fill| !paired_ids.contains(&fill.trade_id));
-            fills
-                .reports
-                .extend(paired.iter().map(|fill| fill.as_ref().clone()));
+        }
 
-            if !queued.is_empty() {
-                complete = false;
-                self.retain_startup_history(orders, fills, &live_fills)?;
-                positions.retain(|report| !queued.contains(&report.instrument_id));
-                positions.extend(opening.into_iter().cloned());
+        let touched = paired.iter().map(|fill| fill.instrument_id);
+        complete &= self.add_flat_mass_status_positions(
+            &mut positions,
+            &coverage,
+            touched,
+            ts_init,
+            self.clock.get_time_ns(),
+        );
+        fills
+            .reports
+            .retain(|fill| !paired_ids.contains(&fill.trade_id));
+        fills
+            .reports
+            .extend(paired.iter().map(|fill| fill.as_ref().clone()));
 
-                for market in &queued {
-                    if let Some(market_id) = self.registry.market_index(market) {
-                        coverage
-                            .mark_market_skipped(market_id, is_binary_option_instrument(*market));
-                    }
+        if !queued.is_empty() {
+            complete = false;
+            self.retain_startup_history(orders, fills, &live_fills)?;
+            positions.retain(|report| !queued.contains(&report.instrument_id));
+            positions.extend(opening.into_iter().cloned());
+
+            for market in &queued {
+                if let Some(market_id) = self.registry.market_index(market) {
+                    coverage.mark_market_skipped(market_id, is_binary_option_instrument(*market));
                 }
             }
-
-            if !scope.is_empty() {
-                positions.retain(|report| scope.contains(&report.instrument_id));
-            }
-
-            return Ok((positions, complete, coverage));
         }
+
+        if !scope.is_empty() {
+            positions.retain(|report| scope.contains(&report.instrument_id));
+        }
+
+        Ok((positions, complete, coverage))
     }
 
     fn retain_startup_inclusions(
@@ -929,12 +963,7 @@ impl LighterExecutionClient {
                     return disagrees.then_some(id);
                 }
 
-                let cached: Decimal = cache
-                    .positions_open_refs(None, Some(&id), None, Some(&self.core.account_id), None)
-                    .into_iter()
-                    .map(|position| position.signed_decimal_qty())
-                    .sum();
-
+                let cached = self.cached_position_exposure(&cache, id);
                 if current != cached {
                     return (!covered || current != cached + qty).then_some(id);
                 }
@@ -1013,13 +1042,10 @@ impl LighterExecutionClient {
     ) -> AHashMap<TradeId, UnownedTrade> {
         let _events = self.dispatch.order_events.lock();
         let cache = self.core.cache();
-        let binary_options_enabled = self.binary_options_config().is_some();
         self.dispatch
             .unowned_live_trades()
             .into_iter()
-            .filter(|(_, trade)| {
-                binary_options_enabled || !is_binary_option_instrument(trade.fill.instrument_id)
-            })
+            .filter(|(_, trade)| self.includes_instrument(trade.fill.instrument_id))
             .filter(|(_, trade)| scope.is_empty() || scope.contains(&trade.fill.instrument_id))
             .filter(|(trade_id, trade)| {
                 cache
@@ -1318,11 +1344,7 @@ impl LighterExecutionClient {
             .find(|id| {
                 let initial_qty = position_exposure(initial, *id);
                 let exposure = position_exposure(positions, *id);
-                let cached: Decimal = cache
-                    .positions_open_refs(None, Some(id), None, Some(&self.core.account_id), None)
-                    .into_iter()
-                    .map(|position| position.signed_decimal_qty())
-                    .sum();
+                let cached = self.cached_position_exposure(&cache, *id);
                 let covered = self.covers_startup_market(coverage, *id);
 
                 let Some(change) = executed.get(id).copied() else {
@@ -1334,6 +1356,31 @@ impl LighterExecutionClient {
                     || (exposure != cached + change && exposure != initial_qty + change)
             })
     }
+
+    fn cached_position_exposure(&self, cache: &Cache, instrument_id: InstrumentId) -> Decimal {
+        cache
+            .positions_open_refs(
+                None,
+                Some(&instrument_id),
+                None,
+                Some(&self.core.account_id),
+                None,
+            )
+            .into_iter()
+            .map(|position| position.signed_decimal_qty())
+            .sum()
+    }
+}
+
+struct StartupConvergedPositions<'a> {
+    positions: Vec<PositionStatusReport>,
+    complete: bool,
+    coverage: PositionSnapshotCoverage,
+    paired: Vec<Arc<FillReport>>,
+    paired_ids: AHashSet<TradeId>,
+    opening: Vec<&'a PositionStatusReport>,
+    queued: AHashSet<InstrumentId>,
+    live_fills: AHashMap<TradeId, UnownedTrade>,
 }
 
 #[cfg(test)]
@@ -1592,6 +1639,7 @@ mod tests {
             Some(venues[0]),
             None,
             None,
+            None,
         );
 
         let parent_report = fresh
@@ -1607,6 +1655,7 @@ mod tests {
                 Some(instrument_id),
                 None,
                 Some(*venue),
+                None,
                 None,
                 None,
             );
@@ -1628,6 +1677,7 @@ mod tests {
                     Some(*venue),
                     UUID4::new(),
                     UnixNanos::from(5),
+                    None,
                     None,
                     None,
                 ))
@@ -3196,8 +3246,18 @@ mod tests {
 
         let ts_init = client.clock.get_time_ns();
         let lookback_start = ts_init.saturating_sub(DurationNanos::try_from_mins(60).unwrap());
-        let command =
-            GeneratePositionStatusReports::new(UUID4::new(), ts_init, None, None, None, None, None);
+
+        let command = GeneratePositionStatusReports::new(
+            UUID4::new(),
+            ts_init,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+
         let (reports, _, coverage) = client.cached_position_reports(&command).unwrap();
         let initial = (reports, coverage);
         let scope = AHashSet::new();
@@ -3958,6 +4018,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
         };
 
@@ -4094,8 +4155,17 @@ mod tests {
             client.dispatch.invalidate_position_snapshot();
         }
 
-        let command =
-            GeneratePositionStatusReports::new(UUID4::new(), ts_init, None, None, None, None, None);
+        let command = GeneratePositionStatusReports::new(
+            UUID4::new(),
+            ts_init,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+
         let scope: AHashSet<_> = scope.map(InstrumentId::from).into_iter().collect();
         let (reports, _, coverage) = client.cached_position_reports(&command).unwrap();
         let initial = (reports, coverage);
@@ -4135,8 +4205,18 @@ mod tests {
         client
             .registry
             .insert(TEST_MARKET_INDEX, "RENAMED", LighterProductType::Perp);
-        let command =
-            GeneratePositionStatusReports::new(UUID4::new(), ts_init, None, None, None, None, None);
+
+        let command = GeneratePositionStatusReports::new(
+            UUID4::new(),
+            ts_init,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+
         let (reports, initial_complete, coverage) =
             client.cached_position_reports(&command).unwrap();
         let initial = (reports, coverage);
@@ -4802,6 +4882,7 @@ mod tests {
         let cmd = GenerateFillReports::new(
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
             None,

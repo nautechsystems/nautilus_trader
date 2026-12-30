@@ -14,7 +14,6 @@
 // -------------------------------------------------------------------------------------------------
 
 use std::{
-    collections::BTreeSet,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -27,10 +26,7 @@ use anyhow::Context;
 use dashmap::DashMap;
 use nautilus_common::{
     live::{dst::time, runner::try_get_data_event_sender, sender::EventSender},
-    messages::{
-        DataEvent,
-        execution::{GenerateOrderStatusReports, ModifyOrder},
-    },
+    messages::{DataEvent, execution::ModifyOrder},
 };
 use nautilus_core::{
     UnixNanos,
@@ -53,11 +49,7 @@ use zeroize::Zeroizing;
 use super::{
     LOG_TARGET, LighterExecutionClient,
     orders::{is_grouped_order, unsupported_order_type_denial},
-    recovery::record_child_order_fills,
-    reports::{
-        LighterReportClient, format_between_timestamps, outside_report_window,
-        record_settlement_if_owned,
-    },
+    reports::{outside_report_window, record_settlement_if_owned},
     stream::emit_lighter_position_reports,
 };
 use crate::{
@@ -90,10 +82,7 @@ use crate::{
     signing::auth_token::build_auth_token_for,
     websocket::{
         client::LighterWebSocketClient,
-        dispatch::{
-            LIGHTER_INSTRUMENT_CACHE, MAX_RECONCILIATION_PAGES, PositionSnapshotCoverage,
-            WsDispatchState,
-        },
+        dispatch::{LIGHTER_INSTRUMENT_CACHE, PositionSnapshotCoverage, WsDispatchState},
         parse::{
             binary_option_full_payout, binary_option_settlement_cap, parse_optional_order_timestamp,
         },
@@ -365,7 +354,7 @@ impl LighterExecutionClient {
             })?;
 
         let now_ms = self.clock.get_time_ms() as i64;
-        validate_binary_option_tradable(instrument, &state, now_ms)?;
+        validate_binary_option_tradable_state(instrument.id(), &state, now_ms)?;
         Ok(state)
     }
 }
@@ -396,34 +385,24 @@ pub(super) fn handle_ws_bo_position_snapshot(
         }
     }
 
-    let retained_positions: Vec<InstrumentId> = skipped_market_ids
-        .iter()
-        .filter_map(|market_id| registry.instrument_id(*market_id))
-        .filter(|id| is_binary_option_instrument(*id))
-        .collect();
-    let closed_positions: Vec<InstrumentId> = closed_market_ids
-        .iter()
-        .filter_map(|market_id| registry.instrument_id(*market_id))
-        .filter(|id| is_binary_option_instrument(*id))
-        .collect();
+    let retained_positions = bo_instruments_for_markets(registry, skipped_market_ids);
+    let closed_positions = bo_instruments_for_markets(registry, closed_market_ids);
     let removed =
         dispatch.replace_bo_position_snapshot(&reports, &retained_positions, skipped_market_ids);
-    let mut flat_emissions: Vec<InstrumentId> = removed
-        .into_iter()
-        .chain(closed_positions)
-        .collect::<AHashSet<_>>()
-        .into_iter()
-        .filter(|&id| !is_binary_option_in_payout(binary_option_state, dispatch, registry, id, now))
-        .collect();
-    flat_emissions.sort_unstable();
-    log::debug!(
-        target: LOG_TARGET, "Lighter binary option position snapshot: positions={}, closed_markets={}, skipped_markets={}, removed={}",
-        reports.len(),
+    emit_bo_position_reports(
+        "snapshot",
+        reports,
+        removed,
+        closed_positions,
         closed_market_ids.len(),
         skipped_market_ids.len(),
-        flat_emissions.len(),
+        binary_option_state,
+        dispatch,
+        emitter,
+        registry,
+        account_id,
+        now,
     );
-    emit_lighter_position_reports(reports, flat_emissions, emitter, account_id, now);
 }
 
 #[expect(
@@ -453,17 +432,55 @@ pub(super) fn handle_ws_bo_position_update(
         }
     }
 
-    let closed_positions: Vec<InstrumentId> = closed_market_ids
-        .iter()
-        .filter_map(|market_id| registry.instrument_id(*market_id))
-        .filter(|id| is_binary_option_instrument(*id))
-        .collect();
+    let closed_positions = bo_instruments_for_markets(registry, closed_market_ids);
     let removed = dispatch.apply_bo_position_update(
         &reports,
         &closed_positions,
         &covered_market_ids,
         skipped_market_ids,
     );
+    emit_bo_position_reports(
+        "update",
+        reports,
+        removed,
+        closed_positions,
+        closed_market_ids.len(),
+        skipped_market_ids.len(),
+        binary_option_state,
+        dispatch,
+        emitter,
+        registry,
+        account_id,
+        now,
+    );
+}
+
+fn bo_instruments_for_markets(registry: &MarketRegistry, market_ids: &[i64]) -> Vec<InstrumentId> {
+    market_ids
+        .iter()
+        .filter_map(|market_id| registry.instrument_id(*market_id))
+        .filter(|id| is_binary_option_instrument(*id))
+        .collect()
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared BO position emission filters payout markets, logs counts, and emits reports"
+)]
+fn emit_bo_position_reports(
+    kind: &str,
+    reports: Vec<PositionStatusReport>,
+    removed: Vec<InstrumentId>,
+    closed_positions: Vec<InstrumentId>,
+    closed_markets: usize,
+    skipped_markets: usize,
+    binary_option_state: &BinaryOptionExecutionState,
+    dispatch: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+    registry: &Arc<MarketRegistry>,
+    account_id: AccountId,
+    now: UnixNanos,
+) {
     let mut flat_emissions: Vec<InstrumentId> = removed
         .into_iter()
         .chain(closed_positions)
@@ -473,10 +490,8 @@ pub(super) fn handle_ws_bo_position_update(
         .collect();
     flat_emissions.sort_unstable();
     log::debug!(
-        target: LOG_TARGET, "Lighter binary option position update: positions={}, closed_markets={}, skipped_markets={}, removed={}",
+        target: LOG_TARGET, "Lighter binary option position {kind}: positions={}, closed_markets={closed_markets}, skipped_markets={skipped_markets}, removed={}",
         reports.len(),
-        closed_market_ids.len(),
-        skipped_market_ids.len(),
         flat_emissions.len(),
     );
     emit_lighter_position_reports(reports, flat_emissions, emitter, account_id, now);
@@ -882,67 +897,23 @@ pub(super) async fn recover_binary_option_instrument_if_needed(
         return;
     }
 
-    let Some(recovery_config) = LighterBinaryOptionsConfig::for_recovery_market_ids(&[market_id])
-    else {
-        return;
-    };
+    let allowed_ids = AHashSet::from([instrument_id]);
 
-    let requested_at = get_atomic_clock_realtime().get_time_ns();
-    let rest_fetch_epoch = binary_option_state.map_or(0, BinaryOptionExecutionState::current_epoch);
-
-    let events = match http_client
-        .fetch_binary_option_events(&recovery_config)
-        .await
+    if let Err(e) = recover_binary_option_markets(
+        http_client,
+        registry,
+        ws_client,
+        data_sender,
+        binary_option_state,
+        &[market_id],
+        Some(&allowed_ids),
+        local_instruments,
+    )
+    .await
     {
-        Ok(events) => events,
-        Err(e) => {
-            log::warn!(target: LOG_TARGET, "Failed to recover Lighter binary option instrument {instrument_id}: {e:?}");
-            return;
-        }
-    };
-
-    let parsed = match http_client.parse_binary_option_events_with_lifecycle_at(
-        &events,
-        Some(&recovery_config),
-        false,
-        requested_at,
-    ) {
-        Ok(parsed) => parsed,
-        Err(e) => {
-            log::warn!(target: LOG_TARGET, "Failed to parse Lighter binary option instrument {instrument_id}: {e:?}");
-            return;
-        }
-    };
-
-    let Some((instrument, lifecycle)) = parsed
-        .into_iter()
-        .find(|(instrument, _)| instrument.id() == instrument_id)
-    else {
-        return;
-    };
-
-    if let Some(state) = binary_option_state {
-        state.record_lifecycle(&instrument, lifecycle, requested_at, rest_fetch_epoch);
-    }
-
-    LighterExecutionClient::apply_instrument(registry, ws_client, instrument.clone());
-    let fallback_sender;
-
-    let sender = match data_sender {
-        Some(sender) => Some(sender),
-        None => {
-            fallback_sender = try_get_data_event_sender();
-            fallback_sender.as_ref()
-        }
-    };
-
-    if let Some(sender) = sender {
-        let data = instrument.clone().into();
-        let _ = sender.send(DataEvent::Data(data));
-    }
-
-    if let Some(local) = local_instruments {
-        local.insert(instrument_id, instrument);
+        log::warn!(
+            target: LOG_TARGET, "Failed to recover Lighter binary option instrument {instrument_id}: {e:?}"
+        );
     }
 }
 
@@ -1272,8 +1243,7 @@ pub(super) fn is_lighter_binary_option_order(
     instrument: Option<&InstrumentAny>,
 ) -> bool {
     instrument.is_some_and(|instrument| matches!(instrument, InstrumentAny::BinaryOption(_)))
-        || product_type_from_instrument_id(&order.instrument_id())
-            == Some(LighterProductType::BinaryOptions)
+        || is_binary_option_instrument(order.instrument_id())
 }
 
 #[derive(Clone, Debug)]
@@ -1551,14 +1521,6 @@ pub(super) fn validate_binary_option_modify_order(
     Ok(())
 }
 
-fn validate_binary_option_tradable(
-    instrument: &InstrumentAny,
-    state: &BinaryOptionMarketState,
-    now_ms: i64,
-) -> anyhow::Result<()> {
-    validate_binary_option_tradable_state(instrument.id(), state, now_ms)
-}
-
 fn validate_binary_option_tradable_state(
     instrument_id: InstrumentId,
     state: &BinaryOptionMarketState,
@@ -1667,80 +1629,6 @@ pub(super) fn validate_binary_option_increments_and_price(
     Ok(())
 }
 
-pub(super) async fn collect_active_markets_from_inactive_orders(
-    client: &LighterReportClient,
-    markets: &mut BTreeSet<i64>,
-    credential: &Credential,
-    auth: &SecretString,
-    cmd: &GenerateOrderStatusReports,
-    ts_init: UnixNanos,
-) -> anyhow::Result<()> {
-    let between_timestamps = format_between_timestamps(cmd.start, cmd.end, ts_init);
-    let mut cursor: Option<String> = None;
-    let mut seen_cursors = AHashSet::new();
-    let mut orders_seen = 0_usize;
-    let mut pages = 0_usize;
-    loop {
-        pages += 1;
-        anyhow::ensure!(
-            pages <= MAX_RECONCILIATION_PAGES,
-            "Lighter active-market seed exceeded {MAX_RECONCILIATION_PAGES} pages",
-        );
-
-        let query = Zeroizing::new(LighterAccountInactiveOrdersQuery {
-            authorization: None,
-            auth: Some(auth.clone()),
-            account_index: credential.account_index(),
-            market_id: None,
-            market_type: None,
-            ask_filter: None,
-            between_timestamps: between_timestamps.clone(),
-            cursor: cursor.clone(),
-            limit: LIGHTER_REST_PAGE_SIZE,
-        });
-
-        let response = client
-            .http_client
-            .get_account_inactive_orders(&query)
-            .await
-            .context("failed to seed Lighter active markets from inactive orders")?;
-
-        for order in &response.orders {
-            if client.exclude_binary_options && is_binary_option_order(order) {
-                continue;
-            }
-
-            record_child_order_fills(&client.dispatch, &client.registry, credential, order);
-
-            if cmd.end.is_some_and(|end| {
-                parse_optional_order_timestamp(order.updated_at).is_ok_and(|ts| ts > end)
-            }) {
-                continue;
-            }
-
-            markets.insert(order.market_index);
-            orders_seen += 1;
-        }
-
-        match response.next_cursor {
-            Some(next) if !next.is_empty() => {
-                anyhow::ensure!(
-                    seen_cursors.insert(next.clone()),
-                    "Lighter active-market seed repeated cursor `{next}`",
-                );
-                cursor = Some(next);
-            }
-            _ => break,
-        }
-    }
-
-    if orders_seen > 0 {
-        log::debug!(target: LOG_TARGET, "Seeded Lighter active markets from {orders_seen} inactive order report(s)");
-    }
-
-    Ok(())
-}
-
 pub(super) fn sync_binary_option_rest_order_collateral(
     order: &LighterOrder,
     explicit_cloid: Option<ClientOrderId>,
@@ -1821,8 +1709,8 @@ pub(super) fn sync_binary_option_order_collateral(
     let is_resting = order.time_in_force != LighterOrderTimeInForce::ImmediateOrCancel;
     let is_open = !order.status.is_terminal();
 
-    let updated_at_ns = crate::websocket::parse::parse_optional_order_timestamp(order.updated_at)
-        .map_or(0, |ts| ts.as_u64());
+    let updated_at_ns =
+        parse_optional_order_timestamp(order.updated_at).map_or(0, |ts| ts.as_u64());
 
     let update = CollateralOrderUpdate {
         key,
@@ -1887,6 +1775,7 @@ mod tests {
 
     use super::{
         super::{
+            LighterExecutionClient,
             fixtures::{
                 TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX, TEST_NEXT_NONCE, account_id,
                 acked_probe_context, binary_option_fixture_instrument, binary_option_test_client,
@@ -1902,16 +1791,19 @@ mod tests {
             stream::{dispatch_lighter_order, dispatch_lighter_trade},
             transactions::{
                 BatchOrderPlan, CreateOrderPlan, DEFAULT_TX_EXPIRY_MS, PreparedBatchTx,
-                refresh_nonce_baseline,
+                PreparedModifyOrder, refresh_nonce_baseline,
             },
         },
         BinaryOptionExecutionState, MAX_TAKER_DELAY_MS, refresh_binary_option_markets,
         sync_binary_option_order_collateral,
     };
     use crate::{
-        common::enums::{
-            LighterEnvironment, LighterMarketStatus, LighterOrderSide, LighterOrderStatus,
-            LighterOrderTimeInForce, LighterTxStatus, LighterTxType,
+        common::{
+            credential::Credential,
+            enums::{
+                LighterEnvironment, LighterMarketStatus, LighterOrderSide, LighterOrderStatus,
+                LighterOrderTimeInForce, LighterTxStatus, LighterTxType,
+            },
         },
         config::LighterBinaryOptionsConfig,
         http::{
@@ -1922,6 +1814,16 @@ mod tests {
             CLOID_INDEX_PROBE_LIMIT, PendingSendTx, PendingSendTxKind, VenueOrderBinding,
         },
     };
+
+    fn sign_modify_command(
+        client: &LighterExecutionClient,
+        cmd: &ModifyOrder,
+        credential: &Credential,
+    ) -> anyhow::Result<PreparedModifyOrder> {
+        let mut plan = client.prepare_modify_order_plan(cmd)?;
+        let context = client.fanout_dispatch_context(credential)?;
+        context.sign_prepared_modify_plan(&mut plan)
+    }
 
     fn binary_option_test_order(
         order_index: i64,
@@ -2260,6 +2162,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::from_millis(now_ms),
             None,
+            None,
         );
 
         client.submit_order(cmd).unwrap();
@@ -2440,6 +2343,7 @@ mod tests {
                 None,
                 UUID4::new(),
                 UnixNanos::from_millis(now_ms),
+                None,
                 None,
             ))
             .unwrap();
@@ -2638,6 +2542,7 @@ mod tests {
                 UUID4::new(),
                 UnixNanos::from_millis(now_ms),
                 None,
+                None,
             ))
             .unwrap();
 
@@ -2690,6 +2595,7 @@ mod tests {
                 None,
                 UUID4::new(),
                 UnixNanos::from_millis(now_ms),
+                None,
                 None,
                 None,
             ))
@@ -3018,6 +2924,7 @@ mod tests {
             UnixNanos::from_millis(start_ms),
             None,
             None,
+            None,
         );
 
         assert!(client.admit_modify_order(&modify_cmd));
@@ -3133,6 +3040,7 @@ mod tests {
             UnixNanos::from_millis(now_ms),
             None,
             None,
+            None,
         );
 
         // Frozen market: create/modify fail while cancel plan succeeds
@@ -3245,6 +3153,7 @@ mod tests {
             batch_id: None,
             connection_epoch: 0,
             kind: PendingSendTxKind::Create {
+                command_id: None,
                 order: Box::new(order.clone()),
                 client_order_index,
             },
@@ -3514,6 +3423,7 @@ mod tests {
             UnixNanos::from_millis(start_ms + 200),
             None,
             None,
+            None,
         );
 
         let cancel_plan = client.prepare_cancel_order_plan(&cancel_cmd).unwrap();
@@ -3658,6 +3568,7 @@ mod tests {
                 None,
                 UUID4::new(),
                 UnixNanos::from_millis(now_ms),
+                None,
                 None,
                 None,
             ))
@@ -3917,6 +3828,7 @@ mod tests {
             batch_id: None,
             connection_epoch: 0,
             kind: PendingSendTxKind::Create {
+                command_id: None,
                 order: Box::new(order),
                 client_order_index,
             },
@@ -4138,6 +4050,7 @@ mod tests {
             None,
             UUID4::new(),
             UnixNanos::from_millis(start_ms),
+            None,
             None,
             None,
         );
@@ -4527,6 +4440,7 @@ mod tests {
             UnixNanos::from_millis(now_ms),
             None,
             None,
+            None,
         );
 
         let modify_plan = client.prepare_modify_order_plan(&modify_cmd).unwrap();
@@ -4831,11 +4745,11 @@ mod tests {
             UnixNanos::from_millis(now_ms + 1_500),
             None,
             None,
+            None,
         );
 
         let credential = client.credential.as_ref().unwrap();
-        let err = client
-            .prepare_signed_modify_order(&modify_cmd, credential)
+        let err = sign_modify_command(&client, &modify_cmd, credential)
             .err()
             .expect("single modify must reject against newer execution-side order_quote_limit");
         assert!(err.to_string().contains("order_quote_limit"));
@@ -4907,6 +4821,7 @@ mod tests {
             UnixNanos::from_millis(now_ms),
             None,
             None,
+            None,
         );
 
         let mod_err = client
@@ -4925,6 +4840,7 @@ mod tests {
             Some(VenueOrderId::from("88443")),
             UUID4::new(),
             UnixNanos::from_millis(now_ms),
+            None,
             None,
             None,
         );
@@ -5181,10 +5097,10 @@ mod tests {
             UnixNanos::from_millis(now_ms),
             None,
             None,
+            None,
         );
 
-        let mod_err = client
-            .prepare_signed_modify_order(&modify_up, credential)
+        let mod_err = sign_modify_command(&client, &modify_up, credential)
             .err()
             .expect("modify above free balance must fail");
         assert!(
@@ -5358,6 +5274,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                 ),
                 None,
             )
@@ -5372,6 +5289,7 @@ mod tests {
                 Some(instrument.id()),
                 None,
                 Some(VenueOrderId::from("95999")),
+                None,
                 None,
                 None,
             ))
@@ -5688,6 +5606,7 @@ mod tests {
                 batch_id: None,
                 connection_epoch: 0,
                 kind: PendingSendTxKind::Create {
+                    command_id: None,
                     order: Box::new(buy_order),
                     client_order_index: buy_cloid_idx,
                 },
@@ -5884,12 +5803,11 @@ mod tests {
             UnixNanos::from_millis(now_ms),
             None,
             None,
+            None,
         );
 
         assert!(client.admit_modify_order(&modify_cmd));
-        let mut prepared_mod = client
-            .prepare_signed_modify_order(&modify_cmd, credential)
-            .unwrap();
+        let mut prepared_mod = sign_modify_command(&client, &modify_cmd, credential).unwrap();
 
         // Seed initial working order in millisecond-scale `updated_at` (`1_797_490_000_000`) with `Some(0)`
         // so REST confirmation in second-scale `updated_at` (`1_797_490_001`) exercises ms -> s normalization
@@ -6099,12 +6017,11 @@ mod tests {
             UnixNanos::from_millis(now_ms + 10),
             None,
             None,
+            None,
         );
 
         assert!(client.admit_modify_order(&modify_cmd));
-        let _prepared_mod = client
-            .prepare_signed_modify_order(&modify_cmd, credential)
-            .unwrap();
+        let _prepared_mod = sign_modify_command(&client, &modify_cmd, credential).unwrap();
 
         // Unowned WS working frame arrives for the same voi: must NOT double-count (68 + 64 = 132)
         let mut working_after_mod = newer_unowned;
@@ -6365,12 +6282,11 @@ mod tests {
             UnixNanos::from_millis(now_ms + 1),
             None,
             None,
+            None,
         );
 
         assert!(client.admit_modify_order(&modify_1));
-        let prepared_mod_1 = client
-            .prepare_signed_modify_order(&modify_1, &credential)
-            .unwrap();
+        let prepared_mod_1 = sign_modify_command(&client, &modify_1, &credential).unwrap();
 
         let mod_res = prepared_mod_1.send_reservation;
         let mod_guard = prepared_mod_1.rollback_guard;
@@ -6403,12 +6319,11 @@ mod tests {
             UnixNanos::from_millis(now_ms + 2),
             None,
             None,
+            None,
         );
 
         assert!(client.admit_modify_order(&modify_2));
-        let prepared_mod_2 = client
-            .prepare_signed_modify_order(&modify_2, &credential)
-            .unwrap();
+        let prepared_mod_2 = sign_modify_command(&client, &modify_2, &credential).unwrap();
         let batch_tx = PreparedBatchTx::from(prepared_mod_2);
         drop(batch_tx);
 

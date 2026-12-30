@@ -671,15 +671,32 @@ Nautilus order fields:
   variants, the adapter emits `OrderDenied` with `UNSUPPORTED_ORDER_TYPE` and stops submission
   before an `OrderSubmitted` event or HTTP request.
 
-On a successful HTTP create, an `OrderAccepted` is emitted carrying the
-venue order ID returned in `success_response.order_id`. On a `success=false`
-response, `OrderRejected` is emitted with the formatted venue failure reason.
-Because any submit attempt may have reached Coinbase, a transport error,
-timeout, rate-limit response, decode failure, or HTTP 5xx does not prove
-rejection. The adapter leaves the order in flight and retains its submit
-metadata until the user channel or reconciliation resolves it.
+Use a unique `client_order_id` for each order. If you reuse one,
+[Create Order](https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/rest-api/orders/create-order)
+returns the existing order instead of creating a new one.
 
-For a `success=false` response, `OrderRejected.due_post_only` is `true` only if both conditions hold:
+The execution client does not retry Create Order. It decodes the order response only for HTTP 2xx.
+For a `success=true` response, it emits `OrderAccepted` only when all three checks pass.
+
+- `success_response` matches the submitted `client_order_id`, REST `product_id`, and `side` exactly.
+- `success_response.order_id` supplies a nonempty venue order ID that works as a single literal path
+  segment in Get Order. This excludes `.`, `..`, and IDs that contain `%` or need URL encoding.
+  The client also excludes `batch` and `fills`, which select List Orders and List Fills.
+- Any nonempty top-level `order_id` matches `success_response.order_id`.
+
+**HTTP refusal.** For HTTP 400, 401, or 403, the client removes the submit metadata and emits `OrderRejected`.
+
+**Unknown outcome.** The client leaves the order in flight if any identity check fails or it encounters
+a transport error, timeout, or response decode failure. This also applies to all other non-2xx responses,
+including HTTP 408, 409, 429 (rate limit), and 5xx.
+
+Coinbase may have received the order. A user channel update or reconciliation can resolve the outcome.
+The client retains the submit metadata for later user channel updates.
+Live recovery removes it after successfully processing a closed REST order report with the same `client_order_id`.
+Otherwise, the metadata can remain in memory for the lifetime of the client.
+
+For a `success=false` response, the client emits `OrderRejected` with the formatted venue failure
+reason. `OrderRejected.due_post_only` is `true` only if both conditions hold:
 
 - The order was submitted as post-only.
 - The response carries `INVALID_LIMIT_PRICE_POST_ONLY` or `PREVIEW_INVALID_LIMIT_PRICE_POST_ONLY`.
@@ -746,9 +763,15 @@ It queries [order history](#order-querying) without a strategy or `OPEN` filter.
 For batch cancel and cancel-all, each request contains at most 100 IDs. The client sends
 repeated venue order IDs in separate requests to correlate each response with its command UUID.
 
-An explicit per-order failure emits `OrderCancelRejected` when the client can match it to a client
-order ID. If an HTTP failure leaves the venue outcome unknown, an order in `PENDING_CANCEL`
-stays pending until a venue update or reconciliation resolves it.
+**Responses.** For all three commands, the client matches results by venue order ID within each
+HTTP request.
+
+- **Refusal.** If one or more results match and all report `success: false`, the client emits one
+  `OrderCancelRejected` for that order when it knows the client order ID. If Coinbase explicitly
+  rejects the entire request, the client emits one rejection for each order with a known client order ID.
+- **Unknown outcome.** If no result matches, matching results disagree on `success`, or an HTTP
+  failure leaves the outcome unknown, an order in `PENDING_CANCEL` stays pending until a venue
+  update or reconciliation resolves it.
 
 ### User WebSocket channel
 

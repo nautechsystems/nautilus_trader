@@ -32,7 +32,7 @@ impl OrderTriggered {
     /// Applicable to `StopLimit`, `TrailingStopLimit`, and `LimitIfTouched` orders.
     #[expect(clippy::too_many_arguments)]
     #[new]
-    #[pyo3(signature = (trader_id, strategy_id, instrument_id, client_order_id, event_id, ts_event, ts_init, reconciliation, venue_order_id=None, account_id=None))]
+    #[pyo3(signature = (trader_id, strategy_id, instrument_id, client_order_id, event_id, ts_event, ts_init, reconciliation, venue_order_id=None, account_id=None, causation_id=None))]
     fn py_new(
         trader_id: TraderId,
         strategy_id: StrategyId,
@@ -44,6 +44,7 @@ impl OrderTriggered {
         reconciliation: bool,
         venue_order_id: Option<VenueOrderId>,
         account_id: Option<AccountId>,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self::new(
             trader_id,
@@ -56,6 +57,7 @@ impl OrderTriggered {
             reconciliation,
             venue_order_id,
             account_id,
+            causation_id,
         )
     }
 

@@ -335,6 +335,10 @@ pub enum OrderDeniedReason {
     #[error("RATE_LIMIT_EXCEEDED")]
     RateLimitExceeded,
 
+    /// The retry limit or deadline prevents another attempt after a rate limit denial.
+    #[error("RATE_LIMIT_RETRY_EXHAUSTED")]
+    RateLimitRetryExhausted,
+
     /// The execution stream is unavailable or recovering; retry after recovery.
     #[error("STREAM_RECONCILING: execution stream unavailable or recovering, retry after recovery")]
     StreamReconciling,
@@ -517,6 +521,7 @@ impl OrderDeniedCode {
             Self::TradingStateReducing => "Trading is reducing; only eligible reduce-only submissions are permitted.",
             Self::MarketExitInProgress => "Market exit permits only reduce-only orders and orders tagged `MARKET_EXIT`.",
             Self::RateLimitExceeded => "The order submission rate limit was exceeded.",
+            Self::RateLimitRetryExhausted => "The retry limit or deadline prevents another attempt after a rate limit denial.",
             Self::StreamReconciling => "The execution stream is unavailable or recovering; retry after recovery.",
             Self::NoExecutionClient => "No execution client was found for the routed command.",
             Self::ClientVenueMismatch => "The execution client does not handle the order venue.",
@@ -1027,6 +1032,7 @@ mod tests {
             },
             OrderDeniedReason::MarketExitInProgress,
             OrderDeniedReason::RateLimitExceeded,
+            OrderDeniedReason::RateLimitRetryExhausted,
             OrderDeniedReason::StreamReconciling,
             OrderDeniedReason::NoExecutionClient {
                 client_id: Some(ClientId::from("SIM")),

@@ -53,8 +53,8 @@ use super::{
     },
     probes::{
         ACKED_ORDER_LOOKUP_DELAY, AckedOrderProbeContext, parse_acked_tx_event,
-        promote_cancel_submission, reject_pending_sendtx, reject_superseded_creates,
-        release_modify_events, spawn_order_probe,
+        promote_cancel_submission, reject_modify_order, reject_pending_sendtx,
+        reject_superseded_creates, release_modify_events, spawn_order_probe,
     },
 };
 use crate::{
@@ -158,75 +158,41 @@ impl LighterExecutionClient {
         &self,
         credential: &Credential,
     ) -> anyhow::Result<ReservedTxContext> {
-        let connection_epoch = self.ws_client.connection_epoch();
-        anyhow::ensure!(
-            self.nonce_ready_connection_epoch.load(Ordering::Acquire) == connection_epoch,
-            TxPreparationError::NonceRefreshPending(connection_epoch),
-        );
-        let nonce_guard = Arc::clone(&self.nonce_submission_gate)
-            .try_read_owned()
-            .context("Lighter nonce refresh is in progress")?;
-        anyhow::ensure!(
-            self.ws_client.connection_epoch() == connection_epoch
-                && self.nonce_ready_connection_epoch.load(Ordering::Acquire) == connection_epoch,
-            TxPreparationError::StateChanged,
-        );
-
-        let send_reservation = match self.tx_send_sequencer.reserve(
-            credential.account_index(),
-            credential.api_key_index(),
-            || {
-                self.dispatch
-                    .nonce_manager
-                    .allocate(credential.account_index(), credential.api_key_index())
-            },
-        ) {
-            Ok(reservation) => reservation,
-            Err(e @ NonceError::SkipWindowExhausted { .. }) => {
-                self.spawn_nonce_window_recovery(credential);
-                anyhow::bail!("failed to allocate Lighter nonce: {e}");
+        reserve_tx_context(
+            &self.ws_client,
+            &self.nonce_ready_connection_epoch,
+            &self.nonce_submission_gate,
+            &self.tx_send_sequencer,
+            &self.dispatch.nonce_manager,
+            self.clock,
+            credential,
+            || self.spawn_nonce_window_recovery(credential),
+        )
+        .map_err(|e| {
+            if let Some(nonce_err) = e.downcast_ref::<NonceError>() {
+                anyhow::anyhow!("failed to allocate Lighter nonce: {nonce_err}")
+            } else {
+                e
             }
-            Err(e) => anyhow::bail!("failed to allocate Lighter nonce: {e}"),
-        };
-
-        let nonce = send_reservation.allocation.nonce;
-
-        let now_ns = self.clock.get_time_ns().as_u64() as i64;
-        let expired_at = (now_ns / 1_000_000).saturating_add(DEFAULT_TX_EXPIRY_MS);
-        let send_reservation =
-            send_reservation.with_nonce_ownership(nonce_guard, connection_epoch, expired_at);
-
-        let context = TxContext {
-            account_index: credential.account_index(),
-            api_key_index: credential.api_key_index(),
-            nonce,
-            expired_at,
-        };
-
-        Ok(ReservedTxContext {
-            context,
-            send_reservation,
         })
     }
 
     fn spawn_nonce_window_recovery(&self, credential: &Credential) {
-        if self.nonce_recovery_inflight.swap(true, Ordering::AcqRel) {
-            return;
+        if let Ok(spawner) = self.pending_tasks.spawner() {
+            spawn_nonce_window_recovery_on_spawner(
+                &self.nonce_recovery_inflight,
+                &self.http_client,
+                &self.dispatch.nonce_manager,
+                &self.nonce_submission_gate,
+                &spawner,
+                credential,
+            );
+        } else {
+            log::warn!(
+                target: LOG_TARGET,
+                "Skipping Lighter nonce recovery after shutdown began",
+            );
         }
-
-        let recovery = recover_nonce_window(
-            self.http_client.clone(),
-            Arc::clone(&self.dispatch.nonce_manager),
-            Arc::clone(&self.nonce_submission_gate),
-            Arc::clone(&self.nonce_recovery_inflight),
-            credential.account_index(),
-            credential.api_key_index(),
-        );
-
-        self.spawn_task("nonce_window_recovery", async move {
-            recovery.await;
-            Ok(())
-        });
     }
 
     pub(super) fn fanout_dispatch_context(
@@ -528,6 +494,7 @@ impl Drop for TxSendReservation {
 }
 
 pub(super) struct PreparedCreateOrder {
+    command_id: Option<UUID4>,
     order: OrderAny,
     pub(super) client_order_index: i64,
     pub(super) tx_info: Box<serde_json::value::RawValue>,
@@ -540,6 +507,7 @@ pub(super) struct PreparedCreateOrder {
 }
 
 pub(super) struct CreateOrderPlan {
+    pub(super) command_id: Option<UUID4>,
     pub(super) order: OrderAny,
     pub(super) market_index: i64,
     pub(super) base_amount: i64,
@@ -573,6 +541,7 @@ impl CreateOrderPlan {
 }
 
 pub(super) struct CreateGroupPlan {
+    pub(super) command_id: Option<UUID4>,
     pub(super) grouping_type: LighterGroupingType,
     pub(super) orders: Vec<CreateOrderPlan>,
 }
@@ -1004,6 +973,7 @@ impl FanoutDispatchContext {
                     self.emitter.emit_order_denied(
                         &leg.order,
                         &format!("Lighter grouped submit failed: {error}"),
+                        leg.command_id.or(plan.command_id),
                     );
                 }
             }
@@ -1013,7 +983,7 @@ impl FanoutDispatchContext {
                 };
 
                 self.emitter
-                    .emit_order_denied(&plan.order, &reason.to_string());
+                    .emit_order_denied(&plan.order, &reason.to_string(), plan.command_id);
             }
             BatchOrderPlan::Modify(plan) => {
                 let mut events = self.dispatch.order_events.lock();
@@ -1063,75 +1033,27 @@ impl FanoutDispatchContext {
     }
 
     pub(super) fn build_tx_context(&self) -> anyhow::Result<ReservedTxContext> {
-        let connection_epoch = self.ws_client.connection_epoch();
-        anyhow::ensure!(
-            self.nonce_ready_connection_epoch.load(Ordering::Acquire) == connection_epoch,
-            TxPreparationError::NonceRefreshPending(connection_epoch),
-        );
-        let nonce_guard = Arc::clone(&self.nonce_submission_gate)
-            .try_read_owned()
-            .context("Lighter nonce refresh is in progress")?;
-        anyhow::ensure!(
-            self.ws_client.connection_epoch() == connection_epoch
-                && self.nonce_ready_connection_epoch.load(Ordering::Acquire) == connection_epoch,
-            TxPreparationError::StateChanged,
-        );
-
-        let send_reservation = match self.tx_send_sequencer.reserve(
-            self.credential.account_index(),
-            self.credential.api_key_index(),
-            || {
-                self.dispatch.nonce_manager.allocate(
-                    self.credential.account_index(),
-                    self.credential.api_key_index(),
-                )
-            },
-        ) {
-            Ok(reservation) => reservation,
-            Err(e @ NonceError::SkipWindowExhausted { .. }) => {
-                self.spawn_nonce_window_recovery();
-                let reason = format!("failed to allocate Lighter nonce: {e}");
-                return Err(anyhow::Error::new(e).context(reason));
-            }
-            Err(e) => anyhow::bail!("failed to allocate Lighter nonce: {e}"),
-        };
-
-        let nonce = send_reservation.allocation.nonce;
-
-        let now_ns = self.clock.get_time_ns().as_u64() as i64;
-        let expired_at = (now_ns / 1_000_000).saturating_add(DEFAULT_TX_EXPIRY_MS);
-        let send_reservation =
-            send_reservation.with_nonce_ownership(nonce_guard, connection_epoch, expired_at);
-
-        Ok(ReservedTxContext {
-            context: TxContext {
-                account_index: self.credential.account_index(),
-                api_key_index: self.credential.api_key_index(),
-                nonce,
-                expired_at,
-            },
-            send_reservation,
-        })
+        reserve_tx_context(
+            &self.ws_client,
+            &self.nonce_ready_connection_epoch,
+            &self.nonce_submission_gate,
+            &self.tx_send_sequencer,
+            &self.dispatch.nonce_manager,
+            self.clock,
+            &self.credential,
+            || self.spawn_nonce_window_recovery(),
+        )
     }
 
     fn spawn_nonce_window_recovery(&self) {
-        if self.nonce_recovery_inflight.swap(true, Ordering::AcqRel) {
-            return;
-        }
-
-        let recovery = recover_nonce_window(
-            self.http_client.clone(),
-            Arc::clone(&self.dispatch.nonce_manager),
-            Arc::clone(&self.nonce_submission_gate),
-            Arc::clone(&self.nonce_recovery_inflight),
-            self.credential.account_index(),
-            self.credential.api_key_index(),
+        spawn_nonce_window_recovery_on_spawner(
+            &self.nonce_recovery_inflight,
+            &self.http_client,
+            &self.dispatch.nonce_manager,
+            &self.nonce_submission_gate,
+            &self.pending_tasks,
+            &self.credential,
         );
-
-        if let Err(e) = self.pending_tasks.spawn(recovery) {
-            self.nonce_recovery_inflight.store(false, Ordering::Release);
-            log::warn!(target: LOG_TARGET, "Skipping Lighter nonce recovery after shutdown began: {e}");
-        }
     }
 
     pub(super) fn sign_create_order(
@@ -1238,6 +1160,7 @@ impl FanoutDispatchContext {
                 .context("failed to wrap signed Lighter tx_info JSON")?;
 
         Ok(PreparedCreateOrder {
+            command_id: plan.command_id,
             order: plan.order.clone(),
             client_order_index,
             tx_info,
@@ -1304,7 +1227,10 @@ impl FanoutDispatchContext {
             pending: PendingSendTx {
                 batch_id: None,
                 connection_epoch: reserved.send_reservation.connection_epoch,
-                kind: PendingSendTxKind::CreateGroup { orders },
+                kind: PendingSendTxKind::CreateGroup {
+                    command_id: plan.command_id,
+                    orders,
+                },
                 submitted_at: UnixNanos::default(),
                 expected_delay_ms: 0,
                 nonce: reserved.context.nonce,
@@ -1352,6 +1278,7 @@ impl FanoutDispatchContext {
 
     pub(super) async fn send_create_order(&self, prepared: PreparedCreateOrder) {
         let PreparedCreateOrder {
+            command_id,
             order,
             client_order_index,
             tx_info,
@@ -1365,7 +1292,7 @@ impl FanoutDispatchContext {
         let connection_epoch = send_reservation.connection_epoch;
         let client_order_id = order.client_order_id();
 
-        self.emitter.emit_order_submitted(&order);
+        self.emitter.emit_order_submitted(&order, command_id);
         log::debug!(target: LOG_TARGET, "Lighter submit_order: queueing CreateOrder tx for {client_order_id}");
         send_reservation.wait_for_turn().await;
         await_tx_quota(&self.tx_rate_limiter).await;
@@ -1377,6 +1304,7 @@ impl FanoutDispatchContext {
                 batch_id: None,
                 connection_epoch,
                 kind: PendingSendTxKind::Create {
+                    command_id,
                     order: Box::new(order.clone()),
                     client_order_index,
                 },
@@ -1423,8 +1351,105 @@ impl FanoutDispatchContext {
                     &client_order_id,
                     send_reservation.allocation,
                 );
-                self.emitter
-                    .emit_order_rejected(&order, reason, self.clock.get_time_ns(), false);
+                self.emitter.emit_order_rejected(
+                    &order,
+                    reason,
+                    self.clock.get_time_ns(),
+                    false,
+                    command_id,
+                );
+            }
+        }
+
+        send_reservation.release();
+    }
+
+    pub(super) async fn send_modify_order(&self, prepared: PreparedModifyOrder) {
+        let PreparedModifyOrder {
+            command_id,
+            client_order_id,
+            strategy_id,
+            instrument_id,
+            venue_order_id,
+            tx_info,
+            nonce,
+            api_key_index,
+            tx_hash,
+            own_delay_ms,
+            mut send_reservation,
+            mut rollback_guard,
+        } = prepared;
+        let connection_epoch = send_reservation.connection_epoch;
+
+        send_reservation.wait_for_turn().await;
+        await_tx_quota(&self.tx_rate_limiter).await;
+
+        let submitted_at = self.clock.get_time_ns();
+        let now_ms = submitted_at.as_millis() as i64;
+
+        let mut pending = PendingSendTx {
+            batch_id: None,
+            connection_epoch,
+            kind: PendingSendTxKind::Modify {
+                command_id,
+                strategy_id,
+                instrument_id,
+                client_order_id,
+                venue_order_id,
+            },
+            submitted_at,
+            expected_delay_ms: 0,
+            nonce,
+            nonce_hold_until: Some(send_reservation.expired_at),
+            nonce_allocation_id: send_reservation.allocation.id,
+            api_key_index,
+            tx_hash,
+        };
+
+        pending.expected_delay_ms = self.dispatch.enqueue_pending_sendtx_with_delay(
+            self.credential.account_index(),
+            pending.clone(),
+            now_ms,
+            own_delay_ms,
+        );
+        rollback_guard.disarm();
+        spawn_order_probe(&pending, self.probe_context(), false);
+
+        if let Err(e) = self
+            .ws_client
+            .send_tx_on_connection(
+                LighterTxType::ModifyOrder as u8,
+                tx_info,
+                Some(&pending.tx_hash),
+                connection_epoch,
+            )
+            .await
+        {
+            let failure = classify_lighter_ws_command_failure("modify_order", &e);
+            let reason = command_failure_reason(&failure);
+
+            if matches!(&failure, CommandFailure::Ambiguous(_)) {
+                log::warn!(
+                    target: LOG_TARGET, "Lighter modify_order dispatch outcome unknown for {client_order_id}: {reason}; \
+                     retaining pending state for venue reconciliation; diagnostic={e:?}",
+                );
+            } else {
+                log::warn!(target: LOG_TARGET, "{reason} for {client_order_id}; diagnostic={e:?}");
+                self.dispatch
+                    .remove_pending_sendtx_by_hash(connection_epoch, &pending.tx_hash);
+                rollback_tx_dispatch(
+                    &self.dispatch,
+                    &self.credential,
+                    send_reservation.allocation,
+                );
+                reject_modify_order(
+                    &self.dispatch,
+                    &self.emitter,
+                    &pending,
+                    &failure,
+                    self.clock.get_time_ns(),
+                    false,
+                );
             }
         }
 
@@ -1736,8 +1761,9 @@ impl FanoutDispatchContext {
     }
 
     pub(super) fn enqueue_pending_batch_tx(&self, pending: &mut PendingSendTx, now_ms: i64) -> u64 {
+        let command_id = pending.kind.create_command_id();
         for (order, _) in pending.kind.creates() {
-            self.emitter.emit_order_submitted(order);
+            self.emitter.emit_order_submitted(order, command_id);
         }
 
         let own_delay_ms = pending.expected_delay_ms;
@@ -2082,6 +2108,7 @@ impl From<PreparedCreateOrder> for PreparedBatchTx {
                 batch_id: None,
                 connection_epoch: prepared.send_reservation.connection_epoch,
                 kind: PendingSendTxKind::Create {
+                    command_id: prepared.command_id,
                     order: Box::new(prepared.order),
                     client_order_index: prepared.client_order_index,
                 },
@@ -2333,52 +2360,133 @@ pub(super) fn venue_rejection_failure(code: Option<i64>, message: &str) -> Comma
     CommandFailure::venue_rejected(reason)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared nonce reservation coordinates ws epoch, gate, sequencer, manager, clock, and recovery callback"
+)]
+fn reserve_tx_context(
+    ws_client: &LighterWebSocketClient,
+    nonce_ready_connection_epoch: &AtomicU64,
+    nonce_submission_gate: &Arc<tokio::sync::RwLock<()>>,
+    tx_send_sequencer: &TxSendSequencer,
+    nonce_manager: &NonceManager,
+    clock: &'static AtomicTime,
+    credential: &Credential,
+    on_skip_window_exhausted: impl FnOnce(),
+) -> anyhow::Result<ReservedTxContext> {
+    let connection_epoch = ws_client.connection_epoch();
+    anyhow::ensure!(
+        nonce_ready_connection_epoch.load(Ordering::Acquire) == connection_epoch,
+        TxPreparationError::NonceRefreshPending(connection_epoch),
+    );
+    let nonce_guard = Arc::clone(nonce_submission_gate)
+        .try_read_owned()
+        .context("Lighter nonce refresh is in progress")?;
+    anyhow::ensure!(
+        ws_client.connection_epoch() == connection_epoch
+            && nonce_ready_connection_epoch.load(Ordering::Acquire) == connection_epoch,
+        TxPreparationError::StateChanged,
+    );
+
+    let send_reservation = match tx_send_sequencer.reserve(
+        credential.account_index(),
+        credential.api_key_index(),
+        || nonce_manager.allocate(credential.account_index(), credential.api_key_index()),
+    ) {
+        Ok(reservation) => reservation,
+        Err(e @ NonceError::SkipWindowExhausted { .. }) => {
+            on_skip_window_exhausted();
+            let reason = format!("failed to allocate Lighter nonce: {e}");
+            return Err(anyhow::Error::new(e).context(reason));
+        }
+        Err(e) => anyhow::bail!("failed to allocate Lighter nonce: {e}"),
+    };
+
+    let nonce = send_reservation.allocation.nonce;
+    let expired_at = (clock.get_time_ns().as_millis() as i64).saturating_add(DEFAULT_TX_EXPIRY_MS);
+    let send_reservation =
+        send_reservation.with_nonce_ownership(nonce_guard, connection_epoch, expired_at);
+
+    Ok(ReservedTxContext {
+        context: TxContext {
+            account_index: credential.account_index(),
+            api_key_index: credential.api_key_index(),
+            nonce,
+            expired_at,
+        },
+        send_reservation,
+    })
+}
+
+fn spawn_nonce_window_recovery_on_spawner(
+    nonce_recovery_inflight: &Arc<AtomicBool>,
+    http_client: &LighterHttpClient,
+    nonce_manager: &Arc<NonceManager>,
+    nonce_submission_gate: &Arc<tokio::sync::RwLock<()>>,
+    spawner: &TaskSpawner,
+    credential: &Credential,
+) {
+    if nonce_recovery_inflight.swap(true, Ordering::AcqRel) {
+        return;
+    }
+
+    let recovery = recover_nonce_window(
+        http_client.clone(),
+        Arc::clone(nonce_manager),
+        Arc::clone(nonce_submission_gate),
+        Arc::clone(nonce_recovery_inflight),
+        credential.account_index(),
+        credential.api_key_index(),
+    );
+
+    if let Err(e) = spawner.spawn(recovery) {
+        nonce_recovery_inflight.store(false, Ordering::Release);
+        log::warn!(target: LOG_TARGET, "Skipping Lighter nonce recovery after shutdown began: {e}");
+    }
+}
+
 fn sanitize_strategy_reason(input: &str) -> Option<String> {
     let mut output = String::new();
-    let mut inside_markup = false;
     let mut pending_space = false;
     let mut char_count = 0;
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {
-        if inside_markup {
-            if ch == '>' {
-                inside_markup = false;
-            }
-
+        if ch == '<' && chars.peek().is_some_and(|&next| is_markup_tag_start(next)) {
+            pending_space = !output.is_empty();
+            chars.by_ref().find(|&c| c == '>');
             continue;
         }
 
-        match ch {
-            '<' if chars.peek().is_some_and(|next| {
-                next.is_ascii_alphabetic() || matches!(next, '/' | '!' | '?')
-            }) =>
-            {
-                inside_markup = true;
-                pending_space = !output.is_empty();
-            }
-            _ if ch.is_control() || is_unicode_format_control(ch) || ch.is_whitespace() => {
-                pending_space = !output.is_empty();
-            }
-            _ => {
-                if pending_space && char_count < STRATEGY_REASON_MAX_CHARS {
-                    output.push(' ');
-                    char_count += 1;
-                }
-
-                pending_space = false;
-
-                if char_count == STRATEGY_REASON_MAX_CHARS {
-                    break;
-                }
-
-                output.push(ch);
-                char_count += 1;
-            }
+        if is_reason_separator(ch) {
+            pending_space = !output.is_empty();
+            continue;
         }
+
+        if pending_space && char_count < STRATEGY_REASON_MAX_CHARS {
+            output.push(' ');
+            char_count += 1;
+        }
+
+        pending_space = false;
+
+        if char_count == STRATEGY_REASON_MAX_CHARS {
+            break;
+        }
+
+        output.push(ch);
+        char_count += 1;
     }
 
     let output = output.trim().to_string();
     (!output.is_empty()).then_some(output)
+}
+
+fn is_markup_tag_start(ch: char) -> bool {
+    ch.is_ascii_alphabetic() || matches!(ch, '/' | '!' | '?')
+}
+
+fn is_reason_separator(ch: char) -> bool {
+    ch.is_control() || is_unicode_format_control(ch) || ch.is_whitespace()
 }
 
 fn is_unicode_format_control(ch: char) -> bool {
@@ -2863,6 +2971,7 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         );
 
         let cancel_plan = client.prepare_cancel_order_plan(&command).unwrap();
@@ -3334,6 +3443,7 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         );
 
         assert!(client.admit_modify_order(&modify));
@@ -3372,6 +3482,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::default(),
             UnixNanos::default(),
+            None,
         ));
         cache.borrow_mut().update_order(&submitted_event).unwrap();
 
@@ -3472,6 +3583,7 @@ mod tests {
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         );
@@ -3679,8 +3791,11 @@ mod tests {
         assert_nonce_reusable(&client.dispatch);
     }
 
+    #[rstest]
+    #[case::direct(false)]
+    #[case::fanout(true)]
     #[tokio::test]
-    async fn skip_window_exhaustion_resyncs_baseline_from_venue() {
+    async fn skip_window_exhaustion_resyncs_baseline_from_venue(#[case] via_fanout: bool) {
         let venue_next_nonce = 100;
         let mut config = test_config();
         config.base_url_http = Some(spawn_next_nonce_server(venue_next_nonce).await);
@@ -3696,9 +3811,33 @@ mod tests {
                 .unwrap();
         }
 
-        let err = client
-            .build_tx_context(&credential)
-            .expect_err("window must trip");
+        let err = if via_fanout {
+            client
+                .fanout_dispatch_context(&credential)
+                .unwrap()
+                .build_tx_context()
+                .expect_err("fanout window must trip")
+        } else {
+            client
+                .build_tx_context(&credential)
+                .expect_err("window must trip")
+        };
+
+        if via_fanout {
+            assert!(
+                matches!(
+                    err.downcast_ref::<NonceError>(),
+                    Some(NonceError::SkipWindowExhausted { .. }),
+                ),
+                "expected NonceError::SkipWindowExhausted in fanout error chain, was {err:?}",
+            );
+        } else {
+            assert!(
+                err.downcast_ref::<NonceError>().is_none(),
+                "direct build_tx_context preserves message-only error shape",
+            );
+        }
+
         assert!(
             err.to_string().contains("skip-window exhausted"),
             "unexpected error, was {err}",
@@ -4132,6 +4271,7 @@ mod tests {
             expected_delay_ms: 2_000,
             batch_id: None,
             kind: PendingSendTxKind::Create {
+                command_id: None,
                 order: Box::new(order),
                 client_order_index: prepared.client_order_index,
             },
@@ -4303,6 +4443,7 @@ mod tests {
                 expected_delay_ms: 140,
                 batch_id: None,
                 kind: PendingSendTxKind::Create {
+                    command_id: None,
                     order: Box::new(pred_order),
                     client_order_index: 101,
                 },
@@ -4328,6 +4469,7 @@ mod tests {
                 expected_delay_ms: 140,
                 batch_id: Some(batch_id.clone()),
                 kind: PendingSendTxKind::Create {
+                    command_id: None,
                     order: Box::new(batch_order),
                     client_order_index: 102,
                 },

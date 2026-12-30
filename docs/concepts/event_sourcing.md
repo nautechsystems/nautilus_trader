@@ -193,16 +193,21 @@ One `correlation_id` spans the whole workflow, while `causation_id` links each m
 parent.
 
 :::warning
-**Header propagation is incomplete**, so most captured entries carry empty headers. Treat the
-diagram above as the design contract, not as a description of what a captured run contains.
+**Header propagation is partial**, so `correlation_id` remains unset on most trading flows and some
+message families carry empty headers. Treat the diagram above as the design contract rather than a
+guarantee for every captured entry.
 
-The default encoder registry registers extractors for trading commands, data commands, and data
-responses. Those extractors forward whatever the message carries. In practice:
+The default encoder registry registers extractors for trading commands, order events, data commands,
+and data responses. Those extractors forward whatever the message carries. In practice:
 
-- **Data messages**: only data requests and data responses yield populated headers. A request contributes its
-  `request_id`. A response carries a required `correlation_id`.
-- **Trading commands**: in-tree producers leave `correlation_id` and `causation_id` unset.
-- **Events and reports**: order, position, and account events, execution reports, and time events
+- **Data messages**: only data requests and data responses yield populated headers. A request
+  contributes its `request_id`. A response carries a required `correlation_id`.
+- **Trading commands**: most in-tree producers leave `correlation_id` unset (cancel-all derivation
+  is an exception). Derived commands (such as batch-expanded children, contingent triggers, and
+  algorithm slices) carry `causation_id`.
+- **Order events**: `OrderEventAny` and bare `OrderFilled` forward `causation_id` when populated;
+  they carry no `correlation_id`.
+- **Other events and reports**: position events, account states, execution reports, and time events
   have no extractor.
 
 :::

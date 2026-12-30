@@ -985,6 +985,7 @@ mod tests {
                     timestamp.into(),
                     None,
                     None,
+                    None,
                 )),
             ));
         }
@@ -1274,6 +1275,7 @@ mod tests {
                         Some(OrderSide::Buy),
                         UUID4::new(),
                         UnixNanos::from(3),
+                        None,
                         None,
                         None,
                     )),
@@ -1688,6 +1690,7 @@ mod tests {
             UnixNanos::from(11),
             None,
             None,
+            None,
         ));
         let expected_data = data.clone();
         let expected_trading = trading.clone();
@@ -1792,6 +1795,7 @@ mod tests {
                     "SIM-001".into(),
                     UUID4::new(),
                     19.into(),
+                    None,
                     None,
                     None,
                 )),
@@ -1907,6 +1911,7 @@ mod tests {
                     31.into(),
                     None,
                     None,
+                    None,
                 )),
             ));
             drain_trading_cmd_queue();
@@ -1987,6 +1992,7 @@ mod tests {
                 31.into(),
                 None,
                 None,
+                None,
             )),
         ));
         drain_trading_cmd_queue();
@@ -2061,6 +2067,7 @@ mod tests {
                     UnixNanos::default(),
                     None,
                     None,
+                    None,
                 )),
             ));
             sender.execute(TradingCommandMessage::new(
@@ -2073,6 +2080,7 @@ mod tests {
                     Some(OrderSide::Sell),
                     UUID4::new(),
                     UnixNanos::default(),
+                    None,
                     None,
                     None,
                 )),
@@ -2142,6 +2150,7 @@ mod tests {
                     UnixNanos::default(),
                     None,
                     None,
+                    None,
                 )),
             ));
             sender.execute(TradingCommandMessage::new(
@@ -2154,6 +2163,7 @@ mod tests {
                     Some(OrderSide::Sell),
                     UUID4::new(),
                     UnixNanos::default(),
+                    None,
                     None,
                     None,
                 )),
@@ -2201,6 +2211,7 @@ mod tests {
                 Some(OrderSide::Buy),
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ));
@@ -2272,6 +2283,7 @@ mod tests {
                 UnixNanos::from(index),
                 None,
                 Some(UUID4::new()),
+                None,
             ));
             runner
                 .exec_cmd_tx
@@ -2421,6 +2433,7 @@ mod tests {
                     UnixNanos::default(),
                     None,
                     None, // correlation_id
+                    None, // causation_id
                 )),
             ));
             assert!(runner.channels.exec_cmd_rx.try_recv().is_ok());

@@ -548,6 +548,7 @@ impl DydxExecutionClient {
                                                     ts_init,
                                                     ts_init,
                                                     false,
+                                                    None,
                                                 );
                                                 emitter.send_order_event(OrderEventAny::Accepted(
                                                     accepted,
@@ -623,6 +624,7 @@ impl DydxExecutionClient {
                                             report.ts_last,
                                             ts_init,
                                             false,
+                                            None,
                                         );
                                         emitter.send_order_event(OrderEventAny::Accepted(accepted));
                                     }
@@ -640,6 +642,7 @@ impl DydxExecutionClient {
                                                 ts_init,
                                                 ts_init,
                                                 false,
+                                                None,
                                             );
                                             emitter.send_order_event(OrderEventAny::Accepted(
                                                 accepted,
@@ -663,6 +666,7 @@ impl DydxExecutionClient {
                                                 false,
                                                 Some(report.venue_order_id),
                                                 Some(account_id),
+                                                None,
                                             );
                                             emitter
                                                 .send_order_event(OrderEventAny::Expired(expired));
@@ -678,6 +682,7 @@ impl DydxExecutionClient {
                                                 false,
                                                 Some(report.venue_order_id),
                                                 Some(account_id),
+                                                None,
                                                 None,
                                             );
                                             emitter.send_order_event(OrderEventAny::Canceled(
@@ -709,6 +714,7 @@ impl DydxExecutionClient {
                                                 ts_init,
                                                 ts_init,
                                                 false,
+                                                None,
                                             );
                                             emitter.send_order_event(OrderEventAny::Accepted(
                                                 accepted,
@@ -725,6 +731,7 @@ impl DydxExecutionClient {
                                             false,
                                             Some(report.venue_order_id),
                                             Some(account_id),
+                                            None,
                                         );
                                         emitter.send_order_event(OrderEventAny::Expired(expired));
                                         dispatch_state.cleanup_terminal(&cid);
@@ -881,6 +888,7 @@ impl DydxExecutionClient {
         strategy_id: StrategyId,
         instrument_id: InstrumentId,
         client_order_id: ClientOrderId,
+        causation_id: Option<UUID4>,
         fut: F,
     ) where
         F: Future<Output = anyhow::Result<()>> + Send + 'static,
@@ -902,6 +910,7 @@ impl DydxExecutionClient {
                         &error_msg,
                         ts_event,
                         false,
+                        causation_id,
                     );
                 } else {
                     log::warn!(
@@ -1362,7 +1371,8 @@ impl ExecutionClient for DydxExecutionClient {
         if current_block == 0 {
             let reason = "Block height not initialized";
             log::warn!("Cannot submit order {client_order_id}: {reason}");
-            self.emitter.emit_order_denied(&order, reason);
+            self.emitter
+                .emit_order_denied(&order, reason, Some(cmd.command_id));
             return Ok(());
         }
 
@@ -1374,7 +1384,8 @@ impl ExecutionClient for DydxExecutionClient {
         if order.is_quote_quantity() {
             let reason = OrderDeniedReason::unsupported_quote_quantity().to_string();
             log::warn!("{reason}");
-            self.emitter.emit_order_denied(&order, &reason);
+            self.emitter
+                .emit_order_denied(&order, &reason, Some(cmd.command_id));
             return Ok(());
         }
 
@@ -1391,7 +1402,8 @@ impl ExecutionClient for DydxExecutionClient {
 
         if let Some(reason) = unsupported_tif_reason {
             log::warn!("{reason}");
-            self.emitter.emit_order_denied(&order, reason);
+            self.emitter
+                .emit_order_denied(&order, reason, Some(cmd.command_id));
             return Ok(());
         }
 
@@ -1400,7 +1412,8 @@ impl ExecutionClient for DydxExecutionClient {
             let reason = OrderDeniedReason::UnsupportedOrderType { order_type }.to_string();
 
             log::warn!("{reason}");
-            self.emitter.emit_order_denied(&order, &reason);
+            self.emitter
+                .emit_order_denied(&order, &reason, Some(cmd.command_id));
             return Ok(());
         }
 
@@ -1408,7 +1421,8 @@ impl ExecutionClient for DydxExecutionClient {
             Ok(components) => components,
             Err(e) => {
                 log::error!("Failed to get execution components: {e}");
-                self.emitter.emit_order_denied(&order, &e.to_string());
+                self.emitter
+                    .emit_order_denied(&order, &e.to_string(), Some(cmd.command_id));
                 return Ok(());
             }
         };
@@ -1419,12 +1433,14 @@ impl ExecutionClient for DydxExecutionClient {
             Ok(enc) => enc,
             Err(e) => {
                 log::error!("Failed to generate client order ID: {e}");
-                self.emitter.emit_order_denied(&order, &e.to_string());
+                self.emitter
+                    .emit_order_denied(&order, &e.to_string(), Some(cmd.command_id));
                 return Ok(());
             }
         };
 
-        self.emitter.emit_order_submitted(&order);
+        self.emitter
+            .emit_order_submitted(&order, Some(cmd.command_id));
         let client_id_u32 = encoded.client_id;
         let client_metadata = encoded.client_metadata;
 
@@ -1490,6 +1506,7 @@ impl ExecutionClient for DydxExecutionClient {
             strategy_id,
             instrument_id,
             client_order_id,
+            Some(cmd.command_id),
             async move {
                 let (msg, order_type_str) = match order.order_type() {
                     OrderType::Market => {
@@ -1662,7 +1679,8 @@ impl ExecutionClient for DydxExecutionClient {
             for order in &orders {
                 let reason = unsupported_tif_reason(order)
                     .unwrap_or("Order list denied: sibling order has unsupported time in force");
-                self.emitter.emit_order_denied(order, reason);
+                self.emitter
+                    .emit_order_denied(order, reason, Some(cmd.command_id));
             }
             return Ok(());
         }
@@ -1673,7 +1691,8 @@ impl ExecutionClient for DydxExecutionClient {
             log::warn!("Cannot submit order list: {reason}");
 
             for order in &orders {
-                self.emitter.emit_order_denied(order, reason);
+                self.emitter
+                    .emit_order_denied(order, reason, Some(cmd.command_id));
             }
             return Ok(());
         }
@@ -1684,7 +1703,8 @@ impl ExecutionClient for DydxExecutionClient {
                 log::error!("Failed to get execution components for batch: {e}");
 
                 for order in &orders {
-                    self.emitter.emit_order_denied(order, &e.to_string());
+                    self.emitter
+                        .emit_order_denied(order, &e.to_string(), Some(cmd.command_id));
                 }
                 return Ok(());
             }
@@ -1711,9 +1731,10 @@ impl ExecutionClient for DydxExecutionClient {
                     cmd.exec_algorithm_id,
                     cmd.position_id,
                     cmd.params.clone(),
-                    UUID4::new(),
+                    cmd.command_id,
                     cmd.ts_init,
                     cmd.correlation_id,
+                    cmd.causation_id,
                 );
 
                 if let Err(e) = self.submit_order(submit_cmd) {
@@ -1729,13 +1750,17 @@ impl ExecutionClient for DydxExecutionClient {
                 self.emitter.emit_order_denied(
                     order,
                     &OrderDeniedReason::unsupported_quote_quantity().to_string(),
+                    Some(cmd.command_id),
                 );
                 continue;
             }
 
             let Some(price) = order.price() else {
-                self.emitter
-                    .emit_order_denied(order, "Limit order missing price");
+                self.emitter.emit_order_denied(
+                    order,
+                    "Limit order missing price",
+                    Some(cmd.command_id),
+                );
                 continue;
             };
 
@@ -1743,14 +1768,16 @@ impl ExecutionClient for DydxExecutionClient {
                 Ok(enc) => enc,
                 Err(e) => {
                     log::error!("Failed to generate client order ID: {e}");
-                    self.emitter.emit_order_denied(order, &e.to_string());
+                    self.emitter
+                        .emit_order_denied(order, &e.to_string(), Some(cmd.command_id));
                     continue;
                 }
             };
             let client_id_u32 = encoded.client_id;
             let client_metadata = encoded.client_metadata;
 
-            self.emitter.emit_order_submitted(order);
+            self.emitter
+                .emit_order_submitted(order, Some(cmd.command_id));
 
             let expire_time_secs = order.expire_time().map(nanos_to_secs_i64);
             let lifetime = types::OrderLifetime::from_time_in_force(
@@ -1812,6 +1839,7 @@ impl ExecutionClient for DydxExecutionClient {
             .any(|params| order_builder.is_short_term_order(params));
 
         let block_height = current_block as u32;
+        let command_id = cmd.command_id;
         let emitter = self.emitter.clone();
         let clock = self.clock;
 
@@ -1867,6 +1895,7 @@ impl ExecutionClient for DydxExecutionClient {
                                     &error_msg,
                                     ts_event,
                                     false,
+                                    Some(command_id),
                                 );
                             } else {
                                 log::warn!(
@@ -1928,6 +1957,7 @@ impl ExecutionClient for DydxExecutionClient {
                                 &error_msg,
                                 ts_event,
                                 false,
+                                Some(command_id),
                             );
                         }
                     } else {
@@ -2197,7 +2227,7 @@ impl ExecutionClient for DydxExecutionClient {
                 continue;
             };
             orders_to_cancel.push(DydxCancelOrderRequest {
-                command_id: cmd.command_id,
+                command_id: cmd.causation_id.unwrap_or(cmd.command_id),
                 instrument_id,
                 client_id: client_id_u32,
                 order_flags: ctx.order_flags,
@@ -3631,6 +3661,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::default(),
             None,
+            None,
         );
 
         client.submit_order_list(command).unwrap();
@@ -3698,6 +3729,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::default(),
             None, // correlation_id
+            None, // causation_id
         );
         client.submit_order_list(cmd).unwrap();
 
@@ -3767,6 +3799,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::default(),
             None, // correlation_id
+            None, // causation_id
         );
         client.submit_order_list(cmd).unwrap();
 

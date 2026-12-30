@@ -52,6 +52,7 @@ pub struct OrderRejectedSpec {
     pub reconciliation: bool,
     #[builder(default = false)]
     pub due_post_only: bool,
+    pub causation_id: Option<UUID4>,
 }
 
 impl<S: order_rejected_spec_builder::IsComplete> OrderRejectedSpecBuilder<S> {
@@ -72,6 +73,7 @@ impl<S: order_rejected_spec_builder::IsComplete> OrderRejectedSpecBuilder<S> {
             spec.ts_init,
             spec.reconciliation,
             spec.due_post_only,
+            spec.causation_id,
         )
     }
 }
