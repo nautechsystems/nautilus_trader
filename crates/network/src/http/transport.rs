@@ -18,6 +18,7 @@
 use std::{
     error::Error,
     future::Future,
+    net::IpAddr,
     path::Path,
     pin::Pin,
     sync::Arc,
@@ -82,7 +83,13 @@ impl Client {
                 .with_no_client_auth()
         };
 
-        let connector = Connector::new(tls.clone(), proxy, use_system_proxy, user_agent)?;
+        let connector = Connector::new(
+            tls.clone(),
+            proxy,
+            use_system_proxy,
+            user_agent,
+            settings.local_address,
+        )?;
         let proxies = Arc::clone(&connector.proxies);
         tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let connector = HttpsConnector::from((connector, tls));
@@ -165,6 +172,7 @@ pub(super) struct Settings {
     pub(super) stream_window: Option<u32>,
     pub(super) connection_window: Option<u32>,
     pub(super) adaptive_window: bool,
+    pub(super) local_address: Option<IpAddr>,
 }
 
 #[derive(Clone)]

@@ -18,6 +18,7 @@
 use std::{
     future::Future,
     io,
+    net::IpAddr,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -54,6 +55,7 @@ impl Connector {
         proxy: Option<&str>,
         use_system_proxy: bool,
         user_agent: Option<HeaderValue>,
+        local_address: Option<IpAddr>,
     ) -> Result<Self, HttpClientError> {
         let proxies = if let Some(proxy) = proxy {
             let malformed = || HttpClientError::InvalidProxy("proxy URL is malformed".into());
@@ -88,6 +90,9 @@ impl Connector {
         };
 
         let mut http = HttpConnector::new();
+        // A single-family local address also filters resolved peers to that family, so binding
+        // to `0.0.0.0` pins egress to IPv4 on a dual-stack host.
+        http.set_local_address(local_address);
         http.enforce_http(false);
         http.set_nodelay(true);
         http.set_keepalive(Some(Duration::from_secs(15)));
@@ -95,6 +100,8 @@ impl Connector {
         http.set_keepalive_retries(Some(3));
         #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
         http.set_tcp_user_timeout(Some(Duration::from_secs(30)));
+        // The clone used for proxy connections is taken after the local address is set, so
+        // both proxy TLS tunnels and plaintext proxy requests bind to the same address.
         Ok(Self {
             proxy_tls: HttpsConnector::from((http.clone(), tls)),
             http,

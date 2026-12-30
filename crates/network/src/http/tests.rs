@@ -18,6 +18,7 @@
 use std::{
     collections::HashMap,
     io::{self, ErrorKind},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -31,6 +32,7 @@ use futures_util::FutureExt;
 use http::Method;
 use nautilus_cryptography::providers::cryptographic_provider;
 use rstest::rstest;
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::{
@@ -1308,6 +1310,244 @@ fn tls_server_config() -> Option<Arc<rustls::ServerConfig>> {
         .unwrap();
     config.alpn_protocols = vec![b"h2".to_vec()];
     Some(Arc::new(config))
+}
+
+/// Returns a loopback listener that accepts IPv6 connections only, where available.
+fn ipv6_only_loopback_listener() -> Option<tokio::net::TcpListener> {
+    let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP)).ok()?;
+    socket.set_only_v6(true).ok()?;
+    let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0);
+    socket.bind(&socket2::SockAddr::from(addr)).ok()?;
+    socket.listen(16).ok()?;
+    socket.set_nonblocking(true).ok()?;
+    tokio::net::TcpListener::from_std(socket.into()).ok()
+}
+
+/// On a dual-stack host the OS may otherwise pick IPv6 for an IPv4-only venue allowlist.
+#[tokio::test]
+async fn local_address_ipv4_binds_outgoing_source_address() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, peer) = listener.accept().await.unwrap();
+        read_headers(&mut stream).await;
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .await
+            .unwrap();
+        peer
+    });
+
+    let client = HttpClient::builder()
+        .local_address("0.0.0.0".parse().unwrap())
+        .use_system_proxy(false)
+        .timeout_secs(3)
+        .build()
+        .unwrap();
+
+    let response = send(&client, Method::GET, format!("http://{addr}/"), None)
+        .await
+        .unwrap();
+    let peer = server.await.unwrap();
+
+    assert_eq!(response.status.as_u16(), 200);
+    assert_eq!(
+        peer.ip(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        "expected the IPv4 loopback source address at the server, was {peer}"
+    );
+}
+
+/// A specific local address becomes the source address instead of the route default.
+#[tokio::test]
+async fn local_address_binds_the_configured_address() {
+    // 127.0.0.2 is only a loopback address on platforms that route all of 127.0.0.0/8.
+    if std::net::TcpListener::bind("127.0.0.2:0").is_err() {
+        return;
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, peer) = listener.accept().await.unwrap();
+        read_headers(&mut stream).await;
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .await
+            .unwrap();
+        peer
+    });
+
+    let client = HttpClient::builder()
+        .local_address("127.0.0.2".parse().unwrap())
+        .use_system_proxy(false)
+        .timeout_secs(3)
+        .build()
+        .unwrap();
+
+    let response = send(&client, Method::GET, format!("http://{addr}/"), None)
+        .await
+        .unwrap();
+    let peer = server.await.unwrap();
+
+    assert_eq!(response.status.as_u16(), 200);
+    assert_eq!(
+        peer.ip(),
+        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+        "expected the configured local address at the server, was {peer}"
+    );
+}
+
+/// An IPv4 bind must fail instead of falling back to IPv6 for an IPv6-only listener.
+#[tokio::test]
+async fn local_address_ipv4_fails_against_ipv6_only_listener() {
+    let Some(listener) = ipv6_only_loopback_listener() else {
+        return;
+    };
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://{addr}/");
+    let server = tokio::spawn(async move {
+        let (mut stream, peer) = listener.accept().await.unwrap();
+        read_headers(&mut stream).await;
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .await
+            .unwrap();
+        drop(stream);
+        let unexpected = tokio::time::timeout(Duration::from_millis(300), listener.accept()).await;
+        (peer, unexpected.is_ok())
+    });
+
+    // Control: the listener accepts IPv6 connections when no address family is pinned
+    let default_client = HttpClient::builder()
+        .use_system_proxy(false)
+        .timeout_secs(3)
+        .build()
+        .unwrap();
+    let response = send(&default_client, Method::GET, url.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(response.status.as_u16(), 200);
+
+    let client = HttpClient::builder()
+        .local_address("0.0.0.0".parse().unwrap())
+        .use_system_proxy(false)
+        .timeout_secs(3)
+        .build()
+        .unwrap();
+    let error = send(&client, Method::GET, url, None).await.unwrap_err();
+
+    assert!(
+        matches!(error, HttpClientError::TransportError(_)),
+        "expected a transport error from an IPv4 bind against an IPv6-only listener, was {error:?}"
+    );
+
+    let (peer, accepted_unexpected) = server.await.unwrap();
+    assert!(
+        peer.is_ipv6(),
+        "expected an IPv6 source address at the listener, was {peer}"
+    );
+    assert!(
+        !accepted_unexpected,
+        "an IPv4-bound client must not reach an IPv6-only listener"
+    );
+}
+
+/// An IPv6 bind must fail instead of falling back to IPv4 for an IPv4 listener.
+#[tokio::test]
+async fn local_address_ipv6_fails_against_ipv4_listener() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let client = HttpClient::builder()
+        .local_address("::1".parse().unwrap())
+        .use_system_proxy(false)
+        .timeout_secs(1)
+        .build()
+        .unwrap();
+    let error = send(&client, Method::GET, format!("http://{addr}/"), None)
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, HttpClientError::TransportError(_)),
+        "expected a transport error from an IPv6 bind against an IPv4 listener, was {error:?}"
+    );
+}
+
+/// The bind applies to the connection to a proxy, not only to direct connections.
+#[tokio::test]
+async fn local_address_applies_to_proxy_connections() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, peer) = listener.accept().await.unwrap();
+        read_headers(&mut stream).await;
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .await
+            .unwrap();
+        peer
+    });
+
+    let client = HttpClient::builder()
+        .proxy_url(format!("http://{addr}"))
+        .local_address("0.0.0.0".parse().unwrap())
+        .use_system_proxy(false)
+        .timeout_secs(3)
+        .build()
+        .unwrap();
+    let response = send(
+        &client,
+        Method::GET,
+        "http://127.0.0.1:9/target".into(),
+        None,
+    )
+    .await
+    .unwrap();
+    let peer = server.await.unwrap();
+
+    assert_eq!(response.status.as_u16(), 200);
+    assert_eq!(
+        peer.ip(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        "expected the IPv4 loopback source address at the proxy, was {peer}"
+    );
+}
+
+/// An IPv4 bind must fail when the only route to the proxy is IPv6.
+#[tokio::test]
+async fn local_address_ipv4_fails_against_ipv6_only_proxy() {
+    let Some(listener) = ipv6_only_loopback_listener() else {
+        return;
+    };
+    let addr = listener.local_addr().unwrap();
+    let client = HttpClient::builder()
+        .proxy_url(format!("http://{addr}"))
+        .local_address("0.0.0.0".parse().unwrap())
+        .use_system_proxy(false)
+        .timeout_secs(2)
+        .build()
+        .unwrap();
+    let error = send(
+        &client,
+        Method::GET,
+        "http://127.0.0.1:9/target".into(),
+        None,
+    )
+    .await
+    .unwrap_err();
+
+    assert!(
+        matches!(error, HttpClientError::TransportError(_)),
+        "expected a transport error from an IPv4 bind against an IPv6-only proxy, was {error:?}"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), listener.accept())
+            .await
+            .is_err(),
+        "an IPv4-bound client must not reach an IPv6-only proxy"
+    );
 }
 
 async fn send(

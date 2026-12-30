@@ -15,6 +15,8 @@
 
 //! HTTP/1.1 exchange over the deterministic Madsim byte stream.
 
+use std::net::IpAddr;
+
 use bytes::Bytes;
 use http::{HeaderValue, Request, Response, header::HOST};
 use http_body_util::Full;
@@ -34,6 +36,7 @@ impl Client {
         redirects: HttpRedirectPolicy,
         proxy: Option<&str>,
         certs_dir: Option<&str>,
+        local_address: Option<IpAddr>,
     ) -> Result<Self, HttpClientError> {
         if proxy.is_some() {
             return Err(HttpClientError::ClientBuildError(
@@ -44,6 +47,12 @@ impl Client {
         if certs_dir.is_some() {
             return Err(HttpClientError::ClientBuildError(
                 "HTTP client certificates are unsupported under simulation".into(),
+            ));
+        }
+
+        if local_address.is_some() {
+            return Err(HttpClientError::ClientBuildError(
+                "HTTP local bind addresses are unsupported under simulation".into(),
             ));
         }
 
@@ -422,6 +431,16 @@ mod tests {
             .unwrap_err();
         assert!(matches!(tls, HttpClientError::Error(message)
             if message == "HTTP simulation supports plaintext http:// endpoints only"));
+    }
+
+    #[madsim::test]
+    async fn local_bind_address_is_rejected() {
+        let error = HttpClient::builder()
+            .local_address("0.0.0.0".parse().unwrap())
+            .build()
+            .unwrap_err();
+        assert!(matches!(error, HttpClientError::ClientBuildError(message)
+            if message == "HTTP local bind addresses are unsupported under simulation"));
     }
 
     async fn read_headers(stream: &mut crate::dst::net::TcpStream) -> Vec<u8> {
