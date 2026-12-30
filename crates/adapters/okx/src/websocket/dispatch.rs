@@ -48,7 +48,7 @@ use nautilus_model::{
     instruments::{Instrument, InstrumentAny},
     orders::TRIGGERABLE_ORDER_TYPES,
     reports::{FillReport, OrderStatusReport},
-    types::Currency,
+    types::{Currency, Quantity},
 };
 use parking_lot::{Mutex, MutexGuard};
 use ustr::Ustr;
@@ -83,10 +83,11 @@ use crate::{
         handler::{is_post_only_auto_cancel, is_unfilled_rpi_cancel},
         messages::{ExecutionReport, OKXAlgoOrderMsg, OKXOrderMsg, OKXWsMessage},
         parse::{
-            FeeCache, FilledQtyCache, OrderStateSnapshot, ParsedOrderEvent,
+            FeeCache, FilledQtyCache, OrderStateSnapshot, ParsedOrderEvent, is_quote_sized_order,
             is_terminal_order_state, parse_algo_order_msg, parse_algo_order_status_report,
             parse_order_event, parse_order_msg, parse_order_status_report,
-            parse_spread_order_event, parse_spread_order_msg, update_fee_fill_caches,
+            parse_quote_order_quantity, parse_spread_order_event, parse_spread_order_msg,
+            update_fee_fill_caches,
         },
     },
 };
@@ -2485,6 +2486,16 @@ fn dispatch_order_messages(
                         order_state_cache,
                         &event,
                     );
+                    emit_quote_order_update(
+                        msg,
+                        &event,
+                        previous_filled_qty,
+                        &ident,
+                        instrument,
+                        emitter,
+                        state,
+                        ts_init,
+                    );
                     dispatch_parsed_order_event(
                         event,
                         client_order_id,
@@ -3245,6 +3256,85 @@ fn emit_venue_order_id_update_if_changed(
         Some(account_id),
         snapshot.price,
         None,
+        None,
+        false,
+        None,
+    );
+
+    emitter.send_order_event(OrderEventAny::Updated(updated));
+}
+
+/// Restates a quote-sized order in base units before each new fill, and at its exact size once
+/// the venue reports it filled.
+#[expect(clippy::too_many_arguments)]
+fn emit_quote_order_update(
+    msg: &OKXOrderMsg,
+    event: &ParsedOrderEvent,
+    previous_filled_qty: Option<Quantity>,
+    identity: &OrderIdentity,
+    instrument: &InstrumentAny,
+    emitter: &ExecutionEventEmitter,
+    state: &WsDispatchState,
+    ts_init: UnixNanos,
+) {
+    if !is_quote_sized_order(msg) {
+        return;
+    }
+
+    let is_new_trade = matches!(
+        event,
+        ParsedOrderEvent::Fill(fill) if !state.contains_trade(fill.instrument_id, fill.trade_id)
+    );
+
+    // The filled state sets the exact size even when the message carries no new trade
+    if !is_new_trade && msg.state != OKXOrderStatus::Filled {
+        return;
+    }
+
+    let client_order_id = identity.client_order_id;
+    let context = state.order_context(client_order_id);
+
+    // The sizing recorded at submission outranks the default for a missing tgt_ccy
+    if msg.tgt_ccy.is_none() && context.is_some_and(|context| !context.is_quote_quantity) {
+        return;
+    }
+
+    let quantity = match parse_quote_order_quantity(msg, instrument, previous_filled_qty) {
+        Ok(quantity) => quantity,
+        Err(e) => {
+            log::error!("Failed to convert quote quantity for {client_order_id}: {e}");
+            return;
+        }
+    };
+
+    let account_id = emitter.account_id();
+    let venue_order_id = VenueOrderId::new(msg.ord_id);
+
+    ensure_accepted_emitted(
+        client_order_id,
+        account_id,
+        venue_order_id,
+        identity,
+        emitter,
+        state,
+        ts_init,
+        ts_init,
+    );
+
+    let updated = OrderUpdated::new(
+        emitter.trader_id(),
+        identity.strategy_id,
+        identity.instrument_id,
+        client_order_id,
+        quantity,
+        UUID4::new(),
+        parse_millisecond_timestamp(msg.u_time),
+        ts_init,
+        false,
+        Some(venue_order_id),
+        Some(account_id),
+        None,
+        context.and_then(|context| context.trigger_price),
         None,
         false,
         None,
@@ -4285,15 +4375,17 @@ mod tests {
     }
 
     #[rstest]
-    #[case::single_fill(false, false)]
-    #[case::partial_fill(true, false)]
-    #[case::status_only(true, true)]
+    #[case::single_fill(false, false, "last-trade")]
+    #[case::partial_fill(true, false, "last-trade")]
+    #[case::status_repeats_trade(true, true, "last-trade")]
+    #[case::status_without_trade(true, true, "")]
     fn short_final_fill_dispatches_terminal_status(
         #[values(false, true)] tracked: bool,
         #[values(OKXTargetCurrency::BaseCcy, OKXTargetCurrency::QuoteCcy)]
         target: OKXTargetCurrency,
         #[case] partial_first: bool,
         #[case] status_only: bool,
+        #[case] final_trade_id: &str,
     ) {
         let mut msg = load_regular_order_messages("ws_orders.json").remove(0);
         msg.inst_id = Ustr::from("BTC-USDC");
@@ -4315,6 +4407,7 @@ mod tests {
             "0.00296475"
         };
 
+        msg.trade_id = final_trade_id.to_string();
         msg.fill_sz = last_qty.to_string();
         msg.fill_px = "100000".to_string();
         msg.avg_px = "100000".to_string();
@@ -4356,18 +4449,23 @@ mod tests {
         let mut filled_qty_cache = FilledQtyCache::new();
         let mut order_state_cache = AHashMap::new();
         let clock = get_atomic_clock_realtime();
+        let conversions = usize::from(tracked) * usize::from(target == OKXTargetCurrency::QuoteCcy);
+        let mut replay = Vec::new();
 
         if partial_first {
             let mut partial = msg.clone();
             partial.state = OKXOrderStatus::PartiallyFilled;
             if status_only {
                 partial.fill_sz = "0.00296475".to_string();
+                partial.trade_id = "last-trade".to_string();
                 msg.fill_sz = "0".to_string();
             } else {
                 partial.acc_fill_sz = Some("0.001".to_string());
                 partial.fill_sz = "0.001".to_string();
                 partial.trade_id = "prior-trade".to_string();
             }
+
+            replay.push(partial.clone());
 
             dispatch_ws_message(
                 OKXWsMessage::Orders(vec![partial]),
@@ -4382,7 +4480,7 @@ mod tests {
                 clock,
             );
             let events = drain_execution_events(&mut receiver);
-            assert_eq!(events.len(), if tracked { 2 } else { 1 });
+            assert_eq!(events.len(), 1 + usize::from(tracked) + conversions);
             assert!(!state.contains_terminal(&client_order_id));
         }
 
@@ -4400,8 +4498,14 @@ mod tests {
         );
 
         let events = drain_execution_events(&mut receiver);
-        let fill_index = usize::from(tracked && !partial_first);
-        assert_eq!(events.len(), if status_only { 1 } else { fill_index + 2 });
+        let fill_index = usize::from(tracked && !partial_first) + conversions;
+        assert_eq!(events.len(), fill_index + 1 + usize::from(!status_only));
+
+        let updates: Vec<_> = events.iter().filter_map(updated_quantity).collect();
+        assert_eq!(
+            updates,
+            vec![(Quantity::from("0.00296475"), false); conversions]
+        );
 
         if !status_only {
             match &events[fill_index] {
@@ -4422,9 +4526,7 @@ mod tests {
             }
         }
 
-        let report_index = if status_only { 0 } else { fill_index + 1 };
-
-        let ExecutionEvent::Report(CommonExecutionReport::Order(report)) = &events[report_index]
+        let Some(ExecutionEvent::Report(CommonExecutionReport::Order(report))) = events.last()
         else {
             panic!("Expected terminal order status report");
         };
@@ -4438,19 +4540,33 @@ mod tests {
         assert!(!state.contains_accepted(&client_order_id));
         assert!(!order_state_cache.contains_key(&client_order_id));
 
-        dispatch_ws_message(
-            OKXWsMessage::Orders(vec![msg]),
-            &emitter,
-            &state,
-            emitter.account_id(),
-            AccountType::Cash,
-            &instruments,
-            &mut fee_cache,
-            &mut filled_qty_cache,
-            &mut order_state_cache,
-            clock,
-        );
+        replay.extend([msg.clone(), msg]);
+
+        for message in [OKXWsMessage::Reconnected, OKXWsMessage::Orders(replay)] {
+            dispatch_ws_message(
+                message,
+                &emitter,
+                &state,
+                emitter.account_id(),
+                AccountType::Cash,
+                &instruments,
+                &mut fee_cache,
+                &mut filled_qty_cache,
+                &mut order_state_cache,
+                clock,
+            );
+        }
+
         assert!(drain_execution_events(&mut receiver).is_empty());
+    }
+
+    fn updated_quantity(event: &ExecutionEvent) -> Option<(Quantity, bool)> {
+        match event {
+            ExecutionEvent::Order(OrderEventAny::Updated(updated)) => {
+                Some((updated.quantity, updated.is_quote_quantity))
+            }
+            _ => None,
+        }
     }
 
     #[rstest]
