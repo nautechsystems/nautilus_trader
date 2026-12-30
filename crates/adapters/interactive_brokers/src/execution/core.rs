@@ -5437,23 +5437,26 @@ impl ExecutionSession {
     ) -> anyhow::Result<()> {
         let mut handled = AHashSet::new();
         let mut individual = Vec::new();
+        let mut group_failures = Vec::new();
 
         for (id, venue_id) in orders_to_cancel {
             let parent = self.orders.lock()?.group_for_client(id);
             if let Some(parent) = parent {
-                if handled.insert(parent) {
-                    self.cancel_incarnation_group(
-                        parent,
-                        client,
-                        ts_init,
-                        request_timeout_secs,
-                        fetch_all_open_orders,
-                        order_side,
-                        false,
-                        Some(command_id),
-                    )
-                    .await
-                    .map_err(|failure| anyhow::anyhow!("Grouped cancel-all failed: {failure:?}"))?;
+                if handled.insert(parent)
+                    && let Err(failure) = self
+                        .cancel_incarnation_group(
+                            parent,
+                            client,
+                            ts_init,
+                            request_timeout_secs,
+                            fetch_all_open_orders,
+                            order_side,
+                            false,
+                            Some(command_id),
+                        )
+                        .await
+                {
+                    group_failures.push(failure);
                 }
             } else {
                 individual.push((id, venue_id));
@@ -5535,6 +5538,11 @@ impl ExecutionSession {
         }
 
         log::debug!("Finished canceling all orders");
+
+        anyhow::ensure!(
+            group_failures.is_empty(),
+            "Grouped cancel-all failed: {group_failures:?}"
+        );
 
         Ok(())
     }

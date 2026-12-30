@@ -20892,6 +20892,87 @@ async fn test_cancel_incarnation_group_archived_during_refresh_sends_nothing() {
     assert!(state.group_history.contains_key(&parent_id));
 }
 
+// A group whose cancel fails, here because a listed order under its reference names another
+// contract, does not stop the other cancels of a cancel-all
+#[rstest]
+#[tokio::test]
+async fn test_cancel_all_goes_on_after_failed_group_cancel() {
+    const ORDER_ID: i32 = 33;
+    let row = stock_order_frame_with_identity(
+        11,
+        101,
+        "Submitted",
+        false,
+        NATIVE_CLIENT_ID,
+        "DU123",
+        "O-GROUP",
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(serve_order_command_listing(listener, vec![row]));
+    let mut fixture = SessionFixture::with_account(NATIVE_CLIENT_ID, "DU123");
+    fixture
+        .provider()
+        .insert_test_instrument(equity_aapl().into(), 265_598, 1);
+    let instrument_id = InstrumentId::from("MSFT.SMART");
+    let account_id = AccountId::from("IB-DU123");
+    let group_id = ClientOrderId::from("O-GROUP");
+    let mut parent = create_tracked_order_context(group_id, instrument_id);
+    parent.perm_id = 101;
+    let mut sibling = create_test_open_order(12, "Submitted", group_id.as_str());
+    sibling.order.perm_id = 102;
+    fixture.orders().lock().unwrap().record_incarnation(
+        11,
+        &parent,
+        account_id,
+        102,
+        Some(&sibling),
+        false,
+    );
+    let client_order_id = ClientOrderId::from("O-SINGLE");
+    let order = create_tracked_order_context(client_order_id, instrument_id);
+    insert_tracked_order(fixture.orders(), ORDER_ID, order);
+    let client = Arc::new(
+        Client::connect(&address.to_string(), NATIVE_CLIENT_ID)
+            .await
+            .unwrap(),
+    );
+    let command_id = UUID4::new();
+
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture.session.handle_cancel_all_orders_async(
+            &client,
+            UnixNanos::new(1),
+            2,
+            false,
+            vec![(group_id, None), (client_order_id, None)],
+            None,
+            command_id,
+        ),
+    )
+    .await
+    .unwrap();
+    client.disconnect().await;
+
+    assert_eq!(server.await.unwrap(), [ORDER_ID]);
+    let events = fixture.events.drain_events();
+    let [ExecutionEvent::Order(OrderEventAny::PendingCancel(pending))] = events.as_slice() else {
+        panic!("Expected one pending cancel, received {events:?}");
+    };
+    assert_eq!(pending.client_order_id, client_order_id);
+    assert_eq!(pending.instrument_id, instrument_id);
+    assert_eq!(pending.venue_order_id, Some(VenueOrderId::from("33")));
+    assert_eq!(pending.account_id, Some(account_id));
+    assert_eq!(pending.causation_id, Some(command_id));
+    assert_eq!(pending.ts_event, UnixNanos::new(1));
+    assert_eq!(
+        outcome.unwrap_err().to_string(),
+        "Grouped cancel-all failed: [NotSent(\"Failed to resolve cancel routes: IB shared order \
+         reference O-GROUP has conflicting instruments\")]"
+    );
+}
+
 #[tokio::test]
 async fn option_exercise_execution_does_not_wait_for_commission_report() {
     let mut fixture = SessionFixture::new();
