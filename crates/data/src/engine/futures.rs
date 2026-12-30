@@ -553,6 +553,18 @@ impl DataEngine {
         }
     }
 
+    /// Returns whether `handler` rolls an active continuous future subscription.
+    ///
+    /// Replay runs the roll before data at the same time, which belongs to the post contract.
+    #[must_use]
+    pub fn is_continuous_future_roll(&self, handler: &super::TimeEventHandler) -> bool {
+        let name = handler.event.name.as_str();
+
+        parse_transition_timer_name(name)
+            .and_then(|(target_key, _)| self.continuous_future_subscriptions.get(&target_key))
+            .is_some_and(|state| state.timer_name.as_deref() == Some(name))
+    }
+
     fn handle_continuous_future_subscription_transition(&mut self, event: &TimeEvent) {
         let event_name = event.name.as_str();
 

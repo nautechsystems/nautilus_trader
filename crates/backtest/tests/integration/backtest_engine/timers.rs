@@ -29,7 +29,7 @@ use nautilus_common::{
     nautilus_actor,
     timer::{TimeEvent, TimeEventCallback},
 };
-use nautilus_core::{DurationNanos, UnixNanos};
+use nautilus_core::{DurationNanos, Params, UnixNanos};
 use nautilus_data::engine::config::DataEngineConfig;
 use nautilus_model::{
     data::{Bar, BarSpecification, BarType, Data, QuoteTick},
@@ -37,7 +37,10 @@ use nautilus_model::{
         AggregationSource, BarAggregation, BarIntervalType, OrderSide, OrderStatus, PriceType,
     },
     identifiers::{ActorId, InstrumentId, StrategyId},
-    instruments::{CryptoPerpetual, Instrument, InstrumentAny, stubs::crypto_perpetual_ethusdt},
+    instruments::{
+        CryptoPerpetual, Instrument, InstrumentAny,
+        stubs::{crypto_perpetual_ethusdt, futures_contract_es},
+    },
     orders::Order,
     types::{Price, Quantity},
 };
@@ -983,6 +986,133 @@ fn test_replay_stored_bar_does_not_delay_later_tick_bar(
             BarReplayEvent::Bar(Box::new(tick_bar), Some(first_tick)),
             BarReplayEvent::Quote(close, boundary_price),
         ],
+    );
+}
+
+struct ContinuousFutureSubscriber {
+    core: DataActorCore,
+    bar_type: BarType,
+    params: Params,
+    received: Rc<RefCell<Vec<Bar>>>,
+}
+
+nautilus_actor!(ContinuousFutureSubscriber);
+
+impl Debug for ContinuousFutureSubscriber {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct(stringify!(ContinuousFutureSubscriber))
+            .finish()
+    }
+}
+
+impl DataActor for ContinuousFutureSubscriber {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        self.subscribe_bars(self.bar_type, None, Some(self.params.clone()));
+        Ok(())
+    }
+
+    fn on_bar(&mut self, bar: &Bar) -> anyhow::Result<()> {
+        self.received.borrow_mut().push(*bar);
+        Ok(())
+    }
+}
+
+#[rstest]
+fn test_replay_continuous_future_rolls_before_data_after_transition(
+    #[values(BarIntervalType::LeftOpen, BarIntervalType::RightOpen)] interval: BarIntervalType,
+) {
+    let config = BacktestEngineConfig {
+        data_engine: Some(DataEngineConfig {
+            time_bars_interval_type: interval,
+            ..DataEngineConfig::default()
+        }),
+        ..BacktestEngineConfig::default()
+    };
+
+    let mut engine = BacktestEngine::new(config).unwrap();
+    engine
+        .add_venue(
+            SimulatedVenueConfig::builder()
+                .venue(Venue::from("GLBX"))
+                .oms_type(OmsType::Netting)
+                .account_type(AccountType::Margin)
+                .book_type(BookType::L1_MBP)
+                .starting_balances(vec![Money::from("1_000_000 USD")])
+                .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+    let pre_id = InstrumentId::from("ESH24.GLBX");
+    let post_id = InstrumentId::from("ESM24.GLBX");
+
+    for instrument_id in [pre_id, post_id] {
+        let mut future = futures_contract_es(Some(0.into()), Some(10_000_000_000.into()));
+        future.id = instrument_id;
+        future.raw_symbol = instrument_id.symbol;
+        engine
+            .add_instrument(&InstrumentAny::FuturesContract(future))
+            .unwrap();
+    }
+
+    let transition_ns = 1_000_000_000;
+    let bar_type = BarType::from("ES.GLBX-1-TICK-LAST-INTERNAL");
+    let params = serde_json::from_value(serde_json::json!({
+        "continuous_future_adjustment_mode": "BACKWARD_SPREAD",
+        "continuous_future_transitions": [{
+            "transition_time_ns": transition_ns,
+            "pre_instrument_id": pre_id.to_string(),
+            "post_instrument_id": post_id.to_string(),
+            "pre_price": "100.00",
+            "post_price": "105.00"
+        }]
+    }))
+    .unwrap();
+    let received = Rc::default();
+    engine
+        .add_actor(ContinuousFutureSubscriber {
+            core: DataActorCore::new(DataActorConfig::default()),
+            bar_type,
+            params,
+            received: Rc::clone(&received),
+        })
+        .unwrap();
+    engine
+        .add_data(
+            vec![
+                trade(pre_id, "100.00", "1", transition_ns),
+                trade(post_id, "200.00", "1", transition_ns),
+                trade(pre_id, "101.00", "1", transition_ns + 1),
+                trade(post_id, "110.00", "1", transition_ns + 1),
+            ],
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+
+    engine.run(None, None, None, false).unwrap();
+
+    let bar = |price: &str, ts: u64| {
+        let price = Price::from(price);
+        Bar::new(
+            bar_type,
+            price,
+            price,
+            price,
+            price,
+            Quantity::from("1"),
+            ts.into(),
+            ts.into(),
+        )
+    };
+
+    assert_eq!(
+        *received.borrow(),
+        [
+            bar("105.00", transition_ns),
+            bar("110.00", transition_ns + 1),
+        ]
     );
 }
 

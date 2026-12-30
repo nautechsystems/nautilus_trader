@@ -173,7 +173,11 @@ interval before that time, and `pre_price` and `post_price` are the contracts' p
 The request path clips each segment to the requested time range and dispatches the segments in
 order. The subscription path uses the engine clock to select the active segment and schedules the
 next remaining transition one nanosecond after its time, so data stamped at the transition that has
-arrived by then reaches the pre contract.
+arrived by then reaches the pre contract. A backtest switches before it replays data stamped one
+nanosecond after the transition.
+
+A catalog applies the segment bounds to `ts_init`. A recorded live bar can close at the transition
+time and carry a later `ts_init`, which leaves it outside the pre contract's segment.
 
 A live feed can deliver data stamped at the transition after the switch. The engine then drops the
 pre contract's data and uses the post contract's. A transition time while the market is closed, for

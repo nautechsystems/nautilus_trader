@@ -102,7 +102,7 @@ use nautilus_common::{
         switchboard::{self, MessagingSwitchboard},
     },
     runner::get_data_cmd_sender,
-    timer::{TimeEvent, TimeEventCallback},
+    timer::{TimeEvent, TimeEventCallback, TimeEventHandler},
 };
 use nautilus_core::{
     DurationNanos, Params, UUID4, UnixNanos, WeakCell,

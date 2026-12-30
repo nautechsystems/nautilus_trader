@@ -1108,7 +1108,7 @@ impl BacktestEngine {
 
             if ts_init > self.last_ns {
                 self.advance_time_impl(ts_init)?;
-                ran_pre_data_timers = self.run_pre_data_bar_timers(ts_init)?;
+                ran_pre_data_timers = self.run_pre_data_timers(ts_init)?;
             }
 
             // A timer fired during clock advance may have requested shutdown,
@@ -2451,7 +2451,7 @@ impl BacktestEngine {
         Ok(())
     }
 
-    fn run_pre_data_bar_timers(&mut self, ts_now: UnixNanos) -> anyhow::Result<bool> {
+    fn run_pre_data_timers(&mut self, ts_now: UnixNanos) -> anyhow::Result<bool> {
         if self.kernel.is_shutdown_requested() || self.accumulator.peek_next_time() != Some(ts_now)
         {
             return Ok(false);
@@ -2459,17 +2459,17 @@ impl BacktestEngine {
 
         let handlers = {
             let data_engine = self.kernel.data_engine.borrow();
-            if data_engine.config().time_bars_interval_type != BarIntervalType::RightOpen {
-                return Ok(false);
-            }
-
+            let is_right_open =
+                data_engine.config().time_bars_interval_type == BarIntervalType::RightOpen;
             let replayed = OnceCell::new();
             self.accumulator.take_at(ts_now, |handler| {
-                data_engine.is_time_bar_close_before_data(handler, |bar_type| {
-                    replayed
-                        .get_or_init(|| self.data_iterator.internal_bar_types_at(ts_now))
-                        .contains(&bar_type)
-                })
+                data_engine.is_continuous_future_roll(handler)
+                    || (is_right_open
+                        && data_engine.is_time_bar_close_before_data(handler, |bar_type| {
+                            replayed
+                                .get_or_init(|| self.data_iterator.internal_bar_types_at(ts_now))
+                                .contains(&bar_type)
+                        }))
             })
         };
 
