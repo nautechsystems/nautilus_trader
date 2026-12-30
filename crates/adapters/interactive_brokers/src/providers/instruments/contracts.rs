@@ -20,7 +20,7 @@ use dashmap::mapref::entry::Entry;
 use nautilus_core::Params;
 use nautilus_model::types::Currency;
 
-use super::*;
+use super::{chains::AnsweredOptionQueries, *};
 use crate::common::{
     spreads::parse_spread_instrument_id_to_legs,
     symbology::{is_canonical_occ_option_symbol, possible_exchanges_for_instrument},
@@ -664,16 +664,20 @@ impl InteractiveBrokersInstrumentProvider {
                 }
             }
 
+            let mut answered = AnsweredOptionQueries::new();
+
             for underlying in underlyings {
                 let options_exchange =
                     requested_exchange.unwrap_or_else(|| underlying.exchange.as_str());
                 let loaded = self
-                    .fetch_option_chain_by_range(
+                    .fetch_option_chain_rows(
                         client,
                         &underlying,
                         expiry_min.as_deref(),
                         expiry_max.as_deref(),
                         Some(options_exchange),
+                        None,
+                        &mut answered,
                     )
                     .await?;
                 log::debug!(
@@ -956,6 +960,7 @@ impl InteractiveBrokersInstrumentProvider {
             underlyings.dedup_by_key(|contract| contract.contract_id);
             let expiry_min = expiry_bound_from_days(min);
             let expiry_max = expiry_bound_from_days(max.filter(|&max| max != u32::MAX));
+            let mut answered = AnsweredOptionQueries::new();
 
             for underlying in underlyings {
                 let exchange = option_exchange.as_deref().or_else(|| {
@@ -970,6 +975,7 @@ impl InteractiveBrokersInstrumentProvider {
                         expiry_max.as_deref(),
                         exchange,
                         Some((&mut load, force, timeout)),
+                        &mut answered,
                     )
                     .await
                 {

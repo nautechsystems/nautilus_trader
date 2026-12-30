@@ -4010,3 +4010,283 @@ fn test_position_report_coverage_excludes_forex(
         expected
     );
 }
+
+// Serves the ES continuous future with the futures ESH7 (501) and ESM7 (502). Each of `months`
+// lists a put on both futures, expiring on `expiry`. The first request of `rejected_month` ends
+// in error 200 after one row. Returns each request: the underlying's contract ID of an option
+// chain request (278), and the security type, symbol, contract month, exchange, and currency of
+// a contract details request (209)
+async fn serve_es_option_chain(
+    listener: tokio::net::TcpListener,
+    expiry: String,
+    months: [String; 2],
+    rejected_month: Option<String>,
+) -> Vec<String> {
+    use tokio::io::AsyncWriteExt;
+
+    use crate::stubs::{
+        accept_fake_tws, error_frame, frame_message_id, proto_bytes_field, proto_double_field,
+        proto_frame, proto_varint_field, read_ib_frame,
+    };
+
+    let future = |contract_id: u64, sec_type: &str, local: &str| {
+        let mut contract = Vec::new();
+        proto_varint_field(&mut contract, 1, contract_id);
+        proto_bytes_field(&mut contract, 2, b"ES");
+        proto_bytes_field(&mut contract, 3, sec_type.as_bytes());
+        proto_bytes_field(&mut contract, 4, b"20991217");
+        proto_double_field(&mut contract, 7, 50.0);
+        proto_bytes_field(&mut contract, 8, b"CME");
+        proto_bytes_field(&mut contract, 10, b"USD");
+        proto_bytes_field(&mut contract, 11, local.as_bytes());
+        proto_bytes_field(&mut contract, 12, b"ES");
+        let mut details = Vec::new();
+        proto_bytes_field(&mut details, 2, b"0.25");
+        proto_varint_field(&mut details, 5, 1);
+        proto_bytes_field(&mut details, 19, b"ES");
+        (contract, details)
+    };
+    let option = |contract_id: u64, underlying_id: u64, local: &str, strike: f64| {
+        let mut contract = Vec::new();
+        proto_varint_field(&mut contract, 1, contract_id);
+        proto_bytes_field(&mut contract, 2, b"ES");
+        proto_bytes_field(&mut contract, 3, b"FOP");
+        proto_bytes_field(&mut contract, 4, expiry.as_bytes());
+        proto_double_field(&mut contract, 5, strike);
+        proto_bytes_field(&mut contract, 6, b"P");
+        proto_double_field(&mut contract, 7, 50.0);
+        proto_bytes_field(&mut contract, 8, b"CME");
+        proto_bytes_field(&mut contract, 10, b"USD");
+        proto_bytes_field(&mut contract, 11, local.as_bytes());
+        proto_bytes_field(&mut contract, 12, b"ES");
+        let mut details = Vec::new();
+        proto_bytes_field(&mut details, 2, b"0.25");
+        proto_varint_field(&mut details, 6, underlying_id);
+        proto_bytes_field(&mut details, 19, b"ES");
+        proto_bytes_field(&mut details, 20, b"FUT");
+        proto_bytes_field(&mut details, 22, expiry.as_bytes());
+        (contract, details)
+    };
+
+    let mut socket = accept_fake_tws(&listener).await;
+    let mut requested = Vec::new();
+    let mut rejected_month = rejected_month;
+
+    while let Some(frame) = read_ib_frame(&mut socket).await {
+        let message_id = frame_message_id(&frame);
+
+        if message_id != 209 && message_id != 278 {
+            continue;
+        }
+        let body = &frame[4..];
+        let mut pos = 1;
+        let request_id = read_proto_varint(body, &mut pos);
+        let mut end = Vec::new();
+        proto_varint_field(&mut end, 1, request_id);
+
+        if message_id == 278 {
+            let mut underlying_id = 0;
+
+            while pos < body.len() {
+                let key = read_proto_varint(body, &mut pos);
+                if key & 7 == 2 {
+                    let length = read_proto_varint(body, &mut pos) as usize;
+                    pos += length;
+                } else {
+                    underlying_id = read_proto_varint(body, &mut pos);
+                }
+            }
+            requested.push(format!("chain {underlying_id}"));
+            socket.write_all(&proto_frame(276, &end)).await.unwrap();
+            continue;
+        }
+
+        assert_eq!(body[pos], 0x12);
+        pos += 1;
+        let length = read_proto_varint(body, &mut pos) as usize;
+        let fields = proto_string_fields(&body[pos..pos + length]);
+        let field = |number| fields.get(&number).cloned().unwrap_or_default();
+        let (sec_type, month) = (field(3), field(4));
+        requested.push(format!(
+            "{sec_type} {} {month} {} {}",
+            field(2),
+            field(8),
+            field(10)
+        ));
+
+        let mut rows = match sec_type.as_str() {
+            "CONTFUT" => vec![future(500, "CONTFUT", "ES")],
+            "FUT" => vec![future(501, "FUT", "ESH7"), future(502, "FUT", "ESM7")],
+            _ if month == months[0] => vec![
+                option(601, 501, "ESH7 P5000", 5000.0),
+                option(602, 502, "ESM7 P5000", 5000.0),
+            ],
+            _ if month == months[1] => vec![
+                option(611, 501, "ESH7 P5100", 5100.0),
+                option(612, 502, "ESM7 P5100", 5100.0),
+            ],
+            _ => panic!("unexpected {sec_type} request for month {month:?}"),
+        };
+        let last = if rejected_month.as_ref() == Some(&month) {
+            rejected_month = None;
+            rows.truncate(1);
+            error_frame(request_id as i32, 200, "No security definition")
+        } else {
+            proto_frame(252, &end)
+        };
+
+        for (contract, details) in rows {
+            let row = contract_data_frame(request_id, &contract, &details);
+            socket.write_all(&row).await.unwrap();
+        }
+        socket.write_all(&last).await.unwrap();
+    }
+    requested
+}
+
+// Returns the contract ID of each loaded instrument, in load order. An instrument ID takes its
+// futures year from the option's expiry date, which these tests set to today
+fn contract_ids(
+    provider: &InteractiveBrokersInstrumentProvider,
+    instrument_ids: &[InstrumentId],
+) -> Vec<i32> {
+    instrument_ids
+        .iter()
+        .map(|id| {
+            provider
+                .instrument_id_to_ib_contract(id)
+                .unwrap()
+                .contract_id
+        })
+        .collect()
+}
+
+// Returns today's date and the two contract months an options window that ends today asks a
+// futures chain for
+fn es_option_window() -> (String, [String; 2]) {
+    let today = Offset::UTC.to_datetime(Timestamp::now()).date();
+    let next = today
+        .first_of_month()
+        .checked_add(Span::new().months(1))
+        .unwrap();
+    (
+        today.strftime("%Y%m%d").to_string(),
+        [today, next].map(|date| date.strftime("%Y%m").to_string()),
+    )
+}
+
+fn es_continuous_future() -> Contract {
+    parse_contract_with_legs(&serde_json::json!({
+        "conId": 500, "secType": "CONTFUT", "symbol": "ES", "exchange": "CME", "currency": "USD",
+    }))
+    .unwrap()
+}
+
+#[rstest]
+#[case::complete(false)]
+#[case::rejected_first_month(true)]
+#[tokio::test]
+async fn test_startup_option_chain_downloads_each_list_once(#[case] rejected: bool) {
+    let (expiry, months) = es_option_window();
+    let rejected_month = rejected.then(|| months[0].clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(serve_es_option_chain(
+        listener,
+        expiry,
+        months.clone(),
+        rejected_month,
+    ));
+    let provider = default_provider();
+    let client = ibapi::Client::connect(&address.to_string(), 7)
+        .await
+        .unwrap();
+    let spec = serde_json::json!({"build_options_chain": true, "max_expiry_days": 0});
+
+    let loaded = provider
+        .load_contract_spec(&client, &es_continuous_future(), Some(&spec))
+        .await
+        .unwrap();
+    client.disconnect().await;
+    let requests = server.await.unwrap();
+
+    let [first, second] = &months;
+    let mut expected_requests = vec![
+        "CONTFUT ES  CME USD".to_string(),
+        "FUT ES  CME USD".to_string(),
+        format!("FOP ES {first} CME USD"),
+        format!("FOP ES {second} CME USD"),
+    ];
+    let loaded = contract_ids(&provider, &loaded);
+
+    if rejected {
+        // The future that asks again loads its put of the first month, and the other does not.
+        // The order of the futures is not fixed
+        expected_requests.push(format!("FOP ES {first} CME USD"));
+        assert!(
+            loaded == [611, 602, 612] || loaded == [601, 611, 612],
+            "{loaded:?}"
+        );
+    } else {
+        assert_eq!(loaded, [601, 611, 602, 612]);
+    }
+    assert_eq!(requests, expected_requests);
+}
+
+#[rstest]
+#[case::complete(false)]
+#[case::rejected_first_month(true)]
+#[tokio::test]
+async fn test_requested_option_chain_downloads_each_list_once(#[case] rejected: bool) {
+    let (expiry, months) = es_option_window();
+    let rejected_month = rejected.then(|| months[0].clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(serve_es_option_chain(
+        listener,
+        expiry,
+        months.clone(),
+        rejected_month,
+    ));
+    let provider = default_provider();
+    let client = ibapi::Client::connect(&address.to_string(), 7)
+        .await
+        .unwrap();
+    let spec = serde_json::json!({"build_options_chain": true, "max_expiry_days": 0});
+
+    let load = provider
+        .load_contract_spec_with_failures(
+            &client,
+            &es_continuous_future(),
+            Some(&spec),
+            false,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    client.disconnect().await;
+    let requests = server.await.unwrap();
+
+    let [first, second] = &months;
+    let mut expected_requests = vec![
+        "CONTFUT ES  CME USD".to_string(),
+        "FUT ES  CME USD".to_string(),
+        "chain 501".to_string(),
+        format!("FOP ES {first} CME USD"),
+        format!("FOP ES {second} CME USD"),
+        "chain 502".to_string(),
+    ];
+
+    if rejected {
+        expected_requests.push(format!("FOP ES {first} CME USD"));
+        assert_eq!(load.failures.len(), 1, "{load:?}");
+        assert!(load.failures[0].contains(first.as_str()), "{load:?}");
+    } else {
+        assert!(load.failures.is_empty(), "{load:?}");
+    }
+    assert_eq!(
+        contract_ids(&provider, &load.instrument_ids),
+        [601, 611, 602, 612]
+    );
+    assert_eq!(requests, expected_requests);
+}

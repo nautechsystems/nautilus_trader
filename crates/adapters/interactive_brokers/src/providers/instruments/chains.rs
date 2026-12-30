@@ -24,6 +24,10 @@ use super::{
 };
 use crate::common::symbology::is_canonical_occ_option_symbol;
 
+// The option queries one load had answered in full, with their rows. An option query names no
+// underlying future, so the futures of a chain send equal ones
+pub(super) type AnsweredOptionQueries = Vec<(Contract, Vec<ContractDetailsWithLastTrade>)>;
+
 impl InteractiveBrokersInstrumentProvider {
     pub(super) fn resolve_spread_instrument_id_for_contract(
         &self,
@@ -487,6 +491,7 @@ impl InteractiveBrokersInstrumentProvider {
             expiry_max,
             option_chain_exchange,
             None,
+            &mut AnsweredOptionQueries::new(),
         )
         .await
     }
@@ -500,6 +505,7 @@ impl InteractiveBrokersInstrumentProvider {
         expiry_max: Option<&str>,
         option_chain_exchange: Option<&str>,
         mut data_request: Option<(&mut ContractSpecLoad, bool, Duration)>,
+        answered: &mut AnsweredOptionQueries,
     ) -> anyhow::Result<usize> {
         let exchange = option_chain_exchange.unwrap_or_else(|| underlying.exchange.as_str());
         log::debug!(
@@ -599,7 +605,9 @@ impl InteractiveBrokersInstrumentProvider {
             let expiry = expiry_text(&query.last_trade_date_or_contract_month);
             let (rows, completion) = if let Some((load, _, timeout)) = data_request.as_mut() {
                 if let Some(date) = date_query.as_ref() {
-                    let (mut rows, completion) = contract_rows(client, date, *timeout).await;
+                    let (mut rows, completion) =
+                        option_contract_rows(client, date, *timeout, answered).await;
+
                     match completion {
                         Err(e) if !e.is_connection_lost() => {
                             if !rows.is_empty() {
@@ -608,17 +616,19 @@ impl InteractiveBrokersInstrumentProvider {
                                 ));
                             }
                             let (mut fallback, completion) =
-                                contract_rows(client, &query, *timeout).await;
+                                option_contract_rows(client, &query, *timeout, answered).await;
                             rows.append(&mut fallback);
                             (rows, completion)
                         }
                         completion => (rows, completion),
                     }
                 } else {
-                    contract_rows(client, &query, *timeout).await
+                    option_contract_rows(client, &query, *timeout, answered).await
                 }
             } else {
-                match fetch_option_contract_details(client, &query, date_query.as_ref()).await {
+                match fetch_option_contract_details(client, &query, date_query.as_ref(), answered)
+                    .await
+                {
                     Ok(rows) => (rows, Ok(())),
                     Err(e)
                         if e.is_connection_lost()
@@ -1022,13 +1032,41 @@ async fn option_chain_snapshot(
     }
 }
 
+fn answered_rows(
+    answered: &AnsweredOptionQueries,
+    query: &Contract,
+) -> Option<Vec<ContractDetailsWithLastTrade>> {
+    answered
+        .iter()
+        .find(|(sent, _)| sent == query)
+        .map(|(_, rows)| rows.clone())
+}
+
+async fn option_contract_rows(
+    client: &ibapi::Client,
+    query: &Contract,
+    timeout: Duration,
+    answered: &mut AnsweredOptionQueries,
+) -> (Vec<ContractDetailsWithLastTrade>, Result<(), ibapi::Error>) {
+    if let Some(rows) = answered_rows(answered, query) {
+        return (rows, Ok(()));
+    }
+
+    let (rows, completion) = contract_rows(client, query, timeout).await;
+    if completion.is_ok() {
+        answered.push((query.clone(), rows.clone()));
+    }
+    (rows, completion)
+}
+
 async fn fetch_option_contract_details(
     client: &ibapi::Client,
     query: &Contract,
     date_query: Option<&Contract>,
+    answered: &mut AnsweredOptionQueries,
 ) -> Result<Vec<ContractDetailsWithLastTrade>, ibapi::Error> {
     if let Some(date_query) = date_query {
-        match request_option_contract_details(client, date_query).await {
+        match request_option_contract_details(client, date_query, answered).await {
             Err(e) if !e.is_connection_lost() => {
                 let expiry = expiry_text(&date_query.last_trade_date_or_contract_month);
                 log::warn!("Failed to fetch option contract details for date {expiry:?}: {e}");
@@ -1037,13 +1075,18 @@ async fn fetch_option_contract_details(
         }
     }
 
-    request_option_contract_details(client, query).await
+    request_option_contract_details(client, query, answered).await
 }
 
 async fn request_option_contract_details(
     client: &ibapi::Client,
     query: &Contract,
+    answered: &mut AnsweredOptionQueries,
 ) -> Result<Vec<ContractDetailsWithLastTrade>, ibapi::Error> {
+    if let Some(rows) = answered_rows(answered, query) {
+        return Ok(rows);
+    }
+
     let expiry = expiry_text(&query.last_trade_date_or_contract_month);
     let symbol = query.symbol.as_str();
     let exchange = query.exchange.as_str();
@@ -1057,6 +1100,7 @@ async fn request_option_contract_details(
         "Received {} raw option contract details for {symbol}.{exchange} expiry {expiry:?}",
         details.len(),
     );
+    answered.push((query.clone(), details.clone()));
     Ok(details)
 }
 
