@@ -11649,14 +11649,17 @@ fn capture_order_events(
 }
 
 #[rstest]
-#[case::direct("direct")]
-#[case::instrument_update("instrument_update")]
-#[case::instrument_close("instrument_close")]
+#[case::direct("direct", TimeInForce::Gtc, OrderStatus::Canceled)]
+#[case::instrument_update("instrument_update", TimeInForce::Gtc, OrderStatus::Canceled)]
+#[case::instrument_close("instrument_close", TimeInForce::Gtc, OrderStatus::Canceled)]
+#[case::session_close("session_close", TimeInForce::Day, OrderStatus::Expired)]
 fn test_cross_instrument_oto_cancel_does_not_replay_cached_market(
     trader_id: TraderId,
     account_id: AccountId,
     instrument: InstrumentAny,
     #[case] cause: &str,
+    #[case] time_in_force: TimeInForce,
+    #[case] parent_status: OrderStatus,
 ) {
     *msgbus::get_message_bus().borrow_mut() = MessageBus::default();
 
@@ -11691,6 +11694,7 @@ fn test_cross_instrument_oto_cancel_does_not_replay_cached_market(
     let child_id = ClientOrderId::from("OTO-CANCEL-CHILD");
     let resting_id = ClientOrderId::from("RESTING");
     let parent = OrderTestBuilder::new(OrderType::Limit)
+        .time_in_force(time_in_force)
         .trader_id(trader_id)
         .instrument_id(instrument.id())
         .client_order_id(parent_id)
@@ -11787,6 +11791,24 @@ fn test_cross_instrument_oto_cancel_does_not_replay_cached_market(
         "instrument_close" => {
             publish_expired_close(&context.test_clock, &instrument, Price::from("1500.00"), 2);
         }
+        "session_close" => {
+            context.test_clock.borrow_mut().set_time(2.into());
+            let status = InstrumentStatus::new(
+                instrument.id(),
+                MarketStatusAction::Close,
+                2.into(),
+                2.into(),
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            msgbus::publish_any(
+                nautilus_common::msgbus::switchboard::get_instrument_status_topic(instrument.id()),
+                &status,
+            );
+        }
         _ => unreachable!(),
     }
 
@@ -11816,7 +11838,7 @@ fn test_cross_instrument_oto_cancel_does_not_replay_cached_market(
     );
     assert_eq!(
         context.cache.borrow().order(&parent_id).unwrap().status(),
-        OrderStatus::Canceled
+        parent_status
     );
     assert_eq!(
         context.cache.borrow().order(&child_id).unwrap().status(),

@@ -46,7 +46,7 @@ pub struct MatchingOrders {
     pub(super) pending_oto_order_ids: Rc<RefCell<IndexSet<ClientOrderId>>>,
     pub(super) released_oto_order_ids: Rc<RefCell<IndexSet<ClientOrderId>>>,
     pub(super) rejected_oto_parent_ids: Rc<RefCell<IndexSet<ClientOrderId>>>,
-    pub(super) closed_oto_order_ids: Rc<RefCell<IndexSet<ClientOrderId>>>,
+    pub(super) pending_terminal_order_ids: Rc<RefCell<IndexSet<ClientOrderId>>>,
     pub(super) commands: Rc<RefCell<VecDeque<OtoCommand>>>,
 }
 
@@ -68,7 +68,7 @@ pub enum OtoCommand {
         parent_order_id: ClientOrderId,
         quantity: Quantity,
     },
-    /// Cancels a child ahead of all queued commands.
+    /// Cancels a linked order ahead of all queued commands.
     ///
     /// `cancel_contingencies` controls cancellation of linked orders. The cascade skips the linked
     /// order IDs in `excluded`.
@@ -109,7 +109,7 @@ impl MatchingOrders {
         self.pending_oto_order_ids.borrow_mut().retain(keep);
         self.released_oto_order_ids.borrow_mut().retain(keep);
         self.rejected_oto_parent_ids.borrow_mut().retain(keep);
-        self.closed_oto_order_ids.borrow_mut().retain(keep);
+        self.pending_terminal_order_ids.borrow_mut().retain(keep);
         self.commands.borrow_mut().retain(|command| {
             command.instrument_id() != instrument_id && !matches!(command,
                 OtoCommand::Release { parent_instrument_id, .. } if *parent_instrument_id == instrument_id)
@@ -172,7 +172,7 @@ mod tests {
             orders.pending_oto_order_ids.borrow_mut().insert(id);
             orders.released_oto_order_ids.borrow_mut().insert(id);
             orders.rejected_oto_parent_ids.borrow_mut().insert(id);
-            orders.closed_oto_order_ids.borrow_mut().insert(id);
+            orders.pending_terminal_order_ids.borrow_mut().insert(id);
         }
 
         orders.commands.borrow_mut().push_back(OtoCommand::Release {
@@ -224,7 +224,7 @@ mod tests {
             IndexSet::from([second_id])
         );
         assert_eq!(
-            *orders.closed_oto_order_ids.borrow(),
+            *orders.pending_terminal_order_ids.borrow(),
             IndexSet::from([second_id])
         );
 

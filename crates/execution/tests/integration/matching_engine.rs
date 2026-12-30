@@ -945,7 +945,7 @@ fn test_process_order_rejects_when_market_not_open_and_accepts_after_reopen(
 ) {
     let mut engine =
         get_order_matching_engine_l2(instrument_eth_usdt.clone(), None, None, None, None);
-    engine.process_status(close_action);
+    engine.process_status(close_action, UnixNanos::default());
     assert_eq!(engine.market_status, expected_status);
 
     let rejected_client_order_id = ClientOrderId::from("O-19700101-000000-001-001-1");
@@ -970,7 +970,7 @@ fn test_process_order_rejects_when_market_not_open_and_accepts_after_reopen(
     assert!(!engine.order_exists(rejected_client_order_id));
 
     clear_order_event_handler_messages(&order_event_handler);
-    engine.process_status(MarketStatusAction::Trading);
+    engine.process_status(MarketStatusAction::Trading, UnixNanos::default());
     assert_eq!(engine.market_status, MarketStatus::Open);
 
     let accepted_client_order_id = ClientOrderId::from("O-19700101-000000-001-001-2");
@@ -1066,7 +1066,7 @@ fn test_process_modify_rejects_when_market_not_open_and_applies_after_reopen(
         )
     };
 
-    engine.process_status(close_action);
+    engine.process_status(close_action, UnixNanos::default());
     assert_eq!(engine.market_status, expected_status);
 
     // Crossing the bid the market left (1500.00), then not crossing it
@@ -1096,7 +1096,7 @@ fn test_process_modify_rejects_when_market_not_open_and_applies_after_reopen(
         clear_order_event_handler_messages(&order_event_handler);
     }
 
-    engine.process_status(MarketStatusAction::Trading);
+    engine.process_status(MarketStatusAction::Trading, UnixNanos::default());
     assert_eq!(engine.market_status, MarketStatus::Open);
     engine.process_modify(&modify("1499.00"), account_id);
 
@@ -1122,7 +1122,7 @@ fn test_reset_restores_market_status_after_venue_status(
     instrument_eth_usdt: InstrumentAny,
 ) {
     let mut engine = get_order_matching_engine_l2(instrument_eth_usdt, None, None, None, None);
-    engine.process_status(close_action);
+    engine.process_status(close_action, UnixNanos::default());
     assert_eq!(engine.market_status, expected_status);
 
     engine.reset();
@@ -1151,7 +1151,7 @@ fn test_market_status_pause_blocks_matching_until_trading_resumes(
     engine_l2.process_order(&mut resting_bid, account_id);
     clear_order_event_handler_messages(&order_event_handler);
 
-    engine_l2.process_status(MarketStatusAction::Pause);
+    engine_l2.process_status(MarketStatusAction::Pause, UnixNanos::default());
     assert_eq!(engine_l2.market_status, MarketStatus::Paused);
 
     let matching_ask = OrderBookDeltaTestBuilder::new(instrument_eth_usdt.id())
@@ -1174,7 +1174,7 @@ fn test_market_status_pause_blocks_matching_until_trading_resumes(
     );
     assert!(engine_l2.order_exists(resting_bid_id));
 
-    engine_l2.process_status(MarketStatusAction::Trading);
+    engine_l2.process_status(MarketStatusAction::Trading, UnixNanos::default());
     engine_l2.iterate(UnixNanos::from(2_u64), AggressorSide::NoAggressor);
 
     let resumed_messages = get_order_event_handler_messages(&order_event_handler);
@@ -2105,7 +2105,7 @@ fn test_l2_delete_final_ask_does_not_trigger_stop_limit_from_stale_touch(
 fn process_stale_ask_deletion(engine: &mut OrderMatchingEngine, instrument_id: InstrumentId) {
     // While paused, publish an opposing touch. The iteration cannot match,
     // but its final synchronization stores the ask in the matching core.
-    engine.process_status(MarketStatusAction::Pause);
+    engine.process_status(MarketStatusAction::Pause, UnixNanos::default());
     let add_ask = OrderBookDeltaTestBuilder::new(instrument_id)
         .book_action(BookAction::Add)
         .book_order(BookOrder::new(
@@ -2121,7 +2121,7 @@ fn process_stale_ask_deletion(engine: &mut OrderMatchingEngine, instrument_id: I
 
     // Reopen without iterating, then delete the final ask. The delete invokes
     // one iteration and must clear the stale ask before matching.
-    engine.process_status(MarketStatusAction::Trading);
+    engine.process_status(MarketStatusAction::Trading, UnixNanos::default());
     let delete_ask = OrderBookDeltaTestBuilder::new(instrument_id)
         .book_action(BookAction::Delete)
         .book_order(BookOrder::new(
@@ -6094,8 +6094,8 @@ fn test_modify_trailing_stop_validates_trigger_with_stop_semantics(
     );
 
     if reopened {
-        engine_l2.process_status(MarketStatusAction::Close);
-        engine_l2.process_status(MarketStatusAction::Trading);
+        engine_l2.process_status(MarketStatusAction::Close, UnixNanos::default());
+        engine_l2.process_status(MarketStatusAction::Trading, UnixNanos::default());
     }
 
     clear_order_event_handler_messages(&order_event_handler);
@@ -6315,8 +6315,8 @@ fn test_trailing_stop_in_market_submission_policy(
     );
 
     if reopened {
-        engine_l2.process_status(MarketStatusAction::Close);
-        engine_l2.process_status(MarketStatusAction::Trading);
+        engine_l2.process_status(MarketStatusAction::Close, UnixNanos::default());
+        engine_l2.process_status(MarketStatusAction::Trading, UnixNanos::default());
     }
 
     let (activation_in, activation_out, trigger_in, trigger_out) = match side {
@@ -12045,7 +12045,7 @@ fn test_trade_tick_without_trade_execution_maintains_trailing_stop_without_filli
         .build();
     engine_l2.process_order(&mut bid_ask_stop, account_id);
 
-    engine_l2.process_status(MarketStatusAction::Pause);
+    engine_l2.process_status(MarketStatusAction::Pause, UnixNanos::default());
     let triggering_bid = OrderBookDeltaTestBuilder::new(instrument_eth_usdt.id())
         .book_action(BookAction::Add)
         .book_order(BookOrder::new(
@@ -12066,7 +12066,7 @@ fn test_trade_tick_without_trade_execution_maintains_trailing_stop_without_filli
         ))
         .build();
     engine_l2.process_order_book_delta(&crossing_delta).unwrap();
-    engine_l2.process_status(MarketStatusAction::Trading);
+    engine_l2.process_status(MarketStatusAction::Trading, UnixNanos::default());
     clear_order_event_handler_messages(&order_event_handler);
 
     let favorable_trade = TradeTick::new(
@@ -20656,11 +20656,11 @@ fn test_oto_child_released_by_contract_expired_close_is_rejected(account_id: Acc
     engine.process_order(&mut parent, account_id);
 
     // Make the resting parent marketable while paused so the contract close matches it
-    engine.process_status(MarketStatusAction::Pause);
+    engine.process_status(MarketStatusAction::Pause, UnixNanos::default());
     engine
         .process_order_book_delta(&es_book_delta(instrument_id, OrderSide::Sell, "4500.00"))
         .unwrap();
-    engine.process_status(MarketStatusAction::Trading);
+    engine.process_status(MarketStatusAction::Trading, UnixNanos::default());
     clear_order_event_handler_messages(&order_event_handler);
 
     engine.process_instrument_close(es_contract_expired(instrument_id));
@@ -31578,6 +31578,10 @@ fn test_ouo_modify_normalizes_sibling_quantity(
     );
     let mut other_engine =
         get_order_matching_engine_l2(other.clone(), None, Some(cache.clone()), None, Some(config));
+    let matching_orders = MatchingOrders::default();
+    engine.set_matching_orders(matching_orders.clone());
+    other_engine.set_matching_orders(matching_orders.clone());
+
     let sibling_id = ClientOrderId::from("O-SIBLING");
     let source_id = ClientOrderId::from("O-SOURCE");
     let mut sibling = OrderTestBuilder::new(OrderType::Limit)
@@ -31617,11 +31621,21 @@ fn test_ouo_modify_normalizes_sibling_quantity(
         account_id,
     );
 
+    // Deliver the linked cancellation to the sibling's book, as the venue does.
+    while let Some(command) = matching_orders.pop_command() {
+        assert_eq!(command.instrument_id(), other_engine.instrument.id());
+        other_engine.process_oto_command(&command);
+    }
+
     let cache = cache.borrow();
     let sibling = cache.order(&sibling_id).unwrap();
     assert_eq!(sibling.filled_qty(), Quantity::from(prior_fill));
     assert_eq!(sibling.quantity(), Quantity::from(expected_sibling_total));
     assert_eq!(sibling.status(), expected_status);
+    assert_eq!(
+        other_engine.order_exists(sibling_id),
+        expected_status != OrderStatus::Canceled
+    );
     assert_eq!(
         cache.order(&source_id).unwrap().quantity(),
         Quantity::from(new_quantity)

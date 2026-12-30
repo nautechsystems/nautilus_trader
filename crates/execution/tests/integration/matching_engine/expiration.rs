@@ -16,6 +16,517 @@
 use super::*;
 
 #[rstest]
+#[case::pause(MarketStatusAction::Pause, MarketStatus::Paused)]
+#[case::suspend(MarketStatusAction::Suspend, MarketStatus::Suspended)]
+#[case::halt(MarketStatusAction::Halt, MarketStatus::Closed)]
+fn test_repeated_interruption_prevents_stale_reopen(
+    instrument_eth_usdt: InstrumentAny,
+    #[case] action: MarketStatusAction,
+    #[case] expected: MarketStatus,
+) {
+    let (mut engine, _, _) = bracket_engine(&instrument_eth_usdt, engine_config());
+    engine.process_status(action, 10.into());
+    engine.process_status(action, 30.into());
+    engine.process_status(MarketStatusAction::Trading, 20.into());
+
+    assert_eq!(engine.market_status, expected);
+}
+
+#[rstest]
+#[case::trading(MarketStatusAction::Trading)]
+#[case::pre_open(MarketStatusAction::PreOpen)]
+fn test_day_order_close_ignores_stale_reopen_and_resets(
+    instrument_eth_usdt: InstrumentAny,
+    #[case] reopen: MarketStatusAction,
+) {
+    let (mut engine, _, _) = bracket_engine(&instrument_eth_usdt, engine_config());
+
+    engine.process_status(MarketStatusAction::Close, 20.into());
+    engine.process_status(reopen, 10.into());
+    assert_eq!(engine.market_status, MarketStatus::Closed);
+
+    engine.process_status(reopen, 21.into());
+    assert_eq!(engine.market_status, MarketStatus::Open);
+
+    engine.reset();
+    engine.process_status(MarketStatusAction::Close, 1.into());
+    assert_eq!(engine.market_status, MarketStatus::Closed);
+}
+
+#[rstest]
+fn test_day_order_duplicate_expired_exit_leaves_oto_entry_working(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+    #[values(false, true)] deferred: bool,
+) {
+    let instrument = &instrument_eth_usdt;
+    let exit_id = ClientOrderId::from(BRACKET_SL_ID);
+    let entry = oto_entry(instrument, vec![exit_id]);
+    let entry_id = entry.client_order_id();
+    let exit = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .side(OrderSide::Sell)
+        .price(Price::from("3000.00"))
+        .quantity(Quantity::from("10.000"))
+        .time_in_force(TimeInForce::Day)
+        .reduce_only(true)
+        .client_order_id(exit_id)
+        .parent_order_id(entry_id)
+        .submit(true)
+        .build();
+    let (mut engine, cache, handler) = bracket_engine(instrument, engine_config());
+    submit_orders(&mut engine, account_id, vec![entry, exit]);
+    add_then_remove_liquidity(
+        &mut engine,
+        instrument,
+        OrderSide::Sell,
+        "1500.00",
+        "4.000",
+        1,
+    );
+    let mut accepted = cache.borrow().try_order_owned(&exit_id).unwrap();
+    assert_eq!(accepted.status(), OrderStatus::Accepted);
+    clear_order_event_handler_messages(&handler);
+
+    run_with_dispatch(&mut engine, deferred, |engine| {
+        engine.process_instrument_close(session_close(instrument.id(), 10));
+        assert!(engine.order_exists(entry_id));
+        assert!(!engine.order_exists(exit_id));
+        engine.process_order(&mut accepted, account_id);
+        assert!(engine.order_exists(entry_id));
+    });
+
+    assert_bracket_entry(&cache.borrow(), OrderStatus::PartiallyFilled, "4.000");
+    assert_eq!(
+        event_summaries(&get_order_event_handler_messages(&handler)),
+        vec![(OrderEventType::Expired, exit_id)]
+    );
+}
+
+#[rstest]
+#[case::contract_expiry(false)]
+#[case::cancel_all(true)]
+fn test_day_order_expiry_is_terminal(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+    #[case] cancel_all: bool,
+    #[values(false, true)] deferred: bool,
+) {
+    let instrument = &instrument_eth_usdt;
+    let (mut engine, cache, handler) = bracket_engine(instrument, engine_config());
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .client_order_id(ClientOrderId::from("DAY"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("1.000"))
+        .price(Price::from("1500.00"))
+        .time_in_force(TimeInForce::Day)
+        .submit(true)
+        .build();
+    engine.process_order(&mut order, account_id);
+    let id = order.client_order_id();
+    let accepted = cache.borrow().try_order_owned(&id).unwrap();
+    let account = accepted.account_id().unwrap();
+    clear_order_event_handler_messages(&handler);
+
+    run_with_dispatch(&mut engine, deferred, |engine| {
+        engine.process_instrument_close(session_close(instrument.id(), 1));
+
+        if cancel_all {
+            engine.restore_open_order(&accepted, account);
+            assert!(!engine.order_exists(id));
+        }
+        engine.process_order(&mut accepted.clone(), account);
+        assert!(!engine.order_exists(id));
+
+        if cancel_all {
+            let cancel = CancelAllOrders::new(
+                order.trader_id(),
+                None,
+                order.strategy_id(),
+                instrument.id(),
+                None,
+                UUID4::new(),
+                2.into(),
+                None,
+                None,
+            );
+            engine.process_cancel_all(&cancel, account);
+        } else {
+            engine.process_instrument_close(es_contract_expired(instrument.id()));
+        }
+        engine.restore_open_order(&accepted, account);
+    });
+
+    let events = get_order_event_handler_messages(&handler);
+    assert_eq!(
+        event_summaries(&events),
+        vec![(OrderEventType::Expired, id)]
+    );
+    assert!(!engine.order_exists(id));
+    assert_eq!(
+        cache.borrow().order(&id).unwrap().status(),
+        OrderStatus::Expired
+    );
+}
+
+#[rstest]
+#[case::status(true)]
+#[case::price(false)]
+fn test_day_order_late_session_close_keeps_next_session_tradable(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+    test_clock: Rc<RefCell<VirtualClock>>,
+    #[case] status: bool,
+    #[values(false, true)] deferred: bool,
+) {
+    let instrument = &instrument_eth_usdt;
+    let mut engine = get_order_matching_engine_l2(
+        instrument.clone(),
+        Some(test_clock.clone()),
+        None,
+        None,
+        None,
+    );
+    let handler = order_event_handler_with_cache(engine.cache.clone());
+    let bid = |id: &str| {
+        OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1.000"))
+            .price(Price::from("1500.00"))
+            .time_in_force(TimeInForce::Day)
+            .client_order_id(ClientOrderId::from(id))
+            .submit(true)
+            .build()
+    };
+    let mut previous = bid("PREVIOUS");
+    let mut current = bid("CURRENT");
+    let submitted = bid("INFLIGHT");
+    cache_order(&engine.cache, &submitted);
+
+    run_with_dispatch(&mut engine, deferred, |engine| {
+        test_clock.borrow_mut().set_time(10.into());
+        engine.process_order(&mut previous, account_id);
+        test_clock.borrow_mut().set_time(15.into());
+        engine.process_status(MarketStatusAction::Trading, 15.into());
+        engine.process_order(&mut current, account_id);
+        test_clock.borrow_mut().set_time(20.into());
+        if status {
+            engine.process_status(MarketStatusAction::Close, 10.into());
+        } else {
+            engine.process_instrument_close(session_close(instrument.id(), 10));
+        }
+    });
+
+    assert_eq!(engine.market_status, MarketStatus::Open);
+    assert!(!engine.order_exists(previous.client_order_id()));
+    assert!(engine.order_exists(current.client_order_id()));
+    let events = get_order_event_handler_messages(&handler);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, OrderEventAny::Expired(_)))
+            .count(),
+        1
+    );
+    let cache = engine.cache.borrow();
+    assert_eq!(
+        cache.order(&submitted.client_order_id()).unwrap().status(),
+        OrderStatus::Submitted
+    );
+    assert_eq!(
+        cache.order(&previous.client_order_id()).unwrap().status(),
+        OrderStatus::Expired
+    );
+    assert_eq!(
+        cache.order(&current.client_order_id()).unwrap().status(),
+        OrderStatus::Accepted
+    );
+}
+
+#[rstest]
+fn test_day_order_linked_cancellation_ends_both_orders_once(
+    instrument_eth_usdt: InstrumentAny,
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    account_id: AccountId,
+    #[values(false, true)] deferred: bool,
+    #[values(false, true)] cross_instrument: bool,
+    #[values(ContingencyType::Oco, ContingencyType::Ouo)] contingency: ContingencyType,
+) {
+    let instrument = &instrument_eth_usdt;
+    let other = other_instrument(crypto_perpetual_ethusdt);
+    let (mut engine, cache, handler) = bracket_engine(instrument, engine_config());
+    let mut peer =
+        get_order_matching_engine_l2(other.clone(), None, Some(cache.clone()), None, None);
+    let shared = MatchingOrders::default();
+    engine.set_matching_orders(shared.clone());
+    peer.set_matching_orders(shared.clone());
+    let linked = |instrument_id, id: &str, sibling: &str, side| {
+        OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument_id)
+            .client_order_id(ClientOrderId::from(id))
+            .side(side)
+            .quantity(Quantity::from("1.000"))
+            .price(Price::from("1500.00"))
+            .time_in_force(TimeInForce::Day)
+            .contingency_type(contingency)
+            .linked_order_ids(vec![ClientOrderId::from(sibling)])
+            .submit(true)
+            .build()
+    };
+    let ask_instrument = if cross_instrument { &other } else { instrument };
+    let mut bid = linked(instrument.id(), "BID", "ASK", OrderSide::Buy);
+    let mut ask = linked(ask_instrument.id(), "ASK", "BID", OrderSide::Sell);
+    cache_order(&cache, &ask);
+    engine.process_order(&mut bid, account_id);
+    let seller = if cross_instrument {
+        &mut peer
+    } else {
+        &mut engine
+    };
+    seller.process_order(&mut ask, account_id);
+    assert!(seller.order_exists(ask.client_order_id()));
+    assert!(engine.order_exists(bid.client_order_id()));
+    clear_order_event_handler_messages(&handler);
+
+    run_with_dispatch(&mut engine, deferred, |engine| {
+        engine.process_instrument_close(session_close(instrument.id(), 10));
+        while let Some(command) = shared.pop_command() {
+            assert_eq!(command.instrument_id(), other.id());
+            peer.process_oto_command(&command);
+        }
+        engine.process_status(MarketStatusAction::Close, 10.into());
+    });
+
+    assert!(engine.get_open_orders().is_empty());
+    assert!(peer.get_open_orders().is_empty());
+    let events = get_order_event_handler_messages(&handler);
+    assert_eq!(events.len(), 2);
+    let summary = event_summaries(&events);
+    assert!(summary.contains(&(OrderEventType::Expired, bid.client_order_id())));
+    assert!(summary.contains(&(OrderEventType::Canceled, ask.client_order_id())));
+}
+
+fn session_close(instrument_id: InstrumentId, ts_event: u64) -> InstrumentClose {
+    InstrumentClose::new(
+        instrument_id,
+        Price::from("1500.00"),
+        InstrumentCloseType::EndOfSession,
+        UnixNanos::from(ts_event),
+        UnixNanos::from(20),
+    )
+}
+
+#[rstest]
+#[case::close(Some(MarketStatusAction::Close), false)]
+#[case::post_close(Some(MarketStatusAction::PostClose), false)]
+#[case::end_of_session(None, true)]
+#[case::both(Some(MarketStatusAction::Close), true)]
+fn test_day_order_expires_before_reopen(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+    #[case] close: Option<MarketStatusAction>,
+    #[case] end_of_session: bool,
+    #[values(false, true)] partial: bool,
+    #[values(false, true)] deferred: bool,
+) {
+    let instrument = &instrument_eth_usdt;
+    let config = OrderMatchingEngineConfig {
+        support_gtd_orders: false,
+        ..Default::default()
+    };
+    let (mut engine, cache, handler) = bracket_engine(instrument, config);
+    let mut day = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("1.000"))
+        .price(Price::from("1500.00"))
+        .time_in_force(TimeInForce::Day)
+        .submit(true)
+        .build();
+    let id = day.client_order_id();
+    let ask = |size| {
+        book_delta(
+            instrument,
+            BookAction::Add,
+            OrderSide::Sell,
+            "1500.00",
+            size,
+            1,
+        )
+    };
+
+    if partial {
+        engine.process_order_book_delta(&ask("0.500")).unwrap();
+    }
+
+    run_with_dispatch(&mut engine, deferred, |engine| {
+        engine.process_order(&mut day, account_id);
+        assert!(engine.order_exists(id));
+        if let Some(action) = close {
+            engine.process_status(action, 10.into());
+            assert_eq!(engine.market_status, MarketStatus::Closed);
+        }
+
+        if end_of_session {
+            let status = engine.market_status;
+            engine.process_instrument_close(session_close(instrument.id(), 10));
+            assert_eq!(engine.market_status, status);
+        }
+    });
+
+    assert!(!engine.order_exists(id));
+    engine.process_status(MarketStatusAction::Trading, 20.into());
+    engine.process_order_book_delta(&ask("1.000")).unwrap();
+    let events = get_order_event_handler_messages(&handler);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, OrderEventAny::Expired(_)))
+            .count(),
+        1,
+    );
+    let cache = cache.borrow();
+    let order = cache.order(&id).unwrap();
+    assert_eq!(order.status(), OrderStatus::Expired);
+    let filled = if partial { "0.500" } else { "0.000" };
+    assert_eq!(order.filled_qty(), Quantity::from(filled));
+}
+
+#[rstest]
+#[case::halt(MarketStatusAction::Halt)]
+#[case::pause(MarketStatusAction::Pause)]
+#[case::suspend(MarketStatusAction::Suspend)]
+#[case::pre_close(MarketStatusAction::PreClose)]
+fn test_day_order_survives_interruption_until_close(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+    #[case] action: MarketStatusAction,
+) {
+    let instrument = &instrument_eth_usdt;
+    let (mut engine, cache, _) = bracket_engine(instrument, engine_config());
+    let mut order = |id: &str, tif| {
+        let mut builder = OrderTestBuilder::new(OrderType::StopMarket);
+        builder
+            .instrument_id(instrument.id())
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1.000"))
+            .trigger_price(Price::from("1550.00"))
+            .client_order_id(ClientOrderId::from(id))
+            .time_in_force(tif)
+            .submit(true);
+
+        if tif == TimeInForce::Gtd {
+            builder.expire_time(UnixNanos::from(100));
+        }
+        engine.process_order(&mut builder.build(), account_id);
+    };
+    order("DAY", TimeInForce::Day);
+    order("GTC", TimeInForce::Gtc);
+    order("GTD", TimeInForce::Gtd);
+
+    let mut close = session_close(instrument.id(), 10);
+    close.close_type = InstrumentCloseType::Settlement;
+    engine.process_instrument_close(close);
+    engine.process_instrument_close(session_close(InstrumentId::from("OTHER.BINANCE"), 10));
+    engine.process_status(action, UnixNanos::default());
+    assert_eq!(engine.get_open_orders().len(), 3);
+
+    engine.process_status(MarketStatusAction::Close, UnixNanos::default());
+    assert_eq!(engine.market_status, MarketStatus::Closed);
+    let cache = cache.borrow();
+
+    for (id, status) in [
+        ("DAY", OrderStatus::Expired),
+        ("GTC", OrderStatus::Accepted),
+        ("GTD", OrderStatus::Accepted),
+    ] {
+        let id = ClientOrderId::from(id);
+        assert_eq!(cache.order(&id).unwrap().status(), status);
+        assert_eq!(engine.order_exists(id), status == OrderStatus::Accepted);
+    }
+}
+
+#[rstest]
+#[case::partial("0.500", OrderStatus::Expired)]
+#[case::full("1.000", OrderStatus::Filled)]
+fn test_day_market_order_remainder_at_session_end(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+    #[case] available: &str,
+    #[case] expected: OrderStatus,
+    #[values(false, true)] deferred: bool,
+) {
+    let instrument = &instrument_eth_usdt;
+    let (mut engine, cache, handler) = bracket_engine(instrument, engine_config());
+    engine
+        .process_order_book_delta(&book_delta(
+            instrument,
+            BookAction::Add,
+            OrderSide::Sell,
+            "1500.00",
+            available,
+            1,
+        ))
+        .unwrap();
+    let mut order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(instrument.id())
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("1.000"))
+        .time_in_force(TimeInForce::Day)
+        .submit(true)
+        .build();
+    let id = order.client_order_id();
+
+    run_with_dispatch(&mut engine, deferred, |engine| {
+        engine.process_order(&mut order, account_id);
+        assert!(!engine.order_exists(id));
+        engine.process_status(MarketStatusAction::Close, UnixNanos::default());
+        engine.process_instrument_close(session_close(instrument.id(), 10));
+    });
+
+    let cache = cache.borrow();
+    let order = cache.order(&id).unwrap();
+    assert_eq!(order.status(), expected);
+    assert_eq!(order.filled_qty(), Quantity::from(available));
+    let events = get_order_event_handler_messages(&handler);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, OrderEventAny::Expired(_)))
+            .count(),
+        usize::from(expected == OrderStatus::Expired),
+    );
+}
+
+#[rstest]
+#[case::unfilled(None, OrderStatus::Canceled, "10.000")]
+#[case::partial(Some("4.000"), OrderStatus::Accepted, "4.000")]
+fn test_day_entry_expiry_preserves_protection_for_filled_quantity(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+    #[case] filled: Option<&str>,
+    #[case] status: OrderStatus,
+    #[case] quantity: &str,
+) {
+    let (mut engine, cache, handler) = submit_bracket(
+        &instrument_eth_usdt,
+        account_id,
+        engine_config(),
+        filled,
+        TimeInForce::Day,
+        false,
+    );
+
+    engine.process_status(MarketStatusAction::Close, UnixNanos::default());
+
+    let cache = cache.borrow();
+    assert_bracket_entry(&cache, OrderStatus::Expired, filled.unwrap_or("0.000"));
+    assert_bracket_exits(&cache, &handler, status, quantity);
+}
+
+#[rstest]
 #[case::futures(false, false)]
 #[case::options(true, false)]
 #[case::options_missing_underlying(true, true)]

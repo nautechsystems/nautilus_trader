@@ -1922,7 +1922,7 @@ fn test_deferred_canceled_oto_child_lifecycle(#[case] cache_missing: bool, #[cas
         assert_eq!(
             engine
                 .orders
-                .closed_oto_order_ids
+                .pending_terminal_order_ids
                 .borrow()
                 .iter()
                 .copied()
@@ -1953,7 +1953,7 @@ fn test_deferred_canceled_oto_child_lifecycle(#[case] cache_missing: bool, #[cas
         engine.iterate(UnixNanos::from(4), AggressorSide::NoAggressor);
     }
 
-    assert!(engine.orders.closed_oto_order_ids.borrow().is_empty());
+    assert!(engine.orders.pending_terminal_order_ids.borrow().is_empty());
 }
 
 #[rstest]
@@ -6053,7 +6053,7 @@ fn test_pause_and_suspend_only_change_open_market(
 ) {
     let (mut engine, _) = custom_book_engine(BookType::L2_MBP, false, false);
     engine.market_status = initial;
-    engine.process_status(action);
+    engine.process_status(action, UnixNanos::default());
     assert_eq!(engine.market_status, expected);
 }
 
@@ -7611,7 +7611,7 @@ fn test_parent_modify_does_not_resize_canceled_oto_child() {
     assert!(
         !engine
             .orders
-            .closed_oto_order_ids
+            .pending_terminal_order_ids
             .borrow()
             .contains(&child_id)
     );
