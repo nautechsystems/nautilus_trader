@@ -73,6 +73,7 @@ pub struct OrderFilledSpec {
     pub position_id: Option<PositionId>,
     pub commission: Option<Money>,
     pub info: Option<IndexMap<Ustr, Ustr>>,
+    pub causation_id: Option<UUID4>,
 }
 
 impl<S: order_filled_spec_builder::IsComplete> OrderFilledSpecBuilder<S> {
@@ -102,6 +103,7 @@ impl<S: order_filled_spec_builder::IsComplete> OrderFilledSpecBuilder<S> {
             spec.position_id,
             spec.commission,
             spec.info,
+            spec.causation_id,
         )
     }
 }

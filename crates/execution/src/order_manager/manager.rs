@@ -39,12 +39,6 @@ use ustr::Ustr;
 use super::OrderManagerAction;
 use crate::reconciliation::SNAPSHOT_COVERING_FILL_ID;
 
-struct OuoResize {
-    requested: Quantity,
-    target: Quantity,
-    filled_at_request: Quantity,
-}
-
 /// Manages the lifecycle and state of orders with contingency handling.
 ///
 /// The order manager is responsible for managing local order state, handling
@@ -155,6 +149,7 @@ impl OrderManager {
         position_id: Option<PositionId>,
         client_id: Option<ClientId>,
         correlation_id: Option<UUID4>,
+        causation_id: Option<UUID4>,
     ) -> anyhow::Result<Vec<OrderManagerAction>> {
         let mut actions = Vec::new();
         let order_exists = self.cache.borrow().order_exists(&order.client_order_id());
@@ -180,6 +175,7 @@ impl OrderManager {
             UUID4::new(),
             self.clock.borrow().timestamp_ns(),
             correlation_id,
+            causation_id,
         );
 
         self.cache_submit_order_command(submit.clone());
@@ -297,7 +293,7 @@ impl OrderManager {
             _ => return false,
         };
 
-        let events = order.events();
+        let events = order.events_ref();
 
         let Some(position) = events.iter().position(|event| match event {
             OrderEventAny::ModifyDenied(event) => event.event_id == refusal_id,
@@ -311,7 +307,7 @@ impl OrderManager {
             .iter()
             .rposition(|event| matches!(event, OrderEventAny::Initialized(_)))
             .unwrap_or(0);
-        let prior_events = events[start..position].iter().copied().cloned().collect();
+        let prior_events = events[start..position].to_vec();
 
         let Ok(mut prior) = OrderAny::from_events(prior_events) else {
             return false;
@@ -400,164 +396,17 @@ impl OrderManager {
             return Vec::new();
         };
 
-        let mut actions = Vec::new();
-
         if !self.should_manage_order(&order) || order.is_closed() {
             self.oto_target_quantities.remove(&filled.client_order_id);
             self.ouo_resizes.remove(&filled.client_order_id);
         }
 
         match order.contingency_type() {
-            Some(ContingencyType::Oto) => {
-                let cached_position_id = self
-                    .cache
-                    .borrow()
-                    .position_id(&order.client_order_id())
-                    .copied();
-
-                if let (Some(fill_position_id), Some(cached_position_id)) =
-                    (filled.position_id, cached_position_id)
-                    && fill_position_id != cached_position_id
-                {
-                    log::error!(
-                        "Cannot handle OTO fill: event position {fill_position_id} does not match cached position {cached_position_id}"
-                    );
-                    return actions;
-                }
-
-                let position_id = filled.position_id.or(cached_position_id);
-                let sizing_position_id = position_id.or_else(|| self.snapshot_position_id(&order));
-                let client_id = self
-                    .cache
-                    .borrow()
-                    .client_id(&order.client_order_id())
-                    .copied();
-
-                let (parent_filled_qty, is_spawn_active) = match order.exec_spawn_id() {
-                    Some(spawn_id) => {
-                        let cache = self.cache.borrow();
-                        let Some(filled_qty) = cache.exec_spawn_total_filled_qty(&spawn_id, false)
-                        else {
-                            log::error!("Failed to get spawn filled quantity for {spawn_id}");
-                            return actions;
-                        };
-                        let is_spawn_active = cache
-                            .exec_spawn_total_leaves_qty(&spawn_id, true)
-                            .is_some_and(|leaves_qty| leaves_qty.is_positive());
-                        (filled_qty, is_spawn_active)
-                    }
-                    None => (order.filled_qty(), false),
-                };
-
-                let Some(linked_orders) = order.linked_order_ids() else {
-                    log::error!("No linked orders found for OTO order");
-                    return actions;
-                };
-
-                for client_order_id in linked_orders {
-                    if order.parent_order_id().as_ref() == Some(client_order_id) {
-                        continue;
-                    }
-
-                    let Some(mut child_order) = self.cache.borrow().order_owned(client_order_id)
-                    else {
-                        log::error!(
-                            "Cannot find OTO child order for client_order_id: {client_order_id}"
-                        );
-                        continue;
-                    };
-
-                    if !self.should_manage_order(&child_order) || child_order.is_closed() {
-                        self.oto_target_quantities.remove(client_order_id);
-                        continue;
-                    }
-
-                    // An EXTERNAL correction can size a strategy's child without owning it
-                    let position_id = position_id.or_else(|| {
-                        sizing_position_id.filter(|id| {
-                            self.cache
-                                .borrow()
-                                .position_ref(id)
-                                .is_some_and(|position| {
-                                    position.strategy_id == child_order.strategy_id()
-                                        && position.instrument_id == child_order.instrument_id()
-                                })
-                        })
-                    });
-
-                    if self.active_local && child_order.position_id().is_none() {
-                        child_order.set_position_id(position_id);
-                    }
-
-                    let Some(child_quantity) = self.position_adjusted_oto_quantity(
-                        &order,
-                        &child_order,
-                        parent_filled_qty,
-                        sizing_position_id,
-                    ) else {
-                        continue;
-                    };
-
-                    if child_quantity.is_zero() {
-                        self.oto_target_quantities.remove(client_order_id);
-
-                        if order.is_closed() && !is_spawn_active {
-                            actions.extend(self.cancel_order(&child_order));
-                        }
-                        continue;
-                    }
-
-                    actions.extend(self.sync_oto_quantity(&child_order, child_quantity));
-
-                    if child_quantity.is_positive()
-                        && self.active_local
-                        && !self
-                            .submit_order_commands
-                            .contains_key(&child_order.client_order_id())
-                    {
-                        match self.create_new_submit_order(
-                            &child_order,
-                            position_id,
-                            client_id,
-                            None,
-                        ) {
-                            Ok(new_actions) => actions.extend(new_actions),
-                            Err(e) => log::error!("Failed to create new submit order: {e}"),
-                        }
-                    }
-                }
-            }
-            Some(ContingencyType::Oco) => {
-                let Some(linked_orders) = order.linked_order_ids() else {
-                    log::error!("No linked orders found for OCO order");
-                    return actions;
-                };
-
-                for client_order_id in linked_orders {
-                    let Some(contingent_order) = self.cache.borrow().order_owned(client_order_id)
-                    else {
-                        log::error!(
-                            "Cannot find OCO contingent order for client_order_id: {client_order_id}"
-                        );
-                        continue;
-                    };
-
-                    // Not being managed || Already completed
-                    if !self.should_manage_order(&contingent_order) || contingent_order.is_closed()
-                    {
-                        continue;
-                    }
-
-                    if contingent_order.client_order_id() != order.client_order_id() {
-                        actions.extend(self.cancel_order(&contingent_order));
-                    }
-                }
-            }
-            Some(ContingencyType::Ouo) => actions.extend(self.handle_contingencies(&order)),
-            _ => {}
+            Some(ContingencyType::Oto) => self.handle_oto_filled(&order, filled),
+            Some(ContingencyType::Oco) => self.handle_oco_filled(&order),
+            Some(ContingencyType::Ouo) => self.handle_contingencies(&order),
+            _ => Vec::new(),
         }
-
-        actions
     }
 
     /// Returns cancellation and quantity-update actions for linked orders.
@@ -565,109 +414,57 @@ impl OrderManager {
         self.handle_contingencies_resize(order, false)
     }
 
-    fn handle_contingencies_resize(
-        &mut self,
-        order: &OrderAny,
-        reduce_ouo_only: bool,
-    ) -> Vec<OrderManagerAction> {
-        let mut actions = Vec::new();
-
-        let (filled_qty, leaves_qty, is_spawn_active) =
-            if let Some(exec_spawn_id) = order.exec_spawn_id() {
-                let cache = self.cache.borrow();
-                let Some(filled) = cache.exec_spawn_total_filled_qty(&exec_spawn_id, false) else {
-                    log::error!("Failed to get spawn filled quantity for {exec_spawn_id}");
-                    return actions;
-                };
-                let leaves = cache
-                    .exec_spawn_total_leaves_qty(&exec_spawn_id, true)
-                    .unwrap_or_else(|| Quantity::zero(filled.precision));
-
-                (filled, leaves, leaves.is_positive())
-            } else {
-                (order.filled_qty(), order.leaves_qty(), false)
-            };
-
-        let Some(linked_orders) = order.linked_order_ids() else {
-            log::error!("No linked orders found");
-            return actions;
+    /// Returns quantity-sync actions for linked OTO and OUO orders.
+    pub fn handle_contingencies_update(&mut self, order: &OrderAny) -> Vec<OrderManagerAction> {
+        let Some(quantity) = self.spawn_total_qty(order) else {
+            return Vec::new();
         };
 
-        for client_order_id in linked_orders {
-            if order.contingency_type() == Some(ContingencyType::Oto)
-                && order.parent_order_id().as_ref() == Some(client_order_id)
-            {
-                continue;
-            }
+        if quantity.is_zero() {
+            return Vec::new();
+        }
 
-            let Some(contingent_order) = self.cache.borrow().order_owned(client_order_id) else {
-                log::error!("Cannot find contingent order for client_order_id: {client_order_id}");
+        let contingency_type = order.contingency_type();
+        let oto_filled_qty = if contingency_type == Some(ContingencyType::Oto) {
+            let Some(qty) = self.spawn_filled_qty(order) else {
+                return Vec::new();
+            };
+
+            Some(qty)
+        } else {
+            None
+        };
+
+        let Some(linked_orders) = order.linked_order_ids() else {
+            log::error!("No linked orders found for contingent order");
+            return Vec::new();
+        };
+
+        let ouo_leaves_qty =
+            (contingency_type == Some(ContingencyType::Ouo)).then(|| self.ouo_leaves_qty(order));
+        let mut actions = Vec::new();
+
+        for &client_order_id in linked_orders {
+            let Some(contingent_order) = self.lookup_managed_linked_order(order, client_order_id)
+            else {
                 continue;
             };
 
-            if !self.should_manage_order(&contingent_order) {
-                self.oto_target_quantities.remove(client_order_id);
+            if client_order_id == order.client_order_id() || contingent_order.is_closed() {
+                self.oto_target_quantities.remove(&client_order_id);
                 continue;
             }
 
-            if client_order_id == &order.client_order_id() {
-                continue;
-            }
-
-            if contingent_order.is_closed() {
-                self.submit_order_commands.remove(client_order_id);
-                self.oto_target_quantities.remove(client_order_id);
-                continue;
-            }
-
-            match order.contingency_type() {
-                Some(ContingencyType::Oto) => {
-                    if filled_qty.is_zero()
-                        && order.is_closed()
-                        && (order.exec_spawn_id().is_none() || !is_spawn_active)
-                    {
-                        self.oto_target_quantities.remove(client_order_id);
-                        actions.extend(self.cancel_order(&contingent_order));
-                        continue;
-                    }
-
-                    let position_id = self.oto_parent_position_id(order);
-
-                    let Some(child_quantity) = self.position_adjusted_oto_quantity(
-                        order,
-                        &contingent_order,
-                        filled_qty,
-                        position_id,
-                    ) else {
-                        continue;
-                    };
-
-                    if child_quantity.is_zero() {
-                        self.oto_target_quantities.remove(client_order_id);
-
-                        if order.is_closed()
-                            && (order.exec_spawn_id().is_none() || !is_spawn_active)
-                        {
-                            actions.extend(self.cancel_order(&contingent_order));
-                        }
-                    } else {
-                        actions.extend(self.sync_oto_quantity(&contingent_order, child_quantity));
-                    }
+            match (contingency_type, ouo_leaves_qty) {
+                (Some(ContingencyType::Oto), _) => {
+                    let oto_actions =
+                        self.sync_oto_update(order, &contingent_order, quantity, oto_filled_qty);
+                    actions.extend(oto_actions);
                 }
-                Some(ContingencyType::Oco)
-                    if order.is_closed()
-                        && (order.exec_spawn_id().is_none() || !is_spawn_active) =>
-                {
-                    actions.extend(self.cancel_order(&contingent_order));
-                }
-                Some(ContingencyType::Ouo) => {
-                    actions.extend(self.sync_ouo_after_fill(
-                        order,
-                        &contingent_order,
-                        leaves_qty,
-                        is_spawn_active,
-                        reduce_ouo_only,
-                    ));
+                (Some(ContingencyType::Ouo), Some(leaves_qty)) => {
+                    let ouo_actions =
+                        self.sync_ouo_update(order, &contingent_order, quantity, leaves_qty);
+                    actions.extend(ouo_actions);
                 }
                 _ => {}
             }
@@ -676,65 +473,218 @@ impl OrderManager {
         actions
     }
 
-    /// Returns quantity-sync actions for linked OTO and OUO orders.
-    pub fn handle_contingencies_update(&mut self, order: &OrderAny) -> Vec<OrderManagerAction> {
-        let mut actions = Vec::new();
-        let contingency_type = order.contingency_type();
-
-        let quantity = match order.exec_spawn_id() {
-            Some(exec_spawn_id) => {
-                if let Some(qty) = self
-                    .cache
-                    .borrow()
-                    .exec_spawn_total_quantity(&exec_spawn_id, true)
-                {
-                    qty
-                } else {
-                    log::error!("Failed to get spawn total quantity for {exec_spawn_id}");
-                    return actions;
-                }
-            }
-            None => order.quantity(),
+    fn handle_contingencies_resize(
+        &mut self,
+        order: &OrderAny,
+        reduce_ouo_only: bool,
+    ) -> Vec<OrderManagerAction> {
+        let Some(source) = self.spawn_fill_totals(order) else {
+            return Vec::new();
         };
 
-        if quantity.is_zero() {
-            return actions;
-        }
-
-        let leaves_qty = self.ouo_leaves_qty(order);
-
-        let oto_filled_qty = if contingency_type == Some(ContingencyType::Oto) {
-            Some(match order.exec_spawn_id() {
-                Some(exec_spawn_id) => {
-                    if let Some(qty) = self
-                        .cache
-                        .borrow()
-                        .exec_spawn_total_filled_qty(&exec_spawn_id, false)
-                    {
-                        qty
-                    } else {
-                        log::error!("Failed to get spawn filled quantity for {exec_spawn_id}");
-                        return actions;
-                    }
-                }
-                None => order.filled_qty(),
-            })
-        } else {
-            None
-        };
+        let source_closed = source.is_source_closed(order);
 
         let Some(linked_orders) = order.linked_order_ids() else {
-            log::error!("No linked orders found for contingent order");
-            return actions;
+            log::error!("No linked orders found");
+            return Vec::new();
         };
 
-        for client_order_id in linked_orders {
-            if contingency_type == Some(ContingencyType::Oto)
-                && order.parent_order_id().as_ref() == Some(client_order_id)
-            {
+        let contingency_type = order.contingency_type();
+        let mut actions = Vec::new();
+
+        for &client_order_id in linked_orders {
+            let Some(contingent_order) = self.lookup_managed_linked_order(order, client_order_id)
+            else {
+                continue;
+            };
+
+            if client_order_id == order.client_order_id() {
                 continue;
             }
 
+            if contingent_order.is_closed() {
+                self.submit_order_commands.remove(&client_order_id);
+                self.oto_target_quantities.remove(&client_order_id);
+                continue;
+            }
+
+            match contingency_type {
+                Some(ContingencyType::Oto) => {
+                    let oto_actions = self.sync_oto_contingency(
+                        order,
+                        &contingent_order,
+                        source.filled_qty,
+                        source_closed,
+                    );
+                    actions.extend(oto_actions);
+                }
+                Some(ContingencyType::Oco) if source_closed => {
+                    let cancel_actions = self.cancel_order(&contingent_order);
+                    actions.extend(cancel_actions);
+                }
+                Some(ContingencyType::Ouo) => {
+                    let ouo_actions = self.sync_ouo_after_fill(
+                        order,
+                        &contingent_order,
+                        &source,
+                        reduce_ouo_only,
+                    );
+                    actions.extend(ouo_actions);
+                }
+                _ => {}
+            }
+        }
+
+        actions
+    }
+
+    fn handle_oto_filled(
+        &mut self,
+        order: &OrderAny,
+        filled: &OrderFilled,
+    ) -> Vec<OrderManagerAction> {
+        let cached_position_id = self
+            .cache
+            .borrow()
+            .position_id(&order.client_order_id())
+            .copied();
+
+        if let (Some(fill_position_id), Some(cached_position_id)) =
+            (filled.position_id, cached_position_id)
+            && fill_position_id != cached_position_id
+        {
+            log::error!(
+                "Cannot handle OTO fill: event position {fill_position_id} does not match cached position {cached_position_id}"
+            );
+            return Vec::new();
+        }
+
+        let position_id = filled.position_id.or(cached_position_id);
+        let sizing_position_id = position_id.or_else(|| self.snapshot_position_id(order));
+        let client_id = self
+            .cache
+            .borrow()
+            .client_id(&order.client_order_id())
+            .copied();
+
+        let Some(source) = self.spawn_fill_totals(order) else {
+            return Vec::new();
+        };
+
+        let Some(linked_orders) = order.linked_order_ids() else {
+            log::error!("No linked orders found for OTO order");
+            return Vec::new();
+        };
+
+        let parent_closed = source.is_source_closed(order);
+
+        let ctx = OtoFillContext {
+            position_id,
+            sizing_position_id,
+            client_id,
+            filled_qty: source.filled_qty,
+            parent_closed,
+            causation_id: Some(filled.event_id),
+        };
+
+        let mut actions = Vec::new();
+
+        for client_order_id in linked_orders {
+            if order.parent_order_id().as_ref() == Some(client_order_id) {
+                continue;
+            }
+
+            let Some(child_order) = self.cache.borrow().order_owned(client_order_id) else {
+                log::error!("Cannot find OTO child order for client_order_id: {client_order_id}");
+                continue;
+            };
+
+            if !self.should_manage_order(&child_order) || child_order.is_closed() {
+                self.oto_target_quantities.remove(client_order_id);
+                continue;
+            }
+
+            let child_actions = self.handle_oto_child_filled(order, child_order, &ctx);
+            actions.extend(child_actions);
+        }
+
+        actions
+    }
+
+    fn handle_oto_child_filled(
+        &mut self,
+        parent: &OrderAny,
+        mut child: OrderAny,
+        ctx: &OtoFillContext,
+    ) -> Vec<OrderManagerAction> {
+        let client_order_id = child.client_order_id();
+
+        // An EXTERNAL correction can size a strategy's child without owning it
+        let position_id = ctx.position_id.or_else(|| {
+            ctx.sizing_position_id.filter(|id| {
+                self.cache
+                    .borrow()
+                    .position_ref(id)
+                    .is_some_and(|position| {
+                        position.strategy_id == child.strategy_id()
+                            && position.instrument_id == child.instrument_id()
+                    })
+            })
+        });
+
+        if self.active_local && child.position_id().is_none() {
+            child.set_position_id(position_id);
+        }
+
+        let Some(child_qty) = self.position_adjusted_oto_quantity(
+            parent,
+            &child,
+            ctx.filled_qty,
+            ctx.sizing_position_id,
+        ) else {
+            return Vec::new();
+        };
+
+        if child_qty.is_zero() {
+            self.oto_target_quantities.remove(&client_order_id);
+
+            return if ctx.parent_closed {
+                self.cancel_order(&child)
+            } else {
+                Vec::new()
+            };
+        }
+
+        let mut actions = self.sync_oto_quantity(&child, child_qty);
+
+        if child_qty.is_positive()
+            && self.active_local
+            && !self.submit_order_commands.contains_key(&client_order_id)
+        {
+            match self.create_new_submit_order(
+                &child,
+                position_id,
+                ctx.client_id,
+                None,
+                ctx.causation_id,
+            ) {
+                Ok(new_actions) => actions.extend(new_actions),
+                Err(e) => log::error!("Failed to create new submit order: {e}"),
+            }
+        }
+
+        actions
+    }
+
+    fn handle_oco_filled(&mut self, order: &OrderAny) -> Vec<OrderManagerAction> {
+        let Some(linked_orders) = order.linked_order_ids() else {
+            log::error!("No linked orders found for OCO order");
+            return Vec::new();
+        };
+
+        let mut actions = Vec::new();
+
+        for client_order_id in linked_orders {
             let Some(contingent_order) = self.cache.borrow().order_owned(client_order_id) else {
                 log::error!(
                     "Cannot find OCO contingent order for client_order_id: {client_order_id}"
@@ -742,56 +692,100 @@ impl OrderManager {
                 continue;
             };
 
-            if !self.should_manage_order(&contingent_order) {
-                self.oto_target_quantities.remove(client_order_id);
+            // Not being managed || Already completed
+            if !self.should_manage_order(&contingent_order) || contingent_order.is_closed() {
                 continue;
             }
 
-            if client_order_id == &order.client_order_id() || contingent_order.is_closed() {
-                self.oto_target_quantities.remove(client_order_id);
-                continue;
-            }
-
-            match contingency_type {
-                Some(ContingencyType::Oto) => {
-                    let child_quantity =
-                        if let Some(filled_qty) = oto_filled_qty.filter(Quantity::is_positive) {
-                            let position_id = self.oto_parent_position_id(order);
-
-                            let Some(quantity) = self.position_adjusted_oto_quantity(
-                                order,
-                                &contingent_order,
-                                filled_qty,
-                                position_id,
-                            ) else {
-                                continue;
-                            };
-                            quantity
-                        } else {
-                            quantity
-                        };
-
-                    actions.extend(self.sync_oto_quantity(&contingent_order, child_quantity));
-                }
-                Some(ContingencyType::Ouo)
-                    if Self::has_open_zero_leaves_upsize(order, leaves_qty) => {}
-                Some(ContingencyType::Ouo)
-                    if leaves_qty
-                        == self.ouo_resize_leaves(
-                            &contingent_order,
-                            contingent_order.leaves_qty(),
-                        ) => {}
-                Some(ContingencyType::Ouo) if contingent_order.filled_qty() >= quantity => {
-                    actions.extend(self.cancel_order(&contingent_order));
-                }
-                Some(ContingencyType::Ouo) => {
-                    actions.extend(self.sync_ouo_quantity(&contingent_order, leaves_qty));
-                }
-                _ => {}
+            if contingent_order.client_order_id() != order.client_order_id() {
+                let cancel_actions = self.cancel_order(&contingent_order);
+                actions.extend(cancel_actions);
             }
         }
 
         actions
+    }
+
+    fn lookup_managed_linked_order(
+        &mut self,
+        order: &OrderAny,
+        client_order_id: ClientOrderId,
+    ) -> Option<OrderAny> {
+        if order.contingency_type() == Some(ContingencyType::Oto)
+            && order.parent_order_id() == Some(client_order_id)
+        {
+            return None;
+        }
+
+        let Some(contingent_order) = self.cache.borrow().order_owned(&client_order_id) else {
+            log::error!("Cannot find contingent order for client_order_id: {client_order_id}");
+            return None;
+        };
+
+        if !self.should_manage_order(&contingent_order) {
+            self.oto_target_quantities.remove(&client_order_id);
+            return None;
+        }
+
+        Some(contingent_order)
+    }
+
+    fn sync_oto_contingency(
+        &mut self,
+        order: &OrderAny,
+        child: &OrderAny,
+        filled_qty: Quantity,
+        source_closed: bool,
+    ) -> Vec<OrderManagerAction> {
+        let client_order_id = child.client_order_id();
+        if filled_qty.is_zero() && source_closed {
+            self.oto_target_quantities.remove(&client_order_id);
+            return self.cancel_order(child);
+        }
+
+        let position_id = self.oto_parent_position_id(order);
+
+        let Some(child_qty) =
+            self.position_adjusted_oto_quantity(order, child, filled_qty, position_id)
+        else {
+            return Vec::new();
+        };
+
+        if child_qty.is_zero() {
+            self.oto_target_quantities.remove(&client_order_id);
+
+            return if source_closed {
+                self.cancel_order(child)
+            } else {
+                Vec::new()
+            };
+        }
+
+        self.sync_oto_quantity(child, child_qty)
+    }
+
+    fn sync_oto_update(
+        &mut self,
+        order: &OrderAny,
+        child: &OrderAny,
+        quantity: Quantity,
+        filled_qty: Option<Quantity>,
+    ) -> Vec<OrderManagerAction> {
+        let child_qty = if let Some(filled_qty) = filled_qty.filter(Quantity::is_positive) {
+            let position_id = self.oto_parent_position_id(order);
+
+            let Some(adjusted) =
+                self.position_adjusted_oto_quantity(order, child, filled_qty, position_id)
+            else {
+                return Vec::new();
+            };
+
+            adjusted
+        } else {
+            quantity
+        };
+
+        self.sync_oto_quantity(child, child_qty)
     }
 
     fn handle_terminal_event(
@@ -817,6 +811,79 @@ impl OrderManager {
         }
     }
 
+    fn spawn_fill_totals(&self, order: &OrderAny) -> Option<SpawnFillTotals> {
+        let Some(exec_spawn_id) = order.exec_spawn_id() else {
+            let filled_qty = order.filled_qty();
+            let leaves_qty = order.leaves_qty();
+            return Some(SpawnFillTotals {
+                filled_qty,
+                leaves_qty,
+                is_spawn_active: false,
+            });
+        };
+
+        let cache = self.cache.borrow();
+
+        let Some(filled_qty) = cache.exec_spawn_total_filled_qty(&exec_spawn_id, false) else {
+            log::error!("Failed to get spawn filled quantity for {exec_spawn_id}");
+            return None;
+        };
+
+        let leaves_qty = cache
+            .exec_spawn_total_leaves_qty(&exec_spawn_id, true)
+            .unwrap_or_else(|| Quantity::zero(filled_qty.precision));
+        let is_spawn_active = leaves_qty.is_positive();
+
+        Some(SpawnFillTotals {
+            filled_qty,
+            leaves_qty,
+            is_spawn_active,
+        })
+    }
+
+    fn spawn_total_qty(&self, order: &OrderAny) -> Option<Quantity> {
+        let Some(exec_spawn_id) = order.exec_spawn_id() else {
+            return Some(order.quantity());
+        };
+
+        let total_qty = self
+            .cache
+            .borrow()
+            .exec_spawn_total_quantity(&exec_spawn_id, true);
+
+        if total_qty.is_none() {
+            log::error!("Failed to get spawn total quantity for {exec_spawn_id}");
+        }
+
+        total_qty
+    }
+
+    fn spawn_filled_qty(&self, order: &OrderAny) -> Option<Quantity> {
+        let Some(exec_spawn_id) = order.exec_spawn_id() else {
+            return Some(order.filled_qty());
+        };
+
+        let filled_qty = self
+            .cache
+            .borrow()
+            .exec_spawn_total_filled_qty(&exec_spawn_id, false);
+
+        if filled_qty.is_none() {
+            log::error!("Failed to get spawn filled quantity for {exec_spawn_id}");
+        }
+
+        filled_qty
+    }
+
+    fn is_spawn_active(&self, order: &OrderAny) -> bool {
+        order.exec_spawn_id().is_some_and(|exec_spawn_id| {
+            self.cache
+                .borrow()
+                .exec_spawn_total_leaves_qty(&exec_spawn_id, true)
+                .is_some_and(|leaves_qty| leaves_qty.is_positive())
+        })
+    }
+
     // OUO siblings track the remaining quantity, as when a leg fills
     fn ouo_leaves_qty(&self, order: &OrderAny) -> Quantity {
         match order.exec_spawn_id() {
@@ -832,22 +899,11 @@ impl OrderManager {
     // Uses the closed-source condition `handle_contingencies` applies before canceling linked
     // orders; a reconciliation update can itself close the order, so only a later event counts
     fn is_closed_by_later_event(&self, order: &OrderAny, updated: &OrderUpdated) -> bool {
-        if !order.is_closed() {
+        if !order.is_closed() || self.is_spawn_active(order) {
             return false;
         }
 
-        let is_spawn_active = order.exec_spawn_id().is_some_and(|exec_spawn_id| {
-            self.cache
-                .borrow()
-                .exec_spawn_total_leaves_qty(&exec_spawn_id, true)
-                .is_some_and(|leaves_qty| leaves_qty.is_positive())
-        });
-
-        if is_spawn_active {
-            return false;
-        }
-
-        let events = order.events();
+        let events = order.events_ref();
 
         let Some(position) = events.iter().position(|event| {
             matches!(event, OrderEventAny::Updated(event) if event.event_id == updated.event_id)
@@ -862,7 +918,7 @@ impl OrderManager {
             | OrderEventAny::Canceled(_)
             | OrderEventAny::Expired(_)
             | OrderEventAny::Rejected(_) => true,
-            OrderEventAny::ModifyRejected(_) | OrderEventAny::ModifyDenied(_) => {
+            OrderEventAny::ModifyDenied(_) | OrderEventAny::ModifyRejected(_) => {
                 Self::is_closed_by_refusal(order, event)
             }
             _ => false,
@@ -938,24 +994,32 @@ impl OrderManager {
         let mut has_legacy_fill = false;
 
         for event in parent.events_ref() {
-            if let OrderEventAny::Filled(fill) = event
-                && fill.reconciliation
+            let OrderEventAny::Filled(fill) = event else {
+                continue;
+            };
+
+            let is_matching_fill = fill.reconciliation
                 && fill.position_id.is_none_or(|id| id == position.id)
                 && fill.account_id == position.account_id
                 && fill.instrument_id == position.instrument_id
-                && active_trades.contains(&&fill.trade_id)
-            {
-                if let Some(covering_id) = fill.info.as_ref().and_then(|info| info.get(&key)) {
-                    has_coverage_record = true;
+                && active_trades.contains(&&fill.trade_id);
 
-                    if position.events.iter().any(|position_fill| {
-                        position_fill.event_id.as_str() == covering_id.as_str()
-                    }) {
-                        return true;
-                    }
-                } else if fill.position_id.is_some() {
-                    has_legacy_fill = true;
+            if !is_matching_fill {
+                continue;
+            }
+
+            if let Some(covering_id) = fill.info.as_ref().and_then(|info| info.get(&key)) {
+                has_coverage_record = true;
+
+                if position
+                    .events
+                    .iter()
+                    .any(|position_fill| position_fill.event_id.as_str() == covering_id.as_str())
+                {
+                    return true;
                 }
+            } else if fill.position_id.is_some() {
+                has_legacy_fill = true;
             }
         }
 
@@ -1079,11 +1143,10 @@ impl OrderManager {
         &mut self,
         order: &OrderAny,
         sibling: &OrderAny,
-        leaves_qty: Quantity,
-        is_spawn_active: bool,
+        source: &SpawnFillTotals,
         only_reduce: bool,
     ) -> Vec<OrderManagerAction> {
-        let target_leaves = self.ouo_resize_leaves(order, leaves_qty);
+        let target_leaves = self.ouo_resize_leaves(order, source.leaves_qty);
         if Self::has_open_zero_leaves_upsize(order, target_leaves) {
             return Vec::new();
         }
@@ -1092,10 +1155,32 @@ impl OrderManager {
             return Vec::new();
         }
 
-        if (order.is_closed() && !is_spawn_active) || sibling.filled_qty() >= target_leaves {
+        if source.is_source_closed(order) || sibling.filled_qty() >= target_leaves {
             self.cancel_order(sibling)
         } else {
             self.sync_ouo_quantity(sibling, target_leaves)
+        }
+    }
+
+    fn sync_ouo_update(
+        &mut self,
+        order: &OrderAny,
+        sibling: &OrderAny,
+        quantity: Quantity,
+        leaves_qty: Quantity,
+    ) -> Vec<OrderManagerAction> {
+        if Self::has_open_zero_leaves_upsize(order, leaves_qty) {
+            return Vec::new();
+        }
+
+        if leaves_qty == self.ouo_resize_leaves(sibling, sibling.leaves_qty()) {
+            return Vec::new();
+        }
+
+        if sibling.filled_qty() >= quantity {
+            self.cancel_order(sibling)
+        } else {
+            self.sync_ouo_quantity(sibling, leaves_qty)
         }
     }
 
@@ -1107,15 +1192,19 @@ impl OrderManager {
             && fill_limit > order.filled_qty()
     }
 
+    fn non_working_qty(order: &OrderAny) -> Quantity {
+        order
+            .filled_qty()
+            .saturating_add(order.non_reopened_voided_qty())
+    }
+
     fn ouo_resize_leaves(&self, order: &OrderAny, leaves_qty: Quantity) -> Quantity {
         let Some(resize) = self.ouo_resizes.get(&order.client_order_id()) else {
             return leaves_qty;
         };
 
         let order_leaves = order.leaves_qty();
-        let non_working_qty = order
-            .filled_qty()
-            .saturating_add(order.non_reopened_voided_qty());
+        let non_working_qty = Self::non_working_qty(order);
         let projected = resize
             .target
             .checked_sub(non_working_qty)
@@ -1133,9 +1222,7 @@ impl OrderManager {
         order: &OrderAny,
         leaves_qty: Quantity,
     ) -> Vec<OrderManagerAction> {
-        let non_working_qty = order
-            .filled_qty()
-            .saturating_add(order.non_reopened_voided_qty());
+        let non_working_qty = Self::non_working_qty(order);
 
         let Some(quantity) = non_working_qty.checked_add(leaves_qty) else {
             log::error!(
@@ -1238,4 +1325,31 @@ impl OrderManager {
             Some(self.request_ouo_resize(order, target))
         }
     }
+}
+
+struct OuoResize {
+    requested: Quantity,
+    target: Quantity,
+    filled_at_request: Quantity,
+}
+
+struct SpawnFillTotals {
+    filled_qty: Quantity,
+    leaves_qty: Quantity,
+    is_spawn_active: bool,
+}
+
+impl SpawnFillTotals {
+    fn is_source_closed(&self, order: &OrderAny) -> bool {
+        order.is_closed() && !self.is_spawn_active
+    }
+}
+
+struct OtoFillContext {
+    position_id: Option<PositionId>,
+    sizing_position_id: Option<PositionId>,
+    client_id: Option<ClientId>,
+    filled_qty: Quantity,
+    parent_closed: bool,
+    causation_id: Option<UUID4>,
 }

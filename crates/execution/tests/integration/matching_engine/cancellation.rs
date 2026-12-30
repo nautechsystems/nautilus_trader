@@ -91,6 +91,7 @@ fn test_process_cancel_all_includes_submitted_orders_for_selected_account() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     engine.process_cancel_all(&command, selected_account);
@@ -191,6 +192,7 @@ fn test_process_cancel_all_excluding_leaves_excluded_orders_untouched() {
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -298,6 +300,7 @@ fn test_process_cancel_all_excluding_spares_an_excluded_contingent_order() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     engine.process_cancel_all_excluding(&command, account_id, &[in_transit_id]);
@@ -318,5 +321,88 @@ fn test_process_cancel_all_excluding_spares_an_excluded_contingent_order() {
         cache.borrow().order(&in_transit_id).unwrap().status(),
         OrderStatus::Submitted,
         "canceling its OCO sibling must not cancel an excluded order",
+    );
+}
+
+#[rstest]
+fn test_oco_fill_does_not_cancel_already_closed_sibling() {
+    let (mut engine, events) = custom_book_engine(BookType::L2_MBP, false, false);
+    let instrument_id = engine.instrument.id();
+    engine.config.support_contingent_orders = true;
+
+    let ids = [
+        ClientOrderId::from("OCO-FILLED"),
+        ClientOrderId::from("OCO-CLOSED"),
+    ];
+
+    let mut orders: Vec<_> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            OrderTestBuilder::new(OrderType::Limit)
+                .instrument_id(instrument_id)
+                .client_order_id(*id)
+                .side(OrderSide::Sell)
+                .price(Price::from(if i == 0 { "1500.00" } else { "1502.00" }))
+                .quantity(Quantity::from("2.000"))
+                .contingency_type(ContingencyType::Oco)
+                .linked_order_ids(vec![ids[1 - i]])
+                .submit(true)
+                .build()
+        })
+        .collect();
+
+    for order in &orders {
+        engine
+            .cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+    }
+
+    for order in &mut orders {
+        engine.process_order(order, AccountId::from("SIM-001"));
+    }
+
+    let sibling = engine.cache.borrow().order_owned(&ids[1]).unwrap();
+    engine
+        .cache
+        .borrow_mut()
+        .update_order(&TestOrderEventStubs::canceled(
+            &sibling,
+            AccountId::from("SIM-001"),
+            sibling.venue_order_id(),
+        ))
+        .unwrap();
+    events.borrow_mut().clear();
+    engine
+        .process_order_book_delta(&OrderBookDelta::new(
+            instrument_id,
+            BookAction::Add,
+            BookOrder::new(
+                OrderSide::Buy,
+                Price::from("1501.00"),
+                Quantity::from("2.000"),
+                2,
+            ),
+            RecordFlag::F_LAST as u8,
+            2,
+            2.into(),
+            2.into(),
+        ))
+        .unwrap();
+    let saved = events.borrow();
+    assert_eq!(saved.len(), 1);
+
+    let OrderEventAny::Filled(fill) = &saved[0] else {
+        panic!("Expected OCO fill")
+    };
+
+    assert_eq!(fill.client_order_id, ids[0]);
+    assert_eq!(fill.last_px, Price::from("1500.00"));
+    assert_eq!(fill.last_qty, Quantity::from("2.000"));
+    assert_eq!(
+        engine.cache.borrow().order(&ids[1]).unwrap().status(),
+        OrderStatus::Canceled
     );
 }

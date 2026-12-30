@@ -35,6 +35,7 @@ use rstest::rstest;
 use serde_json::Value;
 
 use super::*;
+use crate::book::{BookSequenceOutcome, recovery::start_recovery};
 
 #[derive(Default)]
 struct Faults {

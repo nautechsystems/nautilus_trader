@@ -1,0 +1,23 @@
+{
+  "type": "update/bo_market_stats",
+  "channel": "bo_market_stats:4331",
+  "bo_market_stats": {
+    "symbol": "EXAMPLE-A",
+    "market_id": 4331,
+    "mid_price": "0.345",
+    "best_ask_price": "0.349",
+    "best_bid_price": "0.341",
+    "last_trade_price": "0.351",
+    "daily_base_token_volume": 19.875,
+    "daily_quote_token_volume": 100.000002,
+    "daily_price_low": 0.125,
+    "daily_price_high": 0.875,
+    "daily_price_change": -0.25,
+    "lifetime_quote_token_volume": 21.625,
+    "lifetime_base_token_volume": 0,
+    "open_interest": "37.250",
+    "status": "active",
+    "outcome": 0
+  },
+  "timestamp": 1797468323173
+}

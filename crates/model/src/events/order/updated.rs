@@ -101,24 +101,25 @@ impl OrderUpdated {
         trigger_price: Option<Price>,
         protection_price: Option<Price>,
         is_quote_quantity: bool,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self {
             trader_id,
             strategy_id,
             instrument_id,
             client_order_id,
-            quantity,
-            event_id,
-            ts_event,
-            ts_init,
-            reconciliation,
             venue_order_id,
             account_id,
+            quantity,
             price,
             trigger_price,
             protection_price,
             is_quote_quantity,
-            causation_id: None,
+            event_id,
+            ts_event,
+            ts_init,
+            reconciliation,
+            causation_id,
         }
     }
 }

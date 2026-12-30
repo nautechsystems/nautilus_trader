@@ -277,6 +277,7 @@ pub fn parse_order_event(
             None,  // trigger_price
             None,  // protection_price
             false, // is_quote_quantity
+            None,
         )));
     }
 
@@ -312,6 +313,7 @@ pub fn parse_order_event(
                 ts_event,
                 ts_init,
                 false, // reconciliation
+                None,
             )))
         }
         OKXOrderStatus::Canceled | OKXOrderStatus::MmpCanceled => {
@@ -329,6 +331,7 @@ pub fn parse_order_event(
                     false,
                     Some(venue_order_id),
                     Some(account_id),
+                    None,
                 )))
             } else {
                 Ok(ParsedOrderEvent::Canceled(OrderCanceled::new(
@@ -342,6 +345,7 @@ pub fn parse_order_event(
                     false,
                     Some(venue_order_id),
                     Some(account_id),
+                    None,
                     None,
                 )))
             }
@@ -415,6 +419,7 @@ pub fn parse_spread_order_event(
             None,
             None,
             false,
+            None,
         )));
     }
 
@@ -444,6 +449,7 @@ pub fn parse_spread_order_event(
                 ts_event,
                 ts_init,
                 false,
+                None,
             )))
         }
         OKXOrderStatus::Canceled | OKXOrderStatus::MmpCanceled => {
@@ -462,6 +468,7 @@ pub fn parse_spread_order_event(
                 false,
                 Some(venue_order_id),
                 Some(account_id),
+                None,
                 None,
             )))
         }

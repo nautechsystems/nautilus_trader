@@ -7739,3 +7739,682 @@ async fn test_reconcile_pending_update_trigger_price(#[case] status: OrderStatus
     assert_eq!(after.trigger_price(), Some(Price::from("3250.00")));
     assert_eq!(after.filled_qty(), Quantity::from(0));
 }
+
+#[rstest]
+#[case::accepted(OrderStatus::Accepted, "0", false)]
+#[case::partially_filled_with_fill(OrderStatus::PartiallyFilled, "1.0", true)]
+#[case::partially_filled_inferred(OrderStatus::PartiallyFilled, "1.0", false)]
+#[case::filled_with_fill(OrderStatus::Filled, "2.0", true)]
+#[case::filled_inferred(OrderStatus::Filled, "2.0", false)]
+fn test_reconcile_restored_initialized_order_takes_venue_status(
+    #[case] reported: OrderStatus,
+    #[case] filled: &str,
+    #[case] with_fill: bool,
+    #[values(false, true)] submitted: bool,
+) {
+    // Regression test for #6035
+    let mut ctx = TestContext::new();
+    ctx.add_instrument(test_instrument());
+
+    let new_order = if submitted {
+        create_submitted_order
+    } else {
+        create_limit_order
+    };
+
+    let order = new_order(
+        "O-SENT",
+        test_instrument_id(),
+        OrderSide::Buy,
+        "2.0",
+        "3000.00",
+    );
+    let strategy_id = order.strategy_id();
+    let client_order_id = order.client_order_id();
+    ctx.add_order(order);
+
+    let venue_order_id = VenueOrderId::from("V-SENT");
+    let mut report = create_order_report(
+        Some(client_order_id),
+        venue_order_id,
+        test_instrument_id(),
+        reported,
+        Quantity::from("2.0"),
+        Quantity::from(filled),
+    );
+
+    if filled != "0" {
+        report = report.with_avg_px(dec!(3000.00));
+    }
+
+    let fills = if with_fill {
+        vec![create_fill_report(
+            client_order_id,
+            venue_order_id,
+            test_instrument_id(),
+            TradeId::from("T-SENT"),
+            filled,
+        )]
+    } else {
+        Vec::new()
+    };
+
+    let mut mass_status = create_mass_status(vec![report], fills);
+
+    if filled != "0" {
+        let pos_report = PositionStatusReport::new(
+            test_account_id(),
+            test_instrument_id(),
+            PositionSide::Long,
+            Quantity::from(filled),
+            UnixNanos::from(2_000_000),
+            UnixNanos::from(2_000_000),
+            None,
+            None,
+            Some(dec!(3000.00)),
+        );
+
+        mass_status.add_position_reports(vec![pos_report]);
+    }
+
+    let result = ctx
+        .manager
+        .reconcile_execution_mass_status(&mass_status, &ctx.exec_engine);
+    assert!(result.unresolved_positions.is_empty());
+    assert!(result.external_orders.is_empty());
+
+    {
+        let cache = ctx.cache.borrow();
+        let order = cache.order(&client_order_id).expect("order is cached");
+        assert_eq!(order.status(), reported);
+        assert_eq!(order.filled_qty(), Quantity::from(filled));
+        assert_eq!(order.account_id(), Some(test_account_id()));
+        assert_eq!(order.venue_order_id(), Some(venue_order_id));
+        assert_eq!(
+            cache.client_order_id(&venue_order_id),
+            Some(&client_order_id)
+        );
+
+        let external_positions = cache.positions(
+            None,
+            Some(&test_instrument_id()),
+            Some(&StrategyId::external()),
+            None,
+            None,
+        );
+        assert!(
+            external_positions.is_empty(),
+            "expected no EXTERNAL position, was {external_positions:?}"
+        );
+
+        let strategy_positions = cache.positions(
+            None,
+            Some(&test_instrument_id()),
+            Some(&strategy_id),
+            None,
+            None,
+        );
+
+        if filled == "0" {
+            assert!(strategy_positions.is_empty());
+        } else {
+            assert_eq!(strategy_positions.len(), 1);
+            assert_eq!(strategy_positions[0].quantity, Quantity::from(filled));
+            assert_eq!(strategy_positions[0].events.len(), 1);
+        }
+    }
+
+    // Replaying the same mass status produces no duplicate events or fills
+    let replay = ctx
+        .manager
+        .reconcile_execution_mass_status(&mass_status, &ctx.exec_engine);
+    assert!(
+        replay.events.is_empty(),
+        "expected no replay events, was {:?}",
+        replay.events
+    );
+    assert!(replay.unresolved_positions.is_empty());
+
+    // Simulating a second restart with a fresh ExecutionManager over the retained cache
+    let mut restarted_manager = ExecutionManager::new(
+        ctx.clock.clone(),
+        ctx.cache.clone(),
+        ExecutionManagerConfig::default(),
+    )
+    .unwrap();
+    let restart = restarted_manager.reconcile_execution_mass_status(&mass_status, &ctx.exec_engine);
+    assert!(
+        restart.events.is_empty(),
+        "expected no restart events, was {:?}",
+        restart.events
+    );
+    assert!(restart.unresolved_positions.is_empty());
+
+    let cache = ctx.cache.borrow();
+    let order = cache.order(&client_order_id).expect("order is cached");
+    assert_eq!(order.status(), reported);
+    assert_eq!(order.filled_qty(), Quantity::from(filled));
+
+    if filled != "0" {
+        let strategy_positions = cache.positions(
+            None,
+            Some(&test_instrument_id()),
+            Some(&strategy_id),
+            None,
+            None,
+        );
+        assert_eq!(strategy_positions.len(), 1);
+        assert_eq!(strategy_positions[0].quantity, Quantity::from(filled));
+        assert_eq!(strategy_positions[0].events.len(), 1);
+    }
+}
+
+#[rstest]
+fn test_reconcile_restored_initialized_triggered_order_assigns_account_and_venue_id(
+    #[values(false, true)] submitted: bool,
+) {
+    let mut ctx = TestContext::new();
+    ctx.add_instrument(test_instrument());
+    let cid = ClientOrderId::from("O-INIT-TRIG");
+    let vid = VenueOrderId::from("V-INIT-TRIG");
+    let mut order = OrderTestBuilder::new(OrderType::StopLimit)
+        .instrument_id(test_instrument_id())
+        .client_order_id(cid)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("1.0"))
+        .price(Price::from("3100.00"))
+        .trigger_price(Price::from("3200.00"))
+        .build();
+
+    if submitted {
+        let submitted_event = TestOrderEventStubs::submitted(&order, test_account_id());
+        order.apply(submitted_event).unwrap();
+    }
+
+    ctx.add_order(order);
+
+    let mut report = create_order_report(
+        Some(cid),
+        vid,
+        test_instrument_id(),
+        OrderStatus::Triggered,
+        Quantity::from("1.0"),
+        Quantity::from("0"),
+    );
+    report.order_type = OrderType::StopLimit;
+    report.price = Some(Price::from("3100.00"));
+    report.trigger_price = Some(Price::from("3200.00"));
+    report.ts_triggered = Some(report.ts_last);
+    let mass_status = create_mass_status(vec![report], Vec::new());
+
+    let result = ctx
+        .manager
+        .reconcile_execution_mass_status(&mass_status, &ctx.exec_engine);
+    assert_eq!(result.events.len(), 2);
+    assert!(matches!(result.events[0], OrderEventAny::Accepted(_)));
+
+    let OrderEventAny::Triggered(triggered) = &result.events[1] else {
+        panic!("expected OrderTriggered, was {:?}", result.events);
+    };
+
+    assert_eq!(triggered.account_id, Some(test_account_id()));
+    assert_eq!(triggered.venue_order_id, Some(vid));
+
+    let cache = ctx.cache.borrow();
+    let order = cache.order(&cid).expect("order is cached");
+    assert_eq!(order.status(), OrderStatus::Triggered);
+    assert_eq!(order.account_id(), Some(test_account_id()));
+    assert_eq!(order.venue_order_id(), Some(vid));
+}
+
+#[rstest]
+#[case::canceled(OrderStatus::Canceled, 1_000_000, 1_000_000)]
+#[case::canceled_earlier_completion(OrderStatus::Canceled, 1_000_000, 500_000)]
+#[case::expired(OrderStatus::Expired, 1_000_000, 1_000_000)]
+#[case::expired_earlier_completion(OrderStatus::Expired, 1_000_000, 500_000)]
+#[case::rejected(OrderStatus::Rejected, 1_000_000, 1_000_000)]
+fn test_reconcile_restored_initialized_preserves_canceled_expired_and_unreported(
+    #[case] terminal_status: OrderStatus,
+    #[case] ts_accepted: u64,
+    #[case] ts_last: u64,
+) {
+    let mut ctx = TestContext::new();
+    ctx.add_instrument(test_instrument());
+
+    let reported_order = create_limit_order(
+        "O-INIT-TERM",
+        test_instrument_id(),
+        OrderSide::Buy,
+        "1.0",
+        "3000.00",
+    );
+    let unreported_order = create_limit_order(
+        "O-INIT-UNREPORTED",
+        test_instrument_id(),
+        OrderSide::Buy,
+        "1.0",
+        "2900.00",
+    );
+    let reported_id = reported_order.client_order_id();
+    let unreported_id = unreported_order.client_order_id();
+    ctx.add_order(reported_order);
+    ctx.add_order(unreported_order);
+
+    let vid = VenueOrderId::from("V-INIT-TERM");
+    let mut report = create_order_report(
+        Some(reported_id),
+        vid,
+        test_instrument_id(),
+        terminal_status,
+        Quantity::from("1.0"),
+        Quantity::from("0"),
+    );
+    report.ts_accepted = UnixNanos::from(ts_accepted);
+    report.ts_last = UnixNanos::from(ts_last);
+    let mass_status = create_mass_status(vec![report], Vec::new());
+
+    let result = ctx
+        .manager
+        .reconcile_execution_mass_status(&mass_status, &ctx.exec_engine);
+
+    if terminal_status == OrderStatus::Rejected {
+        assert_eq!(result.events.len(), 1);
+        assert!(matches!(result.events[0], OrderEventAny::Rejected(_)));
+    } else {
+        assert_eq!(result.events.len(), 2);
+        assert!(matches!(result.events[0], OrderEventAny::Accepted(_)));
+        assert_eq!(result.events[1].ts_event(), UnixNanos::from(ts_last));
+    }
+
+    let cache = ctx.cache.borrow();
+    let resolved = cache.order(&reported_id).expect("reported order is cached");
+    assert_eq!(resolved.status(), terminal_status);
+
+    if terminal_status != OrderStatus::Rejected {
+        assert_eq!(resolved.account_id(), Some(test_account_id()));
+        assert_eq!(resolved.venue_order_id(), Some(vid));
+        assert_eq!(cache.client_order_id(&vid), Some(&reported_id));
+    }
+
+    let untouched = cache
+        .order(&unreported_id)
+        .expect("unreported order is cached");
+    assert_eq!(untouched.status(), OrderStatus::Initialized);
+    assert_eq!(untouched.account_id(), None);
+    assert_eq!(untouched.venue_order_id(), None);
+}
+
+#[rstest]
+#[case::initialized_matching(OrderStatus::Initialized, "1.0", "3000.00")]
+#[case::initialized_drifted(OrderStatus::Initialized, "2.0", "3100.00")]
+#[case::submitted_drifted(OrderStatus::Submitted, "2.0", "3100.00")]
+fn test_reconcile_restored_initialized_ignores_pre_acceptance_status_reports(
+    #[case] report_status: OrderStatus,
+    #[case] report_qty: &str,
+    #[case] report_price: &str,
+) {
+    let mut ctx = TestContext::new();
+    ctx.add_instrument(test_instrument());
+    let order = create_limit_order(
+        "O-INIT-PENDING",
+        test_instrument_id(),
+        OrderSide::Buy,
+        "1.0",
+        "3000.00",
+    );
+    let client_order_id = order.client_order_id();
+    let provisional_vid = VenueOrderId::from("V-INIT-PROVISIONAL");
+    ctx.add_order(order);
+
+    let report = create_order_report(
+        Some(client_order_id),
+        provisional_vid,
+        test_instrument_id(),
+        report_status,
+        Quantity::from(report_qty),
+        Quantity::from("0"),
+    )
+    .with_price(Price::from(report_price));
+    let mass_status = create_mass_status(vec![report], Vec::new());
+
+    let result = ctx
+        .manager
+        .reconcile_execution_mass_status(&mass_status, &ctx.exec_engine);
+    assert!(
+        result.events.is_empty(),
+        "expected no events, was {:?}",
+        result.events
+    );
+
+    let permanent_vid = VenueOrderId::from("V-INIT-PERMANENT");
+
+    {
+        let cache = ctx.cache.borrow();
+        let order = cache.order(&client_order_id).expect("order is cached");
+        assert_eq!(order.status(), OrderStatus::Initialized);
+        assert_eq!(order.account_id(), None);
+        assert_eq!(order.venue_order_id(), None);
+        assert_eq!(order.quantity(), Quantity::from("1.0"));
+        assert_eq!(order.price(), Some(Price::from("3000.00")));
+        assert_eq!(cache.client_order_id(&provisional_vid), None);
+        assert_eq!(cache.venue_order_id(&client_order_id), None);
+    }
+
+    let accepted = {
+        let cache = ctx.cache.borrow();
+        let order = cache.order(&client_order_id).expect("order is cached");
+        TestOrderEventStubs::accepted(&order, test_account_id(), permanent_vid)
+    };
+
+    ctx.exec_engine.borrow_mut().process(&accepted);
+
+    let cache = ctx.cache.borrow();
+    assert_eq!(
+        cache.client_order_id(&permanent_vid),
+        Some(&client_order_id)
+    );
+    assert_eq!(cache.venue_order_id(&client_order_id), Some(&permanent_vid));
+}
+
+#[rstest]
+fn test_reconcile_restored_initialized_order_accepts_before_authoritative_fills() {
+    let mut ctx = TestContext::new();
+    ctx.require_authoritative_fills();
+    ctx.add_instrument(test_instrument());
+
+    let order = create_limit_order(
+        "O-INIT-AUTH",
+        test_instrument_id(),
+        OrderSide::Buy,
+        "2.0",
+        "3000.00",
+    );
+    let client_order_id = order.client_order_id();
+    let venue_order_id = VenueOrderId::from("V-INIT-AUTH");
+    ctx.add_order(order);
+
+    let report = create_order_report(
+        Some(client_order_id),
+        venue_order_id,
+        test_instrument_id(),
+        OrderStatus::Filled,
+        Quantity::from("2.0"),
+        Quantity::from("2.0"),
+    )
+    .with_avg_px(dec!(3000.00));
+    let mass_status = create_mass_status(vec![report], Vec::new());
+
+    let result = ctx
+        .manager
+        .reconcile_execution_mass_status(&mass_status, &ctx.exec_engine);
+    assert_eq!(result.events.len(), 1);
+    assert!(matches!(result.events[0], OrderEventAny::Accepted(_)));
+
+    let cache = ctx.cache.borrow();
+    let order = cache.order(&client_order_id).expect("order is cached");
+    assert_eq!(order.status(), OrderStatus::Accepted);
+    assert_eq!(order.account_id(), Some(test_account_id()));
+    assert_eq!(order.venue_order_id(), Some(venue_order_id));
+    assert_eq!(order.filled_qty(), Quantity::from("0"));
+}
+
+#[rstest]
+#[case::pending_update(OrderStatus::PendingUpdate)]
+#[case::pending_cancel(OrderStatus::PendingCancel)]
+fn test_reconcile_restored_initialized_pending_reports_accept_without_confirming(
+    #[case] report_status: OrderStatus,
+) {
+    let mut ctx = TestContext::new();
+    ctx.add_instrument(test_instrument());
+
+    let order = create_limit_order(
+        "O-INIT-PEND",
+        test_instrument_id(),
+        OrderSide::Buy,
+        "1.0",
+        "3000.00",
+    );
+    let client_order_id = order.client_order_id();
+    let venue_order_id = VenueOrderId::from("V-INIT-PEND");
+    ctx.add_order(order);
+
+    let report = create_order_report(
+        Some(client_order_id),
+        venue_order_id,
+        test_instrument_id(),
+        report_status,
+        Quantity::from("1.0"),
+        Quantity::from("0"),
+    );
+    let mass_status = create_mass_status(vec![report], Vec::new());
+
+    let result = ctx
+        .manager
+        .reconcile_execution_mass_status(&mass_status, &ctx.exec_engine);
+    assert_eq!(result.events.len(), 1);
+    assert!(matches!(result.events[0], OrderEventAny::Accepted(_)));
+
+    let cache = ctx.cache.borrow();
+    let order = cache.order(&client_order_id).expect("order is cached");
+    assert_eq!(order.status(), OrderStatus::Accepted);
+    assert_eq!(order.account_id(), Some(test_account_id()));
+    assert_eq!(order.venue_order_id(), Some(venue_order_id));
+}
+
+#[rstest]
+#[case::canceled(OrderStatus::Canceled)]
+#[case::expired(OrderStatus::Expired)]
+fn test_reconcile_restored_initialized_terminal_with_missing_fills_accepts_non_authoritative(
+    #[case] terminal_status: OrderStatus,
+) {
+    let mut ctx = TestContext::new();
+    ctx.add_instrument(test_instrument());
+
+    let order = create_limit_order(
+        "O-INIT-MISSING-FILL",
+        test_instrument_id(),
+        OrderSide::Buy,
+        "2.0",
+        "3000.00",
+    );
+    let client_order_id = order.client_order_id();
+    let venue_order_id = VenueOrderId::from("V-INIT-MISSING-FILL");
+    ctx.add_order(order);
+
+    let report = create_order_report(
+        Some(client_order_id),
+        venue_order_id,
+        test_instrument_id(),
+        terminal_status,
+        Quantity::from("2.0"),
+        Quantity::from("1.0"),
+    )
+    .with_avg_px(dec!(3000.00));
+    let mass_status = create_mass_status(vec![report], Vec::new());
+
+    let result = ctx
+        .manager
+        .reconcile_execution_mass_status(&mass_status, &ctx.exec_engine);
+    assert_eq!(result.events.len(), 1);
+    assert!(matches!(result.events[0], OrderEventAny::Accepted(_)));
+
+    let cache = ctx.cache.borrow();
+    let order = cache.order(&client_order_id).expect("order is cached");
+    assert_eq!(order.status(), OrderStatus::Accepted);
+    assert_eq!(order.account_id(), Some(test_account_id()));
+    assert_eq!(order.venue_order_id(), Some(venue_order_id));
+    assert_eq!(order.filled_qty(), Quantity::from("0"));
+}
+
+#[rstest]
+#[case::unfilled(false, 800_000, 900_000)]
+#[case::with_fill(true, 800_000, 900_000)]
+#[case::unfilled_trigger_before_accept(false, 1_000_000, 500_000)]
+fn test_reconcile_restored_initialized_triggered_canceled_stop_limit(
+    #[case] with_fill: bool,
+    #[case] ts_accepted: u64,
+    #[case] ts_triggered: u64,
+) {
+    let mut ctx = TestContext::new();
+    ctx.add_instrument(test_instrument());
+
+    let cid = ClientOrderId::from("O-INIT-STOP-CANC");
+    let vid = VenueOrderId::from("V-INIT-STOP-CANC");
+    let order = OrderTestBuilder::new(OrderType::StopLimit)
+        .instrument_id(test_instrument_id())
+        .client_order_id(cid)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("2.0"))
+        .price(Price::from("3100.00"))
+        .trigger_price(Price::from("3200.00"))
+        .build();
+    let strategy_id = order.strategy_id();
+    ctx.add_order(order);
+
+    let filled_qty = if with_fill { "1.0" } else { "0" };
+    let mut report = create_order_report(
+        Some(cid),
+        vid,
+        test_instrument_id(),
+        OrderStatus::Canceled,
+        Quantity::from("2.0"),
+        Quantity::from(filled_qty),
+    );
+    report.order_type = OrderType::StopLimit;
+    report.price = Some(Price::from("3100.00"));
+    report.trigger_price = Some(Price::from("3200.00"));
+    report.ts_accepted = UnixNanos::from(ts_accepted);
+    report.ts_triggered = Some(UnixNanos::from(ts_triggered));
+    report.ts_last = UnixNanos::from(1_000_000);
+
+    let fills = if with_fill {
+        vec![create_fill_report(
+            cid,
+            vid,
+            test_instrument_id(),
+            TradeId::from("T-STOP-CANC"),
+            "1.0",
+        )]
+    } else {
+        Vec::new()
+    };
+
+    let mass_status = create_mass_status(vec![report], fills);
+
+    let result = ctx
+        .manager
+        .reconcile_execution_mass_status(&mass_status, &ctx.exec_engine);
+
+    if with_fill {
+        assert_eq!(result.events.len(), 4);
+        assert!(matches!(result.events[0], OrderEventAny::Accepted(_)));
+        assert!(matches!(result.events[1], OrderEventAny::Triggered(_)));
+        assert!(matches!(result.events[2], OrderEventAny::Filled(_)));
+        assert!(matches!(result.events[3], OrderEventAny::Canceled(_)));
+    } else {
+        assert_eq!(result.events.len(), 3);
+        assert!(matches!(result.events[0], OrderEventAny::Accepted(_)));
+        assert!(matches!(result.events[1], OrderEventAny::Triggered(_)));
+        assert!(matches!(result.events[2], OrderEventAny::Canceled(_)));
+    }
+
+    assert_eq!(result.events[1].ts_event(), UnixNanos::from(ts_triggered));
+
+    let cache = ctx.cache.borrow();
+    let order = cache.order(&cid).expect("order is cached");
+    assert_eq!(order.status(), OrderStatus::Canceled);
+    assert_eq!(order.account_id(), Some(test_account_id()));
+    assert_eq!(order.venue_order_id(), Some(vid));
+    assert_eq!(order.is_triggered(), Some(true));
+    assert_eq!(order.filled_qty(), Quantity::from(filled_qty));
+
+    if with_fill {
+        let strategy_positions = cache.positions(
+            None,
+            Some(&test_instrument_id()),
+            Some(&strategy_id),
+            None,
+            None,
+        );
+        assert_eq!(strategy_positions.len(), 1);
+        assert_eq!(strategy_positions[0].quantity, Quantity::from("1.0"));
+    }
+}
+
+#[rstest]
+fn test_reconcile_restored_initialized_order_preserves_acceptance_on_commission_failure() {
+    let mut ctx = TestContext::new();
+    let instrument_id = test_instrument_id();
+    let commission = Money::from("0.25 USDT");
+    let commission_failure = Rc::new(Cell::new(true));
+
+    ctx.add_instrument(test_instrument());
+    ctx.exec_engine
+        .borrow_mut()
+        .deregister_client(test_client_id())
+        .unwrap();
+    ctx.exec_engine
+        .borrow_mut()
+        .register_client(Box::new(
+            MockExecutionClient::new(Vec::new())
+                .with_commission(commission, commission_failure.clone()),
+        ))
+        .unwrap();
+
+    let order = create_limit_order(
+        "O-INIT-COMM-FAIL",
+        instrument_id,
+        OrderSide::Buy,
+        "2.0",
+        "3000.00",
+    );
+    let client_order_id = order.client_order_id();
+    let venue_order_id = VenueOrderId::from("V-INIT-COMM-FAIL");
+    ctx.add_order(order);
+
+    let report = create_order_report(
+        Some(client_order_id),
+        venue_order_id,
+        instrument_id,
+        OrderStatus::Filled,
+        Quantity::from("2.0"),
+        Quantity::from("2.0"),
+    )
+    .with_avg_px(dec!(3000.00));
+    let mass_status = create_mass_status(vec![report], Vec::new());
+
+    let failed = ctx
+        .manager
+        .reconcile_execution_mass_status(&mass_status, &ctx.exec_engine);
+    assert_eq!(failed.events.len(), 1);
+    assert!(matches!(failed.events[0], OrderEventAny::Accepted(_)));
+
+    {
+        let cache = ctx.cache.borrow();
+        let order = cache.order(&client_order_id).expect("order is cached");
+        assert_eq!(order.status(), OrderStatus::Accepted);
+        assert_eq!(order.account_id(), Some(test_account_id()));
+        assert_eq!(order.venue_order_id(), Some(venue_order_id));
+        assert_eq!(order.filled_qty(), Quantity::from("0"));
+        assert_eq!(
+            cache.client_order_id(&venue_order_id),
+            Some(&client_order_id)
+        );
+    }
+
+    commission_failure.set(false);
+    let retried = ctx
+        .manager
+        .reconcile_execution_mass_status(&mass_status, &ctx.exec_engine);
+    assert_eq!(retried.events.len(), 1);
+    assert!(matches!(retried.events[0], OrderEventAny::Filled(_)));
+
+    let cache = ctx.cache.borrow();
+    let order = cache.order(&client_order_id).expect("order is cached");
+    assert_eq!(order.status(), OrderStatus::Filled);
+    assert_eq!(order.filled_qty(), Quantity::from("2.0"));
+    assert_eq!(
+        order.commissions().get(&Currency::USDT()),
+        Some(&commission)
+    );
+}

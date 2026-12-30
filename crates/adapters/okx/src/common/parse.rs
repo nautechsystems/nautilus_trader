@@ -646,10 +646,12 @@ pub fn parse_funding_rate(
 
 /// Parses an OKX trade record into a Nautilus [`TradeTick`].
 ///
+/// The trade timestamp in milliseconds must fit in a `u64` after conversion to nanoseconds.
+///
 /// # Errors
 ///
-/// Returns an error if the price or quantity strings cannot be parsed, or if
-/// [`TradeTick::new_checked`] validation fails.
+/// Returns an error if the price or quantity cannot be parsed, the trade ID is invalid,
+/// or [`TradeTick::new_checked`] validation fails.
 pub fn parse_trade_tick(
     raw: &OKXTrade,
     instrument_id: InstrumentId,
@@ -661,7 +663,7 @@ pub fn parse_trade_tick(
     let price = parse_price(&raw.px, price_precision)?;
     let size = parse_quantity(&raw.sz, size_precision)?;
     let aggressor: AggressorSide = raw.side.into();
-    let trade_id = TradeId::new(raw.trade_id);
+    let trade_id = TradeId::new_checked(raw.trade_id)?;
 
     TradeTick::new_checked(
         instrument_id,
@@ -678,8 +680,8 @@ pub fn parse_trade_tick(
 ///
 /// # Errors
 ///
-/// Returns an error if any of the price or volume strings cannot be parsed or
-/// if [`Bar::new`] validation fails.
+/// Returns an error if the open timestamp cannot be parsed or represented as [`UnixNanos`],
+/// a price or volume cannot be parsed, or [`Bar::new_checked`] validation fails.
 pub fn parse_candlestick(
     raw: &OKXCandlestick,
     bar_type: BarType,
@@ -687,16 +689,15 @@ pub fn parse_candlestick(
     size_precision: u8,
     ts_init: UnixNanos,
 ) -> anyhow::Result<Bar> {
-    let ts_event = parse_millisecond_timestamp(raw.0.parse()?);
+    let ts_event =
+        UnixNanos::from_millis_checked(raw.0.parse()?).context("invalid candle timestamp")?;
     let open = parse_price(&raw.1, price_precision)?;
     let high = parse_price(&raw.2, price_precision)?;
     let low = parse_price(&raw.3, price_precision)?;
     let close = parse_price(&raw.4, price_precision)?;
     let volume = parse_quantity(&raw.5, size_precision)?;
 
-    Ok(Bar::new(
-        bar_type, open, high, low, close, volume, ts_event, ts_init,
-    ))
+    Bar::new_checked(bar_type, open, high, low, close, volume, ts_event, ts_init)
 }
 
 /// Parses an OKX order history record into a Nautilus [`OrderStatusReport`].

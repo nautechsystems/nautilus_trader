@@ -25,26 +25,19 @@ use nautilus_model::{
 };
 
 let expire_time = self.clock().timestamp_ns() + DurationNanos::from_mins(60);
-let order = self.order().stop_limit(
-    InstrumentId::from("GBP/USD.CURRENEX"),
-    OrderSide::Buy,
-    Quantity::from(50_000),
-    Price::from("1.30000"),
-    Price::from("1.30010"),
-    Some(TriggerType::BidAsk), // optional (default DEFAULT)
-    Some(TimeInForce::Gtd),    // optional (default GTC)
-    Some(expire_time),         // one hour from now
-    Some(true),                // post_only (default false)
-    Some(false),               // reduce_only (default false)
-    None,                      // quote_quantity (default false)
-    None,                      // display_qty
-    None,                      // emulation_trigger
-    None,                      // trigger_instrument_id
-    None,                      // exec_algorithm_id
-    None,                      // exec_algorithm_params
-    None,                      // tags
-    None,                      // client_order_id
-);
+let order = self
+    .order()
+    .stop_limit()
+    .instrument_id(InstrumentId::from("GBP/USD.CURRENEX"))
+    .order_side(OrderSide::Buy)
+    .quantity(Quantity::from(50_000))
+    .price(Price::from("1.30000"))
+    .trigger_price(Price::from("1.30010"))
+    .trigger_type(TriggerType::BidAsk) // optional (default DEFAULT)
+    .time_in_force(TimeInForce::Gtd)   // optional (default GTC)
+    .expire_time(expire_time)          // one hour from now
+    .post_only(true)                   // optional (default false)
+    .call();
 ```
 
 ```python tab="Python"

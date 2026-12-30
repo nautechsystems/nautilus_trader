@@ -288,7 +288,7 @@ impl KrakenFuturesExecutionClient {
         Ok(ws_result?)
     }
 
-    fn submit_single_order(&self, order: &OrderAny, task_name: &'static str) {
+    fn submit_single_order(&self, order: &OrderAny, command_id: UUID4, task_name: &'static str) {
         if order.is_closed() {
             log::warn!(
                 "Cannot submit closed order: client_order_id={}",
@@ -300,7 +300,8 @@ impl KrakenFuturesExecutionClient {
         if let Err(reason) = validate_order_type(order.order_type())
             .and_then(|()| validate_client_order_id(order.client_order_id()))
         {
-            self.emitter.emit_order_denied(order, &reason.to_string());
+            self.emitter
+                .emit_order_denied(order, &reason.to_string(), Some(command_id));
             return;
         }
 
@@ -320,7 +321,7 @@ impl KrakenFuturesExecutionClient {
 
         log::debug!("OrderSubmitted: client_order_id={client_order_id}");
         self.register_order_identity(order);
-        self.emitter.emit_order_submitted(order);
+        self.emitter.emit_order_submitted(order, Some(command_id));
 
         let http = self.http.clone();
         let emitter = self.emitter.clone();
@@ -365,6 +366,7 @@ impl KrakenFuturesExecutionClient {
                             &error_msg,
                             ts_event,
                             due_post_only,
+                            Some(command_id),
                         );
                     }
                 },
@@ -1524,12 +1526,13 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
 
     fn submit_order(&self, cmd: SubmitOrder) -> anyhow::Result<()> {
         let order = self.core.cache().try_order_owned(&cmd.client_order_id)?;
-        self.submit_single_order(&order, "submit_order");
+        self.submit_single_order(&order, cmd.command_id, "submit_order");
         Ok(())
     }
 
     fn submit_order_list(&self, cmd: SubmitOrderList) -> anyhow::Result<()> {
         let orders = self.core.get_orders_for_list(&cmd.order_list)?;
+        let command_id = cmd.command_id;
 
         log::debug!(
             "Submitting order list: order_list_id={}, count={}",
@@ -1544,7 +1547,8 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
             .find_map(|order| validate_client_order_id(order.client_order_id()).err())
         {
             for order in orders.iter().filter(|order| !order.is_closed()) {
-                self.emitter.emit_order_denied(order, &reason.to_string());
+                self.emitter
+                    .emit_order_denied(order, &reason.to_string(), Some(command_id));
             }
 
             return Ok(());
@@ -1565,18 +1569,19 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
             // Kraken batch endpoint only supports limit and stop orders,
             // submit market orders individually
             if order.order_type() == OrderType::Market {
-                self.submit_single_order(order, "submit_order_list");
+                self.submit_single_order(order, command_id, "submit_order_list");
                 continue;
             }
 
             if let Err(reason) = validate_order_type(order.order_type()) {
-                self.emitter.emit_order_denied(order, &reason.to_string());
+                self.emitter
+                    .emit_order_denied(order, &reason.to_string(), Some(command_id));
                 continue;
             }
 
             let client_order_id = order.client_order_id();
             self.register_order_identity(order);
-            self.emitter.emit_order_submitted(order);
+            self.emitter.emit_order_submitted(order, Some(command_id));
 
             order_tuples.push((
                 order.instrument_id(),
@@ -1637,6 +1642,7 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
                             &error_msg,
                             ts_event,
                             reason == "postWouldExecute",
+                            Some(command_id),
                         );
                     }
                 }
@@ -1707,7 +1713,8 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
         let cancels: Vec<CancelOrder> = {
             let cache = self.core.cache();
             let ts_init = self.clock.get_time_ns();
-            let correlation_id = cmd.correlation_id.or(Some(cmd.command_id));
+            let cancel_all_command_id = cmd.causation_id.unwrap_or(cmd.command_id);
+            let correlation_id = cmd.correlation_id.or(Some(cancel_all_command_id));
 
             // As for spot: the venue can have accepted an order the cache still records as
             // `Submitted`, so in-flight orders are selected alongside open ones.
@@ -1728,10 +1735,11 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
                         order.instrument_id(),
                         order.client_order_id(),
                         order.venue_order_id(),
-                        UUID4::new(),
+                        cancel_all_command_id,
                         ts_init,
                         cmd.params.clone(),
                         correlation_id,
+                        cmd.causation_id,
                     )
                 })
                 .collect()
@@ -2962,6 +2970,7 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         );
 
         let result = batch_cancel_item_for_futures(&http, &cancel);
@@ -3011,6 +3020,7 @@ mod tests {
             Some(InstrumentId::from(TEST_INSTRUMENT_ID)),
             client_order_id.map(ClientOrderId::from),
             venue_order_id.map(VenueOrderId::from),
+            None,
             None,
             None,
         )

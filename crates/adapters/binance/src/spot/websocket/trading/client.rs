@@ -520,12 +520,26 @@ impl BinanceSpotWsTradingClient {
     /// Returns an error if the handler is unavailable.
     pub async fn cancel_all_orders(&self, symbol: impl Into<String>) -> BinanceWsApiResult<String> {
         let id = self.next_request_id();
+        self.cancel_all_orders_with_id(id.clone(), symbol).await?;
+        Ok(id)
+    }
+
+    /// Cancels all open orders for a symbol via WebSocket API using a pre-generated request ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the handler is unavailable.
+    pub async fn cancel_all_orders_with_id(
+        &self,
+        id: String,
+        symbol: impl Into<String>,
+    ) -> BinanceWsApiResult<()> {
         let cmd = BinanceSpotWsTradingCommand::CancelAllOrders {
-            id: id.clone(),
+            id,
             symbol: symbol.into(),
         };
-        self.send_cmd(cmd).await?;
-        Ok(id)
+
+        self.send_cmd(cmd).await
     }
 
     /// Receives the next message from the handler.

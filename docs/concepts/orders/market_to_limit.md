@@ -18,25 +18,18 @@ remainder can stay unfilled if the market moves away from the first fill price.
 
 ```rust tab="Rust"
 use nautilus_model::{
-    enums::{OrderSide, TimeInForce},
+    enums::OrderSide,
     identifiers::InstrumentId,
     types::Quantity,
 };
 
-let order = self.order().market_to_limit(
-    InstrumentId::from("USD/JPY.IDEALPRO"),
-    OrderSide::Buy,
-    Quantity::from(200_000),
-    Some(TimeInForce::Gtc), // optional (default GTC)
-    None,                   // expire_time
-    Some(false),            // reduce_only (default false)
-    None,                   // quote_quantity (default false)
-    None,                   // display_qty (default full display)
-    None,                   // exec_algorithm_id
-    None,                   // exec_algorithm_params
-    None,                   // tags
-    None,                   // client_order_id
-);
+let order = self
+    .order()
+    .market_to_limit()
+    .instrument_id(InstrumentId::from("USD/JPY.IDEALPRO"))
+    .order_side(OrderSide::Buy)
+    .quantity(Quantity::from(200_000)) // time_in_force defaults to GTC
+    .call();
 ```
 
 ```python tab="Python"

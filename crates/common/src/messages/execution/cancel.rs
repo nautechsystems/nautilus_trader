@@ -65,6 +65,7 @@ impl CancelOrder {
         ts_init: UnixNanos,
         params: Option<Params>,
         correlation_id: Option<UUID4>,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self {
             trader_id,
@@ -77,7 +78,7 @@ impl CancelOrder {
             ts_init,
             params,
             correlation_id,
-            causation_id: None,
+            causation_id,
         }
     }
 }
@@ -133,6 +134,7 @@ impl CancelAllOrders {
         ts_init: UnixNanos,
         params: Option<Params>,
         correlation_id: Option<UUID4>,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self {
             trader_id,
@@ -144,7 +146,7 @@ impl CancelAllOrders {
             ts_init,
             params,
             correlation_id,
-            causation_id: None,
+            causation_id,
         }
     }
 }
@@ -203,6 +205,7 @@ impl BatchCancelOrders {
         ts_init: UnixNanos,
         params: Option<Params>,
         correlation_id: Option<UUID4>,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self {
             trader_id,
@@ -214,7 +217,7 @@ impl BatchCancelOrders {
             ts_init,
             params,
             correlation_id,
-            causation_id: None,
+            causation_id,
         }
     }
 }
@@ -253,6 +256,7 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         );
 
         assert_eq!(
@@ -274,6 +278,7 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         );
 
         let command = BatchCancelOrders::new(
@@ -284,6 +289,7 @@ mod tests {
             vec![cancel.clone(), cancel],
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         );

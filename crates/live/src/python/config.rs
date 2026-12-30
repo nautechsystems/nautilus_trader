@@ -27,7 +27,7 @@ use nautilus_common::{
 };
 use nautilus_core::{UUID4, datetime::get_timezone, python::to_pyvalue_err};
 use nautilus_model::{
-    enums::BarIntervalType,
+    enums::{BarIntervalType, TradingState},
     identifiers::{ClientId, TraderId, Venue},
 };
 use nautilus_persistence::config::{DataCatalogConfig, StreamingConfig};
@@ -42,7 +42,7 @@ use crate::config::{
     DataClientConfig, ExecutionClientConfig, InstrumentProviderConfig, LiveDataEngineConfig,
     LiveExecutionEngineConfig, LiveNodeConfig, LiveRiskEngineConfig, PluginConfig,
     QueueMonitorConfig, RoutingConfig, SubmissionRecoveryPolicy, duration_from_secs_f64,
-    parse_rate_limit, validate_max_notional_per_order,
+    parse_rate_limit, validate_initial_trading_state, validate_max_notional_per_order,
 };
 
 // Coerces a PyO3 input into `BarIntervalType`, accepting both the enum (modern Rust
@@ -335,7 +335,7 @@ impl LiveDataEngineConfig {
 impl LiveRiskEngineConfig {
     /// Configuration for live risk engines.
     #[new]
-    #[pyo3(signature = (bypass=None, max_order_submit_rate=None, max_order_modify_rate=None, max_notional_per_order=None, full_position_exit_venues=None, debug=None))]
+    #[pyo3(signature = (bypass=None, max_order_submit_rate=None, max_order_modify_rate=None, max_notional_per_order=None, full_position_exit_venues=None, debug=None, initial_trading_state=None))]
     fn py_new(
         bypass: Option<bool>,
         max_order_submit_rate: Option<String>,
@@ -343,12 +343,15 @@ impl LiveRiskEngineConfig {
         max_notional_per_order: Option<HashMap<String, Py<PyAny>>>,
         full_position_exit_venues: Option<Vec<Venue>>,
         debug: Option<bool>,
+        initial_trading_state: Option<TradingState>,
     ) -> PyResult<Self> {
         let default = Self::default();
+        let bypass = bypass.unwrap_or(default.bypass);
         let max_order_submit_rate =
             max_order_submit_rate.unwrap_or_else(|| default.max_order_submit_rate.clone());
         let max_order_modify_rate =
             max_order_modify_rate.unwrap_or_else(|| default.max_order_modify_rate.clone());
+        let initial_trading_state = initial_trading_state.unwrap_or(default.initial_trading_state);
 
         let max_notional_per_order = match max_notional_per_order {
             Some(raw) => coerce_max_notional_per_order(raw)?,
@@ -372,15 +375,22 @@ impl LiveRiskEngineConfig {
             &max_notional_per_order,
         )
         .map_err(config_error_to_pyvalue_err)?;
+        validate_initial_trading_state(
+            "LiveRiskEngineConfig.initial_trading_state",
+            bypass,
+            initial_trading_state,
+        )
+        .map_err(config_error_to_pyvalue_err)?;
 
         Ok(Self {
-            bypass: bypass.unwrap_or(default.bypass),
+            bypass,
             max_order_submit_rate,
             max_order_modify_rate,
             max_notional_per_order,
             full_position_exit_venues,
             debug: debug.unwrap_or(default.debug),
             qsize: default.qsize,
+            initial_trading_state,
         })
     }
 
@@ -418,6 +428,12 @@ impl LiveRiskEngineConfig {
     #[pyo3(name = "debug")]
     const fn py_debug(&self) -> bool {
         self.debug
+    }
+
+    #[getter]
+    #[pyo3(name = "initial_trading_state")]
+    const fn py_initial_trading_state(&self) -> TradingState {
+        self.initial_trading_state
     }
 
     fn __repr__(&self) -> String {

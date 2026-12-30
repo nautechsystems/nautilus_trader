@@ -289,11 +289,7 @@ pub fn check_nonempty_string<T: AsRef<str>>(s: T, param: &str) -> Result<()> {
 #[inline(always)]
 pub fn check_valid_string_ascii<T: AsRef<str>>(s: T, param: &str) -> Result<()> {
     let s = s.as_ref();
-    if s.is_empty() {
-        return Err(CorrectnessError::EmptyString {
-            param: param.to_string(),
-        });
-    }
+    check_nonempty_string(s, param)?;
 
     // Ensure string is only traversed once
     let mut has_non_whitespace = false;
@@ -333,11 +329,7 @@ pub fn check_valid_string_ascii<T: AsRef<str>>(s: T, param: &str) -> Result<()> 
 #[inline(always)]
 pub fn check_valid_string_utf8<T: AsRef<str>>(s: T, param: &str) -> Result<()> {
     let s = s.as_ref();
-    if s.is_empty() {
-        return Err(CorrectnessError::EmptyString {
-            param: param.to_string(),
-        });
-    }
+    check_nonempty_string(s, param)?;
 
     let has_non_whitespace = s.chars().any(|c| !c.is_whitespace());
     if !has_non_whitespace {
@@ -1062,6 +1054,18 @@ mod tests {
     #[case("  ")] // <-- whitespace-only string
     fn test_check_valid_string_utf8_with_invalid_values(#[case] s: &str) {
         assert!(check_valid_string_utf8(s, "value").is_err());
+    }
+
+    #[rstest]
+    fn test_check_valid_string_utf8_returns_empty_string_error() {
+        let error = check_valid_string_utf8("", "value").unwrap_err();
+
+        assert_eq!(
+            error,
+            CorrectnessError::EmptyString {
+                param: "value".to_string(),
+            }
+        );
     }
 
     #[rstest]

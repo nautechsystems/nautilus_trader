@@ -31,7 +31,7 @@ impl OrderPendingCancel {
     /// trading venue.
     #[expect(clippy::too_many_arguments)]
     #[new]
-    #[pyo3(signature = (trader_id, strategy_id, instrument_id, client_order_id, account_id, event_id, ts_event, ts_init, reconciliation, venue_order_id=None))]
+    #[pyo3(signature = (trader_id, strategy_id, instrument_id, client_order_id, account_id, event_id, ts_event, ts_init, reconciliation, venue_order_id=None, causation_id=None))]
     fn py_new(
         trader_id: TraderId,
         strategy_id: StrategyId,
@@ -43,6 +43,7 @@ impl OrderPendingCancel {
         ts_init: u64,
         reconciliation: bool,
         venue_order_id: Option<VenueOrderId>,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self::new(
             trader_id,
@@ -55,6 +56,7 @@ impl OrderPendingCancel {
             ts_init.into(),
             reconciliation,
             venue_order_id,
+            causation_id,
         )
     }
 

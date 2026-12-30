@@ -1,5 +1,14 @@
 # Deribit Fixture Provenance
 
+## Option tick sizes
+
+Deribit Testnet returned these
+[`public/get_instrument`](https://docs.deribit.com/api-reference/market-data/public-get_instrument.md)
+responses on 2026-12-29 UTC (`usOut`). Each response includes one entry in `tick_size_steps`.
+
+- **Inverse** [`BTC-29JAN27-48000-C`](http_get_instrument_option_inverse.json)
+- **Linear** [`BTC_USDC-29JAN27-48000-C`](http_get_instrument_option_linear.json)
+
 ## Funding rate history
 
 `http_get_funding_rate_history.json` captures the 2026-12-23 Deribit Testnet response to

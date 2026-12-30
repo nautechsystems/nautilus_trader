@@ -58,7 +58,7 @@ members = [
 [workspace.package]
 version = "0.72.0"
 edition = "2024"
-rust-version = "1.100.1"
+rust-version = "1.101.0"
 authors = ["Nautech Systems <info@nautechsystems.io>"]
 license = "LGPL-3.0-only"
 categories = ["finance", "simulation", "asynchronous"]
@@ -138,13 +138,12 @@ alloy-primitives = { version = "1.8.1", default-features = false, features = [
 ] }
 anyhow = "1.0.105"
 arc-swap = "1.9.5"
-arraydeque = "0.5.1"
 arrow = { version = "60.2.0", default-features = false, features = [
   "ipc",
   "ffi",
 ] }
 async-stream = "0.3.6"
-async-trait = "0.1.92"
+async-trait = "0.1.95"
 aws-lc-rs = { version = "1.20.0", default-features = false, features = [
   "non-fips", # FIPS 140-3 mode blocked: aws-lc-fips-sys requires Go toolchain
 ] }
@@ -496,6 +495,7 @@ strip = "symbols"
 panic = "abort"
 incremental = false
 codegen-units = 1
+trim-paths = "all"
 
 [profile.release-debugging]
 inherits = "release"
@@ -503,6 +503,7 @@ incremental = true
 debug = "full"
 strip = false
 lto = false
+trim-paths = "none"
 
 # -----------------------------------------------------------------------------
 # Benchmarks
@@ -519,6 +520,7 @@ debug = "full"
 strip = false
 lto = false
 incremental = true
+trim-paths = "none"
 # Cargo ignores `panic` for bench profile (harness requires unwind to catch failures)
 
 # -----------------------------------------------------------------------------
@@ -543,6 +545,7 @@ strip = false
 lto = "fat"
 incremental = false
 codegen-units = 1
+trim-paths = "none"
 
 # -----------------------------------------------------------------------------
 # Workspace lints
@@ -679,6 +682,10 @@ unreadable_literal = "warn"
 large_digit_groups = "warn"
 doc_markdown = "warn"
 explicit_deref_methods = "warn"
+ifs_as_logical_ops = "warn"
+deprecated_attributes_without_since = "warn"
+bufreader_stdin = "warn"
+empty_enums = "warn"
 
 # Security and robustness
 disallowed_methods = "warn"

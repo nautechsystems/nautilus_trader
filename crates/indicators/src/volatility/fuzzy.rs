@@ -13,9 +13,11 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::fmt::{Debug, Display};
+use std::{
+    collections::VecDeque,
+    fmt::{Debug, Display},
+};
 
-use arraydeque::{ArrayDeque, Wrapping};
 use nautilus_core::correctness::FAILED;
 use nautilus_model::data::Bar;
 use strum::Display;
@@ -194,10 +196,10 @@ pub struct FuzzyCandlesticks {
     pub value: FuzzyCandle,
     pub initialized: bool,
     has_inputs: bool,
-    lengths: ArrayDeque<f64, MAX_CAPACITY, Wrapping>,
-    body_percents: ArrayDeque<f64, MAX_CAPACITY, Wrapping>,
-    upper_wick_percents: ArrayDeque<f64, MAX_CAPACITY, Wrapping>,
-    lower_wick_percents: ArrayDeque<f64, MAX_CAPACITY, Wrapping>,
+    lengths: VecDeque<f64>,
+    body_percents: VecDeque<f64>,
+    upper_wick_percents: VecDeque<f64>,
+    lower_wick_percents: VecDeque<f64>,
     last_open: f64,
     last_high: f64,
     last_low: f64,
@@ -309,10 +311,10 @@ impl FuzzyCandlesticks {
             ),
             has_inputs: false,
             initialized: false,
-            lengths: ArrayDeque::new(),
-            body_percents: ArrayDeque::new(),
-            upper_wick_percents: ArrayDeque::new(),
-            lower_wick_percents: ArrayDeque::new(),
+            lengths: VecDeque::with_capacity(period),
+            body_percents: VecDeque::with_capacity(period),
+            upper_wick_percents: VecDeque::with_capacity(period),
+            lower_wick_percents: VecDeque::with_capacity(period),
             last_open: 0.0,
             last_high: 0.0,
             last_low: 0.0,
@@ -336,30 +338,34 @@ impl FuzzyCandlesticks {
 
         let total = (high - low).abs();
 
-        // Bound the rolling windows to `period`. Without this the fixed-capacity deques
-        // grow to their 1024 capacity, so the means (sum / period) and standard
-        // deviations are computed over far more than `period` candles.
-        if self.lengths.len() == self.period {
+        // Preserve the prior capacity cap when period is zero
+        let window_cap = if self.period == 0 {
+            MAX_CAPACITY
+        } else {
+            self.period
+        };
+
+        if self.lengths.len() >= window_cap {
             self.lengths.pop_front();
             self.body_percents.pop_front();
             self.upper_wick_percents.pop_front();
             self.lower_wick_percents.pop_front();
         }
 
-        let _ = self.lengths.push_back(total);
+        self.lengths.push_back(total);
 
         if total == 0.0 {
-            let _ = self.body_percents.push_back(0.0);
-            let _ = self.upper_wick_percents.push_back(0.0);
-            let _ = self.lower_wick_percents.push_back(0.0);
+            self.body_percents.push_back(0.0);
+            self.upper_wick_percents.push_back(0.0);
+            self.lower_wick_percents.push_back(0.0);
         } else {
             let body = (close - open).abs();
             let upper_wick = high - f64::max(open, close);
             let lower_wick = f64::min(open, close) - low;
 
-            let _ = self.body_percents.push_back(body / total);
-            let _ = self.upper_wick_percents.push_back(upper_wick / total);
-            let _ = self.lower_wick_percents.push_back(lower_wick / total);
+            self.body_percents.push_back(body / total);
+            self.upper_wick_percents.push_back(upper_wick / total);
+            self.lower_wick_percents.push_back(lower_wick / total);
         }
 
         if self.lengths.len() >= self.period {
@@ -499,7 +505,7 @@ impl FuzzyCandlesticks {
         CandleWickSize::Large
     }
 
-    fn std_dev<const CAP: usize>(buffer: &ArrayDeque<f64, CAP, Wrapping>, mean: f64) -> f64 {
+    fn std_dev(buffer: &VecDeque<f64>, mean: f64) -> f64 {
         if buffer.is_empty() {
             return 0.0;
         }
@@ -602,7 +608,6 @@ mod tests {
 
     #[rstest]
     fn test_value_with_three_inputs(mut fuzzy_candlesticks_3: FuzzyCandlesticks) {
-        // fix: self.lengths[0] : ArrayDeque is oldest value, old test is not right
         fuzzy_candlesticks_3.update_raw(142.35, 145.82, 141.20, 144.75);
         fuzzy_candlesticks_3.update_raw(144.75, 144.93, 103.55, 108.22);
         fuzzy_candlesticks_3.update_raw(108.22, 120.15, 105.01, 119.89);
@@ -701,6 +706,21 @@ mod tests {
         assert_eq!(fuzzy_candlesticks_10.body_percents.len(), 10);
         assert_eq!(fuzzy_candlesticks_10.upper_wick_percents.len(), 10);
         assert_eq!(fuzzy_candlesticks_10.lower_wick_percents.len(), 10);
+    }
+
+    #[rstest]
+    fn test_zero_period_windows_remain_bounded() {
+        let mut indicator = FuzzyCandlesticks::new(0, 0.1, 0.15, 0.2, 0.3);
+
+        for i in 0..(MAX_CAPACITY + 5) {
+            let base = 100.0 + (i as f64);
+            indicator.update_raw(base, base + 2.0, base - 1.0, base + 1.0);
+        }
+
+        assert_eq!(indicator.lengths.len(), MAX_CAPACITY);
+        assert_eq!(indicator.body_percents.len(), MAX_CAPACITY);
+        assert_eq!(indicator.upper_wick_percents.len(), MAX_CAPACITY);
+        assert_eq!(indicator.lower_wick_percents.len(), MAX_CAPACITY);
     }
 
     #[rstest]

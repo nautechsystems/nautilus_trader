@@ -39,14 +39,31 @@ from nautilus_trader.common import Cache
 from nautilus_trader.common import DataActor
 from nautilus_trader.common import Environment
 from nautilus_trader.infrastructure import RedisCacheConfig
+from nautilus_trader.live import ExecutionClientConfig
 from nautilus_trader.live import LiveExecutionEngineConfig
 from nautilus_trader.live import LiveNode
 from nautilus_trader.live import LiveNodeConfig
 from nautilus_trader.live import LiveNodeHandle
+from nautilus_trader.live import LiveRiskEngineConfig
 from nautilus_trader.live import NodeState
+from nautilus_trader.live.clients import ExecutionClient
+from nautilus_trader.live.clients import ExecutionClientFactory
+from nautilus_trader.model import AccountBalance
+from nautilus_trader.model import AccountId
+from nautilus_trader.model import AccountType
+from nautilus_trader.model import Currency
+from nautilus_trader.model import CurrencyPair
+from nautilus_trader.model import InstrumentId
+from nautilus_trader.model import Money
+from nautilus_trader.model import OmsType
 from nautilus_trader.model import OrderSide
 from nautilus_trader.model import OrderStatus
+from nautilus_trader.model import Price
+from nautilus_trader.model import Quantity
+from nautilus_trader.model import Symbol
 from nautilus_trader.model import TraderId
+from nautilus_trader.model import TradingState
+from nautilus_trader.model import VenueOrderId
 from nautilus_trader.portfolio import Portfolio
 from nautilus_trader.testkit.functions import eventually
 from nautilus_trader.trading import Strategy
@@ -981,3 +998,282 @@ async def test_repeated_node_lifecycles_on_one_loop() -> None:
         del node
 
     assert observed == [(NodeState.RUNNING, NodeState.STOPPED)] * 5
+
+
+def _sim_currency_pair() -> CurrencyPair:
+    return CurrencyPair(
+        instrument_id=InstrumentId.from_str("EUR/USD.SIM"),
+        raw_symbol=Symbol("EUR/USD"),
+        base_currency=Currency.from_str("EUR"),
+        quote_currency=Currency.from_str("USD"),
+        price_precision=5,
+        size_precision=0,
+        price_increment=Price.from_str("0.00001"),
+        size_increment=Quantity.from_int(1),
+        ts_event=0,
+        ts_init=0,
+    )
+
+
+class _RecordingExecutionClient(ExecutionClient):
+    def __init__(
+        self,
+        *,
+        instrument: CurrencyPair,
+        events: dict[str, list],
+        **kwargs: object,
+    ) -> None:
+        super().__init__(**kwargs)
+        self._instrument = instrument
+        self._events = events
+        self._venue_seq = 0
+
+    async def _connect(self) -> None:
+        self._events["connects"].append(1)
+        self._handle_instrument(self._instrument)
+        self.generate_account_state(
+            balances=[
+                AccountBalance(
+                    Money.from_str("1000000 USD"),
+                    Money.from_str("0 USD"),
+                    Money.from_str("1000000 USD"),
+                ),
+            ],
+            margins=[],
+            reported=True,
+            ts_event=self.clock.timestamp_ns(),
+        )
+
+    async def _disconnect(self) -> None:
+        return None
+
+    async def _submit_order(self, command) -> None:
+        self._venue_seq += 1
+        order = command.order
+        self._events["submitted"].append(order.client_order_id)
+        self.generate_order_submitted(order)
+        self.generate_order_accepted(
+            order,
+            VenueOrderId(f"V-{self._venue_seq}"),
+            self.clock.timestamp_ns(),
+        )
+
+    async def _modify_order(self, command) -> None:
+        self._events["modified"].append(command.client_order_id)
+
+    async def _cancel_order(self, command) -> None:
+        self._events["canceled"].append(command.client_order_id)
+        order = self.cache.order(command.client_order_id)
+        if order is not None and order.venue_order_id is not None:
+            self.generate_order_canceled(
+                order,
+                order.venue_order_id,
+                self.clock.timestamp_ns(),
+            )
+
+
+class _RecordingExecutionFactory(ExecutionClientFactory):
+    def __init__(
+        self,
+        instrument: CurrencyPair,
+        account_id: AccountId,
+        events: dict[str, list],
+    ) -> None:
+        self._instrument = instrument
+        self._account_id = account_id
+        self._events = events
+
+    def create(self, **kwargs: object) -> _RecordingExecutionClient:
+        return _RecordingExecutionClient(
+            **kwargs,
+            instrument=self._instrument,
+            events=self._events,
+            venue=self._instrument.id.venue,
+            account_id=self._account_id,
+            account_type=AccountType.CASH,
+            oms_type=OmsType.NETTING,
+            base_currency=Currency.from_str("USD"),
+        )
+
+
+async def test_live_node_initial_halted_and_runtime_trading_state_transitions() -> None:
+    """
+    Start a hosted node in HALTED and exercise runtime trading state transitions.
+    """
+    instrument = _sim_currency_pair()
+
+    events: dict[str, list] = {
+        "connects": [],
+        "submitted": [],
+        "modified": [],
+        "canceled": [],
+        "denied": [],
+        "modify_denied": [],
+        "accepted": [],
+        "canceled_events": [],
+    }
+
+    class ProbeStrategy(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_signal("action")
+            order = self.order_factory.limit(
+                instrument.id,
+                OrderSide.BUY,
+                Quantity.from_int(10),
+                Price.from_str("1.10000"),
+            )
+            self.submit_order(order)
+
+        def on_signal(self, signal) -> None:
+            if signal.value == "submit":
+                order = self.order_factory.limit(
+                    instrument.id,
+                    OrderSide.BUY,
+                    Quantity.from_int(10),
+                    Price.from_str("1.10000"),
+                )
+                self.last_order_id = order.client_order_id
+                self.submit_order(order)
+            elif signal.value == "modify":
+                self.modify_order(self.last_order_id, quantity=Quantity.from_int(20))
+            elif signal.value == "cancel":
+                self.cancel_order(self.last_order_id)
+
+        def on_order_denied(self, event) -> None:
+            events["denied"].append((event.client_order_id, event.reason))
+
+        def on_order_modify_denied(self, event) -> None:
+            events["modify_denied"].append((event.client_order_id, event.reason))
+
+        def on_order_accepted(self, event) -> None:
+            events["accepted"].append(event.client_order_id)
+
+        def on_order_canceled(self, event) -> None:
+            events["canceled_events"].append(event.client_order_id)
+
+    factory = _RecordingExecutionFactory(instrument, AccountId("SIM-001"), events)
+    node = (
+        LiveNode.builder("TRADING-STATE-001", TraderId("TRADING-STATE-001"), Environment.SANDBOX)
+        .with_risk_engine_config(LiveRiskEngineConfig(initial_trading_state=TradingState.HALTED))
+        .with_exec_engine_config(LiveExecutionEngineConfig(reconciliation=False))
+        .with_timeout_connection_secs(5)
+        .with_timeout_reconciliation_secs(0)
+        .with_timeout_portfolio_secs(0)
+        .with_timeout_disconnection_secs(5)
+        .with_delay_post_stop_secs(0)
+        .add_exec_client("SIM", factory, ExecutionClientConfig())
+        .build()
+    )
+    strategy = ProbeStrategy()
+    node.add_strategy(strategy)
+    handle = node.handle()
+
+    assert handle.trading_state == TradingState.HALTED
+
+    task = asyncio.create_task(node.run_async())
+    try:
+        await eventually(
+            lambda: handle.is_running and len(events["denied"]) == 1,
+            timeout_secs=10.0,
+        )
+        assert "TRADING_HALTED" in events["denied"][0][1]
+        assert events["submitted"] == []
+
+        # Wait for idle timer sync before submitting
+        handle.set_trading_state(TradingState.ACTIVE)
+        await eventually(
+            lambda: handle.trading_state == TradingState.ACTIVE,
+            timeout_secs=10.0,
+        )
+        strategy.publish_signal("action", "submit")
+        await eventually(lambda: len(events["accepted"]) == 1, timeout_secs=10.0)
+        assert len(events["connects"]) == 1
+        assert len(events["submitted"]) == 1
+
+        handle.set_trading_state(TradingState.HALTED)
+        strategy.publish_signal("action", "modify")
+        await eventually(
+            lambda: (
+                handle.trading_state == TradingState.HALTED and len(events["modify_denied"]) == 1
+            ),
+            timeout_secs=10.0,
+        )
+        assert "TRADING_HALTED" in events["modify_denied"][0][1]
+        assert events["modified"] == []
+
+        strategy.publish_signal("action", "cancel")
+        await eventually(lambda: len(events["canceled_events"]) == 1, timeout_secs=10.0)
+        assert len(events["canceled"]) == 1
+
+        handle.set_trading_state(TradingState.REDUCING)
+        strategy.publish_signal("action", "submit")
+        await eventually(
+            lambda: handle.trading_state == TradingState.REDUCING and len(events["denied"]) == 2,
+            timeout_secs=10.0,
+        )
+        assert "TRADING_STATE_REDUCING" in events["denied"][1][1]
+    finally:
+        await stop_and_await(handle, task)
+        node.dispose()
+
+    assert handle.state == NodeState.STOPPED
+    with pytest.raises(RuntimeError, match="no longer accepting"):
+        handle.set_trading_state(TradingState.ACTIVE)
+
+
+async def test_live_node_pre_run_handle_halt_applies_before_strategy_start() -> None:
+    """
+    Verify pre-run handle halt applies before strategy on_start.
+    """
+    instrument = _sim_currency_pair()
+
+    events: dict[str, list] = {
+        "connects": [],
+        "submitted": [],
+        "modified": [],
+        "canceled": [],
+    }
+
+    denied: list = []
+
+    class SubmitOnStartStrategy(Strategy):
+        def on_start(self) -> None:
+            order = self.order_factory.limit(
+                instrument.id,
+                OrderSide.BUY,
+                Quantity.from_int(10),
+                Price.from_str("1.10000"),
+            )
+            self.submit_order(order)
+
+        def on_order_denied(self, event) -> None:
+            denied.append((event.client_order_id, event.reason))
+
+    factory = _RecordingExecutionFactory(instrument, AccountId("SIM-002"), events)
+    node = (
+        LiveNode.builder("TRADING-STATE-002", TraderId("TRADING-STATE-002"), Environment.SANDBOX)
+        .with_exec_engine_config(LiveExecutionEngineConfig(reconciliation=False))
+        .with_timeout_connection_secs(5)
+        .with_timeout_reconciliation_secs(0)
+        .with_timeout_portfolio_secs(0)
+        .with_timeout_disconnection_secs(5)
+        .with_delay_post_stop_secs(0)
+        .add_exec_client("SIM", factory, ExecutionClientConfig())
+        .build()
+    )
+    node.add_strategy(SubmitOnStartStrategy())
+    handle = node.handle()
+
+    assert handle.trading_state == TradingState.ACTIVE
+    handle.set_trading_state(TradingState.HALTED)
+
+    task = asyncio.create_task(node.run_async())
+    try:
+        await eventually(lambda: handle.is_running and len(denied) == 1, timeout_secs=10.0)
+    finally:
+        await stop_and_await(handle, task)
+        node.dispose()
+
+    assert handle.trading_state == TradingState.HALTED
+    assert events["submitted"] == []
+    assert "TRADING_HALTED" in denied[0][1]

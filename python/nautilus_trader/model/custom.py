@@ -17,6 +17,7 @@ import json
 from dataclasses import asdict
 from dataclasses import dataclass
 from dataclasses import fields
+from decimal import Decimal
 from inspect import get_annotations
 from types import UnionType
 from typing import Any
@@ -185,7 +186,7 @@ def _unwrap_optional(annotation: Any) -> Any:
 
 def _serialize_field_value(annotation: Any, value: Any) -> Any:
     annotation = _unwrap_optional(annotation)
-    if annotation is InstrumentId and value is not None:
+    if (annotation is InstrumentId or annotation is Decimal) and value is not None:
         return str(value)
 
     if _is_dict_annotation(annotation) and value is not None:
@@ -197,6 +198,9 @@ def _deserialize_field_value(annotation: Any, value: Any) -> Any:
     annotation = _unwrap_optional(annotation)
     if annotation is InstrumentId and isinstance(value, str):
         return InstrumentId.from_str(value)
+
+    if annotation is Decimal and isinstance(value, str):
+        return Decimal(value)
 
     if _is_dict_annotation(annotation) and isinstance(value, str):
         return json.loads(value)
@@ -211,6 +215,7 @@ def _is_dict_annotation(annotation: Any) -> bool:
 def _arrow_schema_for_class(cls, pa):
     type_mapping = {
         InstrumentId: pa.string(),
+        Decimal: pa.string(),
         str: pa.string(),
         bool: pa.bool_(),
         float: pa.float64(),

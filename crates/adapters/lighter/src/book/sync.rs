@@ -15,6 +15,8 @@
 
 //! Book sequencing, snapshot replacement, and per-market recovery state.
 
+use std::collections::BTreeSet;
+
 use ahash::{AHashMap, AHashSet};
 use futures_util::stream::FuturesUnordered;
 use nautilus_core::nanos::UnixNanos;
@@ -169,10 +171,24 @@ impl BookSyncTracker {
         self.states.clear();
         self.expected.clear();
         self.trailing.clear();
-        self.initial.clear();
-        self.writes.clear();
 
-        for state in self.recovery.values_mut() {
+        // Each removal and rejection wakes that book's work, so hash order must not decide the sequence
+        let market_indices: BTreeSet<i64> = self
+            .initial
+            .keys()
+            .chain(self.writes.keys())
+            .chain(self.recovery.keys())
+            .copied()
+            .collect();
+
+        for market_index in market_indices {
+            self.initial.remove(&market_index);
+            self.writes.remove(&market_index);
+
+            let Some(state) = self.recovery.get_mut(&market_index) else {
+                continue;
+            };
+
             if let Some(recovery) = state.current()
                 && recovery.is_running()
             {

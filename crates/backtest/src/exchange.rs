@@ -959,13 +959,28 @@ impl SimulatedExchange {
     /// Processes instrument expirations due at the given timestamp.
     pub fn process_instrument_expirations(&mut self, ts_now: UnixNanos) {
         for matching_engine in self.matching_engines.values_mut() {
-            if matching_engine
-                .instrument
-                .expiration_ns()
-                .is_some_and(|expiration_ns| ts_now >= expiration_ns)
+            if let Some(expiration) = matching_engine.instrument.expiration_ns()
+                && ts_now >= expiration
             {
-                matching_engine.process_instrument_expiration(ts_now);
+                if let Some(id) = matching_engine.futures_exercise_underlying()
+                    && let Some(mark) = self.exercise_settlements.get(&(id, expiration))
+                {
+                    matching_engine.process_futures_option_expiration(ts_now, *mark);
+                } else {
+                    matching_engine.process_instrument_expiration(ts_now);
+                }
             }
+        }
+
+        if !self.exercise_settlements.is_empty() {
+            let active: AHashSet<_> = self
+                .matching_engines
+                .values()
+                .filter(|engine| !engine.is_expiration_processed())
+                .filter_map(|engine| engine.futures_exercise_underlying())
+                .collect();
+            self.exercise_settlements
+                .retain(|(id, _), mark| mark.ts_init >= ts_now || active.contains(id));
         }
 
         self.drain_oto_commands();
@@ -1220,12 +1235,12 @@ impl SimulatedExchange {
 
         self.process_futures_close(close)?;
 
-        // An early expiry notice can follow a backfill in the same replay timestamp
+        // A delayed expiry notice can refer to an earlier backfill
         if close.close_type == InstrumentCloseType::ContractExpired
             && let Some(engine) = self.matching_engines.get_mut(&close.instrument_id)
             && let Some(id) = engine.futures_exercise_underlying()
             && let Some(mark) = self.exercise_settlements.get(&(id, close.ts_event))
-            && mark.ts_init == close.ts_init
+            && mark.ts_init <= close.ts_init
         {
             engine.retry_option_exercise(*mark);
         }
@@ -1284,12 +1299,12 @@ impl SimulatedExchange {
 
         let mut cache = self.cache.borrow_mut();
 
-        if cache.instrument_expiry_close(&id).is_some() {
-            return Ok(());
-        }
+        let expired = cache.instrument_expiry_close(&id).is_some();
 
         if close.close_type == InstrumentCloseType::ContractExpired {
-            cache.cache_instrument_close(close);
+            if !expired {
+                cache.cache_instrument_close(close);
+            }
             return Ok(());
         }
 
@@ -1302,15 +1317,8 @@ impl SimulatedExchange {
             return Ok(());
         }
 
-        // Retain all reports for one replay timestamp, including backfills older than the cache
-        if self
-            .exercise_settlements
-            .first_key_value()
-            .is_some_and(|(_, prior)| prior.ts_init != close.ts_init)
-        {
-            self.exercise_settlements.clear();
-        }
-
+        // A later expiry notice can select a backfill older than the latest cached report.
+        // Keep the terminal close intact so a settlement cannot reopen delivery.
         let key = (id, close.ts_event);
         let latest = cache.instrument_close(&id);
 
@@ -1323,7 +1331,7 @@ impl SimulatedExchange {
                 "Conflicting futures settlement prices for {id} at {}",
                 close.ts_event
             );
-        } else if latest.is_none_or(|prior| prior.ts_event <= close.ts_event) {
+        } else if !expired && latest.is_none_or(|prior| prior.ts_event <= close.ts_event) {
             cache.cache_instrument_close(close);
         }
 
@@ -2260,7 +2268,11 @@ impl SimulatedExchange {
                         .order(&command.client_order_id)
                         .map(|o| o.clone())
                         .expect("Order must exist in cache");
-                    matching_engine.process_order(&mut order, account_id);
+                    matching_engine.process_order_with_causation(
+                        &mut order,
+                        account_id,
+                        Some(command.command_id),
+                    );
                 }
                 TradingCommand::ModifyOrder(ref command) => {
                     matching_engine.process_modify(command, account_id);
@@ -2317,7 +2329,11 @@ impl SimulatedExchange {
         for order in &mut orders {
             let order_instrument_id = order.instrument_id();
             if let Some(matching_engine) = self.matching_engines.get_mut(&order_instrument_id) {
-                matching_engine.process_order(order, account_id);
+                matching_engine.process_order_with_causation(
+                    order,
+                    account_id,
+                    Some(command.command_id),
+                );
             } else {
                 panic!("Matching engine not found for instrument {order_instrument_id}");
             }
@@ -2337,11 +2353,13 @@ impl SimulatedExchange {
                 parent_quantity: Some(quantity),
                 parent_order_id,
                 parent_instrument_id,
+                causation_id,
                 ..
             } = command
+                && !self.matching_orders.has_pending_oto_resize(parent_order_id)
                 && let Some(engine) = self.matching_engines.get_mut(&parent_instrument_id)
             {
-                engine.process_oto_resize(parent_order_id, quantity);
+                engine.process_oto_resize_with_causation(parent_order_id, quantity, causation_id);
             }
         }
     }
@@ -2371,6 +2389,7 @@ impl SimulatedExchange {
             command.quantity.unwrap_or_else(|| order.quantity()),
             command.price.or_else(|| order.price()),
             command.trigger_price.or_else(|| order.trigger_price()),
+            Some(command.command_id),
         );
         true
     }
@@ -2381,9 +2400,11 @@ impl SimulatedExchange {
         quantity: Quantity,
         price: Option<Price>,
         trigger_price: Option<Price>,
+        causation_id: Option<UUID4>,
     ) {
         let ts_now = self.clock.borrow().timestamp_ns();
-        let event = OrderEventAny::Updated(OrderUpdated::new(
+
+        let updated = OrderUpdated::new(
             order.trader_id(),
             order.strategy_id(),
             order.instrument_id(),
@@ -2399,8 +2420,10 @@ impl SimulatedExchange {
             trigger_price,
             None,
             order.is_quote_quantity(),
-        ));
-        self.dispatch_order_event(event);
+            causation_id,
+        );
+
+        self.dispatch_order_event(OrderEventAny::Updated(updated));
     }
 
     fn dispatch_order_event(&self, event: OrderEventAny) {
@@ -3777,6 +3800,7 @@ mod tests {
                 1.into(),
                 None,
                 None,
+                None,
             ),
             AccountId::from("SIM-001"),
         );
@@ -3962,6 +3986,7 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
     }
 
@@ -3972,6 +3997,7 @@ mod tests {
             AccountId::test_default(),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -4153,6 +4179,7 @@ mod tests {
             UUID4::default(),
             UnixNanos::from(100),
             None,
+            None,
         )));
 
         assert_eq!(exchange.inflight_counter.len(), 1);
@@ -4249,6 +4276,7 @@ mod tests {
                 None,
                 UUID4::new(),
                 UnixNanos::new(100),
+                None,
                 None,
                 None,
             ))

@@ -13,9 +13,8 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::fmt::Display;
+use std::{collections::VecDeque, fmt::Display};
 
-use arraydeque::{ArrayDeque, Wrapping};
 use nautilus_core::correctness::FAILED;
 use nautilus_model::data::{Bar, QuoteTick, TradeTick};
 
@@ -45,8 +44,8 @@ pub struct Swings {
     pub duration: usize,
     pub since_high: usize,
     pub since_low: usize,
-    high_inputs: ArrayDeque<f64, MAX_PERIOD, Wrapping>,
-    low_inputs: ArrayDeque<f64, MAX_PERIOD, Wrapping>,
+    high_inputs: VecDeque<f64>,
+    low_inputs: VecDeque<f64>,
     has_inputs: bool,
     initialized: bool,
 }
@@ -119,8 +118,8 @@ impl Swings {
 
         Ok(Self {
             period,
-            high_inputs: ArrayDeque::new(),
-            low_inputs: ArrayDeque::new(),
+            high_inputs: VecDeque::with_capacity(period),
+            low_inputs: VecDeque::with_capacity(period),
             has_inputs: false,
             initialized: false,
             direction: 0,
@@ -139,15 +138,16 @@ impl Swings {
     pub fn update_raw(&mut self, high: f64, low: f64, timestamp: f64) {
         self.changed = false;
 
-        if self.high_inputs.len() == self.period {
+        if self.high_inputs.len() >= self.period {
             self.high_inputs.pop_front();
         }
 
-        if self.low_inputs.len() == self.period {
+        if self.low_inputs.len() >= self.period {
             self.low_inputs.pop_front();
         }
-        let _ = self.high_inputs.push_back(high);
-        let _ = self.low_inputs.push_back(low);
+
+        self.high_inputs.push_back(high);
+        self.low_inputs.push_back(low);
 
         let max_high = self.high_inputs.iter().fold(f64::MIN, |a, &b| a.max(b));
         let min_low = self.low_inputs.iter().fold(f64::MAX, |a, &b| a.min(b));

@@ -90,6 +90,7 @@ impl OrderModifyRejected {
         reconciliation: bool,
         venue_order_id: Option<VenueOrderId>,
         account_id: Option<AccountId>,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self {
             trader_id,
@@ -103,7 +104,7 @@ impl OrderModifyRejected {
             reconciliation,
             venue_order_id,
             account_id,
-            causation_id: None,
+            causation_id,
         }
     }
 }

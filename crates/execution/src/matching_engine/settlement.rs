@@ -86,6 +86,16 @@ impl OrderMatchingEngine {
                     .is_some_and(|expiry| close.ts_event > expiry))
     }
 
+    /// Processes scheduled expiry using the underlying settlement for this expiry.
+    /// The latest cached close may already describe a different event.
+    pub fn process_futures_option_expiration(
+        &mut self,
+        timestamp_ns: UnixNanos,
+        settlement: InstrumentClose,
+    ) {
+        self.check_instrument_expiration(timestamp_ns, false, &[], Some(settlement));
+    }
+
     /// Retries pending physical exercise on receipt of the underlying settlement.
     /// A late report can refer to an expiry older than the latest cached close.
     pub fn retry_option_exercise(&mut self, close: InstrumentClose) {
@@ -840,6 +850,7 @@ impl OrderMatchingEngine {
             Some(position.id),
             Some(Money::zero(self.instrument.quote_currency())),
             None,
+            None,
         )
     }
 
@@ -876,6 +887,7 @@ impl OrderMatchingEngine {
             false,
             None,
             Some(Money::zero(underlying_instrument.quote_currency())),
+            None,
             None,
         )
     }

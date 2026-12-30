@@ -168,6 +168,7 @@ fn trading_command() -> TradingCommandMessage {
             1.into(),
             None,
             None,
+            None,
         )),
     )
 }

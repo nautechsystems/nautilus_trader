@@ -25,8 +25,12 @@
 //! See the Lighter integration guide:
 //! <https://nautilustrader.io/docs/nightly/integrations/lighter/#integrator-attribution>.
 //!
-//! Environment selection: pass `testnet` as the first argv to target
-//! testnet; defaults to mainnet.
+//! Environment selection: pass at most one argument, `mainnet` (default) or
+//! `testnet`. Unknown and extra arguments are rejected.
+//!
+//! The command asks for confirmation before it contacts the venue. Only Enter on
+//! an empty line confirms. A submitted revocation is not proof that the venue
+//! executed it, so the output ends with the query for the transaction status.
 //!
 //! Environment variables:
 //! - `LIGHTER_API_KEY_INDEX`, `LIGHTER_API_SECRET`, `LIGHTER_ACCOUNT_INDEX`
@@ -45,12 +49,13 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use anyhow::Context;
 use nautilus_lighter::{
     common::{
         consts::{LIGHTER_INTEGRATOR_APPROVAL_DOCS_URL, LIGHTER_NAUTILUS_INTEGRATOR_ACCOUNT_INDEX},
         credential::Credential,
         enums::LighterEnvironment,
-        urls::lighter_chain_id,
+        urls::{lighter_chain_id, lighter_http_base_url},
     },
     http::{
         client::{LighterHttpClient, LighterRawHttpClient},
@@ -62,16 +67,10 @@ use nautilus_lighter::{
 const TX_EXPIRY_MS: i64 = 5 * 60 * 1_000;
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> anyhow::Result<()> {
     nautilus_common::logging::ensure_logging_initialized();
 
-    let args: Vec<String> = env::args().collect();
-    let environment = if args.get(1).is_some_and(|s| s == "testnet") {
-        LighterEnvironment::Testnet
-    } else {
-        LighterEnvironment::Mainnet
-    };
-
+    let environment = parse_environment()?;
     let credential = Credential::resolve(None, None, None, environment)?
         .ok_or_else(|| anyhow::anyhow!("no Lighter L2 credentials in env"))?;
     let chain_id = lighter_chain_id(environment);
@@ -89,10 +88,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Use this cleanup utility only when leaving the Lighter adapter.");
     println!("Tagged orders will fail until approval is recorded again.");
     println!("Docs: {LIGHTER_INTEGRATOR_APPROVAL_DOCS_URL}");
-    print!("\nProceed? [Enter to continue, Ctrl+C to abort] ");
+    print!("\nProceed? [Enter to continue, any other input to abort] ");
     std::io::stdout().flush()?;
-    let mut line = String::new();
-    std::io::stdin().lock().read_line(&mut line)?;
+    confirm()?;
 
     let raw = LighterRawHttpClient::new(environment, None, 30, None)?;
     let http = LighterHttpClient::from_raw(raw);
@@ -129,11 +127,53 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Dispatching ApproveIntegrator revoke (tx_type={})",
         tx.tx_type() as u8
     );
-    let response = http.send_tx(&request).await?;
-    log::info!(
-        "RevokeIntegrator: send_tx submitted tx_hash={}",
+
+    let response = http.send_tx(&request).await.with_context(|| {
+        format!(
+            "failed to submit transaction {} with nonce {next_nonce}",
+            l2_signed.tx_hash_hex()
+        )
+    })?;
+
+    println!();
+    println!("Revocation submitted, which is not proof that the venue executed it.");
+    println!(
+        "To check, confirm that status is 2 (executed) and that event_info has no error in ae:"
+    );
+    println!(
+        "  {}/api/v1/tx?by=hash&value={}",
+        lighter_http_base_url(environment),
         response.tx_hash
     );
-    log::info!("=== Done ===");
+    Ok(())
+}
+
+fn parse_environment() -> anyhow::Result<LighterEnvironment> {
+    const EXPECTED: &str = "expected at most one of 'mainnet' (default) or 'testnet'";
+
+    let mut args = env::args_os().skip(1);
+    let environment = match args.next() {
+        None => LighterEnvironment::Mainnet,
+        Some(value) if value == "mainnet" => LighterEnvironment::Mainnet,
+        Some(value) if value == "testnet" => LighterEnvironment::Testnet,
+        Some(value) => anyhow::bail!("Unknown environment '{}', {EXPECTED}", value.display()),
+    };
+
+    if let Some(value) = args.next() {
+        anyhow::bail!("Unexpected argument '{}', {EXPECTED}", value.display());
+    }
+
+    Ok(environment)
+}
+
+fn confirm() -> anyhow::Result<()> {
+    const REFUSED: &str = "Revocation not confirmed, nothing was sent to Lighter";
+
+    let mut line = String::new();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .context(REFUSED)?;
+    anyhow::ensure!(matches!(line.as_str(), "\n" | "\r\n"), REFUSED);
     Ok(())
 }

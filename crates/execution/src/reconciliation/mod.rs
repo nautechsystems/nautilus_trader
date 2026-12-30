@@ -50,7 +50,12 @@ use rust_decimal::Decimal;
 mod ids;
 mod orders;
 mod positions;
+mod snapshots;
 mod types;
+
+#[cfg(test)]
+#[path = "../../tests/common/reconciliation.rs"]
+mod fixtures;
 
 #[cfg(test)]
 mod proptests;
@@ -64,16 +69,16 @@ pub use ids::{
 };
 pub(crate) use orders::needs_external_order_price_placeholder;
 pub use orders::{
-    SnapshotFills, create_incremental_inferred_fill, create_inferred_fill_for_qty,
-    create_reconciliation_rejected, create_reconciliation_triggered,
-    generate_external_order_status_events, generate_external_order_status_events_with_commission,
-    generate_reconciliation_order_events, generate_reconciliation_order_pre_fill_events,
-    generate_reconciliation_order_snapshot_events,
+    create_incremental_inferred_fill, create_inferred_fill_for_qty, create_reconciliation_rejected,
+    create_reconciliation_triggered, generate_external_order_status_events,
+    generate_external_order_status_events_with_commission, generate_reconciliation_order_events,
+    generate_reconciliation_order_pre_fill_events, generate_reconciliation_order_snapshot_events,
     generate_reconciliation_order_snapshot_events_with_commission,
     incremental_inferred_fill_price_and_liquidity, inferred_fill_price_and_liquidity,
     initialize_external_order_price, log_inferred_fills, preserve_order_amendment,
     reconcile_fill_report, reconcile_order_report, reconcile_order_report_with_commission,
-    should_reconciliation_update, terminal_filled_reconciliation_update,
+    report_confirms_venue_acceptance, should_reconciliation_update,
+    terminal_filled_reconciliation_update,
 };
 pub use positions::{
     bound_inverse_reconciliation_price, calculate_reconciliation_price,
@@ -85,6 +90,7 @@ pub use positions::{
 pub(crate) use positions::{
     fill_precedes_reconciled_position, is_lifecycle_replacement_fill, snapshot_covering_fill,
 };
+pub use snapshots::SnapshotFills;
 pub use types::ReconciliationResult;
 
 /// Order tag marking a synthetic order that reconciliation creates to align a position.

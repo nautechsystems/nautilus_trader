@@ -20,7 +20,10 @@
 
 #[cfg(not(madsim))]
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use bytes::Bytes;
 use indexmap::IndexMap;
@@ -102,6 +105,37 @@ fn open_backend_with(tmp: &TempDir, run_id: &str) -> RedbBackend {
     let mut backend = RedbBackend::new(tmp.path());
     backend.open_run(manifest(run_id)).expect("open run");
     backend
+}
+
+fn wait_until(mut predicate: impl FnMut() -> bool, label: &str) {
+    let start = Instant::now();
+
+    while !predicate() {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "timed out waiting for {label}",
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(not(madsim))]
+struct GateGuard(Arc<(Mutex<bool>, Condvar)>);
+
+#[cfg(not(madsim))]
+impl GateGuard {
+    fn new(gate: &Arc<(Mutex<bool>, Condvar)>) -> Self {
+        Self(Arc::clone(gate))
+    }
+}
+
+#[cfg(not(madsim))]
+impl Drop for GateGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        *lock.lock() = true;
+        cvar.notify_all();
+    }
 }
 
 #[cfg(not(madsim))]
@@ -275,12 +309,10 @@ fn writer_high_watermark_advances_only_after_backend_ack() {
     }
 
     // Wait until the watermark catches up to all submitted drafts.
-    let mut waited = Duration::ZERO;
-    let deadline = Duration::from_secs(2);
-    while writer.high_watermark() < 10 && waited < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-        waited += Duration::from_millis(10);
-    }
+    wait_until(
+        || writer.high_watermark() >= 10,
+        "high watermark to reach 10",
+    );
     assert_eq!(writer.high_watermark(), 10);
 
     let final_hwm = writer.close(run_ended_draft()).expect("close");
@@ -317,18 +349,14 @@ fn writer_halts_instead_of_dropping_when_backend_blocks_past_channel_capacity() 
     )
     .expect("spawn");
 
+    let _gate_guard = GateGuard::new(&gate);
+
     writer
         .submit(entry_draft(10, Vec::new()))
         .expect("submit 1");
-    let mut waited = Duration::ZERO;
-    while appends_started.load(Ordering::SeqCst) == 0 && waited < Duration::from_secs(1) {
-        std::thread::sleep(Duration::from_millis(2));
-        waited += Duration::from_millis(2);
-    }
-    assert_eq!(
-        appends_started.load(Ordering::SeqCst),
-        1,
-        "writer must be blocked inside the first backend append",
+    wait_until(
+        || appends_started.load(Ordering::SeqCst) == 1,
+        "writer to block inside the first backend append",
     );
 
     writer
@@ -354,11 +382,10 @@ fn writer_halts_instead_of_dropping_when_backend_blocks_past_channel_capacity() 
     *lock.lock() = true;
     cvar.notify_all();
 
-    let mut waited = Duration::ZERO;
-    while writer.high_watermark() < 3 && waited < Duration::from_secs(1) {
-        std::thread::sleep(Duration::from_millis(2));
-        waited += Duration::from_millis(2);
-    }
+    wait_until(
+        || writer.high_watermark() >= 3,
+        "accepted entries to commit after resume",
+    );
     assert_eq!(
         writer.high_watermark(),
         3,
@@ -614,11 +641,10 @@ fn writer_does_not_seal_when_dropped_without_close() {
     writer.submit(entry_draft(10, Vec::new())).expect("submit");
 
     // Wait for the in-flight entry to commit before dropping the writer.
-    let mut waited = Duration::ZERO;
-    while writer.high_watermark() < 1 && waited < Duration::from_secs(1) {
-        std::thread::sleep(Duration::from_millis(5));
-        waited += Duration::from_millis(5);
-    }
+    wait_until(
+        || writer.high_watermark() >= 1,
+        "in-flight entry to commit before drop",
+    );
     drop(writer);
 
     let mut recovered = RedbBackend::new(tmp.path());

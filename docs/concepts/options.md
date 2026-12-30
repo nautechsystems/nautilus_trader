@@ -183,11 +183,13 @@ By default, the simulator uses the last trade to decide whether to exercise a ph
 Supply a `SETTLEMENT` [InstrumentClose](data/instrument_close.md) for the underlying future.
 Set `ts_event` to the option expiry and `ts_init` to the time the price became available.
 An early `CONTRACT_EXPIRED` close on the option moves the required event time to that earlier expiry.
-The simulator leaves the option pending until it receives the matching settlement. A late report
-triggers a retry at receipt. The underlying must still be available for delivery.
+The simulator keeps the option pending until it receives the matching settlement. The settlement
+and the expiry notice can arrive in either order. The simulator uses the price only when both
+the expiry and the price are known. A late report can close an unexercised option after the future
+expires. An in-the-money option still requires a future available for delivery.
 An end-of-session close or a settlement from another session cannot resolve exercise.
-Send one final price per future and expiry. Conflicting prices for the same event in a replay
-timestamp or against the latest cached settlement stop the backtest.
+Send one final price per future and expiry. A conflicting price for a retained settlement stops
+the backtest.
 
 For example, a call with a strike of 150 exercises when the future settles at 160 even if its last
 trade was 140. The option closes at zero and the future opens at 150. A settlement of 150 leaves

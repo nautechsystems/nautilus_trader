@@ -726,6 +726,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::from(1),
             UnixNanos::from(1),
+            None,
         );
 
         order.apply(OrderEventAny::Denied(denied)).unwrap();

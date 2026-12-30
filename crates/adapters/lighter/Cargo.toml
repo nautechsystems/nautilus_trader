@@ -49,6 +49,13 @@ python = [
   "pyo3-stub-gen",
 ]
 high-precision = ["nautilus-model/high-precision"]
+simulation = [
+  "dep:madsim",
+  "nautilus-common/simulation",
+  "nautilus-core/simulation",
+  "nautilus-live/simulation",
+  "nautilus-network/simulation",
+]
 
 [package.metadata]
 cargo-fuzz = true
@@ -104,6 +111,9 @@ pyo3 = { workspace = true, optional = true }
 pyo3-async-runtimes = { workspace = true, optional = true }
 pyo3-stub-gen = { workspace = true, optional = true }
 serde_urlencoded = { workspace = true, optional = true }
+
+[target."cfg(madsim)".dependencies]
+madsim = { workspace = true, optional = true }
 
 [dev-dependencies]
 nautilus-live = { workspace = true, features = ["test-support"] }
@@ -169,7 +179,7 @@ path = "bin/flatten.rs"
 doc = false
 test = false
 
-# cargo run -p nautilus-lighter --bin lighter-integrator-revoke [testnet]
+# cargo run -p nautilus-lighter --bin lighter-integrator-revoke [mainnet|testnet]
 [[bin]]
 name = "lighter-integrator-revoke"
 path = "bin/integrator_revoke.rs"
@@ -235,6 +245,38 @@ bench = false
 [[bin]]
 name = "fuzz-scalar-mul-ct-diff"
 path = "fuzz/fuzz_targets/fuzz_scalar_mul_ct_diff.rs"
+required-features = ["fuzz"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz-ws-decode"
+path = "fuzz/fuzz_targets/fuzz_ws_decode.rs"
+required-features = ["fuzz"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz-rest-decode"
+path = "fuzz/fuzz_targets/fuzz_rest_decode.rs"
+required-features = ["fuzz"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz-exec-report"
+path = "fuzz/fuzz_targets/fuzz_exec_report.rs"
+required-features = ["fuzz"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz-numeric-parse"
+path = "fuzz/fuzz_targets/fuzz_numeric_parse.rs"
 required-features = ["fuzz"]
 test = false
 doc = false

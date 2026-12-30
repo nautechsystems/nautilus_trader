@@ -230,24 +230,15 @@ impl OrderBookImbalance {
             return Ok(());
         }
 
-        let order = self.order().limit(
-            instrument_id,
-            side,
-            quantity,
-            price,
-            Some(self.config.time_in_force),
-            None,
-            Some(false),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
-        self.submit_order(order, None, None, None)
+        let order = self
+            .order()
+            .limit()
+            .instrument_id(instrument_id)
+            .order_side(side)
+            .quantity(quantity)
+            .price(price)
+            .time_in_force(self.config.time_in_force)
+            .call();
+        self.submit_order_with(order).call()
     }
 }

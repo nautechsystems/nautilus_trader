@@ -1874,6 +1874,7 @@ mod postgres_tests {
             UUID4::new(),
             1.into(),
             1.into(),
+            None,
         );
 
         let release_id = release.event_id.to_string();
@@ -1918,6 +1919,7 @@ mod postgres_tests {
                 2.into(),
                 2.into(),
                 false,
+                None,
                 None,
                 None,
                 None,

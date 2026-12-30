@@ -35,7 +35,8 @@ use nautilus_model::{
     enums::{OrderSide, OrderType},
     events::{OrderAccepted, OrderCanceled, OrderEventAny},
     identifiers::{
-        AccountId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, VenueOrderId,
+        AccountId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, TraderId,
+        VenueOrderId,
     },
     orders::{Order, OrderAny},
     reports::{FillReport, OrderStatusReport},
@@ -116,6 +117,7 @@ struct AlgoOrderIds {
 pub struct WsDispatchState {
     pub order_identities: DashMap<ClientOrderId, OrderIdentity>,
     pub pending_requests: DashMap<String, PendingRequest>,
+    pub pending_cancel_all_requests: DashMap<String, UUID4>,
     pub(crate) cancels_unresolved: Arc<AtomicSet<ClientOrderId>>,
     pub(crate) order_lists: DashMap<ClientOrderId, OrderListIdentity>,
     algo_order_ids: DashMap<ClientOrderId, AlgoOrderIds>,
@@ -136,6 +138,7 @@ impl Default for WsDispatchState {
         Self {
             order_identities: DashMap::new(),
             pending_requests: DashMap::new(),
+            pending_cancel_all_requests: DashMap::new(),
             cancels_unresolved: Arc::new(AtomicSet::new()),
             order_lists: DashMap::new(),
             algo_order_ids: DashMap::new(),
@@ -506,7 +509,7 @@ impl WsDispatchState {
         );
     }
 
-    pub(crate) fn defer_replace_cancel(&self, canceled: OrderCanceled) -> bool {
+    pub(crate) fn defer_replace_cancel(&self, canceled: DeferredReplaceCancel) -> bool {
         let cid = canceled.client_order_id;
 
         if self.order_updates.get(&cid).is_some_and(|binding| {
@@ -526,10 +529,15 @@ impl WsDispatchState {
         false
     }
 
-    pub(crate) fn reject_replace(&self, cid: ClientOrderId) -> Option<OrderCanceled> {
+    pub(crate) fn reject_replace(
+        &self,
+        cid: ClientOrderId,
+        causation_id: Option<UUID4>,
+    ) -> Option<OrderCanceled> {
         self.replacements
             .remove(&cid)
             .and_then(|(_, pending)| pending.canceled)
+            .map(|deferred| deferred.into_event(causation_id))
     }
 
     pub(crate) fn is_terminal(&self, cid: &ClientOrderId) -> bool {
@@ -809,10 +817,42 @@ pub(crate) struct OrderListIdentity {
     pub execution_report_seen: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DeferredReplaceCancel {
+    pub trader_id: TraderId,
+    pub strategy_id: StrategyId,
+    pub instrument_id: InstrumentId,
+    pub client_order_id: ClientOrderId,
+    pub event_id: UUID4,
+    pub ts_event: UnixNanos,
+    pub ts_init: UnixNanos,
+    pub venue_order_id: Option<VenueOrderId>,
+    pub account_id: Option<AccountId>,
+}
+
+impl DeferredReplaceCancel {
+    pub(crate) fn into_event(self, causation_id: Option<UUID4>) -> OrderCanceled {
+        OrderCanceled::new(
+            self.trader_id,
+            self.strategy_id,
+            self.instrument_id,
+            self.client_order_id,
+            self.event_id,
+            self.ts_event,
+            self.ts_init,
+            false,
+            self.venue_order_id,
+            self.account_id,
+            None,
+            causation_id,
+        )
+    }
+}
+
 #[derive(Debug)]
 struct PendingReplacement {
     venue_order_id: VenueOrderId,
-    canceled: Option<OrderCanceled>,
+    canceled: Option<DeferredReplaceCancel>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -856,6 +896,7 @@ pub fn ensure_accepted_emitted(
         ts_init,
         ts_init,
         false,
+        None,
     );
     emitter.send_order_event(OrderEventAny::Accepted(accepted));
 }
@@ -1227,19 +1268,18 @@ mod tests {
         let state = WsDispatchState::default();
         state.restore_order(&order, None, 2);
 
-        let canceled = OrderCanceled::new(
-            order.trader_id(),
-            order.strategy_id(),
-            order.instrument_id(),
-            order.client_order_id(),
-            UUID4::new(),
-            UnixNanos::default(),
-            UnixNanos::default(),
-            false,
-            Some(current_id),
-            Some(account_id),
-            None,
-        );
+        let canceled = DeferredReplaceCancel {
+            trader_id: order.trader_id(),
+            strategy_id: order.strategy_id(),
+            instrument_id: order.instrument_id(),
+            client_order_id: order.client_order_id(),
+            event_id: UUID4::new(),
+            ts_event: UnixNanos::default(),
+            ts_init: UnixNanos::default(),
+            venue_order_id: Some(current_id),
+            account_id: Some(account_id),
+        };
+
         assert!(!state.defer_replace_cancel(canceled));
         assert_eq!(
             state.record_order_update(
@@ -1262,19 +1302,18 @@ mod tests {
             Some(false)
         );
 
-        let stale_canceled = OrderCanceled::new(
-            order.trader_id(),
-            order.strategy_id(),
-            order.instrument_id(),
-            order.client_order_id(),
-            UUID4::new(),
-            UnixNanos::default(),
-            UnixNanos::default(),
-            false,
-            Some(old_id),
-            Some(account_id),
-            None,
-        );
+        let stale_canceled = DeferredReplaceCancel {
+            trader_id: order.trader_id(),
+            strategy_id: order.strategy_id(),
+            instrument_id: order.instrument_id(),
+            client_order_id: order.client_order_id(),
+            event_id: UUID4::new(),
+            ts_event: UnixNanos::default(),
+            ts_init: UnixNanos::default(),
+            venue_order_id: Some(old_id),
+            account_id: Some(account_id),
+        };
+
         assert!(state.defer_replace_cancel(stale_canceled));
         assert!(!state.defer_replace_cancel(canceled));
     }
@@ -1309,37 +1348,35 @@ mod tests {
         for (venue_order_id, suppressed) in
             [(old_id, true), (current_id, false), (unknown_id, false)]
         {
-            let canceled = OrderCanceled::new(
-                order.trader_id(),
-                order.strategy_id(),
-                order.instrument_id(),
-                order.client_order_id(),
-                UUID4::new(),
-                UnixNanos::default(),
-                UnixNanos::default(),
-                false,
-                Some(venue_order_id),
-                Some(account_id),
-                None,
-            );
+            let canceled = DeferredReplaceCancel {
+                trader_id: order.trader_id(),
+                strategy_id: order.strategy_id(),
+                instrument_id: order.instrument_id(),
+                client_order_id: order.client_order_id(),
+                event_id: UUID4::new(),
+                ts_event: UnixNanos::default(),
+                ts_init: UnixNanos::default(),
+                venue_order_id: Some(venue_order_id),
+                account_id: Some(account_id),
+            };
+
             assert_eq!(state.defer_replace_cancel(canceled), suppressed);
         }
 
         state.begin_replace(order.client_order_id(), current_id);
 
-        let pending = OrderCanceled::new(
-            order.trader_id(),
-            order.strategy_id(),
-            order.instrument_id(),
-            order.client_order_id(),
-            UUID4::new(),
-            UnixNanos::default(),
-            UnixNanos::default(),
-            false,
-            Some(current_id),
-            Some(account_id),
-            None,
-        );
+        let pending = DeferredReplaceCancel {
+            trader_id: order.trader_id(),
+            strategy_id: order.strategy_id(),
+            instrument_id: order.instrument_id(),
+            client_order_id: order.client_order_id(),
+            event_id: UUID4::new(),
+            ts_event: UnixNanos::default(),
+            ts_init: UnixNanos::default(),
+            venue_order_id: Some(current_id),
+            account_id: Some(account_id),
+        };
+
         assert!(state.defer_replace_cancel(pending));
         assert_eq!(
             state.record_order_update(
@@ -1351,7 +1388,11 @@ mod tests {
             ),
             None
         );
-        assert_eq!(state.reject_replace(order.client_order_id()), Some(pending));
+        let cause = UUID4::new();
+        assert_eq!(
+            state.reject_replace(order.client_order_id(), Some(cause)),
+            Some(pending.into_event(Some(cause)))
+        );
 
         let mut report = OrderStatusReport::new(
             account_id,

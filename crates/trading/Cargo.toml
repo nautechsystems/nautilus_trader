@@ -77,6 +77,12 @@ nautilus-model = { workspace = true, features = ["test-support"] }
 
 async-trait = { workspace = true }
 bytes = { workspace = true }
+criterion = { workspace = true }
 rstest = { workspace = true }
 rust_decimal_macros = { workspace = true }
 tokio = { workspace = true }
+
+[[bench]]
+name = "split"
+path = "benches/split.rs"
+harness = false

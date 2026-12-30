@@ -223,7 +223,7 @@ impl FillReport {
         dict.set_item("commission", self.commission.to_string())?;
         dict.set_item("liquidity_side", self.liquidity_side.to_string())?;
         match &self.avg_px {
-            Some(avg_px) => dict.set_item("avg_px", avg_px)?,
+            Some(avg_px) => dict.set_item("avg_px", avg_px.to_string())?,
             None => dict.set_item("avg_px", py.None())?,
         }
 

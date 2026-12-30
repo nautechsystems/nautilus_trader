@@ -422,6 +422,7 @@ fn fill(index: usize, side: OrderSide, quantity: Quantity) -> OrderFilled {
         Some(PositionId::from(POSITION_ID)),
         None,
         None,
+        None,
     )
 }
 
@@ -450,6 +451,7 @@ fn fill_void(fill: &OrderFilled) -> OrderFillVoided {
         fill.ts_init,
         true,
         false,
+        None,
     )
 }
 

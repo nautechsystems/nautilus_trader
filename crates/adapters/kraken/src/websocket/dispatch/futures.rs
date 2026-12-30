@@ -381,6 +381,7 @@ fn delta_tracked(
         trigger_price,
         None,
         false,
+        None,
     );
 
     emitter.send_order_event(OrderEventAny::Updated(updated));
@@ -451,6 +452,7 @@ fn cancel_tracked(
         Some(venue_order_id),
         Some(account_id),
         delta.reason.as_deref().map(Ustr::from),
+        None,
     );
 
     emitter.send_order_event(OrderEventAny::Canceled(canceled));
@@ -567,6 +569,7 @@ pub fn open_orders_cancel(
             Some(venue_order_id),
             Some(account_id),
             cancel.reason.as_deref().map(Ustr::from),
+            None,
         );
 
         emitter.send_order_event(OrderEventAny::Canceled(canceled));
@@ -762,6 +765,7 @@ fn single_fill(
                     Some(report.venue_order_id),
                     Some(account_id),
                     pending.reason.as_deref().map(Ustr::from),
+                    None,
                 );
 
                 emitter.send_order_event(OrderEventAny::Canceled(canceled));

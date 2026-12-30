@@ -25,14 +25,14 @@
 //! - The routine state snapshot ([`Cache::snapshot_position_state`]), which writes position state
 //!   to the backing database, defaulting to open positions.
 
-use std::{cell::OnceCell, str::FromStr};
+use std::{cell::OnceCell, collections::BTreeMap, str::FromStr};
 
-use ahash::AHashSet;
+use ahash::{AHashMap, AHashSet};
 use bytes::Bytes;
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
     identifiers::{AccountId, InstrumentId, PositionId},
-    position::Position,
+    position::{Position, PositionReplayEvent},
     types::{Currency, Money},
 };
 
@@ -84,16 +84,21 @@ impl CacheSnapshotRef {
 /// A frame keeps the archived position and encodes it only when a consumer asks for the bytes,
 /// so a run with no durable snapshot sink never pays the encode on the order path. A frame
 /// restored from durable bytes keeps those exact bytes, since anchors record their content hash.
+///
+/// `index` is the frame index in its `blob_ref`. It exceeds the frame's offset in the history when
+/// earlier frames were settled into one or could not be restored.
 #[derive(Debug)]
 pub(super) struct PositionSnapshotFrame {
+    index: usize,
     position: Position,
     encoded: OnceCell<Bytes>,
     replayed_closes: Option<Vec<Position>>,
 }
 
 impl PositionSnapshotFrame {
-    fn new(position: Position, encoded: Option<Bytes>) -> Self {
+    fn new(index: usize, position: Position, encoded: Option<Bytes>) -> Self {
         Self {
+            index,
             position,
             encoded: encoded.map_or_else(OnceCell::new, OnceCell::from),
             replayed_closes: None,
@@ -150,6 +155,10 @@ impl Cache {
     /// encodes only when a consumer asks for the bytes, so this call stays off the encode path
     /// unless a backing database has to persist the frame.
     ///
+    /// Adds no frame when the last one already archives the closed cycle in `position`, but writes
+    /// that frame to the backing again. A backing can hold both after it stores the frame but not
+    /// the position that replaces the cycle.
+    ///
     /// Persistence failures are logged without failing the operation.
     ///
     /// # Errors
@@ -157,14 +166,14 @@ impl Cache {
     /// Returns an error if serializing the snapshot or validating its cache entry fails, or the
     /// backing reports a DeFi currency integrity error.
     pub fn snapshot_position(&mut self, position: &Position) -> anyhow::Result<()> {
-        let (blob_ref, snapshot) = self.build_position_snapshot(position);
-        let encoded = if self.database.is_some() {
-            Some(self.persist_position_snapshot(&blob_ref, &snapshot)?)
-        } else {
-            None
-        };
+        if self.database.is_some() {
+            return self.snapshot_position_encoded(position).map(drop);
+        }
 
-        self.store_position_snapshot(position.id, snapshot, encoded);
+        if self.archived_position_cycle(position).is_none() {
+            let (index, snapshot) = self.build_position_snapshot(position);
+            self.store_position_snapshot(position.id, index, snapshot, None);
+        }
 
         Ok(())
     }
@@ -187,53 +196,78 @@ impl Cache {
         &mut self,
         position: &Position,
     ) -> anyhow::Result<CacheSnapshotRef> {
-        let (blob_ref, snapshot) = self.build_position_snapshot(position);
+        if let Some(frame) = self.archived_position_cycle(position) {
+            let blob_ref = position_snapshot_blob_ref(position.id, frame.index);
+            let encoded = frame.encoded()?;
+            self.add(&blob_ref, encoded.clone())?;
+            return Ok(CacheSnapshotRef::new(blob_ref, encoded));
+        }
+
+        let (index, snapshot) = self.build_position_snapshot(position);
+        let blob_ref = position_snapshot_blob_ref(position.id, index);
         let encoded = self.persist_position_snapshot(&blob_ref, &snapshot)?;
 
-        self.store_position_snapshot(position.id, snapshot, Some(encoded.clone()));
+        self.store_position_snapshot(position.id, index, snapshot, Some(encoded.clone()));
 
         Ok(CacheSnapshotRef::new(blob_ref, encoded))
     }
 
-    /// Replaces every NETTING archive frame held for `position` with the cycles a correction
-    /// rebuilt, worth `closed_cycles_pnl`.
+    /// Replaces the NETTING archive frames that the replay log of `position` covers with the cycles
+    /// a correction rebuilt from it, worth `closed_cycles_pnl`.
     ///
-    /// A correction that reaches an earlier cycle moves the boundaries the existing frames
-    /// describe, so they cannot be reconciled and are settled into one frame instead. Pass
-    /// `None` when no closed cycle precedes the current one, which leaves no archived cycle.
+    /// A correction that reaches an earlier cycle moves the boundaries those frames describe, so
+    /// they cannot be reconciled and are settled into one frame instead. Pass `None` when no closed
+    /// cycle in the log precedes the current one, which leaves no frame for the log.
     /// As with [`Self::purge_position`], the durable `cache://position-snapshots/...` entries
     /// stay in general cache state.
     ///
-    /// The settled frame drops the fills it copies from `position`, which belong to the current
-    /// cycle rather than the settled ones, since consumers match frames to cycles by their fills.
+    /// The settled frame drops the fills and adjustments it copies from `position`, which belong to
+    /// the current cycle rather than the settled ones, since consumers match frames to cycles by them.
     /// It keeps the current cycle's `position.trade_ids`. Earlier cycles' trade history remains
     /// in `position.replay_events`.
     ///
-    /// Requires `closed_cycles_pnl` to account for every frame held, since this removes all of
-    /// them. The position's replay log must therefore span every archived cycle for the ID. Any
-    /// future retention cap on the log has to preserve that at trim time, either by folding the
-    /// trimmed cycles' realized PnL into a baseline the rebuild adds to its banked total, or by
-    /// purging the frames those cycles produced in the same operation. Settling cannot detect the
-    /// shortfall, because frames carry no cycle identity to match against the retained log.
+    /// The log can start after the oldest frame, since a restart restores every archived cycle but
+    /// only the current cycle's fills. A frame stays when it identifies its fills or adjustments and
+    /// the log holds none of them.
     ///
-    /// Known limitation, shared with [`Self::purge_position`]: frame indices restart from zero,
-    /// so a later cycle can overwrite bytes an event store anchor already recorded, failing its
-    /// content-hash check on restore. Frames need an identity independent of their vector
-    /// position to fix it.
+    /// Known limitation: this changes the archive only in memory, so loading the cache from the
+    /// database restores the persisted frames, even when the correction leaves no archived cycle.
     pub fn settle_position_snapshots(
         &mut self,
         position: &Position,
         closed_cycles_pnl: Option<Money>,
     ) {
-        let removed = self.position_snapshots.remove(&position.id).is_some();
+        let mut frames = self
+            .position_snapshots
+            .remove(&position.id)
+            .unwrap_or_default();
+        let last_index = frames.last().map(|frame| frame.index);
+
+        let replayed_ids: AHashSet<_> = position
+            .replay_events
+            .iter()
+            .filter_map(|event| match event {
+                PositionReplayEvent::Filled(fill) => Some(fill.event_id),
+                PositionReplayEvent::Adjusted(adjustment) => Some(adjustment.event_id),
+                _ => None,
+            })
+            .collect();
+
+        frames.retain(|frame| {
+            let mut ids = position_cycle_event_ids(&frame.position).peekable();
+            ids.peek().is_some() && !ids.any(|id| replayed_ids.contains(&id))
+        });
+
         self.bump_position_snapshot_revision(position.id);
         if let Some(closed_cycles_pnl) = closed_cycles_pnl {
             self.invalidate_position_pnl_bound(&position.id);
-            let (_, mut settled) = self.build_position_snapshot(position);
+            let index = next_position_snapshot_index(&frames).max(last_index.unwrap_or_default());
+            let mut settled = copy_position_for_snapshot(position);
             settled.realized_pnl = Some(closed_cycles_pnl);
             settled.events.clear();
+            settled.adjustments.clear();
             settled.fee_only_fill_id = None;
-            let mut frame = PositionSnapshotFrame::new(settled, None);
+            let mut frame = PositionSnapshotFrame::new(index, settled, None);
 
             match position.replay_closed_cycles() {
                 Ok(mut cycles) if !cycles.is_empty() => {
@@ -252,10 +286,41 @@ impl Cache {
                 }
             }
 
-            self.position_snapshots.insert(position.id, vec![frame]);
-        } else if removed && let Some(position) = self.positions.get(&position.id) {
+            frames.push(frame);
+        } else if last_index.is_some()
+            && let Some(position) = self.positions.get(&position.id)
+        {
             let instrument_id = position.borrow().instrument_id;
             self.index.position_pnl_bounds.remove(&instrument_id);
+        }
+
+        if !frames.is_empty() {
+            self.position_snapshots.insert(position.id, frames);
+        }
+    }
+
+    /// Removes the last frame when a fill void in `position` corrects the closed cycle it holds.
+    ///
+    /// An interrupted reopen leaves the closed cycle both archived and cached as `prior`.
+    pub(super) fn remove_corrected_position_snapshot(
+        &mut self,
+        prior: &Position,
+        position: &Position,
+    ) {
+        if position.fill_voids.len() <= prior.fill_voids.len()
+            || self.archived_position_cycle(prior).is_none()
+            || self.archived_position_cycle(position).is_some()
+        {
+            return;
+        }
+
+        if let Some(mut frames) = self.position_snapshots.remove(&position.id) {
+            frames.pop();
+            if !frames.is_empty() {
+                self.position_snapshots.insert(position.id, frames);
+            }
+
+            self.bump_position_snapshot_revision(position.id);
         }
     }
 
@@ -270,20 +335,35 @@ impl Cache {
             .or_default() += 1;
     }
 
-    fn build_position_snapshot(&self, position: &Position) -> (String, Position) {
+    // Returns the last frame when it holds the same closed cycle as `position`
+    fn archived_position_cycle(&self, position: &Position) -> Option<&PositionSnapshotFrame> {
+        let frame = self.position_snapshots.get(&position.id)?.last()?;
+        let archived = &frame.position;
+        let is_same_cycle = position.is_closed()
+            && archived.is_closed()
+            && archived.realized_pnl == position.realized_pnl
+            && position_cycle_event_ids(position).next().is_some()
+            && position_cycle_event_ids(archived).eq(position_cycle_event_ids(position));
+
+        is_same_cycle.then_some(frame)
+    }
+
+    fn build_position_snapshot(&self, position: &Position) -> (usize, Position) {
         let position_id = position.id;
+        let mut index = self
+            .position_snapshots
+            .get(&position_id)
+            .map_or(0, |frames| next_position_snapshot_index(frames));
 
-        let mut copied_position = position.clone_for_snapshot();
-        copied_position.id = snapshot_position_id(position_id);
+        // Persisted entries outlive purged frames and include unreadable ones
+        while self
+            .general
+            .contains_key(&position_snapshot_blob_ref(position_id, index))
+        {
+            index += 1;
+        }
 
-        let blob_ref = format!(
-            "{}{}/{}",
-            CacheSnapshotRef::POSITION_PREFIX,
-            position_id.as_str(),
-            self.position_snapshot_count(&position_id),
-        );
-
-        (blob_ref, copied_position)
+        (index, copy_position_for_snapshot(position))
     }
 
     fn persist_position_snapshot(
@@ -301,6 +381,7 @@ impl Cache {
     fn store_position_snapshot(
         &mut self,
         position_id: PositionId,
+        index: usize,
         snapshot: Position,
         encoded: Option<Bytes>,
     ) {
@@ -310,15 +391,82 @@ impl Cache {
         self.position_snapshots
             .entry(position_id)
             .or_default()
-            .push(PositionSnapshotFrame::new(snapshot, encoded));
+            .push(PositionSnapshotFrame::new(index, snapshot, encoded));
+    }
+
+    /// Replaces all frames with those of each cached position that has persisted entries.
+    pub(super) fn restore_position_snapshots(&mut self) {
+        let mut replaced = std::mem::take(&mut self.position_snapshots);
+
+        for (position_id, blobs) in self.persisted_position_snapshots() {
+            let expected = blobs
+                .last_key_value()
+                .map_or(0, |(snapshot_index, _)| snapshot_index.saturating_add(1));
+            let mut frames = Vec::with_capacity(blobs.len());
+
+            for (snapshot_index, blob) in blobs {
+                match decode_position_snapshot_blob(&position_id, blob.as_ref()) {
+                    Ok(snapshot) => frames.push(PositionSnapshotFrame::new(
+                        snapshot_index,
+                        snapshot,
+                        Some(blob),
+                    )),
+                    Err(e) => log::error!(
+                        "Cannot restore position snapshot {snapshot_index} for {position_id}: {e}"
+                    ),
+                }
+            }
+
+            if frames.len() < expected {
+                log::error!(
+                    "Restored {} of {expected} position snapshots for {position_id}, \
+                    historical realized PnL is incomplete",
+                    frames.len()
+                );
+            }
+
+            if !frames.is_empty() {
+                self.position_snapshots.insert(position_id, frames);
+            }
+
+            replaced.remove(&position_id);
+            self.bump_position_snapshot_revision(position_id);
+        }
+
+        for position_id in replaced.into_keys() {
+            self.bump_position_snapshot_revision(position_id);
+        }
+    }
+
+    // Groups persisted entries by cached position, in index order
+    fn persisted_position_snapshots(&self) -> AHashMap<PositionId, BTreeMap<usize, Bytes>> {
+        let mut persisted: AHashMap<_, BTreeMap<_, _>> = AHashMap::new();
+
+        for (blob_ref, blob) in &self.general {
+            if !blob_ref.starts_with(CacheSnapshotRef::POSITION_PREFIX) {
+                continue;
+            }
+
+            match parse_position_snapshot_blob_ref(blob_ref) {
+                Ok((position_id, snapshot_index)) if self.positions.contains_key(&position_id) => {
+                    persisted
+                        .entry(position_id)
+                        .or_default()
+                        .insert(snapshot_index, blob.clone());
+                }
+                Ok(_) => {}
+                Err(e) => log::error!("Cannot restore position snapshot: {e}"),
+            }
+        }
+
+        persisted
     }
 
     fn position_snapshot_frame(&self, blob_ref: &str) -> Option<&PositionSnapshotFrame> {
         let (position_id, snapshot_index) = parse_position_snapshot_blob_ref(blob_ref).ok()?;
 
-        self.position_snapshots
-            .get(&position_id)
-            .and_then(|frames| frames.get(snapshot_index))
+        let frames = self.position_snapshots.get(&position_id)?;
+        find_position_snapshot_frame(frames, snapshot_index)
     }
 
     /// Loads the cache-owned snapshot blob stored under `blob_ref`.
@@ -357,20 +505,26 @@ impl Cache {
 
         self.invalidate_position_pnl_bound(&position_id);
         let frames = self.position_snapshots.entry(position_id).or_default();
-        match frames.get(snapshot_index) {
+        let held = find_position_snapshot_frame(frames, snapshot_index);
+        let next_index = next_position_snapshot_index(frames);
+
+        match held {
             Some(existing) if existing.encoded()? == blob => {}
             Some(_) => {
                 anyhow::bail!(
                     "position snapshot frame {snapshot_index} for {position_id} already exists with different bytes"
                 );
             }
-            None if frames.len() == snapshot_index => {
-                frames.push(PositionSnapshotFrame::new(restored, Some(blob.clone())));
+            None if next_index == snapshot_index => {
+                frames.push(PositionSnapshotFrame::new(
+                    snapshot_index,
+                    restored,
+                    Some(blob.clone()),
+                ));
             }
             None => {
                 anyhow::bail!(
-                    "position snapshot blob_ref {blob_ref} skips missing frame {}",
-                    frames.len()
+                    "position snapshot blob_ref {blob_ref} skips missing frame {next_index}"
                 );
             }
         }
@@ -642,6 +796,47 @@ fn snapshot_position_id(position_id: PositionId) -> PositionId {
     PositionId::new(format!("{}-{}", position_id.as_str(), UUID4::new()))
 }
 
+fn copy_position_for_snapshot(position: &Position) -> Position {
+    let mut copied_position = position.clone_for_snapshot();
+    copied_position.id = snapshot_position_id(position.id);
+    copied_position
+}
+
+fn position_cycle_event_ids(position: &Position) -> impl Iterator<Item = UUID4> + '_ {
+    position
+        .events
+        .iter()
+        .map(|fill| fill.event_id)
+        .chain(position.fee_only_fill_id())
+        .chain(
+            position
+                .adjustments
+                .iter()
+                .map(|adjustment| adjustment.event_id),
+        )
+}
+
+fn next_position_snapshot_index(frames: &[PositionSnapshotFrame]) -> usize {
+    frames.last().map_or(0, |frame| frame.index + 1)
+}
+
+fn find_position_snapshot_frame(
+    frames: &[PositionSnapshotFrame],
+    index: usize,
+) -> Option<&PositionSnapshotFrame> {
+    let offset = frames
+        .binary_search_by_key(&index, |frame| frame.index)
+        .ok()?;
+    frames.get(offset)
+}
+
+fn position_snapshot_blob_ref(position_id: PositionId, snapshot_index: usize) -> String {
+    format!(
+        "{}{position_id}/{snapshot_index}",
+        CacheSnapshotRef::POSITION_PREFIX
+    )
+}
+
 fn parse_position_snapshot_blob_ref(blob_ref: &str) -> anyhow::Result<(PositionId, usize)> {
     let Some(rest) = blob_ref.strip_prefix(CacheSnapshotRef::POSITION_PREFIX) else {
         anyhow::bail!("unsupported cache snapshot blob_ref {blob_ref}");
@@ -659,7 +854,14 @@ fn parse_position_snapshot_blob_ref(blob_ref: &str) -> anyhow::Result<(PositionI
         anyhow::anyhow!("position snapshot blob_ref {blob_ref} has invalid frame index: {e}")
     })?;
 
-    Ok((PositionId::new(position_id), snapshot_index))
+    let position_id = PositionId::new_checked(position_id)?;
+
+    // Aliases such as `/01` would otherwise share an index with the entry the cache wrote
+    if position_snapshot_blob_ref(position_id, snapshot_index) != blob_ref {
+        anyhow::bail!("position snapshot blob_ref {blob_ref} has non-canonical frame index");
+    }
+
+    Ok((position_id, snapshot_index))
 }
 
 fn decode_position_snapshot_blob(

@@ -44,12 +44,12 @@ use jiff::Timestamp;
 use nautilus_bybit::{
     common::{
         consts::{BYBIT_CLIENT_ID, BYBIT_VENUE},
-        enums::{BybitEnvironment, BybitProductType},
+        enums::{BybitEnvironment, BybitKlineInterval, BybitProductType},
     },
     config::BybitDataClientConfig,
     data::BybitDataClient,
     data_types::BybitLiquidation,
-    http::client::BybitHttpClient,
+    http::{client::BybitHttpClient, query::BybitKlinesParams},
 };
 use nautilus_common::{
     clients::DataClient,
@@ -4957,6 +4957,288 @@ async fn test_request_bars_rejects_unsupported_price_before_admission_and_http(
         tokio::sync::mpsc::error::TryRecvError::Empty
     );
     assert_no_instrument_publication(&mut rx);
+}
+
+#[rstest]
+#[case::all(None, None, None, 0..4)]
+#[case::limit(None, None, Some(2), 2..4)]
+#[case::end(None, Some(0), None, 0..3)]
+#[case::end_limit(None, Some(0), Some(1), 2..3)]
+#[case::start(Some(0), None, None, 1..4)]
+#[case::start_limit(Some(0), None, Some(2), 2..4)]
+#[case::bounded(Some(0), Some(0), None, 1..3)]
+#[case::bounded_limit(Some(0), Some(0), Some(1), 2..3)]
+#[case::just_outside(Some(-1), Some(1), None, 1..3)]
+#[case::just_inside(Some(1), Some(-1), None, 2..2)]
+#[tokio::test]
+async fn test_request_bars_inclusive_close_bounds(
+    #[case] start_offset_ns: Option<i128>,
+    #[case] end_offset_ns: Option<i128>,
+    #[case] limit: Option<usize>,
+    #[case] expected: std::ops::Range<usize>,
+) {
+    let opens = [
+        1_798_517_880_000,
+        1_798_517_940_000,
+        1_798_518_000_000,
+        1_798_518_060_000,
+    ];
+
+    let start = start_offset_ns
+        .map(|delta| Timestamp::from_nanosecond(1_798_518_000_000_000_000 + delta).unwrap());
+    let end = end_offset_ns
+        .map(|delta| Timestamp::from_nanosecond(1_798_518_060_000_000_000 + delta).unwrap());
+    let bar_type = BarType::from("BTCUSDT-LINEAR.BYBIT-1-MINUTE-LAST-EXTERNAL");
+    let (bars, queries) = request_bar_pages(bar_type, start, end, limit, false, &[&opens]).await;
+
+    let query = &queries[0];
+    assert_eq!(
+        queries.len(),
+        if start.is_none() && limit.is_none() {
+            2
+        } else {
+            1
+        }
+    );
+    assert_eq!(query.interval, BybitKlineInterval::Minute1);
+    assert_eq!(
+        query.start,
+        start_offset_ns.map(|ns| 1_798_517_940_000 - i64::from(ns < 0))
+    );
+    assert_eq!(
+        query.end,
+        end_offset_ns.map(|ns| 1_798_518_000_000 - i64::from(ns < 0))
+    );
+    assert_eq!(bars.len(), expected.len());
+
+    for (bar, &open) in bars.iter().zip(&opens[expected]) {
+        assert_eq!(bar.ts_event, UnixNanos::from_millis(open as u64));
+        assert_eq!(bar.ts_init, UnixNanos::from_millis((open + 60_000) as u64));
+    }
+}
+
+#[tokio::test]
+async fn test_request_bars_before_first_close() {
+    let bar_type = BarType::from("BTCUSDT-LINEAR.BYBIT-1-MINUTE-LAST-EXTERNAL");
+    let end = Timestamp::from_millisecond(59_999).unwrap();
+
+    let (bars, queries) = request_bar_pages(bar_type, None, Some(end), None, true, &[]).await;
+
+    assert!(bars.is_empty());
+    assert!(queries.is_empty());
+}
+
+#[tokio::test]
+async fn test_request_bars_preserves_open_bounds() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let http =
+        BybitHttpClient::new(Some(format!("http://{addr}")), 2, 0, 1, 1, 5_000, None).unwrap();
+    let instruments = http
+        .request_instruments(BybitProductType::Linear, Some("BTCUSDT".to_string()), None)
+        .await
+        .unwrap();
+    http.cache_instruments(&instruments);
+
+    let (arrivals, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let (_release_tx, release) = tokio::sync::watch::channel(true);
+    *state.market_gate.lock().await = Some(MarketGate {
+        arrivals,
+        release,
+        query: Some("interval="),
+    });
+
+    let bar_type = BarType::from("BTCUSDT-LINEAR.BYBIT-5-MINUTE-LAST-EXTERNAL");
+    let start = Timestamp::from_millisecond(1_709_891_600_000).unwrap();
+    let end = Timestamp::from_millisecond(1_709_891_679_000).unwrap();
+    let bars = http
+        .request_bars(
+            BybitProductType::Linear,
+            bar_type,
+            Some(start),
+            Some(end),
+            Some(1),
+            false,
+        )
+        .await
+        .unwrap();
+    let uri = requests.try_recv().unwrap();
+    let Query(query) = Query::<BybitKlinesParams>::try_from_uri(&uri).unwrap();
+
+    assert_eq!(query.start, Some(start.as_millisecond()));
+    assert_eq!(query.end, Some(end.as_millisecond()));
+    assert_eq!(bars.len(), 1);
+    assert_eq!(bars[0].ts_event, UnixNanos::from(end));
+    assert_eq!(bars[0].ts_init, UnixNanos::from_millis(1_709_891_979_000));
+}
+
+#[rstest]
+#[case::page(1_000)]
+#[case::next_page(1_001)]
+#[tokio::test]
+async fn test_request_bars_paginates_by_eligible_closes(#[case] limit: usize) {
+    let end_ms = 1_798_518_060_000;
+    let end = Timestamp::from_millisecond(end_ms).unwrap();
+    let opens: Vec<_> = (0..=1_002).rev().map(|i| end_ms - i * 60_000).collect();
+    let start = Timestamp::from_millisecond(opens[opens.len() - limit]).unwrap();
+    let bar_type = BarType::from("BTCUSDT-LINEAR.BYBIT-1-MINUTE-LAST-EXTERNAL");
+    let (bars, queries) = request_bar_pages(
+        bar_type,
+        Some(start),
+        Some(end),
+        Some(limit),
+        true,
+        &[&opens[3..], &opens[..3]],
+    )
+    .await;
+
+    assert_eq!(queries.len(), 2);
+    assert_eq!(queries[0].start, Some(start.as_millisecond() - 60_000));
+    assert_eq!(queries[1].start, queries[0].start);
+    assert_eq!(queries[0].end, Some(end_ms - 60_000));
+    assert_eq!(queries[1].end, Some(opens[3] - 1));
+    assert_eq!(bars.len(), limit);
+
+    for (bar, &close) in bars.iter().zip(&opens[opens.len() - limit..]) {
+        assert_eq!(bar.ts_event, UnixNanos::from_millis(close as u64));
+        assert_eq!(bar.ts_init, bar.ts_event);
+    }
+}
+
+#[rstest]
+#[case::open(false)]
+#[case::close(true)]
+#[tokio::test]
+async fn test_request_bars_calendar_months(#[case] on_close: bool) {
+    let boundaries = [
+        1_701_388_800_000,
+        1_704_067_200_000,
+        1_706_745_600_000,
+        1_709_251_200_000,
+        1_711_929_600_000,
+        1_714_521_600_000,
+    ];
+
+    let start = Timestamp::from_millisecond(boundaries[1]).unwrap();
+    let end = Timestamp::from_millisecond(boundaries[5]).unwrap();
+    let bar_type = BarType::from("BTCUSDT-LINEAR.BYBIT-1-MONTH-LAST-EXTERNAL");
+    let (bars, queries) = request_bar_pages(
+        bar_type,
+        Some(start),
+        Some(end),
+        None,
+        on_close,
+        &[&boundaries],
+    )
+    .await;
+
+    assert_eq!(queries.len(), 1);
+    assert_eq!(queries[0].interval, BybitKlineInterval::Month1);
+    assert_eq!(queries[0].start, Some(boundaries[0]));
+    assert_eq!(queries[0].end, Some(boundaries[5] - 1));
+    assert_eq!(bars.len(), 5);
+
+    for (bar, window) in bars.iter().zip(boundaries.windows(2)) {
+        assert_eq!(
+            bar.ts_event,
+            UnixNanos::from_millis(window[usize::from(on_close)] as u64)
+        );
+        assert_eq!(bar.ts_init, UnixNanos::from_millis(window[1] as u64));
+    }
+}
+
+async fn request_bar_pages(
+    bar_type: BarType,
+    start: Option<Timestamp>,
+    end: Option<Timestamp>,
+    limit: Option<usize>,
+    on_close: bool,
+    pages: &[&[i64]],
+) -> (Vec<Bar>, Vec<BybitKlinesParams>) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let mut config = create_test_config(addr);
+    config.bars_timestamp_on_close = on_close;
+    let mut client = BybitDataClient::new(*BYBIT_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+
+    while rx.try_recv().is_ok() {}
+
+    let (arrivals, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let (_release_tx, release) = tokio::sync::watch::channel(true);
+    *state.market_gate.lock().await = Some(MarketGate {
+        arrivals,
+        release,
+        query: Some("interval="),
+    });
+
+    let mut responses = VecDeque::new();
+
+    for opens in pages.iter().copied().chain([&[][..]]) {
+        let mut page = load_test_data("http_get_klines_linear.json");
+        let row = page["result"]["list"][0].clone();
+        page["result"]["list"] = opens
+            .iter()
+            .rev()
+            .map(|open| {
+                let mut kline = row.clone();
+                kline[0] = json!(open.to_string());
+                kline
+            })
+            .collect();
+
+        responses.push_back(page);
+    }
+
+    state
+        .market_responses
+        .lock()
+        .await
+        .insert("/v5/market/kline", responses);
+
+    let request_id = UUID4::new();
+    let params = Params::new([("source".to_string(), json!("klines"))].into());
+    client
+        .request_bars(RequestBars::new(
+            bar_type,
+            start,
+            end,
+            limit.and_then(NonZeroUsize::new),
+            Some(*BYBIT_CLIENT_ID),
+            request_id,
+            UnixNanos::default(),
+            Some(params.clone()),
+        ))
+        .unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap();
+    client.disconnect().await.unwrap();
+
+    let Some(DataEvent::Response(DataResponse::Bars(response))) = event else {
+        panic!("expected a bar response, received {event:?}");
+    };
+
+    assert_eq!(response.correlation_id, request_id);
+    assert_eq!(response.client_id, *BYBIT_CLIENT_ID);
+    assert_eq!(response.bar_type, bar_type);
+    assert_eq!(response.start, datetime_to_unix_nanos(start));
+    assert_eq!(response.end, datetime_to_unix_nanos(end));
+    assert_eq!(response.params, Some(params));
+    assert_no_instrument_publication(&mut rx);
+
+    let mut queries = Vec::new();
+
+    while let Ok(uri) = requests.try_recv() {
+        assert_eq!(uri.path(), "/v5/market/kline");
+        let Query(query) = Query::<BybitKlinesParams>::try_from_uri(&uri).unwrap();
+        assert_eq!(query.category, BybitProductType::Linear);
+        assert_eq!(query.symbol, "BTCUSDT");
+        assert_eq!(query.limit, Some(1_000));
+        queries.push(query);
+    }
+
+    (response.data.to_vec(), queries)
 }
 
 #[rstest]

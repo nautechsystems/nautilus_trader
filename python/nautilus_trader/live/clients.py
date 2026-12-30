@@ -449,17 +449,26 @@ class ExecutionClient(_Client):
             info,
         )
 
-    def generate_order_denied(self, order: object, reason: str) -> None:
+    def generate_order_denied(
+        self,
+        order: object,
+        reason: str,
+        causation_id: UUID4 | None = None,
+    ) -> None:
         """
         Queue the order denied event using the owning clock.
         """
-        self._output.order_denied(order, reason, self.clock.timestamp_ns())
+        self._output.order_denied(order, reason, self.clock.timestamp_ns(), causation_id)
 
-    def generate_order_submitted(self, order: object) -> None:
+    def generate_order_submitted(
+        self,
+        order: object,
+        causation_id: UUID4 | None = None,
+    ) -> None:
         """
         Queue the order submitted event using the owning clock.
         """
-        self._output.order_submitted(order, self.clock.timestamp_ns())
+        self._output.order_submitted(order, self.clock.timestamp_ns(), causation_id)
 
     def generate_order_rejected(
         self,
@@ -467,6 +476,7 @@ class ExecutionClient(_Client):
         reason: str,
         ts_event: int,
         due_post_only: bool,  # noqa: FBT001 - Preserve the established event or provider call signature.
+        causation_id: UUID4 | None = None,
     ) -> None:
         """
         Queue the order rejected event using the owning clock.
@@ -477,6 +487,7 @@ class ExecutionClient(_Client):
             ts_event,
             self.clock.timestamp_ns(),
             due_post_only,
+            causation_id,
         )
 
     def generate_order_accepted(
@@ -484,11 +495,18 @@ class ExecutionClient(_Client):
         order: object,
         venue_order_id: VenueOrderId,
         ts_event: int,
+        causation_id: UUID4 | None = None,
     ) -> None:
         """
         Queue the order accepted event using the owning clock.
         """
-        self._output.order_accepted(order, venue_order_id, ts_event, self.clock.timestamp_ns())
+        self._output.order_accepted(
+            order,
+            venue_order_id,
+            ts_event,
+            self.clock.timestamp_ns(),
+            causation_id,
+        )
 
     def generate_order_modify_denied(
         self,
@@ -575,6 +593,7 @@ class ExecutionClient(_Client):
         trigger_price: Price | None,
         protection_price: Price | None,
         ts_event: int,
+        causation_id: UUID4 | None = None,
     ) -> None:
         """
         Queue the order updated event using the owning clock.
@@ -588,6 +607,7 @@ class ExecutionClient(_Client):
             protection_price,
             ts_event,
             self.clock.timestamp_ns(),
+            causation_id,
         )
 
     def generate_order_canceled(
@@ -595,33 +615,54 @@ class ExecutionClient(_Client):
         order: object,
         venue_order_id: VenueOrderId | None,
         ts_event: int,
+        causation_id: UUID4 | None = None,
     ) -> None:
         """
         Queue the order canceled event using the owning clock.
         """
-        self._output.order_canceled(order, venue_order_id, ts_event, self.clock.timestamp_ns())
+        self._output.order_canceled(
+            order,
+            venue_order_id,
+            ts_event,
+            self.clock.timestamp_ns(),
+            causation_id,
+        )
 
     def generate_order_triggered(
         self,
         order: object,
         venue_order_id: VenueOrderId | None,
         ts_event: int,
+        causation_id: UUID4 | None = None,
     ) -> None:
         """
         Queue the order triggered event using the owning clock.
         """
-        self._output.order_triggered(order, venue_order_id, ts_event, self.clock.timestamp_ns())
+        self._output.order_triggered(
+            order,
+            venue_order_id,
+            ts_event,
+            self.clock.timestamp_ns(),
+            causation_id,
+        )
 
     def generate_order_expired(
         self,
         order: object,
         venue_order_id: VenueOrderId | None,
         ts_event: int,
+        causation_id: UUID4 | None = None,
     ) -> None:
         """
         Queue the order expired event using the owning clock.
         """
-        self._output.order_expired(order, venue_order_id, ts_event, self.clock.timestamp_ns())
+        self._output.order_expired(
+            order,
+            venue_order_id,
+            ts_event,
+            self.clock.timestamp_ns(),
+            causation_id,
+        )
 
     def generate_order_filled(  # noqa: PLR0913, PLR0917 - Preserve the native client and event field contract.
         self,
@@ -635,6 +676,7 @@ class ExecutionClient(_Client):
         commission: Money | None,
         liquidity_side: LiquiditySide,
         ts_event: int,
+        causation_id: UUID4 | None = None,
     ) -> None:
         """
         Queue the order filled event using the owning clock.
@@ -651,6 +693,7 @@ class ExecutionClient(_Client):
             liquidity_side,
             ts_event,
             self.clock.timestamp_ns(),
+            causation_id,
         )
 
     def _handle_order_submitted_batch(self, events: list[object]) -> None:

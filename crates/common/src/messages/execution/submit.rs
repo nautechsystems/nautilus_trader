@@ -69,6 +69,7 @@ impl SubmitOrder {
         command_id: UUID4,
         ts_init: UnixNanos,
         correlation_id: Option<UUID4>,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self {
             trader_id,
@@ -83,7 +84,7 @@ impl SubmitOrder {
             command_id,
             ts_init,
             correlation_id,
-            causation_id: None,
+            causation_id,
         }
     }
 
@@ -176,6 +177,7 @@ impl SubmitOrderList {
         command_id: UUID4,
         ts_init: UnixNanos,
         correlation_id: Option<UUID4>,
+        causation_id: Option<UUID4>,
     ) -> Self {
         check_equal(
             &order_inits.len(),
@@ -208,7 +210,7 @@ impl SubmitOrderList {
             command_id,
             ts_init,
             correlation_id,
-            causation_id: None,
+            causation_id,
         }
     }
 }

@@ -715,6 +715,11 @@ where
     T: Order,
 {
     fn from(order: &T) -> Self {
+        let causation_id = order.events().first().and_then(|event| match event {
+            OrderEventAny::Initialized(init) => init.causation_id,
+            _ => None,
+        });
+
         Self {
             trader_id: order.trader_id(),
             strategy_id: order.strategy_id(),
@@ -750,7 +755,7 @@ where
             ts_event: order.ts_init(),
             ts_init: order.ts_init(),
             reconciliation: false,
-            causation_id: None,
+            causation_id,
         }
     }
 }
@@ -1277,16 +1282,16 @@ impl OrderCore {
             }
         } else if legacy_status.is_some() {
             if kind == OrderStatus::PendingUpdate {
-                if !self.pending_quantity_upsizes.is_empty() {
-                    self.pending_quantity_upsizes.remove(0);
-                } else if let Some(index) = self
-                    .pending_commands
-                    .iter()
-                    .position(|pending| pending.status == OrderStatus::PendingUpdate)
-                {
-                    self.pending_commands.remove(index);
-                } else if self.status != OrderStatus::PendingUpdate {
-                    return;
+                if self.pending_quantity_upsizes.try_remove(0).is_none() {
+                    if let Some(index) = self
+                        .pending_commands
+                        .iter()
+                        .position(|pending| pending.status == OrderStatus::PendingUpdate)
+                    {
+                        self.pending_commands.remove(index);
+                    } else if self.status != OrderStatus::PendingUpdate {
+                        return;
+                    }
                 }
             } else {
                 self.pending_commands

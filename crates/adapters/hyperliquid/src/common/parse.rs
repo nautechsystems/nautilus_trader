@@ -511,8 +511,29 @@ pub(crate) fn validate_market_order_time_in_force(
     Ok(())
 }
 
+pub(crate) fn validate_order_instructions(order: &OrderAny) -> Result<(), OrderDeniedReason> {
+    validate_order_display_qty(order.display_qty())?;
+    validate_order_type_instructions(
+        order.order_type(),
+        order.time_in_force(),
+        order.is_post_only(),
+    )
+}
+
+pub(crate) fn validate_order_display_qty(
+    display_qty: Option<Quantity>,
+) -> Result<(), OrderDeniedReason> {
+    if display_qty.is_some() {
+        return Err(OrderDeniedReason::ValidationFailed {
+            detail: "Hyperliquid does not support display_qty iceberg instructions".to_string(),
+        });
+    }
+
+    Ok(())
+}
+
 // Trigger requests carry no TIF, so a trigger-limit order rests as GTC once triggered
-pub(crate) fn validate_order_time_in_force(
+pub(crate) fn validate_order_type_instructions(
     order_type: OrderType,
     time_in_force: TimeInForce,
     is_post_only: bool,
@@ -529,11 +550,24 @@ pub(crate) fn validate_order_time_in_force(
         _ => true, // Unsupported order types fail their own check
     };
 
-    if is_supported {
-        Ok(())
-    } else {
-        Err(OrderDeniedReason::UnsupportedTimeInForce(time_in_force))
+    if !is_supported {
+        return Err(OrderDeniedReason::UnsupportedTimeInForce(time_in_force));
     }
+
+    if is_post_only
+        && matches!(
+            order_type,
+            OrderType::Market
+                | OrderType::StopMarket
+                | OrderType::MarketIfTouched
+                | OrderType::StopLimit
+                | OrderType::LimitIfTouched
+        )
+    {
+        return Err(OrderDeniedReason::unsupported_post_only());
+    }
+
+    Ok(())
 }
 
 fn determine_tpsl_type(
@@ -639,8 +673,7 @@ pub fn bar_type_to_interval(bar_type: &BarType) -> anyhow::Result<HyperliquidBar
 ///
 /// # Errors
 ///
-/// Returns an error if the order's time in force is not supported for its type, or if
-/// `slippage_bps` gives a trigger-market order an invalid limit price.
+/// Returns an error if conversion fails. See [`order_to_hyperliquid_request_with_asset_and_cloid`].
 pub fn order_to_hyperliquid_request_with_asset(
     order: &OrderAny,
     asset: u32,
@@ -662,8 +695,9 @@ pub fn order_to_hyperliquid_request_with_asset(
 ///
 /// # Errors
 ///
-/// Returns an error if the order's time in force is not supported for its type, or if
-/// `slippage_bps` gives a trigger-market order an invalid limit price.
+/// Returns an error if the order has a display quantity, uses an unsupported time in force or
+/// order type, requests a post-only trigger limit, or has a missing or invalid price. Invalid
+/// prices include slippage-derived limit prices outside venue constraints.
 pub fn order_to_hyperliquid_request_with_asset_and_cloid(
     order: &OrderAny,
     asset: u32,
@@ -672,11 +706,7 @@ pub fn order_to_hyperliquid_request_with_asset_and_cloid(
     slippage_bps: u32,
     cloid: Option<Cloid>,
 ) -> anyhow::Result<HyperliquidExchangePlaceOrderRequest> {
-    validate_order_time_in_force(
-        order.order_type(),
-        order.time_in_force(),
-        order.is_post_only(),
-    )?;
+    validate_order_instructions(order)?;
     let request = order_to_hyperliquid_request_with_optional_decimals(
         order,
         asset,

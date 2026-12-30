@@ -140,6 +140,7 @@ impl LimitOrder {
             exec_algorithm_params,
             exec_spawn_id,
             tags,
+            None,
         )?;
 
         Ok(Self {

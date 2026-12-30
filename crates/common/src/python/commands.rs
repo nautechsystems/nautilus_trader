@@ -2595,6 +2595,7 @@ mod tests {
             271.into(),
             None,
             Some(UUID4::new()),
+            None,
         );
 
         let mut second = first.clone();
@@ -2614,6 +2615,7 @@ mod tests {
             293.into(),
             None,
             Some(UUID4::new()),
+            None,
         );
 
         Python::attach(|py| {

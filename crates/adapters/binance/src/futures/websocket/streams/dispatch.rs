@@ -417,6 +417,7 @@ pub(crate) fn dispatch_order_update(
                         ts_event,
                         ts_init,
                         false,
+                        None,
                     );
                     emitter.send_order_event(OrderEventAny::Accepted(accepted));
                 }
@@ -505,6 +506,7 @@ pub(crate) fn dispatch_order_update(
                         false,
                         venue_position_id,
                         commission,
+                        None,
                         None,
                     );
 
@@ -636,6 +638,7 @@ pub(crate) fn dispatch_order_update(
                     None,
                     None,
                     false, // is_quote_quantity
+                    None,
                 );
                 emitter.send_order_event(OrderEventAny::Updated(updated));
             }
@@ -1099,6 +1102,7 @@ fn emit_order_delta_if_changed(
         trigger_price,
         None,
         false,
+        None,
     );
     emitter.send_order_event(OrderEventAny::Updated(updated));
 }
@@ -1193,6 +1197,7 @@ fn emit_trade_lite_delta_if_changed(
         None,
         None,
         false,
+        None,
     );
     emitter.send_order_event(OrderEventAny::Updated(updated));
 }
@@ -1341,6 +1346,7 @@ pub(crate) fn dispatch_trade_lite(
         ts_init,
         false,
         identity.venue_position_id,
+        None,
         None,
         None,
     );
@@ -1626,6 +1632,7 @@ pub(crate) fn dispatch_algo_update(
                     ts_event,
                     ts_init,
                     false,
+                    None,
                 );
                 emitter.send_order_event(OrderEventAny::Accepted(accepted));
             }
@@ -1720,6 +1727,7 @@ pub(crate) fn dispatch_algo_update(
                     reason,
                     ts_init,
                     false,
+                    None,
                 );
             } else {
                 match parse_futures_algo_update_to_order_status(
@@ -1947,6 +1955,7 @@ fn emit_order_qty_updated(
         None,
         None,
         false,
+        None,
     );
     emitter.send_order_event(OrderEventAny::Updated(updated));
 }
@@ -1975,6 +1984,7 @@ fn emit_order_canceled_or_expired(
             false,
             venue_order_id,
             Some(account_id),
+            None,
         ))
     } else {
         OrderEventAny::Canceled(OrderCanceled::new(
@@ -1988,6 +1998,7 @@ fn emit_order_canceled_or_expired(
             false,
             venue_order_id,
             Some(account_id),
+            None,
             None,
         ))
     };
@@ -2069,6 +2080,7 @@ fn emit_venue_order_id_update(
         None,
         None,
         false,
+        None,
     );
     emitter.send_order_event(OrderEventAny::Updated(updated));
 }
@@ -2978,6 +2990,7 @@ mod tests {
                 Some(VenueOrderId::from("8886774")),
                 Some(account_id),
                 None,
+                None,
             );
             assert_eq!(event, &expected);
         }
@@ -3078,6 +3091,7 @@ mod tests {
                 None,
                 None,
                 false,
+                None,
             );
             assert_eq!(update, &expected);
         };
@@ -3348,6 +3362,7 @@ mod tests {
                         None,
                         None,
                         false,
+                        None,
                     );
                     assert_eq!(update, expected);
                     order.apply(OrderEventAny::Updated(update)).unwrap();
@@ -3377,6 +3392,7 @@ mod tests {
                             Some(venue_order_id),
                             Some(account_id),
                             None,
+                            None,
                         ))
                     } else {
                         OrderEventAny::Expired(OrderExpired::new(
@@ -3390,6 +3406,7 @@ mod tests {
                             false,
                             Some(venue_order_id),
                             Some(account_id),
+                            None,
                         ))
                     };
 
@@ -3622,6 +3639,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         );
         assert_eq!(update, &expected);
         order.apply(OrderEventAny::Updated(*update)).unwrap();
@@ -3881,6 +3899,7 @@ mod tests {
                 Some(venue_order_id),
                 Some(account_id),
                 None,
+                None,
             ))
         } else {
             OrderEventAny::Expired(OrderExpired::new(
@@ -3894,6 +3913,7 @@ mod tests {
                 false,
                 Some(venue_order_id),
                 Some(account_id),
+                None,
             ))
         };
 
@@ -4892,6 +4912,7 @@ mod tests {
             None,
             Some(Money::from("0.01 USDT")),
             None,
+            None,
         );
         assert_eq!(*event, expected);
     }
@@ -5726,6 +5747,7 @@ mod tests {
             event.ts_init,
             false,
             position_id,
+            None,
             None,
             None,
         );

@@ -24,6 +24,7 @@ use std::{
     future::Future,
     marker::PhantomData,
     num::NonZeroU32,
+    ops::RangeInclusive,
     sync::{
         Arc, LazyLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -112,9 +113,9 @@ use crate::common::{
     credential::{Credential, credential_env_vars},
     enums::{
         BybitAccountType, BybitBboSideType, BybitContractType, BybitEnvironment, BybitExecType,
-        BybitMarginMode, BybitOpenOnly, BybitOrderFilter, BybitOrderSide, BybitOrderSmpType,
-        BybitOrderStatus, BybitOrderType, BybitPositionIdx, BybitPositionMode, BybitProductType,
-        BybitRepayStatus, BybitTpSlMode,
+        BybitKlineInterval, BybitMarginMode, BybitOpenOnly, BybitOrderFilter, BybitOrderSide,
+        BybitOrderSmpType, BybitOrderStatus, BybitOrderType, BybitPositionIdx, BybitPositionMode,
+        BybitProductType, BybitRepayStatus, BybitTpSlMode,
     },
     instruments::{
         cash_order_price, economics_differ, option_definition_is_stale,
@@ -128,11 +129,11 @@ use crate::common::{
         BybitFillCommissionError, bar_spec_to_bybit_interval, bybit_rejection_due_post_only,
         ensure_supported_historical_bar_price_type, make_bybit_symbol, map_time_in_force,
         parse_account_state, parse_decimal, parse_execution_commission, parse_fill_commission,
-        parse_fill_report, parse_funding_rate, parse_inverse_instrument, parse_kline_bar,
-        parse_linear_instrument, parse_millis_timestamp, parse_option_instrument,
-        parse_order_status_report, parse_orderbook, parse_position_status_report,
-        parse_spot_instrument, parse_trade_tick, spot_leverage, spot_market_unit,
-        trigger_direction,
+        parse_fill_report, parse_funding_rate, parse_inverse_instrument,
+        parse_kline_bar_with_timestamps, parse_linear_instrument, parse_millis_timestamp,
+        parse_option_instrument, parse_order_status_report, parse_orderbook,
+        parse_position_status_report, parse_spot_instrument, parse_trade_tick, spot_leverage,
+        spot_market_unit, trigger_direction,
     },
     rate_limit::{
         BYBIT_RATE_LIMIT_HEADER, BYBIT_RATE_LIMIT_RESET_HEADER, BYBIT_RATE_LIMIT_STATUS_HEADER,
@@ -5157,18 +5158,13 @@ impl BybitHttpClient {
             bar_type.spec().step.get() as u64,
         )?;
 
-        let start_ms = start.map(|dt| dt.as_millisecond());
-        let mut seen_timestamps: AHashSet<i64> = AHashSet::new();
-        let current_time_ms = get_atomic_clock_realtime().get_time_ms() as i64;
-
-        let mut params = BybitKlinesParams {
-            category: product_type,
-            symbol: bybit_symbol.raw_symbol().to_string(),
-            interval,
-            start: start_ms,
-            end: end.map(|dt| dt.as_millisecond()),
-            limit: Some(1000),
+        let Some((mut params, closes)) =
+            kline_query(product_type, &bybit_symbol, interval, start, end, mode)
+        else {
+            return Ok(());
         };
+
+        let mut seen_timestamps = AHashSet::new();
 
         for _ in 0..=100 {
             let rows = mode
@@ -5197,12 +5193,24 @@ impl BybitHttpClient {
 
             let earliest =
                 collect_kline_page(rows, mode, &mut seen_timestamps, &mut page, |ts, kline| {
-                    if interval.bar_end_time_ms(ts) > current_time_ms {
+                    let close_ms = interval.bar_end_time_ms(ts);
+                    if !closes.contains(&close_ms) {
                         return Ok(None);
                     }
 
-                    parse_kline_bar(kline, &instrument, bar_type, timestamp_on_close, None)
-                        .map(Some)
+                    let ts_open = UnixNanos::from_millis(ts as u64);
+                    let ts_close = UnixNanos::from_millis_checked(close_ms)
+                        .context("bar timestamp overflowed when adjusting to close time")?;
+                    parse_kline_bar_with_timestamps(
+                        kline,
+                        &instrument,
+                        bar_type,
+                        timestamp_on_close,
+                        ts_open,
+                        ts_close,
+                        None,
+                    )
+                    .map(Some)
                 });
 
             bars.extend(page.into_iter().rev());
@@ -5212,7 +5220,8 @@ impl BybitHttpClient {
             };
 
             if limit.is_some_and(|limit| bars.len() >= limit as usize)
-                || start_ms.is_some_and(|start| earliest <= start)
+                || earliest < *closes.start()
+                || earliest <= params.start.unwrap_or(0)
             {
                 return Ok(());
             }
@@ -6311,6 +6320,50 @@ fn http_retry_config(
         immediate_first: false,
         max_elapsed_ms: Some(operation_timeout_ms.max(180_000)),
     }
+}
+
+fn kline_query(
+    category: BybitProductType,
+    symbol: &BybitSymbol,
+    interval: BybitKlineInterval,
+    start: Option<Timestamp>,
+    end: Option<Timestamp>,
+    mode: CollectionMode<'_>,
+) -> Option<(BybitKlinesParams, RangeInclusive<i64>)> {
+    let now_ms = get_atomic_clock_realtime().get_time_ms() as i64;
+
+    let mut params = BybitKlinesParams {
+        category,
+        symbol: symbol.raw_symbol().to_string(),
+        interval,
+        start: start.map(Timestamp::as_millisecond),
+        end: end.map(Timestamp::as_millisecond),
+        limit: Some(1000),
+    };
+
+    if !mode.is_data_request() {
+        return Some((params, 0..=now_ms));
+    }
+
+    // Bybit indexes opens, but the data engine bounds historical bars by close
+    let first_close_ms = start.map_or(0, |start| {
+        let extra_ms = start.subsec_nanosecond() % NANOSECONDS_IN_MILLISECOND as i32 > 0;
+        start.as_millisecond() + i64::from(extra_ms)
+    });
+
+    let last_close_ms = params.end.map_or(now_ms, |end| now_ms.min(end));
+    if last_close_ms < interval.bar_end_time_ms(0) {
+        return None;
+    }
+
+    // Use the longest month for lookback and exclude opens at the upper close boundary
+    params.start = params.start.map(|ms| (ms - interval.duration_ms()).max(0));
+    params.end = params.end.map(|ms| match interval {
+        BybitKlineInterval::Month1 => ms - 1,
+        _ => ms - interval.duration_ms(),
+    });
+
+    Some((params, first_close_ms..=last_close_ms))
 }
 
 fn collect_kline_page(

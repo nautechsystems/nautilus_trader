@@ -49,6 +49,7 @@ pub struct OrderCanceledSpec {
     pub venue_order_id: Option<VenueOrderId>,
     pub account_id: Option<AccountId>,
     pub reason: Option<Ustr>,
+    pub causation_id: Option<UUID4>,
 }
 
 impl<S: order_canceled_spec_builder::IsComplete> OrderCanceledSpecBuilder<S> {
@@ -69,6 +70,7 @@ impl<S: order_canceled_spec_builder::IsComplete> OrderCanceledSpecBuilder<S> {
             spec.venue_order_id,
             spec.account_id,
             spec.reason,
+            spec.causation_id,
         )
     }
 }

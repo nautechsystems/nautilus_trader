@@ -84,7 +84,7 @@ use crate::{
         parse::{
             parse_account_state, parse_cfm_account_state, parse_cfm_margin_balances,
             parse_cfm_position_status_report, parse_fill_report, parse_instrument,
-            parse_order_status_report,
+            parse_order_status_report, parse_order_status_report_with_times,
         },
         query::{
             CancelOrdersRequest, CreateOrderRequest, EditOrderRequest, FillListQuery, LimitFok,
@@ -1380,9 +1380,19 @@ impl CoinbaseHttpClient {
             client_order_id_filter: None,
         };
 
+        self.fetch_order_status_reports(account_id, &query, None)
+            .await
+    }
+
+    pub(crate) async fn fetch_order_status_reports(
+        &self,
+        account_id: AccountId,
+        query: &OrderListQuery,
+        fills_since: Option<UnixNanos>,
+    ) -> anyhow::Result<Vec<OrderStatusReport>> {
         let orders = self
             .inner
-            .fetch_all_orders(&query)
+            .fetch_all_orders(query)
             .await
             .map_err(|e| anyhow::anyhow!("Failed to fetch orders: {e}"))?;
 
@@ -1398,8 +1408,9 @@ impl CoinbaseHttpClient {
                 }
             };
 
-            match parse_order_status_report(order, &instrument, account_id, ts_init) {
-                Ok(report) => reports.push(report),
+            match parse_order_status_report_with_times(order, &instrument, account_id, ts_init) {
+                Ok((_, ts_fill, _)) if fills_since.is_some_and(|start| ts_fill < start) => {}
+                Ok((report, _, _)) => reports.push(report),
                 Err(e) => log::warn!("Failed to parse order {}: {e}", order.order_id),
             }
         }

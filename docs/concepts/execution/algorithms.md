@@ -117,8 +117,8 @@ the schedule or wait for venue fills.
 ## SPLIT (quantity-capped order splitting)
 
 SPLIT submits standalone `MARKET` and `LIMIT` orders in quantity-capped slices through the
-normal risk and execution routes. It dispatches the slices immediately, with the original
-order as the final slice. An order that fits submits unchanged unless its quantity needs
+normal risk and execution routes. By default, it submits all slices immediately. The original
+order is always the final slice. An order that fits submits unchanged unless its quantity needs
 more decimal places to represent its exact value. The strategy uses the instrument's size precision
 for such a quantity before caching and publishing the initial order. If SPLIT receives a cached
 order that still needs this correction, it publishes an `OrderUpdated` event before submission.
@@ -160,19 +160,15 @@ engine.add_exec_algorithm(SplitAlgorithm::new(SplitAlgorithmConfig {
     ..Default::default()
 }))?;
 
-let order = order_factory.market(
-    instrument_id,
-    OrderSide::Buy,
-    Quantity::from("2500"),
-    None, // time_in_force
-    None, // reduce_only
-    None, // quote_quantity
-    Some(split_id),
-    Some([("max_child_qty".into(), "1000".into())].into()),
-    None, // tags
-    None, // client_order_id
-);
-strategy.submit_order(order, None, None, None)?;
+let order = order_factory
+    .market()
+    .instrument_id(instrument_id)
+    .order_side(OrderSide::Buy)
+    .quantity(Quantity::from("2500"))
+    .exec_algorithm_id(split_id)
+    .exec_algorithm_params([("max_child_qty".into(), "1000".into())].into())
+    .call();
+strategy.submit_order_with(order).call()?;
 ```
 
 SPLIT denies invalid slice quantities before dispatch. It rejects quote-denominated orders, contingent
@@ -183,9 +179,70 @@ emulated stop can use SPLIT after the emulator releases it as a market or limit 
 The primary keeps its client order ID. Use `orders_for_exec_spawn(primary_id)` to track the
 group. Each order can be modified, canceled, or filled independently, so a filled primary can
 still have open spawned orders. With `manage_gtd_expiry` enabled, the strategy manages each
-GTD slice's expiry independently. If a child failure restores quantity to a still-local primary during
-dispatch, SPLIT denies the remainder. Child orders already handed off follow their usual
-lifecycle.
+GTD slice's expiry independently. By default, if a child failure restores quantity to a local primary
+during dispatch, SPLIT denies the remainder. Children already handed off follow their usual lifecycle.
+
+### Pacing and retries
+
+Set these string values in the order's `exec_algorithm_params` in Rust or Python. You can enable
+pacing and retries independently. SPLIT uses the framework clock in backtests and live trading.
+
+| Key                      | Meaning                                                                         |
+| ------------------------ | ------------------------------------------------------------------------------- |
+| `min_interval_secs`      | Minimum time between dispatches to risk for this primary, including retries.    |
+| `max_retries`            | Additional attempts per spawned child. Omit or set to `"0"` to disable retries. |
+| `retry_delay_secs`       | Minimum wait after each eligible denial. The pacing interval also applies.      |
+| `retry_max_elapsed_secs` | Shared time limit from the first eligible denial for this primary.              |
+
+SPLIT sends the first slice immediately. Each interval starts when SPLIT dispatches a slice to
+the risk engine. The retry count resets for each new slice. The deadline stays the same.
+
+Use positive durations in seconds. A positive `max_retries` requires both retry durations.
+Omit both when retries are disabled.
+
+The following Python example enables both options for a single order.
+
+```python
+exec_algorithm_params = {
+    "max_child_qty": "1000",
+    "min_interval_secs": "0.5",
+    "max_retries": "2",
+    "retry_delay_secs": "1",
+    "retry_max_elapsed_secs": "5",
+}
+```
+
+With retries enabled, SPLIT waits for `OrderSubmitted`, `OrderAccepted`, or `OrderFilled` before
+advancing to the next slice. It retries only when the local submit throttler denies that child's
+command with `RATE_LIMIT_EXCEEDED`. Each retry uses a fresh client order ID and goes through risk
+checks again. SPLIT never retries a venue rejection or the original primary, even for a single slice.
+
+### Denials and unfinished orders
+
+- Your strategy receives an `OrderDenied` with the original reason for **each denied child attempt**.
+- On **retry exhaustion**, SPLIT denies the local primary with `RATE_LIMIT_RETRY_EXHAUSTED` if the retry
+  count or deadline prevents another retry. A scheduled retry that reaches the deadline triggers
+  this event without another child denial.
+- The deadline limits when a retry can start. For an **in-flight attempt**, SPLIT waits for the
+  outcome even past the deadline. An unknown outcome never triggers another submission.
+- If a **working sibling** returns quantity to the primary, SPLIT denies the changed
+  remainder at the next dispatch check. With pacing or retries enabled, SPLIT also denies the
+  remainder if a child is canceled or expires, or if its pending, confirmed, or filled quantity
+  exceeds its allocation. If the venue voids a fill without reopening that quantity, SPLIT denies
+  the local remainder and excludes any quantity that still works at the venue.
+- Keep child orders in the **cache** until SPLIT finishes. If SPLIT detects that a purge prevents
+  it from verifying an outcome or allocation, it denies the local remainder without retrying.
+  Purging a child before the risk engine reads its queued command can leave SPLIT waiting for
+  an outcome until you cancel the primary or stop the algorithm.
+- **Canceling the primary** stops future slices. By the time SPLIT publishes a child's
+  `OrderInitialized`, it has committed that child to submission. Cancel the child separately.
+- SPLIT reports unfinished schedules during **trader shutdown**. Stopping, degrading, or
+  faulting the algorithm cancels its timers and denies scheduled primaries that are still local.
+
+After retry exhaustion, read the primary's quantity from the cache for the unsent remainder.
+It already includes the denied slice. Check working children separately before submitting more orders.
+
+In Rust, include `RateLimitRetryExhausted` in exhaustive matches on `OrderDeniedReason` and `OrderDeniedCode`.
 
 ## Custom execution algorithms
 

@@ -4772,24 +4772,14 @@ fn test_collect_cancellable_orders_excludes_contingency_group(
         .expect("bracket order_list_id");
 
     // Plain limit added directly so it lands in cache without an OrderList.
-    let plain = tester.order().limit(
-        instrument.id(),
-        OrderSide::Sell,
-        Quantity::from("0.01"),
-        Price::from("3500.0"),
-        Some(TimeInForce::Gtc),
-        None,
-        Some(false),
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-    );
+    let plain = tester
+        .order()
+        .limit()
+        .instrument_id(instrument.id())
+        .order_side(OrderSide::Sell)
+        .quantity(Quantity::from("0.01"))
+        .price(Price::from("3500.0"))
+        .call();
     let plain_id = plain.client_order_id();
     cache
         .borrow_mut()

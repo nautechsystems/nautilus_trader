@@ -45,17 +45,18 @@ use nautilus_common::{
         data::{
             BookResponse, InstrumentResponse, InstrumentsResponse, RequestBars,
             RequestBookSnapshot, RequestFundingRates, RequestInstrument, RequestInstruments,
-            RequestOptionChainReferencePrice, RequestTrades, SubscribeBookDepth, SubscribeQuotes,
-            SubscribeTrades, UnsubscribeBookDepth, UnsubscribeQuotes, UnsubscribeTrades,
+            RequestOptionChainReferencePrice, RequestTrades, SubscribeBookDepth,
+            SubscribeInstrument, SubscribeInstrumentStatus, SubscribeQuotes, SubscribeTrades,
+            UnsubscribeBookDepth, UnsubscribeQuotes, UnsubscribeTrades,
         },
     },
     testing::wait_until_async,
 };
 use nautilus_core::{Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
-    data::{BarType, Data},
-    enums::BookType,
-    identifiers::{ClientId, InstrumentId, OptionSeriesId},
+    data::{Bar, BarType, Data, TradeTick},
+    enums::{AggressorSide, BookType},
+    identifiers::{ClientId, InstrumentId, OptionSeriesId, TradeId},
     instruments::{Instrument, InstrumentAny},
     types::{Price, Quantity},
 };
@@ -1084,7 +1085,13 @@ async fn test_request_trades_http_failure_completes_the_request() {
     .expect("the failed trades request was never completed");
 
     assert!(failure.response.is_none());
-    assert!(!failure.reason.is_empty());
+    assert!(
+        failure
+            .reason
+            .contains("Unexpected HTTP status code 404 Not Found"),
+        "{}",
+        failure.reason
+    );
 }
 
 #[rstest]
@@ -1159,6 +1166,763 @@ async fn test_request_bars_sends_a_completed_envelope_only_for_a_covered_window(
     }
 }
 
+struct HistoryPage {
+    query: HashMap<String, String>,
+    reply: tokio::sync::oneshot::Sender<Response>,
+}
+
+impl HistoryPage {
+    fn resolve(
+        self,
+        mut client: OKXDataClient,
+        fault: &str,
+        second: Value,
+    ) -> Option<OKXDataClient> {
+        match fault {
+            "drop" => {
+                drop(client);
+                None
+            }
+            "cancel" => {
+                client.stop().unwrap();
+                Some(client)
+            }
+            _ => {
+                let reply = if fault == "http" {
+                    (StatusCode::BAD_REQUEST, "page refused").into_response()
+                } else if fault == "trailing" {
+                    format!("{second}!").into_response()
+                } else {
+                    Json(second).into_response()
+                };
+
+                self.reply.send(reply).unwrap();
+                Some(client)
+            }
+        }
+    }
+}
+
+struct HistoryRequest {
+    pages: tokio::sync::mpsc::UnboundedReceiver<HistoryPage>,
+    events: tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    server: tokio::task::JoinHandle<()>,
+    request_id: UUID4,
+    client_id: ClientId,
+    params: Params,
+    started: UnixNanos,
+}
+
+impl HistoryRequest {
+    async fn start(path: &'static str) -> (OKXDataClient, Self) {
+        let (sender, pages) = tokio::sync::mpsc::unbounded_channel();
+
+        let router = Router::new()
+            .route(
+                "/api/v5/public/instruments",
+                get(|| async { Json(load_test_data("http_get_instruments_spot.json")) }),
+            )
+            .route(
+                path,
+                get(
+                    move |Query(query): Query<HashMap<String, String>>| async move {
+                        let (reply, response) = tokio::sync::oneshot::channel();
+                        sender.send(HistoryPage { query, reply }).unwrap();
+                        response
+                            .await
+                            .unwrap_or_else(|_| StatusCode::GONE.into_response())
+                    },
+                ),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let (client, mut events) = create_test_data_client(addr, false);
+        let request = request_instruments();
+        let id = request.request_id;
+        client.request_instruments(request).unwrap();
+        collect_data_events_until_response(&mut events, id, Duration::from_secs(5)).await;
+
+        let request = Self {
+            pages,
+            events,
+            server,
+            request_id: UUID4::new(),
+            client_id: ClientId::new("HISTORY"),
+            params: Params::new([("purpose".to_string(), json!("backfill"))].into()),
+            started: get_atomic_clock_realtime().get_time_ns(),
+        };
+
+        (client, request)
+    }
+
+    async fn page(&mut self) -> HistoryPage {
+        tokio::time::timeout(Duration::from_secs(5), self.pages.recv())
+            .await
+            .expect("history page must reach its HTTP gate")
+            .unwrap()
+    }
+
+    async fn failure(
+        self,
+        client: Option<OKXDataClient>,
+        start: Option<jiff::Timestamp>,
+        end: Option<jiff::Timestamp>,
+        reason: &str,
+    ) -> DataResponse {
+        let id = self.request_id;
+        let started = self.started;
+        let client_id = self.client_id;
+        let params = self.params.clone();
+        let event = self.finish(client).await;
+
+        let DataEvent::RequestFailed(failure) = event else {
+            panic!("expected a failed request, received {event:?}");
+        };
+
+        assert_eq!(failure.request_id, id);
+        assert!(failure.reason.contains(reason), "{}", failure.reason);
+        let response = failure.response.expect("missing partial history");
+        assert_eq!(*response.correlation_id(), id);
+        assert_eq!(*response.client_id(), client_id);
+        assert_eq!(response.start(), start.map(UnixNanos::from));
+        assert_eq!(response.end(), end.map(UnixNanos::from));
+        assert_eq!(response.params(), Some(&params));
+        assert!(
+            (started..=get_atomic_clock_realtime().get_time_ns()).contains(&response.ts_init())
+        );
+        response
+    }
+
+    async fn finish(mut self, client: Option<OKXDataClient>) -> DataEvent {
+        let event = tokio::time::timeout(Duration::from_secs(5), self.events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        replace_data_event_sender(sender);
+        drop(client);
+        let duplicate = tokio::time::timeout(Duration::from_secs(5), self.events.recv())
+            .await
+            .expect("all request senders must be dropped");
+        self.server.abort();
+        assert!(duplicate.is_none(), "duplicate completion: {duplicate:?}");
+        assert!(self.pages.try_recv().is_err());
+        event
+    }
+}
+
+fn trade_history() -> Value {
+    let mut page = load_test_data("http_get_trades.json");
+    for trade in page["data"].as_array_mut().unwrap() {
+        trade["instId"] = json!("BTC-USD");
+    }
+
+    page
+}
+
+#[rstest]
+#[case::http(
+    "http",
+    "Unexpected HTTP status code 400 Bad Request: page refused",
+    false
+)]
+#[case::cancel("cancel", "OKX trades request cancelled", false)]
+#[case::drop("drop", "OKX trades request cancelled", false)]
+#[case::invalid_price("price", "Invalid decimal", true)]
+#[case::blank_time("blank", "invalid trade timestamp", true)]
+#[case::invalid_wire_row("wire", "Response decoding error", true)]
+#[case::foreign_trade("foreign", "ETH-USD", true)]
+#[case::after_start("after_start", "invalid trade timestamp", true)]
+#[case::missing_msg("missing_msg", "Response decoding error", true)]
+#[case::null_msg("null_msg", "Response decoding error", true)]
+#[case::trailing("trailing", "Malformed response: trailing characters", true)]
+#[case::failed_envelope("venue", "Response decoding error", false)]
+#[tokio::test]
+async fn trade_history_keeps_rows_after_page_one(
+    #[case] fault: &str,
+    #[case] reason: &str,
+    #[case] keep_older: bool,
+) {
+    let (client, mut history) = HistoryRequest::start("/api/v5/market/history-trades").await;
+    let instrument_id = InstrumentId::from("BTC-USD.OKX");
+    let start = jiff::Timestamp::from_millisecond(1_747_087_159_000).unwrap();
+    let end = jiff::Timestamp::from_millisecond(1_747_087_163_557).unwrap();
+
+    let limit = if fault == "after_start" { 5 } else { 4 };
+
+    let request = RequestTrades::new(
+        instrument_id,
+        Some(start),
+        Some(end),
+        NonZeroUsize::new(limit),
+        Some(history.client_id),
+        history.request_id,
+        history.started,
+        Some(history.params.clone()),
+    );
+
+    client.request_trades(request).unwrap();
+
+    let first = history.page().await;
+    assert_eq!(first.query["instId"], "BTC-USD");
+    assert_eq!(first.query["limit"], limit.to_string());
+    assert_eq!(first.query["type"], "1");
+    assert!(!first.query.contains_key("after"));
+    first
+        .reply
+        .send(Json(trade_history()).into_response())
+        .unwrap();
+    let next = history.page().await;
+    assert_eq!(next.query["after"], "734864332");
+    assert_eq!(next.query["limit"], (limit - 2).to_string());
+    assert!(history.events.is_empty());
+
+    let mut second = trade_history();
+    second["data"][0]["tradeId"] = json!("734864331");
+    second["data"][0]["ts"] = json!("1747087160000");
+    second["data"][1]["tradeId"] = json!("734864330");
+    second["data"][1]["ts"] = json!("1747087159000");
+
+    match fault {
+        "price" => second["data"][0]["px"] = json!("bad"),
+        "foreign" => second["data"][0]["instId"] = json!("ETH-USD"),
+        "blank" => second["data"][0]["ts"] = json!(""),
+        "after_start" => {
+            let mut early = second["data"][0].clone();
+            early["ts"] = json!("1747087158999");
+            early["tradeId"] = json!("734864329");
+            second["data"][0]["ts"] = json!("");
+            second["data"].as_array_mut().unwrap().insert(0, early);
+        }
+        "null_msg" | "missing_msg" | "trailing" => {
+            second["data"].as_array_mut().unwrap().remove(0);
+
+            if fault == "null_msg" {
+                second["msg"] = Value::Null;
+            } else if fault == "missing_msg" {
+                second.as_object_mut().unwrap().remove("msg");
+            }
+        }
+        "wire" => second["data"][0]["px"] = Value::Null,
+        "venue" => {
+            second["code"] = json!("51000");
+            second["data"][0]["px"] = Value::Null;
+        }
+        _ => {}
+    }
+
+    let client = next.resolve(client, fault, second);
+    let response = history
+        .failure(client, Some(start), Some(end), reason)
+        .await;
+
+    let DataResponse::Trades(response) = response else {
+        panic!("missing partial trades");
+    };
+
+    let trade = |id, time, side, size| {
+        let timestamp = UnixNanos::from(time);
+
+        TradeTick::new(
+            instrument_id,
+            Price::from("102537.9"),
+            Quantity::from(size),
+            side,
+            TradeId::new(id),
+            timestamp,
+            timestamp,
+        )
+    };
+
+    let expected = [
+        trade(
+            "734864330",
+            1_747_087_159_000_000_000_u64,
+            AggressorSide::Buy,
+            "0.00001250",
+        ),
+        trade(
+            "734864332",
+            1_747_087_161_666_000_000_u64,
+            AggressorSide::Buy,
+            "0.00001250",
+        ),
+        trade(
+            "734864333",
+            1_747_087_163_557_000_000_u64,
+            AggressorSide::Sell,
+            "0.00013669",
+        ),
+    ];
+
+    assert_eq!(response.instrument_ids, vec![instrument_id]);
+    assert_eq!(&response.data[..], &expected[usize::from(!keep_older)..]);
+}
+
+#[rstest]
+#[case::empty("empty", None)]
+#[case::outside("outside", None)]
+#[case::reversed("reversed", None)]
+#[case::invalid_outside("invalid_outside", None)]
+#[case::wide_outside("wide_outside", None)]
+#[case::malformed("malformed", Some("Invalid decimal"))]
+#[case::latest("latest", Some("Invalid decimal"))]
+#[case::invalid_id("id", Some("empty"))]
+#[case::wire("wire", Some("Response decoding error"))]
+#[tokio::test]
+async fn trade_history_distinguishes_malformed_rows_from_empty_ranges(
+    #[case] scenario: &str,
+    #[case] reason: Option<&str>,
+) {
+    let (client, mut history) = HistoryRequest::start("/api/v5/market/history-trades").await;
+    let instrument_id = InstrumentId::from("BTC-USD.OKX");
+    let start = (scenario != "latest")
+        .then(|| jiff::Timestamp::from_millisecond(1_747_087_163_557).unwrap());
+    let end = (scenario != "latest")
+        .then(|| jiff::Timestamp::from_millisecond(1_747_087_165_000).unwrap());
+    let id = history.request_id;
+
+    let request = RequestTrades::new(
+        instrument_id,
+        start,
+        end,
+        None,
+        None,
+        id,
+        history.started,
+        None,
+    );
+
+    client.request_trades(request).unwrap();
+    let first = history.page().await;
+    assert_eq!(first.query["limit"], "100");
+    assert_eq!(first.query.contains_key("type"), scenario != "latest");
+    let mut page = trade_history();
+    match scenario {
+        "empty" => page["data"] = json!([]),
+        "outside" => page["data"][0]["ts"] = json!("1747087163556"),
+        "reversed" => {
+            let mut newest = page["data"][1].clone();
+            newest["ts"] = json!("1747087165000");
+            newest["tradeId"] = json!("734864334");
+            let trades = page["data"].as_array_mut().unwrap();
+            trades.reverse();
+            trades.push(newest);
+        }
+        "invalid_outside" => {
+            page["data"][0]["ts"] = json!("1747087165001");
+            page["data"][0]["px"] = json!("bad");
+        }
+        "wide_outside" => page["data"][0]["ts"] = json!("9223372036855"),
+        "id" => page["data"][0]["tradeId"] = json!(""),
+        "wire" => page["data"][0]["px"] = Value::Null,
+        "malformed" | "latest" => {
+            page["data"].as_array_mut().unwrap().truncate(1);
+            page["data"][0]["px"] = json!("bad");
+        }
+        _ => unreachable!(),
+    }
+
+    first.reply.send(Json(page).into_response()).unwrap();
+    let event = history.finish(Some(client)).await;
+    match event {
+        DataEvent::RequestFailed(failure) => {
+            assert_eq!(failure.request_id, id);
+            assert!(
+                failure.reason.contains(reason.unwrap()),
+                "{}",
+                failure.reason
+            );
+            assert!(failure.response.is_none());
+        }
+        DataEvent::Response(DataResponse::Trades(response)) if scenario == "reversed" => {
+            let timestamp = UnixNanos::from(1_747_087_163_557_000_000_u64);
+
+            let trade = TradeTick::new(
+                instrument_id,
+                Price::from("102537.9"),
+                Quantity::from("0.00013669"),
+                AggressorSide::Sell,
+                TradeId::new("734864333"),
+                timestamp,
+                timestamp,
+            );
+
+            assert_eq!(response.correlation_id, id);
+            let end = UnixNanos::from(1_747_087_165_000_000_000_u64);
+
+            let newest = TradeTick::new(
+                instrument_id,
+                Price::from("102537.9"),
+                Quantity::from("0.00001250"),
+                AggressorSide::Buy,
+                TradeId::new("734864334"),
+                end,
+                end,
+            );
+
+            assert_eq!(&response.data[..], &[trade, newest]);
+        }
+        DataEvent::Response(DataResponse::Trades(response)) => {
+            assert_eq!(reason, None);
+            assert_ne!(scenario, "outside");
+            assert_eq!(response.correlation_id, id);
+            assert_eq!(response.data.len(), 0);
+        }
+        DataEvent::ResponseEnvelope(envelope) => {
+            assert_eq!(scenario, "outside");
+            assert_eq!(*envelope.correlation_id(), id);
+            assert!(envelope.completed());
+            assert_eq!(envelope.failure_reason(), None);
+            assert!(
+                matches!(envelope.response(), Some(DataResponse::Trades(response)) if response.data.is_empty())
+            );
+        }
+        other => panic!("unexpected trade completion: {other:?}"),
+    }
+}
+
+#[rstest]
+#[case::reordered(false, 1_747_093_680_000)]
+#[case::duplicate(true, 1_747_093_920_000)]
+#[tokio::test]
+async fn test_request_bars_coverage_after_overlap(#[case] duplicate: bool, #[case] oldest: i64) {
+    let (client, mut history) = HistoryRequest::start("/api/v5/market/history-candles").await;
+    let bar_type = BarType::from("BTC-USD.OKX-1-MINUTE-LAST-EXTERNAL");
+    let id = history.request_id;
+    let start = jiff::Timestamp::from_millisecond(oldest + 60_000).unwrap();
+    let end = jiff::Timestamp::from_millisecond(1_747_094_100_000).unwrap();
+    client
+        .request_bars(RequestBars::new(
+            bar_type,
+            Some(start),
+            Some(end),
+            None,
+            Some(history.client_id),
+            id,
+            history.started,
+            None,
+        ))
+        .unwrap();
+
+    let mut page = load_test_data("http_get_candlesticks_full.json");
+    let mut earliest = page["data"][1].clone();
+    earliest[0] = json!(oldest.to_string());
+
+    if duplicate {
+        history
+            .page()
+            .await
+            .reply
+            .send(Json(page.clone()).into_response())
+            .unwrap();
+        page["data"].as_array_mut().unwrap().truncate(1);
+    }
+
+    page["data"].as_array_mut().unwrap().insert(1, earliest);
+    history
+        .page()
+        .await
+        .reply
+        .send(Json(page).into_response())
+        .unwrap();
+
+    let event = history.finish(Some(client)).await;
+    let response = match &event {
+        DataEvent::Response(DataResponse::Bars(bars)) => {
+            assert!(!duplicate);
+            bars
+        }
+        DataEvent::ResponseEnvelope(envelope) => {
+            assert!(duplicate);
+            assert!(envelope.completed());
+            assert_eq!(envelope.failure_reason(), None);
+            assert_eq!(*envelope.correlation_id(), id);
+
+            let Some(DataResponse::Bars(bars)) = envelope.response() else {
+                panic!("expected bars");
+            };
+
+            bars
+        }
+        _ => panic!("expected bars, received {event:?}"),
+    };
+
+    assert_eq!(response.correlation_id, id);
+    assert_eq!(response.bar_type, bar_type);
+    assert_eq!(
+        response
+            .data
+            .iter()
+            .map(|bar| bar.ts_event.as_u64())
+            .collect::<Vec<_>>(),
+        [
+            oldest as u64 * 1_000_000,
+            1_747_093_980_000_000_000,
+            1_747_094_040_000_000_000
+        ]
+    );
+}
+
+#[rstest]
+#[case::http(
+    "http",
+    "Unexpected HTTP status code 400 Bad Request: page refused",
+    false
+)]
+#[case::cancel("cancel", "OKX bars request cancelled", false)]
+#[case::drop("drop", "OKX bars request cancelled", false)]
+#[case::invalid_price("price", "Invalid decimal", true)]
+#[case::epoch_open("epoch", "invalid candle timestamp", true)]
+#[case::wide_open("wide", "invalid candle timestamp", true)]
+#[case::wide_close("close", "invalid candle close time", true)]
+#[case::invalid_wire_row("wire", "Response decoding error", true)]
+#[case::invalid_high("high", "high >= open", true)]
+#[case::cursor("cursor", "Invalid decimal", true)]
+#[case::overlap("overlap", "Invalid decimal", true)]
+#[case::duplicate("duplicate", "Invalid decimal", false)]
+#[tokio::test]
+async fn bar_history_keeps_rows_after_page_one(
+    #[case] fault: &str,
+    #[case] reason: &str,
+    #[case] keep_older: bool,
+) {
+    let (client, mut history) = HistoryRequest::start("/api/v5/market/history-candles").await;
+    let bar_type = BarType::from("BTC-USD.OKX-1-MINUTE-LAST-EXTERNAL");
+    let start = jiff::Timestamp::from_millisecond(60_000).unwrap();
+    let end = jiff::Timestamp::from_millisecond(1_747_094_100_000).unwrap();
+
+    let request = RequestBars::new(
+        bar_type,
+        Some(start),
+        Some(end),
+        NonZeroUsize::new(4),
+        Some(history.client_id),
+        history.request_id,
+        history.started,
+        Some(history.params.clone()),
+    );
+
+    client.request_bars(request).unwrap();
+    let first = history.page().await;
+    assert_eq!(first.query["instId"], "BTC-USD");
+    assert_eq!(first.query["bar"], "1m");
+    assert_eq!(first.query["limit"], "4");
+    assert_eq!(first.query["after"], "1747094100000");
+    assert_eq!(first.query["before"], "-1");
+    let mut page = load_test_data("http_get_candlesticks_full.json");
+
+    let oldest = if matches!(fault, "overlap" | "cursor") {
+        "1747093860000"
+    } else {
+        "1747093980000"
+    };
+
+    page["data"][1][0] = json!(oldest);
+    first
+        .reply
+        .send(Json(page.clone()).into_response())
+        .unwrap();
+    let next = history.page().await;
+    assert_eq!(next.query["after"], oldest);
+    assert_eq!(next.query["limit"], "2");
+    assert!(history.events.is_empty());
+
+    let next = if fault == "cursor" {
+        let mut overlap = page.clone();
+        overlap["data"].as_array_mut().unwrap().remove(0);
+        overlap["data"][0][0] = json!("1747093980000");
+        next.reply.send(Json(overlap).into_response()).unwrap();
+        let third = history.page().await;
+        assert_eq!(third.query["after"], oldest);
+        assert_eq!(third.query["limit"], "1");
+        third
+    } else {
+        next
+    };
+
+    page["data"][0][0] = json!("1747093920000");
+    page["data"][1][0] = json!("1747093860000");
+
+    match fault {
+        "price" => page["data"][0][1] = json!("bad"),
+        "cursor" => {
+            page["data"].as_array_mut().unwrap().truncate(1);
+            page["data"][0][1] = json!("bad");
+        }
+        "overlap" | "duplicate" => {
+            page["data"][0][1] = json!("bad");
+            page["data"][1][0] = json!("1747093980000");
+        }
+        "epoch" => page["data"][0][0] = json!("0"),
+        "wide" => page["data"][0][0] = json!("9223372036855"),
+        "close" => page["data"][0][0] = json!("9223372036854"),
+        "wire" => page["data"][0][1] = Value::Null,
+        "high" => page["data"][0][2] = json!("0"),
+        _ => {}
+    }
+
+    let client = next.resolve(client, fault, page);
+    let response = history
+        .failure(client, Some(start), Some(end), reason)
+        .await;
+
+    let DataResponse::Bars(response) = response else {
+        panic!("missing partial bars");
+    };
+
+    let bar = |open, high, low, close, volume, time| {
+        Bar::new(
+            bar_type,
+            Price::from(open),
+            Price::from(high),
+            Price::from(low),
+            Price::from(close),
+            Quantity::from(volume),
+            UnixNanos::from(time),
+            UnixNanos::from(time + 60_000_000_000_u64),
+        )
+    };
+
+    let expected = [
+        bar(
+            "102806.0",
+            "102820.5",
+            "102783.1",
+            "102806.1",
+            "7164.04",
+            1_747_093_860_000_000_000_u64,
+        ),
+        bar(
+            "102806.0",
+            "102820.5",
+            "102783.1",
+            "102806.1",
+            "7164.04",
+            1_747_093_980_000_000_000_u64,
+        ),
+        bar(
+            "102806.1",
+            "102820.4",
+            "102806.1",
+            "102820.4",
+            "1040.37",
+            1_747_094_040_000_000_000_u64,
+        ),
+    ];
+
+    assert_eq!(response.bar_type, bar_type);
+    assert_eq!(&response.data[..], &expected[usize::from(!keep_older)..]);
+}
+
+#[rstest]
+#[case::malformed_rate("rate", "invalid funding_rate value", Some(480))]
+#[case::limited("limit", "invalid funding_rate value", Some(480))]
+#[case::interval_overflow("interval", "interval milliseconds out of bounds", Some(480))]
+#[case::blank_time("blank", "invalid funding timestamp", None)]
+#[case::wide_time("wide", "invalid funding timestamp", None)]
+#[case::wire_decode("wire", "Response decoding error", None)]
+#[case::foreign_rate("foreign", "ETH-USDT-SWAP", None)]
+#[case::null_msg("null_msg", "Response decoding error", Some(480))]
+#[case::reordered("order", "funding rates out of order", None)]
+#[tokio::test]
+async fn funding_history_keeps_usable_settlements(
+    #[case] fault: &str,
+    #[case] reason: &str,
+    #[case] interval: Option<u16>,
+) {
+    let (client, mut history) = HistoryRequest::start("/api/v5/public/funding-rate-history").await;
+    let instrument_id = InstrumentId::from("BTC-USDT-SWAP.OKX");
+    let start = jiff::Timestamp::from_millisecond(1_704_009_600_000).unwrap();
+    let end = jiff::Timestamp::from_millisecond(1_704_067_200_000).unwrap();
+    let limited = fault == "limit";
+
+    let request = RequestFundingRates::new(
+        instrument_id,
+        Some(start),
+        Some(end),
+        limited.then_some(NonZeroUsize::MIN),
+        Some(history.client_id),
+        history.request_id,
+        history.started,
+        Some(history.params.clone()),
+    );
+
+    client.request_funding_rates(request).unwrap();
+    let first = history.page().await;
+    assert_eq!(first.query["instId"], "BTC-USDT-SWAP");
+    assert_eq!(first.query["before"], "1704009599999");
+    assert_eq!(first.query["after"], "1704067200001");
+    assert_eq!(
+        first.query.get("limit").map(String::as_str),
+        limited.then_some("1")
+    );
+
+    let mut page = load_test_data("http_get_funding_rate_history.json");
+    let mut oldest = page["data"][1].clone();
+    oldest["fundingTime"] = json!("1704009600000");
+    page["data"].as_array_mut().unwrap().push(oldest);
+
+    match fault {
+        "rate" => page["data"][1]["fundingRate"] = json!("bad"),
+        "limit" => {
+            page["data"][1]["fundingRate"] = json!("bad");
+            let mut outside = page["data"][0].clone();
+            outside["fundingTime"] = json!("1704067200001");
+            page["data"].as_array_mut().unwrap().insert(0, outside);
+        }
+        "interval" => page["data"][2]["fundingTime"] = json!("1700000000000"),
+        "blank" => page["data"][1]["fundingTime"] = json!(""),
+        "wide" => page["data"][1]["fundingTime"] = json!("18446744073709551615"),
+        "wire" => page["data"][1]["fundingRate"] = Value::Null,
+        "foreign" => page["data"][1]["instId"] = json!("ETH-USDT-SWAP"),
+        "null_msg" => page["msg"] = Value::Null,
+        "order" => page["data"].as_array_mut().unwrap().swap(0, 1),
+        _ => unreachable!(),
+    }
+
+    first.reply.send(Json(page).into_response()).unwrap();
+
+    let response = history
+        .failure(Some(client), Some(start), Some(end), reason)
+        .await;
+
+    let DataResponse::FundingRates(response) = response else {
+        panic!("missing partial funding rates");
+    };
+
+    let mut expected = vec![
+        (1_704_009_600_000_000_000_u64, dec!(-0.0000236017), None),
+        (1_704_067_200_000_000_000_u64, dec!(0.0001515032), interval),
+    ];
+
+    let middle = (1_704_038_400_000_000_000_u64, dec!(-0.0000236017), None);
+    match fault {
+        "null_msg" => expected.insert(1, (middle.0, middle.1, Some(480))),
+        "order" => expected.insert(1, middle),
+        "interval" => expected[0] = middle,
+        "limit" => {
+            expected.remove(0);
+        }
+        _ => {}
+    }
+
+    assert_eq!(response.instrument_id, instrument_id);
+    assert_eq!(response.data.len(), expected.len());
+
+    for (rate, (time, value, interval)) in response.data.iter().zip(expected) {
+        assert_eq!(rate.instrument_id, instrument_id);
+        assert_eq!(rate.rate, value);
+        assert_eq!(rate.interval, interval);
+        assert_eq!(rate.next_funding_ns, None);
+        assert_eq!(rate.ts_event, UnixNanos::from(time));
+        assert_eq!(rate.ts_init, UnixNanos::from(time));
+    }
+}
+
 const MARKET_DATA_ROUTES: [(&str, &str); 6] = [
     ("/api/v5/market/books", "http_get_order_book.json"),
     ("/api/v5/market/books-rpi", "http_get_rpi_order_book.json"),
@@ -1196,7 +1960,10 @@ async fn start_gated_market_data_server(
             get(move || async move {
                 entered.send(path).unwrap();
                 gate.acquire().await.unwrap().forget();
-                Json(load_test_data(fixture))
+                Json(match fixture {
+                    "http_get_trades.json" => trade_history(),
+                    _ => load_test_data(fixture),
+                })
             }),
         );
     }
@@ -1451,11 +2218,56 @@ async fn dropping_client_completes_pending_market_data_request() {
 }
 
 #[rstest]
+#[case::spot(vec![OKXInstrumentType::Spot], "BTC-USDT.OKX", "SPOT")]
+#[case::mixed(vec![OKXInstrumentType::Margin, OKXInstrumentType::Spot], "BTC-USDT.OKX", "SPOT")]
+#[case::margin(vec![OKXInstrumentType::Margin], "BTC-USDT.OKX", "MARGIN")]
+#[case::swap(vec![OKXInstrumentType::Margin], "BTC-USDT-SWAP.OKX", "SWAP")]
+#[tokio::test]
+async fn individual_instrument_subscriptions_select_product(
+    #[case] instrument_types: Vec<OKXInstrumentType>,
+    #[case] symbol: &str,
+    #[case] expected: &str,
+) {
+    let (mut client, mut received, server) = connect_captured_data_client(instrument_types).await;
+    let instrument_id = InstrumentId::from(symbol);
+
+    let definition = SubscribeInstrument::new(
+        instrument_id,
+        Some(*OKX_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    let status = SubscribeInstrumentStatus::new(
+        instrument_id,
+        Some(*OKX_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    client.subscribe_instrument(definition).unwrap();
+    assert_instrument_subscription(&mut received, expected).await;
+
+    client.subscribe_instrument_status(status).unwrap();
+    assert_instrument_subscription(&mut received, expected).await;
+
+    client.disconnect().await.unwrap();
+    server.abort();
+}
+
+#[rstest]
 #[case("BTC-USD_UM_XPERP-310404.OKX")]
 #[case("BTC-USD_UM-261030.OKX")]
 #[tokio::test]
 async fn usd_margined_futures_use_regular_subscriptions(#[case] instrument_id: &str) {
-    let (mut client, mut received, server) = connect_captured_data_client().await;
+    let (mut client, mut received, server) =
+        connect_captured_data_client(vec![OKXInstrumentType::Futures]).await;
     let instrument_id = InstrumentId::from(instrument_id);
     client
         .subscribe_quotes(SubscribeQuotes::new(
@@ -1591,7 +2403,8 @@ async fn quote_resubscribe_preserves_wire_order(
     #[case] channel: &str,
     #[case] id_key: &str,
 ) {
-    let (mut client, mut received, server) = connect_captured_data_client().await;
+    let (mut client, mut received, server) =
+        connect_captured_data_client(vec![OKXInstrumentType::Futures]).await;
     let id = InstrumentId::from(instrument);
 
     let subscribe = SubscribeQuotes::new(
@@ -1641,12 +2454,14 @@ async fn quote_resubscribe_preserves_wire_order(
     );
 }
 
-async fn connect_captured_data_client() -> (
+async fn connect_captured_data_client(
+    instrument_types: Vec<OKXInstrumentType>,
+) -> (
     OKXDataClient,
     tokio::sync::mpsc::UnboundedReceiver<(&'static str, Value)>,
     tokio::task::JoinHandle<()>,
 ) {
-    let (captured, received) = tokio::sync::mpsc::unbounded_channel();
+    let (captured, mut received) = tokio::sync::mpsc::unbounded_channel();
     let mut router = Router::new();
 
     for endpoint in ["/public", "/business"] {
@@ -1667,7 +2482,16 @@ async fn connect_captured_data_client() -> (
 
     let router = router.route(
         "/api/v5/public/instruments",
-        get(|| async { Json(load_test_data("http_get_instruments_futures.json")) }),
+        get(|Query(params): Query<HashMap<String, String>>| async move {
+            let fixture = match params["instType"].as_str() {
+                "FUTURES" => "http_get_instruments_futures.json",
+                "MARGIN" => "http_get_instruments_margin.json",
+                "SPOT" => "http_get_instruments_spot.json",
+                product => panic!("unexpected instrument type {product}"),
+            };
+
+            Json(load_test_data(fixture))
+        }),
     );
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1676,7 +2500,7 @@ async fn connect_captured_data_client() -> (
     let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
     replace_data_event_sender(sender);
     let config = OKXDataClientConfig::builder()
-        .instrument_types(vec![OKXInstrumentType::Futures])
+        .instrument_types(instrument_types.clone())
         .base_url_http(format!("http://{addr}"))
         .base_url_ws_public(format!("ws://{addr}/public"))
         .base_url_ws_business(format!("ws://{addr}/business"))
@@ -1685,7 +2509,29 @@ async fn connect_captured_data_client() -> (
         .build();
     let mut client = OKXDataClient::new(*OKX_CLIENT_ID, config).unwrap();
     client.connect().await.unwrap();
+
+    for inst_type in instrument_types {
+        let expected = inst_type.as_ref().to_ascii_uppercase();
+        assert_instrument_subscription(&mut received, &expected).await;
+    }
+
     (client, received, server)
+}
+
+async fn assert_instrument_subscription(
+    received: &mut tokio::sync::mpsc::UnboundedReceiver<(&'static str, Value)>,
+    expected: &str,
+) {
+    let (endpoint, frame) = tokio::time::timeout(Duration::from_secs(5), received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(endpoint, "/public");
+    assert_eq!(frame["op"], "subscribe");
+    assert_eq!(
+        frame["args"],
+        json!([{"channel": "instruments", "instType": expected}])
+    );
 }
 
 async fn capture_subscription_frames(
@@ -1700,9 +2546,7 @@ async fn capture_subscription_frames(
             continue;
         }
 
-        if request["args"][0]["channel"] != "instruments" {
-            captured.send((endpoint, request.clone())).unwrap();
-        }
+        captured.send((endpoint, request.clone())).unwrap();
 
         for arg in request["args"].as_array().unwrap() {
             let response = json!({"event": operation, "arg": arg}).to_string();

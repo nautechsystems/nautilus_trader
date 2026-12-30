@@ -111,6 +111,17 @@ list, the client caches and publishes WebSocket event contract definitions only 
 list. The client delivers instrument status independently of this filter, including when the series
 is unknown.
 
+`SPOT` and `MARGIN` share two-part symbols such as `BTC-USDT`. For these symbols,
+`OKXDataClientConfig.instrument_types` determines the `instType` for single-instrument REST requests
+and individual definition and status subscriptions on the public `instruments` channel.
+
+- **Margin only** (`instrument_types=[OKXInstrumentType.MARGIN]`) selects `MARGIN`.
+- **All other configurations** select `SPOT`, including the default and mixed-product selections.
+
+For either selection, the REST row for the requested symbol must report the selected `instType`.
+If the types differ or the configuration excludes the selected product, the data client emits one
+`DataRequestFailed` with the original request ID. It preserves cached definitions and metadata and publishes no definition.
+
 For a single-instrument request, the data client adds the `.OKX` suffix to the returned instrument or spread
 ID and checks it against the requested ID. For an event contract with non-empty `instrument_families`, the
 client searches the configured series listings for an `EVENTS` definition with the requested ID and the
@@ -512,8 +523,9 @@ authoritative instrument and account rules. Use `rpi_px_round` or handle the ven
 
 ### RPI execution
 
-Pass RPI controls through the `submit_order`, `submit_order_list`, or `modify_order` command
-`params`. These controls work with HTTP and private WebSocket execution:
+Pass RPI controls through `params` on `submit_order_with` / `submit_order_list_with` (Rust),
+`submit_order` / `submit_order_list`, or `modify_order`. These controls work with HTTP and private
+WebSocket execution:
 
 | Parameter          | Type   | Operations                    | Behavior                                                        |
 | ------------------ | ------ | ----------------------------- | --------------------------------------------------------------- |
@@ -1161,21 +1173,21 @@ original client order ID for fills and cancellation.
 Use decimal strings for the chase values. In this example, the working price follows the best bid
 or ask with a 0.2% offset.
 
-```python
-self.submit_order(
-    order,
-    params={"chase_params": {"chase_type": "ratio", "chase_val": "0.002"}},
-)
-```
-
-```rust
+```rust tab="Rust"
 use nautilus_core::params::Params;
 use serde_json::json;
 
 let params: Params = serde_json::from_value(json!({
     "chase_params": {"chase_type": "ratio", "chase_val": "0.002"},
 }))?;
-self.submit_order(order, None, None, Some(params))?;
+self.submit_order_with(order).params(params).call()?;
+```
+
+```python tab="Python"
+self.submit_order(
+    order,
+    params={"chase_params": {"chase_type": "ratio", "chase_val": "0.002"}},
+)
 ```
 
 Set `chase_val` to `"0"` to follow the best bid or ask directly. The default `chase_type` is
@@ -1697,7 +1709,7 @@ covers the requested window.
 | ---------- | ---------------------------------------------------- | ------------------------------------------ |
 | Complete   | The source meets the checks for the data type below. | Completed `DataResponseEnvelope`.          |
 | Truncated  | A page cap cut the request short.                    | `DataRequestFailed` with the rows fetched. |
-| Unverified | Any other result.                                    | Plain `DataResponse`.                      |
+| Unverified | Any other successful fetch.                          | Plain `DataResponse`.                      |
 
 Without `start`, coverage stays unverified unless the page cap truncates the request.
 
@@ -1705,9 +1717,19 @@ Only a complete window is written back to a catalog when the request sets `param
 The data engine rejects a request that sets both `update_catalog` and `limit` before it reaches OKX, so set
 `start` and leave `limit` unset. See [catalog write-back](../concepts/data/catalog.md#reading-data).
 
-A truncated request fails with the reason `OKX page limit reached before the start of the window`. For bars
-and funding rates, split the window within the available history and set both `start` and `end`. An HTTP error,
-or a bar or funding rate that fails to parse, fails the request with the error as the reason and without rows.
+The data client emits one `DataRequestFailed` with the original request ID and cause for each failed
+history request. A failure never certifies source coverage or writes rows to the catalog.
+
+- **Truncation** fails the request with the reason `OKX page limit reached before the start of the window`.
+  The failure includes a response even if no rows match. For bars and funding rates, split the window
+  within the available history and set both `start` and `end`.
+- **HTTP, OKX, and parsing errors** fail the request. The client parses bars and funding rates before
+  it applies the time bounds. See [Trade history](#trade-history) for out-of-window trades.
+- **Partial results** include usable rows from earlier pages and valid rows from a malformed page
+  if OKX reported success for that page. The client keeps the most recent `limit` rows within the
+  requested bounds and returns them oldest first. On an error or cancellation, `response` is absent
+  if no usable rows remain.
+- **Empty results** are successful when the client fetches the data and no rows match the request.
 
 The data client emits a completed `DataResponseEnvelope` for successful instrument requests. The `update_catalog`
 option writes definitions the catalog does not hold yet. A failed fetch of an instrument type, family, or the
@@ -1726,8 +1748,8 @@ request ID and cancellation reason. The client returns an error for new requests
 reconnects, and the data engine completes them as failed.
 
 A canceled `request_instruments` call can include definitions it already fetched when a valid `start` or
-`end` sets a response time bound. A canceled history request can include in-window rows if the fetch
-returns data before the client handles cancellation.
+`end` sets a response time bound. If shutdown cancels a history request, the failure includes any
+usable rows the client already collected, even if a later page is still pending.
 
 ### Trade history
 
@@ -1747,9 +1769,14 @@ a future `end` at the current time.
 **Coverage** requires a trade strictly earlier than `start`. If the adapter reaches `limit` before
 it finds such a trade, it stops and leaves coverage unverified.
 
-If the adapter cannot decode a page, the request fails without returning rows. After decoding a page,
-the adapter skips trades it cannot convert to `TradeTick`. A skipped trade makes an otherwise complete
-window unverified.
+Both clients fail the request on a page decoding error. After decoding a page, they handle conversion
+errors differently.
+
+- The **data client** fails the request on a blank or zero timestamp or an in-window trade that fails
+  conversion to `TradeTick`. It skips a trade that fails conversion if its nonzero timestamp falls
+  outside the window. A skipped trade prevents the client from certifying coverage.
+- The **standalone HTTP client** skips trades that fail conversion even inside the window. If the call
+  fails, it returns an error without rows.
 
 ### Bar history
 
@@ -1769,8 +1796,8 @@ non-empty replies, including repeats. Empty replies can raise the HTTP request c
 Pagination stops after three consecutive attempts that add no bars. Adding bars resets the count.
 
 **Latest bars** use neither time bound. The adapter starts without a cursor. After each page that adds
-bars, it sets `after` to the oldest candle's open time in milliseconds and keeps only earlier opens on
-the next page.
+bars, it sets `after` to the oldest candle's open time in milliseconds. If pages overlap, the data
+client keeps distinct opens. The standalone HTTP client keeps only earlier opens on the next page.
 
 - An **empty first page** triggers a request for up to 100 historical bars without a cursor.
   If both replies are empty, the adapter stops immediately.
@@ -1790,10 +1817,14 @@ the adapter sets the initial cursor based on the bar interval and the age of the
 
 - **By default**, the adapter sets the cursor 1 ms before the capped `end`, then moves it back if needed
   to keep a buffer of at least one bar or one minute behind the request time, whichever is longer.
-  For monthly bars, the adapter uses 30 days per month for this buffer.
 - **For one-second bars**, the adapter skips the buffer on all products if the capped `end` is less than
   60 seconds old at millisecond precision. It sets the cursor 1 ms before the last whole second at or
   before the capped `end` to include the latest eligible close.
+- **For monthly bars**, the adapter skips the buffer if the capped `end` is less than 30 days old
+  for `1M` or 90 days old for `3M` at millisecond precision. It sets the cursor to the last UTC+8
+  month or quarter boundary at or before the capped `end`. This keeps the latest eligible bar
+  on the first page even with `limit=1`. If the capped `end` is at or before the cutoff, the
+  adapter sets the cursor 1 ms before it.
 
 The newest bar's close price can still change until OKX confirms the candle.
 
@@ -1813,7 +1844,7 @@ The adapter still filters by close time and applies `limit`.
 
 **Coverage** requires the oldest returned bar to close in `[start, start + bar duration)`.
 The adapter never certifies coverage for monthly bars or for results that include an unconfirmed
-bar or reach `limit`.
+bar or reach `limit`. The data client also leaves coverage unverified if it has to reorder bars.
 
 ### Funding rate history
 
@@ -1821,6 +1852,12 @@ OKX documents up to three months of history for
 [`GET /api/v5/public/funding-rate-history`](https://www.okx.com/docs-v5/en/#public-data-rest-api-get-funding-rate-history).
 The endpoint can return older records, but do not rely on their availability. The adapter requests
 one page of up to 400 records, the OKX maximum and default. Any explicit `limit` leaves coverage unverified.
+
+The adapter reads `fundingRate` for each settlement. If a row fails to decode or settlement times
+are invalid or out of order, the data client returns usable rates in the failure with `interval`
+unset. With valid, ordered timestamps, it keeps the intervals it can calculate even if a rate fails
+to parse. If an interval exceeds the range of `u16` minutes, the request fails and the client keeps
+that settlement with `interval` unset.
 
 The adapter checks **coverage** when you set `start` and omit `limit`. A full page whose oldest record
 falls after `start` indicates truncation. Otherwise, coverage requires at least two source records and an

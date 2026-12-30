@@ -33,7 +33,7 @@ use axum::{
 };
 use nautilus_common::{
     clients::DataClient,
-    live::runner::replace_data_event_sender,
+    live::{get_runtime, runner::replace_data_event_sender},
     messages::{
         DataEvent,
         data::{
@@ -61,6 +61,8 @@ use rstest::rstest;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use ustr::Ustr;
+
+const PUBLIC_ENDPOINT: &str = "okx-public-data-streams";
 
 #[derive(Default)]
 struct BookWire {
@@ -362,10 +364,10 @@ impl BookClient {
             .unwrap();
     }
 
-    fn reconnect(&self) {
+    fn reconnect(&self, endpoint: &str) {
         let handle = self
             .registry
-            .handle(*OKX_CLIENT_ID, Ustr::from("okx-public-data-streams"))
+            .handle(*OKX_CLIENT_ID, Ustr::from(endpoint))
             .unwrap();
         assert_eq!(
             handle.request_reconnect(),
@@ -440,7 +442,7 @@ async fn recovery_survives_reconnect_with_snapshot_pending(#[case] timeout: u64)
         Duration::from_secs(5),
     )
     .await;
-    session.reconnect();
+    session.reconnect(PUBLIC_ENDPOINT);
     session.snapshots(&[id], 2).await;
     assert_eq!(session.wire.connections.load(Ordering::SeqCst), 2);
     assert_eq!(session.wire.gaps.load(Ordering::SeqCst), 1);
@@ -471,7 +473,7 @@ async fn unsubscribe_during_recovery_does_not_replay_book(#[case] timeout: u64) 
         Duration::from_secs(5),
     )
     .await;
-    session.reconnect();
+    session.reconnect(PUBLIC_ENDPOINT);
     wait_until_async(
         || async { session.wire.connections.load(Ordering::SeqCst) == 2 },
         Duration::from_secs(5),
@@ -625,6 +627,77 @@ async fn initial_snapshot_wait_cancels_on_unsubscribe_and_resubscribe(#[case] sp
     assert_eq!(wire.unsubscriptions.load(Ordering::SeqCst), 1);
     assert_eq!(wire.dropped.load(Ordering::SeqCst), 1);
     assert_eq!(session.snapshots[&id], 1);
+    session.stop().await;
+}
+
+#[rstest]
+#[case::public(false, 10)]
+#[case::public_disabled(false, 0)]
+#[case::business(true, 10)]
+#[case::business_disabled(true, 0)]
+#[tokio::test]
+async fn book_resubscribe_preserves_wire_order_and_replay(
+    #[case] spread: bool,
+    #[case] timeout: u64,
+) {
+    let mut session = BookClient::connect(timeout).await;
+
+    let (id, wire, endpoint) = if spread {
+        (
+            InstrumentId::from("BTC-USDT_BTC-USDT-SWAP.OKX"),
+            Arc::clone(&session.business),
+            "okx-business-data-streams",
+        )
+    } else {
+        (
+            InstrumentId::from("BTC-USD.OKX"),
+            Arc::clone(&session.wire),
+            PUBLIC_ENDPOINT,
+        )
+    };
+
+    session.subscribe(id);
+    session.snapshots(&[id], 1).await;
+
+    // Run both calls on a worker that can schedule the newest task first
+    session = get_runtime()
+        .spawn(async move {
+            session.unsubscribe(id);
+            session.subscribe(id);
+            session
+        })
+        .await
+        .unwrap();
+
+    for generation in 2..=3 {
+        if generation == 3 {
+            session.reconnect(endpoint);
+        }
+
+        session.snapshots(&[id], generation).await;
+        assert_eq!(wire.connections.load(Ordering::SeqCst), generation - 1);
+        assert_eq!(wire.subscriptions.load(Ordering::SeqCst), generation);
+        assert_eq!(wire.unsubscriptions.load(Ordering::SeqCst), 1);
+        assert!(wire.deltas_active.load(Ordering::SeqCst));
+
+        wire.push.notify_one();
+        let event = tokio::time::timeout(Duration::from_secs(3), session.events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let DataEvent::Data(Data::BookDeltas(deltas)) = event else {
+            panic!("expected book deltas after resubscription");
+        };
+
+        assert_eq!(deltas.instrument_id, id);
+        assert_eq!(deltas.sequence, if spread { 123_456 } else { 123_457 });
+        assert_eq!(
+            RecordFlag::F_SNAPSHOT.matches(deltas.deltas[0].flags),
+            spread
+        );
+    }
+
     session.stop().await;
 }
 
@@ -916,7 +989,7 @@ async fn native_depth_resubscribes_after_reconnect() {
         assert_eq!(depth.ask_counts.as_slice(), &[13, 2, 1, 1, 1]);
 
         if generation == 1 {
-            session.reconnect();
+            session.reconnect(PUBLIC_ENDPOINT);
         }
     }
 

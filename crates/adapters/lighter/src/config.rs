@@ -336,6 +336,7 @@ impl LighterDataClientConfig {
     }
 
     /// Returns `true` when all credential fields are present in config or the selected environment.
+    /// With `simulation` and `cfg(madsim)`, only config fields count.
     ///
     /// This checks presence without validating credentials. Public data requests do not use them.
     #[must_use]
@@ -502,6 +503,7 @@ impl Default for LighterExecutionClientConfig {
 
 impl LighterExecutionClientConfig {
     /// Returns `true` when all credential fields are present in config or the selected environment.
+    /// With `simulation` and `cfg(madsim)`, only config fields count.
     ///
     /// This checks presence without validating credentials. Client construction validates
     /// the resolved account index, API key index, and private key.
@@ -572,7 +574,8 @@ fn credentials_available(
 }
 
 fn env_var_is_set(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|value| !value.trim().is_empty())
+    !cfg!(all(feature = "simulation", madsim))
+        && std::env::var(name).is_ok_and(|value| !value.trim().is_empty())
 }
 
 fn deserialize_proxy_url<'de, D: Deserializer<'de>>(

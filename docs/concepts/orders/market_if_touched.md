@@ -21,29 +21,22 @@ notice.
 
 ```rust tab="Rust"
 use nautilus_model::{
-    enums::{OrderSide, TimeInForce, TriggerType},
+    enums::{OrderSide, TriggerType},
     identifiers::InstrumentId,
     types::{Price, Quantity},
 };
 use ustr::Ustr;
 
-let order = self.order().market_if_touched(
-    InstrumentId::from("ETHUSDT-PERP.BINANCE"),
-    OrderSide::Sell,
-    Quantity::from(10),
-    Price::from("10000.00"),
-    Some(TriggerType::LastPrice),    // optional (default DEFAULT)
-    Some(TimeInForce::Gtc),          // optional (default GTC)
-    None,                            // expire_time
-    Some(false),                     // reduce_only (default false)
-    None,                            // quote_quantity (default false)
-    None,                            // emulation_trigger
-    None,                            // trigger_instrument_id
-    None,                            // exec_algorithm_id
-    None,                            // exec_algorithm_params
-    Some(vec![Ustr::from("ENTRY")]), // tags
-    None,                            // client_order_id
-);
+let order = self
+    .order()
+    .market_if_touched()
+    .instrument_id(InstrumentId::from("ETHUSDT-PERP.BINANCE"))
+    .order_side(OrderSide::Sell)
+    .quantity(Quantity::from(10))
+    .trigger_price(Price::from("10000.00"))
+    .trigger_type(TriggerType::LastPrice) // optional (default DEFAULT); time_in_force defaults to GTC
+    .tags(vec![Ustr::from("ENTRY")])      // optional (default None)
+    .call();
 ```
 
 ```python tab="Python"

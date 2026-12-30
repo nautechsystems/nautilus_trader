@@ -128,6 +128,7 @@ fn make_add_order_params(symbol: &str) -> KrakenWsAddOrderParams {
 fn make_pending_request() -> PendingRequest {
     PendingRequest {
         operation: PendingOperation::Submit,
+        command_id: None,
         client_order_ids: vec![ClientOrderId::new("O-TEST-001")],
         venue_order_ids: vec![None],
         ts_sent_ns: 0,
