@@ -57,7 +57,7 @@ use crate::{
             BINANCE_NAUTILUS_FUTURES_BROKER_ID, BINANCE_NO_SUCH_ORDER_CODE,
             BINANCE_WS_HEARTBEAT_SECS,
         },
-        dispatch::OrderUpdate,
+        dispatch::{OrderUpdate, has_bookable_fill},
         encoder::encode_broker_id,
         enums::{BinanceEnvironment, BinanceProductType},
         symbol::{format_binance_symbol, format_instrument_id},
@@ -682,6 +682,11 @@ fn emit_recovered_reports(
                     report.quantity = report.filled_qty;
                 } else if let Some(quantity) = quantity {
                     report.quantity = quantity.max(report.filled_qty);
+                } else if report.filled_qty.is_positive() && !state.has_external_order(&report) {
+                    // The engine cannot create an order without a quantity to book this fill.
+                    // The next trade has the quantity and the total filled.
+                    log::debug!("Skipping recovery report without quantity for {client_order_id}");
+                    continue;
                 }
             }
 
@@ -694,22 +699,33 @@ fn emit_recovered_reports(
                 continue;
             }
 
-            if report.order_status.is_closed() {
+            // The engine also closes an open order once it books its full quantity, such as a
+            // triggered algo order that Binance has not finished yet.
+            let is_filled = has_bookable_fill(&report)
+                && report.quantity.is_positive()
+                && report.filled_qty >= report.quantity;
+
+            if report.order_status.is_closed() || is_filled {
                 state.cleanup_terminal_with_venue_order(
                     client_order_id,
                     report.instrument_id,
                     report.venue_order_id,
                 );
+                state.clear_terminal_status_pending(&client_order_id);
                 ctx.dispatch_ctx.triggered_algo_ids.remove(&client_order_id);
-            } else if let Some(order) = snapshot.tracked.get(&client_order_id)
-                && let Some(update) = state.current_order_update(&client_order_id)
-                && order.update != Some(update)
-                && update.quantity > report.filled_qty
-            {
-                // Keep an amendment confirmed after the snapshot, the report may predate it
-                report.quantity = update.quantity;
-                report.price = report.price.map(|_| update.price);
-                report.trigger_price = update.trigger_price.or(report.trigger_price);
+            } else {
+                if let Some(order) = snapshot.tracked.get(&client_order_id)
+                    && let Some(update) = state.current_order_update(&client_order_id)
+                    && order.update != Some(update)
+                    && update.quantity > report.filled_qty
+                {
+                    // Keep an amendment confirmed after the snapshot, the report may predate it
+                    report.quantity = update.quantity;
+                    report.price = report.price.map(|_| update.price);
+                    report.trigger_price = update.trigger_price.or(report.trigger_price);
+                }
+
+                state.mark_order_update_stale(client_order_id, &report);
             }
         }
 
@@ -784,13 +800,16 @@ mod tests {
         messages::{ExecutionEvent, ExecutionReport},
         testing::wait_until_async,
     };
-    use nautilus_core::{AtomicSet, time::get_atomic_clock_realtime};
+    use nautilus_core::{AtomicSet, UUID4, time::get_atomic_clock_realtime};
     use nautilus_execution::engine::ExecutionEngine;
     use nautilus_live::ExecutionEventEmitter;
     use nautilus_model::{
         accounts::MarginAccount,
         enums::{AccountType, OrderSide},
-        events::account::stubs::margin_account_state,
+        events::{
+            OrderCancelRejected, OrderEventAny, OrderPendingCancel,
+            account::stubs::margin_account_state,
+        },
         identifiers::{
             AccountId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, TraderId,
             VenueOrderId,
@@ -809,7 +828,7 @@ mod tests {
     use crate::{
         common::{
             consts::{BINANCE_CLIENT_ID, BINANCE_VENUE},
-            dispatch::{OrderIdentity, WsDispatchState},
+            dispatch::{CancelTarget, OrderIdentity, WsDispatchState},
             enums::{BinanceContractStatus, BinanceTradingStatus},
         },
         futures::{
@@ -1708,6 +1727,58 @@ mod tests {
         })
     }
 
+    fn register_cancel(ctx: &RecoveryCtx, client_order_id: ClientOrderId) {
+        ctx.dispatch_ctx
+            .dispatch_state
+            .register_cancels(std::iter::once(CancelTarget {
+                client_order_id,
+                instrument_id: crypto_perpetual_ethusdt().id,
+                venue_order_id: None,
+            }));
+    }
+
+    /// Events the engine already holds after a cancel request, and its rejection if `rejected`.
+    fn cancel_events(client_order_id: ClientOrderId, rejected: bool) -> Vec<ExecutionEvent> {
+        let trader_id = TraderId::from("TESTER-001");
+        let strategy_id = StrategyId::from("RECOVERY-001");
+        let instrument_id = crypto_perpetual_ethusdt().id;
+        let account_id = Some(AccountId::from("BINANCE-001"));
+        let venue_order_id = Some(VenueOrderId::from("7"));
+        let mut events = vec![ExecutionEvent::Order(OrderEventAny::PendingCancel(
+            OrderPendingCancel::new(
+                trader_id,
+                strategy_id,
+                instrument_id,
+                client_order_id,
+                account_id,
+                UUID4::new(),
+                UnixNanos::default(),
+                UnixNanos::default(),
+                false,
+                venue_order_id,
+            ),
+        ))];
+
+        if rejected {
+            events.push(ExecutionEvent::Order(OrderEventAny::CancelRejected(
+                OrderCancelRejected::new(
+                    trader_id,
+                    strategy_id,
+                    instrument_id,
+                    client_order_id,
+                    "REJECTED".into(),
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    UnixNanos::default(),
+                    false,
+                    venue_order_id,
+                    account_id,
+                ),
+            )));
+        }
+        events
+    }
+
     /// Applies emitted events to an engine as the live node would. The engine holds the accepted
     /// order unless `order_type` is `None`.
     fn apply_to_engine(
@@ -2426,6 +2497,23 @@ mod tests {
         })
     }
 
+    fn stream_algo_finished(quantity: &str, filled: &str, avg_price: &str) -> Value {
+        json!({
+            "e": "ALGO_UPDATE", "T": 3_000, "E": 3_000,
+            "o": {
+                "caid": encode_broker_id(
+                    &ClientOrderId::from("O-1"),
+                    BINANCE_NAUTILUS_FUTURES_BROKER_ID,
+                ),
+                "aid": 2, "at": "CONDITIONAL", "o": "STOP_MARKET", "s": "ETHUSDT", "S": "BUY",
+                "ps": "BOTH", "f": "GTC", "q": quantity, "X": "FINISHED", "ai": "7",
+                "ap": avg_price, "aq": filled, "act": "MARKET", "tp": "2000", "p": "0",
+                "wt": "CONTRACT_PRICE", "pm": "NONE", "cp": quantity == "0", "pP": false,
+                "R": true, "tt": 0, "gtd": 0
+            }
+        })
+    }
+
     /// The matching-engine trade that fills a close-all order.
     fn close_all_trade(filled: &str) -> Value {
         let mut trade = stream_update("O-1", "TRADE", "FILLED", 1, (filled, filled));
@@ -2460,16 +2548,7 @@ mod tests {
         };
         let stream_len = stream.len();
         let order = close_all_order("FINISHED", filled, avg_price);
-        let finished = json!({
-            "e": "ALGO_UPDATE", "T": 3_000, "E": 3_000,
-            "o": {
-                "caid": order["clientAlgoId"], "aid": 2, "at": "CONDITIONAL", "o": "STOP_MARKET",
-                "s": "ETHUSDT", "S": "BUY", "ps": "BOTH", "f": "GTC", "q": "0", "X": "FINISHED",
-                "ai": "7", "ap": avg_price, "aq": filled, "act": "MARKET", "tp": "2000", "p": "0",
-                "wt": "CONTRACT_PRICE", "pm": "NONE", "cp": true, "pP": false, "R": true,
-                "tt": 0, "gtd": 0
-            }
-        });
+        let finished = stream_algo_finished("0", filled, avg_price);
         let (venue, mut ctx, mut events, server) = start_gap_venue(GapVenue {
             algo_orders: vec![order],
             stream,
@@ -2548,6 +2627,546 @@ mod tests {
             Decimal::from_str(filled).unwrap()
         );
         assert_eq!(order.status(), OrderStatus::Filled);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_recovery_closes_reduced_order_while_cancel_is_pending(
+        #[values(false, true)] use_trade_lite: bool,
+    ) {
+        // The engine ignores the quantity of an open report while the order is pending cancel
+        let client_order_id = ClientOrderId::from("O-1");
+        let mut order = venue_order("O-1", "PARTIALLY_FILLED", "4", 2_000);
+        order["origQty"] = json!("8");
+        let mut trade = stream_update("O-1", "TRADE", "FILLED", 2, ("4", "8"));
+        trade["o"]["q"] = json!("8");
+        let (_venue, mut ctx, mut events, server) = start_gap_venue(GapVenue {
+            open_at_connect: json!([order]),
+            open: json!([order]),
+            stream: vec![trade],
+            ..Default::default()
+        })
+        .await;
+        Arc::get_mut(&mut ctx.dispatch_ctx).unwrap().use_trade_lite = use_trade_lite;
+        track_order(&ctx, client_order_id, OrderType::Limit);
+        register_cancel(&ctx, client_order_id);
+
+        let recovered = recover_and_drain(&ctx, &mut events, 1).await;
+        server.abort();
+        let mut events = cancel_events(client_order_id, false);
+        events.extend(recovered);
+
+        let cache = apply_to_engine("O-1", Some(OrderType::Limit), &events);
+        let cache = cache.borrow();
+        let order = cache.order(&client_order_id).unwrap();
+        assert_eq!(order.quantity(), Quantity::from("8.000"));
+        assert_eq!(order.filled_qty(), Quantity::from("8.000"));
+        assert_eq!(order.status(), OrderStatus::Filled);
+        assert!(ctx.dispatch_ctx.dispatch_state.order_identities.is_empty());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_recovery_expires_close_all_order_when_child_has_no_quantity(
+        #[values(false, true)] finished_first: bool,
+        #[values(false, true)] use_trade_lite: bool,
+    ) {
+        let mut trade = stream_update("O-1", "TRADE", "PARTIALLY_FILLED", 1, ("4", "4"));
+        trade["o"]["q"] = json!("0");
+        let mut expired = stream_update("O-1", "EXPIRED", "EXPIRED", 0, ("0", "4"));
+        expired["o"]["q"] = json!("0");
+        let mut stream = vec![trade, expired];
+        let index = if finished_first { 0 } else { stream.len() };
+        stream.insert(index, stream_algo_finished("0", "4", "2000"));
+        let (_venue, mut ctx, mut events, server) = start_gap_venue(GapVenue {
+            open_algo: json!([close_all_order("TRIGGERED", "4", "2000")]),
+            stream,
+            ..Default::default()
+        })
+        .await;
+        Arc::get_mut(&mut ctx.dispatch_ctx).unwrap().use_trade_lite = use_trade_lite;
+        track_order(&ctx, ClientOrderId::from("O-1"), OrderType::StopMarket);
+
+        let events = recover_and_drain(&ctx, &mut events, 3).await;
+        server.abort();
+
+        let cache = apply_to_engine("O-1", Some(OrderType::StopMarket), &events);
+        let cache = cache.borrow();
+        let order = cache.order(&ClientOrderId::from("O-1")).unwrap();
+        assert_eq!(order.filled_qty(), Quantity::from("4.000"));
+        assert_eq!(order.status(), OrderStatus::Expired);
+        assert!(ctx.dispatch_ctx.dispatch_state.order_identities.is_empty());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_recovery_books_trade_of_external_close_all_order(
+        #[values(false, true)] use_trade_lite: bool,
+    ) {
+        // The report has no quantity, so the engine cannot create the order from it
+        let (_venue, mut ctx, mut events, server) = start_gap_venue(GapVenue {
+            open_algo: json!([close_all_order("TRIGGERED", "6", "2000")]),
+            stream: vec![close_all_trade("6")],
+            ..Default::default()
+        })
+        .await;
+        Arc::get_mut(&mut ctx.dispatch_ctx).unwrap().use_trade_lite = use_trade_lite;
+
+        let events = recover_and_drain(&ctx, &mut events, 1).await;
+        server.abort();
+
+        let cache = apply_to_engine("O-1", None, &events);
+        let cache = cache.borrow();
+        let positions = cache.positions(None, None, None, None, None);
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].quantity, Quantity::from("6.000"));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_recovery_books_external_close_all_order_once(
+        #[values(false, true)] known_to_engine: bool,
+        #[values(false, true)] trade_lost: bool,
+        #[values(false, true)] use_trade_lite: bool,
+    ) {
+        let trades = [(1, "4", "4"), (2, "2", "6"), (3, "2", "8")].map(|(id, last, filled)| {
+            let status = if filled == "8" {
+                "FILLED"
+            } else {
+                "PARTIALLY_FILLED"
+            };
+            let mut trade = stream_update("O-1", "TRADE", status, id, (last, filled));
+            trade["o"]["o"] = json!("MARKET");
+            trade["o"]["ot"] = json!("STOP_MARKET");
+            trade["o"]["q"] = json!("8");
+            trade["o"]["cp"] = json!(true);
+            trade
+        });
+        let [first, second, third] = trades;
+        let (buffered, filled) = if trade_lost {
+            (third, "8.000")
+        } else {
+            (second, "6.000")
+        };
+        let (venue, mut ctx, mut events, server) = start_gap_venue(GapVenue {
+            open_algo: json!([close_all_order("TRIGGERED", "6", "2000")]),
+            stream: vec![buffered],
+            ..Default::default()
+        })
+        .await;
+        Arc::get_mut(&mut ctx.dispatch_ctx).unwrap().use_trade_lite = use_trade_lite;
+        let old_events = if known_to_engine {
+            vec![first]
+        } else {
+            Vec::new()
+        };
+        let client_order_id = ClientOrderId::from("O-1");
+        register_cancel(&ctx, client_order_id);
+        spawn_old_stream(&ctx, venue, old_events).await;
+
+        let events = recover_and_drain(&ctx, &mut events, 1).await;
+        server.abort();
+
+        if !trade_lost {
+            // The child is still open, so its cancel stays unresolved
+            assert!(
+                ctx.dispatch_ctx
+                    .dispatch_state
+                    .cancels_unresolved
+                    .contains(&client_order_id)
+            );
+        }
+
+        let cache = apply_to_engine("O-1", None, &events);
+        let cache = cache.borrow();
+        let order = cache.order(&ClientOrderId::from("O-1")).unwrap();
+        assert_eq!(order.quantity(), Quantity::from("8.000"));
+        assert_eq!(order.filled_qty(), Quantity::from(filled));
+        let positions = cache.positions(None, None, None, None, None);
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].quantity, Quantity::from(filled));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_recovery_fills_known_external_close_all_order_without_later_trade(
+        #[values(false, true)] use_trade_lite: bool,
+    ) {
+        let mut first = stream_update("O-1", "TRADE", "PARTIALLY_FILLED", 1, ("4", "4"));
+        first["o"]["o"] = json!("MARKET");
+        first["o"]["ot"] = json!("STOP_MARKET");
+        first["o"]["q"] = json!("8");
+        first["o"]["cp"] = json!(true);
+        let (venue, mut ctx, mut events, server) = start_gap_venue(GapVenue {
+            open_algo: json!([close_all_order("TRIGGERED", "8", "2000")]),
+            stream: vec![stream_algo_finished("0", "8", "2000")],
+            ..Default::default()
+        })
+        .await;
+        Arc::get_mut(&mut ctx.dispatch_ctx).unwrap().use_trade_lite = use_trade_lite;
+        spawn_old_stream(&ctx, venue, vec![first]).await;
+
+        let events = recover_and_drain(&ctx, &mut events, 1).await;
+        server.abort();
+
+        let cache = apply_to_engine("O-1", None, &events);
+        let cache = cache.borrow();
+        let order = cache.order(&ClientOrderId::from("O-1")).unwrap();
+        assert_eq!(order.filled_qty(), Quantity::from("8.000"));
+        assert_eq!(order.status(), OrderStatus::Filled);
+        let positions = cache.positions(None, None, None, None, None);
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].quantity, Quantity::from("8.000"));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_recovery_closes_order_when_recovered_trade_reduces_quantity(
+        #[values(false, true)] seen_by_old_stream: bool,
+        #[values(false, true)] cancel_failed: bool,
+        #[values(false, true)] use_trade_lite: bool,
+    ) {
+        // The report has the fill of 4 but the old quantity, the trade closes the order at 4
+        let mut trade = stream_update("O-1", "TRADE", "FILLED", 1, ("4", "4"));
+        trade["o"]["q"] = json!("4");
+        let mut partial = stream_update("O-1", "TRADE", "PARTIALLY_FILLED", 2, ("2", "2"));
+        partial["o"]["q"] = json!("4");
+        let old_events = if seen_by_old_stream {
+            vec![partial.clone()]
+        } else {
+            Vec::new()
+        };
+        let open = json!([venue_order("O-1", "PARTIALLY_FILLED", "4", 2_000)]);
+        let (venue, mut ctx, mut events, server) = start_gap_venue(GapVenue {
+            open_at_connect: open.clone(),
+            open,
+            stream: vec![stream_trade_lite("O-1", 1, "4"), partial, trade],
+            ..Default::default()
+        })
+        .await;
+        Arc::get_mut(&mut ctx.dispatch_ctx).unwrap().use_trade_lite = use_trade_lite;
+        track_order(&ctx, ClientOrderId::from("O-1"), OrderType::Limit);
+        spawn_old_stream(&ctx, venue, old_events).await;
+
+        let mut engine_events = Vec::new();
+
+        if cancel_failed {
+            // A failed cancel stays unresolved in the adapter until the order closes
+            register_cancel(&ctx, ClientOrderId::from("O-1"));
+            engine_events = cancel_events(ClientOrderId::from("O-1"), true);
+        }
+
+        engine_events.extend(recover_and_drain(&ctx, &mut events, 3).await);
+        server.abort();
+
+        let cache = apply_to_engine("O-1", Some(OrderType::Limit), &engine_events);
+        let cache = cache.borrow();
+        let order = cache.order(&ClientOrderId::from("O-1")).unwrap();
+        assert_eq!(order.quantity(), Quantity::from("4.000"));
+        assert_eq!(order.filled_qty(), Quantity::from("4.000"));
+        assert_eq!(order.status(), OrderStatus::Filled);
+        assert!(ctx.dispatch_ctx.dispatch_state.order_identities.is_empty());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_recovery_applies_amendment_after_unresolved_cancel(
+        #[values(false, true)] cancel_rejected: bool,
+        #[values(false, true)] use_trade_lite: bool,
+    ) {
+        // The report reduces the order to 8, then an amendment restores the tracked quantity
+        let client_order_id = ClientOrderId::from("O-1");
+        let mut order = venue_order("O-1", "PARTIALLY_FILLED", "4", 2_000);
+        order["origQty"] = json!("8");
+        let (_venue, mut ctx, mut events, server) = start_gap_venue(GapVenue {
+            open_at_connect: json!([order]),
+            open: json!([order]),
+            stream: vec![
+                stream_update("O-1", "AMENDMENT", "PARTIALLY_FILLED", 0, ("0", "4")),
+                stream_update("O-1", "TRADE", "FILLED", 2, ("6", "10")),
+            ],
+            ..Default::default()
+        })
+        .await;
+        Arc::get_mut(&mut ctx.dispatch_ctx).unwrap().use_trade_lite = use_trade_lite;
+        track_order(&ctx, client_order_id, OrderType::Limit);
+        ctx.dispatch_ctx.dispatch_state.record_order_update(
+            client_order_id,
+            VenueOrderId::from("7"),
+            Quantity::from("10.000"),
+            Price::from("2000.00"),
+            None,
+        );
+        register_cancel(&ctx, client_order_id);
+
+        let mut engine_events = cancel_events(client_order_id, cancel_rejected);
+        engine_events.extend(recover_and_drain(&ctx, &mut events, 2).await);
+        server.abort();
+
+        let cache = apply_to_engine("O-1", Some(OrderType::Limit), &engine_events);
+        let cache = cache.borrow();
+        let order = cache.order(&client_order_id).unwrap();
+        assert_eq!(order.quantity(), Quantity::from("10.000"));
+        assert_eq!(order.filled_qty(), Quantity::from("10.000"));
+        assert_eq!(order.status(), OrderStatus::Filled);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_recovery_updates_reduced_order_after_accepted_cancel(
+        #[values(false, true)] use_trade_lite: bool,
+    ) {
+        // An accepted cancel is resolved in the adapter while the engine is still pending cancel
+        let client_order_id = ClientOrderId::from("O-1");
+        let mut order = venue_order("O-1", "PARTIALLY_FILLED", "4", 2_000);
+        order["origQty"] = json!("8");
+        let mut trade = stream_update("O-1", "TRADE", "PARTIALLY_FILLED", 2, ("2", "6"));
+        trade["o"]["q"] = json!("8");
+        let mut canceled = stream_update("O-1", "CANCELED", "CANCELED", 0, ("0", "6"));
+        canceled["o"]["q"] = json!("8");
+        let (_venue, mut ctx, mut events, server) = start_gap_venue(GapVenue {
+            open_at_connect: json!([order]),
+            open: json!([order]),
+            stream: vec![trade, canceled],
+            ..Default::default()
+        })
+        .await;
+        Arc::get_mut(&mut ctx.dispatch_ctx).unwrap().use_trade_lite = use_trade_lite;
+        track_order(&ctx, client_order_id, OrderType::Limit);
+
+        let mut engine_events = cancel_events(client_order_id, false);
+        engine_events.extend(recover_and_drain(&ctx, &mut events, 2).await);
+        server.abort();
+
+        let cache = apply_to_engine("O-1", Some(OrderType::Limit), &engine_events);
+        let cache = cache.borrow();
+        let order = cache.order(&client_order_id).unwrap();
+        assert_eq!(order.quantity(), Quantity::from("8.000"));
+        assert_eq!(order.filled_qty(), Quantity::from("6.000"));
+        assert_eq!(order.status(), OrderStatus::Canceled);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_recovery_sends_no_update_when_report_matches_tracked_order(
+        #[values(false, true)] use_trade_lite: bool,
+    ) {
+        let client_order_id = ClientOrderId::from("O-1");
+        let open = json!([venue_order("O-1", "PARTIALLY_FILLED", "4", 2_000)]);
+        let (_venue, mut ctx, mut events, server) = start_gap_venue(GapVenue {
+            open_at_connect: open.clone(),
+            open,
+            stream: vec![stream_update(
+                "O-1",
+                "TRADE",
+                "PARTIALLY_FILLED",
+                2,
+                ("2", "6"),
+            )],
+            ..Default::default()
+        })
+        .await;
+        Arc::get_mut(&mut ctx.dispatch_ctx).unwrap().use_trade_lite = use_trade_lite;
+        track_order(&ctx, client_order_id, OrderType::Limit);
+        let state = &ctx.dispatch_ctx.dispatch_state;
+        state
+            .order_identities
+            .get_mut(&client_order_id)
+            .unwrap()
+            .price = Some(Price::from("2000.00"));
+        state.record_order_update(
+            client_order_id,
+            VenueOrderId::from("7"),
+            Quantity::from("10.000"),
+            Price::from("2000.00"),
+            None,
+        );
+
+        let events = recover_and_drain(&ctx, &mut events, 1).await;
+        server.abort();
+
+        assert!(!state.is_order_update_stale(&client_order_id));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, ExecutionEvent::Order(OrderEventAny::Updated(_))))
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_recovery_closes_close_all_order_after_repeated_child_updates(
+        #[values(false, true)] finished_first: bool,
+        #[values(false, true)] use_trade_lite: bool,
+    ) {
+        // The child is for 6, the report has its 6 filled but only the tracked quantity of 10
+        let mut stream = vec![
+            stream_update("O-1", "NEW", "NEW", 0, ("0", "0")),
+            stream_update("O-1", "TRADE", "PARTIALLY_FILLED", 1, ("4", "4")),
+            stream_update("O-1", "TRADE", "FILLED", 2, ("2", "6")),
+        ];
+
+        for update in &mut stream {
+            update["o"]["o"] = json!("MARKET");
+            update["o"]["ot"] = json!("STOP_MARKET");
+            update["o"]["q"] = json!("6");
+        }
+        let finished = stream_algo_finished("0", "6", "2000");
+        let index = if finished_first { 0 } else { stream.len() };
+        stream.insert(index, finished);
+        let (_venue, mut ctx, mut events, server) = start_gap_venue(GapVenue {
+            open_algo: json!([close_all_order("TRIGGERED", "6", "2000")]),
+            stream,
+            ..Default::default()
+        })
+        .await;
+        Arc::get_mut(&mut ctx.dispatch_ctx).unwrap().use_trade_lite = use_trade_lite;
+        track_order(&ctx, ClientOrderId::from("O-1"), OrderType::StopMarket);
+
+        let events = recover_and_drain(&ctx, &mut events, 4).await;
+        server.abort();
+
+        let cache = apply_to_engine("O-1", Some(OrderType::StopMarket), &events);
+        let cache = cache.borrow();
+        let order = cache.order(&ClientOrderId::from("O-1")).unwrap();
+        assert_eq!(order.quantity(), Quantity::from("6.000"));
+        assert_eq!(order.filled_qty(), Quantity::from("6.000"));
+        assert_eq!(order.status(), OrderStatus::Filled);
+        assert!(ctx.dispatch_ctx.dispatch_state.order_identities.is_empty());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_recovery_ignores_repeated_quantity_below_recovered_fill(
+        #[values(false, true)] use_trade_lite: bool,
+    ) {
+        // The order was reduced to 5 and raised back to 10 before the report
+        let mut reduced = stream_update("O-1", "AMENDMENT", "NEW", 0, ("0", "0"));
+        reduced["o"]["q"] = json!("5");
+        let mut trade = stream_update("O-1", "TRADE", "PARTIALLY_FILLED", 1, ("4", "4"));
+        trade["o"]["q"] = json!("5");
+        let open = json!([venue_order("O-1", "PARTIALLY_FILLED", "7", 2_000)]);
+        let (_venue, mut ctx, mut events, server) = start_gap_venue(GapVenue {
+            open_at_connect: open.clone(),
+            open,
+            stream: vec![
+                reduced,
+                trade,
+                stream_update("O-1", "AMENDMENT", "PARTIALLY_FILLED", 0, ("0", "4")),
+                stream_update("O-1", "TRADE", "PARTIALLY_FILLED", 2, ("3", "7")),
+                stream_update("O-1", "TRADE", "FILLED", 3, ("3", "10")),
+            ],
+            ..Default::default()
+        })
+        .await;
+        Arc::get_mut(&mut ctx.dispatch_ctx).unwrap().use_trade_lite = use_trade_lite;
+        track_order(&ctx, ClientOrderId::from("O-1"), OrderType::Limit);
+
+        let events = recover_and_drain(&ctx, &mut events, 5).await;
+        server.abort();
+
+        let updated: Vec<Quantity> = events
+            .iter()
+            .filter_map(|event| match event {
+                ExecutionEvent::Order(OrderEventAny::Updated(event)) => Some(event.quantity),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            updated.iter().all(|qty| *qty == Quantity::from("10.000")),
+            "reduced again: {updated:?}"
+        );
+        let cache = apply_to_engine("O-1", Some(OrderType::Limit), &events);
+        let cache = cache.borrow();
+        let order = cache.order(&ClientOrderId::from("O-1")).unwrap();
+        assert_eq!(order.filled_qty(), Quantity::from("10.000"));
+        assert_eq!(order.status(), OrderStatus::Filled);
+        assert!(ctx.dispatch_ctx.dispatch_state.order_identities.is_empty());
+    }
+
+    #[rstest]
+    #[case::tracked_quantity("10", "10")]
+    #[case::close_all("0", "10")]
+    #[case::close_all_above_tracked_quantity("0", "12")]
+    #[tokio::test]
+    async fn test_recovery_stops_tracking_triggered_order_filled_by_report(
+        #[case] quantity: &str,
+        #[case] filled: &str,
+        #[values(false, true)] trade_repeated: bool,
+        #[values(false, true)] use_trade_lite: bool,
+    ) {
+        let mut order = close_all_order("TRIGGERED", filled, "2000");
+        order["quantity"] = json!(quantity);
+        order["closePosition"] = json!(quantity == "0");
+        let stream = if trade_repeated {
+            vec![close_all_trade(filled)]
+        } else {
+            Vec::new()
+        };
+        let stream_len = stream.len();
+        let (_venue, mut ctx, mut events, server) = start_gap_venue(GapVenue {
+            open_algo: json!([order]),
+            stream,
+            ..Default::default()
+        })
+        .await;
+        Arc::get_mut(&mut ctx.dispatch_ctx).unwrap().use_trade_lite = use_trade_lite;
+        track_order(&ctx, ClientOrderId::from("O-1"), OrderType::StopMarket);
+
+        let events = recover_and_drain(&ctx, &mut events, stream_len).await;
+        server.abort();
+
+        assert_eq!(reported_ids(&events), vec![ClientOrderId::from("O-1")]);
+        let cache = apply_to_engine("O-1", Some(OrderType::StopMarket), &events);
+        let cache = cache.borrow();
+        let order = cache.order(&ClientOrderId::from("O-1")).unwrap();
+        assert_eq!(
+            order.filled_qty().as_decimal(),
+            Decimal::from_str(filled).unwrap()
+        );
+        assert_eq!(order.status(), OrderStatus::Filled);
+        assert!(ctx.dispatch_ctx.dispatch_state.order_identities.is_empty());
+    }
+
+    #[rstest]
+    #[case::close_all("0", "4", "6")]
+    #[case::partially_filled("10", "4", "10")]
+    #[case::unfilled("10", "0", "10")]
+    #[tokio::test]
+    async fn test_recovery_closes_finished_algo_order_once(
+        #[case] quantity: &str,
+        #[case] filled: &str,
+        #[case] child_quantity: &str,
+        #[values("CANCELED", "EXPIRED")] child_status: &str,
+    ) {
+        let mut order = close_all_order("FINISHED", filled, "2000");
+        order["quantity"] = json!(quantity);
+        order["closePosition"] = json!(quantity == "0");
+        let mut child = stream_update("O-1", child_status, child_status, 0, ("0", filled));
+        child["o"]["q"] = json!(child_quantity);
+        let (venue, ctx, mut events, server) = start_gap_venue(GapVenue {
+            algo_orders: vec![order],
+            stream: vec![child],
+            ..Default::default()
+        })
+        .await;
+        track_order(&ctx, ClientOrderId::from("O-1"), OrderType::StopMarket);
+        let finished = stream_algo_finished(quantity, filled, "2000");
+        spawn_old_stream(&ctx, venue, vec![finished]).await;
+
+        let events = recover_and_drain(&ctx, &mut events, 1).await;
+        server.abort();
+
+        // The report closes the order, so the child update must not add an order event
+        assert_eq!(reported_ids(&events), vec![ClientOrderId::from("O-1")]);
+        let cache = apply_to_engine("O-1", Some(OrderType::StopMarket), &events);
+        let cache = cache.borrow();
+        let order = cache.order(&ClientOrderId::from("O-1")).unwrap();
+        assert_eq!(
+            order.filled_qty().as_decimal(),
+            Decimal::from_str(filled).unwrap()
+        );
+        assert_eq!(order.status(), OrderStatus::Canceled);
     }
 
     #[rstest]
