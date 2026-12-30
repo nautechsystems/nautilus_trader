@@ -73,6 +73,7 @@ pub struct OrderFillVoidedSpec {
     pub reconciliation: bool,
     #[builder(default = false)]
     pub is_reopened: bool,
+    pub causation_id: Option<UUID4>,
 }
 
 impl<S: order_fill_voided_spec_builder::IsComplete> OrderFillVoidedSpecBuilder<S> {
@@ -105,6 +106,7 @@ impl<S: order_fill_voided_spec_builder::IsComplete> OrderFillVoidedSpecBuilder<S
             spec.ts_init,
             spec.reconciliation,
             spec.is_reopened,
+            spec.causation_id,
         )
     }
 }

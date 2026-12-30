@@ -523,6 +523,7 @@ fn bench_event_filled_construct(c: &mut Criterion) {
                 None,
                 Some(commission),
                 None,
+                None,
             );
 
             black_box(filled);
@@ -553,6 +554,7 @@ fn bench_event_accepted_construct(c: &mut Criterion) {
                 UnixNanos::from(1),
                 UnixNanos::from(2),
                 false,
+                None,
             );
 
             black_box(accepted);

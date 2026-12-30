@@ -272,7 +272,7 @@ impl OrderMatchingEngine {
             prepared,
             context.liquidity_side,
         );
-        self.generate_order_filled(
+        let fill_event_id = self.generate_order_filled(
             context.order,
             venue_order_id,
             context.venue_position_id,
@@ -283,12 +283,14 @@ impl OrderMatchingEngine {
             context.liquidity_side,
         );
 
-        self.complete_order_fill(
-            context.order,
-            context.venue_position_id,
-            context.position,
-            reduce_only_order_ids,
-        )
+        self.with_causation(Some(fill_event_id), |engine| {
+            engine.complete_order_fill(
+                context.order,
+                context.venue_position_id,
+                context.position,
+                reduce_only_order_ids,
+            )
+        })
     }
 
     fn cancel_spread_fill_on_error(&mut self, context: &FillContext<'_>, e: &anyhow::Error) {
@@ -806,7 +808,8 @@ impl OrderMatchingEngine {
 
         for fill in fills {
             let leg_venue_order_id = spread_leg_venue_order_id(venue_order_id, fill.leg_position);
-            let event = OrderEventAny::Filled(OrderFilled::new(
+
+            let event = OrderFilled::new(
                 order.trader_id(),
                 order.strategy_id(),
                 fill.instrument_id,
@@ -827,9 +830,10 @@ impl OrderMatchingEngine {
                 None,
                 Some(fill.commission),
                 None,
-            ));
+                self.causation_id.get(),
+            );
 
-            self.dispatch_order_event(event);
+            self.dispatch_order_event(OrderEventAny::Filled(event));
         }
     }
 

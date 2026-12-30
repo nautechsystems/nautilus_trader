@@ -57,7 +57,7 @@ impl<S: order_modify_denied_spec_builder::IsComplete> OrderModifyDeniedSpecBuild
     pub fn build(self) -> OrderModifyDenied {
         let spec = self.into_spec();
 
-        let mut event = OrderModifyDenied::new(
+        OrderModifyDenied::new(
             spec.trader_id,
             spec.strategy_id,
             spec.instrument_id,
@@ -68,9 +68,7 @@ impl<S: order_modify_denied_spec_builder::IsComplete> OrderModifyDeniedSpecBuild
             spec.ts_init,
             spec.venue_order_id,
             spec.account_id,
-        );
-
-        event.causation_id = spec.causation_id;
-        event
+            spec.causation_id,
+        )
     }
 }

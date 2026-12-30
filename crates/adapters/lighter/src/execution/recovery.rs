@@ -407,6 +407,7 @@ pub(super) async fn recover_child_order(
         None,
         None,
         None,
+        None,
     );
 
     let sweep = collect_fill_reports(
@@ -523,6 +524,7 @@ pub(super) fn child_fill_from_report(
         false,
         None,
         Some(report.commission),
+        None,
         None,
     ))
 }
@@ -698,6 +700,7 @@ fn publish_child_updates(
             emitter.account_id(),
             emitter.trader_id(),
             child.report.ts_init,
+            None,
         ) {
             emitter.send_order_event(OrderEventAny::Updated(updated));
         }
@@ -2092,6 +2095,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
 
         let direct = client.generate_position_status_reports(&command).await;
@@ -2178,6 +2182,7 @@ mod tests {
         let command = GeneratePositionStatusReports::new(
             UUID4::new(),
             UnixNanos::from(7),
+            None,
             None,
             None,
             None,
@@ -2592,6 +2597,7 @@ mod tests {
                     UnixNanos::from(4),
                     None,
                     None,
+                    None,
                 ))
                 .unwrap();
             wait_until_async(
@@ -2916,6 +2922,7 @@ mod tests {
                 Some(venue),
                 UUID4::new(),
                 UnixNanos::from(2),
+                None,
                 None,
                 None,
             ))
@@ -3296,6 +3303,7 @@ mod tests {
                             UnixNanos::from(4),
                             None,
                             None,
+                            None,
                         ))
                         .unwrap();
                     client.pending_tasks.begin_shutdown();
@@ -3312,6 +3320,7 @@ mod tests {
                         Some(rig.instrument_id),
                         Some(rig.cloid),
                         Some(venue),
+                        None,
                         None,
                         None,
                     );
@@ -3332,6 +3341,7 @@ mod tests {
                         UnixNanos::from(4),
                         false,
                         Some(rig.instrument_id),
+                        None,
                         None,
                         None,
                         None,
@@ -3449,6 +3459,7 @@ mod tests {
             Some(rig.instrument_id),
             Some(rig.cloid),
             Some(venue),
+            None,
             None,
             None,
         );
@@ -3878,6 +3889,7 @@ mod tests {
                 UnixNanos::from(3),
                 None,
                 None,
+                None,
             ))
             .unwrap();
         assert!(matches!(drain_events(&mut rig.rx).as_slice(),
@@ -3999,6 +4011,7 @@ mod tests {
             None,
             UUID4::new(),
             UnixNanos::from(2),
+            None,
             None,
             None,
         );
@@ -5041,6 +5054,7 @@ mod tests {
             let cached = cache.borrow().order(&id).unwrap().clone();
 
             let probe = AckedOrderProbe {
+                command_id: None,
                 order: Box::new(cached),
                 client_order_index: index,
                 connection_epoch: Some(0),
@@ -5063,6 +5077,7 @@ mod tests {
                     Some(venue),
                     UUID4::new(),
                     UnixNanos::from(2),
+                    None,
                     None,
                     None,
                 ))
@@ -5728,6 +5743,7 @@ mod tests {
                 Some(VenueOrderId::new(&frame.order_id)),
                 None,
                 None,
+                None,
             );
 
             assert!(client.generate_order_status_report(&command).await.is_err());
@@ -5812,6 +5828,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::from(5),
             Some(rig.instrument_id),
+            None,
             None,
             None,
             None,
@@ -6120,6 +6137,7 @@ mod tests {
             Some(venue),
             None,
             None,
+            None,
         );
 
         if filled && route == 2 {
@@ -6147,6 +6165,7 @@ mod tests {
                         Some(venue),
                         UUID4::new(),
                         UnixNanos::from(4),
+                        None,
                         None,
                         None,
                     ))
@@ -6190,6 +6209,7 @@ mod tests {
                 UnixNanos::from(5),
                 Some(rig.instrument_id),
                 Some(venue),
+                None,
                 None,
                 None,
                 None,
@@ -6279,6 +6299,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::from(1),
             UnixNanos::from(1),
+            None,
         )));
         let mut sell = buy.clone();
         sell.order_index += 1;
@@ -6617,6 +6638,7 @@ mod tests {
             Some(VenueOrderId::new(&frame.order_id)),
             None,
             None,
+            None,
         );
 
         assert!(client.generate_order_status_report(&command).await.is_err());
@@ -6861,6 +6883,7 @@ mod tests {
             UnixNanos::from(4),
             None,
             None,
+            None,
         );
 
         client.query_order(cmd).unwrap();
@@ -6950,6 +6973,7 @@ mod tests {
                 Some(requested),
                 UUID4::new(),
                 UnixNanos::from(4),
+                None,
                 None,
                 None,
             ))
@@ -7333,6 +7357,7 @@ mod tests {
             UnixNanos::from(4),
             None,
             None,
+            None,
         );
 
         assert!(client.dispatch.set_pending_modify_action(&command));
@@ -7400,6 +7425,7 @@ mod tests {
                         Some(venue),
                         UUID4::new(),
                         UnixNanos::from(4),
+                        None,
                         None,
                         None,
                     ))

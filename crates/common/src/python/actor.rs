@@ -9711,6 +9711,7 @@ class OwnerIndicator:
                     UUID4::new(),
                     UnixNanos::default(),
                     None,
+                    None,
                 ))
             } else {
                 TradingCommand::SubmitOrder(SubmitOrder::from_order(

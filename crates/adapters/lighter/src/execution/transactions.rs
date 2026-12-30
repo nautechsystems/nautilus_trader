@@ -494,6 +494,7 @@ impl Drop for TxSendReservation {
 }
 
 pub(super) struct PreparedCreateOrder {
+    command_id: Option<UUID4>,
     order: OrderAny,
     pub(super) client_order_index: i64,
     pub(super) tx_info: Box<serde_json::value::RawValue>,
@@ -506,6 +507,7 @@ pub(super) struct PreparedCreateOrder {
 }
 
 pub(super) struct CreateOrderPlan {
+    pub(super) command_id: Option<UUID4>,
     pub(super) order: OrderAny,
     pub(super) market_index: i64,
     pub(super) base_amount: i64,
@@ -539,6 +541,7 @@ impl CreateOrderPlan {
 }
 
 pub(super) struct CreateGroupPlan {
+    pub(super) command_id: Option<UUID4>,
     pub(super) grouping_type: LighterGroupingType,
     pub(super) orders: Vec<CreateOrderPlan>,
 }
@@ -970,6 +973,7 @@ impl FanoutDispatchContext {
                     self.emitter.emit_order_denied(
                         &leg.order,
                         &format!("Lighter grouped submit failed: {error}"),
+                        leg.command_id.or(plan.command_id),
                     );
                 }
             }
@@ -979,7 +983,7 @@ impl FanoutDispatchContext {
                 };
 
                 self.emitter
-                    .emit_order_denied(&plan.order, &reason.to_string());
+                    .emit_order_denied(&plan.order, &reason.to_string(), plan.command_id);
             }
             BatchOrderPlan::Modify(plan) => {
                 let mut events = self.dispatch.order_events.lock();
@@ -1156,6 +1160,7 @@ impl FanoutDispatchContext {
                 .context("failed to wrap signed Lighter tx_info JSON")?;
 
         Ok(PreparedCreateOrder {
+            command_id: plan.command_id,
             order: plan.order.clone(),
             client_order_index,
             tx_info,
@@ -1222,7 +1227,10 @@ impl FanoutDispatchContext {
             pending: PendingSendTx {
                 batch_id: None,
                 connection_epoch: reserved.send_reservation.connection_epoch,
-                kind: PendingSendTxKind::CreateGroup { orders },
+                kind: PendingSendTxKind::CreateGroup {
+                    command_id: plan.command_id,
+                    orders,
+                },
                 submitted_at: UnixNanos::default(),
                 expected_delay_ms: 0,
                 nonce: reserved.context.nonce,
@@ -1270,6 +1278,7 @@ impl FanoutDispatchContext {
 
     pub(super) async fn send_create_order(&self, prepared: PreparedCreateOrder) {
         let PreparedCreateOrder {
+            command_id,
             order,
             client_order_index,
             tx_info,
@@ -1283,7 +1292,7 @@ impl FanoutDispatchContext {
         let connection_epoch = send_reservation.connection_epoch;
         let client_order_id = order.client_order_id();
 
-        self.emitter.emit_order_submitted(&order);
+        self.emitter.emit_order_submitted(&order, command_id);
         log::debug!(target: LOG_TARGET, "Lighter submit_order: queueing CreateOrder tx for {client_order_id}");
         send_reservation.wait_for_turn().await;
         await_tx_quota(&self.tx_rate_limiter).await;
@@ -1295,6 +1304,7 @@ impl FanoutDispatchContext {
                 batch_id: None,
                 connection_epoch,
                 kind: PendingSendTxKind::Create {
+                    command_id,
                     order: Box::new(order.clone()),
                     client_order_index,
                 },
@@ -1341,8 +1351,13 @@ impl FanoutDispatchContext {
                     &client_order_id,
                     send_reservation.allocation,
                 );
-                self.emitter
-                    .emit_order_rejected(&order, reason, self.clock.get_time_ns(), false);
+                self.emitter.emit_order_rejected(
+                    &order,
+                    reason,
+                    self.clock.get_time_ns(),
+                    false,
+                    command_id,
+                );
             }
         }
 
@@ -1746,8 +1761,9 @@ impl FanoutDispatchContext {
     }
 
     pub(super) fn enqueue_pending_batch_tx(&self, pending: &mut PendingSendTx, now_ms: i64) -> u64 {
+        let command_id = pending.kind.create_command_id();
         for (order, _) in pending.kind.creates() {
-            self.emitter.emit_order_submitted(order);
+            self.emitter.emit_order_submitted(order, command_id);
         }
 
         let own_delay_ms = pending.expected_delay_ms;
@@ -2092,6 +2108,7 @@ impl From<PreparedCreateOrder> for PreparedBatchTx {
                 batch_id: None,
                 connection_epoch: prepared.send_reservation.connection_epoch,
                 kind: PendingSendTxKind::Create {
+                    command_id: prepared.command_id,
                     order: Box::new(prepared.order),
                     client_order_index: prepared.client_order_index,
                 },
@@ -2954,6 +2971,7 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         );
 
         let cancel_plan = client.prepare_cancel_order_plan(&command).unwrap();
@@ -3425,6 +3443,7 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         );
 
         assert!(client.admit_modify_order(&modify));
@@ -3463,6 +3482,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::default(),
             UnixNanos::default(),
+            None,
         ));
         cache.borrow_mut().update_order(&submitted_event).unwrap();
 
@@ -3563,6 +3583,7 @@ mod tests {
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         );
@@ -4250,6 +4271,7 @@ mod tests {
             expected_delay_ms: 2_000,
             batch_id: None,
             kind: PendingSendTxKind::Create {
+                command_id: None,
                 order: Box::new(order),
                 client_order_index: prepared.client_order_index,
             },
@@ -4421,6 +4443,7 @@ mod tests {
                 expected_delay_ms: 140,
                 batch_id: None,
                 kind: PendingSendTxKind::Create {
+                    command_id: None,
                     order: Box::new(pred_order),
                     client_order_index: 101,
                 },
@@ -4446,6 +4469,7 @@ mod tests {
                 expected_delay_ms: 140,
                 batch_id: Some(batch_id.clone()),
                 kind: PendingSendTxKind::Create {
+                    command_id: None,
                     order: Box::new(batch_order),
                     client_order_index: 102,
                 },

@@ -117,6 +117,7 @@ impl DataActor for SplitAlgorithm {
             }
 
             self.core.remove_submit_params(&id);
+            self.core.remove_submit_command_id(&id);
             return Ok(());
         };
 
@@ -184,6 +185,7 @@ nautilus_execution_algorithm!(SplitAlgorithm, {
             // Reconciliation publishes updates that can synchronously cancel the same primary.
             self.finish(id);
             self.reconcile_remainder(&primary)?;
+            self.core.remove_submit_command_id(&id);
         }
 
         handle_cancel_order(self, command)
@@ -212,6 +214,7 @@ nautilus_execution_algorithm!(SplitAlgorithm, {
                 }
 
                 self.finish(id);
+                self.core.remove_submit_command_id(&id);
             }
 
             return;
@@ -232,6 +235,7 @@ nautilus_execution_algorithm!(SplitAlgorithm, {
 
         if !order.is_active_local() || self.core.primary_was_handed_off(primary_id) {
             self.core.remove_submit_params(&primary_id);
+            self.core.remove_submit_command_id(&primary_id);
             return Ok(());
         }
 
@@ -303,7 +307,9 @@ impl SplitAlgorithm {
             // Each reduction publishes its new quantity at the primary's precision
             primary.set_quantity(plan.total);
         } else if quantity.checked_rescale(quantity.precision).is_none() {
-            update_primary_quantity(&mut self.core, &mut primary, plan.total)?;
+            let causation_id = self.core.submit_command_id(&primary.client_order_id());
+            update_primary_quantity(&mut self.core, &mut primary, plan.total, causation_id)?;
+
             if !self.primary_matches_cache(&primary) {
                 return self.deny_changed_primary(&primary);
             }
@@ -329,6 +335,7 @@ impl SplitAlgorithm {
 
         submit_order_with_params(self, &primary, position_id, client_id, params)?;
         self.core.remove_submit_params(&primary_id);
+        self.core.remove_submit_command_id(&primary_id);
         Ok(())
     }
 
@@ -574,6 +581,7 @@ impl SplitAlgorithm {
 
         let Some(primary) = self.local_primary(id, schedule.init_id) else {
             self.core.remove_submit_params(&id);
+            self.core.remove_submit_command_id(&id);
             return Ok(());
         };
 
@@ -633,6 +641,7 @@ impl SplitAlgorithm {
         self.finish(id);
 
         let Some(mut primary) = primary else {
+            self.core.remove_submit_command_id(&id);
             return Ok(());
         };
 
@@ -644,7 +653,12 @@ impl SplitAlgorithm {
                 return self.deny_changed_primary(&primary);
             };
 
-            update_primary_quantity(&mut self.core, &mut primary, remaining)?;
+            update_primary_quantity(
+                &mut self.core,
+                &mut primary,
+                remaining,
+                Some(event.event_id()),
+            )?;
         }
 
         self.deny_remainder(
@@ -716,7 +730,8 @@ impl SplitAlgorithm {
                 return Ok(Some(current));
             };
 
-            update_primary_quantity(&mut self.core, &mut current, remaining)?;
+            let causation_id = self.core.submit_command_id(&current.client_order_id());
+            update_primary_quantity(&mut self.core, &mut current, remaining, causation_id)?;
         }
 
         Ok(None)
@@ -794,7 +809,8 @@ impl SplitAlgorithm {
                     self.core
                         .take_pending_spawn_reduction(child.client_order_id());
                     let remainder = cached.quantity() + quantity;
-                    update_primary_quantity(&mut self.core, &mut cached, remainder)?;
+                    let causation_id = self.core.submit_command_id(&cached.client_order_id());
+                    update_primary_quantity(&mut self.core, &mut cached, remainder, causation_id)?;
                 } else {
                     self.restore_primary_order_quantity(&child, true);
                 }
@@ -882,6 +898,8 @@ impl SplitAlgorithm {
             )
         } else {
             self.core.remove_submit_params(&primary.client_order_id());
+            self.core
+                .remove_submit_command_id(&primary.client_order_id());
             Ok(())
         }
     }

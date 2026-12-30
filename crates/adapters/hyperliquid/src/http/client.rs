@@ -7524,6 +7524,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .expect("report must initialize an order");
         OrderAny::from_events(vec![OrderEventAny::Initialized(initialized)])

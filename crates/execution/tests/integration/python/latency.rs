@@ -77,6 +77,7 @@ model = ReplayLatency(100)
             UnixNanos::new(17),
             None,
             None,
+            None,
         ));
         let insert = model
             .get_insert_latency(&command, UnixNanos::new(41))
@@ -136,6 +137,7 @@ fn test_python_latency_model_rejects_invalid_delay(#[case] value: &str) {
             None,
             UUID4::new(),
             UnixNanos::new(17),
+            None,
             None,
             None,
         ));

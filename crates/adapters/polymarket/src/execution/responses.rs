@@ -97,6 +97,7 @@ pub(super) fn handle_batch_order_responses(
                 order_contexts,
                 ws_dispatch_state,
                 pending_cancels,
+                batch_order.command_id,
             );
 
             (deferred_cancel, fok_order_id)
@@ -114,6 +115,7 @@ pub(super) fn handle_batch_order_responses(
                 ws_dispatch_state,
                 pending_submits,
                 pending_cancels,
+                batch_order.command_id,
             );
 
             (deferred_cancel, None)
@@ -160,6 +162,7 @@ pub(super) fn handle_batch_order_responses(
                         batch_order.size_precision,
                         batch_order.price_precision,
                         clock,
+                        batch_order.command_id,
                     )
                     .await;
                 }
@@ -210,12 +213,19 @@ pub(super) fn reject_submit_order(
     emitter: &ExecutionEventEmitter,
     clock: &'static AtomicTime,
     pending_cancels: &PendingCancelTracker,
+    causation_id: Option<UUID4>,
 ) {
     let reason = strategy_rejection_reason(reason);
 
     let ts_now = clock.get_time_ns();
 
-    emitter.emit_order_rejected(order, &reason, ts_now, is_post_only_crossing(&reason));
+    emitter.emit_order_rejected(
+        order,
+        &reason,
+        ts_now,
+        is_post_only_crossing(&reason),
+        causation_id,
+    );
     pending_cancels.remove(&order.client_order_id());
 }
 
@@ -226,6 +236,7 @@ pub(super) fn emit_market_order_quantity_update(
     size_precision: u8,
     emitter: &ExecutionEventEmitter,
     clock: &'static AtomicTime,
+    causation_id: Option<UUID4>,
 ) {
     if !update_quantity || expected_base_qty.is_zero() {
         return;
@@ -235,7 +246,7 @@ pub(super) fn emit_market_order_quantity_update(
         return;
     };
 
-    emit_signed_base_quantity_update(order, base_qty, emitter, clock);
+    emit_signed_base_quantity_update(order, base_qty, emitter, clock, causation_id);
 }
 
 pub(super) fn emit_signed_base_quantity_update(
@@ -243,6 +254,7 @@ pub(super) fn emit_signed_base_quantity_update(
     base_qty: Quantity,
     emitter: &ExecutionEventEmitter,
     clock: &'static AtomicTime,
+    causation_id: Option<UUID4>,
 ) {
     if base_qty.is_zero() {
         return;
@@ -282,6 +294,7 @@ pub(super) fn emit_signed_base_quantity_update(
         None,
         None,
         false,
+        causation_id,
     );
 
     let event = OrderEventAny::Updated(updated);
@@ -332,6 +345,7 @@ pub(super) fn confirm_modify_replacement(
         settlement,
         emitter,
         clock,
+        None,
     );
     true
 }
@@ -367,7 +381,14 @@ pub(super) async fn handle_single_order_response(
                 ))
             } else {
                 fill_tracker.take_pending_reports(&expected_venue_order_id);
-                reject_submit_order(&batch_order.order, &reason, emitter, clock, pending_cancels);
+                reject_submit_order(
+                    &batch_order.order,
+                    &reason,
+                    emitter,
+                    clock,
+                    pending_cancels,
+                    batch_order.command_id,
+                );
                 return;
             }
         }
@@ -389,6 +410,7 @@ pub(super) async fn handle_single_order_response(
                 order_contexts,
                 ws_dispatch_state,
                 pending_cancels,
+                batch_order.command_id,
             ) {
                 execute_deferred_cancel(
                     submitter,
@@ -414,6 +436,7 @@ pub(super) async fn handle_single_order_response(
                     batch_order.size_precision,
                     batch_order.price_precision,
                     clock,
+                    batch_order.command_id,
                 )
                 .await;
             }
@@ -433,6 +456,7 @@ pub(super) async fn handle_single_order_response(
                     ws_dispatch_state,
                     pending_submits,
                     pending_cancels,
+                    batch_order.command_id,
                 ) {
                     execute_deferred_cancel(
                         submitter,
@@ -446,7 +470,14 @@ pub(super) async fn handle_single_order_response(
                 }
             }
             CommandFailure::NotSent(reason) | CommandFailure::VenueRejected(reason) => {
-                reject_submit_order(&batch_order.order, &reason, emitter, clock, pending_cancels);
+                reject_submit_order(
+                    &batch_order.order,
+                    &reason,
+                    emitter,
+                    clock,
+                    pending_cancels,
+                    batch_order.command_id,
+                );
             }
         },
     }
@@ -466,6 +497,7 @@ pub(super) fn handle_unknown_submit_result(
     ws_dispatch_state: &Mutex<WsDispatchState>,
     pending_submits: &PendingSubmitTracker,
     pending_cancels: &PendingCancelTracker,
+    causation_id: Option<UUID4>,
 ) -> Option<VenueOrderId> {
     log::warn!(
         "Submit outcome unknown for {}: {reason}. Tracking expected venue order ID {}",
@@ -486,6 +518,7 @@ pub(super) fn handle_unknown_submit_result(
         settlement,
         order_contexts,
         fill_tracker_quantity,
+        causation_id,
     );
 
     // Buffered stream evidence proved the venue took the order; otherwise REST must resolve it
@@ -514,6 +547,7 @@ pub(super) fn drain_pending_reports_for_known_order(
     settlement: &SettlementRegistry,
     order_contexts: &OrderContextRegistry,
     fill_tracker_quantity: Option<Quantity>,
+    causation_id: Option<UUID4>,
 ) {
     let buffered = fill_tracker.take_pending_reports(&venue_order_id);
     if buffered.is_empty() {
@@ -526,6 +560,7 @@ pub(super) fn drain_pending_reports_for_known_order(
             settlement,
             order_contexts,
             fill_tracker_quantity,
+            causation_id,
         );
         return;
     }
@@ -558,7 +593,7 @@ pub(super) fn drain_pending_reports_for_known_order(
             .unwrap_or_else(|| clock.get_time_ns());
 
         if order_contexts.mark_accepted(venue_order_id) {
-            emitter.emit_order_accepted(order, venue_order_id, ts_event);
+            emitter.emit_order_accepted(order, venue_order_id, ts_event, causation_id);
         }
     }
 
@@ -571,6 +606,7 @@ pub(super) fn drain_pending_reports_for_known_order(
         settlement,
         emitter,
         clock,
+        causation_id,
     );
 }
 
@@ -584,6 +620,7 @@ pub(super) fn accept_order_with_pending_fills(
     settlement: &SettlementRegistry,
     order_contexts: &OrderContextRegistry,
     fill_tracker_quantity: Option<Quantity>,
+    causation_id: Option<UUID4>,
 ) {
     // Accept only once a buffered fill proves the venue took the order
     let tracker_quantity = fill_tracker_quantity.unwrap_or_else(|| order.quantity());
@@ -604,7 +641,7 @@ pub(super) fn accept_order_with_pending_fills(
         .unwrap_or_else(|| clock.get_time_ns());
 
     if order_contexts.mark_accepted(venue_order_id) {
-        emitter.emit_order_accepted(order, venue_order_id, ts_event);
+        emitter.emit_order_accepted(order, venue_order_id, ts_event, causation_id);
     }
 
     emit_drained_activity(
@@ -616,6 +653,7 @@ pub(super) fn accept_order_with_pending_fills(
         settlement,
         emitter,
         clock,
+        causation_id,
     );
 }
 
@@ -631,9 +669,10 @@ pub(super) fn handle_order_response(
     order_contexts: &OrderContextRegistry,
     ws_dispatch_state: &Mutex<WsDispatchState>,
     pending_cancels: &PendingCancelTracker,
+    causation_id: Option<UUID4>,
 ) -> Option<VenueOrderId> {
     if let Some(reason) = immediate_rejection_reason(&response, order.time_in_force()) {
-        reject_submit_order(order, reason, emitter, clock, pending_cancels);
+        reject_submit_order(order, reason, emitter, clock, pending_cancels, causation_id);
         return None;
     }
 
@@ -641,7 +680,14 @@ pub(super) fn handle_order_response(
         let reason = response
             .error_msg
             .unwrap_or_else(|| "unknown error".to_string());
-        reject_submit_order(order, &reason, emitter, clock, pending_cancels);
+        reject_submit_order(
+            order,
+            &reason,
+            emitter,
+            clock,
+            pending_cancels,
+            causation_id,
+        );
         return None;
     }
 
@@ -651,7 +697,14 @@ pub(super) fn handle_order_response(
             .filter(|reason| !reason.trim().is_empty())
         {
             // Batch endpoint reports a rejected leg as success=true with an empty orderID; reason in error_msg
-            reject_submit_order(order, &reason, emitter, clock, pending_cancels);
+            reject_submit_order(
+                order,
+                &reason,
+                emitter,
+                clock,
+                pending_cancels,
+                causation_id,
+            );
         } else {
             log::warn!(
                 "Order accepted but no order_id returned for {}",
@@ -676,7 +729,7 @@ pub(super) fn handle_order_response(
     );
 
     if decision.emit_accepted && order_contexts.mark_accepted(venue_order_id) {
-        emitter.emit_order_accepted(order, venue_order_id, ts_now);
+        emitter.emit_order_accepted(order, venue_order_id, ts_now, causation_id);
     }
 
     let fills = fill_tracker.register_and_take_pending_fills(
@@ -706,7 +759,7 @@ pub(super) fn handle_order_response(
             .chain(buffered.iter().map(|report| report.ts_last))
             .min()
             .unwrap_or(ts_now);
-        emitter.emit_order_accepted(order, venue_order_id, ts_accepted);
+        emitter.emit_order_accepted(order, venue_order_id, ts_accepted, causation_id);
     }
 
     emit_drained_activity(
@@ -718,6 +771,7 @@ pub(super) fn handle_order_response(
         settlement,
         emitter,
         clock,
+        causation_id,
     );
 
     if pending_cancels.contains(&order.client_order_id()) {
@@ -826,6 +880,7 @@ fn emit_drained_fill(
             .correction
             .as_ref()
             .and_then(|metadata| metadata.info.clone()),
+        None,
     );
 
     fill_tracker.emit_buffered_fill(
@@ -855,6 +910,7 @@ fn emit_drained_activity(
     settlement: &SettlementRegistry,
     emitter: &ExecutionEventEmitter,
     clock: &'static AtomicTime,
+    causation_id: Option<UUID4>,
 ) {
     let reported_match = reports
         .iter()
@@ -876,7 +932,7 @@ fn emit_drained_activity(
     }
 
     for report in reports {
-        emit_drained_order_report(order, report, fill_tracker, emitter);
+        emit_drained_order_report(order, report, fill_tracker, emitter, causation_id);
     }
 
     let has_unfilled_terminal = reports.iter().any(|report| {
@@ -918,7 +974,7 @@ fn emit_drained_activity(
             "Closing terminal IOC order {venue_order_id} as Canceled after buffered fills \
              (unfilled remainder={remainder})"
         );
-        emitter.emit_order_canceled(order, Some(venue_order_id), clock.get_time_ns());
+        emitter.emit_order_canceled(order, Some(venue_order_id), clock.get_time_ns(), None);
     }
 }
 
@@ -973,6 +1029,7 @@ fn emit_buy_overfill_update(
         None,
         None,
         false,
+        None,
     );
 
     emitter.send_order_event(OrderEventAny::Updated(updated));
@@ -1004,6 +1061,7 @@ fn emit_terminal_quantity_update(
         None,
         None,
         false,
+        None,
     );
 
     emitter.send_order_event(OrderEventAny::Updated(updated));
@@ -1019,13 +1077,14 @@ fn emit_drained_order_report(
     report: &OrderStatusReport,
     fill_tracker: &OrderFillTrackerMap,
     emitter: &ExecutionEventEmitter,
+    causation_id: Option<UUID4>,
 ) {
     match report.order_status {
         OrderStatus::Canceled if !fill_tracker.is_fully_filled(&report.venue_order_id) => {
-            emitter.emit_order_canceled(order, Some(report.venue_order_id), report.ts_last);
+            emitter.emit_order_canceled(order, Some(report.venue_order_id), report.ts_last, None);
         }
         OrderStatus::Expired => {
-            emitter.emit_order_expired(order, Some(report.venue_order_id), report.ts_last);
+            emitter.emit_order_expired(order, Some(report.venue_order_id), report.ts_last, None);
         }
         OrderStatus::Rejected => {
             let reason = report
@@ -1040,6 +1099,7 @@ fn emit_drained_order_report(
                 &reason,
                 report.ts_last,
                 is_post_only_crossing(&reason),
+                causation_id,
             );
         }
         _ => {}
@@ -1059,6 +1119,7 @@ pub(super) async fn check_fok_status(
     size_precision: u8,
     price_precision: u8,
     clock: &'static AtomicTime,
+    causation_id: Option<UUID4>,
 ) {
     const FOK_CHECK_DELAY: Duration = Duration::from_secs(5);
 
@@ -1097,6 +1158,7 @@ pub(super) async fn check_fok_status(
         size_precision,
         price_precision,
         clock,
+        causation_id,
     };
 
     handle_fok_rest_status(&venue_order, venue_order_id, &ctx);
@@ -1112,6 +1174,7 @@ struct FokRestStatusContext<'a> {
     size_precision: u8,
     price_precision: u8,
     clock: &'static AtomicTime,
+    causation_id: Option<UUID4>,
 }
 
 fn handle_fok_rest_status(
@@ -1141,24 +1204,29 @@ fn handle_fok_rest_status(
 
     if status_proves_acceptance(order_status) && ctx.order_contexts.mark_accepted(venue_order_id) {
         ctx.emitter
-            .emit_order_accepted(ctx.order, venue_order_id, ts_now);
+            .emit_order_accepted(ctx.order, venue_order_id, ts_now, ctx.causation_id);
     }
 
     match order_status {
         OrderStatus::Rejected => {
             log::debug!("FOK order {order_id} resolved via REST as Rejected");
-            ctx.emitter
-                .emit_order_rejected(ctx.order, "FOK order unfilled", ts_now, false);
+            ctx.emitter.emit_order_rejected(
+                ctx.order,
+                "FOK order unfilled",
+                ts_now,
+                false,
+                ctx.causation_id,
+            );
         }
         OrderStatus::Canceled => {
             log::debug!("FOK order {order_id} resolved via REST as Canceled");
             ctx.emitter
-                .emit_order_canceled(ctx.order, Some(venue_order_id), ts_now);
+                .emit_order_canceled(ctx.order, Some(venue_order_id), ts_now, None);
         }
         OrderStatus::Expired => {
             log::debug!("FOK order {order_id} resolved via REST as Expired");
             ctx.emitter
-                .emit_order_expired(ctx.order, Some(venue_order_id), ts_now);
+                .emit_order_expired(ctx.order, Some(venue_order_id), ts_now, None);
         }
         OrderStatus::Filled => {
             if ctx.order.order_type() != OrderType::Limit || ctx.order.is_quote_quantity() {
@@ -1454,7 +1522,7 @@ mod tests {
         registry.register_context(old_id, OrderContext::from(&order));
         registry.mark_accepted(old_id);
         let mut state = WsDispatchState::default();
-        assert!(state.begin_modify(order.client_order_id(), old_id, instrument.id()));
+        assert!(state.begin_modify(order.client_order_id(), old_id, instrument.id(), None));
         assert!(state.set_modify_replacement(
             order.client_order_id(),
             new_id,
@@ -1564,7 +1632,7 @@ mod tests {
         registry.register_context(old_id, OrderContext::from(&order));
         registry.mark_accepted(old_id);
         let mut state = WsDispatchState::default();
-        assert!(state.begin_modify(order.client_order_id(), old_id, instrument.id()));
+        assert!(state.begin_modify(order.client_order_id(), old_id, instrument.id(), None));
         assert!(state.set_modify_replacement(
             order.client_order_id(),
             new_id,
@@ -1651,7 +1719,7 @@ mod tests {
         registry.register_context(old_id, OrderContext::from(&order));
         registry.mark_accepted(old_id);
         let mut state = WsDispatchState::default();
-        assert!(state.begin_modify(order.client_order_id(), old_id, instrument.id()));
+        assert!(state.begin_modify(order.client_order_id(), old_id, instrument.id(), None));
         assert!(state.set_modify_replacement(
             order.client_order_id(),
             new_id,
@@ -1778,7 +1846,7 @@ mod tests {
         registry.register_context(old_id, original);
         registry.mark_accepted(old_id);
         let mut state = WsDispatchState::default();
-        assert!(state.begin_modify(order.client_order_id(), old_id, instrument.id()));
+        assert!(state.begin_modify(order.client_order_id(), old_id, instrument.id(), None));
         assert!(state.set_modify_replacement(
             order.client_order_id(),
             new_id,
@@ -1908,6 +1976,7 @@ mod tests {
                 None,
                 None,
                 false,
+                None,
             ),
         );
 
@@ -1945,6 +2014,7 @@ mod tests {
                 None,
                 Some(buffered_fill.commission),
                 None,
+                None,
             ),
         );
 
@@ -1965,6 +2035,7 @@ mod tests {
                 false,
                 Some(new_id),
                 Some(account_id),
+                None,
                 None,
             ),
         );
@@ -2018,7 +2089,7 @@ mod tests {
         let quantity = Quantity::from("12.34");
         let price = Price::from("0.6789");
         let mut state = WsDispatchState::default();
-        assert!(state.begin_modify(order.client_order_id(), old_id, instrument.id()));
+        assert!(state.begin_modify(order.client_order_id(), old_id, instrument.id(), None));
         assert!(state.set_modify_replacement(
             order.client_order_id(),
             new_id,
@@ -2062,6 +2133,7 @@ mod tests {
                 &registry,
                 &state,
                 &pending_cancels,
+                None,
             ),
             Some(false) => handle_unknown_submit_result(
                 &order,
@@ -2076,6 +2148,7 @@ mod tests {
                 &state,
                 &PendingSubmitTracker::default(),
                 &pending_cancels,
+                None,
             ),
             None => None,
         };
@@ -2205,6 +2278,7 @@ mod tests {
             size_precision: instrument.size_precision(),
             price_precision: instrument.price_precision(),
             clock: nautilus_core::time::get_atomic_clock_realtime(),
+            causation_id: None,
         };
 
         handle_fok_rest_status(&venue_order, venue_order_id, &ctx);
@@ -2252,6 +2326,7 @@ mod tests {
             size_precision: instrument.size_precision(),
             price_precision: instrument.price_precision(),
             clock: nautilus_core::time::get_atomic_clock_realtime(),
+            causation_id: None,
         };
 
         handle_fok_rest_status(&venue_order, venue_order_id, &ctx);
@@ -2328,6 +2403,7 @@ mod tests {
             size_precision: instrument.size_precision(),
             price_precision: instrument.price_precision(),
             clock: nautilus_core::time::get_atomic_clock_realtime(),
+            causation_id: None,
         };
 
         handle_fok_rest_status(&venue_order, venue_order_id, &ctx);
@@ -2373,6 +2449,7 @@ mod tests {
             size_precision: instrument.size_precision(),
             price_precision: instrument.price_precision(),
             clock: nautilus_core::time::get_atomic_clock_realtime(),
+            causation_id: None,
         };
 
         handle_fok_rest_status(&venue_order, venue_order_id, &ctx);
@@ -2418,6 +2495,7 @@ mod tests {
             &order_contexts,
             &Mutex::default(),
             &pending_cancels,
+            None,
         );
 
         let accepted = match receiver.try_recv().expect("expected accepted event") {
@@ -2476,6 +2554,7 @@ mod tests {
             &order_contexts,
             &Mutex::default(),
             &pending_cancels,
+            None,
         );
 
         assert!(deferred.is_none());
@@ -2514,6 +2593,7 @@ mod tests {
             &order_contexts,
             &Mutex::default(),
             &pending_cancels,
+            None,
         );
 
         assert_eq!(deferred, Some(venue_order_id));
@@ -2558,6 +2638,7 @@ mod tests {
                 &order_contexts,
                 &Mutex::default(),
                 &pending_cancels,
+                None,
             );
 
             assert!(deferred.is_none());
@@ -2600,7 +2681,7 @@ mod tests {
         let order_contexts = OrderContextRegistry::default();
         let pending_cancels = PendingCancelTracker::default();
 
-        emitter.emit_order_submitted(&order);
+        emitter.emit_order_submitted(&order, None);
         emit_market_order_quantity_update(
             &mut order,
             Decimal::new(5_200_000, 6),
@@ -2608,6 +2689,7 @@ mod tests {
             6,
             &emitter,
             nautilus_core::time::get_atomic_clock_realtime(),
+            None,
         );
         let response = successful_order_response(venue_order_id, None);
         let deferred_cancel = handle_order_response(
@@ -2621,6 +2703,7 @@ mod tests {
             &order_contexts,
             &Mutex::default(),
             &pending_cancels,
+            None,
         );
 
         let submitted = receiver.try_recv().expect("expected submitted event");
@@ -3125,6 +3208,7 @@ mod tests {
                 &Mutex::default(),
                 &pending_submits,
                 &pending_cancels,
+                None,
             )
             .is_none()
         );
@@ -3188,7 +3272,7 @@ mod tests {
         fill.order_side = OrderSide::Sell;
         fill_tracker.buffer_fill_for_test(venue_order_id, fill);
 
-        emitter.emit_order_submitted(&order);
+        emitter.emit_order_submitted(&order, None);
         emit_market_order_quantity_update(
             &mut order,
             Decimal::new(18_180, 3),
@@ -3196,6 +3280,7 @@ mod tests {
             3,
             &emitter,
             nautilus_core::time::get_atomic_clock_realtime(),
+            None,
         );
 
         match receiver.try_recv().expect("expected submitted event") {
@@ -3231,6 +3316,7 @@ mod tests {
                 &Mutex::default(),
                 &pending_submits,
                 &pending_cancels,
+                None,
             )
             .is_none()
         );
@@ -3296,7 +3382,7 @@ mod tests {
             .unwrap();
 
         let (emitter, mut receiver) = test_emitter();
-        emitter.emit_order_submitted(&order);
+        emitter.emit_order_submitted(&order, None);
         emit_market_order_quantity_update(
             &mut order,
             Decimal::new(5_202_910, 6),
@@ -3304,6 +3390,7 @@ mod tests {
             instrument.size_precision(),
             &emitter,
             nautilus_core::time::get_atomic_clock_realtime(),
+            None,
         );
         receiver.try_recv().expect("expected submitted event");
         receiver.try_recv().expect("expected quantity update event");
@@ -3364,6 +3451,7 @@ mod tests {
                 &Mutex::default(),
                 &pending_submits,
                 &pending_cancels,
+                None,
             )
             .is_none()
         );
@@ -3415,6 +3503,7 @@ mod tests {
             &settlement,
             &emitter,
             nautilus_core::time::get_atomic_clock_realtime(),
+            None,
         );
         assert!(receiver.try_recv().is_err());
     }
@@ -3532,6 +3621,7 @@ mod tests {
             &settlement,
             &emitter,
             clock,
+            None,
         );
 
         if normalizes {
@@ -3551,6 +3641,7 @@ mod tests {
             &settlement,
             &emitter,
             clock,
+            None,
         );
 
         assert!(receiver.try_recv().is_err());
@@ -3646,6 +3737,7 @@ mod tests {
             &settlement,
             &emitter,
             nautilus_core::time::get_atomic_clock_realtime(),
+            None,
         );
 
         assert!(actions.is_empty());
@@ -3707,6 +3799,7 @@ mod tests {
             &Mutex::default(),
             &pending_submits,
             &pending_cancels,
+            None,
         );
         assert!(result.is_none());
 
@@ -3757,7 +3850,7 @@ mod tests {
 
         report.cancel_reason = Some("  invalid post-only order:\norder crosses book  ".to_string());
 
-        emit_drained_order_report(&order, &report, &OrderFillTrackerMap::new(), &emitter);
+        emit_drained_order_report(&order, &report, &OrderFillTrackerMap::new(), &emitter, None);
 
         match receiver.try_recv().expect("expected rejected event") {
             ExecutionEvent::Order(OrderEventAny::Rejected(event)) => {
@@ -3782,7 +3875,7 @@ mod tests {
             .unwrap();
 
         let (emitter, mut receiver) = test_emitter();
-        emitter.emit_order_submitted(&order);
+        emitter.emit_order_submitted(&order, None);
         emit_market_order_quantity_update(
             &mut order,
             Decimal::new(5_192_100, 6),
@@ -3790,6 +3883,7 @@ mod tests {
             instrument.size_precision(),
             &emitter,
             nautilus_core::time::get_atomic_clock_realtime(),
+            None,
         );
         receiver.try_recv().expect("expected submitted event");
         receiver.try_recv().expect("expected quantity update event");
@@ -3842,6 +3936,7 @@ mod tests {
                 &Mutex::default(),
                 &pending_submits,
                 &pending_cancels,
+                None,
             )
             .is_none()
         );
@@ -3922,6 +4017,7 @@ mod tests {
                 &Mutex::default(),
                 &pending_submits,
                 &pending_cancels,
+                None,
             )
             .is_none()
         );
@@ -4041,6 +4137,7 @@ mod tests {
             &order_contexts,
             &Mutex::default(),
             &pending_cancels,
+            None,
         );
 
         let events: Vec<ExecutionEvent> = std::iter::from_fn(|| receiver.try_recv().ok()).collect();
@@ -4164,6 +4261,7 @@ mod tests {
                 &order_contexts,
                 &Mutex::default(),
                 &pending_cancels,
+                None,
             )
             .is_none()
         );
@@ -4317,6 +4415,7 @@ mod tests {
                 &order_contexts,
                 &Mutex::default(),
                 &pending_cancels,
+                None,
             )
             .is_none()
         );
@@ -4445,6 +4544,7 @@ mod tests {
             &order_contexts,
             &Mutex::default(),
             &pending_cancels,
+            None,
         );
 
         let accepted = match receiver.try_recv().expect("expected accepted event") {
@@ -4518,6 +4618,7 @@ mod tests {
                 &order_contexts,
                 &Mutex::default(),
                 &pending_cancels,
+                None,
             )
             .is_none()
         );
@@ -4567,6 +4668,7 @@ mod tests {
                 &order_contexts,
                 &Mutex::default(),
                 &pending_cancels,
+                None,
             )
             .is_none()
         );
@@ -4621,6 +4723,7 @@ mod tests {
                 &order_contexts,
                 &Mutex::default(),
                 &pending_cancels,
+                None,
             )
             .is_none()
         );
@@ -4660,6 +4763,7 @@ mod tests {
             &emitter,
             nautilus_core::time::get_atomic_clock_realtime(),
             &pending_cancels,
+            None,
         );
 
         match receiver.try_recv().expect("expected rejected event") {
@@ -4687,6 +4791,7 @@ mod tests {
             &emitter,
             nautilus_core::time::get_atomic_clock_realtime(),
             &pending_cancels,
+            None,
         );
 
         match receiver.try_recv().expect("expected rejected event") {

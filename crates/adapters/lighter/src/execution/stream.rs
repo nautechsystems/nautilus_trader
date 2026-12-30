@@ -1986,6 +1986,7 @@ pub(super) fn ensure_fill_triggered(
             false,
             Some(filled.venue_order_id),
             Some(filled.account_id),
+            None,
         );
 
         emitter.send_order_event(OrderEventAny::Triggered(triggered));
@@ -1998,10 +1999,6 @@ pub(super) fn ensure_fill_triggered(
 #[expect(
     clippy::too_many_arguments,
     reason = "shared cleanup point across the typed-event variants"
-)]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "event is destructured into typed OrderEventAny variants that consume the payload"
 )]
 pub(super) fn dispatch_tracked_order_event(
     event: ParsedOrderEvent,
@@ -2041,15 +2038,21 @@ pub(super) fn dispatch_tracked_order_event(
             );
             OrderEventAny::Triggered(e)
         }
-        ParsedOrderEvent::Updated(e) => {
+        ParsedOrderEvent::Updated(parsed) => {
             // Modify-as-restate: the venue echoes the post-modify order as
             // `Open`; `accepted_was_emitted` already gated parsing to
             // produce `Updated` instead of duplicate `Accepted`. No need
             // to re-synthesize the accept here.
-            dispatch.clear_pending_modify_if_update(&cloid, e.quantity, e.price, e.trigger_price);
+            let causation_id = dispatch.clear_pending_modify_if_update(
+                &cloid,
+                parsed.quantity,
+                parsed.price,
+                parsed.trigger_price,
+            );
+            let event = parsed.into_event(causation_id);
             dispatch.bo_collateral.clear_pending_modify(&cloid);
-            dispatch.publish_update(cloid, identity, e.event_id);
-            OrderEventAny::Updated(e)
+            dispatch.publish_update(cloid, identity, event.event_id);
+            OrderEventAny::Updated(event)
         }
         ParsedOrderEvent::UpdatedThenTriggered { updated, triggered } => {
             if !dispatch.mark_triggered_emitted(cloid) {
@@ -2067,17 +2070,18 @@ pub(super) fn dispatch_tracked_order_event(
                 dispatch,
                 ts_init,
             );
-            dispatch.clear_pending_modify_if_update(
+            let causation_id = dispatch.clear_pending_modify_if_update(
                 &cloid,
                 updated.quantity,
                 updated.price,
                 updated.trigger_price,
             );
+            let updated = updated.into_event(causation_id);
             dispatch.publish_update(cloid, identity, updated.event_id);
             emitter.send_order_event(OrderEventAny::Updated(updated));
             OrderEventAny::Triggered(triggered)
         }
-        ParsedOrderEvent::Canceled(e) => {
+        ParsedOrderEvent::Canceled(parsed) => {
             ensure_accepted_emitted(
                 cloid,
                 venue_order_id,
@@ -2088,7 +2092,9 @@ pub(super) fn dispatch_tracked_order_event(
                 dispatch,
                 ts_init,
             );
-            OrderEventAny::Canceled(e)
+            let pending_cause = dispatch.take_unambiguous_cancel_command(&cloid);
+            let causation_id = parsed.reason.is_none().then_some(pending_cause).flatten();
+            OrderEventAny::Canceled(parsed.into_event(causation_id))
         }
         ParsedOrderEvent::Expired(e) => {
             ensure_accepted_emitted(
@@ -2148,6 +2154,7 @@ pub(super) fn ensure_accepted_emitted(
         ts_init,
         ts_init,
         false,
+        None,
     );
 
     emitter.send_order_event(OrderEventAny::Accepted(accepted));
@@ -2170,7 +2177,7 @@ mod tests {
     use nautilus_model::{
         enums::{LiquiditySide, OrderSide, OrderStatus, OrderType, TimeInForce},
         events::{OrderAccepted, OrderEventAny, OrderFilled, OrderPendingCancel},
-        identifiers::{ClientOrderId, InstrumentId, PositionId, TradeId, VenueOrderId},
+        identifiers::{ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, VenueOrderId},
         orders::{
             LIMIT_ORDER_TYPES, Order, OrderTestBuilder, STOP_ORDER_TYPES, TRIGGERABLE_ORDER_TYPES,
             stubs::TestOrderEventStubs,
@@ -2264,6 +2271,7 @@ mod tests {
             Some(cancel_venue),
             UUID4::new(),
             UnixNanos::from(2),
+            None,
             None,
             None,
         );
@@ -2668,6 +2676,7 @@ mod tests {
                 UnixNanos::default(),
                 false,
                 None,
+                None,
             )))
             .unwrap();
 
@@ -2816,6 +2825,7 @@ mod tests {
             Some(Price::from("2390.00")),
             UUID4::new(),
             UnixNanos::from(2),
+            None,
             None,
             None,
         );
@@ -3098,6 +3108,7 @@ mod tests {
                 UnixNanos::from(1),
                 None,
                 None,
+                None,
             );
 
             assert!(rig.dispatch.set_pending_modify_action(&command));
@@ -3270,6 +3281,7 @@ mod tests {
             None,
             Some(Money::from("0 USDC")),
             None,
+            None,
         );
 
         cache
@@ -3355,6 +3367,7 @@ mod tests {
             (!distinct_cloid).then_some(venue_id),
             command_id,
             UnixNanos::from(1),
+            None,
             None,
             None,
         );
@@ -3456,6 +3469,7 @@ mod tests {
             None,
             UUID4::new(),
             UnixNanos::from(1),
+            None,
             None,
             None,
         );
@@ -3729,6 +3743,7 @@ mod tests {
                 UnixNanos::from(1),
                 UnixNanos::from(1),
                 false,
+                None,
             )))
             .unwrap();
         rig.dispatch.seed_order_restorations(vec![order.clone()]);
@@ -4928,6 +4943,7 @@ mod tests {
                             None,
                             Some(report.commission),
                             None,
+                            None,
                         ));
                     }
                 }
@@ -5396,5 +5412,256 @@ mod tests {
                 .baseline(TEST_ACCOUNT_INDEX_I64, TEST_API_KEY_INDEX),
             Some(76),
         );
+    }
+
+    #[rstest]
+    fn test_liquidation_cancel_stays_uncorrelated_with_pending_cancel() {
+        let (mut rig, _, _, mut frame) = reduce_order_replay();
+        let cancel_cmd = UUID4::new();
+        rig.dispatch
+            .register_cancel_command(rig.cloid, cancel_cmd, true);
+
+        frame.status = LighterOrderStatus::CanceledLiquidation;
+        frame.remaining_base_amount = Decimal::ZERO;
+        frame.updated_at += 1_000;
+
+        dispatch_reduce_frame(&rig, &frame, false);
+
+        let events = drain_events(&mut rig.rx);
+
+        let canceled = events
+            .iter()
+            .find_map(|event| match event {
+                ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) => Some(canceled),
+                _ => None,
+            })
+            .expect("expected OrderCanceled for liquidation");
+
+        assert!(canceled.reason.is_some());
+        assert_eq!(canceled.causation_id, None);
+        assert_eq!(
+            rig.dispatch.take_unambiguous_cancel_command(&rig.cloid),
+            None,
+        );
+    }
+
+    #[rstest]
+    fn test_unsent_queued_cancel_stays_uncorrelated_on_plain_venue_cancel() {
+        let (mut rig, _, _, mut frame) = reduce_order_replay();
+        let queued_cmd = UUID4::new();
+        rig.dispatch
+            .register_cancel_command(rig.cloid, queued_cmd, true);
+
+        frame.status = LighterOrderStatus::Canceled;
+        frame.remaining_base_amount = Decimal::ZERO;
+        frame.updated_at += 1_000;
+
+        dispatch_reduce_frame(&rig, &frame, false);
+
+        let events = drain_events(&mut rig.rx);
+
+        let canceled = events
+            .iter()
+            .find_map(|event| match event {
+                ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) => Some(canceled),
+                _ => None,
+            })
+            .expect("expected OrderCanceled");
+
+        assert_eq!(canceled.reason, None);
+        assert_eq!(canceled.causation_id, None);
+    }
+
+    #[rstest]
+    fn test_promoted_cancel_correlates_plain_venue_cancel() {
+        let (mut rig, _, _, mut frame) = reduce_order_replay();
+        let cancel_cmd = UUID4::new();
+        rig.dispatch
+            .register_cancel_command(rig.cloid, cancel_cmd, true);
+        assert!(
+            rig.dispatch
+                .promote_pending_cancel(&rig.cloid, cancel_cmd, 1, 7, true)
+        );
+
+        frame.status = LighterOrderStatus::Canceled;
+        frame.remaining_base_amount = Decimal::ZERO;
+        frame.updated_at += 1_000;
+
+        dispatch_reduce_frame(&rig, &frame, false);
+
+        let events = drain_events(&mut rig.rx);
+
+        let canceled = events
+            .iter()
+            .find_map(|event| match event {
+                ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) => Some(canceled),
+                _ => None,
+            })
+            .expect("expected OrderCanceled");
+
+        assert_eq!(canceled.reason, None);
+        assert_eq!(canceled.causation_id, Some(cancel_cmd));
+    }
+
+    #[rstest]
+    fn test_overlapping_promoted_cancels_leave_venue_cancel_uncorrelated() {
+        let (mut rig, _, _, mut frame) = reduce_order_replay();
+        let cancel_a = UUID4::new();
+        let cancel_b = UUID4::new();
+        rig.dispatch
+            .register_cancel_command(rig.cloid, cancel_a, true);
+        assert!(
+            rig.dispatch
+                .promote_pending_cancel(&rig.cloid, cancel_a, 1, 7, true)
+        );
+        rig.dispatch
+            .register_cancel_command(rig.cloid, cancel_b, true);
+        assert!(
+            rig.dispatch
+                .promote_pending_cancel(&rig.cloid, cancel_b, 1, 8, true)
+        );
+
+        frame.status = LighterOrderStatus::Canceled;
+        frame.remaining_base_amount = Decimal::ZERO;
+        frame.updated_at += 1_000;
+
+        dispatch_reduce_frame(&rig, &frame, false);
+
+        let events = drain_events(&mut rig.rx);
+
+        let canceled = events
+            .iter()
+            .find_map(|event| match event {
+                ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) => Some(canceled),
+                _ => None,
+            })
+            .expect("expected OrderCanceled");
+
+        assert_eq!(canceled.reason, None);
+        assert_eq!(canceled.causation_id, None);
+    }
+
+    #[rstest]
+    fn test_enqueued_unpromoted_cancel_stays_uncorrelated_on_plain_venue_cancel() {
+        let (mut rig, _, _, mut frame) = reduce_order_replay();
+        let enqueued_cmd = UUID4::new();
+        rig.dispatch
+            .register_cancel_command(rig.cloid, enqueued_cmd, true);
+        rig.dispatch.enqueue_pending_sendtx(PendingSendTx {
+            batch_id: None,
+            connection_epoch: 1,
+            kind: PendingSendTxKind::Cancel {
+                command_id: Some(enqueued_cmd),
+                emit_cancel_rejected: true,
+                strategy_id: StrategyId::from("S-001"),
+                instrument_id: rig.instrument_id,
+                client_order_id: rig.cloid,
+                venue_order_id: None,
+            },
+            submitted_at: UnixNanos::from(1_000),
+            expected_delay_ms: 0,
+            nonce: 9,
+            nonce_hold_until: None,
+            nonce_allocation_id: 1,
+            api_key_index: 0,
+            tx_hash: "enqueued-not-promoted-hash".to_string(),
+        });
+
+        frame.status = LighterOrderStatus::Canceled;
+        frame.remaining_base_amount = Decimal::ZERO;
+        frame.updated_at += 1_000;
+
+        dispatch_reduce_frame(&rig, &frame, false);
+
+        let events = drain_events(&mut rig.rx);
+
+        let canceled = events
+            .iter()
+            .find_map(|event| match event {
+                ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) => Some(canceled),
+                _ => None,
+            })
+            .expect("expected OrderCanceled");
+
+        assert_eq!(canceled.reason, None);
+        assert_eq!(canceled.causation_id, None);
+    }
+
+    #[rstest]
+    fn test_promoted_cancel_with_distinct_queued_cancel_stays_uncorrelated() {
+        let (mut rig, _, _, mut frame) = reduce_order_replay();
+        let promoted_cmd = UUID4::new();
+        let queued_cmd = UUID4::new();
+        rig.dispatch
+            .register_cancel_command(rig.cloid, promoted_cmd, true);
+        assert!(
+            rig.dispatch
+                .promote_pending_cancel(&rig.cloid, promoted_cmd, 1, 7, true)
+        );
+        rig.dispatch
+            .register_cancel_command(rig.cloid, queued_cmd, true);
+
+        frame.status = LighterOrderStatus::Canceled;
+        frame.remaining_base_amount = Decimal::ZERO;
+        frame.updated_at += 1_000;
+
+        dispatch_reduce_frame(&rig, &frame, false);
+
+        let events = drain_events(&mut rig.rx);
+
+        let canceled = events
+            .iter()
+            .find_map(|event| match event {
+                ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) => Some(canceled),
+                _ => None,
+            })
+            .expect("expected OrderCanceled");
+
+        assert_eq!(canceled.reason, None);
+        assert_eq!(canceled.causation_id, None);
+    }
+
+    #[rstest]
+    #[case::after_promotion(false)]
+    #[case::before_registration(true)]
+    fn test_promoted_cancel_with_unattributed_oco_peer_cancel_stays_uncorrelated(
+        #[case] mark_before_registration: bool,
+    ) {
+        let (mut rig, _, _, mut frame) = reduce_order_replay();
+        let promoted_cmd = UUID4::new();
+
+        if mark_before_registration {
+            rig.dispatch.mark_cancel_ambiguous(&rig.cloid);
+        }
+
+        rig.dispatch
+            .register_cancel_command(rig.cloid, promoted_cmd, true);
+        assert!(
+            rig.dispatch
+                .promote_pending_cancel(&rig.cloid, promoted_cmd, 1, 7, true)
+        );
+
+        if !mark_before_registration {
+            rig.dispatch.mark_cancel_ambiguous(&rig.cloid);
+        }
+
+        frame.status = LighterOrderStatus::Canceled;
+        frame.remaining_base_amount = Decimal::ZERO;
+        frame.updated_at += 1_000;
+
+        dispatch_reduce_frame(&rig, &frame, false);
+
+        let events = drain_events(&mut rig.rx);
+
+        let canceled = events
+            .iter()
+            .find_map(|event| match event {
+                ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) => Some(canceled),
+                _ => None,
+            })
+            .expect("expected OrderCanceled");
+
+        assert_eq!(canceled.reason, None);
+        assert_eq!(canceled.causation_id, None);
     }
 }

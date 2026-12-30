@@ -172,16 +172,16 @@ impl ExecutionEventEmitter {
     }
 
     /// Generates and emits an order denied event.
-    pub fn emit_order_denied(&self, order: &OrderAny, reason: &str) {
+    pub fn emit_order_denied(&self, order: &OrderAny, reason: &str, causation_id: Option<UUID4>) {
         let event = self
             .factory
-            .generate_order_denied(order, reason, self.ts_init());
+            .generate_order_denied(order, reason, self.ts_init(), causation_id);
         self.send_order_event(event);
     }
 
     /// Generates and emits an order submitted event.
-    pub fn emit_order_submitted(&self, order: &OrderAny) {
-        if let Err(e) = self.try_emit_order_submitted(order) {
+    pub fn emit_order_submitted(&self, order: &OrderAny, causation_id: Option<UUID4>) {
+        if let Err(e) = self.try_emit_order_submitted(order, causation_id) {
             log::warn!("{e}");
         }
     }
@@ -191,8 +191,14 @@ impl ExecutionEventEmitter {
     /// # Errors
     ///
     /// Returns an error if the sender is uninitialized or its receiver is closed.
-    pub fn try_emit_order_submitted(&self, order: &OrderAny) -> anyhow::Result<()> {
-        let event = self.factory.generate_order_submitted(order, self.ts_init());
+    pub fn try_emit_order_submitted(
+        &self,
+        order: &OrderAny,
+        causation_id: Option<UUID4>,
+    ) -> anyhow::Result<()> {
+        let event = self
+            .factory
+            .generate_order_submitted(order, self.ts_init(), causation_id);
         self.try_send_order_event(event)
     }
 
@@ -203,6 +209,7 @@ impl ExecutionEventEmitter {
         reason: &str,
         ts_event: UnixNanos,
         due_post_only: bool,
+        causation_id: Option<UUID4>,
     ) {
         let event = self.factory.generate_order_rejected(
             order,
@@ -210,6 +217,7 @@ impl ExecutionEventEmitter {
             ts_event,
             self.ts_init(),
             due_post_only,
+            causation_id,
         );
         self.send_order_event(event);
     }
@@ -220,10 +228,15 @@ impl ExecutionEventEmitter {
         order: &OrderAny,
         venue_order_id: VenueOrderId,
         ts_event: UnixNanos,
+        causation_id: Option<UUID4>,
     ) {
-        let event =
-            self.factory
-                .generate_order_accepted(order, venue_order_id, ts_event, self.ts_init());
+        let event = self.factory.generate_order_accepted(
+            order,
+            venue_order_id,
+            ts_event,
+            self.ts_init(),
+            causation_id,
+        );
         self.send_order_event(event);
     }
 
@@ -238,9 +251,9 @@ impl ExecutionEventEmitter {
         let event = self.factory.generate_order_modify_denied(
             order,
             reason,
-            causation_id,
             ts_event,
             self.ts_init(),
+            causation_id,
         );
         self.send_order_event(event);
     }
@@ -276,9 +289,9 @@ impl ExecutionEventEmitter {
         let event = self.factory.generate_order_cancel_denied(
             order,
             reason,
-            causation_id,
             ts_event,
             self.ts_init(),
+            causation_id,
         );
         self.send_order_event(event);
     }
@@ -314,6 +327,7 @@ impl ExecutionEventEmitter {
         trigger_price: Option<Price>,
         protection_price: Option<Price>,
         ts_event: UnixNanos,
+        causation_id: Option<UUID4>,
     ) {
         let event = self.factory.generate_order_updated(
             order,
@@ -324,6 +338,7 @@ impl ExecutionEventEmitter {
             protection_price,
             ts_event,
             self.ts_init(),
+            causation_id,
         );
         self.send_order_event(event);
     }
@@ -334,10 +349,15 @@ impl ExecutionEventEmitter {
         order: &OrderAny,
         venue_order_id: Option<VenueOrderId>,
         ts_event: UnixNanos,
+        causation_id: Option<UUID4>,
     ) {
-        let event =
-            self.factory
-                .generate_order_canceled(order, venue_order_id, ts_event, self.ts_init());
+        let event = self.factory.generate_order_canceled(
+            order,
+            venue_order_id,
+            ts_event,
+            self.ts_init(),
+            causation_id,
+        );
         self.send_order_event(event);
     }
 
@@ -347,10 +367,15 @@ impl ExecutionEventEmitter {
         order: &OrderAny,
         venue_order_id: Option<VenueOrderId>,
         ts_event: UnixNanos,
+        causation_id: Option<UUID4>,
     ) {
-        let event =
-            self.factory
-                .generate_order_triggered(order, venue_order_id, ts_event, self.ts_init());
+        let event = self.factory.generate_order_triggered(
+            order,
+            venue_order_id,
+            ts_event,
+            self.ts_init(),
+            causation_id,
+        );
         self.send_order_event(event);
     }
 
@@ -360,10 +385,15 @@ impl ExecutionEventEmitter {
         order: &OrderAny,
         venue_order_id: Option<VenueOrderId>,
         ts_event: UnixNanos,
+        causation_id: Option<UUID4>,
     ) {
-        let event =
-            self.factory
-                .generate_order_expired(order, venue_order_id, ts_event, self.ts_init());
+        let event = self.factory.generate_order_expired(
+            order,
+            venue_order_id,
+            ts_event,
+            self.ts_init(),
+            causation_id,
+        );
         self.send_order_event(event);
     }
 
@@ -381,6 +411,7 @@ impl ExecutionEventEmitter {
         commission: Option<Money>,
         liquidity_side: LiquiditySide,
         ts_event: UnixNanos,
+        causation_id: Option<UUID4>,
     ) {
         let event = self.factory.generate_order_filled(
             order,
@@ -394,11 +425,16 @@ impl ExecutionEventEmitter {
             liquidity_side,
             ts_event,
             self.ts_init(),
+            causation_id,
         );
         self.send_order_event(event);
     }
 
     /// Constructs and emits an order rejected event from raw fields.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Event emission preserves order identity and command correlation"
+    )]
     pub fn emit_order_rejected_event(
         &self,
         strategy_id: StrategyId,
@@ -407,6 +443,7 @@ impl ExecutionEventEmitter {
         reason: &str,
         ts_event: UnixNanos,
         due_post_only: bool,
+        causation_id: Option<UUID4>,
     ) {
         let event = OrderRejected::new(
             self.factory.trader_id(),
@@ -420,6 +457,7 @@ impl ExecutionEventEmitter {
             self.ts_init(),
             false,
             due_post_only,
+            causation_id,
         );
 
         self.send_order_event(OrderEventAny::Rejected(event));
@@ -440,7 +478,7 @@ impl ExecutionEventEmitter {
         ts_event: UnixNanos,
         causation_id: Option<UUID4>,
     ) {
-        let mut event = OrderModifyDenied::new(
+        let event = OrderModifyDenied::new(
             self.factory.trader_id(),
             strategy_id,
             instrument_id,
@@ -451,9 +489,9 @@ impl ExecutionEventEmitter {
             self.ts_init(),
             venue_order_id,
             Some(self.factory.account_id()),
+            causation_id,
         );
 
-        event.causation_id = causation_id;
         self.send_order_event(OrderEventAny::ModifyDenied(event));
     }
 
@@ -472,7 +510,7 @@ impl ExecutionEventEmitter {
         ts_event: UnixNanos,
         causation_id: Option<UUID4>,
     ) {
-        let mut event = OrderModifyRejected::new(
+        let event = OrderModifyRejected::new(
             self.factory.trader_id(),
             strategy_id,
             instrument_id,
@@ -484,9 +522,9 @@ impl ExecutionEventEmitter {
             false,
             venue_order_id,
             Some(self.factory.account_id()),
+            causation_id,
         );
 
-        event.causation_id = causation_id;
         self.send_order_event(OrderEventAny::ModifyRejected(event));
     }
 
@@ -505,7 +543,7 @@ impl ExecutionEventEmitter {
         ts_event: UnixNanos,
         causation_id: Option<UUID4>,
     ) {
-        let mut event = OrderCancelDenied::new(
+        let event = OrderCancelDenied::new(
             self.factory.trader_id(),
             strategy_id,
             instrument_id,
@@ -516,9 +554,9 @@ impl ExecutionEventEmitter {
             self.ts_init(),
             venue_order_id,
             Some(self.factory.account_id()),
+            causation_id,
         );
 
-        event.causation_id = causation_id;
         self.send_order_event(OrderEventAny::CancelDenied(event));
     }
 
@@ -537,7 +575,7 @@ impl ExecutionEventEmitter {
         ts_event: UnixNanos,
         causation_id: Option<UUID4>,
     ) {
-        let mut event = OrderCancelRejected::new(
+        let event = OrderCancelRejected::new(
             self.factory.trader_id(),
             strategy_id,
             instrument_id,
@@ -549,9 +587,9 @@ impl ExecutionEventEmitter {
             false,
             venue_order_id,
             Some(self.factory.account_id()),
+            causation_id,
         );
 
-        event.causation_id = causation_id;
         self.send_order_event(OrderEventAny::CancelRejected(event));
     }
 

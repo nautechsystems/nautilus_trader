@@ -87,5 +87,6 @@ fn submit_command(order: &OrderAny) -> TradingCommand {
         UUID4::new(),
         0.into(),
         None, // correlation_id
+        None, // causation_id
     ))
 }

@@ -3512,6 +3512,7 @@ primary = KeyboardInterrupt("run failed")
                     UnixNanos::default(),
                     None,
                     None,
+                    None,
                 )),
             ));
             Ok(())
@@ -6176,6 +6177,7 @@ class NoConfigActorAlgorithm(ActorAlgorithm):
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
         );
 

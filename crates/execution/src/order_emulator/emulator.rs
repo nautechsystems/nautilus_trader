@@ -327,12 +327,12 @@ impl OrderEmulator {
                 log::warn!(
                     "Parent {parent_order_id} missing during reactivation of {client_order_id}"
                 );
-                self.cancel_managed_order(&order);
+                self.cancel_managed_order(&order, None);
                 return;
             };
 
             if self.should_cancel_reactivated_child(&parent_order) {
-                self.cancel_managed_order(&order);
+                self.cancel_managed_order(&order, None);
                 return;
             }
 
@@ -365,6 +365,7 @@ impl OrderEmulator {
             UUID4::new(),
             self.clock.borrow().timestamp_ns(),
             None, // correlation_id
+            None, // causation_id
         );
 
         self.manager.cache_submit_order_command(command.clone());
@@ -400,7 +401,7 @@ impl OrderEmulator {
         log::info!("{RECV}{EVT} {event}");
 
         let actions = self.manager.handle_event(event);
-        self.dispatch_manager_actions(actions);
+        self.dispatch_manager_actions(actions, Some(event.event_id()));
 
         if let Some(order) = self.cache.borrow().order(&event.client_order_id())
             && order.is_closed()
@@ -518,13 +519,26 @@ impl OrderEmulator {
         self.drain_pending_messages();
     }
 
-    fn dispatch_manager_actions(&mut self, actions: Vec<OrderManagerAction>) {
+    fn dispatch_manager_actions(
+        &mut self,
+        actions: Vec<OrderManagerAction>,
+        causation_id: Option<UUID4>,
+    ) {
         for action in actions {
-            self.dispatch_manager_action(action);
+            self.dispatch_manager_action_with_causation(action, causation_id);
         }
     }
 
+    #[cfg(test)]
     fn dispatch_manager_action(&mut self, action: OrderManagerAction) {
+        self.dispatch_manager_action_with_causation(action, None);
+    }
+
+    fn dispatch_manager_action_with_causation(
+        &mut self,
+        action: OrderManagerAction,
+        causation_id: Option<UUID4>,
+    ) {
         match action {
             OrderManagerAction::PublishInitialized(event) => publish_order_event(&event),
             OrderManagerAction::SubmitToEmulator(command) => self.handle_submit_order(&command),
@@ -535,19 +549,21 @@ impl OrderEmulator {
                 command,
                 exec_algorithm_id,
             } => self.send_algo_command(command, exec_algorithm_id),
-            OrderManagerAction::CancelLocal(order) => self.cancel_order(&order),
+            OrderManagerAction::CancelLocal(order) => {
+                self.cancel_order_with_causation(&order, causation_id);
+            }
             OrderManagerAction::ModifyLocalQuantity {
                 mut order,
                 quantity,
             } => {
-                self.update_order(&mut order, quantity);
+                self.update_order_with_causation(&mut order, quantity, causation_id);
             }
         }
     }
 
-    fn cancel_managed_order(&mut self, order: &OrderAny) {
+    fn cancel_managed_order(&mut self, order: &OrderAny, causation_id: Option<UUID4>) {
         let actions = self.manager.cancel_order(order);
-        self.dispatch_manager_actions(actions);
+        self.dispatch_manager_actions(actions, causation_id);
     }
 
     /// # Panics
@@ -583,7 +599,7 @@ impl OrderEmulator {
             TriggerType::Default | TriggerType::BidAsk | TriggerType::LastPrice
         ) {
             log::error!("Cannot emulate order: `TriggerType` {emulation_trigger:?} not supported");
-            self.cancel_managed_order(&order);
+            self.cancel_managed_order(&order, Some(command.command_id));
             return;
         }
 
@@ -592,11 +608,13 @@ impl OrderEmulator {
         let Some(mut matching_core) =
             self.get_or_create_matching_core(trigger_instrument_id, emulation_trigger)
         else {
-            self.cancel_managed_order(&order);
+            self.cancel_managed_order(&order, Some(command.command_id));
             return;
         };
 
-        if is_trailing_stop(order.order_type()) && !self.prepare_trailing_stop_submit(&mut order) {
+        if is_trailing_stop(order.order_type())
+            && !self.prepare_trailing_stop_submit(&mut order, Some(command.command_id))
+        {
             return;
         }
 
@@ -619,7 +637,9 @@ impl OrderEmulator {
 
         matching_core.add_order(match_info);
 
-        if order.status() == OrderStatus::Initialized && !self.emulate_order(&mut order) {
+        if order.status() == OrderStatus::Initialized
+            && !self.emulate_order(&mut order, Some(command.command_id))
+        {
             return;
         }
 
@@ -630,7 +650,11 @@ impl OrderEmulator {
         log::info!("Emulating {order}");
     }
 
-    fn prepare_trailing_stop_submit(&mut self, order: &mut OrderAny) -> bool {
+    fn prepare_trailing_stop_submit(
+        &mut self,
+        order: &mut OrderAny,
+        causation_id: Option<UUID4>,
+    ) -> bool {
         self.update_trailing_stop_order(order);
 
         if order.trigger_price().is_none()
@@ -640,7 +664,7 @@ impl OrderEmulator {
             log::error!(
                 "Cannot handle trailing stop order with no trigger_price and no market updates"
             );
-            self.cancel_managed_order(order);
+            self.cancel_managed_order(order, causation_id);
             return false;
         }
 
@@ -665,7 +689,7 @@ impl OrderEmulator {
         }
     }
 
-    fn emulate_order(&self, order: &mut OrderAny) -> bool {
+    fn emulate_order(&self, order: &mut OrderAny, causation_id: Option<UUID4>) -> bool {
         let event = OrderEmulated::new(
             order.trader_id(),
             order.strategy_id(),
@@ -674,6 +698,7 @@ impl OrderEmulator {
             UUID4::new(),
             self.clock.borrow().timestamp_ns(),
             self.clock.borrow().timestamp_ns(),
+            causation_id,
         );
 
         let event = OrderEventAny::Emulated(event);
@@ -765,8 +790,9 @@ impl OrderEmulator {
                 command.position_id,
                 command.client_id,
                 command.correlation_id,
+                Some(command.command_id),
             ) {
-                Ok(actions) => self.dispatch_manager_actions(actions),
+                Ok(actions) => self.dispatch_manager_actions(actions, Some(command.command_id)),
                 Err(e) => log::error!("Error creating new submit order: {e}"),
             }
         }
@@ -803,6 +829,7 @@ impl OrderEmulator {
             trigger_price,
             None,
             order.is_quote_quantity(),
+            Some(command.command_id),
         );
 
         let event = OrderEventAny::Updated(event);
@@ -879,7 +906,7 @@ impl OrderEmulator {
         let trigger_instrument_id = trigger_instrument_id(&order);
 
         let Some(matching_core) = self.matching_cores.get(&trigger_instrument_id) else {
-            self.cancel_managed_order(&order);
+            self.cancel_managed_order(&order, Some(command.command_id));
             return;
         };
 
@@ -890,7 +917,7 @@ impl OrderEmulator {
             // Order not held in the emulator
             self.send_exec_command(TradingCommand::CancelOrder(command));
         } else {
-            self.cancel_managed_order(&order);
+            self.cancel_managed_order(&order, Some(command.command_id));
         }
     }
 
@@ -923,16 +950,27 @@ impl OrderEmulator {
             });
         }
 
+        let cancel_all_id = command.causation_id.unwrap_or(command.command_id);
+
         for id in ids_to_cancel {
             let Some(order) = self.cache.borrow().order_owned(&id) else {
                 continue;
             };
 
-            self.cancel_managed_order(&order);
+            self.cancel_managed_order(&order, Some(cancel_all_id));
         }
     }
 
     pub fn update_order(&mut self, order: &mut OrderAny, new_quantity: Quantity) {
+        self.update_order_with_causation(order, new_quantity, None);
+    }
+
+    fn update_order_with_causation(
+        &self,
+        order: &mut OrderAny,
+        new_quantity: Quantity,
+        causation_id: Option<UUID4>,
+    ) {
         log::info!(
             "Updating order {} quantity to {new_quantity}",
             order.client_order_id(),
@@ -955,6 +993,7 @@ impl OrderEmulator {
             None,
             None,
             order.is_quote_quantity(),
+            causation_id,
         );
 
         let event = OrderEventAny::Updated(event);
@@ -1127,6 +1166,10 @@ impl OrderEmulator {
     }
 
     pub fn cancel_order(&mut self, order: &OrderAny) {
+        self.cancel_order_with_causation(order, None);
+    }
+
+    fn cancel_order_with_causation(&mut self, order: &OrderAny, causation_id: Option<UUID4>) {
         log::info!("Canceling order {}", order.client_order_id());
 
         let trigger_instrument_id = trigger_instrument_id(order);
@@ -1156,6 +1199,7 @@ impl OrderEmulator {
             order.venue_order_id(),
             order.account_id(),
             None,
+            causation_id,
         );
 
         self.apply_order_event(&OrderEventAny::Canceled(event));
@@ -1473,7 +1517,7 @@ impl OrderEmulator {
             }
         };
 
-        let event = OrderEventAny::Released(OrderReleased::new(
+        let event = OrderReleased::new(
             transformed.trader_id(),
             transformed.strategy_id(),
             transformed.instrument_id(),
@@ -1482,8 +1526,10 @@ impl OrderEmulator {
             event_id,
             ts_event,
             ts_init,
-        ));
+            Some(command.command_id),
+        );
 
+        let event = OrderEventAny::Released(event);
         let updated = match self.cache.borrow_mut().update_order(&event) {
             Ok(order) => order,
             Err(e) => {
@@ -1567,6 +1613,7 @@ impl OrderEmulator {
             new_trigger_px,
             None,
             order.is_quote_quantity(),
+            None,
         );
         let wrapped = OrderEventAny::Updated(update);
 
@@ -1749,7 +1796,7 @@ impl OrderEmulator {
             let order = cache.order(&command.client_order_id);
             let order = order.as_deref();
 
-            let mut event = OrderModifyDenied::new(
+            let event = OrderModifyDenied::new(
                 order.map_or(command.trader_id, Order::trader_id),
                 order.map_or(command.strategy_id, Order::strategy_id),
                 order.map_or(command.instrument_id, Order::instrument_id),
@@ -1762,9 +1809,9 @@ impl OrderEmulator {
                     .and_then(Order::venue_order_id)
                     .or(command.venue_order_id),
                 order.and_then(Order::account_id),
+                Some(command.command_id),
             );
 
-            event.causation_id = Some(command.command_id);
             OrderEventAny::ModifyDenied(event)
         };
 
@@ -1779,7 +1826,7 @@ impl OrderEmulator {
             let order = cache.order(&command.client_order_id);
             let order = order.as_deref();
 
-            let mut event = OrderCancelDenied::new(
+            let event = OrderCancelDenied::new(
                 order.map_or(command.trader_id, Order::trader_id),
                 order.map_or(command.strategy_id, Order::strategy_id),
                 order.map_or(command.instrument_id, Order::instrument_id),
@@ -1792,9 +1839,9 @@ impl OrderEmulator {
                     .and_then(Order::venue_order_id)
                     .or(command.venue_order_id),
                 order.and_then(Order::account_id),
+                Some(command.command_id),
             );
 
-            event.causation_id = Some(command.command_id);
             OrderEventAny::CancelDenied(event)
         };
 
@@ -2472,6 +2519,7 @@ mod tests {
             0.into(),
             None,
             None,
+            None,
         );
 
         emulator.borrow_mut().handle_modify_order(&modify);
@@ -2992,6 +3040,7 @@ mod tests {
                 0.into(),
                 None,
                 None,
+                None,
             );
             emulator.borrow_mut().handle_modify_order(&modify);
         }
@@ -3368,6 +3417,7 @@ mod tests {
             Some(Price::from("5060.00")),
             UUID4::new(),
             0.into(),
+            None,
             None,
             None,
         );

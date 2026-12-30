@@ -646,11 +646,15 @@ pub(crate) enum PendingSendTxKind {
     /// Create-order submit. On rejection: emit `OrderRejected`, evict the
     /// `cloid_map` slot, and forget the order identity.
     Create {
+        command_id: Option<UUID4>,
         order: Box<OrderAny>,
         client_order_index: i64,
     },
     /// One native grouped transaction owning all of its order identities.
-    CreateGroup { orders: Vec<(OrderAny, i64)> },
+    CreateGroup {
+        command_id: Option<UUID4>,
+        orders: Vec<(OrderAny, i64)>,
+    },
     /// Cancel-order submit. An implicit OCO peer has no command ID.
     Cancel {
         command_id: Option<UUID4>,
@@ -680,7 +684,7 @@ impl PendingSendTxKind {
                 product_type_from_instrument_id(&order.instrument_id())
                     == Some(LighterProductType::BinaryOptions)
             }
-            Self::CreateGroup { orders } => orders.iter().any(|(order, _)| {
+            Self::CreateGroup { orders, .. } => orders.iter().any(|(order, _)| {
                 product_type_from_instrument_id(&order.instrument_id())
                     == Some(LighterProductType::BinaryOptions)
             }),
@@ -696,6 +700,7 @@ impl PendingSendTxKind {
         let Self::Create {
             order,
             client_order_index,
+            ..
         } = self
         else {
             return None;
@@ -718,13 +723,21 @@ impl PendingSendTxKind {
         })
     }
 
+    pub(crate) fn create_command_id(&self) -> Option<UUID4> {
+        match self {
+            Self::Create { command_id, .. } | Self::CreateGroup { command_id, .. } => *command_id,
+            _ => None,
+        }
+    }
+
     pub(crate) fn creates(&self) -> impl Iterator<Item = (&OrderAny, i64)> {
         let (single, grouped) = match self {
             Self::Create {
                 order,
                 client_order_index,
+                ..
             } => (Some((order.as_ref(), *client_order_index)), &[][..]),
-            Self::CreateGroup { orders } => (None, orders.as_slice()),
+            Self::CreateGroup { orders, .. } => (None, orders.as_slice()),
             _ => (None, &[][..]),
         };
 
@@ -974,6 +987,7 @@ struct PendingOrderActionState {
     submission: Option<PendingCancel>,
     modify: Option<PendingModify>,
     cancel_commands: Vec<(UUID4, PendingOrderAction)>,
+    cancel_ambiguous: bool,
 }
 
 impl PendingOrderActionState {
@@ -1311,6 +1325,7 @@ pub(crate) struct WsDispatchState {
     pub(crate) terminals_recover: Arc<tokio::sync::Notify>,
     fill_sequence: Arc<AtomicU64>,
     pending_order_actions: Arc<DashMap<ClientOrderId, PendingOrderActionState>>,
+    ambiguous_cancels: Arc<DashSet<ClientOrderId>>,
     unanswered_creates: Arc<Mutex<UnansweredCreates>>,
     acked_delayed_txs: Arc<Mutex<Vec<AckedDelayedTx>>>,
     delayed_exec_until_ms: Arc<Mutex<AHashMap<(i64, u8), i64>>>,
@@ -1538,6 +1553,7 @@ impl WsDispatchState {
             terminals_recover: Arc::new(tokio::sync::Notify::new()),
             fill_sequence: Arc::new(AtomicU64::new(0)),
             pending_order_actions: Arc::new(DashMap::new()),
+            ambiguous_cancels: Arc::new(DashSet::new()),
             unanswered_creates: Arc::new(Mutex::new(AHashMap::new())),
             acked_delayed_txs: Arc::new(Mutex::new(Vec::new())),
             delayed_exec_until_ms: Arc::new(Mutex::new(AHashMap::new())),
@@ -2153,6 +2169,7 @@ impl WsDispatchState {
                 submission: None,
                 modify: None,
                 cancel_commands: Vec::new(),
+                cancel_ambiguous: false,
             });
 
         if state.modify.is_some() || state.action != PendingOrderAction::Modify {
@@ -2374,6 +2391,7 @@ impl WsDispatchState {
         self.clear_pending_modify_matching(cloid, true, |modify| {
             modify.submission == Some((connection_epoch, nonce))
         })
+        .is_some()
     }
 
     pub(crate) fn clear_unconfirmed_modify_if_nonce(
@@ -2385,6 +2403,7 @@ impl WsDispatchState {
         self.clear_pending_modify_matching(cloid, false, |modify| {
             !modify.executed && modify.submission == Some((connection_epoch, nonce))
         })
+        .is_some()
     }
 
     pub(crate) fn clear_pending_modify_if_command(
@@ -2394,6 +2413,7 @@ impl WsDispatchState {
     ) -> bool {
         self.bo_collateral.rollback_modify(cloid, command_id);
         self.clear_pending_modify_matching(cloid, true, |modify| modify.command_id == command_id)
+            .is_some()
     }
 
     pub(crate) fn clear_pending_modify_if_update(
@@ -2402,7 +2422,7 @@ impl WsDispatchState {
         quantity: Quantity,
         price: Option<Price>,
         trigger_price: Option<Price>,
-    ) {
+    ) -> Option<UUID4> {
         self.clear_pending_modify_matching(cloid, true, |modify| {
             modify.order_version.is_none()
                 && modify.shape.as_ref()
@@ -2411,7 +2431,7 @@ impl WsDispatchState {
                         price,
                         trigger_price,
                     })
-        });
+        })
     }
 
     fn clear_pending_modify_matching(
@@ -2419,14 +2439,14 @@ impl WsDispatchState {
         cloid: &ClientOrderId,
         release_delayed_hold: bool,
         matches: impl FnOnce(&PendingModify) -> bool,
-    ) -> bool {
+    ) -> Option<UUID4> {
         let (submission, command_id) = {
             let Entry::Occupied(mut entry) = self.pending_order_actions.entry(*cloid) else {
-                return false;
+                return None;
             };
 
             if !entry.get().modify.as_ref().is_some_and(matches) {
-                return false;
+                return None;
             }
 
             let submission = entry.get().modify.as_ref().and_then(|m| m.submission);
@@ -2458,7 +2478,7 @@ impl WsDispatchState {
             });
         }
 
-        true
+        command_id
     }
 
     pub(crate) fn pending_order_action(&self, cloid: &ClientOrderId) -> Option<PendingOrderAction> {
@@ -2484,6 +2504,7 @@ impl WsDispatchState {
                     submission: None,
                     modify: None,
                     cancel_commands: Vec::new(),
+                    cancel_ambiguous: false,
                 });
 
         if !state
@@ -2564,6 +2585,14 @@ impl WsDispatchState {
 
         entry.get_mut().cancel_commands.remove(index);
         let state = entry.get_mut();
+        if state
+            .submission
+            .as_ref()
+            .is_some_and(|existing| existing.command_id != command_id)
+        {
+            state.cancel_ambiguous = true;
+        }
+
         state.action = PendingOrderAction::cancel(emit_cancel_rejected);
         state.submission = Some(PendingCancel {
             command_id,
@@ -2661,8 +2690,70 @@ impl WsDispatchState {
         true
     }
 
+    pub(crate) fn mark_cancel_ambiguous(&self, cloid: &ClientOrderId) {
+        self.ambiguous_cancels.insert(*cloid);
+
+        if let Some(mut state) = self.pending_order_actions.get_mut(cloid) {
+            state.cancel_ambiguous = true;
+        }
+    }
+
+    pub(crate) fn take_unambiguous_cancel_command(&self, cloid: &ClientOrderId) -> Option<UUID4> {
+        let had_unattributed_cancel = self.ambiguous_cancels.remove(cloid).is_some();
+
+        let has_unattributed_sendtx_cancel = self.pending_sendtx.lock().iter().any(|tx| {
+            matches!(
+                &tx.kind,
+                PendingSendTxKind::Cancel {
+                    client_order_id,
+                    command_id: None,
+                    ..
+                } if client_order_id == cloid
+            )
+        });
+
+        let Entry::Occupied(mut entry) = self.pending_order_actions.entry(*cloid) else {
+            return None;
+        };
+
+        let has_distinct_queued_cancel =
+            entry.get().submission.as_ref().is_some_and(|submission| {
+                entry
+                    .get()
+                    .cancel_commands
+                    .iter()
+                    .any(|(id, _)| *id != submission.command_id)
+            });
+
+        let command_id = if entry.get().cancel_ambiguous
+            || had_unattributed_cancel
+            || has_distinct_queued_cancel
+            || has_unattributed_sendtx_cancel
+        {
+            None
+        } else {
+            entry
+                .get()
+                .submission
+                .as_ref()
+                .map(|submission| submission.command_id)
+        };
+
+        let state = entry.get_mut();
+        state.submission = None;
+        state.cancel_commands.clear();
+        state.cancel_ambiguous = false;
+
+        if !state.refresh_action() {
+            entry.remove();
+        }
+
+        command_id
+    }
+
     pub(crate) fn clear_pending_order_action(&self, cloid: &ClientOrderId) {
         self.pending_order_actions.remove(cloid);
+        self.ambiguous_cancels.remove(cloid);
     }
 
     /// Register identity context for an order the client just dispatched.
@@ -4874,6 +4965,7 @@ mod tests {
                         submission: None,
                         modify: None,
                         cancel_commands: Vec::new(),
+                        cancel_ambiguous: false,
                     });
 
             state.action = action;
@@ -6658,6 +6750,7 @@ mod tests {
         if let PendingSendTxKind::Create {
             order,
             client_order_index,
+            ..
         } = &mut taker.kind
         {
             *client_order_index = dispatch.register_create_identity(order).unwrap();
@@ -6717,6 +6810,7 @@ mod tests {
             UnixNanos::from_millis(start_ms as u64),
             None,
             None,
+            None,
         );
 
         let cmd2 = ModifyOrder::new(
@@ -6731,6 +6825,7 @@ mod tests {
             None,
             UUID4::new(),
             UnixNanos::from_millis((start_ms + 100) as u64),
+            None,
             None,
             None,
         );
@@ -6886,6 +6981,7 @@ mod tests {
         if let PendingSendTxKind::Create {
             order,
             client_order_index,
+            ..
         } = &mut taker.kind
         {
             *client_order_index = dispatch.register_create_identity(order).unwrap();
@@ -7021,6 +7117,7 @@ mod tests {
             batch_id: None,
             connection_epoch: 0,
             kind: PendingSendTxKind::Create {
+                command_id: None,
                 order: Box::new(order),
                 client_order_index: nonce,
             },
@@ -7722,6 +7819,7 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         );
 
         state.register_cancel_command(id, first, marked);
@@ -7846,6 +7944,7 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         );
 
         assert!(state.set_pending_modify_action(&command));
@@ -7900,6 +7999,7 @@ mod tests {
                 UUID4::new(),
                 UnixNanos::from(1),
                 UnixNanos::from(1),
+                None,
             )))
             .unwrap();
         order
@@ -7914,6 +8014,7 @@ mod tests {
                 UnixNanos::from(2),
                 UnixNanos::from(2),
                 false,
+                None,
             )))
             .unwrap();
 

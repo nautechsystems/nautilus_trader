@@ -10,7 +10,7 @@
     "positions": 225,
     "accounts": 1,
     "account_digest": "blake3:ba1b5311a979bcfb6b58a4a9c478b4f00d0c577ce0c5c9cb3328f84ee921d9fc",
-    "state_digest": "blake3:b1de10a5ceb65afbafa586cf4d35328c56f19c712eb73c889342e86883f8d08c"
+    "state_digest": "blake3:d1388495351ebb111d8299565b5772ce2c6adec405d4cf25d55dfdaad08bb0ac"
   },
   "numerical_values": {
     "/position_snapshots/0/realized_return": "3f83ecc2b2134393",

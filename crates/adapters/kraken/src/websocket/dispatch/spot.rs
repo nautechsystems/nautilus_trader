@@ -862,6 +862,7 @@ fn status_tracked(
             report.trigger_price,
             None,
             false,
+            None,
         );
 
         emitter.send_order_event(OrderEventAny::Updated(updated));
@@ -887,6 +888,7 @@ fn status_tracked(
                 ts_event,
                 ts_init,
                 false,
+                None,
             );
 
             emitter.send_order_event(OrderEventAny::Accepted(accepted));
@@ -931,6 +933,7 @@ fn status_tracked(
                 false,
                 Some(venue_order_id),
                 Some(account_id),
+                None,
             );
 
             emitter.send_order_event(OrderEventAny::Triggered(triggered));
@@ -1007,6 +1010,7 @@ fn close_tracked(
             Some(venue_order_id),
             Some(account_id),
             report.cancel_reason.as_deref().map(Ustr::from),
+            None,
         ))
     } else {
         OrderEventAny::Expired(OrderExpired::new(
@@ -1020,6 +1024,7 @@ fn close_tracked(
             false,
             Some(venue_order_id),
             Some(account_id),
+            None,
         ))
     };
 
@@ -1156,6 +1161,7 @@ fn restate_tracked_as_update(
         trigger_price,
         None,
         false,
+        None,
     );
 
     match emitter.try_send_order_event(OrderEventAny::Updated(updated)) {

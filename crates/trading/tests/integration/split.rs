@@ -209,7 +209,7 @@ impl SplitFixture {
         let command = self.submissions.borrow().last().unwrap().clone();
         let now = self.clock.borrow().timestamp_ns();
 
-        let mut denied = OrderDenied::new(
+        let denied = OrderDenied::new(
             command.trader_id,
             command.strategy_id,
             command.instrument_id,
@@ -218,9 +218,9 @@ impl SplitFixture {
             UUID4::new(),
             now,
             now,
+            correlated.then_some(command.command_id),
         );
 
-        denied.causation_id = correlated.then_some(command.command_id);
         apply_event(&self.cache, &OrderEventAny::Denied(denied));
     }
 
@@ -754,6 +754,7 @@ fn test_split_denies_order_list_before_any_submission() {
         UUID4::new(),
         4.into(),
         None,
+        None,
     );
 
     msgbus::send_any(ENDPOINT.into(), &TradingCommand::SubmitOrderList(command));
@@ -838,6 +839,7 @@ fn test_split_resubmission_preserves_plan_params(
     let expected_params = command.params.clone();
     let primary_id = original.client_order_id();
     let mut duplicate = command.clone();
+    duplicate.command_id = UUID4::new();
     duplicate.params = Some(Params::new(
         [("route".to_string(), serde_json::json!("duplicate"))].into(),
     ));
@@ -1088,7 +1090,9 @@ fn test_split_pacing_after_initialization(#[values(false, true)] retries: bool) 
         None,
     );
 
-    fixture.submit(&order);
+    let command = fixture.cache_order(&order);
+    let submit_command_id = command.command_id;
+    msgbus::send_any(ENDPOINT.into(), &TradingCommand::SubmitOrder(command));
     deliver_slice_event(
         &fixture.cache,
         &fixture.order(child_id),
@@ -1101,7 +1105,9 @@ fn test_split_pacing_after_initialization(#[values(false, true)] retries: bool) 
     fixture.advance(175_000_000);
     let submissions = fixture.submissions.borrow();
     assert_eq!(submissions.len(), 2);
+    assert_eq!(submissions[0].causation_id, Some(submit_command_id));
     assert_eq!(submissions[1].client_order_id, order.client_order_id());
+    assert_eq!(submissions[1].causation_id, Some(submit_command_id));
     assert_eq!(submissions[1].ts_init.as_u64(), 175_000_000);
 }
 
@@ -1930,6 +1936,7 @@ fn cancel_primary(order: &OrderAny) {
         None,
         UUID4::new(),
         0.into(),
+        None,
         None,
         None,
     );
@@ -2942,4 +2949,33 @@ fn deliver_slice_event(
 fn apply_event(cache: &RefCell<Cache>, event: &OrderEventAny) {
     cache.borrow_mut().update_order(event).unwrap();
     msgbus::publish_order_event(get_event_order_topic(event.strategy_id()), event);
+}
+
+#[rstest]
+fn test_failed_submit_admission_does_not_leak_submit_command_id() {
+    let fixture = SplitFixture::new("1", Some("1"), Some("1000"));
+    let order = build_order(OrderType::Market, "1500", None).build();
+    let abandoned_command_id = UUID4::new();
+
+    // Order is not in cache yet, so begin_execute fails admission
+    let failed_command = SubmitOrder::from_order(
+        &order,
+        order.trader_id(),
+        Some(ClientId::from("SIM-ORDERS")),
+        Some(PositionId::from("P-123")),
+        abandoned_command_id,
+        7.into(),
+    );
+    let entry = ActorEntry::<SplitAlgorithm>::find(&ALGORITHM_ID.into()).unwrap();
+    let result = SplitAlgorithm::run_execute(&entry, TradingCommand::SubmitOrder(failed_command));
+    assert!(result.is_err());
+
+    let valid_command = fixture.cache_order(&order);
+    let valid_command_id = valid_command.command_id;
+    msgbus::send_any(ENDPOINT.into(), &TradingCommand::SubmitOrder(valid_command));
+
+    let submissions = fixture.submissions.borrow();
+    assert_eq!(submissions.len(), 2);
+    assert_eq!(submissions[0].causation_id, Some(valid_command_id));
+    assert_eq!(submissions[1].causation_id, Some(valid_command_id));
 }

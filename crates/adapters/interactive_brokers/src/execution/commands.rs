@@ -81,6 +81,7 @@ impl InteractiveBrokersExecutionClient {
             UUID4::new(),
             ts_event,
             ts_event,
+            Some(cmd.command_id),
         );
 
         exec_sender
@@ -100,6 +101,7 @@ impl InteractiveBrokersExecutionClient {
                 orders,
                 exec_sender,
                 clock,
+                Some(cmd.command_id),
             );
         }
 
@@ -528,6 +530,7 @@ impl InteractiveBrokersExecutionClient {
                 .trigger_price
                 .filter(|_| is_trailing)
                 .and(ib_order.trail_stop_price),
+            command_id: Some(cmd.command_id),
         });
 
         Ok(())
@@ -609,6 +612,7 @@ impl InteractiveBrokersExecutionClient {
                 UUID4::new(),
                 ts_event,
                 ts_event,
+                Some(cmd.command_id),
             );
 
             exec_sender
@@ -642,6 +646,7 @@ impl InteractiveBrokersExecutionClient {
                     strategy_id,
                     exec_sender,
                     clock,
+                    Some(cmd.command_id),
                 ) {
                     tracing::error!(
                         "Failed to deny unsubmitted order-list siblings after order {} failed: {denial_error}",
@@ -658,6 +663,7 @@ impl InteractiveBrokersExecutionClient {
                     account_id,
                     exec_sender,
                     clock,
+                    Some(cmd.command_id),
                 )
                 .await;
                 return Self::handle_order_submit_failure(
@@ -669,6 +675,7 @@ impl InteractiveBrokersExecutionClient {
                     order_tracker,
                     exec_sender,
                     clock,
+                    Some(cmd.command_id),
                 );
             }
 
@@ -713,6 +720,7 @@ impl InteractiveBrokersExecutionClient {
                 strategy_id,
                 exec_sender,
                 clock,
+                Some(cmd.command_id),
             )?;
             return Err(e);
         }
@@ -745,6 +753,7 @@ impl InteractiveBrokersExecutionClient {
                     strategy_id,
                     exec_sender,
                     clock,
+                    Some(cmd.command_id),
                 )?;
                 return Err(e);
             }
@@ -791,6 +800,7 @@ impl InteractiveBrokersExecutionClient {
                 strategy_id,
                 exec_sender,
                 clock,
+                Some(cmd.command_id),
             )?;
             tracing::debug!("{reason}; not sending it to IB");
             return Ok(None);
@@ -863,6 +873,7 @@ impl InteractiveBrokersExecutionClient {
         account_id: AccountId,
         exec_sender: &EventSender<ExecutionEvent>,
         clock: &'static AtomicTime,
+        causation_id: Option<UUID4>,
     ) {
         // Predecessors were parked at IB with `transmit=false` and can no longer be
         // activated once a later sibling failed, so cancel them at the venue and give
@@ -895,6 +906,7 @@ impl InteractiveBrokersExecutionClient {
             account_id,
             exec_sender,
             clock,
+            causation_id,
         ) {
             tracing::error!(
                 "Failed to resolve untransmitted order-list predecessors after sibling failure: {e}"
@@ -917,6 +929,7 @@ impl InteractiveBrokersExecutionClient {
         account_id: AccountId,
         exec_sender: &EventSender<ExecutionEvent>,
         clock: &'static AtomicTime,
+        causation_id: Option<UUID4>,
     ) -> anyhow::Result<()> {
         for order in predecessors {
             let client_order_id = order.client_order_id();
@@ -957,6 +970,7 @@ impl InteractiveBrokersExecutionClient {
                 Some(ib_venue_order_id(ib_order_id, perm_id.unwrap_or(0))),
                 Some(account_id),
                 None,
+                causation_id,
             );
             exec_sender
                 .send(ExecutionEvent::Order(OrderEventAny::Canceled(event)))
@@ -1002,6 +1016,7 @@ impl InteractiveBrokersExecutionClient {
             reason,
             exec_sender,
             clock.get_time_ns(),
+            Some(cmd.command_id),
         )?;
         anyhow::bail!("{reason}")
     }
@@ -1027,6 +1042,7 @@ impl InteractiveBrokersExecutionClient {
         strategy_id: StrategyId,
         exec_sender: &EventSender<ExecutionEvent>,
         clock: &'static AtomicTime,
+        causation_id: Option<UUID4>,
     ) -> anyhow::Result<()> {
         let awaiting: Vec<_> = {
             let mut state = order_tracker.lock()?;
@@ -1041,7 +1057,14 @@ impl InteractiveBrokersExecutionClient {
                 .collect()
         };
 
-        Self::deny_unsubmitted_order_list(&awaiting, reason, strategy_id, exec_sender, clock)
+        Self::deny_unsubmitted_order_list(
+            &awaiting,
+            reason,
+            strategy_id,
+            exec_sender,
+            clock,
+            causation_id,
+        )
     }
 
     pub(super) fn deny_unsubmitted_order_list(
@@ -1050,6 +1073,7 @@ impl InteractiveBrokersExecutionClient {
         strategy_id: StrategyId,
         exec_sender: &EventSender<ExecutionEvent>,
         clock: &'static AtomicTime,
+        causation_id: Option<UUID4>,
     ) -> anyhow::Result<()> {
         for order in orders {
             let ts_event = clock.get_time_ns();
@@ -1061,6 +1085,7 @@ impl InteractiveBrokersExecutionClient {
                 reason,
                 exec_sender,
                 ts_event,
+                causation_id,
             )?;
         }
 
@@ -1077,6 +1102,7 @@ impl InteractiveBrokersExecutionClient {
         orders: &OrderTracker,
         exec_sender: &EventSender<ExecutionEvent>,
         clock: &'static AtomicTime,
+        causation_id: Option<UUID4>,
     ) -> anyhow::Result<()> {
         match Self::classify_order_submit_error(error) {
             CommandFailure::Ambiguous(reason) => {
@@ -1106,6 +1132,7 @@ impl InteractiveBrokersExecutionClient {
                     clock.get_time_ns(),
                     false,
                     false,
+                    causation_id,
                 );
                 exec_sender
                     .send(ExecutionEvent::Order(OrderEventAny::Rejected(event)))
@@ -1147,6 +1174,7 @@ mod tests {
             Some(Price::from("149.50")),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         )

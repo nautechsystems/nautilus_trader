@@ -166,6 +166,7 @@ fn test_restore_activated_trailing_stop_without_trigger(
         UUID4::new(),
         0.into(),
         0.into(),
+        None,
     );
 
     let event = OrderEventAny::Emulated(emulated);

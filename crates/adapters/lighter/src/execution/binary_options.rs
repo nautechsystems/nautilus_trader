@@ -2162,6 +2162,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::from_millis(now_ms),
             None,
+            None,
         );
 
         client.submit_order(cmd).unwrap();
@@ -2342,6 +2343,7 @@ mod tests {
                 None,
                 UUID4::new(),
                 UnixNanos::from_millis(now_ms),
+                None,
                 None,
             ))
             .unwrap();
@@ -2540,6 +2542,7 @@ mod tests {
                 UUID4::new(),
                 UnixNanos::from_millis(now_ms),
                 None,
+                None,
             ))
             .unwrap();
 
@@ -2592,6 +2595,7 @@ mod tests {
                 None,
                 UUID4::new(),
                 UnixNanos::from_millis(now_ms),
+                None,
                 None,
                 None,
             ))
@@ -2920,6 +2924,7 @@ mod tests {
             UnixNanos::from_millis(start_ms),
             None,
             None,
+            None,
         );
 
         assert!(client.admit_modify_order(&modify_cmd));
@@ -3035,6 +3040,7 @@ mod tests {
             UnixNanos::from_millis(now_ms),
             None,
             None,
+            None,
         );
 
         // Frozen market: create/modify fail while cancel plan succeeds
@@ -3147,6 +3153,7 @@ mod tests {
             batch_id: None,
             connection_epoch: 0,
             kind: PendingSendTxKind::Create {
+                command_id: None,
                 order: Box::new(order.clone()),
                 client_order_index,
             },
@@ -3416,6 +3423,7 @@ mod tests {
             UnixNanos::from_millis(start_ms + 200),
             None,
             None,
+            None,
         );
 
         let cancel_plan = client.prepare_cancel_order_plan(&cancel_cmd).unwrap();
@@ -3560,6 +3568,7 @@ mod tests {
                 None,
                 UUID4::new(),
                 UnixNanos::from_millis(now_ms),
+                None,
                 None,
                 None,
             ))
@@ -3819,6 +3828,7 @@ mod tests {
             batch_id: None,
             connection_epoch: 0,
             kind: PendingSendTxKind::Create {
+                command_id: None,
                 order: Box::new(order),
                 client_order_index,
             },
@@ -4040,6 +4050,7 @@ mod tests {
             None,
             UUID4::new(),
             UnixNanos::from_millis(start_ms),
+            None,
             None,
             None,
         );
@@ -4429,6 +4440,7 @@ mod tests {
             UnixNanos::from_millis(now_ms),
             None,
             None,
+            None,
         );
 
         let modify_plan = client.prepare_modify_order_plan(&modify_cmd).unwrap();
@@ -4733,6 +4745,7 @@ mod tests {
             UnixNanos::from_millis(now_ms + 1_500),
             None,
             None,
+            None,
         );
 
         let credential = client.credential.as_ref().unwrap();
@@ -4808,6 +4821,7 @@ mod tests {
             UnixNanos::from_millis(now_ms),
             None,
             None,
+            None,
         );
 
         let mod_err = client
@@ -4826,6 +4840,7 @@ mod tests {
             Some(VenueOrderId::from("88443")),
             UUID4::new(),
             UnixNanos::from_millis(now_ms),
+            None,
             None,
             None,
         );
@@ -5082,6 +5097,7 @@ mod tests {
             UnixNanos::from_millis(now_ms),
             None,
             None,
+            None,
         );
 
         let mod_err = sign_modify_command(&client, &modify_up, credential)
@@ -5258,6 +5274,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                 ),
                 None,
             )
@@ -5272,6 +5289,7 @@ mod tests {
                 Some(instrument.id()),
                 None,
                 Some(VenueOrderId::from("95999")),
+                None,
                 None,
                 None,
             ))
@@ -5588,6 +5606,7 @@ mod tests {
                 batch_id: None,
                 connection_epoch: 0,
                 kind: PendingSendTxKind::Create {
+                    command_id: None,
                     order: Box::new(buy_order),
                     client_order_index: buy_cloid_idx,
                 },
@@ -5782,6 +5801,7 @@ mod tests {
             None,
             cmd_id,
             UnixNanos::from_millis(now_ms),
+            None,
             None,
             None,
         );
@@ -5995,6 +6015,7 @@ mod tests {
             None,
             cmd_id,
             UnixNanos::from_millis(now_ms + 10),
+            None,
             None,
             None,
         );
@@ -6261,6 +6282,7 @@ mod tests {
             UnixNanos::from_millis(now_ms + 1),
             None,
             None,
+            None,
         );
 
         assert!(client.admit_modify_order(&modify_1));
@@ -6295,6 +6317,7 @@ mod tests {
             None,
             cmd_id_2,
             UnixNanos::from_millis(now_ms + 2),
+            None,
             None,
             None,
         );

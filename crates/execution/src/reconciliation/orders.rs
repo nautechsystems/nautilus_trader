@@ -440,6 +440,7 @@ pub fn reconcile_order_report_with_commission(
             report.cancel_reason.as_deref(),
             ts_now,
             ts_now,
+            Some(report.report_id),
         )),
         OrderStatus::Triggered => reconcile_triggered_report(order, report, ts_now),
         OrderStatus::Canceled => Some(create_reconciliation_canceled(order, report, ts_now)),
@@ -633,7 +634,7 @@ pub fn generate_external_order_status_events_with_commission(
     ts_now: UnixNanos,
     commission: Option<Money>,
 ) -> Vec<OrderEventAny> {
-    let accepted = OrderEventAny::Accepted(OrderAccepted::new(
+    let accepted = OrderAccepted::new(
         order.trader_id(),
         order.strategy_id(),
         order.instrument_id(),
@@ -644,7 +645,10 @@ pub fn generate_external_order_status_events_with_commission(
         report.ts_accepted,
         ts_now,
         true, // reconciliation
-    ));
+        Some(report.report_id),
+    );
+
+    let accepted = OrderEventAny::Accepted(accepted);
 
     match report.order_status {
         // A pending venue cancel establishes acceptance without a local cancel command
@@ -695,6 +699,7 @@ pub fn generate_external_order_status_events_with_commission(
                 report.cancel_reason.as_deref(),
                 report.ts_last,
                 ts_now,
+                Some(report.report_id),
             )]
         }
         _ => {
@@ -836,7 +841,7 @@ fn create_fill_void_event(
         Money::from_decimal(commission.as_decimal() * fraction, commission.currency).ok()
     });
 
-    let mut event = OrderFillVoided::new(
+    let event = OrderFillVoided::new(
         fill.trader_id,
         fill.strategy_id,
         fill.instrument_id,
@@ -863,9 +868,9 @@ fn create_fill_void_event(
         ts_now,
         true,
         is_working(report.order_status),
+        Some(report.report_id),
     );
 
-    event.causation_id = Some(report.report_id);
     OrderEventAny::FillVoided(event)
 }
 
@@ -890,7 +895,7 @@ fn create_reconciliation_terminal_fill_void(
     let last_px = resolve_fill_price(order, report, instrument)
         .unwrap_or_else(|| Price::zero(instrument.price_precision()));
 
-    let mut event = OrderFillVoided::new(
+    let event = OrderFillVoided::new(
         order.trader_id(),
         order.strategy_id(),
         order.instrument_id(),
@@ -914,8 +919,9 @@ fn create_reconciliation_terminal_fill_void(
         ts_now,
         true,
         false,
+        Some(report.report_id),
     );
-    event.causation_id = Some(report.report_id);
+
     Some(OrderEventAny::FillVoided(event))
 }
 
@@ -926,31 +932,41 @@ fn create_external_terminal_event(
     ts_now: UnixNanos,
 ) -> OrderEventAny {
     match report.order_status {
-        OrderStatus::Canceled => OrderEventAny::Canceled(OrderCanceled::new(
-            order.trader_id(),
-            order.strategy_id(),
-            order.instrument_id(),
-            order.client_order_id(),
-            UUID4::new(),
-            report.ts_last,
-            ts_now,
-            true, // reconciliation
-            Some(report.venue_order_id),
-            Some(account_id),
-            report.cancel_reason.as_deref().map(Ustr::from),
-        )),
-        OrderStatus::Expired => OrderEventAny::Expired(OrderExpired::new(
-            order.trader_id(),
-            order.strategy_id(),
-            order.instrument_id(),
-            order.client_order_id(),
-            UUID4::new(),
-            report.ts_last,
-            ts_now,
-            true, // reconciliation
-            Some(report.venue_order_id),
-            Some(account_id),
-        )),
+        OrderStatus::Canceled => {
+            let event = OrderCanceled::new(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                order.client_order_id(),
+                UUID4::new(),
+                report.ts_last,
+                ts_now,
+                true, // reconciliation
+                Some(report.venue_order_id),
+                Some(account_id),
+                report.cancel_reason.as_deref().map(Ustr::from),
+                Some(report.report_id),
+            );
+
+            OrderEventAny::Canceled(event)
+        }
+        OrderStatus::Expired => {
+            let event = OrderExpired::new(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                order.client_order_id(),
+                UUID4::new(),
+                report.ts_last,
+                ts_now,
+                true, // reconciliation
+                Some(report.venue_order_id),
+                Some(account_id),
+                Some(report.report_id),
+            );
+
+            OrderEventAny::Expired(event)
+        }
         status => unreachable!("cannot create external terminal event for {status}"),
     }
 }
@@ -1010,7 +1026,7 @@ pub fn reconcile_fill_report(
         report.trade_id,
     );
 
-    Some(OrderEventAny::Filled(OrderFilled::new(
+    let filled = OrderFilled::new(
         order.trader_id(),
         order.strategy_id(),
         order.instrument_id(),
@@ -1031,7 +1047,10 @@ pub fn reconcile_fill_report(
         report.venue_position_id,
         Some(report.commission),
         None,
-    )))
+        Some(report.report_id),
+    );
+
+    Some(OrderEventAny::Filled(filled))
 }
 
 fn fill_report_matches_order_identity(order: &OrderAny, report: &FillReport) -> bool {
@@ -1170,7 +1189,7 @@ pub(super) fn create_reconciliation_accepted(
 ) -> OrderEventAny {
     let account_id = order.account_id().unwrap_or(report.account_id);
 
-    OrderEventAny::Accepted(OrderAccepted::new(
+    let event = OrderAccepted::new(
         order.trader_id(),
         order.strategy_id(),
         order.instrument_id(),
@@ -1181,7 +1200,10 @@ pub(super) fn create_reconciliation_accepted(
         report.ts_accepted,
         ts_now,
         true, // reconciliation
-    ))
+        Some(report.report_id),
+    );
+
+    OrderEventAny::Accepted(event)
 }
 
 /// Creates an `OrderRejected` event for reconciliation.
@@ -1197,6 +1219,7 @@ pub fn create_reconciliation_rejected(
         reason,
         ts_now,
         ts_now,
+        None,
     ))
 }
 
@@ -1206,10 +1229,11 @@ fn create_rejected(
     reason: Option<&str>,
     ts_event: UnixNanos,
     ts_now: UnixNanos,
+    causation_id: Option<UUID4>,
 ) -> OrderEventAny {
     let reason = reason.unwrap_or("UNKNOWN");
 
-    OrderEventAny::Rejected(OrderRejected::new(
+    let event = OrderRejected::new(
         order.trader_id(),
         order.strategy_id(),
         order.instrument_id(),
@@ -1221,7 +1245,10 @@ fn create_rejected(
         ts_now,
         true, // reconciliation
         reason_indicates_post_only_rejection(reason),
-    ))
+        causation_id,
+    );
+
+    OrderEventAny::Rejected(event)
 }
 
 fn reason_indicates_post_only_rejection(reason: &str) -> bool {
@@ -1246,7 +1273,7 @@ pub fn create_reconciliation_triggered(
     report: &OrderStatusReport,
     ts_now: UnixNanos,
 ) -> OrderEventAny {
-    OrderEventAny::Triggered(OrderTriggered::new(
+    let event = OrderTriggered::new(
         order.trader_id(),
         order.strategy_id(),
         order.instrument_id(),
@@ -1257,7 +1284,10 @@ pub fn create_reconciliation_triggered(
         true, // reconciliation
         order.venue_order_id().or(Some(report.venue_order_id)),
         order.account_id().or(Some(report.account_id)),
-    ))
+        Some(report.report_id),
+    );
+
+    OrderEventAny::Triggered(event)
 }
 
 /// Creates an `OrderCanceled` event for reconciliation.
@@ -1267,7 +1297,7 @@ pub(super) fn create_reconciliation_canceled(
     report: &OrderStatusReport,
     ts_now: UnixNanos,
 ) -> OrderEventAny {
-    OrderEventAny::Canceled(OrderCanceled::new(
+    let event = OrderCanceled::new(
         order.trader_id(),
         order.strategy_id(),
         order.instrument_id(),
@@ -1279,7 +1309,10 @@ pub(super) fn create_reconciliation_canceled(
         order.venue_order_id(),
         order.account_id(),
         report.cancel_reason.as_deref().map(Ustr::from),
-    ))
+        Some(report.report_id),
+    );
+
+    OrderEventAny::Canceled(event)
 }
 
 /// Creates an `OrderExpired` event for reconciliation.
@@ -1289,7 +1322,7 @@ pub(super) fn create_reconciliation_expired(
     report: &OrderStatusReport,
     ts_now: UnixNanos,
 ) -> OrderEventAny {
-    OrderEventAny::Expired(OrderExpired::new(
+    let event = OrderExpired::new(
         order.trader_id(),
         order.strategy_id(),
         order.instrument_id(),
@@ -1300,7 +1333,10 @@ pub(super) fn create_reconciliation_expired(
         true, // reconciliation
         order.venue_order_id(),
         order.account_id(),
-    ))
+        Some(report.report_id),
+    );
+
+    OrderEventAny::Expired(event)
 }
 
 /// Creates an `OrderUpdated` event for reconciliation.
@@ -1351,6 +1387,7 @@ pub(super) fn create_reconciliation_updated(
         trigger_price,
         None, // protection_price
         order.is_quote_quantity(),
+        None,
     ))
 }
 
@@ -1600,7 +1637,7 @@ fn build_inferred_fill_event(
         report.ts_last,
     );
 
-    OrderEventAny::Filled(OrderFilled::new(
+    let filled = OrderFilled::new(
         order.trader_id(),
         order.strategy_id(),
         order.instrument_id(),
@@ -1621,7 +1658,10 @@ fn build_inferred_fill_event(
         report.venue_position_id,
         commission,
         None,
-    ))
+        Some(report.report_id),
+    );
+
+    OrderEventAny::Filled(filled)
 }
 
 fn has_pending_amendment(order: &OrderAny) -> bool {

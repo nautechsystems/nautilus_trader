@@ -5344,6 +5344,7 @@ mod serial_tests {
                 None,
                 None,
                 None,
+                None,
             );
 
             let canceled = OrderEventAny::Canceled(canceled);
@@ -5507,6 +5508,7 @@ mod serial_tests {
             UUID4::new(),
             1.into(),
             1.into(),
+            None,
         );
 
         original.apply(OrderEventAny::Emulated(emulated)).unwrap();

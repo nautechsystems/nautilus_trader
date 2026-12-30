@@ -2155,7 +2155,11 @@ impl SimulatedExchange {
                         .order(&command.client_order_id)
                         .map(|o| o.clone())
                         .expect("Order must exist in cache");
-                    matching_engine.process_order(&mut order, account_id);
+                    matching_engine.process_order_with_causation(
+                        &mut order,
+                        account_id,
+                        Some(command.command_id),
+                    );
                 }
                 TradingCommand::ModifyOrder(ref command) => {
                     matching_engine.process_modify(command, account_id);
@@ -2212,7 +2216,11 @@ impl SimulatedExchange {
         for order in &mut orders {
             let order_instrument_id = order.instrument_id();
             if let Some(matching_engine) = self.matching_engines.get_mut(&order_instrument_id) {
-                matching_engine.process_order(order, account_id);
+                matching_engine.process_order_with_causation(
+                    order,
+                    account_id,
+                    Some(command.command_id),
+                );
             } else {
                 panic!("Matching engine not found for instrument {order_instrument_id}");
             }
@@ -2232,11 +2240,13 @@ impl SimulatedExchange {
                 parent_quantity: Some(quantity),
                 parent_order_id,
                 parent_instrument_id,
+                causation_id,
                 ..
             } = command
+                && !self.matching_orders.has_pending_oto_resize(parent_order_id)
                 && let Some(engine) = self.matching_engines.get_mut(&parent_instrument_id)
             {
-                engine.process_oto_resize(parent_order_id, quantity);
+                engine.process_oto_resize_with_causation(parent_order_id, quantity, causation_id);
             }
         }
     }
@@ -2266,6 +2276,7 @@ impl SimulatedExchange {
             command.quantity.unwrap_or_else(|| order.quantity()),
             command.price.or_else(|| order.price()),
             command.trigger_price.or_else(|| order.trigger_price()),
+            Some(command.command_id),
         );
         true
     }
@@ -2276,9 +2287,11 @@ impl SimulatedExchange {
         quantity: Quantity,
         price: Option<Price>,
         trigger_price: Option<Price>,
+        causation_id: Option<UUID4>,
     ) {
         let ts_now = self.clock.borrow().timestamp_ns();
-        let event = OrderEventAny::Updated(OrderUpdated::new(
+
+        let updated = OrderUpdated::new(
             order.trader_id(),
             order.strategy_id(),
             order.instrument_id(),
@@ -2294,8 +2307,10 @@ impl SimulatedExchange {
             trigger_price,
             None,
             order.is_quote_quantity(),
-        ));
-        self.dispatch_order_event(event);
+            causation_id,
+        );
+
+        self.dispatch_order_event(OrderEventAny::Updated(updated));
     }
 
     fn dispatch_order_event(&self, event: OrderEventAny) {
@@ -3672,6 +3687,7 @@ mod tests {
                 1.into(),
                 None,
                 None,
+                None,
             ),
             AccountId::from("SIM-001"),
         );
@@ -3857,6 +3873,7 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
     }
 
@@ -3867,6 +3884,7 @@ mod tests {
             AccountId::test_default(),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -4048,6 +4066,7 @@ mod tests {
             UUID4::default(),
             UnixNanos::from(100),
             None,
+            None,
         )));
 
         assert_eq!(exchange.inflight_counter.len(), 1);
@@ -4144,6 +4163,7 @@ mod tests {
                 None,
                 UUID4::new(),
                 UnixNanos::new(100),
+                None,
                 None,
                 None,
             ))

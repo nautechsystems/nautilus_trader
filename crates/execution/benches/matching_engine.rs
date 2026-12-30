@@ -1579,6 +1579,7 @@ fn modify_commands(instrument_id: InstrumentId, orders: &[OrderAny]) -> Vec<Modi
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             )
         })
         .collect()
@@ -1597,6 +1598,7 @@ fn cancel_commands(instrument_id: InstrumentId, orders: &[OrderAny]) -> Vec<Canc
                 None,
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             )

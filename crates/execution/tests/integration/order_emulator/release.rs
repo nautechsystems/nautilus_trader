@@ -56,6 +56,7 @@ fn test_release_updates_cache_before_publication_and_defers_reentrant_commands(
         0.into(),
         None,
         None,
+        None,
     );
 
     let observed = Rc::new(RefCell::new(Vec::new()));
@@ -591,6 +592,7 @@ fn test_reentrant_command_from_event_handler_does_not_panic(instrument: CryptoPe
         None,
         UUID4::new(),
         0.into(),
+        None,
         None,
         None,
     );

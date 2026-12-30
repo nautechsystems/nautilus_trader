@@ -210,7 +210,7 @@ impl Drop for Dispatch {
 
 fn response(cmd: &SubmitOrder, deny: bool, now: nautilus_core::UnixNanos) -> OrderEventAny {
     if deny {
-        let mut denied = OrderDenied::new(
+        let denied = OrderDenied::new(
             cmd.trader_id,
             cmd.strategy_id,
             cmd.instrument_id,
@@ -219,9 +219,9 @@ fn response(cmd: &SubmitOrder, deny: bool, now: nautilus_core::UnixNanos) -> Ord
             UUID4::new(),
             now,
             now,
+            Some(cmd.command_id),
         );
 
-        denied.causation_id = Some(cmd.command_id);
         OrderEventAny::Denied(denied)
     } else {
         OrderEventAny::Submitted(

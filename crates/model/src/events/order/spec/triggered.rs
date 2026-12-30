@@ -47,6 +47,7 @@ pub struct OrderTriggeredSpec {
     pub reconciliation: bool,
     pub venue_order_id: Option<VenueOrderId>,
     pub account_id: Option<AccountId>,
+    pub causation_id: Option<UUID4>,
 }
 
 impl<S: order_triggered_spec_builder::IsComplete> OrderTriggeredSpecBuilder<S> {
@@ -66,6 +67,7 @@ impl<S: order_triggered_spec_builder::IsComplete> OrderTriggeredSpecBuilder<S> {
             spec.reconciliation,
             spec.venue_order_id,
             spec.account_id,
+            spec.causation_id,
         )
     }
 }

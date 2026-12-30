@@ -108,6 +108,7 @@ fn test_cancel_order_after_release_forwards_to_execution_engine(instrument: Cryp
         UnixNanos::from(31),
         None,
         None,
+        None,
     );
 
     let (order_handler, order_events) = subscribe_order_topic(strategy_id);
@@ -195,6 +196,7 @@ fn test_cancel_emulated_oco_leg_cancels_sibling(instrument: CryptoPerpetual) {
         None,
         UUID4::new(),
         0.into(),
+        None,
         None,
         None,
     );

@@ -43,6 +43,7 @@ fn test_on_start_cancels_emulated_child_of_closed_positionless_parent(instrument
             None,
             None,
             None,
+            None,
         )))
         .unwrap();
     assert!(parent.is_closed());
@@ -66,6 +67,7 @@ fn test_on_start_cancels_emulated_child_of_closed_positionless_parent(instrument
             UUID4::new(),
             0.into(),
             0.into(),
+            None,
         )))
         .unwrap();
     assert_eq!(child.status(), OrderStatus::Emulated);

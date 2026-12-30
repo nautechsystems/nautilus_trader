@@ -1490,6 +1490,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::from(3),
             None, // correlation_id
+            None, // causation_id
         )
     }
 
@@ -2819,6 +2820,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::from(3),
             None, // correlation_id
+            None, // causation_id
         );
 
         let endpoint = MStr::<Endpoint>::from("test.exec.engine.process");
@@ -3226,6 +3228,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::from(3),
             None, // correlation_id
+            None, // causation_id
         );
         let command = TradingCommand::SubmitOrder(submit_order.clone());
 

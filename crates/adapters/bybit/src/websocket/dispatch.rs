@@ -709,6 +709,7 @@ fn dispatch_order_update(
                     false,
                     Some(venue_order_id),
                     Some(account_id),
+                    None,
                 );
 
                 emitter.send_order_event(OrderEventAny::Triggered(triggered));
@@ -885,6 +886,7 @@ fn dispatch_order_rejected(
             Some(venue_order_id),
             Some(account_id),
             None,
+            None,
         );
         cleanup_terminal_when_ready(client_order_id, filled_qty, state);
         emitter.send_order_event(OrderEventAny::Canceled(canceled));
@@ -904,6 +906,7 @@ fn dispatch_order_rejected(
             reason.as_str(),
             ts_init,
             bybit_rejection_due_post_only(reason.as_str()),
+            None,
         );
     }
 }
@@ -1010,6 +1013,7 @@ fn dispatch_order_canceled(
             order.reject_reason.as_str(),
             ts_init,
             true,
+            None,
         );
     } else {
         let venue_order_id = VenueOrderId::new(order.order_id);
@@ -1034,6 +1038,7 @@ fn dispatch_order_canceled(
             false,
             Some(venue_order_id),
             Some(account_id),
+            None,
             None,
         );
         cleanup_terminal_when_ready(client_order_id, filled_qty, state);
@@ -1601,6 +1606,7 @@ fn reconcile_quote_market_fills(
         None,
         None,
         false,
+        None,
     )));
 
     for fill in std::mem::take(&mut fills.pending) {
@@ -1832,6 +1838,7 @@ fn parse_order_filled(
         false,
         identity.venue_position_id,
         Some(commission),
+        None,
         None,
     ))
 }
@@ -2137,6 +2144,7 @@ fn emit_rejection_for_op(
                 reason,
                 ts_init,
                 false,
+                causation_id,
             );
         }
         PendingOperation::Cancel => {
@@ -2291,6 +2299,7 @@ fn emit_order_updated_if_changed(
         snapshot.trigger_price,
         None,
         false,
+        None,
     );
 
     emitter.send_order_event(OrderEventAny::Updated(updated));
@@ -2381,6 +2390,7 @@ fn ensure_accepted_emitted(
         ts_init,
         ts_init,
         false,
+        None,
     );
     emitter.send_order_event(OrderEventAny::Accepted(accepted));
 }
@@ -3605,6 +3615,7 @@ mod tests {
             clock.get_time_ns(),
             clock.get_time_ns(),
             false,
+            None,
         );
         assert_eq!(accepted, expected_accepted);
         harness
@@ -3638,6 +3649,7 @@ mod tests {
             false,
             None,
             Some(commission),
+            None,
             None,
         );
         assert_eq!(filled, expected_filled);
@@ -5508,6 +5520,7 @@ mod tests {
                 UnixNanos::default(),
                 false,
                 order.venue_order_id(),
+                None,
                 None,
             )))
             .unwrap();

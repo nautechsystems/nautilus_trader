@@ -57,6 +57,7 @@ fn test_command_refusal_preserves_closed_or_absent_order(
             UnixNanos::from(17),
             None,
             None,
+            None,
         ));
     } else {
         emulator
@@ -73,6 +74,7 @@ fn test_command_refusal_preserves_closed_or_absent_order(
                 None,
                 cause,
                 UnixNanos::from(17),
+                None,
                 None,
                 None,
             )));
@@ -255,6 +257,7 @@ fn test_cancel_all_orders_filters_emulated_orders_by_client(instrument: CryptoPe
             0.into(),
             None,
             None,
+            None,
         )));
 
     assert_eq!(
@@ -276,6 +279,7 @@ fn test_cancel_all_orders_filters_emulated_orders_by_client(instrument: CryptoPe
             None,
             UUID4::new(),
             0.into(),
+            None,
             None,
             None,
         )));
@@ -363,6 +367,7 @@ fn test_submit_order_list_handles_reentrant_order_events(instrument: CryptoPerpe
         None,
         UUID4::new(),
         0.into(),
+        None,
         None,
     );
 
@@ -586,6 +591,7 @@ fn test_modify_order_reindexes_matching_state(instrument: CryptoPerpetual) {
         0.into(),
         None,
         None,
+        None,
     );
 
     emulator
@@ -793,6 +799,7 @@ fn test_modify_emulated_order_from_order_event_handler(crypto_perpetual_ethusdt:
                 0.into(),
                 None,
                 None, // correlation_id
+                None, // causation_id
             );
 
             msgbus::send_trading_command(

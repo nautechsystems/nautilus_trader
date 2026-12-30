@@ -154,6 +154,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         ));
         let denied = OrderEventAny::Denied(OrderDenied::new(
             trader_id,
@@ -164,6 +165,7 @@ mod tests {
             UUID4::new(),
             0.into(),
             0.into(),
+            None,
         ));
 
         {
@@ -202,6 +204,7 @@ mod tests {
             0.into(),
             0.into(),
             false,
+            None,
             None,
             None,
             None,

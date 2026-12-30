@@ -91,6 +91,7 @@ fn test_process_cancel_all_includes_submitted_orders_for_selected_account() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     engine.process_cancel_all(&command, selected_account);
@@ -191,6 +192,7 @@ fn test_process_cancel_all_excluding_leaves_excluded_orders_untouched() {
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -296,6 +298,7 @@ fn test_process_cancel_all_excluding_spares_an_excluded_contingent_order() {
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );

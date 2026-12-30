@@ -153,6 +153,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 AxOrdersWsMessage::PlaceOrderError {
                     client_order_id,
                     reason,
+                    ..
                 } => {
                     log::warn!("Place order failed for {client_order_id}: {reason}");
                 }

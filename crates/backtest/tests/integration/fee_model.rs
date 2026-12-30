@@ -150,6 +150,7 @@ fn submit_market_buy(
         UUID4::default(),
         ts_init,
         None,
+        None,
     ));
     exchange.borrow_mut().send(command);
     exchange.borrow_mut().process(ts_init);

@@ -276,6 +276,7 @@ fn make_submit_command(order: &OrderAny) -> SubmitOrder {
         UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     )
 }
 
@@ -286,7 +287,7 @@ fn test_create_new_submit_order_returns_emulator_submit_action() {
     let order = create_test_stop_order();
 
     let actions = manager
-        .create_new_submit_order(&order, None, None, None)
+        .create_new_submit_order(&order, None, None, None, None)
         .unwrap();
 
     assert_eq!(actions.len(), 2);
@@ -328,6 +329,7 @@ fn test_create_new_submit_order_preserves_command_context_and_cache_indexes() {
             Some(position_id),
             Some(client_id),
             Some(correlation_id),
+            None,
         )
         .unwrap();
 
@@ -359,6 +361,7 @@ fn test_create_new_submit_order_preserves_command_context_and_cache_indexes() {
         command.command_id,
         ts_init,
         Some(correlation_id),
+        None,
     );
 
     assert_eq!(command, &expected);
@@ -426,7 +429,7 @@ fn test_create_new_submit_order_returns_risk_submit_action() {
         .build();
 
     let actions = manager
-        .create_new_submit_order(&order, None, None, None)
+        .create_new_submit_order(&order, None, None, None, None)
         .unwrap();
 
     assert_eq!(actions.len(), 2);
@@ -453,7 +456,7 @@ fn test_create_new_submit_order_returns_risk_action_for_none_trigger() {
         .build();
 
     let actions = manager
-        .create_new_submit_order(&order, None, None, None)
+        .create_new_submit_order(&order, None, None, None, None)
         .unwrap();
 
     assert_eq!(actions.len(), 2);
@@ -482,7 +485,7 @@ fn test_create_new_submit_order_returns_algorithm_submit_action() {
         .build();
 
     let actions = manager
-        .create_new_submit_order(&order, None, None, None)
+        .create_new_submit_order(&order, None, None, None, None)
         .unwrap();
 
     assert_eq!(actions.len(), 2);
@@ -507,7 +510,7 @@ fn test_create_new_submit_order_does_not_republish_initialized_for_existing_orde
         .unwrap();
 
     let actions = manager
-        .create_new_submit_order(&order, None, None, None)
+        .create_new_submit_order(&order, None, None, None, None)
         .unwrap();
 
     assert_eq!(actions.len(), 1);
@@ -5758,6 +5761,7 @@ fn test_ouo_modify_rejected_settling_non_reopened_fill_void_cancels_sibling() {
         UnixNanos::from(1),
         false,
         false,
+        None,
     ));
     cache.borrow_mut().update_order(&voided).unwrap();
 

@@ -2417,6 +2417,7 @@ impl OKXWebSocketClient {
         &self,
         args: Vec<Value>,
         client_order_ids: Vec<ClientOrderId>,
+        causation_ids: Vec<(ClientOrderId, UUID4)>,
     ) -> Result<(), OKXWsError> {
         let request_id = self.generate_unique_request_id();
 
@@ -2430,15 +2431,25 @@ impl OKXWebSocketClient {
         let payload = serde_json::to_string(&request)
             .map_err(|e| OKXWsError::JsonError(format!("Failed to serialize batch orders: {e}")))?;
 
+        if !causation_ids.is_empty() {
+            self.pending_command_ids
+                .insert(request_id.clone(), causation_ids);
+        }
+
         let cmd = HandlerCommand::Send {
             payload,
             rate_limit_keys: Some(OKX_RATE_LIMIT_KEY_BATCH_ORDER.to_vec()),
-            request_id: Some(request_id),
+            request_id: Some(request_id.clone()),
             client_order_ids,
             op: Some(super::enums::OKXWsOperation::BatchOrders),
         };
 
-        self.send_cmd(cmd).await
+        let result = self.send_cmd(cmd).await;
+        if result.is_err() {
+            self.pending_command_ids.remove(&request_id);
+        }
+
+        result
     }
 
     /// Cancel multiple orders in a single batch via WebSocket.
@@ -2555,6 +2566,63 @@ impl OKXWebSocketClient {
         rpi: Option<bool>,
         rpi_taker_access: Option<bool>,
         rpi_px_round: Option<bool>,
+    ) -> Result<(), OKXWsError> {
+        self.submit_order_with_causation(
+            trader_id,
+            strategy_id,
+            instrument_id,
+            td_mode,
+            client_order_id,
+            order_side,
+            order_type,
+            quantity,
+            time_in_force,
+            price,
+            trigger_price,
+            post_only,
+            reduce_only,
+            quote_quantity,
+            position_side,
+            attach_algo_ords,
+            px_usd,
+            px_vol,
+            outcome,
+            slippage_pct,
+            rpi,
+            rpi_taker_access,
+            rpi_px_round,
+            None,
+        )
+        .await
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) async fn submit_order_with_causation(
+        &self,
+        trader_id: TraderId,
+        strategy_id: StrategyId,
+        instrument_id: InstrumentId,
+        td_mode: OKXTradeMode,
+        client_order_id: ClientOrderId,
+        order_side: OrderSide,
+        order_type: OrderType,
+        quantity: Quantity,
+        time_in_force: Option<TimeInForce>,
+        price: Option<Price>,
+        trigger_price: Option<Price>,
+        post_only: Option<bool>,
+        reduce_only: Option<bool>,
+        quote_quantity: Option<bool>,
+        position_side: Option<PositionSide>,
+        attach_algo_ords: Option<Vec<WsAttachAlgoOrdParams>>,
+        px_usd: Option<String>,
+        px_vol: Option<String>,
+        outcome: Option<String>,
+        slippage_pct: Option<String>,
+        rpi: Option<bool>,
+        rpi_taker_access: Option<bool>,
+        rpi_px_round: Option<bool>,
+        causation_id: Option<UUID4>,
     ) -> Result<(), OKXWsError> {
         let rpi = rpi.unwrap_or(false);
 
@@ -2768,16 +2836,22 @@ impl OKXWebSocketClient {
             },
         );
 
+        if let Some(causation_id) = causation_id {
+            self.pending_command_ids
+                .insert(request_id.clone(), vec![(client_order_id, causation_id)]);
+        }
+
         let cmd = HandlerCommand::Send {
             payload,
             rate_limit_keys: Some(OKX_RATE_LIMIT_KEY_ORDER.to_vec()),
-            request_id: Some(request_id),
+            request_id: Some(request_id.clone()),
             client_order_ids: vec![client_order_id],
             op: Some(super::enums::OKXWsOperation::Order),
         };
 
         let result = self.send_cmd(cmd).await;
         if result.is_err() {
+            self.pending_command_ids.remove(&request_id);
             self.pending_orders.remove(&cl_ord_key);
         }
 
@@ -3156,6 +3230,34 @@ impl OKXWebSocketClient {
             Option<bool>,
         )>,
     ) -> Result<(), OKXWsError> {
+        self.batch_submit_orders_with_causation(orders, Vec::new())
+            .await
+    }
+
+    #[expect(clippy::type_complexity)]
+    pub(crate) async fn batch_submit_orders_with_causation(
+        &self,
+        orders: Vec<(
+            OKXInstrumentType,
+            InstrumentId,
+            OKXTradeMode,
+            ClientOrderId,
+            OrderSide,
+            Option<PositionSide>,
+            OrderType,
+            Quantity,
+            Option<Price>,
+            Option<Price>,
+            Option<bool>,
+            Option<bool>,
+            Option<bool>,
+            Option<String>,
+            Option<bool>,
+            Option<bool>,
+            Option<bool>,
+        )>,
+        causation_ids: Vec<(ClientOrderId, UUID4)>,
+    ) -> Result<(), OKXWsError> {
         let client_order_ids: Vec<ClientOrderId> = orders.iter().map(|o| o.3).collect();
 
         let args: Vec<Value> = {
@@ -3294,7 +3396,8 @@ impl OKXWebSocketClient {
             args
         };
 
-        self.ws_batch_place_orders(args, client_order_ids).await
+        self.ws_batch_place_orders(args, client_order_ids, causation_ids)
+            .await
     }
 
     /// Modifies multiple orders.

@@ -1631,6 +1631,7 @@ fn test_generate_reconciliation_order_events_preserves_pending_update_when_repor
         false,
         Some(venue_order_id),
         None,
+        None,
     ));
     order.apply(pending_update).unwrap();
     assert_eq!(order.status(), OrderStatus::PendingUpdate);

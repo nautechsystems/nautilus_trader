@@ -90,6 +90,7 @@ impl OrderRejected {
         ts_init: UnixNanos,
         reconciliation: bool,
         due_post_only: bool,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self {
             trader_id,
@@ -103,7 +104,7 @@ impl OrderRejected {
             ts_init,
             reconciliation,
             due_post_only,
-            causation_id: None,
+            causation_id,
         }
     }
 }
@@ -347,6 +348,7 @@ mod tests {
             UnixNanos::from(2_000_000_000),
             false,
             false,
+            None,
         )
     }
 
@@ -405,6 +407,7 @@ mod tests {
             UnixNanos::from(2_000_000_000),
             false,
             true,
+            None,
         );
 
         assert!(order_rejected.due_post_only);

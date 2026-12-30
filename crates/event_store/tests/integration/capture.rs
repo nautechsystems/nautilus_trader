@@ -195,6 +195,7 @@ fn make_submit_order(client_order_id: ClientOrderId) -> SubmitOrder {
         UUID4::new(),
         UnixNanos::from(3),
         None, // correlation_id
+        None, // causation_id
     )
 }
 

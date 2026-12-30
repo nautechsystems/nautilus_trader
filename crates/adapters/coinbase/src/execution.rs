@@ -913,6 +913,7 @@ impl ExecutionClient for CoinbaseExecutionClient {
     }
 
     fn submit_order(&self, cmd: SubmitOrder) -> anyhow::Result<()> {
+        let command_id = cmd.command_id;
         let order = self.core.cache().try_order_owned(&cmd.client_order_id)?;
         if order.is_closed() {
             log::warn!("Cannot submit closed order {}", order.client_order_id());
@@ -920,7 +921,8 @@ impl ExecutionClient for CoinbaseExecutionClient {
         }
 
         if let Err(reason) = validate_order(&order, &self.instruments_cache.load()) {
-            self.emitter.emit_order_denied(&order, &reason.to_string());
+            self.emitter
+                .emit_order_denied(&order, &reason.to_string(), Some(command_id));
             return Ok(());
         }
 
@@ -934,7 +936,7 @@ impl ExecutionClient for CoinbaseExecutionClient {
         // wire `product_id`.
 
         log::debug!("OrderSubmitted client_order_id={}", order.client_order_id());
-        self.emitter.emit_order_submitted(&order);
+        self.emitter.emit_order_submitted(&order, Some(command_id));
 
         let http_client = self.http_client.clone();
         let emitter = self.emitter.clone();
@@ -1017,7 +1019,12 @@ impl ExecutionClient for CoinbaseExecutionClient {
                         };
 
                         let ts_event = clock.get_time_ns();
-                        emitter.emit_order_accepted(&order, venue_order_id, ts_event);
+                        emitter.emit_order_accepted(
+                            &order,
+                            venue_order_id,
+                            ts_event,
+                            Some(command_id),
+                        );
                     } else {
                         let reason = submit_rejection_reason(&response);
 
@@ -1036,6 +1043,7 @@ impl ExecutionClient for CoinbaseExecutionClient {
                             &reason,
                             ts_event,
                             due_post_only,
+                            Some(command_id),
                         );
                     }
                 }
@@ -1048,6 +1056,7 @@ impl ExecutionClient for CoinbaseExecutionClient {
                         instrument_id,
                         client_order_id,
                         clock.get_time_ns(),
+                        Some(command_id),
                     );
                     return Err(e.context("submit order failed"));
                 }
@@ -1066,7 +1075,8 @@ impl ExecutionClient for CoinbaseExecutionClient {
         .to_string();
 
         for order in &orders {
-            self.emitter.emit_order_denied(order, &denied);
+            self.emitter
+                .emit_order_denied(order, &denied, Some(cmd.command_id));
         }
 
         Ok(())
@@ -1338,7 +1348,7 @@ impl ExecutionClient for CoinbaseExecutionClient {
                     instrument_id,
                     client_order_id: r.client_order_id,
                     venue_order_id: r.venue_order_id,
-                    command_id: cmd.command_id,
+                    command_id: cmd.causation_id.unwrap_or(cmd.command_id),
                 })
                 .collect();
 
@@ -1742,6 +1752,7 @@ fn is_coinbase_post_only_rejection(response: &CreateOrderResponse) -> bool {
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 fn handle_coinbase_submit_failure(
     err: &anyhow::Error,
     order_contexts: &Mutex<AHashMap<String, OrderContext>>,
@@ -1750,6 +1761,7 @@ fn handle_coinbase_submit_failure(
     instrument_id: InstrumentId,
     client_order_id: ClientOrderId,
     ts_event: UnixNanos,
+    causation_id: Option<UUID4>,
 ) {
     if is_coinbase_local_command_failure(err) {
         order_contexts.lock().remove(client_order_id.as_str());
@@ -1760,6 +1772,7 @@ fn handle_coinbase_submit_failure(
             &format!("submit-order-error: {err}"),
             ts_event,
             false,
+            causation_id,
         );
     } else if is_coinbase_explicit_command_rejection(err) {
         order_contexts.lock().remove(client_order_id.as_str());
@@ -1770,6 +1783,7 @@ fn handle_coinbase_submit_failure(
             &format!("submit-order-rejected: {err}"),
             ts_event,
             false,
+            causation_id,
         );
     } else if is_coinbase_ambiguous_submit_failure(err) {
         log::warn!(
@@ -2468,6 +2482,7 @@ impl RecoveryLifecycle {
                 None,
                 None,
                 false,
+                None,
             );
             emitter.try_send_order_event(OrderEventAny::Updated(updated))?;
         }
@@ -2482,12 +2497,14 @@ impl RecoveryLifecycle {
                 Some(report.venue_order_id),
                 report.ts_last,
                 now,
+                Some(report.report_id),
             ),
             OrderStatus::Expired => factory.generate_order_expired(
                 &order,
                 Some(report.venue_order_id),
                 report.ts_last,
                 now,
+                Some(report.report_id),
             ),
             OrderStatus::Rejected => factory.generate_order_rejected(
                 &order,
@@ -2495,6 +2512,7 @@ impl RecoveryLifecycle {
                 report.ts_last,
                 now,
                 false,
+                Some(report.report_id),
             ),
             _ => return Ok(true),
         };
@@ -2528,6 +2546,7 @@ impl RecoveryLifecycle {
                 report.venue_order_id,
                 report.ts_accepted,
                 now,
+                Some(report.report_id),
             );
             emitter.try_send_order_event(event)?;
             self.accepted.insert(report.venue_order_id);
@@ -2565,6 +2584,7 @@ impl RecoveryLifecycle {
             None,
             report.ts_last,
             now,
+            None,
         );
         emitter.try_send_order_event(event)
     }
@@ -3229,6 +3249,7 @@ mod tests {
                     UnixNanos::default(),
                     None,
                     None,
+                    None,
                 ))
                 .unwrap();
         }
@@ -3484,6 +3505,7 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         );
 
         let client = spec.client.as_ref().unwrap();
@@ -3539,6 +3561,7 @@ mod tests {
             None,
             expected.command_id,
             UnixNanos::default(),
+            None,
             None,
             None,
         );
@@ -3602,6 +3625,7 @@ mod tests {
             Some(VenueOrderId::from(venue_order_id)),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         )
@@ -3938,6 +3962,7 @@ mod tests {
             InstrumentId::from("BTC-USD.COINBASE"),
             ClientOrderId::from("client-1"),
             UnixNanos::default(),
+            None,
         );
 
         assert!(rx.try_recv().is_err());
@@ -3988,6 +4013,7 @@ mod tests {
             InstrumentId::from("BTC-USD.COINBASE"),
             ClientOrderId::from("client-rejected"),
             UnixNanos::from(42_u64),
+            None,
         );
 
         assert!(order_contexts.lock().is_empty());
@@ -5387,6 +5413,7 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         );
         client.query_order(command).unwrap();
         tokio::time::timeout(Duration::from_secs(2), client.await_pending_tasks())
@@ -6613,6 +6640,7 @@ mod tests {
             VenueOrderId::from("venue-1"),
             UnixNanos::from(1),
             UnixNanos::from(1),
+            None,
         );
         order.apply(accepted).unwrap();
         lifecycle.track(order.clone());
@@ -6626,11 +6654,17 @@ mod tests {
             None,
             UnixNanos::from(2),
             UnixNanos::from(2),
+            None,
         );
         order.apply(updated).unwrap();
 
-        let canceled =
-            factory.generate_order_canceled(&order, None, UnixNanos::from(3), UnixNanos::from(3));
+        let canceled = factory.generate_order_canceled(
+            &order,
+            None,
+            UnixNanos::from(3),
+            UnixNanos::from(3),
+            None,
+        );
         order.apply(canceled).unwrap();
         lifecycle.track(order);
 
@@ -7129,6 +7163,7 @@ mod tests {
             VenueOrderId::from("venue-1"),
             UnixNanos::from(1),
             UnixNanos::from(1),
+            None,
         );
         order.apply(accepted).unwrap();
         node.kernel()
@@ -7411,7 +7446,8 @@ mod tests {
             AccountType::Cash,
             None,
         );
-        let submitted = factory.generate_order_submitted(&order, UnixNanos::from(10));
+
+        let submitted = factory.generate_order_submitted(&order, UnixNanos::from(10), None);
         order.apply(submitted).unwrap();
         let node = recovery_node();
         node.kernel()
@@ -7496,6 +7532,7 @@ mod tests {
                 ts,
                 false,
                 order.venue_order_id(),
+                None,
             )),
             OrderStatus::PendingUpdate => OrderEventAny::PendingUpdate(OrderPendingUpdate::new(
                 order.trader_id(),
@@ -7508,6 +7545,7 @@ mod tests {
                 ts,
                 false,
                 order.venue_order_id(),
+                None,
                 None,
             )),
             _ => unreachable!(),
@@ -7642,6 +7680,7 @@ mod tests {
             VenueOrderId::from("venue-1"),
             UnixNanos::from(1),
             UnixNanos::from(1),
+            None,
         );
         order.apply(accepted).unwrap();
         let before = order.event_count();
@@ -7731,6 +7770,7 @@ mod tests {
                 VenueOrderId::from("venue-1"),
                 UnixNanos::from(1),
                 UnixNanos::from(1),
+                None,
             );
             order.apply(accepted).unwrap();
             node.kernel()
@@ -8859,7 +8899,8 @@ mod tests {
             AccountType::Cash,
             None,
         );
-        let submitted = factory.generate_order_submitted(&order, UnixNanos::from(10));
+
+        let submitted = factory.generate_order_submitted(&order, UnixNanos::from(10), None);
         order.apply(submitted).unwrap();
         let node = recovery_node();
         node.kernel()
@@ -8984,6 +9025,7 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         );
 
         spec.client.as_ref().unwrap().modify_order(modify).unwrap();
@@ -9042,7 +9084,8 @@ mod tests {
             response["order_id"] = id.into();
         }
 
-        let (order, _node) = submit_limit_order(&mut spec, response, TimeInForce::Gtc, true).await;
+        let (order, _node, command_id) =
+            submit_limit_order(&mut spec, response, TimeInForce::Gtc, true).await;
         let submitted = spec.rx.try_recv().unwrap();
         let accepted = spec.rx.try_recv().unwrap();
 
@@ -9065,6 +9108,7 @@ mod tests {
             event.ts_event,
             event.ts_init,
             false,
+            Some(command_id),
         );
 
         assert_eq!(submitted.client_order_id, order.client_order_id());
@@ -9163,7 +9207,8 @@ mod tests {
     async fn assert_submit_pending(status: StatusCode, response: Value) {
         let mut spec = RecoverySpec::new().await;
         spec.state.lock().submit_status = status;
-        let (order, node) = submit_limit_order(&mut spec, response, TimeInForce::Gtc, true).await;
+        let (order, node, _command_id) =
+            submit_limit_order(&mut spec, response, TimeInForce::Gtc, true).await;
         let submitted = spec.rx.try_recv().unwrap();
         assert!(matches!(
             submitted,
@@ -9481,7 +9526,8 @@ mod tests {
             assert!((&mut spec.server).await.unwrap_err().is_cancelled());
         }
 
-        let (order, _node) = submit_limit_order(&mut spec, response, TimeInForce::Gtc, true).await;
+        let (order, _node, _command_id) =
+            submit_limit_order(&mut spec, response, TimeInForce::Gtc, true).await;
         let submitted = spec.rx.try_recv().unwrap();
 
         assert!(matches!(
@@ -9518,7 +9564,7 @@ mod tests {
         spec.state.lock().submit_status = status;
         let started = get_atomic_clock_realtime().get_time_ns();
 
-        let (order, _node) =
+        let (order, _node, command_id) =
             submit_limit_order(&mut spec, response, time_in_force, post_only).await;
         let submitted = spec.rx.try_recv().unwrap();
         let rejected = spec.rx.try_recv().unwrap();
@@ -9539,6 +9585,7 @@ mod tests {
             event.ts_init,
             false,
             due_post_only,
+            Some(command_id),
         );
 
         assert!(matches!(
@@ -9558,7 +9605,7 @@ mod tests {
         response: serde_json::Value,
         time_in_force: TimeInForce,
         post_only: bool,
-    ) -> (OrderAny, LiveNode) {
+    ) -> (OrderAny, LiveNode, UUID4) {
         spec.state.lock().orders.insert("orders".into(), response);
         let instrument = spec.cache_usdc_instrument();
         spec.recovery
@@ -9588,6 +9635,7 @@ mod tests {
             .unwrap();
         spec.attach(&node);
 
+        let command_id = UUID4::new();
         let client = spec.client.as_mut().unwrap();
         client.http_client = spec.recovery.http_client.clone();
         client.instruments_cache = Arc::clone(&spec.recovery.instruments);
@@ -9598,12 +9646,12 @@ mod tests {
                 order.trader_id(),
                 None,
                 None,
-                UUID4::new(),
+                command_id,
                 UnixNanos::default(),
             ))
             .unwrap();
         wait_for_commands(client).await;
-        (order, node)
+        (order, node, command_id)
     }
 
     async fn wait_for_commands(client: &CoinbaseExecutionClient) {
@@ -9753,7 +9801,7 @@ mod tests {
             None,
         );
 
-        let submitted = factory.generate_order_submitted(&order, UnixNanos::from(10));
+        let submitted = factory.generate_order_submitted(&order, UnixNanos::from(10), None);
         order.apply(submitted).unwrap();
         node.kernel()
             .cache
@@ -9832,6 +9880,7 @@ mod tests {
             Some(carrier.report.venue_order_id),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         )

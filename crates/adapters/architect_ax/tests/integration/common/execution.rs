@@ -215,6 +215,7 @@ pub(crate) fn add_open_order_to_cache(
         UnixNanos::default(),
         UnixNanos::default(),
         false,
+        None,
     );
 
     cache

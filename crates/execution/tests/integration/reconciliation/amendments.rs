@@ -321,6 +321,7 @@ fn test_pending_update_changed_accepted_report_confirms_amend(
             None,
             None,
             false,
+            None,
         );
 
         assert_eq!(*actual, expected);
@@ -412,6 +413,7 @@ fn test_pending_update_market_stop_report_ignores_execution_cap(
             Some(trigger_price),
             None,
             false,
+            None,
         );
 
         assert_eq!(*actual, expected);
@@ -493,6 +495,7 @@ fn test_pre_fill_amendment_preserves_already_triggered_status(instrument: Instru
         Some(Price::from("1.03000")),
         None,
         false,
+        None,
     );
 
     assert_eq!(*updated, expected);
@@ -557,6 +560,7 @@ fn test_market_report_reconciles_matched_quantity_with_report_price(instrument: 
         None,
         None,
         false,
+        None,
     );
 
     assert_eq!(*updated, expected);
@@ -808,22 +812,20 @@ fn test_reconcile_working_report_updates_timed_out_upsize_behind_pending_cancel(
     );
     let upsize_id = UUID4::new();
     order
-        .apply(OrderEventAny::PendingUpdate(
-            OrderPendingUpdate::new(
-                order.trader_id(),
-                order.strategy_id(),
-                order.instrument_id(),
-                client_order_id,
-                Some(account_id),
-                UUID4::new(),
-                UnixNanos::from(20),
-                UnixNanos::from(20),
-                false,
-                Some(venue_order_id),
-                Some(Quantity::from(200)),
-            )
-            .with_causation_id(Some(upsize_id)),
-        ))
+        .apply(OrderEventAny::PendingUpdate(OrderPendingUpdate::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            client_order_id,
+            Some(account_id),
+            UUID4::new(),
+            UnixNanos::from(20),
+            UnixNanos::from(20),
+            false,
+            Some(venue_order_id),
+            Some(Quantity::from(200)),
+            Some(upsize_id),
+        )))
         .unwrap();
     order
         .apply(OrderEventAny::ModifyRejected(
@@ -901,22 +903,20 @@ fn test_reconcile_pre_fill_ignores_stale_working_report_behind_cached_fills(
         Price::from("1.00000"),
     );
     order
-        .apply(OrderEventAny::PendingUpdate(
-            OrderPendingUpdate::new(
-                order.trader_id(),
-                order.strategy_id(),
-                order.instrument_id(),
-                client_order_id,
-                Some(account_id),
-                UUID4::new(),
-                UnixNanos::from(20),
-                UnixNanos::from(20),
-                false,
-                Some(venue_order_id),
-                Some(Quantity::from(200)),
-            )
-            .with_causation_id(Some(UUID4::new())),
-        ))
+        .apply(OrderEventAny::PendingUpdate(OrderPendingUpdate::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            client_order_id,
+            Some(account_id),
+            UUID4::new(),
+            UnixNanos::from(20),
+            UnixNanos::from(20),
+            false,
+            Some(venue_order_id),
+            Some(Quantity::from(200)),
+            Some(UUID4::new()),
+        )))
         .unwrap();
     order
         .apply(OrderEventAny::PendingCancel(
@@ -980,22 +980,20 @@ fn test_should_reconciliation_update_allows_sub_unit_fill_tolerance() {
         Price::from("100.00"),
     );
     order
-        .apply(OrderEventAny::PendingUpdate(
-            OrderPendingUpdate::new(
-                order.trader_id(),
-                order.strategy_id(),
-                order.instrument_id(),
-                client_order_id,
-                Some(account_id),
-                UUID4::new(),
-                UnixNanos::from(20),
-                UnixNanos::from(20),
-                false,
-                Some(venue_order_id),
-                Some(Quantity::from("2.000")),
-            )
-            .with_causation_id(Some(UUID4::new())),
-        ))
+        .apply(OrderEventAny::PendingUpdate(OrderPendingUpdate::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            client_order_id,
+            Some(account_id),
+            UUID4::new(),
+            UnixNanos::from(20),
+            UnixNanos::from(20),
+            false,
+            Some(venue_order_id),
+            Some(Quantity::from("2.000")),
+            Some(UUID4::new()),
+        )))
         .unwrap();
 
     let report = create_test_order_report(

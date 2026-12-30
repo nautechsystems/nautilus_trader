@@ -432,6 +432,7 @@ impl LighterExecutionClient {
                 None,
                 None,
                 None,
+                None,
             );
 
             market_cmd.log_receipt_level = LogLevel::Debug;
@@ -494,6 +495,7 @@ impl LighterExecutionClient {
                         order_cmd.ts_init,
                         true,
                         order_cmd.instrument_id,
+                        None,
                         None,
                         None,
                         None,
@@ -3020,6 +3022,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             ))
             .await
             .unwrap();
@@ -3030,6 +3033,7 @@ mod tests {
                 None,
                 Some(venue_order_id),
                 Some(precise_start),
+                None,
                 None,
                 None,
                 None,
@@ -3228,6 +3232,7 @@ mod tests {
             } else {
                 Some(venue_order_id)
             },
+            None,
             None,
             None,
         );
@@ -3601,6 +3606,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
 
         let reports = finish_order_reports(
@@ -3738,6 +3744,7 @@ mod tests {
             Some(venue),
             None,
             None,
+            None,
         );
 
         let query_cmd = QueryOrder::new(
@@ -3749,6 +3756,7 @@ mod tests {
             Some(venue),
             UUID4::new(),
             UnixNanos::from(2),
+            None,
             None,
             None,
         );
@@ -3900,6 +3908,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
 
         let reports = finish_order_reports(
@@ -3953,6 +3962,7 @@ mod tests {
                 Some(venue),
                 UUID4::new(),
                 UnixNanos::from(2),
+                None,
                 None,
                 None,
             );
@@ -4258,6 +4268,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             ))
             .await
             .unwrap();
@@ -4357,6 +4368,7 @@ mod tests {
             false,
             Some(venue_order_id),
             Some(account_id()),
+            None,
         ));
         cache.borrow_mut().update_order(&triggered).unwrap();
         let (_, client_order_index) = forced_probed_index(cloid);
@@ -4520,6 +4532,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::from(1),
             UnixNanos::from(2),
+            None,
         );
 
         cache
@@ -4595,6 +4608,7 @@ mod tests {
             false,
             Some(venue_order_id),
             Some(account_id()),
+            None,
             None,
         ));
         cache.borrow_mut().update_order(&canceled).unwrap();
@@ -4684,6 +4698,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
 
         let (reports, complete, coverage) = client.cached_position_reports(&cmd).unwrap();
@@ -4746,6 +4761,7 @@ mod tests {
         let cmd = GeneratePositionStatusReports::new(
             UUID4::new(),
             UnixNanos::from(6),
+            None,
             None,
             None,
             None,
@@ -4834,6 +4850,7 @@ mod tests {
             (!open_only).then_some(UnixNanos::from(1)),
             None,
             None,
+            None,
         );
 
         let collection =
@@ -4898,6 +4915,7 @@ mod tests {
                 UnixNanos::from(4),
                 true,
                 Some(rig.instrument_id),
+                None,
                 None,
                 None,
                 None,
@@ -4970,6 +4988,7 @@ mod tests {
             UnixNanos::from(4),
             open_only,
             Some(rig.instrument_id),
+            None,
             None,
             None,
             None,
@@ -5358,6 +5377,7 @@ mod tests {
             None,
             None,
             Some(UnixNanos::from(1)),
+            None,
             None,
             None,
         );

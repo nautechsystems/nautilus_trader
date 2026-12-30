@@ -29,6 +29,7 @@ use std::sync::Arc;
 
 use ahash::{AHashMap, AHashSet};
 use nautilus_common::cache::fifo::{FifoCache, FifoCacheMap};
+use nautilus_core::UUID4;
 use nautilus_model::{
     enums::{OrderSide, OrderStatus, OrderType},
     events::OrderEventAny,
@@ -67,6 +68,7 @@ pub(crate) struct ReplaceCompletion {
     pub identity: OrderIdentity,
     pub result: Result<DeriveReplaceResult, String>,
     pub trades: Vec<DeriveTrade>,
+    pub command_id: Option<UUID4>,
 }
 
 /// Shared dispatch state for the Derive WS execution loop.
@@ -101,9 +103,11 @@ pub struct WsDispatchState {
     undelivered_trades: Mutex<AHashMap<(String, String), DeriveTrade>>,
     replace_completions: Mutex<AHashMap<ClientOrderId, ReplaceCompletion>>,
     venue_order_legs: Mutex<AHashMap<ClientOrderId, AHashSet<VenueOrderId>>>,
-    modify_targets: Mutex<AHashMap<ClientOrderId, (Quantity, Option<Price>)>>,
+    modify_targets: Mutex<AHashMap<ClientOrderId, PendingModifyTarget>>,
     unresolved_bindings: Mutex<AHashMap<ClientOrderId, AHashSet<VenueOrderId>>>,
 }
+
+type PendingModifyTarget = (Quantity, Option<Price>, Option<UUID4>);
 
 impl WsDispatchState {
     /// Creates dispatch state scoped to one native Derive subaccount.
@@ -703,23 +707,24 @@ impl WsDispatchState {
         client_order_id: ClientOrderId,
         quantity: Quantity,
         price: Option<Price>,
+        command_id: Option<UUID4>,
     ) {
         self.modify_targets
             .lock()
-            .insert(client_order_id, (quantity, price));
+            .insert(client_order_id, (quantity, price, command_id));
     }
 
     pub(crate) fn modify_target(
         &self,
         client_order_id: &ClientOrderId,
-    ) -> Option<(Quantity, Option<Price>)> {
+    ) -> Option<(Quantity, Option<Price>, Option<UUID4>)> {
         self.modify_targets.lock().get(client_order_id).copied()
     }
 
     pub(crate) fn take_modify_target(
         &self,
         client_order_id: &ClientOrderId,
-    ) -> Option<(Quantity, Option<Price>)> {
+    ) -> Option<(Quantity, Option<Price>, Option<UUID4>)> {
         self.modify_targets.lock().remove(client_order_id)
     }
 
@@ -1045,13 +1050,23 @@ mod tests {
         let state = WsDispatchState::new(42);
         let cid = ClientOrderId::from("MODIFY-SERIAL");
         let old_id = VenueOrderId::from("original-leg");
+        let command_id = UUID4::new();
         state.mark_pending_modify(cid, old_id);
-        state.record_modify_target(cid, Quantity::from("2.000"), Some(Price::from("3505.00")));
+        state.record_modify_target(
+            cid,
+            Quantity::from("2.000"),
+            Some(Price::from("3505.00")),
+            Some(command_id),
+        );
         state.mark_pending_modify(cid, VenueOrderId::from("overlapping-leg"));
         assert_eq!(state.pending_modify(&cid), Some(old_id));
         assert_eq!(
             state.modify_target(&cid),
-            Some((Quantity::from("2.000"), Some(Price::from("3505.00"))))
+            Some((
+                Quantity::from("2.000"),
+                Some(Price::from("3505.00")),
+                Some(command_id),
+            ))
         );
     }
 

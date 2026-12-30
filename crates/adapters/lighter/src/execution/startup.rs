@@ -1639,6 +1639,7 @@ mod tests {
             Some(venues[0]),
             None,
             None,
+            None,
         );
 
         let parent_report = fresh
@@ -1654,6 +1655,7 @@ mod tests {
                 Some(instrument_id),
                 None,
                 Some(*venue),
+                None,
                 None,
                 None,
             );
@@ -1675,6 +1677,7 @@ mod tests {
                     Some(*venue),
                     UUID4::new(),
                     UnixNanos::from(5),
+                    None,
                     None,
                     None,
                 ))
@@ -3243,8 +3246,18 @@ mod tests {
 
         let ts_init = client.clock.get_time_ns();
         let lookback_start = ts_init.saturating_sub(DurationNanos::try_from_mins(60).unwrap());
-        let command =
-            GeneratePositionStatusReports::new(UUID4::new(), ts_init, None, None, None, None, None);
+
+        let command = GeneratePositionStatusReports::new(
+            UUID4::new(),
+            ts_init,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+
         let (reports, _, coverage) = client.cached_position_reports(&command).unwrap();
         let initial = (reports, coverage);
         let scope = AHashSet::new();
@@ -4005,6 +4018,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
         };
 
@@ -4141,8 +4155,17 @@ mod tests {
             client.dispatch.invalidate_position_snapshot();
         }
 
-        let command =
-            GeneratePositionStatusReports::new(UUID4::new(), ts_init, None, None, None, None, None);
+        let command = GeneratePositionStatusReports::new(
+            UUID4::new(),
+            ts_init,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+
         let scope: AHashSet<_> = scope.map(InstrumentId::from).into_iter().collect();
         let (reports, _, coverage) = client.cached_position_reports(&command).unwrap();
         let initial = (reports, coverage);
@@ -4182,8 +4205,18 @@ mod tests {
         client
             .registry
             .insert(TEST_MARKET_INDEX, "RENAMED", LighterProductType::Perp);
-        let command =
-            GeneratePositionStatusReports::new(UUID4::new(), ts_init, None, None, None, None, None);
+
+        let command = GeneratePositionStatusReports::new(
+            UUID4::new(),
+            ts_init,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+
         let (reports, initial_complete, coverage) =
             client.cached_position_reports(&command).unwrap();
         let initial = (reports, coverage);
@@ -4849,6 +4882,7 @@ mod tests {
         let cmd = GenerateFillReports::new(
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
             None,

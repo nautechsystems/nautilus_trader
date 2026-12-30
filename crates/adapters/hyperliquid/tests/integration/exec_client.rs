@@ -2984,6 +2984,7 @@ async fn test_execution_info_retry_configuration(
         None,
         None,
         None,
+        None,
     );
 
     let error = client
@@ -5089,6 +5090,7 @@ async fn test_reconnect_rebinds_through_queued_modifies_before_the_close() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     client
         .modify_order(make_modify_cmd(&order, Some(VenueOrderId::from("12345"))))
@@ -5205,6 +5207,7 @@ async fn test_reconnect_reduces_oversized_replacement_after_middle_leg_fill(
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     client
         .modify_order(make_modify_cmd(&order, Some(VenueOrderId::from("12345"))))
@@ -5334,6 +5337,7 @@ async fn test_reconnect_applies_replacement_cancel_once_reduce_and_modify_fail()
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     client
         .modify_order(make_modify_cmd(&order, Some(VenueOrderId::from("12345"))))
@@ -5810,6 +5814,7 @@ async fn test_query_account_does_not_block_within_runtime() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     let result = client.query_account(cmd);
@@ -5850,6 +5855,7 @@ async fn test_query_account_emits_spot_balances() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     client.query_account(cmd).unwrap();
 
@@ -5912,6 +5918,7 @@ async fn test_query_account_propagates_spot_endpoint_failure() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     client.query_account(cmd).unwrap();
 
@@ -5986,6 +5993,7 @@ async fn test_query_account_unified_account_uses_spot_usdc() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     client.query_account(cmd).unwrap();
 
@@ -6021,6 +6029,7 @@ async fn test_query_account_propagates_user_abstraction_failure(#[case] response
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     client.query_account(cmd).unwrap();
 
@@ -6711,6 +6720,7 @@ async fn test_modify_order_marks_pending_modify_before_post_completes() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.modify_order(cmd).unwrap();
@@ -6785,6 +6795,7 @@ async fn test_modify_order_success_marks_pending_modify() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.modify_order(cmd).unwrap();
@@ -6959,6 +6970,21 @@ async fn test_stop_replacement_trigger(
         .ws_dispatch_state()
         .record_venue_order_id(client_order_id, old_oid);
 
+    // Both amendments produce the same limit but distinct normalized triggers.
+    let triggers = [Some("1557.543"), overlapping.then_some("1557.551")];
+
+    let modifies: Vec<ModifyOrder> = triggers
+        .into_iter()
+        .flatten()
+        .map(|trigger| {
+            let mut modify = make_modify_cmd(&order, Some(old_oid));
+            modify.quantity = None;
+            modify.price = None;
+            modify.trigger_price = Some(Price::from(trigger));
+            modify
+        })
+        .collect();
+
     let pending = OrderPendingUpdate::new(
         order.trader_id(),
         order.strategy_id(),
@@ -6971,6 +6997,7 @@ async fn test_stop_replacement_trigger(
         false,
         Some(old_oid),
         None,
+        Some(modifies[0].command_id),
     );
 
     let pending_order = cache
@@ -6979,13 +7006,7 @@ async fn test_stop_replacement_trigger(
         .unwrap();
     assert_eq!(pending_order.status(), OrderStatus::PendingUpdate);
 
-    // Both amendments produce the same limit but distinct normalized triggers.
-    let triggers = [Some("1557.543"), overlapping.then_some("1557.551")];
-    for trigger in triggers.into_iter().flatten() {
-        let mut modify = make_modify_cmd(&order, Some(old_oid));
-        modify.quantity = None;
-        modify.price = None;
-        modify.trigger_price = Some(Price::from(trigger));
+    for modify in modifies {
         *state.command_response_override.lock().await = Some(json!({
             "status": "ok", "response": {"type": "modify", "data": {"statuses": ["success"]}}
         }));
@@ -7342,6 +7363,7 @@ async fn test_modify_order_rejection_does_not_mark_pending_modify() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.modify_order(cmd).unwrap();
@@ -7414,6 +7436,7 @@ async fn test_modify_order_inner_error_clears_pending_modify() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.modify_order(cmd).unwrap();
@@ -7477,6 +7500,7 @@ async fn test_modify_order_post_error_preserves_pending_modify() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.modify_order(cmd).unwrap();
@@ -7961,6 +7985,7 @@ async fn test_generate_order_status_report_suppresses_old_leg_cancel_during_modi
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     client.modify_order(modify).unwrap();
 
@@ -8040,6 +8065,7 @@ async fn test_generate_order_status_report_forwards_old_leg_fill_during_modify(
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     client.modify_order(modify).unwrap();
 
@@ -8076,6 +8102,7 @@ fn make_cancel_entry(coid: ClientOrderId, voi: VenueOrderId) -> CancelOrder {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     )
 }
 
@@ -8150,6 +8177,7 @@ async fn test_batch_cancel_orders_per_item_error_emits_cancel_rejected() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.batch_cancel_orders(batch).unwrap();
@@ -8201,6 +8229,7 @@ async fn test_batch_cancel_orders_short_statuses_emit_no_cancel_rejected() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.batch_cancel_orders(batch).unwrap();
@@ -8242,6 +8271,7 @@ async fn test_batch_cancel_orders_post_error_emits_no_cancel_rejected() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.batch_cancel_orders(batch).unwrap();
@@ -8280,6 +8310,7 @@ async fn test_batch_cancel_orders_missing_asset_index_denies_only_invalid_entry(
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     let batch = BatchCancelOrders::new(
@@ -8295,6 +8326,7 @@ async fn test_batch_cancel_orders_missing_asset_index_denies_only_invalid_entry(
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.batch_cancel_orders(batch).unwrap();
@@ -8335,6 +8367,7 @@ async fn test_batch_cancel_orders_invalid_venue_id_denies_only_invalid_entry() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     let batch = BatchCancelOrders::new(
@@ -8350,6 +8383,7 @@ async fn test_batch_cancel_orders_invalid_venue_id_denies_only_invalid_entry() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.batch_cancel_orders(batch).unwrap();
@@ -8409,6 +8443,7 @@ fn accept_order_in_cache(
         UUID4::new(),
         UnixNanos::default(),
         UnixNanos::default(),
+        None,
     );
     order = cache
         .borrow_mut()
@@ -8426,6 +8461,7 @@ fn accept_order_in_cache(
         UnixNanos::default(),
         UnixNanos::default(),
         false,
+        None,
     );
     order = cache
         .borrow_mut()
@@ -8446,6 +8482,7 @@ fn make_cancel_all_cmd(instrument_id: &str, side: OrderSide) -> CancelAllOrders 
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     )
 }
 
@@ -8630,6 +8667,7 @@ async fn test_cancel_all_orders_missing_asset_index_denies_each_order() {
             UUID4::new(),
             UnixNanos::default(),
             UnixNanos::default(),
+            None,
         );
         cache
             .borrow_mut()
@@ -8651,6 +8689,7 @@ async fn test_cancel_all_orders_missing_asset_index_denies_each_order() {
             UnixNanos::default(),
             UnixNanos::default(),
             false,
+            None,
         );
         let _order = cache
             .borrow_mut()
@@ -8706,6 +8745,7 @@ async fn test_cancel_order_post_error_emits_no_cancel_rejected() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.cancel_order(cmd).unwrap();
@@ -8741,6 +8781,7 @@ async fn test_cancel_order_missing_asset_index_emits_cancel_denied() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.cancel_order(cmd).unwrap();
@@ -8779,6 +8820,7 @@ async fn test_cancel_order_invalid_venue_id_emits_cancel_denied() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.cancel_order(cmd).unwrap();
@@ -8833,6 +8875,7 @@ async fn test_cancel_order_missing_emits_cancel_rejected() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.cancel_order(cmd).unwrap();
@@ -8883,6 +8926,7 @@ fn make_query_order_cmd(
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     )
 }
 
@@ -8901,6 +8945,7 @@ fn query_recovery_order() -> OrderAny {
             UnixNanos::default(),
             UnixNanos::default(),
             false,
+            None,
         )))
         .unwrap();
     order
@@ -8921,6 +8966,7 @@ fn query_pending_cancel_order() -> OrderAny {
             ts,
             false,
             order.venue_order_id(),
+            None,
         )))
         .unwrap();
     order
@@ -8963,6 +9009,7 @@ fn query_recovery_submitted_order() -> OrderAny {
             UUID4::new(),
             UnixNanos::default(),
             UnixNanos::default(),
+            None,
         )))
         .unwrap();
     order
@@ -9784,6 +9831,7 @@ async fn test_query_order_recovery_discards_changed_binding(#[case] transition: 
             coid,
             VenueOrderId::from("900029"),
             Quantity::from("0.00200"),
+            None,
         );
     }
 
@@ -9808,6 +9856,7 @@ async fn test_query_order_recovery_discards_changed_binding(#[case] transition: 
             None,
             None,
             false,
+            None,
         );
         engine.process(&OrderEventAny::Updated(update));
         let current = cache.borrow().order(&coid).unwrap().clone();
@@ -10226,6 +10275,7 @@ async fn test_generated_filled_report_checks_overlapping_fill(
             None,
             None,
             None,
+            None,
         ))
         .await
         .unwrap();
@@ -10380,6 +10430,7 @@ async fn test_periodic_order_reconciliation_handles_deferred_fill_evidence(
                 first.ts_init,
                 false,
                 Some(first.venue_order_id),
+                None,
             )));
             assert_eq!(
                 cache.borrow().order(&coid).unwrap().status(),
@@ -10560,6 +10611,7 @@ async fn test_query_order_excluded_orders_keep_existing_path(#[case] exclusion: 
                 coid,
                 VenueOrderId::from("900029"),
                 Quantity::from("0.00200"),
+                None,
             );
         }
         "untracked" => dispatch.cleanup_terminal(&coid),
@@ -10640,6 +10692,7 @@ fn query_recovery_update(order: &OrderAny, oid: &str) -> OrderUpdated {
         None,
         None,
         false,
+        None,
     )
 }
 
@@ -11177,6 +11230,7 @@ async fn test_query_order_suppresses_old_leg_cancel_during_modify() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     client.modify_order(modify).unwrap();
 
@@ -11263,6 +11317,7 @@ async fn test_query_order_forwards_old_leg_fill_during_modify() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     client.modify_order(modify).unwrap();
 
@@ -11715,6 +11770,7 @@ fn make_submit_list_cmd(id: &str, orders: &[OrderAny], params: Option<Params>) -
         UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     )
 }
 
@@ -11825,6 +11881,7 @@ fn make_submit_cmd_with_params(order: &OrderAny, params: Params) -> SubmitOrder 
         UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     )
 }
 
@@ -11843,6 +11900,7 @@ fn make_modify_cmd(order: &OrderAny, venue_order_id: Option<VenueOrderId>) -> Mo
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     )
 }
 
@@ -12160,6 +12218,7 @@ async fn test_submit_order_list_after_stop_emits_denied() {
         UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     );
 
     client.submit_order_list(cmd).unwrap();
@@ -12256,6 +12315,7 @@ async fn test_submit_denies_unsupported_outcome_order_type(#[case] batch: bool) 
                 UUID4::new(),
                 UnixNanos::default(),
                 None,
+                None,
             ))
             .unwrap();
     } else {
@@ -12334,6 +12394,7 @@ async fn test_submit_order_list_denies_outcome_reduce_only() {
         UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     );
 
     client.submit_order_list(cmd).unwrap();
@@ -12382,6 +12443,7 @@ async fn test_submit_order_closed_order_returns_silently() {
         UUID4::new(),
         UnixNanos::default(),
         UnixNanos::default(),
+        None,
     );
     order.apply(OrderEventAny::Submitted(submitted)).unwrap();
     let accepted = OrderAccepted::new(
@@ -12395,6 +12457,7 @@ async fn test_submit_order_closed_order_returns_silently() {
         UnixNanos::default(),
         UnixNanos::default(),
         false,
+        None,
     );
     order.apply(OrderEventAny::Accepted(accepted)).unwrap();
     let filled = OrderFilled::new(
@@ -12417,6 +12480,7 @@ async fn test_submit_order_closed_order_returns_silently() {
         false,
         None,
         Some(Money::new(0.0, Currency::USD())),
+        None,
         None,
     );
     order.apply(OrderEventAny::Filled(filled)).unwrap();
@@ -13915,6 +13979,7 @@ async fn test_submit_order_list_quote_quantity_converts_size_from_cached_quote()
         UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     );
 
     client.submit_order_list(cmd).unwrap();
@@ -14172,6 +14237,7 @@ fn open_limit_order_with_filled_qty(
         UUID4::new(),
         UnixNanos::default(),
         UnixNanos::default(),
+        None,
     );
     order = cache
         .borrow_mut()
@@ -14189,6 +14255,7 @@ fn open_limit_order_with_filled_qty(
         UnixNanos::default(),
         UnixNanos::default(),
         false,
+        None,
     );
     order = cache
         .borrow_mut()
@@ -14216,6 +14283,7 @@ fn open_limit_order_with_filled_qty(
             false,
             None,
             Some(Money::new(0.0, Currency::USD())),
+            None,
             None,
         );
         order = cache
@@ -14263,6 +14331,7 @@ async fn test_modify_order_qty_at_filled_emits_modify_denied() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.modify_order(cmd).unwrap();
@@ -14324,6 +14393,7 @@ async fn test_modify_order_subtracts_filled_from_target_total() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     client.modify_order(cmd).unwrap();
 
@@ -14417,6 +14487,7 @@ async fn test_submit_order_list_per_order_inner_error_rejects_only_failing() {
         UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     );
 
     client.submit_order_list(cmd).unwrap();
@@ -14491,6 +14562,7 @@ async fn test_submit_order_list_single_inner_error_rejects_entire_batch() {
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
     );
 
@@ -14688,6 +14760,7 @@ fn add_normal_tpsl_bracket(
         UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     );
 
     (cmd, cid_p, cid_tp, cid_sl)
@@ -14838,6 +14911,7 @@ async fn test_submit_order_list_market_parent_derives_price_from_quote() {
         UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     );
 
     client.submit_order_list(cmd).unwrap();
@@ -14911,6 +14985,7 @@ async fn test_submit_order_list_market_no_quote_emits_denied() {
         UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     );
 
     client.submit_order_list(cmd).unwrap();
@@ -15065,6 +15140,7 @@ async fn test_submit_order_list_market_bracket_no_quote_denies_children() {
         UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     );
 
     client.submit_order_list(cmd).unwrap();
@@ -15325,6 +15401,7 @@ async fn test_restored_unsupported_stop_with_resting_entry(#[case] entry_fills: 
                 UnixNanos::default(),
                 None,
                 None, // correlation_id
+                None, // causation_id
             ))
             .unwrap();
     }
@@ -15919,11 +15996,19 @@ async fn test_restored_venue_child_fill_cancels_staged_sibling() {
     send_held_order_fill(&state, "SL", 901, "0.0001");
     send_held_order_fill(&state, "P", 900, "0.0001");
     let mut canceled_ids = Vec::new();
+    let mut canceled_causations = Vec::new();
+    let mut sl_fill_event_id = None;
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             match rx.recv().await.unwrap() {
                 ExecutionEvent::Order(OrderEventAny::Canceled(event)) => {
                     canceled_ids.push(event.client_order_id);
+                    canceled_causations.push(event.causation_id);
+                }
+                ExecutionEvent::Order(OrderEventAny::Filled(event))
+                    if event.client_order_id == ClientOrderId::from("O-HELD-SL") =>
+                {
+                    sl_fill_event_id = Some(event.event_id);
                 }
                 ExecutionEvent::Order(OrderEventAny::Filled(event))
                     if event.client_order_id == ClientOrderId::from("O-HELD-P") =>
@@ -15955,8 +16040,59 @@ async fn test_restored_venue_child_fill_cancels_staged_sibling() {
     let late_submitted_ids = drain_submitted_ids(&mut rx);
 
     assert_eq!(canceled_ids, [ClientOrderId::from("O-HELD-TP")]);
+    assert!(sl_fill_event_id.is_some());
+    assert_eq!(
+        canceled_causations,
+        [sl_fill_event_id],
+        "Restored child fill canceling staged sibling must propagate the parent fill event ID",
+    );
     assert_eq!(request_count, 1);
     assert_eq!(late_submitted_ids, [ClientOrderId::from("O-HELD-MARKER")]);
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_restored_venue_child_filled_marker_cancels_staged_sibling_with_none_causation() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+    add_held_bracket_to_cache(&cache, "HYPERLIQUID-001", OrderStatus::Accepted);
+    add_held_child_status(&state, "SL", "open").await;
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let mut sl_marker = historical_order("BTC", 901);
+    sl_marker["order"]["side"] = json!("A");
+    sl_marker["order"]["origSz"] = json!("0.0001");
+    sl_marker["order"]["sz"] = json!("0.0");
+    sl_marker["order"]["cloid"] = json!(held_bracket_cloid("SL"));
+    sl_marker["status"] = json!("filled");
+    sl_marker["statusTimestamp"] = json!(get_atomic_clock_realtime().get_time_ns().as_millis());
+    state
+        .stream_frames
+        .send(json!({"channel": "orderUpdates", "data": [sl_marker]}))
+        .unwrap();
+
+    let canceled = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let ExecutionEvent::Order(OrderEventAny::Canceled(event)) = rx.recv().await.unwrap()
+            {
+                break event;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    client.disconnect().await.unwrap();
+
+    assert_eq!(canceled.client_order_id, ClientOrderId::from("O-HELD-TP"));
+    assert_eq!(
+        canceled.causation_id, None,
+        "Status-only Filled marker emits no OrderFilled so staged sibling cancel must leave causation None",
+    );
 }
 
 #[rstest]
@@ -15983,6 +16119,7 @@ async fn test_connect_cancels_held_child_when_cached_sibling_closed(#[case] sibl
         UUID4::new(),
         UnixNanos::default(),
         UnixNanos::default(),
+        None,
     );
 
     let accepted = OrderAccepted::new(
@@ -15996,6 +16133,7 @@ async fn test_connect_cancels_held_child_when_cached_sibling_closed(#[case] sibl
         UnixNanos::default(),
         UnixNanos::default(),
         false,
+        None,
     );
 
     let closed = if sibling_filled {
@@ -16110,6 +16248,7 @@ async fn test_connect_cancels_held_child_when_submitted_sibling_closed_at_venue(
         UUID4::new(),
         UnixNanos::default(),
         UnixNanos::default(),
+        None,
     );
 
     cache
@@ -16668,6 +16807,7 @@ fn add_bracket_to_cache(cache: &Rc<RefCell<Cache>>, bracket: &HeldBracket) {
         UUID4::new(),
         UnixNanos::default(),
         UnixNanos::default(),
+        None,
     );
 
     parent.apply(OrderEventAny::Submitted(submitted)).unwrap();
@@ -16683,6 +16823,7 @@ fn add_bracket_to_cache(cache: &Rc<RefCell<Cache>>, bracket: &HeldBracket) {
         UnixNanos::default(),
         UnixNanos::default(),
         false,
+        None,
     );
 
     if parent_status != OrderStatus::Submitted {
@@ -16871,6 +17012,7 @@ async fn test_connect_restores_market_parent_bracket(
         UUID4::new(),
         UnixNanos::default(),
         UnixNanos::default(),
+        None,
     );
     parent.apply(OrderEventAny::Submitted(submitted)).unwrap();
     let accepted = OrderAccepted::new(
@@ -16884,6 +17026,7 @@ async fn test_connect_restores_market_parent_bracket(
         UnixNanos::default(),
         UnixNanos::default(),
         false,
+        None,
     );
     parent.apply(OrderEventAny::Accepted(accepted)).unwrap();
     let parent = OrderAny::Market(parent);
@@ -17143,6 +17286,7 @@ async fn test_query_account_perp_endpoint_failure_emits_no_state() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     client.query_account(cmd).unwrap();
 
@@ -17190,6 +17334,7 @@ async fn test_generate_order_status_reports_retains_open_reports_outside_time_ra
         None,
         None,
         None,
+        None,
     );
     let reports = generate_order_reports(&client, &cmd_all, worker)
         .await
@@ -17205,6 +17350,7 @@ async fn test_generate_order_status_reports_retains_open_reports_outside_time_ra
         true,
         Some(InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT)),
         Some(cutoff),
+        None,
         None,
         None,
         None,
@@ -17226,6 +17372,7 @@ async fn test_generate_order_status_reports_retains_open_reports_outside_time_ra
         Some(end),
         None,
         None,
+        None,
     );
     let reports = generate_order_reports(&client, &cmd_end, worker)
         .await
@@ -17240,6 +17387,7 @@ async fn test_generate_order_status_reports_retains_open_reports_outside_time_ra
         Some(InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT)),
         Some(cutoff),
         Some(end),
+        None,
         None,
         None,
     );
@@ -17307,6 +17455,7 @@ async fn test_generate_fill_reports_filters_time_range(#[values(false, true)] wo
         None,
         None,
         None,
+        None,
     );
     let reports = generate_fills(&client, cmd_none, worker).await.unwrap();
     assert_eq!(reports.len(), 3, "no filter must return every fill");
@@ -17317,6 +17466,7 @@ async fn test_generate_fill_reports_filters_time_range(#[values(false, true)] wo
         None,
         None,
         Some(cutoff),
+        None,
         None,
         None,
         None,
@@ -17333,6 +17483,7 @@ async fn test_generate_fill_reports_filters_time_range(#[values(false, true)] wo
         Some(end),
         None,
         None,
+        None,
     );
     let reports = generate_fills(&client, cmd_end, worker).await.unwrap();
     assert_eq!(reports.len(), 2);
@@ -17344,6 +17495,7 @@ async fn test_generate_fill_reports_filters_time_range(#[values(false, true)] wo
         None,
         Some(cutoff),
         Some(end),
+        None,
         None,
         None,
     );
@@ -17381,6 +17533,7 @@ async fn test_generate_fill_reports_resolves_cached_client_order_id(
     let cmd = GenerateFillReports::new(
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
         None,
@@ -17464,6 +17617,7 @@ async fn test_generate_fill_reports_recognizes_position_fills_after_order_purge(
     let cmd = GenerateFillReports::new(
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
         None,
@@ -19584,6 +19738,7 @@ async fn test_generate_mass_status_skips_excluded_open_order_before_decoding() {
         None,
         None,
         None,
+        None,
     );
 
     let periodic = client.generate_order_status_reports(&cmd).await;
@@ -20480,7 +20635,11 @@ async fn test_command_venue_rejection_preserves_reason_once(
         let mut expected_causes = Vec::new();
 
         match command {
-            "submit" => client.submit_order(make_submit_cmd(&orders[0])).unwrap(),
+            "submit" => {
+                let command = make_submit_cmd(&orders[0]);
+                expected_causes.push(command.command_id);
+                client.submit_order(command).unwrap();
+            }
             "modify" => {
                 let command = make_modify_cmd(&orders[0], Some(VenueOrderId::from("81234")));
                 expected_causes.push(command.command_id);
@@ -20503,6 +20662,9 @@ async fn test_command_venue_rejection_preserves_reason_once(
                     orders.iter().map(Order::client_order_id).collect(),
                     UnixNanos::default(),
                 );
+
+                let command_id = UUID4::new();
+                expected_causes.extend(orders.iter().map(|_| command_id));
                 client
                     .submit_order_list(SubmitOrderList::new(
                         order.trader_id(),
@@ -20513,8 +20675,9 @@ async fn test_command_venue_rejection_preserves_reason_once(
                         None,
                         None,
                         None,
-                        UUID4::new(),
+                        command_id,
                         UnixNanos::default(),
+                        None,
                         None,
                     ))
                     .unwrap();
@@ -20541,6 +20704,7 @@ async fn test_command_venue_rejection_preserves_reason_once(
                         UnixNanos::default(),
                         None,
                         None,
+                        None,
                     ))
                     .unwrap();
             }
@@ -20565,7 +20729,10 @@ async fn test_command_venue_rejection_preserves_reason_once(
                     OrderEventAny::Rejected(rejected) if matches!(command, "submit" | "list") => {
                         assert_eq!(rejected.reason.as_str(), reason);
                         assert!(!rejected.reconciliation);
-                        assert_eq!(rejected.causation_id, None);
+                        assert_eq!(
+                            rejected.causation_id,
+                            expected_causes.get(outcomes.len()).copied()
+                        );
                         outcomes.push(OrderEventAny::Rejected(rejected));
                     }
                     OrderEventAny::ModifyRejected(rejected) if command == "modify" => {
@@ -20647,6 +20814,7 @@ async fn test_command_after_stop_emits_denial(#[case] command: &str) {
                 )],
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -20882,6 +21050,7 @@ async fn test_companion_fills_keep_known_reduce_only_cloid(
             UUID4::new(),
             ts_init,
             ts_init,
+            None,
         )))
         .unwrap();
 
@@ -20898,6 +21067,7 @@ async fn test_companion_fills_keep_known_reduce_only_cloid(
                 ts_init,
                 ts_init,
                 false,
+                None,
             )))
             .unwrap();
     }
@@ -20939,6 +21109,7 @@ async fn test_companion_fills_keep_known_reduce_only_cloid(
         None,
         None,
         Some(probe.command_id),
+        None,
     );
 
     let fills = if worker {
@@ -21207,6 +21378,7 @@ async fn test_report_tasks_match_inline_fields() {
         None,
         None,
         None,
+        None,
     );
 
     let fills = GenerateFillReports::new(
@@ -21218,12 +21390,14 @@ async fn test_report_tasks_match_inline_fields() {
         Some(UnixNanos::from(1_700_000_000_000_000_000_u64)),
         None,
         None,
+        None,
     );
 
     let positions = GeneratePositionStatusReports::new(
         UUID4::new(),
         UnixNanos::default(),
         instrument,
+        None,
         None,
         None,
         None,
@@ -21343,7 +21517,7 @@ async fn test_order_report_task_finishes_with_current_modify_state(
     let task = client.generate_order_status_report_task(&command).unwrap();
     tokio::spawn(task.collection).await.unwrap();
 
-    dispatch.mark_pending_modify(coid, old_oid, Quantity::from("0.2"));
+    dispatch.mark_pending_modify(coid, old_oid, Quantity::from("0.2"), None);
 
     if transition != "pending" && transition != "newer" {
         dispatch.clear_pending_modify(&coid);
@@ -21424,7 +21598,7 @@ async fn test_order_report_task_finishes_accepted_with_current_binding(
     assert!(rx.try_recv().is_err());
     let current_oid = VenueOrderId::from(if superseded { "103" } else { "101" });
     dispatch.record_venue_order_id(coid, current_oid);
-    dispatch.mark_pending_modify(coid, current_oid, Quantity::from("0.2"));
+    dispatch.mark_pending_modify(coid, current_oid, Quantity::from("0.2"), None);
     let result = (task.finish)();
 
     if superseded {
@@ -21545,6 +21719,7 @@ async fn test_report_task_uses_instruments_before_connect(#[values(false, true)]
         None,
         None,
         None,
+        None,
     );
 
     let reports = generate_fills(&client, command, worker).await.unwrap();
@@ -21647,6 +21822,7 @@ async fn test_live_execution_report_tasks(#[case] environment: HyperliquidEnviro
         None,
         None,
         None,
+        None,
     );
 
     let fills = GenerateFillReports::new(
@@ -21658,12 +21834,14 @@ async fn test_live_execution_report_tasks(#[case] environment: HyperliquidEnviro
         None,
         None,
         None,
+        None,
     );
 
     let positions = GeneratePositionStatusReports::new(
         UUID4::new(),
         UnixNanos::default(),
         instrument,
+        None,
         None,
         None,
         None,
@@ -21752,6 +21930,7 @@ async fn test_report_tasks_preserve_collection_errors(#[case] kind: &str, #[case
                 None,
                 None,
                 None,
+                None,
             );
             (
                 client
@@ -21773,6 +21952,7 @@ async fn test_report_tasks_preserve_collection_errors(#[case] kind: &str, #[case
                 None,
                 None,
                 None,
+                None,
             );
             (
                 client.generate_fill_reports(cmd.clone()).await.unwrap_err(),
@@ -21785,6 +21965,7 @@ async fn test_report_tasks_preserve_collection_errors(#[case] kind: &str, #[case
             let cmd = GeneratePositionStatusReports::new(
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
                 None,
@@ -21828,7 +22009,7 @@ async fn test_canceled_report_task_never_promotes_replacement() {
     let dispatch = client.ws_dispatch_state();
     dispatch.register_context(OrderContext::from(&order));
     dispatch.record_venue_order_id(coid, VenueOrderId::from("101"));
-    dispatch.mark_pending_modify(coid, VenueOrderId::from("101"), Quantity::from("0.2"));
+    dispatch.mark_pending_modify(coid, VenueOrderId::from("101"), Quantity::from("0.2"), None);
     let cmd = make_status_report_cmd(Some(coid), None);
     let task = client.generate_order_status_report_task(&cmd).unwrap();
     state.pause_next_info.store(true, Ordering::Release);
@@ -22292,6 +22473,7 @@ async fn test_execution_product_scope_denies_order_commands(
                 UUID4::new(),
                 UnixNanos::default(),
                 None,
+                None,
             );
             client.submit_order_list(cmd).unwrap();
         }
@@ -22314,6 +22496,7 @@ async fn test_execution_product_scope_denies_order_commands(
                 vec![cancel],
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             );
@@ -22390,6 +22573,7 @@ async fn test_execution_product_scope_batch_cancel_keeps_allowed_entries() {
         ],
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -23039,6 +23223,7 @@ async fn test_perp_dexes_scope_treats_excluded_dex_as_outside_report_coverage() 
             UnixNanos::default(),
             UnixNanos::default(),
             false,
+            None,
         )))
         .unwrap();
 

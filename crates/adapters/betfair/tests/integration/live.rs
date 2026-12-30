@@ -1628,6 +1628,7 @@ async fn modify_quantity_reduction_updates_qty() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
     msgbus::send_trading_command(
         MessagingSwitchboard::exec_engine_queue_execute(),
@@ -2526,6 +2527,7 @@ async fn reports_reflect_replacement_history(
             None,
             None,
             None,
+            None,
         );
         h.mock_state.betting_request_params.lock().clear();
         let reports = h.generate_order_status_reports(&command).await;
@@ -2565,6 +2567,7 @@ async fn reports_reflect_replacement_history(
             Some(VenueOrderId::from("240808766933")),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         );

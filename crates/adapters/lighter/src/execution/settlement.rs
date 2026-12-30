@@ -501,8 +501,18 @@ async fn collect_settlement(
         u32::from(lifecycle.price_decimals),
     );
 
-    let order_command =
-        GenerateOrderStatusReports::new(UUID4::new(), now, false, Some(id), None, None, None, None);
+    let order_command = GenerateOrderStatusReports::new(
+        UUID4::new(),
+        now,
+        false,
+        Some(id),
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+
     let mut orders = client.collect_order_status_reports(&order_command).await;
     if let Some(e) = orders.error.take() {
         return Err(e);
@@ -528,6 +538,7 @@ async fn collect_settlement(
         start.is_none().then_some(id),
         None,
         start,
+        None,
         None,
         None,
         None,
@@ -2872,6 +2883,7 @@ mod tests {
             UnixNanos::default(),
             false,
             true,
+            None,
         );
 
         cache
@@ -3416,6 +3428,7 @@ mod tests {
             payout_time,
             false,
             Some(instrument_id),
+            None,
             None,
             None,
             None,

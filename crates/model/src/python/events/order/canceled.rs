@@ -31,7 +31,7 @@ impl OrderCanceled {
     /// Represents an event where an order has been canceled at the trading venue.
     #[expect(clippy::too_many_arguments)]
     #[new]
-    #[pyo3(signature = (trader_id, strategy_id, instrument_id, client_order_id, event_id, ts_event, ts_init, reconciliation, venue_order_id=None, account_id=None, reason=None))]
+    #[pyo3(signature = (trader_id, strategy_id, instrument_id, client_order_id, event_id, ts_event, ts_init, reconciliation, venue_order_id=None, account_id=None, reason=None, causation_id=None))]
     fn py_new(
         trader_id: TraderId,
         strategy_id: StrategyId,
@@ -44,6 +44,7 @@ impl OrderCanceled {
         venue_order_id: Option<VenueOrderId>,
         account_id: Option<AccountId>,
         reason: Option<&str>,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self::new(
             trader_id,
@@ -57,6 +58,7 @@ impl OrderCanceled {
             venue_order_id,
             account_id,
             reason.map(Ustr::from),
+            causation_id,
         )
     }
 

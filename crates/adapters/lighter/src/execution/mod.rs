@@ -1661,6 +1661,7 @@ impl LighterExecutionClient {
         &self,
         order: &OrderAny,
         params: Option<&Params>,
+        command_id: UUID4,
         action: &str,
     ) -> Option<CreateOrderPlan> {
         if order.is_closed() {
@@ -1675,18 +1676,23 @@ impl LighterExecutionClient {
             .cloned();
 
         if let Some(reason) = local_submit_denial_reason(order, cached_instrument.as_ref()) {
-            self.emitter.emit_order_denied(order, &reason.to_string());
+            self.emitter
+                .emit_order_denied(order, &reason.to_string(), Some(command_id));
             return None;
         }
 
         match self.prepare_create_order_plan(order, params) {
-            Ok(plan) => Some(plan),
+            Ok(mut plan) => {
+                plan.command_id = Some(command_id);
+                Some(plan)
+            }
             Err(e) => {
                 let reason = OrderDeniedReason::ValidationFailed {
                     detail: format!("Lighter {action} failed: {e}"),
                 };
 
-                self.emitter.emit_order_denied(order, &reason.to_string());
+                self.emitter
+                    .emit_order_denied(order, &reason.to_string(), Some(command_id));
                 None
             }
         }
@@ -2013,9 +2019,12 @@ impl ExecutionClient for LighterExecutionClient {
 
         let order = self.core.cache().try_order_owned(&cmd.client_order_id)?;
 
-        let Some(plan) =
-            self.prepare_single_order_or_deny(&order, cmd.params.as_ref(), "submit_order")
-        else {
+        let Some(plan) = self.prepare_single_order_or_deny(
+            &order,
+            cmd.params.as_ref(),
+            cmd.command_id,
+            "submit_order",
+        ) else {
             return Ok(());
         };
 
@@ -2024,7 +2033,8 @@ impl ExecutionClient for LighterExecutionClient {
                 detail: format!("Lighter submit_order failed: {e:#}"),
             };
 
-            self.emitter.emit_order_denied(&order, &reason.to_string());
+            self.emitter
+                .emit_order_denied(&order, &reason.to_string(), Some(cmd.command_id));
         }
 
         Ok(())
@@ -2044,7 +2054,13 @@ impl ExecutionClient for LighterExecutionClient {
         if orders.iter().any(is_grouped_order) {
             let result = self
                 .prepare_create_group_plan(&orders, cmd.params.as_ref())
-                .and_then(|plan| {
+                .and_then(|mut plan| {
+                    plan.command_id = Some(cmd.command_id);
+
+                    for leg in &mut plan.orders {
+                        leg.command_id = Some(cmd.command_id);
+                    }
+
                     let context = self.fanout_dispatch_context(credential)?;
                     self.spawn_task("submit_grouped_orders", async move {
                         context
@@ -2058,8 +2074,10 @@ impl ExecutionClient for LighterExecutionClient {
 
             if let Err(e) = result {
                 let reason = grouped_submit_denial_reason(&e);
+
                 for order in &orders {
-                    self.emitter.emit_order_denied(order, &reason);
+                    self.emitter
+                        .emit_order_denied(order, &reason, Some(cmd.command_id));
                 }
             }
 
@@ -2069,9 +2087,12 @@ impl ExecutionClient for LighterExecutionClient {
         let mut plans = Vec::with_capacity(orders.len());
 
         for order in orders {
-            if let Some(plan) =
-                self.prepare_single_order_or_deny(&order, cmd.params.as_ref(), "submit_order_list")
-            {
+            if let Some(plan) = self.prepare_single_order_or_deny(
+                &order,
+                cmd.params.as_ref(),
+                cmd.command_id,
+                "submit_order_list",
+            ) {
                 plans.push(plan);
             }
         }
@@ -2179,6 +2200,8 @@ impl ExecutionClient for LighterExecutionClient {
                             command_id,
                             emit,
                         );
+                    } else {
+                        self.dispatch.mark_cancel_ambiguous(&plan.client_order_id);
                     }
 
                     BatchOrderPlan::Cancel(plan, emit)
@@ -2681,6 +2704,7 @@ impl ExecutionClient for LighterExecutionClient {
             None,
             None,
             None,
+            None,
         );
 
         order_cmd.log_receipt_level = LogLevel::Debug;
@@ -2694,10 +2718,19 @@ impl ExecutionClient for LighterExecutionClient {
             None,
             None,
             None,
+            None,
         );
 
-        let position_cmd =
-            GeneratePositionStatusReports::new(UUID4::new(), ts_init, None, None, None, None, None);
+        let position_cmd = GeneratePositionStatusReports::new(
+            UUID4::new(),
+            ts_init,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
 
         let startup_markets: AHashSet<_> = instrument_ids.iter().copied().collect();
 
@@ -3188,6 +3221,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::from(17),
             UnixNanos::from(23),
+            None,
         );
 
         emitter
@@ -3211,6 +3245,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::from(29),
             UnixNanos::from(31),
+            None,
         );
 
         emitter
@@ -4605,6 +4640,7 @@ mod fixtures {
             UnixNanos::default(),
             UnixNanos::default(),
             false,
+            None,
         ));
         cache.borrow_mut().update_order(&accepted).unwrap();
 
@@ -4636,7 +4672,7 @@ mod fixtures {
         venue_order_id: VenueOrderId,
         causation_id: Option<UUID4>,
     ) {
-        let mut pending_cancel = OrderPendingCancel::new(
+        let pending_cancel = OrderPendingCancel::new(
             trader_id(),
             strategy_id(),
             instrument_id,
@@ -4647,9 +4683,9 @@ mod fixtures {
             UnixNanos::default(),
             false,
             Some(venue_order_id),
+            causation_id,
         );
 
-        pending_cancel.causation_id = causation_id;
         cache
             .borrow_mut()
             .update_order(&OrderEventAny::PendingCancel(pending_cancel))
@@ -4684,6 +4720,7 @@ mod fixtures {
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
         )
     }
@@ -5127,6 +5164,7 @@ mod fixtures {
             batch_id: None,
             connection_epoch: 0,
             kind: PendingSendTxKind::Create {
+                command_id: None,
                 order: Box::new(order.clone()),
                 client_order_index,
             },
@@ -5255,6 +5293,7 @@ mod fixtures {
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         );
@@ -5475,6 +5514,7 @@ mod fixtures {
             UUID4::new(),
             UnixNanos::from(1),
             UnixNanos::from(1),
+            None,
         )));
         (rig, cache, engine, frame)
     }
@@ -5717,6 +5757,7 @@ mod fixtures {
             UnixNanos::default(),
             None,
             None,
+            None,
         )
     }
 
@@ -5942,6 +5983,7 @@ mod fixtures {
             Some(rig.instrument_id),
             Some(rig.cloid),
             Some(venue),
+            None,
             None,
             None,
         )

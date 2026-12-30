@@ -211,7 +211,7 @@ impl PolymarketExecutionClient {
     }
 
     pub(super) fn cancel_all_orders_command(&self, cmd: &CancelAllOrders) -> anyhow::Result<()> {
-        let command_id = cmd.command_id;
+        let command_id = cmd.causation_id.unwrap_or(cmd.command_id);
         let cache = self.core.cache();
         let side = cmd.order_side;
         let asset_id = if side.is_some() || self.config.signer_type == PolymarketSignerType::Session
@@ -650,7 +650,12 @@ pub(super) fn process_cancel_result(
     {
         // Tracked orders close from the user stream. An external order may shut down first
         if order_contexts.is_some_and(|contexts| contexts.get(&venue_order_id).is_none()) {
-            emitter.emit_order_canceled(order, Some(venue_order_id), clock.get_time_ns());
+            emitter.emit_order_canceled(
+                order,
+                Some(venue_order_id),
+                clock.get_time_ns(),
+                causation_id,
+            );
         }
 
         return;
@@ -927,7 +932,7 @@ mod tests {
         assert!(
             !state
                 .lock()
-                .begin_modify(client_order_id, venue_order_id, instrument_id,)
+                .begin_modify(client_order_id, venue_order_id, instrument_id, None)
         );
 
         tokio::spawn(async move {
@@ -939,7 +944,7 @@ mod tests {
         assert!(
             state
                 .lock()
-                .begin_modify(client_order_id, venue_order_id, instrument_id,)
+                .begin_modify(client_order_id, venue_order_id, instrument_id, None)
         );
     }
 

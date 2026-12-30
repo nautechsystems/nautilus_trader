@@ -238,6 +238,7 @@ impl LighterExecutionClient {
         validate_order_amount(&instrument, order.quantity(), price_ticks, price_precision)?;
 
         Ok(CreateOrderPlan {
+            command_id: None,
             order: order.clone(),
             market_index,
             base_amount,
@@ -320,6 +321,7 @@ impl LighterExecutionClient {
 
         prepare_group_bodies(grouping_type, &mut plans, self.config.use_gtd)?;
         Ok(CreateGroupPlan {
+            command_id: None,
             grouping_type,
             orders: plans,
         })
@@ -473,6 +475,8 @@ impl LighterExecutionClient {
             if let Some(command_id) = plan.command_id {
                 self.dispatch
                     .register_cancel_command(plan.client_order_id, command_id, *emit);
+            } else {
+                self.dispatch.mark_cancel_ambiguous(&plan.client_order_id);
             }
         }
 
@@ -1435,7 +1439,7 @@ pub(super) fn cancel_order_from_cancel_all(
         instrument_id: cmd.instrument_id,
         client_order_id,
         venue_order_id: None,
-        command_id: cmd.command_id,
+        command_id: cmd.causation_id.unwrap_or(cmd.command_id),
         ts_init: cmd.ts_init,
         params: cmd.params.clone(),
         correlation_id: cmd.correlation_id,
@@ -2086,6 +2090,7 @@ mod tests {
                         UnixNanos::default(),
                         None,
                         None,
+                        None,
                     )
                 })
                 .collect();
@@ -2099,6 +2104,7 @@ mod tests {
                     modifies,
                     UUID4::new(),
                     UnixNanos::default(),
+                    None,
                     None,
                     None,
                 ))
@@ -2358,6 +2364,7 @@ mod tests {
                 UUID4::new(),
                 UnixNanos::from(1),
                 UnixNanos::from(1),
+                None,
             )))
             .unwrap();
         order
@@ -2372,6 +2379,7 @@ mod tests {
                 UnixNanos::from(2),
                 UnixNanos::from(2),
                 false,
+                None,
             )))
             .unwrap();
         order
@@ -2386,6 +2394,7 @@ mod tests {
                 false,
                 Some(VenueOrderId::from("888")),
                 Some(account_id()),
+                None,
                 None,
             )))
             .unwrap();
@@ -2799,6 +2808,7 @@ mod tests {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             )
         });
 
@@ -2858,6 +2868,7 @@ mod tests {
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         );
@@ -2944,6 +2955,7 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         );
 
         let plans = client.prepare_oco_cancel_plans(&command).unwrap();
@@ -3025,6 +3037,7 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         );
 
         client.dispatch.remove_pending_sendtx_by_hash(
@@ -3103,6 +3116,7 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         );
 
         let error = client.prepare_modify_order_plan(&command).err().unwrap();
@@ -3139,6 +3153,7 @@ mod tests {
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         );
@@ -3255,6 +3270,7 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         );
 
         client.cancel_order(command).unwrap();
@@ -3305,6 +3321,7 @@ mod tests {
                 Some(venue_order_id),
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -3365,6 +3382,7 @@ mod tests {
             venue_order_id,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         );
@@ -3515,6 +3533,7 @@ mod tests {
                     UnixNanos::default(),
                     false,
                     Some(venue_order_id),
+                    None,
                 ))
             } else {
                 TestOrderEventStubs::canceled(&order, account, Some(venue_order_id))
@@ -3533,6 +3552,7 @@ mod tests {
                 order_side,
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -3632,6 +3652,7 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         );
 
         client.cancel_all_orders(command).unwrap();
@@ -3689,6 +3710,7 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         );
 
         client.cancel_order(command).unwrap();
@@ -3744,6 +3766,7 @@ mod tests {
                 Some(venue_order_id),
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             );
@@ -3909,6 +3932,7 @@ mod tests {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .unwrap();
         let event = recv_order_event(&mut rx).await;
@@ -3947,6 +3971,7 @@ mod tests {
                     vec![command.clone()],
                     UUID4::new(),
                     UnixNanos::default(),
+                    None,
                     None,
                     None,
                 ))
@@ -3996,6 +4021,7 @@ mod tests {
                     UnixNanos::default(),
                     None,
                     None,
+                    None,
                 )
             })
             .collect::<Vec<_>>();
@@ -4008,6 +4034,7 @@ mod tests {
             cancels.clone(),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         );
@@ -4097,7 +4124,7 @@ mod tests {
         let second_id = UUID4::new();
         cache_pending_cancel_order(&cache, order, venue_order_id, Some(first_id));
 
-        let mut pending = OrderPendingCancel::new(
+        let pending = OrderPendingCancel::new(
             trader_id(),
             strategy_id(),
             instrument_id,
@@ -4108,9 +4135,9 @@ mod tests {
             UnixNanos::default(),
             false,
             Some(venue_order_id),
+            Some(second_id),
         );
 
-        pending.causation_id = Some(second_id);
         cache
             .borrow_mut()
             .update_order(&OrderEventAny::PendingCancel(pending))
@@ -4126,6 +4153,7 @@ mod tests {
                 Some(venue_order_id),
                 command_id,
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             )
@@ -4146,6 +4174,7 @@ mod tests {
                 cancels.to_vec(),
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -4239,6 +4268,7 @@ mod tests {
                     UnixNanos::default(),
                     None,
                     None,
+                    None,
                 )
             })
             .collect::<Vec<_>>();
@@ -4251,6 +4281,7 @@ mod tests {
             cancels.clone(),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         );
@@ -4310,7 +4341,7 @@ mod tests {
         let causation_id = UUID4::new();
         let ts_init = UnixNanos::default();
 
-        let mut cmd = CancelAllOrders::new(
+        let cmd = CancelAllOrders::new(
             trader_id(),
             Some(client_id()),
             strategy_id(),
@@ -4320,9 +4351,8 @@ mod tests {
             ts_init,
             None,
             Some(correlation_id),
+            Some(causation_id),
         );
-
-        cmd.causation_id = Some(causation_id);
 
         let owner = StrategyId::from("S-002");
         let order_cmd = cancel_order_from_cancel_all(&cmd, client_order_id, owner);
@@ -4333,11 +4363,30 @@ mod tests {
         assert_eq!(order_cmd.instrument_id, instrument_id);
         assert_eq!(order_cmd.client_order_id, client_order_id);
         assert_eq!(order_cmd.venue_order_id, None);
-        assert_eq!(order_cmd.command_id, command_id);
+        assert_eq!(order_cmd.command_id, causation_id);
         assert_eq!(order_cmd.ts_init, ts_init);
         assert_eq!(order_cmd.params, None);
         assert_eq!(order_cmd.correlation_id, Some(correlation_id));
         assert_eq!(order_cmd.causation_id, Some(causation_id));
+
+        let direct_cmd = CancelAllOrders::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            instrument_id,
+            Some(OrderSide::Buy),
+            command_id,
+            ts_init,
+            None,
+            Some(correlation_id),
+            None,
+        );
+
+        let direct_order_cmd = cancel_order_from_cancel_all(&direct_cmd, client_order_id, owner);
+
+        assert_eq!(direct_order_cmd.command_id, command_id);
+        assert_eq!(direct_order_cmd.correlation_id, Some(correlation_id));
+        assert_eq!(direct_order_cmd.causation_id, None);
     }
 
     #[rstest]
@@ -4372,6 +4421,7 @@ mod tests {
                     UnixNanos::default(),
                     None,
                     None,
+                    None,
                 )
             })
             .collect();
@@ -4389,6 +4439,7 @@ mod tests {
                 modifies.clone(),
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -4480,6 +4531,7 @@ mod tests {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ));
         }
 
@@ -4493,6 +4545,7 @@ mod tests {
                 modifies.clone(),
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -4564,6 +4617,7 @@ mod tests {
                     UnixNanos::default(),
                     None,
                     None,
+                    None,
                 )
             })
             .collect();
@@ -4577,6 +4631,7 @@ mod tests {
                 modifies.clone(),
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -4667,6 +4722,7 @@ mod tests {
                 17.into(),
                 None,
                 None,
+                None,
             ));
             cancels.push(CancelOrder::new(
                 trader_id(),
@@ -4677,6 +4733,7 @@ mod tests {
                 Some(venue),
                 cause,
                 19.into(),
+                None,
                 None,
                 None,
             ));
@@ -4705,6 +4762,7 @@ mod tests {
                 23.into(),
                 None,
                 None,
+                None,
             )),
             (true, false) => client.cancel_order(cancels.remove(0)),
             (true, true) => client.batch_cancel_orders(BatchCancelOrders::new(
@@ -4715,6 +4773,7 @@ mod tests {
                 cancels,
                 UUID4::new(),
                 29.into(),
+                None,
                 None,
                 None,
             )),
@@ -4808,6 +4867,7 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         );
 
         client.modify_order(command).unwrap();
@@ -4861,6 +4921,7 @@ mod tests {
                 None,
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -4923,6 +4984,7 @@ mod tests {
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         );
@@ -5051,6 +5113,7 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         );
 
         if via_batch {
@@ -5062,6 +5125,7 @@ mod tests {
                 vec![command],
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             );
@@ -5131,6 +5195,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::default(),
             params,
+            None,
             None,
         );
 
@@ -5208,6 +5273,7 @@ mod tests {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .unwrap();
 
@@ -5248,6 +5314,7 @@ mod tests {
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         );

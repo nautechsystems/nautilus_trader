@@ -1885,6 +1885,7 @@ fn make_cancel_order(
         UnixNanos::default(),
         None,
         None,
+        None,
     )
 }
 
@@ -2565,6 +2566,7 @@ async fn test_exec_submit_order_list_denies_all_orders() {
         UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     );
 
     client.submit_order_list(cmd).unwrap();
@@ -2945,6 +2947,7 @@ async fn test_exec_modify_order_http_failure_does_not_emit_modify_rejected() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     client.modify_order(cmd).unwrap();
@@ -3007,6 +3010,7 @@ async fn test_exec_batch_cancel_partial_failure_uses_child_cancel_identity() {
         cancels,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -3078,7 +3082,7 @@ async fn test_batch_cancel_repeated_target_resolves_each_command(#[values(1, 2)]
 
     let causes: Vec<_> = cancels.iter().map(|cmd| cmd.command_id).collect();
     for cause in &causes {
-        let mut pending = OrderPendingCancel::new(
+        let pending = OrderPendingCancel::new(
             order.trader_id(),
             order.strategy_id(),
             order.instrument_id(),
@@ -3089,8 +3093,9 @@ async fn test_batch_cancel_repeated_target_resolves_each_command(#[values(1, 2)]
             1.into(),
             false,
             Some(venue),
+            Some(*cause),
         );
-        pending.causation_id = Some(*cause);
+
         order.apply(OrderEventAny::PendingCancel(pending)).unwrap();
     }
 
@@ -3103,6 +3108,7 @@ async fn test_batch_cancel_repeated_target_resolves_each_command(#[values(1, 2)]
             cancels,
             UUID4::new(),
             0.into(),
+            None,
             None,
             None,
         ))
@@ -3192,6 +3198,7 @@ async fn test_exec_batch_cancel_http_failure_does_not_emit_cancel_rejected() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     client.batch_cancel_orders(cmd).unwrap();
@@ -3230,6 +3237,7 @@ async fn test_exec_batch_cancel_without_venue_id_does_not_emit_cancel_rejected()
         )],
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -3275,6 +3283,7 @@ async fn test_exec_cancel_all_http_failure_does_not_emit_cancel_rejected() {
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );

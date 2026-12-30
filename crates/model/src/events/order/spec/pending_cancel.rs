@@ -47,6 +47,7 @@ pub struct OrderPendingCancelSpec {
     #[builder(default = false)]
     pub reconciliation: bool,
     pub venue_order_id: Option<VenueOrderId>,
+    pub causation_id: Option<UUID4>,
 }
 
 impl<S: order_pending_cancel_spec_builder::IsComplete> OrderPendingCancelSpecBuilder<S> {
@@ -66,6 +67,7 @@ impl<S: order_pending_cancel_spec_builder::IsComplete> OrderPendingCancelSpecBui
             spec.ts_init,
             spec.reconciliation,
             spec.venue_order_id,
+            spec.causation_id,
         )
     }
 }

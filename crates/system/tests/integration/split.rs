@@ -1121,6 +1121,7 @@ fn test_split_direct_cancel_forwards_dispatched_child_to_owner() {
         0.into(),
         None,
         None,
+        None,
     );
 
     msgbus::send_any(
@@ -1513,9 +1514,8 @@ proptest! {
             }
             let now = clock.borrow().timestamp_ns();
             if refuse {
-                let mut event = OrderDenied::new(cmd.trader_id, cmd.strategy_id, cmd.instrument_id,
-                    child_id, "RATE_LIMIT_EXCEEDED".into(), UUID4::new(), now, now);
-                event.causation_id = Some(cmd.command_id);
+                let event = OrderDenied::new(cmd.trader_id, cmd.strategy_id, cmd.instrument_id,
+                    child_id, "RATE_LIMIT_EXCEEDED".into(), UUID4::new(), now, now, Some(cmd.command_id));
                 fixture.apply(&OrderEventAny::Denied(event));
                 retries += 1;
             } else {

@@ -967,7 +967,9 @@ impl ExecutionClient for SandboxExecutionClient {
         }
 
         let ts_init = self.clock.borrow().timestamp_ns();
-        let event = self.factory.generate_order_submitted(&order, ts_init);
+        let event = self
+            .factory
+            .generate_order_submitted(&order, ts_init, Some(cmd.command_id));
         self.dispatch_order_event(event);
 
         let mut inner = self.inner.borrow_mut();
@@ -993,7 +995,9 @@ impl ExecutionClient for SandboxExecutionClient {
                 continue;
             }
 
-            let event = self.factory.generate_order_submitted(order, ts_init);
+            let event = self
+                .factory
+                .generate_order_submitted(order, ts_init, Some(cmd.command_id));
             self.dispatch_order_event(event);
         }
 
@@ -1673,21 +1677,25 @@ impl SandboxInner {
         let account_id = self.account_id;
         let reason = Ustr::from(reason);
 
-        let reject_submit = |trader_id, strategy_id, instrument_id, client_order_id| {
-            self.dispatch_order_event(OrderEventAny::Rejected(OrderRejected::new(
-                trader_id,
-                strategy_id,
-                instrument_id,
-                client_order_id,
-                account_id,
-                reason,
-                UUID4::new(),
-                ts_now,
-                ts_now,
-                false,
-                false,
-            )));
-        };
+        let reject_submit =
+            |trader_id, strategy_id, instrument_id, client_order_id, causation_id| {
+                let event = OrderRejected::new(
+                    trader_id,
+                    strategy_id,
+                    instrument_id,
+                    client_order_id,
+                    account_id,
+                    reason,
+                    UUID4::new(),
+                    ts_now,
+                    ts_now,
+                    false,
+                    false,
+                    causation_id,
+                );
+
+                self.dispatch_order_event(OrderEventAny::Rejected(event));
+            };
 
         match command {
             TradingCommand::SubmitOrder(cmd) => reject_submit(
@@ -1695,6 +1703,7 @@ impl SandboxInner {
                 cmd.strategy_id,
                 cmd.instrument_id,
                 cmd.client_order_id,
+                Some(cmd.command_id),
             ),
             TradingCommand::SubmitOrderList(cmd) => {
                 // Keyed per leg: the list's `instrument_id` is only representative
@@ -1713,6 +1722,7 @@ impl SandboxInner {
                         cmd.strategy_id,
                         instrument_id,
                         client_order_id,
+                        Some(cmd.command_id),
                     );
                 }
             }
@@ -1747,7 +1757,7 @@ impl SandboxInner {
     }
 
     fn deny_modify(&self, cmd: &ModifyOrder, reason: Ustr, ts_now: UnixNanos) {
-        let mut event = OrderModifyDenied::new(
+        let event = OrderModifyDenied::new(
             cmd.trader_id,
             cmd.strategy_id,
             cmd.instrument_id,
@@ -1758,13 +1768,14 @@ impl SandboxInner {
             ts_now,
             cmd.venue_order_id,
             Some(self.account_id),
+            Some(cmd.command_id),
         );
-        event.causation_id = Some(cmd.command_id);
+
         self.dispatch_order_event(OrderEventAny::ModifyDenied(event));
     }
 
     fn deny_cancel(&self, cmd: &CancelOrder, reason: Ustr, ts_now: UnixNanos) {
-        let mut event = OrderCancelDenied::new(
+        let event = OrderCancelDenied::new(
             cmd.trader_id,
             cmd.strategy_id,
             cmd.instrument_id,
@@ -1775,8 +1786,9 @@ impl SandboxInner {
             ts_now,
             cmd.venue_order_id,
             Some(self.account_id),
+            Some(cmd.command_id),
         );
-        event.causation_id = Some(cmd.command_id);
+
         self.dispatch_order_event(OrderEventAny::CancelDenied(event));
     }
 
@@ -1816,7 +1828,7 @@ impl SandboxInner {
         self.seed_cached_market_data(instrument_id);
 
         if let Some(engine) = self.matching_engines.get_mut(&instrument_id) {
-            engine.process_order(&mut order, self.account_id);
+            engine.process_order_with_causation(&mut order, self.account_id, Some(cmd.command_id));
             self.sync_expired_cleanup(instrument_id);
         }
 
@@ -1860,7 +1872,11 @@ impl SandboxInner {
 
             if let Some(engine) = self.matching_engines.get_mut(&instrument_id) {
                 let mut order_clone = order.clone();
-                engine.process_order(&mut order_clone, self.account_id);
+                engine.process_order_with_causation(
+                    &mut order_clone,
+                    self.account_id,
+                    Some(cmd.command_id),
+                );
             }
         }
 
@@ -1889,11 +1905,13 @@ impl SandboxInner {
                 parent_quantity: Some(quantity),
                 parent_order_id,
                 parent_instrument_id,
+                causation_id,
                 ..
             } = command
+                && !self.matching_orders.has_pending_oto_resize(parent_order_id)
                 && let Some(engine) = self.matching_engines.get_mut(&parent_instrument_id)
             {
-                engine.process_oto_resize(parent_order_id, quantity);
+                engine.process_oto_resize_with_causation(parent_order_id, quantity, causation_id);
             }
         }
     }
@@ -1901,7 +1919,8 @@ impl SandboxInner {
     /// Rejects a single leg of `cmd` the venue could not accept, leaving its siblings untouched.
     fn reject_submit_leg(&self, cmd: &SubmitOrderList, order: &OrderAny, reason: &str) {
         let ts_now = self.clock.borrow().timestamp_ns();
-        self.dispatch_order_event(OrderEventAny::Rejected(OrderRejected::new(
+
+        let event = OrderRejected::new(
             cmd.trader_id,
             cmd.strategy_id,
             order.instrument_id(),
@@ -1913,7 +1932,10 @@ impl SandboxInner {
             ts_now,
             false,
             false,
-        )));
+            Some(cmd.command_id),
+        );
+
+        self.dispatch_order_event(OrderEventAny::Rejected(event));
     }
 
     fn seed_cached_market_data(&mut self, instrument_id: InstrumentId) {

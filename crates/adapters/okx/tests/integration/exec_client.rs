@@ -651,6 +651,7 @@ async fn test_local_modify_validation_failure_emits_order_modify_denied() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     client.modify_order(cmd).unwrap();
@@ -3913,6 +3914,7 @@ async fn test_generate_position_status_reports_with_spot_position_reports(
         None,
         None,
         None,
+        None,
     );
 
     let reports = client
@@ -3978,6 +3980,7 @@ async fn test_generate_spot_position_reports_with_borrowing(
         UUID4::new(),
         UnixNanos::default(),
         instrument_id.map(InstrumentId::from),
+        None,
         None,
         None,
         None,
@@ -4066,6 +4069,7 @@ async fn test_query_account_does_not_block_within_runtime() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     let result = client.query_account(cmd);
@@ -4102,6 +4106,7 @@ async fn test_margin_only_restart_recovers_spot_order_status_reports() {
         UUID4::new(),
         UnixNanos::default(),
         false,
+        None,
         None,
         None,
         None,
@@ -4151,6 +4156,7 @@ async fn test_margin_only_restart_recovers_spot_fill_reports() {
     let cmd = GenerateFillReports::new(
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
         None,
@@ -4594,6 +4600,7 @@ async fn test_generate_order_status_reports_honors_open_only(
         None,
         None,
         None,
+        None,
     );
 
     let mut reports = if worker {
@@ -4740,6 +4747,7 @@ async fn test_generate_open_order_reports_recovers_triggered_child(
         None,
         None,
         None,
+        None,
     );
 
     let reports = client.generate_order_status_reports(&cmd).await.unwrap();
@@ -4857,6 +4865,7 @@ async fn test_generate_open_order_reports_omits_unresolved_triggered_child(
         None,
         None,
         None,
+        None,
     );
 
     let reports = client.generate_order_status_reports(&cmd).await.unwrap();
@@ -4926,6 +4935,7 @@ async fn test_generate_order_status_reports_includes_spreads_when_enabled(
         UnixNanos::default(),
         open_only,
         instrument_id.map(InstrumentId::from),
+        None,
         None,
         None,
         None,
@@ -5017,6 +5027,7 @@ async fn test_generate_fill_reports_includes_spreads_when_enabled(
     let cmd = GenerateFillReports::new(
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
         None,
@@ -5255,6 +5266,7 @@ fn query_order_command(
         UnixNanos::default(),
         None,
         None,
+        None,
     )
 }
 
@@ -5359,6 +5371,7 @@ async fn test_submit_order_denies_invalid_request_before_submitted(
         .into(),
     ));
 
+    let command_id = cmd.command_id;
     client.submit_order(cmd).unwrap();
 
     let events = drain_events(&mut rx);
@@ -5372,7 +5385,7 @@ async fn test_submit_order_denies_invalid_request_before_submitted(
     assert_eq!(denied.instrument_id, instrument_id);
     assert_eq!(denied.client_order_id, client_order_id);
     assert_eq!(denied.reason, format!("VALIDATION_FAILED: {reason}"));
-    assert_eq!(denied.causation_id, None);
+    assert_eq!(denied.causation_id, Some(command_id));
 }
 
 #[rstest]
@@ -5457,8 +5470,10 @@ async fn test_submit_order_list_denies_invalid_params_before_submitted(#[case] e
         UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     );
 
+    let command_id = cmd.command_id;
     client.submit_order_list(cmd).unwrap();
 
     let events = drain_events(&mut rx);
@@ -5482,7 +5497,7 @@ async fn test_submit_order_list_denies_invalid_params_before_submitted(#[case] e
         assert_eq!(denied.instrument_id, instrument_id);
         assert_eq!(denied.client_order_id, ids[index]);
         assert_eq!(denied.reason, reason);
-        assert_eq!(denied.causation_id, None);
+        assert_eq!(denied.causation_id, Some(command_id));
     }
 }
 
@@ -5565,6 +5580,8 @@ async fn test_submit_order_denies_invalid_limit_price_before_submitted(
             .unwrap();
     }
 
+    let command_id = UUID4::new();
+
     if batch {
         let order_list = OrderList::new(
             OrderListId::from("OLPRICE"),
@@ -5585,8 +5602,9 @@ async fn test_submit_order_denies_invalid_limit_price_before_submitted(
                 None,
                 None,
                 Some(params),
-                UUID4::new(),
+                command_id,
                 UnixNanos::default(),
+                None,
                 None,
             ))
             .unwrap();
@@ -5596,7 +5614,7 @@ async fn test_submit_order_denies_invalid_limit_price_before_submitted(
             trader_id,
             Some(*OKX_CLIENT_ID),
             None,
-            UUID4::new(),
+            command_id,
             UnixNanos::default(),
         );
         command.params = Some(Params::new([("px_usd".to_string(), Value::Null)].into()));
@@ -5623,7 +5641,7 @@ async fn test_submit_order_denies_invalid_limit_price_before_submitted(
                 "ORDER_LIST_DENIED: OLPRICE"
             }
         );
-        assert_eq!(denied.causation_id, None);
+        assert_eq!(denied.causation_id, Some(command_id));
     }
 }
 
@@ -6054,6 +6072,7 @@ async fn test_submit_order_list_denies_every_leg_when_any_clord_id_invalid() {
         UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     );
 
     client
@@ -6131,6 +6150,7 @@ async fn test_submit_order_list_errors_before_events_when_order_is_missing() {
         UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     );
 
     let error = client
@@ -6193,6 +6213,7 @@ async fn test_submit_order_list_denies_spread_instrument() {
         UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     );
 
     client
@@ -6222,6 +6243,7 @@ fn generate_order_status_report_cmd(
         instrument_id,
         client_order_id,
         venue_order_id,
+        None,
         None,
         None,
     )
@@ -6724,6 +6746,7 @@ async fn test_generate_order_status_reports_fails_after_pending_not_found(
         None,
         None,
         None,
+        None,
     );
 
     let error = if task {
@@ -6805,6 +6828,7 @@ async fn test_generate_order_status_reports_preserves_pending_after_history_not_
         UUID4::new(),
         UnixNanos::default(),
         false,
+        None,
         None,
         None,
         None,
@@ -6908,6 +6932,7 @@ async fn test_active_order_conversion_fails_report_request(
         None,
         None,
         None,
+        None,
     );
 
     let result = if task {
@@ -6962,6 +6987,7 @@ async fn test_active_source_failure_fails_report_request(
         UUID4::new(),
         UnixNanos::default(),
         open_only,
+        None,
         None,
         None,
         None,
@@ -7143,6 +7169,7 @@ async fn test_pending_order_pagination_incomplete_fails_report_request(
         None,
         None,
         None,
+        None,
     );
 
     let error = client
@@ -7303,6 +7330,7 @@ async fn test_active_child_conversion_fails_recovery() {
         None,
         None,
         None,
+        None,
     );
 
     let error = client
@@ -7345,6 +7373,7 @@ async fn test_active_algo_history_conversion_fails_report_request(
         UUID4::new(),
         UnixNanos::default(),
         false,
+        None,
         None,
         None,
         None,
@@ -7427,6 +7456,7 @@ async fn test_malformed_pending_order_is_not_hidden_by_terminal_history(
         UUID4::new(),
         UnixNanos::default(),
         false,
+        None,
         None,
         None,
         None,
@@ -7580,6 +7610,7 @@ async fn test_generate_order_status_reports_excludes_old_terminal_pending_record
         false,
         None,
         Some(UnixNanos::from(2_000_000_u64)),
+        None,
         None,
         None,
         None,
@@ -8828,6 +8859,7 @@ async fn test_in_scope_open_order_cache_miss_fails_report_request() {
         None,
         None,
         None,
+        None,
     );
 
     let error = client
@@ -8854,6 +8886,7 @@ async fn test_margin_only_open_spot_cache_miss_fails_report_request() {
         UUID4::new(),
         UnixNanos::default(),
         false,
+        None,
         None,
         None,
         None,
@@ -10606,6 +10639,7 @@ async fn test_open_order_outside_report_window_is_reported(
         end_ns.map(UnixNanos::from),
         None,
         None,
+        None,
     );
 
     let reports = client.generate_order_status_reports(&cmd).await.unwrap();
@@ -10650,6 +10684,7 @@ async fn test_out_of_scope_open_order_cache_miss_is_dropped() {
         UUID4::new(),
         UnixNanos::default(),
         false,
+        None,
         None,
         None,
         None,
@@ -10847,6 +10882,7 @@ async fn test_generate_order_status_reports_fails_on_open_algo_cache_miss() {
         None,
         None,
         None,
+        None,
     );
 
     let error = client
@@ -10900,6 +10936,7 @@ async fn test_generate_fill_reports_fails_on_spread_missing_fee() {
     let cmd = GenerateFillReports::new(
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
         None,
@@ -11424,11 +11461,13 @@ async fn test_history_page_limit_leaves_standalone_reports_unchanged(
         None,
         None,
         None,
+        None,
     );
 
     let fill_cmd = GenerateFillReports::new(
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
         None,
@@ -11469,6 +11508,7 @@ async fn test_history_page_limit_leaves_standalone_reports_unchanged(
         Some(InstrumentId::from("BTC-USDT-SWAP.OKX")),
         None,
         Some(VenueOrderId::from("1000001")),
+        None,
         None,
         None,
     );
@@ -11717,6 +11757,7 @@ async fn test_filtered_execution_recovers_current_instrument(
             None,
             None,
             None,
+            None,
         );
 
         let reports = if delivery == "direct" {
@@ -11745,6 +11786,7 @@ async fn test_filtered_execution_recovers_current_instrument(
             UUID4::new(),
             UnixNanos::default(),
             true,
+            None,
             None,
             None,
             None,

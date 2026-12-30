@@ -34,6 +34,7 @@ fn latency_command() -> TradingCommand {
         UnixNanos::default(),
         None,
         None,
+        None,
     ))
 }
 

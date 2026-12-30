@@ -26,7 +26,7 @@ use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use nautilus_common::{live::dst::time, messages::execution::QueryOrder};
 use nautilus_core::{
-    UnixNanos,
+    UUID4, UnixNanos,
     time::{AtomicTime, get_atomic_clock_realtime},
 };
 use nautilus_live::{ExecutionEventEmitter, execution::failure::CommandFailure, task::TaskSpawner};
@@ -277,11 +277,12 @@ pub(super) fn spawn_order_probe(
     context: AckedOrderProbeContext,
     receipt_only: bool,
 ) {
-    if let PendingSendTxKind::CreateGroup { orders } = &pending.kind {
+    if let PendingSendTxKind::CreateGroup { command_id, orders } = &pending.kind {
         for (order, index) in orders {
             let mut leg = pending.clone();
 
             leg.kind = PendingSendTxKind::Create {
+                command_id: *command_id,
                 order: Box::new(order.clone()),
                 client_order_index: *index,
             };
@@ -560,6 +561,8 @@ pub(super) fn reject_superseded_creates(
             continue;
         }
 
+        let command_id = tx.kind.create_command_id();
+
         for (order, index) in tx.kind.creates() {
             reject_create_order(
                 dispatch,
@@ -570,6 +573,7 @@ pub(super) fn reject_superseded_creates(
                 "Lighter create not applied: another transaction executed at its nonce",
                 ts_event,
                 false,
+                command_id,
                 None,
             );
         }
@@ -1290,8 +1294,8 @@ pub(super) fn confirm_modify_order(
         context.account_id,
         context.emitter.trader_id(),
         context.clock.get_time_ns(),
+        Some(command_id),
     )?;
-    updated.causation_id = Some(command_id);
     let effective_qty = effective_modify_quantity(order, &shape, &identity);
     if effective_qty != shape.quantity.as_decimal() {
         anyhow::ensure!(
@@ -1752,6 +1756,7 @@ async fn probe_acked_create_tx(
     attempt: usize,
 ) -> anyhow::Result<ControlFlow<Option<VenueOrderId>, bool>> {
     let AckedOrderProbe {
+        command_id,
         order,
         client_order_index,
         connection_epoch,
@@ -1842,6 +1847,7 @@ async fn probe_acked_create_tx(
             &reason,
             context.clock.get_time_ns(),
             lighter_reason_indicates_post_only_rejection(detail),
+            *command_id,
             connection_epoch.map(|epoch| (context.connection_epoch.as_ref(), epoch)),
         );
         return Ok(ControlFlow::Break(None));
@@ -2074,6 +2080,7 @@ fn acked_tx_error_detail(app_error: &str) -> &str {
 
 #[derive(Clone, Debug)]
 pub(super) struct AckedOrderProbe {
+    pub(super) command_id: Option<UUID4>,
     pub(super) order: Box<OrderAny>,
     pub(super) client_order_index: i64,
     // Receipt-only probes stay valid across connection epochs
@@ -2115,6 +2122,7 @@ impl AckedOrderProbe {
 
     pub(super) fn from_pending(pending: &PendingSendTx) -> Option<Self> {
         let PendingSendTxKind::Create {
+            command_id,
             order,
             client_order_index,
         } = &pending.kind
@@ -2123,6 +2131,7 @@ impl AckedOrderProbe {
         };
 
         Some(Self {
+            command_id: *command_id,
             order: order.clone(),
             client_order_index: *client_order_index,
             connection_epoch: Some(pending.connection_epoch),
@@ -2155,6 +2164,7 @@ fn reject_create_order(
     reason: &str,
     now: UnixNanos,
     due_post_only: bool,
+    causation_id: Option<UUID4>,
     connection_epoch: Option<(&AtomicU64, u64)>,
 ) -> bool {
     let cloid = order.client_order_id();
@@ -2165,7 +2175,7 @@ fn reject_create_order(
         return false;
     }
 
-    emitter.emit_order_rejected(order, reason, now, due_post_only);
+    emitter.emit_order_rejected(order, reason, now, due_post_only, causation_id);
     true
 }
 
@@ -2244,6 +2254,8 @@ pub(super) fn reject_pending_sendtx(
         );
     }
 
+    let command_id = pending.kind.create_command_id();
+
     for (order, client_order_index) in pending.kind.creates() {
         reject_create_order(
             dispatch,
@@ -2254,6 +2266,7 @@ pub(super) fn reject_pending_sendtx(
             reason,
             now,
             due_post_only,
+            command_id,
             None,
         );
     }
@@ -2856,6 +2869,7 @@ mod tests {
             UnixNanos::from(2),
             None,
             None,
+            None,
         );
 
         rig.dispatch.set_pending_modify_action(&command);
@@ -2971,6 +2985,7 @@ mod tests {
             None,
             UUID4::new(),
             UnixNanos::from(2),
+            None,
             None,
             None,
         );
@@ -3189,6 +3204,7 @@ mod tests {
             None,
             UUID4::new(),
             UnixNanos::from(2),
+            None,
             None,
             None,
         );
@@ -3416,6 +3432,7 @@ mod tests {
             UnixNanos::from(2),
             None,
             None,
+            None,
         );
 
         assert!(!client.admit_modify_order(&command));
@@ -3490,6 +3507,7 @@ mod tests {
             UnixNanos::default(),
             false,
             Some(instrument_id),
+            None,
             None,
             None,
             None,
@@ -3638,6 +3656,7 @@ mod tests {
             batch_id: None,
             connection_epoch: 0,
             kind: PendingSendTxKind::CreateGroup {
+                command_id: None,
                 orders: orders.to_vec(),
             },
             submitted_at: UnixNanos::default(),
@@ -4218,6 +4237,7 @@ mod tests {
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         );
@@ -5038,6 +5058,7 @@ mod tests {
             batch_id: None,
             connection_epoch: 0,
             kind: PendingSendTxKind::Create {
+                command_id: None,
                 order: Box::new(order),
                 client_order_index: prepared.client_order_index,
             },
@@ -5347,6 +5368,7 @@ mod tests {
             batch_id: None,
             connection_epoch: 0,
             kind: PendingSendTxKind::Create {
+                command_id: None,
                 order: Box::new(order.clone()),
                 client_order_index,
             },
@@ -5430,6 +5452,7 @@ mod tests {
             batch_id: None,
             connection_epoch: 0,
             kind: PendingSendTxKind::Create {
+                command_id: None,
                 order: Box::new(order.clone()),
                 client_order_index,
             },
@@ -7405,6 +7428,7 @@ mod tests {
             expected_delay_ms: 2_000,
             batch_id: None,
             kind: PendingSendTxKind::Create {
+                command_id: None,
                 order: Box::new(order),
                 client_order_index,
             },
@@ -7512,6 +7536,7 @@ mod tests {
                 PendingSendTxKind::Create {
                     order: Box::new(order),
                     client_order_index,
+                    command_id: None,
                 }
             },
         };

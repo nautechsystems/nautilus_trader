@@ -186,6 +186,7 @@ fn create_submit_order_command(
         UUID4::default(),
         ts_init,
         None, // correlation_id
+        None, // causation_id
     ));
     (order, command)
 }
@@ -1414,6 +1415,7 @@ fn test_submit_order_list_routes_mixed_instrument_legs_to_own_matching_engine(
         UUID4::default(),
         ts_init,
         None,
+        None,
     );
 
     exchange
@@ -1703,6 +1705,7 @@ fn submit_matching_option_limit(
         None,
         UUID4::default(),
         ts_init,
+        None,
         None,
     ));
     exchange.borrow_mut().send(command);
@@ -4108,6 +4111,7 @@ fn test_modify_submitted_order_generates_updated_event(crypto_perpetual_ethusdt:
         UnixNanos::from(1),
         None,
         None,
+        None,
     );
     exchange
         .borrow_mut()
@@ -4198,6 +4202,7 @@ fn test_modify_pending_update_from_submitted_order_generates_updated_event(
         UnixNanos::from(1),
         None,
         None,
+        None,
     );
     exchange
         .borrow_mut()
@@ -4265,6 +4270,7 @@ fn test_modify_accepted_order_routes_to_matching_engine(crypto_perpetual_ethusdt
         UUID4::new(),
         UnixNanos::from(1),
         None,
+        None,
     );
     exchange
         .borrow_mut()
@@ -4301,6 +4307,7 @@ fn test_modify_accepted_order_routes_to_matching_engine(crypto_perpetual_ethusdt
         None,
         UUID4::new(),
         UnixNanos::from(2),
+        None,
         None,
         None,
     );
@@ -4372,6 +4379,7 @@ fn test_modify_pending_update_from_accepted_order_routes_to_matching_engine(
         UUID4::new(),
         UnixNanos::from(1),
         None,
+        None,
     );
     exchange
         .borrow_mut()
@@ -4425,6 +4433,7 @@ fn test_modify_pending_update_from_accepted_order_routes_to_matching_engine(
         None,
         UUID4::new(),
         UnixNanos::from(2),
+        None,
         None,
         None,
     );
@@ -4581,6 +4590,7 @@ fn test_process_iterates_matching_engines_after_commands(
         UUID4::default(),
         UnixNanos::from(1),
         None, // correlation_id
+        None, // causation_id
     ));
     exchange.borrow_mut().send(command);
 
@@ -4941,6 +4951,7 @@ fn test_book_data_reports_latched_latency_error_without_modules(
         None,
         UUID4::default(),
         UnixNanos::from(u64::MAX),
+        None,
         None,
         None,
     );
@@ -6729,6 +6740,7 @@ fn test_cross_instrument_oto_release_uses_child_market(
                 2.into(),
                 None,
                 None,
+                None,
             )));
         exchange.borrow_mut().process(2.into());
     } else if full_trigger {
@@ -6978,6 +6990,7 @@ fn test_cross_instrument_oto_immediate_sibling_fills(
         UUID4::new(),
         2.into(),
         None,
+        None,
     );
     exchange
         .borrow_mut()
@@ -7218,6 +7231,7 @@ fn test_cross_instrument_oto_prefill_cancel_retains_partial_fills(
             None,
             UUID4::new(),
             3.into(),
+            None,
             None,
             None,
         )));
@@ -7484,6 +7498,7 @@ fn test_cross_instrument_oto_sibling_fill_cancels_queued_release(
             2.into(),
             None,
             None,
+            None,
         )));
     exchange.borrow_mut().process(2.into());
     let child_events: Vec<_> = events
@@ -7661,6 +7676,7 @@ fn test_cross_instrument_oto_ouo_update_preserves_child_market(
                 None,
                 UUID4::new(),
                 2.into(),
+                None,
                 None,
                 None,
             )));
@@ -7877,7 +7893,11 @@ fn test_cross_instrument_oto_resize_preserves_same_instrument_precision(
         .iter()
         .filter_map(|event| match event {
             OrderEventAny::Updated(update) if update.client_order_id == first.client_order_id() => {
-                Some((update.quantity, update.quantity.precision))
+                Some((
+                    update.quantity,
+                    update.quantity.precision,
+                    update.causation_id,
+                ))
             }
             _ => None,
         })
@@ -7899,7 +7919,12 @@ fn test_cross_instrument_oto_resize_preserves_same_instrument_precision(
         .iter()
         .filter_map(|event| match event {
             OrderEventAny::Filled(fill) if fill.client_order_id == second.client_order_id() => {
-                Some((fill.instrument_id, fill.last_qty, fill.last_px))
+                Some((
+                    fill.instrument_id,
+                    fill.last_qty,
+                    fill.last_px,
+                    fill.event_id,
+                ))
             }
             _ => None,
         })
@@ -7914,10 +7939,27 @@ fn test_cross_instrument_oto_resize_preserves_same_instrument_precision(
         expected_updates.push((Quantity::from(quantity), precision));
     }
 
-    assert_eq!(updates, expected_updates);
+    assert_eq!(
+        updates
+            .iter()
+            .map(|(qty, prec, _)| (*qty, *prec))
+            .collect::<Vec<_>>(),
+        expected_updates,
+    );
+
+    if full_trigger && remaining.is_some() {
+        assert_eq!(
+            updates.last().and_then(|(_, _, cause)| *cause),
+            Some(fills[0].3),
+        );
+    }
+
     assert_eq!(cancels, usize::from(remaining.is_none()));
     assert_eq!(
-        fills,
+        fills
+            .iter()
+            .map(|(id, qty, px, _)| (*id, *qty, *px))
+            .collect::<Vec<_>>(),
         if full_trigger {
             vec![(
                 second.instrument_id(),
@@ -8184,6 +8226,7 @@ fn close_cross_instrument_oto_parent(
             2.into(),
             None,
             None,
+            None,
         ))
     } else {
         TradingCommand::CancelOrder(CancelOrder::new(
@@ -8195,6 +8238,7 @@ fn close_cross_instrument_oto_parent(
             None,
             UUID4::new(),
             2.into(),
+            None,
             None,
             None,
         ))
@@ -8327,6 +8371,7 @@ fn test_same_instrument_oto_resize_preserves_valid_quantity_precision(
             None,
             UUID4::new(),
             2.into(),
+            None,
             None,
             None,
         )));

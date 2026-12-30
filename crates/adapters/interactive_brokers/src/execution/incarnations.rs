@@ -426,6 +426,7 @@ impl OrderTrackerState {
 }
 
 impl InteractiveBrokersExecutionClient {
+    #[allow(clippy::too_many_arguments)] // Group cancel preserves command correlation and routing context.
     pub(super) async fn cancel_incarnation_group(
         parent_id: ClientOrderId,
         client: &Arc<Client>,
@@ -438,6 +439,7 @@ impl InteractiveBrokersExecutionClient {
         request_timeout_secs: u64,
         order_side: Option<OrderSide>,
         parent_pending_cancel: bool,
+        causation_id: Option<UUID4>,
     ) -> Result<(), CommandFailure> {
         let prepared = Self::prepare_incarnation_cancels(
             parent_id,
@@ -487,6 +489,7 @@ impl InteractiveBrokersExecutionClient {
                         ts_init,
                         false,
                         Some(parse::ib_venue_order_id(order_id, perm_id)),
+                        causation_id,
                     );
 
                     if let Err(e) =
