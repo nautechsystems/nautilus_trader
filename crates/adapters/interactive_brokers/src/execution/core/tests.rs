@@ -348,6 +348,18 @@ fn insert_tracked_order(orders: &OrderTracker, order_id: i32, order: TrackedOrde
     state.active_orders.insert(order_id, order);
 }
 
+// Waits for every task of `tasks` to finish
+async fn wait_for_tasks(tasks: &TaskGroup) {
+    while !tasks.all_finished() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+// Waits for every task of `tasks` to finish, and fails after `timeout`
+async fn wait_for_tasks_within(tasks: &TaskGroup, timeout: Duration) {
+    nautilus_common::testing::wait_until_async(|| async { tasks.all_finished() }, timeout).await;
+}
+
 // ibapi's link state up, for the unconfirmed orders task of a session without venue access
 fn unconfirmed_link_up() -> UnconfirmedLink {
     UnconfirmedLink {
@@ -466,6 +478,47 @@ impl SessionFixture {
                 OrderType::Limit,
             ),
         );
+    }
+
+    // Tracks an order as `cache` does, for a test that reads no trader or strategy, then lets
+    // `setup` change it
+    fn track(
+        &self,
+        order_id: i32,
+        client_order_id: ClientOrderId,
+        instrument_id: InstrumentId,
+        setup: impl FnOnce(&mut TrackedOrder),
+    ) {
+        self.cache(
+            order_id,
+            client_order_id,
+            instrument_id,
+            TraderId::from("TRADER-001"),
+            StrategyId::from("STRATEGY-001"),
+        );
+        setup(
+            self.orders()
+                .lock()
+                .unwrap()
+                .active_orders
+                .get_mut(&order_id)
+                .unwrap(),
+        );
+    }
+
+    // Hands the session a notice TWS sent at `ts_init`
+    fn notice(&self, notice: &ibapi::notices::Notice, ts_init: u64) {
+        self.session
+            .handle_order_notice(notice, UnixNanos::new(ts_init))
+            .unwrap();
+    }
+
+    // Hands the session an order status TWS sent at `ts_init`
+    async fn status(&self, status: &IBOrderStatus, ts_init: u64) {
+        self.session
+            .handle_order_status(status, UnixNanos::new(ts_init))
+            .await
+            .unwrap();
     }
 
     fn assert_active(
@@ -1096,21 +1149,9 @@ fn order_submit_error_classifies_by_delivery_evidence() {
         order_id: 1_500_000_000,
     };
 
-    let rejection = ibapi::Error::Notice(ibapi::notices::Notice {
-        request_id: None,
-        code: 201,
-        message: "Order rejected".to_string(),
-        error_time: None,
-        advanced_order_reject_json: None,
-    });
+    let rejection = ibapi::Error::Notice(system_notice(201, "Order rejected"));
 
-    let cancellation = ibapi::Error::Notice(ibapi::notices::Notice {
-        request_id: None,
-        code: 202,
-        message: "Order cancelled".to_string(),
-        error_time: None,
-        advanced_order_reject_json: None,
-    });
+    let cancellation = ibapi::Error::Notice(system_notice(202, "Order cancelled"));
 
     assert_eq!(
         InteractiveBrokersExecutionClient::classify_order_submit_error(&invalid),
@@ -1301,11 +1342,7 @@ async fn filled_status_below_estimate_completes_order_at_filled_quantity() {
     status.filled = 18_336.0;
     status.remaining = 1_664.0;
 
-    fixture
-        .session
-        .handle_order_status(&status, UnixNanos::new(43))
-        .await
-        .unwrap();
+    fixture.status(&status, 43).await;
 
     let events = fixture.events.drain_events();
     let updates: Vec<_> = events
@@ -1351,11 +1388,7 @@ async fn inactive_order_status_emits_rejected_before_terminal_eviction() {
     let mut status = create_test_order_status(order_id, "Inactive");
     status.why_held = "Order rejected by venue".to_string();
 
-    fixture
-        .session
-        .handle_order_status(&status, UnixNanos::new(41))
-        .await
-        .unwrap();
+    fixture.status(&status, 41).await;
 
     let event = fixture.events.next_rejected();
     assert_eq!(event.trader_id, trader_id);
@@ -1420,21 +1453,11 @@ async fn inactive_order_status_without_reason_takes_reason_from_rejection_notice
         strategy_id,
     );
     let status = create_test_order_status(order_id, "Inactive");
-    let rejection = Notice {
-        request_id: Some(order_id),
-        code: 201,
-        message: message.to_string(),
-        error_time: None,
-        advanced_order_reject_json: None,
-    };
+    let rejection = order_notice(order_id, 201, message);
 
     // TWS repeats the Inactive status in the openOrder and orderStatus messages
     for ts in [41, 42] {
-        fixture
-            .session
-            .handle_order_status(&status, UnixNanos::new(ts))
-            .await
-            .unwrap();
+        fixture.status(&status, ts).await;
     }
     let held_event = fixture.events.try_recv();
     tokio::time::advance(Duration::from_millis(notice_delay_ms)).await;
@@ -1442,10 +1465,7 @@ async fn inactive_order_status_without_reason_takes_reason_from_rejection_notice
         .session
         .flush_inactive_orders_without_notice(UnixNanos::new(43))
         .unwrap();
-    fixture
-        .session
-        .handle_order_notice(&rejection, UnixNanos::new(43))
-        .unwrap();
+    fixture.notice(&rejection, 43);
     let notice_event = fixture.events.next_rejected();
     tokio::time::advance(Duration::from_secs(5)).await;
     fixture
@@ -1484,12 +1504,11 @@ fn what_if_order_notice_leaves_the_tracked_order_to_the_analysis() {
     let mut fixture = SessionFixture::new();
     let order_id = 7108;
     let client_order_id = ClientOrderId::from("O-WHAT-IF");
-    fixture.cache(
+    fixture.track(
         order_id,
         client_order_id,
         create_test_stock_instrument(),
-        TraderId::from("TRADER-WHAT-IF-001"),
-        StrategyId::from("STRATEGY-WHAT-IF-001"),
+        |_| {},
     );
     fixture
         .orders()
@@ -1497,18 +1516,13 @@ fn what_if_order_notice_leaves_the_tracked_order_to_the_analysis() {
         .unwrap()
         .what_if_order_ids
         .add(order_id);
-    let rejection = Notice {
-        request_id: Some(order_id),
-        code: 201,
-        message: "Order rejected - reason:YOUR ORDER IS NOT ACCEPTED. IN ORDER TO OBTAIN THE DESIRED POSITION YOUR EQUITY WITH LOAN VALUE [524712.90 USD] MUST EXCEED THE INITIAL MARGIN [23123372.31 USD]".to_string(),
-        error_time: None,
-        advanced_order_reject_json: None,
-    };
+    let rejection = order_notice(
+        order_id,
+        201,
+        "Order rejected - reason:YOUR ORDER IS NOT ACCEPTED. IN ORDER TO OBTAIN THE DESIRED POSITION YOUR EQUITY WITH LOAN VALUE [524712.90 USD] MUST EXCEED THE INITIAL MARGIN [23123372.31 USD]",
+    );
 
-    fixture
-        .session
-        .handle_order_notice(&rejection, UnixNanos::new(41))
-        .unwrap();
+    fixture.notice(&rejection, 41);
 
     fixture.events.assert_no_event();
     let tracker = fixture.orders().lock().unwrap();
@@ -1540,13 +1554,8 @@ async fn inactive_order_status_without_notice_rejects_after_timeout() {
     );
 
     fixture
-        .session
-        .handle_order_status(
-            &create_test_order_status(order_id, "Inactive"),
-            UnixNanos::new(41),
-        )
-        .await
-        .unwrap();
+        .status(&create_test_order_status(order_id, "Inactive"), 41)
+        .await;
     tokio::time::advance(Duration::from_millis(2_999)).await;
     fixture
         .session
@@ -1613,11 +1622,7 @@ async fn inactive_partially_filled_order_emits_canceled() {
     status.remaining = 1.0;
     status.why_held = "Order inactive after partial fill".to_string();
 
-    fixture
-        .session
-        .handle_order_status(&status, UnixNanos::new(42))
-        .await
-        .unwrap();
+    fixture.status(&status, 42).await;
 
     let event = fixture.events.next_canceled();
     assert_eq!(event.trader_id, trader_id);
@@ -1684,11 +1689,7 @@ async fn partial_fill_inactive_and_cancel_lookup_emit_one_cancellation() {
         }
     });
 
-    fixture
-        .session
-        .handle_order_status(&inactive, UnixNanos::new(42))
-        .await
-        .unwrap();
+    fixture.status(&inactive, 42).await;
     lookup.await.unwrap();
 
     let events = fixture.events.drain_events();
@@ -1740,11 +1741,7 @@ async fn inactive_accepted_order_stays_working(#[case] pending_modify: bool, #[c
     status.why_held = "Modify refused by venue".to_string();
     status.filled = filled;
 
-    fixture
-        .session
-        .handle_order_status(&status, UnixNanos::new(46))
-        .await
-        .unwrap();
+    fixture.status(&status, 46).await;
 
     if pending_modify {
         let event = fixture.events.next_modify_rejected();
@@ -1790,37 +1787,16 @@ async fn order_notice_rejection_emits_terminal_event_after_informational_notices
     );
 
     for notice in [
-        Notice {
-            request_id: Some(order_id),
-            code: 2109,
-            message: "Order event attribute ignored".to_string(),
-            error_time: None,
-            advanced_order_reject_json: None,
-        },
-        Notice {
-            request_id: Some(order_id),
-            code: 399,
-            message: "Order Message:\nSELL 1 ES DEC'26\nWarning: Your order will not be placed at the exchange until 2026-08-17 08:30:00 US/Central.".to_string(),
-            error_time: None,
-            advanced_order_reject_json: None,
-        },
-        Notice {
-            request_id: Some(order_id),
-            code: 202,
-            message: "Order cancelled".to_string(),
-            error_time: None,
-            advanced_order_reject_json: None,
-        },
-        Notice {
-            request_id: None,
-            code: 201,
-            message: "Request-less rejection".to_string(),
-            error_time: None,
-            advanced_order_reject_json: None,
-        },
+        order_notice(order_id, 2109, "Order event attribute ignored"),
+        order_notice(
+            order_id,
+            399,
+            "Order Message:\nSELL 1 ES DEC'26\nWarning: Your order will not be placed at the exchange until 2026-08-17 08:30:00 US/Central.",
+        ),
+        order_notice(order_id, 202, "Order cancelled"),
+        system_notice(201, "Request-less rejection"),
     ] {
-        fixture.session.handle_order_notice(&notice, UnixNanos::new(42))
-        .unwrap();
+        fixture.notice(&notice, 42);
     }
     fixture
         .handle_update(&OrderUpdate::OrderStatus(create_test_order_status(
@@ -1847,10 +1823,7 @@ async fn order_notice_rejection_emits_terminal_event_after_informational_notices
         advanced_order_reject_json: Some(r#"{"errorCode":"IBDBUYTX"}"#.to_string()),
     };
 
-    fixture
-        .session
-        .handle_order_notice(&rejection, UnixNanos::new(43))
-        .unwrap();
+    fixture.notice(&rejection, 43);
 
     let event = fixture.events.next_rejected();
     assert_eq!(event.trader_id, trader_id);
@@ -1879,89 +1852,31 @@ async fn order_notice_rejection_emits_terminal_event_after_informational_notices
 }
 
 #[rstest]
-fn order_notice_sub_200_error_rejects_pre_acceptance_order() {
+#[case::sub_200_error(7105, "O-SUB-200", 110, None)]
+#[case::request_error_354(7106, "O-REQ-ERR", 354, Some(NoticeCategory::RequestError))]
+#[case::request_error_366(7106, "O-REQ-ERR", 366, Some(NoticeCategory::RequestError))]
+fn order_notice_error_rejects_pre_acceptance_order(
+    #[case] order_id: i32,
+    #[case] client_order_id: &str,
+    #[case] code: i32,
+    #[case] category: Option<NoticeCategory>,
+) {
     let mut fixture = SessionFixture::new();
-    let order_id = 7105;
-    let client_order_id = ClientOrderId::from("O-SUB-200");
+    let client_order_id = ClientOrderId::from(client_order_id);
     let instrument_id = InstrumentId::new(Symbol::from("AAPL"), Venue::from("SMART"));
-    let trader_id = TraderId::from("TRADER-SUB-200");
-    let strategy_id = StrategyId::from("STRATEGY-SUB-200");
     let account_id = AccountId::from("IB-001");
-    fixture.cache(
+    fixture.track(order_id, client_order_id, instrument_id, |_| {});
+
+    let notice = order_notice(
         order_id,
-        client_order_id,
-        instrument_id,
-        trader_id,
-        strategy_id,
-    );
-
-    let notice = Notice {
-        request_id: Some(order_id),
-        code: 110,
-        message: "The price does not conform to the minimum price variation".to_string(),
-        error_time: None,
-        advanced_order_reject_json: None,
-    };
-
-    fixture
-        .session
-        .handle_order_notice(&notice, UnixNanos::new(44))
-        .unwrap();
-
-    let event = fixture.events.next_rejected();
-    assert_eq!(event.client_order_id, client_order_id);
-    assert_eq!(event.account_id, account_id);
-    assert_eq!(
-        event.reason.as_str(),
-        "The price does not conform to the minimum price variation"
-    );
-    assert_eq!(event.ts_event, UnixNanos::new(44));
-
-    fixture.events.assert_no_event();
-
-    let tracker = fixture.orders().lock().unwrap();
-    assert!(tracker.active_orders.get(&order_id).is_none());
-    assert_eq!(
-        tracker
-            .terminal_orders
-            .get(&order_id)
-            .map(|context| context.client_order_id),
-        Some(client_order_id)
-    );
-}
-
-#[rstest]
-#[case(354)]
-#[case(366)]
-fn order_notice_request_error_rejects_pre_acceptance_order(#[case] code: i32) {
-    let mut fixture = SessionFixture::new();
-    let order_id = 7106;
-    let client_order_id = ClientOrderId::from("O-REQ-ERR");
-    let instrument_id = InstrumentId::new(Symbol::from("AAPL"), Venue::from("SMART"));
-    let trader_id = TraderId::from("TRADER-SUB-200");
-    let strategy_id = StrategyId::from("STRATEGY-SUB-200");
-    let account_id = AccountId::from("IB-001");
-    fixture.cache(
-        order_id,
-        client_order_id,
-        instrument_id,
-        trader_id,
-        strategy_id,
-    );
-
-    let notice = Notice {
-        request_id: Some(order_id),
         code,
-        message: "The price does not conform to the minimum price variation".to_string(),
-        error_time: None,
-        advanced_order_reject_json: None,
-    };
+        "The price does not conform to the minimum price variation",
+    );
 
-    assert_eq!(notice.category(), NoticeCategory::RequestError);
-    fixture
-        .session
-        .handle_order_notice(&notice, UnixNanos::new(44))
-        .unwrap();
+    if let Some(category) = category {
+        assert_eq!(notice.category(), category);
+    }
+    fixture.notice(&notice, 44);
 
     let event = fixture.events.next_rejected();
     assert_eq!(event.client_order_id, client_order_id);
@@ -1986,116 +1901,61 @@ fn order_notice_request_error_rejects_pre_acceptance_order(#[case] code: i32) {
 }
 
 #[rstest]
-fn order_notice_for_accepted_order_with_pending_modify_emits_modify_rejected() {
+#[case::margin_201(
+    7106,
+    "O-MODIFY-REJECT",
+    "AAPL.SMART",
+    "Submitted",
+    (1.0, Some(5000.0)),
+    201,
+    "Order rejected - reason: modify would violate margin",
+    45
+)]
+#[case::working_order_388(
+    7107,
+    "O-MODIFY-388",
+    "7203.TSEJ",
+    "PreSubmitted",
+    (50.0, None),
+    388,
+    "Order size 50 is smaller than the minimum required size of 100.",
+    46
+)]
+fn order_notice_refusing_modify_of_accepted_order_emits_modify_rejected(
+    #[case] order_id: i32,
+    #[case] client_order_id: &str,
+    #[case] instrument_id: &str,
+    #[case] status: &str,
+    #[case] (total_quantity, limit_price): (f64, Option<f64>),
+    #[case] code: i32,
+    #[case] message: &str,
+    #[case] ts: u64,
+) {
     let mut fixture = SessionFixture::new();
-    let order_id = 7106;
-    let client_order_id = ClientOrderId::from("O-MODIFY-REJECT");
-    let instrument_id = InstrumentId::new(Symbol::from("AAPL"), Venue::from("SMART"));
-    let trader_id = TraderId::from("TRADER-MODIFY");
-    let strategy_id = StrategyId::from("STRATEGY-MODIFY");
+    let client_order_id = ClientOrderId::from(client_order_id);
+    let instrument_id = InstrumentId::from(instrument_id);
     let account_id = AccountId::from("IB-001");
-    fixture.cache(
-        order_id,
-        client_order_id,
-        instrument_id,
-        trader_id,
-        strategy_id,
-    );
-    {
-        let mut tracker = fixture.orders().lock().unwrap();
-        let order = tracker.active_orders.get_mut(&order_id).unwrap();
+    fixture.track(order_id, client_order_id, instrument_id, |order| {
         order.set_accepted(true);
-        order.last_status = Some(create_test_order_status(order_id, "Submitted"));
+        order.last_status = Some(create_test_order_status(order_id, status));
         order.pending = Some(OrderRequest::Modify);
         order.pending_modify = Some(PendingModifyValues {
-            total_quantity: Some(1.0),
-            limit_price: Some(5000.0),
+            total_quantity: Some(total_quantity),
+            limit_price,
             aux_price: None,
             trail_stop_price: None,
             command_id: None,
         });
-    }
+    });
 
-    let notice = Notice {
-        request_id: Some(order_id),
-        code: 201,
-        message: "Order rejected - reason: modify would violate margin".to_string(),
-        error_time: None,
-        advanced_order_reject_json: None,
-    };
-
-    fixture
-        .session
-        .handle_order_notice(&notice, UnixNanos::new(45))
-        .unwrap();
-
-    let event = fixture.events.next_modify_rejected();
-    assert_eq!(event.client_order_id, client_order_id);
-    assert_eq!(event.account_id, Some(account_id));
-    assert_eq!(
-        event.reason.as_str(),
-        "Order rejected - reason: modify would violate margin"
-    );
-    assert_eq!(event.ts_event, UnixNanos::new(45));
-
-    fixture.events.assert_no_event();
-
-    let tracker = fixture.orders().lock().unwrap();
-    let order = tracker.active_orders.get(&order_id).unwrap();
-    assert!(order.acknowledged);
-    assert!(order.pending_modify.is_none());
-}
-
-#[rstest]
-fn order_notice_388_refusing_modify_of_working_order_emits_modify_rejected() {
-    let mut fixture = SessionFixture::new();
-    let order_id = 7107;
-    let client_order_id = ClientOrderId::from("O-MODIFY-388");
-    let instrument_id = InstrumentId::new(Symbol::from("7203"), Venue::from("TSEJ"));
-    let trader_id = TraderId::from("TRADER-MODIFY");
-    let strategy_id = StrategyId::from("STRATEGY-MODIFY");
-    fixture.cache(
-        order_id,
-        client_order_id,
-        instrument_id,
-        trader_id,
-        strategy_id,
-    );
-    {
-        let mut tracker = fixture.orders().lock().unwrap();
-        let order = tracker.active_orders.get_mut(&order_id).unwrap();
-        order.set_accepted(true);
-        order.last_status = Some(create_test_order_status(order_id, "PreSubmitted"));
-        order.pending = Some(OrderRequest::Modify);
-        order.pending_modify = Some(PendingModifyValues {
-            total_quantity: Some(50.0),
-            limit_price: None,
-            aux_price: None,
-            trail_stop_price: None,
-            command_id: None,
-        });
-    }
-    let notice = Notice {
-        request_id: Some(order_id),
-        code: 388,
-        message: "Order size 50 is smaller than the minimum required size of 100.".to_string(),
-        error_time: None,
-        advanced_order_reject_json: None,
-    };
-
-    fixture
-        .session
-        .handle_order_notice(&notice, UnixNanos::new(46))
-        .unwrap();
+    fixture.notice(&order_notice(order_id, code, message), ts);
 
     let event = fixture.events.next_modify_rejected();
     assert_eq!(event.client_order_id, client_order_id);
     assert_eq!(event.instrument_id, instrument_id);
-    assert_eq!(
-        event.reason.as_str(),
-        "Order size 50 is smaller than the minimum required size of 100."
-    );
-    assert_eq!(event.ts_event, UnixNanos::new(46));
+    assert_eq!(event.account_id, Some(account_id));
+    assert_eq!(event.reason.as_str(), message);
+    assert_eq!(event.ts_event, UnixNanos::new(ts));
     fixture.events.assert_no_event();
 
     let tracker = fixture.orders().lock().unwrap();
@@ -2104,11 +1964,8 @@ fn order_notice_388_refusing_modify_of_working_order_emits_modify_rejected() {
     assert_eq!(order.pending, None);
     assert!(order.pending_modify.is_none());
     assert_eq!(
-        order
-            .last_status
-            .as_ref()
-            .map(|status| status.status.as_str()),
-        Some("PreSubmitted")
+        order.last_status.as_ref().map(|last| last.status.as_str()),
+        Some(status)
     );
     assert!(tracker.terminal_orders.get(&order_id).is_none());
 }
@@ -2135,12 +1992,11 @@ fn order_notice_refusing_partly_filled_modify_emits_modify_rejected(
     let client_order_id = ClientOrderId::from("O-MODIFY-PARTIAL");
 
     for offset in 0..pending_modifies {
-        fixture.cache(
+        fixture.track(
             order_id + offset,
             ClientOrderId::new(format!("{client_order_id}-{offset}")),
             InstrumentId::from("MSFT.NASDAQ"),
-            TraderId::from("TRADER-001"),
-            StrategyId::from("STRATEGY-001"),
+            |_| {},
         );
         let mut tracker = fixture.orders().lock().unwrap();
         let order = tracker.active_orders.get_mut(&(order_id + offset)).unwrap();
@@ -2157,18 +2013,9 @@ fn order_notice_refusing_partly_filled_modify_emits_modify_rejected(
         });
     }
 
-    let notice = Notice {
-        request_id: Some(if on_order_id { order_id } else { 0 }),
-        code,
-        message: message.to_string(),
-        error_time: None,
-        advanced_order_reject_json: None,
-    };
+    let notice = order_notice(if on_order_id { order_id } else { 0 }, code, message);
 
-    fixture
-        .session
-        .handle_order_notice(&notice, UnixNanos::new(48))
-        .unwrap();
+    fixture.notice(&notice, 48);
 
     let events: Vec<_> = std::iter::from_fn(|| fixture.events.try_recv().ok()).collect();
     let tracker = fixture.orders().lock().unwrap();
@@ -2259,18 +2106,13 @@ async fn order_notice_161_only_rejects_a_pending_cancel(
     let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
     fixture.set_venue(&client, tasks.spawner().unwrap());
 
-    let notice = Notice {
-        request_id: Some(order_id),
-        code: 161,
-        message: "Cancel attempted when order is not in a cancellable state".to_string(),
-        error_time: None,
-        advanced_order_reject_json: None,
-    };
+    let notice = order_notice(
+        order_id,
+        161,
+        "Cancel attempted when order is not in a cancellable state",
+    );
 
-    fixture
-        .session
-        .handle_order_notice(&notice, UnixNanos::new(47))
-        .unwrap();
+    fixture.notice(&notice, 47);
     // A later cancel, sent after the notice and before IB's lists answer
     let sent_again = pending_cancel && !cancel_rejected && listed_status == "Submitted";
 
@@ -2290,13 +2132,9 @@ async fn order_notice_161_only_rejects_a_pending_cancel(
         )
         .unwrap();
     }
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !tasks.all_finished() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), wait_for_tasks(&tasks))
+        .await
+        .unwrap();
     client.disconnect().await;
     done_tx.send(()).unwrap();
     server.await.unwrap();
@@ -2351,34 +2189,20 @@ async fn order_notice_161_never_rejects_the_order(
     let order_id = 7110;
     let client_order_id = ClientOrderId::from("O-CANCEL-161");
     let instrument_id = equity_aapl().id;
-    fixture.cache(
-        order_id,
-        client_order_id,
-        instrument_id,
-        TraderId::from("TRADER-161"),
-        StrategyId::from("STRATEGY-161"),
-    );
-    {
-        let mut state = fixture.orders().lock().unwrap();
-        let order = state.active_orders.get_mut(&order_id).unwrap();
+    fixture.track(order_id, client_order_id, instrument_id, |order| {
         order.set_accepted(accepted);
         order.pending_cancel = pending_cancel;
-    }
+    });
     let tasks = TaskGroup::new();
     let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
     fixture.set_venue(&client, tasks.spawner().unwrap());
-    let notice = Notice {
-        request_id: Some(order_id),
-        code: 161,
-        message: "Cancel attempted when order is not in a cancellable state".to_string(),
-        error_time: None,
-        advanced_order_reject_json: None,
-    };
+    let notice = order_notice(
+        order_id,
+        161,
+        "Cancel attempted when order is not in a cancellable state",
+    );
 
-    fixture
-        .session
-        .handle_order_notice(&notice, UnixNanos::new(48))
-        .unwrap();
+    fixture.notice(&notice, 48);
     let checks = tasks.len();
     fixture
         .session
@@ -2388,9 +2212,7 @@ async fn order_notice_161_never_rejects_the_order(
         .cancellation
         .cancel();
 
-    while !tasks.all_finished() {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_for_tasks(&tasks).await;
     client.disconnect().await;
     done_tx.send(()).unwrap();
     server.await.unwrap();
@@ -2417,19 +2239,8 @@ fn order_change_rejection_rejects_the_pending_change_only(
     let order_id = 7109;
     let client_order_id = ClientOrderId::from("O-CHANGE-REJECT");
     let instrument_id = InstrumentId::new(Symbol::from("AAPL"), Venue::from("SMART"));
-    let trader_id = TraderId::from("TRADER-CHANGE");
-    let strategy_id = StrategyId::from("STRATEGY-CHANGE");
     let message = format!("Refused change {code}");
-    fixture.cache(
-        order_id,
-        client_order_id,
-        instrument_id,
-        trader_id,
-        strategy_id,
-    );
-    {
-        let mut tracker = fixture.orders().lock().unwrap();
-        let order = tracker.active_orders.get_mut(&order_id).unwrap();
+    fixture.track(order_id, client_order_id, instrument_id, |order| {
         order.set_accepted(accepted);
         order.last_status = Some(create_test_order_status(order_id, "Submitted"));
         order.perm_id = 9_109;
@@ -2448,20 +2259,11 @@ fn order_change_rejection_rejects_the_pending_change_only(
                 command_id: None,
             });
         }
-    }
+    });
 
-    let notice = Notice {
-        request_id: Some(order_id),
-        code,
-        message: message.clone(),
-        error_time: None,
-        advanced_order_reject_json: None,
-    };
+    let notice = order_notice(order_id, code, &message);
 
-    fixture
-        .session
-        .handle_order_notice(&notice, UnixNanos::new(48))
-        .unwrap();
+    fixture.notice(&notice, 48);
 
     match (fixture.events.next_event(), pending_cancel) {
         (ExecutionEvent::Order(OrderEventAny::CancelRejected(event)), true) => {
@@ -2492,26 +2294,20 @@ fn order_change_rejection_without_pending_change_leaves_order_unchanged() {
     let mut fixture = SessionFixture::new();
     let order_id = 7110;
     let client_order_id = ClientOrderId::from("O-CHANGE-NONE");
-    fixture.cache(
+    fixture.track(
         order_id,
         client_order_id,
         InstrumentId::new(Symbol::from("AAPL"), Venue::from("SMART")),
-        TraderId::from("TRADER-CHANGE"),
-        StrategyId::from("STRATEGY-CHANGE"),
+        |_| {},
     );
 
-    let notice = Notice {
-        request_id: Some(order_id),
-        code: 10148,
-        message: "OrderId 7110 that needs to be cancelled cannot be cancelled".to_string(),
-        error_time: None,
-        advanced_order_reject_json: None,
-    };
+    let notice = order_notice(
+        order_id,
+        10148,
+        "OrderId 7110 that needs to be cancelled cannot be cancelled",
+    );
 
-    fixture
-        .session
-        .handle_order_notice(&notice, UnixNanos::new(49))
-        .unwrap();
+    fixture.notice(&notice, 49);
 
     fixture.events.assert_no_event();
     let tracker = fixture.orders().lock().unwrap();
@@ -2545,18 +2341,9 @@ fn order_notice_for_accepted_order_without_pending_modify_stays_non_terminal() {
     }
 
     for code in [110, 201] {
-        let notice = Notice {
-            request_id: Some(order_id),
-            code,
-            message: format!("Venue notice {code}"),
-            error_time: None,
-            advanced_order_reject_json: None,
-        };
+        let notice = order_notice(order_id, code, &format!("Venue notice {code}"));
 
-        fixture
-            .session
-            .handle_order_notice(&notice, UnixNanos::new(46))
-            .unwrap();
+        fixture.notice(&notice, 46);
     }
 
     fixture.events.assert_no_event();
@@ -2715,24 +2502,14 @@ async fn linked_order_list_cleanup_waits_for_venue_status(
     } else {
         create_test_order_status(7_301, "Cancelled")
     };
-    fixture
-        .session
-        .handle_order_status(&status, UnixNanos::new(42))
-        .await
-        .unwrap();
+    fixture.status(&status, 42).await;
 
     // The discard of a held order follows its status, and confirms the cancel
     if !failed_final_send {
-        fixture
-            .session
-            .handle_order_notice(
-                &Notice {
-                    request_id: Some(7_301),
-                    ..system_notice(202, "Order Canceled - reason:Order was discarded.")
-                },
-                UnixNanos::new(42),
-            )
-            .unwrap();
+        fixture.notice(
+            &order_notice(7_301, 202, "Order Canceled - reason:Order was discarded."),
+            42,
+        );
     }
 
     if !failed_final_send {
@@ -2745,11 +2522,7 @@ async fn linked_order_list_cleanup_waits_for_venue_status(
         assert_eq!(canceled.ts_event, UnixNanos::new(42));
     }
 
-    fixture
-        .session
-        .handle_order_status(&status, UnixNanos::new(43))
-        .await
-        .unwrap();
+    fixture.status(&status, 43).await;
     fixture.events.assert_no_event();
     assert_closed(fixture.orders(), 7_301, parent_id.as_str());
 }
@@ -2941,13 +2714,7 @@ fn held_order_discard_frames(order_id: i32) -> [HeldDiscardFrame; 3] {
     let perm_id = 16_000 + i64::from(order_id);
     let mut status = create_test_order_status(order_id, "Cancelled");
     status.perm_id = perm_id;
-    let notice = |code: i32, message: String| Notice {
-        request_id: Some(order_id),
-        code,
-        message,
-        error_time: None,
-        advanced_order_reject_json: None,
-    };
+    let notice = |code: i32, message: String| order_notice(order_id, code, &message);
     [
         HeldDiscardFrame::Status(status),
         HeldDiscardFrame::Notice(notice(
@@ -3295,17 +3062,8 @@ impl SubmittedList {
     }
 
     fn notice(&self, order_id: i32, code: i32, message: &str) {
-        let notice = Notice {
-            request_id: Some(order_id),
-            code,
-            message: message.to_string(),
-            error_time: None,
-            advanced_order_reject_json: None,
-        };
         self.fixture
-            .session
-            .handle_order_notice(&notice, UnixNanos::new(50))
-            .unwrap();
+            .notice(&order_notice(order_id, code, message), 50);
     }
 
     // TWS's answer to the cancel of an order it transmitted, or of its parent: status Cancelled,
@@ -3360,11 +3118,7 @@ impl SubmittedList {
     }
 
     async fn idle(&self) {
-        nautilus_common::testing::wait_until_async(
-            || async { self.tasks.all_finished() },
-            Duration::from_secs(5),
-        )
-        .await;
+        wait_for_tasks_within(&self.tasks, Duration::from_secs(5)).await;
     }
 
     fn accepted(&mut self, order_id: i32) {
@@ -4642,10 +4396,7 @@ async fn handle_held_discard_frame(
                 .await
                 .unwrap();
         }
-        HeldDiscardFrame::Notice(notice) => fixture
-            .session
-            .handle_order_notice(&notice, UnixNanos::new(60))
-            .unwrap(),
+        HeldDiscardFrame::Notice(notice) => fixture.notice(&notice, 60),
     }
 }
 
@@ -4895,10 +4646,7 @@ async fn linked_order_cleanup_sent_in_time_closes_the_held_orders(#[case] unconf
                     .handle_update(&OrderUpdate::OrderStatus(status))
                     .await
                     .unwrap(),
-                HeldDiscardFrame::Notice(notice) => fixture
-                    .session
-                    .handle_order_notice(&notice, UnixNanos::new(60))
-                    .unwrap(),
+                HeldDiscardFrame::Notice(notice) => fixture.notice(&notice, 60),
             }
         }
     }
@@ -5036,13 +4784,7 @@ async fn unconfirmed_order_cancel_confirmation_has_one_outcome(
     order.pending_cleanup_cancel = cleanup;
     order.pending_cancel = !cleanup;
     insert_tracked_order(fixture.orders(), 55, order);
-    fixture
-        .session
-        .handle_order_notice(
-            &system_notice(1104, "Pending to create 1 orders: 55"),
-            UnixNanos::new(1),
-        )
-        .unwrap();
+    fixture.notice(&system_notice(1104, "Pending to create 1 orders: 55"), 1);
     assert!(fixture.orders().lock().unwrap().unconfirmed.contains(55));
 
     for frame in held_order_discard_frames(55) {
@@ -5055,10 +4797,7 @@ async fn unconfirmed_order_cancel_confirmation_has_one_outcome(
                         .unwrap();
                 }
             }
-            HeldDiscardFrame::Notice(notice) => fixture
-                .session
-                .handle_order_notice(&notice, UnixNanos::new(60))
-                .unwrap(),
+            HeldDiscardFrame::Notice(notice) => fixture.notice(&notice, 60),
         }
     }
 
@@ -5183,21 +4922,13 @@ async fn api_cancelled_after_api_pending_leaves_cancel_unconfirmed(#[case] clean
     }
 
     // Nothing that reads the order as absent closes it
-    let refusal = Notice {
-        request_id: Some(ORDER_ID),
-        ..system_notice(10147, "OrderId 55 that needs to be cancelled is not found.")
-    };
-    fixture
-        .session
-        .handle_order_notice(&refusal, UnixNanos::new(2))
-        .unwrap();
-    fixture
-        .session
-        .handle_order_notice(
-            &system_notice(1104, "Pending to create 1 orders: 55"),
-            UnixNanos::new(3),
-        )
-        .unwrap();
+    let refusal = order_notice(
+        ORDER_ID,
+        10147,
+        "OrderId 55 that needs to be cancelled is not found.",
+    );
+    fixture.notice(&refusal, 2);
+    fixture.notice(&system_notice(1104, "Pending to create 1 orders: 55"), 3);
     fixture.session.emit_inferred_terminal_event(
         None,
         Some(Ustr::from("Order rejected")),
@@ -5234,10 +4965,11 @@ async fn cancel_refusal_of_unconfirmed_order_is_handed_back_once() {
     ))
     .await;
     fixture.events.assert_no_event();
-    let refusal = Notice {
-        request_id: Some(ORDER_ID),
-        ..system_notice(10147, "OrderId 55 that needs to be cancelled is not found.")
-    };
+    let refusal = order_notice(
+        ORDER_ID,
+        10147,
+        "OrderId 55 that needs to be cancelled is not found.",
+    );
     let refuse_strategy_cancel = |session: &ExecutionSession, ts_init: u64| {
         {
             let mut state = session.orders.lock().unwrap();
@@ -5375,17 +5107,12 @@ async fn strategy_cancelling_again_on_rejection_is_rejected_once(#[case] refused
             .unwrap();
 
         if refused {
-            let refusal = Notice {
-                request_id: Some(ORDER_ID),
-                ..system_notice(
-                    10147,
-                    "OrderId 1000055 that needs to be cancelled is not found.",
-                )
-            };
-            fixture
-                .session
-                .handle_order_notice(&refusal, UnixNanos::new(3))
-                .unwrap();
+            let refusal = order_notice(
+                ORDER_ID,
+                10147,
+                "OrderId 1000055 that needs to be cancelled is not found.",
+            );
+            fixture.notice(&refusal, 3);
         }
 
         while let Ok(event) = fixture.events.try_recv() {
@@ -5480,13 +5207,7 @@ async fn listed_row_of_an_unconfirmed_order_with_a_fill_counts_as_a_fill() {
         ORDER_ID,
         create_tracked_order_context(ClientOrderId::from("O-HELD-55"), equity_aapl().id),
     );
-    fixture
-        .session
-        .handle_order_notice(
-            &system_notice(1104, "Pending to create 1 orders: 55"),
-            UnixNanos::new(1),
-        )
-        .unwrap();
+    fixture.notice(&system_notice(1104, "Pending to create 1 orders: 55"), 1);
     let mut data = create_test_open_order(ORDER_ID, "PreSubmitted", "O-HELD-55");
     data.order.client_id = fixture.orders().lock().unwrap().client_id;
     data.order.filled_quantity = 40.0;
@@ -5525,13 +5246,7 @@ async fn api_pending_listing_leaves_cancel_unconfirmed() {
         ORDER_ID,
         create_tracked_order_context(client_order_id, equity_aapl().id),
     );
-    fixture
-        .session
-        .handle_order_notice(
-            &system_notice(1104, "Pending to create 1 orders: 55"),
-            UnixNanos::new(1),
-        )
-        .unwrap();
+    fixture.notice(&system_notice(1104, "Pending to create 1 orders: 55"), 1);
     let reads = std::cell::Cell::new(0);
     let session = &fixture.session;
     let task = Box::pin(session.run_unconfirmed_orders(
@@ -5606,10 +5321,7 @@ async fn confirmed_cancel_closes_order_with_unconfirmed_cancel() {
                 .handle_update(&OrderUpdate::OrderStatus(status))
                 .await
                 .unwrap(),
-            HeldDiscardFrame::Notice(notice) => fixture
-                .session
-                .handle_order_notice(&notice, UnixNanos::new(60))
-                .unwrap(),
+            HeldDiscardFrame::Notice(notice) => fixture.notice(&notice, 60),
         }
     }
 
@@ -5687,13 +5399,9 @@ async fn order_working_after_unconfirmed_cancel_is_cancelled_again_once(
             .unwrap();
     }
 
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !tasks.all_finished() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), wait_for_tasks(&tasks))
+        .await
+        .unwrap();
     client.disconnect().await;
     let cancels = server.await.unwrap();
 
@@ -5783,13 +5491,9 @@ async fn unconfirmed_cancel_keeps_its_command_until_the_order_is_cancelled() {
     for frame in [status("ApiCancelled", 0), status("Submitted", PERM_ID)] {
         fixture.handle_update(&frame).await.unwrap();
     }
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !tasks.all_finished() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), wait_for_tasks(&tasks))
+        .await
+        .unwrap();
     client.disconnect().await;
     assert_eq!(server.await.unwrap(), [ORDER_ID]);
     fixture
@@ -5992,13 +5696,9 @@ async fn order_working_after_restart_is_cancelled_again(
         }
     }
 
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !tasks.all_finished() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), wait_for_tasks(&tasks))
+        .await
+        .unwrap();
     socket.disconnect().await;
     let cancels = server.await.unwrap();
 
@@ -6176,24 +5876,16 @@ async fn cancel_not_sent_again_after_restart_goes_out_on_the_next_working_row(
         }
     }
 
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !tasks.all_finished() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), wait_for_tasks(&tasks))
+        .await
+        .unwrap();
 
     for venue in [&socket, &socket] {
         fixture.set_venue(venue, tasks.spawner().unwrap());
         fixture.handle_update(&update).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !tasks.all_finished() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), wait_for_tasks(&tasks))
+            .await
+            .unwrap();
     }
     socket.disconnect().await;
     let cancels = server.await.unwrap();
@@ -6260,13 +5952,9 @@ async fn second_cancel_that_cannot_be_sent_is_rejected(
         )
         .unwrap();
     }
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !tasks.all_finished() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), wait_for_tasks(&tasks))
+        .await
+        .unwrap();
     let cancels = server.await.unwrap();
 
     let venue_order_id = VenueOrderId::from("PERM-5001");
@@ -6480,11 +6168,10 @@ async fn query_order_keeps_order_with_unconfirmed_cancel() {
 
     client.query_order(query).unwrap();
 
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while !client.pending_tasks.all_finished() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        wait_for_tasks(&client.pending_tasks),
+    )
     .await
     .unwrap();
     client.ib_client.as_ref().unwrap().disconnect().await;
@@ -6541,11 +6228,10 @@ async fn query_order_keeps_partly_filled_order_with_unconfirmed_cancel() {
         .query_order(create_query_order(spread_id, "O-COMBO"))
         .unwrap();
 
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while !client.pending_tasks.all_finished() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        wait_for_tasks(&client.pending_tasks),
+    )
     .await
     .unwrap();
     client.ib_client.as_ref().unwrap().disconnect().await;
@@ -6608,13 +6294,9 @@ async fn order_recovery_cancels_again_order_listed_after_unconfirmed_cancel(
 
     process_recovery_gap(&fixture, Gap::Lagged { skipped: 1 }).await;
 
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !tasks.all_finished() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), wait_for_tasks(&tasks))
+        .await
+        .unwrap();
     client.disconnect().await;
     done_tx.send(()).unwrap();
     let requests = server.await.unwrap();
@@ -6719,18 +6401,13 @@ async fn cancel_refusal_with_none_pending_reaches_no_unconfirmed_orders_row() {
         create_tracked_order_context(ClientOrderId::from("O-UNPENDING-55"), equity_aapl().id);
     order.set_accepted(true);
     insert_tracked_order(fixture.orders(), 55, order);
-    let notice = Notice {
-        request_id: Some(55),
-        ..system_notice(
-            10148,
-            "OrderId 55 that needs to be cancelled cannot be cancelled, state: Cancelled.",
-        )
-    };
+    let notice = order_notice(
+        55,
+        10148,
+        "OrderId 55 that needs to be cancelled cannot be cancelled, state: Cancelled.",
+    );
 
-    fixture
-        .session
-        .handle_order_notice(&notice, UnixNanos::new(1))
-        .unwrap();
+    fixture.notice(&notice, 1);
 
     fixture.events.assert_no_event();
     let gaps: Vec<_> = RECOVERY_WARNINGS
@@ -6765,13 +6442,7 @@ async fn unconfirmed_read_takes_the_facts_at_its_step() {
         55,
         create_tracked_order_context(client_order_id, equity_aapl().id),
     );
-    fixture
-        .session
-        .handle_order_notice(
-            &system_notice(1104, "Pending to create 1 orders: 55"),
-            UnixNanos::new(1),
-        )
-        .unwrap();
+    fixture.notice(&system_notice(1104, "Pending to create 1 orders: 55"), 1);
     let reads = std::cell::Cell::new(0);
     let session = &fixture.session;
     let task = Box::pin(session.run_unconfirmed_orders(
@@ -6845,13 +6516,7 @@ async fn unconfirmed_second_read_uses_current_link(#[case] change: LinkDuringRea
         .lock()
         .unwrap()
         .step_unconfirmed(UnconfirmedTrackerEvent::Link(up));
-    fixture
-        .session
-        .handle_order_notice(
-            &system_notice(1104, "Pending to create 1 orders: 55"),
-            UnixNanos::new(1),
-        )
-        .unwrap();
+    fixture.notice(&system_notice(1104, "Pending to create 1 orders: 55"), 1);
 
     let link = std::cell::Cell::new(up);
     let read_times = std::cell::RefCell::new(Vec::new());
@@ -7196,13 +6861,7 @@ async fn failing_reads_warn_once_then_give_up() {
         55,
         create_tracked_order_context(client_order_id, equity_aapl().id),
     );
-    fixture
-        .session
-        .handle_order_notice(
-            &system_notice(1104, "Pending to create 1 orders: 55"),
-            UnixNanos::new(1),
-        )
-        .unwrap();
+    fixture.notice(&system_notice(1104, "Pending to create 1 orders: 55"), 1);
     let reads = std::cell::Cell::new(0);
     let session = &fixture.session;
     let task = Box::pin(session.run_unconfirmed_orders(
@@ -7277,15 +6936,9 @@ async fn kept_cleanup_mark_leaves_strategy_cancel_refusals_to_the_strategy() {
             .order_notice_route_ambiguous(55)
     );
     let message = "OrderId 55 that needs to be cancelled cannot be cancelled, state: Cancelled.";
-    let notice = Notice {
-        request_id: Some(55),
-        ..system_notice(10148, message)
-    };
+    let notice = order_notice(55, 10148, message);
 
-    fixture
-        .session
-        .handle_order_notice(&notice, UnixNanos::new(1))
-        .unwrap();
+    fixture.notice(&notice, 1);
 
     let rejected = fixture.events.next_cancel_rejected();
     assert_eq!(rejected.client_order_id, client_order_id);
@@ -7381,16 +7034,14 @@ async fn cleanup_and_strategy_cancel_share_one_outcome(
             )))
             .await
             .unwrap();
-        fixture
-            .session
-            .handle_order_notice(
-                &Notice {
-                    request_id: Some(ORDER_ID),
-                    ..system_notice(10148, "OrderId 55 that needs to be cancelled cannot be cancelled, state: Cancelled.")
-                },
-                UnixNanos::new(4),
-            )
-            .unwrap();
+        fixture.notice(
+            &order_notice(
+                ORDER_ID,
+                10148,
+                "OrderId 55 that needs to be cancelled cannot be cancelled, state: Cancelled.",
+            ),
+            4,
+        );
         let event = fixture.events.next_canceled();
         assert_eq!(event.client_order_id, client_order_id);
         assert_eq!(event.venue_order_id, Some(venue_order_id));
@@ -7399,16 +7050,10 @@ async fn cleanup_and_strategy_cancel_share_one_outcome(
         assert!(state.terminal_orders.contains_key(&ORDER_ID));
     } else {
         let reason = "OrderId 55 that needs to be cancelled is not found.";
-        let notice = Notice {
-            request_id: Some(ORDER_ID),
-            ..system_notice(10147, reason)
-        };
+        let notice = order_notice(ORDER_ID, 10147, reason);
 
         for ts in [3, 4] {
-            fixture
-                .session
-                .handle_order_notice(&notice, UnixNanos::new(ts))
-                .unwrap();
+            fixture.notice(&notice, ts);
         }
         let event = fixture.events.next_cancel_rejected();
         assert_eq!(event.client_order_id, client_order_id);
@@ -7592,10 +7237,7 @@ async fn linked_order_cleanup_not_found_requires_two_complete_absences(
     assert_eq!(cancels, [7_302, 7_301]);
 
     tokio::time::pause();
-    fixture
-        .session
-        .handle_order_notice(&notice, UnixNanos::new(41))
-        .unwrap();
+    fixture.notice(&notice, 41);
     fixture.events.assert_no_event();
     let start = tokio::time::Instant::now();
     let reads = std::cell::RefCell::new(Vec::new());
@@ -7627,10 +7269,7 @@ async fn linked_order_cleanup_not_found_requires_two_complete_absences(
                     OrderUpdate::OrderStatus(create_test_order_status(order_id, "Cancelled"));
                 session.handle_order_update(&status, fill_matcher).await?;
                 session.handle_order_notice(
-                    &Notice {
-                        request_id: Some(order_id),
-                        ..system_notice(202, "Order Canceled - reason:")
-                    },
+                    &order_notice(order_id, 202, "Order Canceled - reason:"),
                     UnixNanos::new(42),
                 )
             }
@@ -7717,23 +7356,18 @@ async fn linked_order_list_discard_confirms_cancellation_without_status(
         not_sent: vec![],
         source: Box::new(ibapi::Error::ConnectionReset),
     };
-    let discarded = Notice {
-        request_id: Some(7_301),
-        code: ibapi::notices::ORDER_CANCELLED_CODE,
-        message: "Order Canceled - reason:Order was discarded.".to_string(),
-        error_time: None,
-        advanced_order_reject_json: None,
-    };
+    let discarded = order_notice(
+        7_301,
+        ibapi::notices::ORDER_CANCELLED_CODE,
+        "Order Canceled - reason:Order was discarded.",
+    );
 
     for request_id in [None, Some(0), Some(99)] {
         let untracked = Notice {
             request_id,
             ..discarded.clone()
         };
-        fixture
-            .session
-            .handle_order_notice(&untracked, UnixNanos::new(39))
-            .unwrap();
+        fixture.notice(&untracked, 39);
     }
     fixture.events.assert_no_event();
     let cancel_refused = Notice {
@@ -7783,11 +7417,7 @@ async fn linked_order_list_discard_confirms_cancellation_without_status(
     send_notice(&discarded, 42).unwrap();
     send_notice(&cancel_refused, 43).unwrap();
     let replayed = create_test_order_status(7_301, "Cancelled");
-    fixture
-        .session
-        .handle_order_status(&replayed, UnixNanos::new(44))
-        .await
-        .unwrap();
+    fixture.status(&replayed, 44).await;
 
     let venue_order_id = ib_venue_order_id(7_301, perm_id);
     if perm_id == 0 {
@@ -11375,16 +11005,8 @@ async fn test_restored_fill_replay_keeps_tracked_quantity() {
         average_fill_price: Some(150.25),
         ..create_test_order_status(ORDER_ID, "Filled")
     };
-    fixture
-        .session
-        .handle_order_status(&status, UnixNanos::new(1))
-        .await
-        .unwrap();
-    nautilus_common::testing::wait_until_async(
-        || async { tasks.all_finished() },
-        Duration::from_secs(12),
-    )
-    .await;
+    fixture.status(&status, 1).await;
+    wait_for_tasks_within(&tasks, Duration::from_secs(12)).await;
     socket.disconnect().await;
     done_tx.send(()).unwrap();
     let requests = server.await.unwrap();
@@ -12040,10 +11662,7 @@ async fn test_cancel_refusal_arrives_before_the_send_completes() {
                         break notice;
                     }
                 };
-                fixture
-                    .session
-                    .handle_order_notice(&notice, UnixNanos::new(2))
-                    .unwrap();
+                fixture.notice(&notice, 2);
                 allow_flush.send(()).unwrap();
             },
         )
@@ -12051,11 +11670,7 @@ async fn test_cancel_refusal_arrives_before_the_send_completes() {
     .await
     .unwrap();
     cancel.unwrap();
-    nautilus_common::testing::wait_until_async(
-        || async { tasks.all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_tasks_within(&tasks, Duration::from_secs(5)).await;
     client.disconnect().await;
     assert_eq!(
         server.await.unwrap(),
@@ -14153,11 +13768,7 @@ async fn test_handle_order_status_canceled_emits_canceled_event() {
     status.filled = 1.0;
     status.average_fill_price = Some(2.25);
 
-    fixture
-        .session
-        .handle_order_status(&status, UnixNanos::new(1))
-        .await
-        .unwrap();
+    fixture.status(&status, 1).await;
 
     assert!(matches!(
         fixture.events.next_event(),
@@ -14199,11 +13810,7 @@ async fn test_handle_order_status_unrequested_pending_cancel_emits_nothing() {
     status.remaining = 3_645.61;
     status.average_fill_price = Some(1.09733);
 
-    fixture
-        .session
-        .handle_order_status(&status, UnixNanos::new(1))
-        .await
-        .unwrap();
+    fixture.status(&status, 1).await;
 
     fixture.events.assert_no_event();
     assert!(!fixture.orders().lock().unwrap().active_orders[&order_id].pending_cancel);
@@ -14215,29 +13822,14 @@ async fn test_opra_cancel_status_preserves_canonical_instrument_identity() {
     let order_id = 7_002;
     let client_order_id = ClientOrderId::from("O-OPRA-CANCEL-001");
     let instrument_id = InstrumentId::from("SPY   250101C00400000.OPRA");
-    fixture.cache(
-        order_id,
-        client_order_id,
-        instrument_id,
-        TraderId::from("TRADER-001"),
-        StrategyId::from("STRATEGY-001"),
-    );
-
-    {
-        let mut state = fixture.orders().lock().unwrap();
-        let order = state.active_orders.get_mut(&order_id).unwrap();
+    fixture.track(order_id, client_order_id, instrument_id, |order| {
         order.pending_cancel = true;
         order.last_status = Some(create_test_order_status(order_id, "Submitted"));
         order.open_request(OrderRequest::Cancel);
-    }
+    });
     fixture
-        .session
-        .handle_order_status(
-            &create_test_order_status(order_id, "Cancelled"),
-            UnixNanos::new(1),
-        )
-        .await
-        .unwrap();
+        .status(&create_test_order_status(order_id, "Cancelled"), 1)
+        .await;
 
     assert!(matches!(
         fixture.events.next_event(),
@@ -14608,9 +14200,7 @@ async fn test_order_update_stream_recovers_active_orders_after_missed_updates(
 
             fixture.process(&mut subscription).await;
 
-            while !tasks.all_finished() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            wait_for_tasks(&tasks).await;
         }
         client.disconnect().await;
         done_tx.send(()).unwrap();
@@ -14788,22 +14378,14 @@ async fn test_notice_after_acceptance_resolves_order_listed_cancelled(
     tokio::time::timeout(Duration::from_secs(10), async {
         let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
         fixture.set_venue(&client, tasks.spawner().unwrap());
-        let notice = ibapi::notices::Notice {
-            request_id: Some(order_id),
-            code: notice_code,
-            message: REJECTION_NOTICE.to_string(),
-            error_time: None,
-            advanced_order_reject_json: None,
-        };
+        let notice = order_notice(order_id, notice_code, REJECTION_NOTICE);
 
         fixture
             .session
             .handle_order_notice(&notice, UnixNanos::default())
             .unwrap();
 
-        while !tasks.all_finished() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        wait_for_tasks(&tasks).await;
         client.disconnect().await;
         done_tx.send(()).unwrap();
         server.await.unwrap();
@@ -15391,11 +14973,7 @@ async fn test_order_recovery_from_buffered_notices(
         if trailing_info > 0 {
             apply_recovery_notice(&fixture, &mut notices, 2104).await;
         }
-        nautilus_common::testing::wait_until_async(
-            || async { tasks.all_finished() },
-            Duration::from_secs(3),
-        )
-        .await;
+        wait_for_tasks_within(&tasks, Duration::from_secs(3)).await;
         client.disconnect().await;
         assert_eq!(
             server.await.unwrap(),
@@ -15486,11 +15064,7 @@ async fn test_order_recovery_leaves_watermark_when_link_is_lost(
             fixture.session.outage_watermark(),
             Some(client.restored_outages())
         );
-        nautilus_common::testing::wait_until_async(
-            || async { tasks.all_finished() },
-            Duration::from_secs(3),
-        )
-        .await;
+        wait_for_tasks_within(&tasks, Duration::from_secs(3)).await;
         client.disconnect().await;
         let requests = server.await.unwrap();
         assert_eq!(
@@ -15559,11 +15133,7 @@ async fn test_order_recovery_startup_handles_queued_reconnect_gap(
         let mut advance = Some(advance);
 
         if matches!(reply, StartupReconnectReply::LinkLost) {
-            nautilus_common::testing::wait_until_async(
-                || async { tasks.all_finished() },
-                Duration::from_secs(3),
-            )
-            .await;
+            wait_for_tasks_within(&tasks, Duration::from_secs(3)).await;
             advance.take().unwrap().send(()).unwrap();
             apply_recovery_notice(&fixture, &mut notices, 1102).await;
         } else {
@@ -15579,11 +15149,7 @@ async fn test_order_recovery_startup_handles_queued_reconnect_gap(
             advance.send(()).unwrap();
         }
 
-        nautilus_common::testing::wait_until_async(
-            || async { tasks.all_finished() },
-            Duration::from_secs(3),
-        )
-        .await;
+        wait_for_tasks_within(&tasks, Duration::from_secs(3)).await;
         client.disconnect().await;
         assert_eq!(server.await.unwrap(), expected, "startup recovery requests");
         assert!(fixture.orders().lock().unwrap().active_orders[&1].acknowledged);
@@ -15677,11 +15243,7 @@ async fn test_order_recovery_with_buffered_reconnect_gaps(#[case] startup_recove
             .await;
         advance.send(()).await.unwrap();
 
-        nautilus_common::testing::wait_until_async(
-            || async { tasks.all_finished() },
-            Duration::from_secs(3),
-        )
-        .await;
+        wait_for_tasks_within(&tasks, Duration::from_secs(3)).await;
         assert_eq!(client.restored_outages().socket, previous);
         client.disconnect().await;
         assert_eq!(
@@ -15938,11 +15500,7 @@ async fn test_order_recovery_coalesces_restores_during_restore_pass() {
         }
         assert_eq!(client.restored_outages().count, 3);
         release_tx.send(()).unwrap();
-        nautilus_common::testing::wait_until_async(
-            || async { tasks.all_finished() },
-            Duration::from_secs(5),
-        )
-        .await;
+        wait_for_tasks_within(&tasks, Duration::from_secs(5)).await;
         client.disconnect().await;
         server.await.unwrap()
     })
@@ -16027,11 +15585,7 @@ async fn test_link_restore_does_not_write_recovery_requests_to_replacement_socke
         resume.send(()).unwrap();
         assert_ne!(replacement_generation, checked_generation);
 
-        nautilus_common::testing::wait_until_async(
-            || async { tasks.all_finished() },
-            Duration::from_secs(5),
-        )
-        .await;
+        wait_for_tasks_within(&tasks, Duration::from_secs(5)).await;
         client.disconnect().await;
         server.await.unwrap()
     })
@@ -16381,9 +15935,7 @@ async fn test_order_recovery_runs_one_pass_at_a_time() {
 
             fixture.process(&mut subscription).await;
 
-            while !tasks.all_finished() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            wait_for_tasks(&tasks).await;
             client.disconnect().await;
             done_tx.send(()).unwrap();
             server.await.unwrap()
@@ -16466,12 +16018,7 @@ async fn test_order_recovery_reply_lag_starts_at_most_one_pass(
                 tokio::time::timeout(Duration::from_secs(8), fixture.process(&mut subscription))
                     .await;
             drop(subscription);
-            let _ = tokio::time::timeout(Duration::from_secs(10), async {
-                while !tasks.all_finished() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await;
+            let _ = tokio::time::timeout(Duration::from_secs(10), wait_for_tasks(&tasks)).await;
             client.disconnect().await;
             done_tx.send(()).unwrap();
             server.await.unwrap()
@@ -16641,13 +16188,7 @@ async fn test_named_order_listed_inactive_is_rejected_unless_held_for_locate(
             .await
             .unwrap();
     }
-    fixture
-        .session
-        .handle_order_notice(
-            &system_notice(1104, "Pending to create 1 orders: 55"),
-            UnixNanos::new(1),
-        )
-        .unwrap();
+    fixture.notice(&system_notice(1104, "Pending to create 1 orders: 55"), 1);
     let session = &fixture.session;
     let task = Box::pin(session.run_unconfirmed_orders(
         || async {
@@ -16812,13 +16353,7 @@ async fn test_unreadable_1104_hands_over_order_to_unconfirmed_orders(
         55,
         create_tracked_order_context(ClientOrderId::from("O-UNREADABLE-55"), equity_aapl().id),
     );
-    fixture
-        .session
-        .handle_order_notice(
-            &system_notice(1104, "Pending to create 1 orders: 5?"),
-            UnixNanos::new(1),
-        )
-        .unwrap();
+    fixture.notice(&system_notice(1104, "Pending to create 1 orders: 5?"), 1);
     assert!(fixture.orders().lock().unwrap().unconfirmed.contains(55));
     let listed: Vec<_> = listed_status
         .map(|status| open_row(create_test_open_order(55, status, "O-UNREADABLE-55")))
@@ -16890,10 +16425,7 @@ async fn test_unreadable_1104_hands_over_only_orders_that_can_be_uncreated(
     );
     insert_orders_that_cannot_be_uncreated(&fixture);
 
-    fixture
-        .session
-        .handle_order_notice(&system_notice(1104, message), UnixNanos::new(1))
-        .unwrap();
+    fixture.notice(&system_notice(1104, message), 1);
 
     let state = fixture.orders().lock().unwrap();
     let handed_over = [55, 57, 59, 61, 63].map(|order_id| state.unconfirmed.contains(order_id));
@@ -17125,12 +16657,11 @@ async fn run_notice_cell(cell: &NoticeCell) -> CellOutcome {
             .provider()
             .insert_test_instrument(equity_aapl().into(), 265_598, 1);
     }
-    fixture.cache(
+    fixture.track(
         7200,
         ClientOrderId::from("O-CELL-7200"),
         equity_aapl().id,
-        TraderId::from("TRADER-001"),
-        StrategyId::from("STRATEGY-001"),
+        |_| {},
     );
     {
         let mut state = fixture.orders().lock().unwrap();
@@ -17237,50 +16768,33 @@ async fn run_notice_cell(cell: &NoticeCell) -> CellOutcome {
         .enumerate()
     {
         if index > 0 {
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while !tasks.all_finished() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .unwrap();
+            tokio::time::timeout(Duration::from_secs(10), wait_for_tasks(&tasks))
+                .await
+                .unwrap();
         }
 
         match step {
-            Step::Status(kind, why_held, filled) => fixture
-                .session
-                .handle_order_status(
-                    &IBOrderStatus {
-                        why_held: why_held.to_string(),
-                        filled,
-                        perm_id: if cell.accepted { 9_200 } else { 0 },
-                        client_id: 7,
-                        ..create_test_order_status(7200, kind)
-                    },
-                    UnixNanos::new(50),
-                )
-                .await
-                .unwrap(),
-            Step::Notice(code, message) => fixture
-                .session
-                .handle_order_notice(
-                    &Notice {
-                        request_id: Some(7200),
-                        ..system_notice(code, message)
-                    },
-                    UnixNanos::new(50),
-                )
-                .unwrap(),
+            Step::Status(kind, why_held, filled) => {
+                fixture
+                    .status(
+                        &IBOrderStatus {
+                            why_held: why_held.to_string(),
+                            filled,
+                            perm_id: if cell.accepted { 9_200 } else { 0 },
+                            client_id: 7,
+                            ..create_test_order_status(7200, kind)
+                        },
+                        50,
+                    )
+                    .await;
+            }
+            Step::Notice(code, message) => fixture.notice(&order_notice(7200, code, message), 50),
         }
     }
     // The recovery of a listed fill waits for the executions for about 11 s
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while !tasks.all_finished() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), wait_for_tasks(&tasks))
+        .await
+        .unwrap();
     client.disconnect().await;
     done_tx.send(()).unwrap();
     // Each presence check reads IB's open orders once, and so does the recovery of a listed fill
@@ -17578,16 +17092,11 @@ async fn test_a_201_wrapped_in_echoes_of_the_old_terms_rejects_the_modify_once()
         .active_orders
         .get(&order_id)
         .map(|order| (order.pending_modify.is_some(), order.pending));
-    fixture
-        .session
-        .handle_order_notice(
-            &Notice {
-                request_id: Some(order_id),
-                ..system_notice(201, "Order rejected - reason:Invalid Price")
-            },
-            UnixNanos::new(40),
-        )
-        .unwrap();
+    fixture.notice(
+        &order_notice(order_id, 201, "Order rejected - reason:Invalid Price"),
+        40,
+    );
+
     for update in [echo(), OrderUpdate::OrderStatus(status())] {
         fixture.handle_update(&update).await.unwrap();
     }
@@ -17698,16 +17207,10 @@ async fn test_a_fill_after_a_104_under_a_cancel_ends_the_order_filled() {
     });
     insert_tracked_order(fixture.orders(), order_id, order);
 
-    fixture
-        .session
-        .handle_order_notice(
-            &Notice {
-                request_id: Some(order_id),
-                ..system_notice(104, "Cannot modify a filled order.")
-            },
-            UnixNanos::new(40),
-        )
-        .unwrap();
+    fixture.notice(
+        &order_notice(order_id, 104, "Cannot modify a filled order."),
+        40,
+    );
     let mut execution =
         create_test_stock_execution_data(contract_id, order_id, "EXEC-FILL-UNDER-CANCEL");
     execution.execution.order_ref = client_order_id.to_string();
@@ -17723,31 +17226,24 @@ async fn test_a_fill_after_a_104_under_a_cancel_ends_the_order_filled() {
         .await
         .unwrap();
     fixture
-        .session
-        .handle_order_status(
+        .status(
             &IBOrderStatus {
                 filled: 10.0,
                 average_fill_price: Some(150.25),
                 perm_id: 9_300,
                 ..create_test_order_status(order_id, "Filled")
             },
-            UnixNanos::new(41),
+            41,
         )
-        .await
-        .unwrap();
-    fixture
-        .session
-        .handle_order_notice(
-            &Notice {
-                request_id: Some(order_id),
-                ..system_notice(
-                    10148,
-                    "OrderId 7300 that needs to be cancelled cannot be cancelled, state: Filled.",
-                )
-            },
-            UnixNanos::new(42),
-        )
-        .unwrap();
+        .await;
+    fixture.notice(
+        &order_notice(
+            order_id,
+            10148,
+            "OrderId 7300 that needs to be cancelled cannot be cancelled, state: Filled.",
+        ),
+        42,
+    );
 
     let modify_rejected = fixture.events.next_event();
     let fill = fixture.events.next_filled();
@@ -17819,11 +17315,7 @@ async fn test_held_leg_discard_confirms_on_the_202_with_the_permanent_id_of_its_
         perm_id: 101,
         ..create_test_order_status(order_id, "Cancelled")
     };
-    fixture
-        .session
-        .handle_order_status(&status, UnixNanos::new(40))
-        .await
-        .unwrap();
+    fixture.status(&status, 40).await;
     let after_status = (
         fixture.events.drain_events().len(),
         fixture
@@ -17834,19 +17326,14 @@ async fn test_held_leg_discard_confirms_on_the_202_with_the_permanent_id_of_its_
             .contains_key(&order_id),
     );
 
-    fixture
-        .session
-        .handle_order_notice(
-            &Notice {
-                request_id: Some(order_id),
-                ..system_notice(
-                    ibapi::notices::ORDER_CANCELLED_CODE,
-                    "Order Canceled - reason:Order was discarded.",
-                )
-            },
-            UnixNanos::new(41),
-        )
-        .unwrap();
+    fixture.notice(
+        &order_notice(
+            order_id,
+            ibapi::notices::ORDER_CANCELLED_CODE,
+            "Order Canceled - reason:Order was discarded.",
+        ),
+        41,
+    );
 
     assert_eq!(after_status, (0, true));
 
@@ -17910,39 +17397,28 @@ async fn test_a_dropped_202_is_settled_by_the_check_of_the_status_that_follows()
     let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
     fixture.set_venue(&client, tasks.spawner().unwrap());
 
-    fixture
-        .session
-        .handle_order_notice(
-            &Notice {
-                request_id: Some(11),
-                ..system_notice(
-                    ibapi::notices::ORDER_CANCELLED_CODE,
-                    "Order Canceled - reason:Order was discarded.",
-                )
-            },
-            UnixNanos::new(40),
-        )
-        .unwrap();
+    fixture.notice(
+        &order_notice(
+            11,
+            ibapi::notices::ORDER_CANCELLED_CODE,
+            "Order Canceled - reason:Order was discarded.",
+        ),
+        40,
+    );
     let after_202 = fixture.events.drain_events().len();
     fixture
-        .session
-        .handle_order_status(
+        .status(
             &IBOrderStatus {
                 perm_id: 101,
                 client_id: 7,
                 ..create_test_order_status(11, "Cancelled")
             },
-            UnixNanos::new(41),
+            41,
         )
+        .await;
+    tokio::time::timeout(Duration::from_secs(10), wait_for_tasks(&tasks))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !tasks.all_finished() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
     client.disconnect().await;
     done_tx.send(()).unwrap();
     server.await.unwrap();
@@ -17975,36 +17451,29 @@ async fn test_a_repeated_status_is_read_again_after_its_check_failed() {
     client.disconnect().await;
     server.await.unwrap();
     let mut fixture = SessionFixture::with_account(7, "DU123");
-    fixture.cache(
+    fixture.track(
         7200,
         ClientOrderId::from("O-RETRY-7200"),
         equity_aapl().id,
-        TraderId::from("TRADER-001"),
-        StrategyId::from("STRATEGY-001"),
+        |_| {},
     );
     let tasks = TaskGroup::new();
     fixture.set_venue(&client, tasks.spawner().unwrap());
 
     for _ in 0..2 {
         fixture
-            .session
-            .handle_order_status(
+            .status(
                 &IBOrderStatus {
                     why_held: String::from("crossing"),
                     client_id: 7,
                     ..create_test_order_status(7200, "Submitted")
                 },
-                UnixNanos::new(50),
+                50,
             )
+            .await;
+        tokio::time::timeout(Duration::from_secs(10), wait_for_tasks(&tasks))
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !tasks.all_finished() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
     }
 
     let failures = recovery_warnings("O-RETRY-7200")
@@ -18337,12 +17806,11 @@ async fn test_reconnect_reads_pair_each_open_row_with_its_status(
         done_rx,
     ));
     let fixture = SessionFixture::with_account(7, "DU123");
-    fixture.cache(
+    fixture.track(
         7200,
         ClientOrderId::from("O-CELL-7200"),
         equity_aapl().id,
-        TraderId::from("TRADER-001"),
-        StrategyId::from("STRATEGY-001"),
+        |_| {},
     );
     fixture
         .orders()
@@ -18417,12 +17885,11 @@ async fn test_status_only_api_pending_counts_as_a_listed_row(
         done_rx,
     ));
     let fixture = SessionFixture::with_account(7, "DU123");
-    fixture.cache(
+    fixture.track(
         7200,
         ClientOrderId::from("O-CELL-7200"),
         equity_aapl().id,
-        TraderId::from("TRADER-001"),
-        StrategyId::from("STRATEGY-001"),
+        |_| {},
     );
     fixture
         .orders()
@@ -18624,12 +18091,11 @@ async fn test_status_cell_events_and_state(#[case] cell: NoticeCell) {
 
 // An order with an accepted status and the strategy's cancel pending, as notices find it
 fn order_with_cancel_pending(fixture: &SessionFixture) {
-    fixture.cache(
+    fixture.track(
         7200,
         ClientOrderId::from("O-D9-7200"),
         equity_aapl().id,
-        TraderId::from("TRADER-001"),
-        StrategyId::from("STRATEGY-001"),
+        |_| {},
     );
     reopen_cancel(fixture);
     let mut state = fixture.orders().lock().unwrap();
@@ -18648,13 +18114,11 @@ fn reopen_cancel(fixture: &SessionFixture) {
 }
 
 fn cancel_notice(code: i32) -> Notice {
-    Notice {
-        request_id: Some(7200),
-        ..system_notice(
-            code,
-            "Cancel attempted when order is not in a cancellable state",
-        )
-    }
+    order_notice(
+        7200,
+        code,
+        "Cancel attempted when order is not in a cancellable state",
+    )
 }
 
 // A presence check that settles the strategy's cancel runs however soon after another: each of two
@@ -18682,18 +18146,11 @@ async fn test_checks_that_settle_a_cancel_are_not_held_back_by_the_cooldown() {
     let mut started = Vec::new();
 
     for _ in 0..2 {
-        fixture
-            .session
-            .handle_order_notice(&cancel_notice(161), UnixNanos::new(60))
-            .unwrap();
+        fixture.notice(&cancel_notice(161), 60);
         started.push(tasks.len());
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !tasks.all_finished() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), wait_for_tasks(&tasks))
+            .await
+            .unwrap();
         rejected.push(
             fixture
                 .events
@@ -18743,17 +18200,10 @@ async fn test_cancel_is_rejected_when_the_check_that_settles_it_cannot_run(
         fixture.set_venue(&client, tasks.spawner().unwrap());
     }
 
-    fixture
-        .session
-        .handle_order_notice(&cancel_notice(161), UnixNanos::new(61))
+    fixture.notice(&cancel_notice(161), 61);
+    tokio::time::timeout(Duration::from_secs(10), wait_for_tasks(&tasks))
+        .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !tasks.all_finished() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
 
     let event = fixture.events.next_cancel_rejected();
     fixture.events.assert_no_event();
@@ -18800,12 +18250,11 @@ async fn test_presence_check_leaves_the_order_working_when_the_read_times_out(
         order_with_cancel_pending(&fixture);
         cancel_notice(161)
     } else {
-        fixture.cache(
+        fixture.track(
             7200,
             ClientOrderId::from("O-HELD-7200"),
             equity_aapl().id,
-            TraderId::from("TRADER-001"),
-            StrategyId::from("STRATEGY-001"),
+            |_| {},
         );
         fixture
             .orders()
@@ -18815,25 +18264,15 @@ async fn test_presence_check_leaves_the_order_working_when_the_read_times_out(
             .get_mut(&7200)
             .unwrap()
             .pending = None;
-        Notice {
-            request_id: Some(7200),
-            ..system_notice(201, "Order rejected - reason:Invalid Price")
-        }
+        order_notice(7200, 201, "Order rejected - reason:Invalid Price")
     };
 
-    fixture
-        .session
-        .handle_order_notice(&notice, UnixNanos::new(60))
-        .unwrap();
+    fixture.notice(&notice, 60);
     // The task runs on the shared runtime, whose clock a test cannot pause: the check ends at the
     // venue's request timeout
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while !tasks.all_finished() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), wait_for_tasks(&tasks))
+        .await
+        .unwrap();
     client.disconnect().await;
     done_tx.send(()).unwrap();
     server.await.unwrap();
@@ -18887,16 +18326,7 @@ async fn refusal_after_the_echo_of_a_modify_names_its_command() {
         .handle_update(&OrderUpdate::OpenOrder(echo))
         .await
         .unwrap();
-    fixture
-        .session
-        .handle_order_notice(
-            &Notice {
-                request_id: Some(7200),
-                ..system_notice(201, "Order refused")
-            },
-            UnixNanos::new(62),
-        )
-        .unwrap();
+    fixture.notice(&order_notice(7200, 201, "Order refused"), 62);
 
     assert_eq!(fixture.events.next_updated().causation_id, Some(command_id));
     let rejected = match fixture.events.next_order_event() {
@@ -18910,39 +18340,26 @@ async fn refusal_after_the_echo_of_a_modify_names_its_command() {
 #[rstest]
 fn test_modify_refused_by_a_kept_arm_ends_its_request() {
     let mut fixture = SessionFixture::new();
-    fixture.cache(
+    fixture.track(
         7200,
         ClientOrderId::from("O-HA1-7200"),
         equity_aapl().id,
-        TraderId::from("TRADER-001"),
-        StrategyId::from("STRATEGY-001"),
+        |order| {
+            order.set_accepted(true);
+            order.last_status = Some(create_test_order_status(7200, "Submitted"));
+            order.open_request(OrderRequest::Modify);
+            order.pending_modify = Some(PendingModifyValues {
+                total_quantity: Some(2.0),
+                limit_price: None,
+                aux_price: None,
+                trail_stop_price: None,
+                command_id: None,
+            });
+        },
     );
-    {
-        let mut state = fixture.orders().lock().unwrap();
-        let order = state.active_orders.get_mut(&7200).unwrap();
-        order.set_accepted(true);
-        order.last_status = Some(create_test_order_status(7200, "Submitted"));
-        order.open_request(OrderRequest::Modify);
-        order.pending_modify = Some(PendingModifyValues {
-            total_quantity: Some(2.0),
-            limit_price: None,
-            aux_price: None,
-            trail_stop_price: None,
-            command_id: None,
-        });
-    }
 
     for (code, at) in [(404, 62), (201, 63), (105, 64)] {
-        fixture
-            .session
-            .handle_order_notice(
-                &Notice {
-                    request_id: Some(7200),
-                    ..system_notice(code, "Order refused")
-                },
-                UnixNanos::new(at),
-            )
-            .unwrap();
+        fixture.notice(&order_notice(7200, code, "Order refused"), at);
     }
 
     let events: Vec<_> = fixture
@@ -18979,12 +18396,11 @@ fn test_notice_under_request_id_0_refuses_the_one_open_modify(
 
     for (order_id, open) in [(7200, Some(open)), (7201, elsewhere)] {
         let Some(open) = open else { continue };
-        fixture.cache(
+        fixture.track(
             order_id,
             ClientOrderId::from(format!("O-ID0-{order_id}").as_str()),
             equity_aapl().id,
-            TraderId::from("TRADER-001"),
-            StrategyId::from("STRATEGY-001"),
+            |_| {},
         );
         let mut state = fixture.orders().lock().unwrap();
         let order = state.active_orders.get_mut(&order_id).unwrap();
@@ -19008,15 +18424,9 @@ fn test_notice_under_request_id_0_refuses_the_one_open_modify(
             }
         };
     }
-    let notice = Notice {
-        request_id: Some(0),
-        ..system_notice(code, "Order size does not conform to market rule.")
-    };
+    let notice = order_notice(0, code, "Order size does not conform to market rule.");
 
-    fixture
-        .session
-        .handle_order_notice(&notice, UnixNanos::new(51))
-        .unwrap();
+    fixture.notice(&notice, 51);
 
     let labels: Vec<_> = fixture
         .events
@@ -19053,50 +18463,34 @@ async fn test_rejection_code_after_an_advisory_reads_ibs_lists(
         done_rx,
     ));
     let mut fixture = SessionFixture::with_account(7, "DU123");
-    fixture.cache(
+    fixture.track(
         7200,
         ClientOrderId::from("O-SEQ-7200"),
         equity_aapl().id,
-        TraderId::from("TRADER-001"),
-        StrategyId::from("STRATEGY-001"),
+        |_| {},
     );
     let tasks = TaskGroup::new();
     let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
     fixture.set_venue(&client, tasks.spawner().unwrap());
 
     if advisory {
-        fixture
-            .session
-            .handle_order_notice(
-                &Notice {
-                    request_id: Some(7200),
-                    ..system_notice(2109, "Order event attribute ignored")
-                },
-                UnixNanos::new(52),
-            )
-            .unwrap();
+        fixture.notice(
+            &order_notice(7200, 2109, "Order event attribute ignored"),
+            52,
+        );
     }
-    fixture
-        .session
-        .handle_order_notice(
-            &Notice {
-                request_id: Some(7200),
-                ..system_notice(
-                    110,
-                    "The price does not conform to the minimum price variation",
-                )
-            },
-            UnixNanos::new(53),
-        )
-        .unwrap();
+    fixture.notice(
+        &order_notice(
+            7200,
+            110,
+            "The price does not conform to the minimum price variation",
+        ),
+        53,
+    );
     let started = tasks.len();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !tasks.all_finished() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), wait_for_tasks(&tasks))
+        .await
+        .unwrap();
     client.disconnect().await;
     done_tx.send(()).unwrap();
     server.await.unwrap();
@@ -19139,28 +18533,21 @@ async fn test_presence_checks_without_a_reason_keep_a_cooldown() {
         done_rx,
     ));
     let mut fixture = SessionFixture::with_account(7, "DU123");
-    fixture.cache(
+    fixture.track(
         7200,
         ClientOrderId::from("O-COOL-7200"),
         equity_aapl().id,
-        TraderId::from("TRADER-001"),
-        StrategyId::from("STRATEGY-001"),
+        |order| {
+            order.set_accepted(true);
+            order.perm_id = 9_200;
+            order.pending = None;
+            order.last_status = Some(create_test_order_status(7200, "Submitted"));
+        },
     );
-    {
-        let mut state = fixture.orders().lock().unwrap();
-        let order = state.active_orders.get_mut(&7200).unwrap();
-        order.set_accepted(true);
-        order.perm_id = 9_200;
-        order.pending = None;
-        order.last_status = Some(create_test_order_status(7200, "Submitted"));
-    }
     let tasks = TaskGroup::new();
     let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
     fixture.set_venue(&client, tasks.spawner().unwrap());
-    let notice = Notice {
-        request_id: Some(7200),
-        ..system_notice(135, "Order not found")
-    };
+    let notice = order_notice(7200, 135, "Order not found");
     let mut started = Vec::new();
 
     for backdate in [false, false, true, false] {
@@ -19174,19 +18561,12 @@ async fn test_presence_checks_without_a_reason_keep_a_cooldown() {
                 .unwrap()
                 .presence_check_at = Some(tokio::time::Instant::now() - Duration::from_secs(6));
         }
-        fixture
-            .session
-            .handle_order_notice(&notice, UnixNanos::new(54))
-            .unwrap();
+        fixture.notice(&notice, 54);
         started.push(tasks.len());
     }
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !tasks.all_finished() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), wait_for_tasks(&tasks))
+        .await
+        .unwrap();
     client.disconnect().await;
     done_tx.send(()).unwrap();
     server.await.unwrap();
@@ -19349,10 +18729,7 @@ fn test_request_slot_follows_order_notices(
         ..system_notice(code, message)
     };
 
-    fixture
-        .session
-        .handle_order_notice(&notice, UnixNanos::new(1))
-        .unwrap();
+    fixture.notice(&notice, 1);
 
     assert_eq!(request_slot(&fixture, 55), expected);
 }
@@ -20372,16 +19749,7 @@ async fn first_partial_fill_preserves_strategy_cancel(
     } else {
         let reason =
             "OrderId 1000055 that needs to be cancelled cannot be cancelled, state: Filled.";
-        fixture
-            .session
-            .handle_order_notice(
-                &Notice {
-                    request_id: Some(ORDER_ID),
-                    ..system_notice(10148, reason)
-                },
-                UnixNanos::new(4),
-            )
-            .unwrap();
+        fixture.notice(&order_notice(ORDER_ID, 10148, reason), 4);
         let rejected = fixture.events.next_cancel_rejected();
         assert_eq!(rejected.reason.as_str(), reason);
         OrderEventAny::CancelRejected(rejected)
@@ -21008,11 +20376,7 @@ async fn inactive_status_of_duplicate_order_reports_accepted() {
         ..create_test_order_status(order_id, "Inactive")
     };
 
-    fixture
-        .session
-        .handle_order_status(&status, UnixNanos::new(39))
-        .await
-        .unwrap();
+    fixture.status(&status, 39).await;
 
     let ExecutionEvent::Report(ExecutionReport::Order(report)) = fixture.events.next_event() else {
         panic!("expected an order status report for the duplicate");
@@ -21056,24 +20420,18 @@ async fn discard_notice_leaves_shared_order_id_for_permanent_id_status(
             state.record_incarnation(order_id, &parent, account_id, perm_id, Some(&data), false);
         }
     }
-    let notice = Notice {
-        request_id: Some(order_id),
-        code: ibapi::notices::ORDER_CANCELLED_CODE,
-        message: "Order Canceled - reason:Order was discarded.".to_string(),
-        error_time: None,
-        advanced_order_reject_json: None,
-    };
+    let notice = order_notice(
+        order_id,
+        ibapi::notices::ORDER_CANCELLED_CODE,
+        "Order Canceled - reason:Order was discarded.",
+    );
 
     if sibling_status_first {
         let status = IBOrderStatus {
             perm_id: 202,
             ..create_test_order_status(sibling_order_id, "Cancelled")
         };
-        fixture
-            .session
-            .handle_order_status(&status, UnixNanos::new(39))
-            .await
-            .unwrap();
+        fixture.status(&status, 39).await;
         let ExecutionEvent::Report(ExecutionReport::Order(report)) = fixture.events.next_event()
         else {
             panic!("expected a cancellation report for the sibling");
@@ -21087,10 +20445,7 @@ async fn discard_notice_leaves_shared_order_id_for_permanent_id_status(
     }
 
     for ts in [40, 41] {
-        fixture
-            .session
-            .handle_order_notice(&notice, UnixNanos::new(ts))
-            .unwrap();
+        fixture.notice(&notice, ts);
     }
 
     if sibling_order_id != order_id {
@@ -21129,11 +20484,7 @@ async fn discard_notice_leaves_shared_order_id_for_permanent_id_status(
         perm_id: 101,
         ..create_test_order_status(order_id, "Cancelled")
     };
-    fixture
-        .session
-        .handle_order_status(&status, UnixNanos::new(42))
-        .await
-        .unwrap();
+    fixture.status(&status, 42).await;
     let canceled = fixture.events.next_canceled();
     assert_eq!(canceled.client_order_id, parent_id);
     assert_eq!(canceled.account_id, Some(account_id));
@@ -21153,10 +20504,7 @@ async fn discard_notice_leaves_shared_order_id_for_permanent_id_status(
         );
     }
     drop(state);
-    fixture
-        .session
-        .handle_order_notice(&notice, UnixNanos::new(43))
-        .unwrap();
+    fixture.notice(&notice, 43);
     fixture.events.assert_no_event();
 }
 
@@ -21883,11 +21231,7 @@ async fn duplicate_status_reports_under_its_own_client_order_id() {
         ..create_test_order_status(22, "Submitted")
     };
 
-    fixture
-        .session
-        .handle_order_status(&status, UnixNanos::new(32))
-        .await
-        .unwrap();
+    fixture.status(&status, 32).await;
 
     let ExecutionEvent::Report(ExecutionReport::Order(report)) = fixture.events.next_event() else {
         panic!("expected an order status report");
@@ -26256,11 +25600,7 @@ async fn test_submit_uses_order_id_floor_after_all_open_orders(
             ))
             .unwrap();
     }
-    nautilus_common::testing::wait_until_async(
-        || async { client.pending_tasks.all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_tasks_within(&client.pending_tasks, Duration::from_secs(5)).await;
     socket.disconnect().await;
     let sent_ids = tokio::time::timeout(Duration::from_secs(5), server)
         .await
@@ -26763,11 +26103,7 @@ async fn test_listing_paths_defer_during_tws_link_loss(#[case] all: bool) {
 
     for _ in 0..4 {
         client.query_order(query.clone()).unwrap();
-        nautilus_common::testing::wait_until_async(
-            || async { client.pending_tasks.all_finished() },
-            Duration::from_secs(3),
-        )
-        .await;
+        wait_for_tasks_within(&client.pending_tasks, Duration::from_secs(3)).await;
     }
     let lost_query_events = events.drain_events();
 
@@ -26801,24 +26137,9 @@ async fn test_listing_paths_defer_during_tws_link_loss(#[case] all: bool) {
     let tasks = TaskGroup::new();
     let mut fixture = SessionFixture::for_client(&client);
     fixture.set_venue(&socket, tasks.spawner().unwrap());
-    fixture
-        .session
-        .handle_order_notice(
-            &Notice {
-                request_id: Some(ORDER_ID),
-                ..system_notice(
-                    10148,
-                    "OrderId 100000001 that needs to be cancelled cannot be cancelled, state: PendingSubmit.",
-                )
-            },
-            UnixNanos::new(4),
-        )
-        .unwrap();
-    nautilus_common::testing::wait_until_async(
-        || async { tasks.all_finished() },
-        Duration::from_secs(3),
-    )
-    .await;
+    fixture.notice(&order_notice(ORDER_ID, 10148,
+                    "OrderId 100000001 that needs to be cancelled cannot be cancelled, state: PendingSubmit."), 4);
+    wait_for_tasks_within(&tasks, Duration::from_secs(3)).await;
     let presence_events = fixture.events.drain_events();
 
     let cancel = CancelOrder::new(
@@ -26852,11 +26173,7 @@ async fn test_listing_paths_defer_during_tws_link_loss(#[case] all: bool) {
     );
     client.cancel_order(cancel.clone()).unwrap();
     client.modify_order(modify).unwrap();
-    nautilus_common::testing::wait_until_async(
-        || async { client.pending_tasks.all_finished() },
-        Duration::from_secs(3),
-    )
-    .await;
+    wait_for_tasks_within(&client.pending_tasks, Duration::from_secs(3)).await;
     let refused = events.drain_events();
     link.send(1102).unwrap();
     wait_for_tws_link(&socket, true).await;
@@ -26880,11 +26197,7 @@ async fn test_listing_paths_defer_during_tws_link_loss(#[case] all: bool) {
     engine.process(&OrderEventAny::Accepted(events.next_accepted()));
     let restored = client.generate_order_status_reports(&bulk_command).await;
     client.cancel_order(cancel).unwrap();
-    nautilus_common::testing::wait_until_async(
-        || async { client.pending_tasks.all_finished() },
-        Duration::from_secs(3),
-    )
-    .await;
+    wait_for_tasks_within(&client.pending_tasks, Duration::from_secs(3)).await;
     socket.disconnect().await;
     server.await.unwrap();
     let mut after_restore = Vec::new();
@@ -27882,6 +27195,14 @@ fn combo_execution_frames_without_leg_with_order_ref_and_unloaded_long_leg(
     frames
 }
 
+// A notice TWS sends about order `order_id`
+fn order_notice(order_id: i32, code: i32, message: &str) -> ibapi::notices::Notice {
+    ibapi::notices::Notice {
+        request_id: Some(order_id),
+        ..system_notice(code, message)
+    }
+}
+
 fn system_notice(code: i32, message: &str) -> ibapi::notices::Notice {
     ibapi::notices::Notice {
         request_id: None,
@@ -27957,21 +27278,21 @@ async fn test_order_pending_creation_notices(
                 1102,
                 "Connectivity between IB and Trader Workstation has been restored - data maintained.",
             ),
-            "200" => ibapi::notices::Notice {
-                request_id: Some(55),
-                ..system_notice(200, "No security definition has been found for the request")
-            },
-            "10147" => ibapi::notices::Notice {
-                request_id: Some(55),
-                ..system_notice(10147, "OrderId 55 that needs to be cancelled is not found.")
-            },
-            "10148" => ibapi::notices::Notice {
-                request_id: Some(55),
-                ..system_notice(
-                    10148,
-                    "OrderId 55 that needs to be cancelled cannot be cancelled, state: PendingSubmit.",
-                )
-            },
+            "200" => order_notice(
+                55,
+                200,
+                "No security definition has been found for the request",
+            ),
+            "10147" => order_notice(
+                55,
+                10147,
+                "OrderId 55 that needs to be cancelled is not found.",
+            ),
+            "10148" => order_notice(
+                55,
+                10148,
+                "OrderId 55 that needs to be cancelled cannot be cancelled, state: PendingSubmit.",
+            ),
             status => {
                 let status = if status == "ApiPending" {
                     status
@@ -27987,10 +27308,7 @@ async fn test_order_pending_creation_notices(
                 continue;
             }
         };
-        fixture
-            .session
-            .handle_order_notice(&notice, UnixNanos::new(1))
-            .unwrap();
+        fixture.notice(&notice, 1);
     }
     let started = tasks.len();
     let pending = fixture.orders().lock().unwrap().unconfirmed.contains(55);
@@ -28002,9 +27320,7 @@ async fn test_order_pending_creation_notices(
         .cancellation
         .cancel();
 
-    while !tasks.all_finished() {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_for_tasks(&tasks).await;
     client.disconnect().await;
     done_tx.send(()).unwrap();
     server.await.unwrap();
@@ -28051,18 +27367,16 @@ async fn test_refused_cancel_of_unaccepted_order_does_not_reject_it() {
     let requests = tokio::time::timeout(Duration::from_secs(10), async {
         let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
         fixture.set_venue(&client, tasks.spawner().unwrap());
-        fixture.session.handle_order_notice(&ibapi::notices::Notice {
-                request_id: Some(55),
-                ..system_notice(
-                    10148,
-                    "OrderId 55 that needs to be cancelled cannot be cancelled, state: PendingSubmit.",
-                )
-            }, UnixNanos::new(1))
-        .unwrap();
+        fixture.notice(
+            &order_notice(
+                55,
+                10148,
+                "OrderId 55 that needs to be cancelled cannot be cancelled, state: PendingSubmit.",
+            ),
+            1,
+        );
 
-        while !tasks.all_finished() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        wait_for_tasks(&tasks).await;
         client.disconnect().await;
         done_tx.send(()).unwrap();
         server.await.unwrap()
@@ -28186,13 +27500,7 @@ async fn test_order_pending_creation_requires_correlated_update(#[case] invalid:
             assert!(state.what_if_order_ids.insert(55));
         }
     }
-    fixture
-        .session
-        .handle_order_notice(
-            &system_notice(1104, "Pending to create 1 orders: 55"),
-            UnixNanos::new(1),
-        )
-        .unwrap();
+    fixture.notice(&system_notice(1104, "Pending to create 1 orders: 55"), 1);
 
     let mut status = create_test_order_status(55, "Submitted");
     status.perm_id = 2055;
@@ -28333,23 +27641,14 @@ async fn test_order_pending_creation_checks_snapshot_identity(
     let mut order = create_tracked_order_context(client_order_id, equity_aapl().id);
     order.perm_id = if unsettled_after_read { 0 } else { 2055 };
     insert_tracked_order(fixture.orders(), 55, order);
-    fixture
-        .session
-        .handle_order_notice(
-            &system_notice(1104, "Pending to create 1 orders: 55"),
-            UnixNanos::new(1),
-        )
-        .unwrap();
-    fixture
-        .session
-        .handle_order_notice(
-            &system_notice(
-                1102,
-                "Connectivity between IB and Trader Workstation has been restored - data maintained.",
-            ),
-            UnixNanos::new(2),
-        )
-        .unwrap();
+    fixture.notice(&system_notice(1104, "Pending to create 1 orders: 55"), 1);
+    fixture.notice(
+        &system_notice(
+            1102,
+            "Connectivity between IB and Trader Workstation has been restored - data maintained.",
+        ),
+        2,
+    );
 
     let mut data = create_test_open_order(55, "Submitted", client_order_id.as_str());
     data.order.perm_id = 2055;
@@ -28676,11 +27975,7 @@ async fn test_query_order_merges_with_pending_terminal_recovery() {
         .await
         .unwrap()
         .unwrap();
-    nautilus_common::testing::wait_until_async(
-        || async { client.pending_tasks.all_finished() },
-        Duration::from_secs(2),
-    )
-    .await;
+    wait_for_tasks_within(&client.pending_tasks, Duration::from_secs(2)).await;
     assert!(query_events.try_recv().is_err());
     fixture.events.assert_no_event();
     assert!(
@@ -28692,11 +27987,7 @@ async fn test_query_order_merges_with_pending_terminal_recovery() {
             .is_some()
     );
     release_tx.send(()).unwrap();
-    nautilus_common::testing::wait_until_async(
-        || async { tasks.all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_tasks_within(&tasks, Duration::from_secs(5)).await;
     let ExecutionReport::OrderWithFills(report, fills) = fixture.events.next_report() else {
         panic!("Expected terminal bundle")
     };
@@ -28759,33 +28050,23 @@ async fn test_terminal_recovery_status_only_then_successful_query() {
     let venue = client.ib_client.as_ref().unwrap().as_arc().clone();
     fixture.set_venue(&venue, tasks.spawner().unwrap());
     fixture
-        .session
-        .handle_order_status(
+        .status(
             &IBOrderStatus {
                 filled: 1.0,
                 perm_id: TEST_COMBO_PERM_ID,
                 client_id: 7,
                 ..create_test_order_status(QUERY_COMBO_ORDER_ID, "Filled")
             },
-            UnixNanos::new(1),
+            1,
         )
-        .await
-        .unwrap();
-    nautilus_common::testing::wait_until_async(
-        || async { tasks.all_finished() },
-        Duration::from_secs(20),
-    )
-    .await;
+        .await;
+    wait_for_tasks_within(&tasks, Duration::from_secs(20)).await;
     fixture.events.assert_no_event();
 
     client
         .query_order(create_query_order(spread_id, "O-COMBO"))
         .unwrap();
-    nautilus_common::testing::wait_until_async(
-        || async { client.pending_tasks.all_finished() },
-        Duration::from_secs(8),
-    )
-    .await;
+    wait_for_tasks_within(&client.pending_tasks, Duration::from_secs(8)).await;
     let events = query_events.drain_events();
     venue.disconnect().await;
     server.await.unwrap();
@@ -28857,18 +28138,16 @@ async fn test_terminal_recovery_startup_keeps_one_tracking_record() {
     let venue = client.ib_client.as_ref().unwrap().as_arc().clone();
     fixture.set_venue(&venue, tasks.spawner().unwrap());
     fixture
-        .session
-        .handle_order_status(
+        .status(
             &IBOrderStatus {
                 filled: 2.0,
                 perm_id: TEST_COMBO_PERM_ID,
                 client_id: 7,
                 ..create_test_order_status(QUERY_COMBO_ORDER_ID, "Filled")
             },
-            UnixNanos::new(1),
+            1,
         )
-        .await
-        .unwrap();
+        .await;
 
     client.get_highest_open_order_id(&venue).await.unwrap();
     let (filled, ids, route) = {
@@ -28890,11 +28169,7 @@ async fn test_terminal_recovery_startup_keeps_one_tracking_record() {
     venue.disconnect().await;
     done_tx.send(()).unwrap();
     server.await.unwrap();
-    nautilus_common::testing::wait_until_async(
-        || async { tasks.all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_tasks_within(&tasks, Duration::from_secs(5)).await;
 
     assert_eq!(filled, Decimal::ONE);
     assert_eq!(ids, AHashSet::from_iter([TradeId::from("already-sent")]));
@@ -28961,18 +28236,16 @@ async fn test_terminal_recovery_mass_status_uses_retry_evidence() {
     let venue = client.ib_client.as_ref().unwrap().as_arc().clone();
     fixture.set_venue(&venue, tasks.spawner().unwrap());
     fixture
-        .session
-        .handle_order_status(
+        .status(
             &IBOrderStatus {
                 filled: 1.0,
                 perm_id: TEST_COMBO_PERM_ID,
                 client_id: 7,
                 ..create_test_order_status(QUERY_COMBO_ORDER_ID, "Filled")
             },
-            UnixNanos::new(1),
+            1,
         )
-        .await
-        .unwrap();
+        .await;
     let mass = client.generate_mass_status(None).await.unwrap().unwrap();
     fixture
         .session
@@ -28984,11 +28257,7 @@ async fn test_terminal_recovery_mass_status_uses_retry_evidence() {
     venue.disconnect().await;
     done_tx.send(()).unwrap();
     server.await.unwrap();
-    nautilus_common::testing::wait_until_async(
-        || async { tasks.all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_tasks_within(&tasks, Duration::from_secs(5)).await;
 
     let reports = mass.order_reports();
     assert_eq!(reports[&venue_id].order_status, OrderStatus::Filled);
@@ -29115,18 +28384,10 @@ async fn test_terminal_recovery_query_cancel_joins_pending_order() {
         .await
         .unwrap()
         .unwrap();
-    nautilus_common::testing::wait_until_async(
-        || async { client.pending_tasks.all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_tasks_within(&client.pending_tasks, Duration::from_secs(5)).await;
     let events = query_events.drain_events();
     release_tx.send(()).unwrap();
-    nautilus_common::testing::wait_until_async(
-        || async { tasks.all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_tasks_within(&tasks, Duration::from_secs(5)).await;
     venue.disconnect().await;
     server.await.unwrap();
 
@@ -29227,18 +28488,10 @@ async fn test_terminal_recovery_keeps_newest_cumulative_snapshot() {
     client
         .query_order(create_query_order(spread_id, "O-COMBO"))
         .unwrap();
-    nautilus_common::testing::wait_until_async(
-        || async { client.pending_tasks.all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_tasks_within(&client.pending_tasks, Duration::from_secs(5)).await;
     query_events.assert_no_event();
     release_tx.send(()).unwrap();
-    nautilus_common::testing::wait_until_async(
-        || async { tasks.all_finished() },
-        Duration::from_secs(8),
-    )
-    .await;
+    wait_for_tasks_within(&tasks, Duration::from_secs(8)).await;
     venue.disconnect().await;
     server.await.unwrap();
 
@@ -29300,18 +28553,16 @@ async fn test_terminal_recovery_upgrades_held_commission(#[case] live_fee: bool)
     let venue = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
     fixture.set_venue(&venue, tasks.spawner().unwrap());
     fixture
-        .session
-        .handle_order_status(
+        .status(
             &IBOrderStatus {
                 filled: 4.0,
                 perm_id: 10,
                 client_id: 7,
                 ..create_test_order_status(1, "Filled")
             },
-            UnixNanos::new(1),
+            1,
         )
-        .await
-        .unwrap();
+        .await;
 
     let mut execution = create_test_stock_execution_data(265_598, 1, "held-zero-fee");
     execution.execution.perm_id = 10;
@@ -29382,11 +28633,7 @@ async fn test_terminal_recovery_upgrades_held_commission(#[case] live_fee: bool)
             .unwrap();
     }
 
-    nautilus_common::testing::wait_until_async(
-        || async { tasks.all_finished() },
-        Duration::from_secs(20),
-    )
-    .await;
+    wait_for_tasks_within(&tasks, Duration::from_secs(20)).await;
     venue.disconnect().await;
     done_tx.send(()).unwrap();
     server.await.unwrap();
@@ -29546,8 +28793,7 @@ async fn test_terminal_recovery_delayed_read_cancellation_retains_tracking() {
     let venue = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
     fixture.set_venue(&venue, tasks.spawner().unwrap());
     fixture
-        .session
-        .handle_order_status(
+        .status(
             &IBOrderStatus {
                 filled: 1.0,
                 perm_id: 10,
@@ -29555,10 +28801,9 @@ async fn test_terminal_recovery_delayed_read_cancellation_retains_tracking() {
                 average_fill_price: Some(150.25),
                 ..create_test_order_status(1, "Filled")
             },
-            UnixNanos::new(1),
+            1,
         )
-        .await
-        .unwrap();
+        .await;
     tokio::time::timeout(Duration::from_secs(15), reading_rx)
         .await
         .unwrap()
@@ -29572,11 +28817,7 @@ async fn test_terminal_recovery_delayed_read_cancellation_retains_tracking() {
         .unwrap()
         .cancellation
         .cancel();
-    nautilus_common::testing::wait_until_async(
-        || async { tasks.all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_tasks_within(&tasks, Duration::from_secs(5)).await;
     assert!(fixture.orders().recovery_lock.try_lock().is_ok());
     assert!(
         fixture
@@ -29604,8 +28845,7 @@ async fn test_terminal_recovery_status_only_finishes_on_live_execution() {
     fixture.set_venue(&venue, tasks.spawner().unwrap());
 
     fixture
-        .session
-        .handle_order_status(
+        .status(
             &IBOrderStatus {
                 filled: 1.0,
                 perm_id: 10,
@@ -29613,10 +28853,9 @@ async fn test_terminal_recovery_status_only_finishes_on_live_execution() {
                 average_fill_price: Some(150.25),
                 ..create_test_order_status(1, "Filled")
             },
-            UnixNanos::new(1),
+            1,
         )
-        .await
-        .unwrap();
+        .await;
     let mut execution = create_test_stock_execution_data(265_598, 1, "fills-status");
     execution.execution.perm_id = 10;
     execution.execution.client_id = 7;
@@ -29646,11 +28885,7 @@ async fn test_terminal_recovery_status_only_finishes_on_live_execution() {
     venue.disconnect().await;
     done_tx.send(()).unwrap();
     assert!(server.await.unwrap().is_empty());
-    nautilus_common::testing::wait_until_async(
-        || async { tasks.all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_tasks_within(&tasks, Duration::from_secs(5)).await;
 }
 
 #[rstest]
@@ -29755,11 +28990,7 @@ async fn test_terminal_recovery_mass_status_waits_for_resumed_retry() {
         .cancel();
     client.ib_client.take().unwrap().disconnect().await;
     server.await.unwrap();
-    nautilus_common::testing::wait_until_async(
-        || async { tasks.all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_tasks_within(&tasks, Duration::from_secs(5)).await;
     assert!(
         fixture
             .orders()
@@ -29807,11 +29038,7 @@ async fn test_terminal_recovery_mass_status_waits_for_resumed_retry() {
         .session
         .recover_since_startup(venue.restored_outages());
     let mass = client.generate_mass_status(None).await.unwrap().unwrap();
-    nautilus_common::testing::wait_until_async(
-        || async { tasks.all_finished() },
-        Duration::from_secs(8),
-    )
-    .await;
+    wait_for_tasks_within(&tasks, Duration::from_secs(8)).await;
     client.ib_client.take().unwrap().disconnect().await;
     done_tx.send(()).unwrap();
     server.await.unwrap();
@@ -29884,18 +29111,16 @@ async fn test_terminal_recovery_defers_independent_order_status_reports() {
     let venue = client.ib_client.as_ref().unwrap().as_arc().clone();
     fixture.set_venue(&venue, tasks.spawner().unwrap());
     fixture
-        .session
-        .handle_order_status(
+        .status(
             &IBOrderStatus {
                 filled: 1.0,
                 perm_id: TEST_COMBO_PERM_ID,
                 client_id: 7,
                 ..create_test_order_status(QUERY_COMBO_ORDER_ID, "Filled")
             },
-            UnixNanos::new(1),
+            1,
         )
-        .await
-        .unwrap();
+        .await;
 
     let command = GenerateOrderStatusReport::new(
         UUID4::new(),
@@ -29934,11 +29159,7 @@ async fn test_terminal_recovery_defers_independent_order_status_reports() {
     venue.disconnect().await;
     done_tx.send(()).unwrap();
     server.await.unwrap();
-    nautilus_common::testing::wait_until_async(
-        || async { tasks.all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_tasks_within(&tasks, Duration::from_secs(5)).await;
 
     for e in [direct, deferred] {
         assert_eq!(e.to_string(), "IB order has pending terminal recovery");
@@ -30051,8 +29272,7 @@ async fn test_terminal_recovery_mass_status_includes_queued_status_only_fill() {
     let venue = client.ib_client.as_ref().unwrap().as_arc().clone();
     fixture.set_venue(&venue, tasks.spawner().unwrap());
     fixture
-        .session
-        .handle_order_status(
+        .status(
             &IBOrderStatus {
                 filled: 1.0,
                 perm_id: 10,
@@ -30060,10 +29280,9 @@ async fn test_terminal_recovery_mass_status_includes_queued_status_only_fill() {
                 average_fill_price: Some(150.25),
                 ..create_test_order_status(1, "Filled")
             },
-            UnixNanos::new(1),
+            1,
         )
-        .await
-        .unwrap();
+        .await;
     let mut execution = create_test_stock_execution_data(265_598, 1, "startup-queued-live");
     execution.execution.perm_id = 10;
     execution.execution.client_id = 7;
@@ -30112,11 +29331,7 @@ async fn test_terminal_recovery_mass_status_includes_queued_status_only_fill() {
     venue.disconnect().await;
     done_tx.send(()).unwrap();
     server.await.unwrap();
-    nautilus_common::testing::wait_until_async(
-        || async { tasks.all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_tasks_within(&tasks, Duration::from_secs(5)).await;
 
     let fills = mass.fill_reports();
     let [fill] = fills[&venue_id].as_slice() else {
@@ -30515,16 +29730,7 @@ fn test_terminal_recovery_rejection_notice_skips_pending_order() {
     let mut fixture = track_order_for_recovery();
     stage_filled_status(fixture.orders(), 1, Decimal::ONE);
 
-    fixture
-        .session
-        .handle_order_notice(
-            &ibapi::notices::Notice {
-                request_id: Some(1),
-                ..system_notice(201, "Order rejected - reason:")
-            },
-            UnixNanos::new(1),
-        )
-        .unwrap();
+    fixture.notice(&order_notice(1, 201, "Order rejected - reason:"), 1);
 
     let state = fixture.orders().lock().unwrap();
     assert!(state.pending_terminal(1).is_some());
@@ -30803,11 +30009,10 @@ async fn test_query_order_infers_no_cancel_when_the_executions_read_times_out() 
         .unwrap();
     // The task runs on the shared runtime, whose clock a test cannot pause: the read ends at the
     // client's 2 s request timeout
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while !client.pending_tasks.all_finished() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        wait_for_tasks(&client.pending_tasks),
+    )
     .await
     .unwrap();
     client.ib_client.as_ref().unwrap().disconnect().await;
@@ -30879,11 +30084,10 @@ async fn test_query_order_concludes_nothing_from_executions_read_over_a_link_los
     client
         .query_order(create_query_order(spread_id, "O-COMBO"))
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while !client.pending_tasks.all_finished() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        wait_for_tasks(&client.pending_tasks),
+    )
     .await
     .unwrap();
     client.ib_client.as_ref().unwrap().disconnect().await;
@@ -31389,11 +30593,7 @@ async fn test_filled_status_without_executions_recovers_the_fills() {
     let (inferred, recovered) = tokio::time::timeout(Duration::from_secs(20), async {
         let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
         fixture.set_venue(&client, tasks.spawner().unwrap());
-        fixture
-            .session
-            .handle_order_status(&status, UnixNanos::new(1))
-            .await
-            .unwrap();
+        fixture.status(&status, 1).await;
         let inferred = fixture.events.try_recv().ok();
         let recovered = fixture.events.recv().await.unwrap();
         client.disconnect().await;
@@ -31496,13 +30696,7 @@ async fn modify_of_cash_quantity_order_is_refused_before_tws(
     fixture
         .provider()
         .insert_test_instrument(pair.clone(), 12_087_792, 1);
-    fixture.cache(
-        ORDER_ID,
-        client_order_id,
-        pair.id(),
-        TraderId::from("TRADER-001"),
-        StrategyId::from("STRATEGY-001"),
-    );
+    fixture.track(ORDER_ID, client_order_id, pair.id(), |_| {});
     let client = Arc::new(
         Client::connect(&address.to_string(), NATIVE_CLIENT_ID)
             .await
@@ -31928,11 +31122,7 @@ async fn test_filled_status_with_fills_sent_recovers_nothing() {
 
     let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
     fixture.set_venue(&client, tasks.spawner().unwrap());
-    fixture
-        .session
-        .handle_order_status(&status, UnixNanos::new(1))
-        .await
-        .unwrap();
+    fixture.status(&status, 1).await;
     // The execution follows the status by 0.9 s and its commission report comes 5.6 s later,
     // before the commission wait of 5 s plus the 1 s flush tick would send the fill without it
     tokio::time::sleep(Duration::from_millis(900)).await;
@@ -32083,11 +31273,7 @@ async fn test_recovery_of_combo_with_unloaded_leg(
                 average_fill_price: Some(2.25),
                 ..create_test_order_status(QUERY_COMBO_ORDER_ID, "Filled")
             };
-            fixture
-                .session
-                .handle_order_status(&status, UnixNanos::new(1))
-                .await
-                .unwrap();
+            fixture.status(&status, 1).await;
         }
         let recovered = loop {
             let event = fixture.events.recv().await.unwrap();
@@ -33407,11 +32593,7 @@ async fn query_account_merges_only_complete_supplemental_updates(
             None,
         ))
         .unwrap();
-    nautilus_common::testing::wait_until_async(
-        || async { client.pending_tasks.all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_tasks_within(&client.pending_tasks, Duration::from_secs(5)).await;
     let observed = events.drain_events();
     client.ib_client.as_ref().unwrap().disconnect().await;
     done_tx.send(()).unwrap();
@@ -33610,11 +32792,7 @@ async fn concurrent_account_queries_take_turns_at_the_summary_slot(
 
     client.query_account(create_query_account(&client)).unwrap();
     client.query_account(create_query_account(&client)).unwrap();
-    nautilus_common::testing::wait_until_async(
-        || async { client.pending_tasks.all_finished() },
-        Duration::from_secs(10),
-    )
-    .await;
+    wait_for_tasks_within(&client.pending_tasks, Duration::from_secs(10)).await;
     let observed = events.drain_events();
     client.ib_client.as_ref().unwrap().disconnect().await;
     done_tx.send(()).unwrap();
@@ -33937,11 +33115,7 @@ async fn linked_order_list_reconnect_recovers_ambiguous_final_child(
     fixture.set_venue(&client, tasks.spawner().unwrap());
     let mut notices = futures_util::stream::iter([Ok(SubscriptionItem::Gap(Gap::Reconnected))]);
     fixture.process(&mut notices).await;
-    nautilus_common::testing::wait_until_async(
-        || async { tasks.all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_tasks_within(&tasks, Duration::from_secs(5)).await;
     assert!(tasks.all_finished());
     client.disconnect().await;
     done_tx.send(()).unwrap();
@@ -34262,11 +33436,7 @@ async fn test_terminal_order_recovery_uses_current_day_executions(
     let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
     fixture.set_venue(&client, tasks.spawner().unwrap());
     process_recovery_gap(&fixture, Gap::Reconnected).await;
-    nautilus_common::testing::wait_until_async(
-        || async { tasks.all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_tasks_within(&tasks, Duration::from_secs(5)).await;
     client.disconnect().await;
     server.await.unwrap();
 
@@ -34364,11 +33534,7 @@ async fn test_order_recovery_working_then_canceled_without_current_day_execution
     let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
     fixture.set_venue(&client, tasks.spawner().unwrap());
     process_recovery_gap(&fixture, Gap::Reconnected).await;
-    nautilus_common::testing::wait_until_async(
-        || async { tasks.all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_tasks_within(&tasks, Duration::from_secs(5)).await;
     fixture.events.assert_no_event();
     assert_eq!(
         fixture.orders().lock().unwrap().active_orders[&1].filled,
@@ -34376,11 +33542,7 @@ async fn test_order_recovery_working_then_canceled_without_current_day_execution
     );
 
     process_recovery_gap(&fixture, Gap::Reconnected).await;
-    nautilus_common::testing::wait_until_async(
-        || async { tasks.all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_tasks_within(&tasks, Duration::from_secs(5)).await;
     client.disconnect().await;
     server.await.unwrap();
 
@@ -34562,11 +33724,7 @@ async fn test_terminal_order_recovery_uses_late_execution(
         );
     }
     release_tx.send(()).unwrap();
-    nautilus_common::testing::wait_until_async(
-        || async { tasks.all_finished() },
-        Duration::from_secs(8),
-    )
-    .await;
+    wait_for_tasks_within(&tasks, Duration::from_secs(8)).await;
 
     let report = fixture.events.next_report();
     fixture.events.assert_no_event();
@@ -34723,8 +33881,7 @@ async fn test_filled_status_recovery_serializes_with_stream_gap() {
     let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
     fixture.set_venue(&client, tasks.spawner().unwrap());
     fixture
-        .session
-        .handle_order_status(
+        .status(
             &IBOrderStatus {
                 filled: 1.0,
                 perm_id: 10,
@@ -34732,10 +33889,9 @@ async fn test_filled_status_recovery_serializes_with_stream_gap() {
                 average_fill_price: Some(150.25),
                 ..create_test_order_status(1, "Filled")
             },
-            UnixNanos::new(1),
+            1,
         )
-        .await
-        .unwrap();
+        .await;
     tokio::time::timeout(Duration::from_secs(12), reading_rx)
         .await
         .unwrap()
@@ -34743,11 +33899,7 @@ async fn test_filled_status_recovery_serializes_with_stream_gap() {
     process_recovery_gap(&fixture, Gap::Reconnected).await;
     assert!(fixture.orders().recovery_lock.try_lock().is_err());
     gap_tx.send(()).unwrap();
-    nautilus_common::testing::wait_until_async(
-        || async { tasks.all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_tasks_within(&tasks, Duration::from_secs(5)).await;
     let ExecutionReport::OrderWithFills(report, fills) = fixture.events.next_report() else {
         panic!("Expected filled order")
     };
@@ -34800,8 +33952,7 @@ async fn test_filled_status_recovery_resumes_on_clean_startup_before_delay() {
     let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
     fixture.set_venue(&client, tasks.spawner().unwrap());
     fixture
-        .session
-        .handle_order_status(
+        .status(
             &IBOrderStatus {
                 filled: 1.0,
                 perm_id: 10,
@@ -34809,10 +33960,9 @@ async fn test_filled_status_recovery_resumes_on_clean_startup_before_delay() {
                 average_fill_price: Some(150.25),
                 ..create_test_order_status(1, "Filled")
             },
-            UnixNanos::new(1),
+            1,
         )
-        .await
-        .unwrap();
+        .await;
     {
         let state = fixture.orders().lock().unwrap();
         assert_eq!(state.active_orders.len(), 1);
@@ -34826,22 +33976,14 @@ async fn test_filled_status_recovery_resumes_on_clean_startup_before_delay() {
         .cancellation
         .cancel();
     client.disconnect().await;
-    nautilus_common::testing::wait_until_async(
-        || async { tasks.all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_tasks_within(&tasks, Duration::from_secs(5)).await;
     let replacement = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
     let tasks = TaskGroup::new();
     fixture.set_venue(&replacement, tasks.spawner().unwrap());
     fixture
         .session
         .recover_since_startup(replacement.restored_outages());
-    nautilus_common::testing::wait_until_async(
-        || async { tasks.all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_tasks_within(&tasks, Duration::from_secs(5)).await;
     let ExecutionReport::OrderWithFills(report, fills) = fixture.events.next_report() else {
         panic!("Expected terminal bundle")
     };
@@ -35028,11 +34170,7 @@ async fn test_terminal_recovery_explains_cached_and_late_fills(
         assert_eq!(fill.commission, Some(Money::from("1.25 USD")));
     }
     release_tx.send(()).unwrap();
-    nautilus_common::testing::wait_until_async(
-        || async { tasks.all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_tasks_within(&tasks, Duration::from_secs(5)).await;
     let ExecutionReport::OrderWithFills(report, fills) = fixture.events.next_report() else {
         panic!("Expected partially filled canceled order");
     };
@@ -35139,18 +34277,10 @@ async fn test_terminal_recovery_preserves_snapshot_across_socket_replacement(
             .unwrap()
             .cancellation
             .cancel();
-        nautilus_common::testing::wait_until_async(
-            || async { tasks.all_finished() },
-            Duration::from_secs(5),
-        )
-        .await;
+        wait_for_tasks_within(&tasks, Duration::from_secs(5)).await;
     }
     client.disconnect().await;
-    nautilus_common::testing::wait_until_async(
-        || async { tasks.all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_tasks_within(&tasks, Duration::from_secs(5)).await;
     fixture.events.assert_no_event();
     assert!(
         fixture
@@ -35171,11 +34301,7 @@ async fn test_terminal_recovery_preserves_snapshot_across_socket_replacement(
     } else {
         process_recovery_gap(&fixture, Gap::Reconnected).await;
     }
-    nautilus_common::testing::wait_until_async(
-        || async { tasks.all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_tasks_within(&tasks, Duration::from_secs(5)).await;
     let ExecutionReport::OrderWithFills(report, fills) = fixture.events.next_report() else {
         panic!("Expected recovered terminal bundle");
     };
@@ -35251,11 +34377,7 @@ async fn test_terminal_recovery_retains_evidence_across_execution_timeout(#[case
     let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
     fixture.set_venue(&client, tasks.spawner().unwrap());
     process_recovery_gap(&fixture, Gap::Reconnected).await;
-    nautilus_common::testing::wait_until_async(
-        || async { tasks.all_finished() },
-        Duration::from_secs(30),
-    )
-    .await;
+    wait_for_tasks_within(&tasks, Duration::from_secs(30)).await;
     let ExecutionReport::OrderWithFills(report, fills) = fixture.events.next_report() else {
         panic!("Expected terminal order bundle");
     };
@@ -35363,11 +34485,7 @@ async fn test_terminal_retry_rearms_after_execution_read_timeout(#[case] recover
             .map(|pending| pending.failed_read),
         Some(Some(outages))
     );
-    nautilus_common::testing::wait_until_async(
-        || async { tasks.all_finished() },
-        Duration::from_secs(30),
-    )
-    .await;
+    wait_for_tasks_within(&tasks, Duration::from_secs(30)).await;
     let ExecutionReport::OrderWithFills(report, fills) = fixture.events.next_report() else {
         panic!("Expected terminal order bundle from the scheduled retry");
     };
@@ -35527,11 +34645,7 @@ async fn test_terminal_retry_publishes_nothing_from_read_without_tws_link(
         restore_tx.send(()).unwrap();
         apply_recovery_notice(&fixture, &mut notices, 1102).await;
     }
-    nautilus_common::testing::wait_until_async(
-        || async { tasks.all_finished() },
-        Duration::from_secs(30),
-    )
-    .await;
+    wait_for_tasks_within(&tasks, Duration::from_secs(30)).await;
     let ExecutionReport::OrderWithFills(report, fills) = fixture.events.next_report() else {
         panic!("Expected terminal order bundle after the restore");
     };
@@ -35602,11 +34716,7 @@ async fn test_order_recovery_publishes_nothing_from_snapshot_across_outage() {
     fixture.set_venue(&client, tasks.spawner().unwrap());
 
     process_recovery_gap(&fixture, Gap::Reconnected).await;
-    nautilus_common::testing::wait_until_async(
-        || async { tasks.all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
+    wait_for_tasks_within(&tasks, Duration::from_secs(5)).await;
 
     fixture.events.assert_no_event();
     assert!(
@@ -35619,11 +34729,7 @@ async fn test_order_recovery_publishes_nothing_from_snapshot_across_outage() {
     );
     apply_recovery_notice(&fixture, &mut notices, 1100).await;
     apply_recovery_notice(&fixture, &mut notices, 1102).await;
-    nautilus_common::testing::wait_until_async(
-        || async { tasks.all_finished() },
-        Duration::from_secs(30),
-    )
-    .await;
+    wait_for_tasks_within(&tasks, Duration::from_secs(30)).await;
     let ExecutionReport::OrderWithFills(report, fills) = fixture.events.next_report() else {
         panic!("Expected terminal order bundle after the restore");
     };
@@ -36359,13 +35465,9 @@ async fn test_held_fill_is_emitted_at_shutdown() {
         .cancellation
         .cancel();
 
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !tasks.all_finished() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), wait_for_tasks(&tasks))
+        .await
+        .unwrap();
     client.disconnect().await;
     done_tx.send(()).unwrap();
     server.await.unwrap();
@@ -37250,15 +36352,9 @@ async fn test_missing_fills_recovery_skips_order_without_permanent_id() {
     let requests = tokio::time::timeout(Duration::from_secs(20), async {
         let client = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
         fixture.set_venue(&client, tasks.spawner().unwrap());
-        fixture
-            .session
-            .handle_order_status(&status, UnixNanos::new(1))
-            .await
-            .unwrap();
+        fixture.status(&status, 1).await;
 
-        while !tasks.all_finished() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        wait_for_tasks(&tasks).await;
         client.disconnect().await;
         done_tx.send(()).unwrap();
         server.await.unwrap()
@@ -37319,8 +36415,7 @@ async fn test_terminal_recovery_filled_status_binds_late_permanent_id() {
     let venue = Arc::new(Client::connect(&address.to_string(), 7).await.unwrap());
     fixture.set_venue(&venue, tasks.spawner().unwrap());
     fixture
-        .session
-        .handle_order_status(
+        .status(
             &IBOrderStatus {
                 filled: 4.0,
                 perm_id: 0,
@@ -37328,10 +36423,9 @@ async fn test_terminal_recovery_filled_status_binds_late_permanent_id() {
                 average_fill_price: Some(150.25),
                 ..create_test_order_status(1, "Filled")
             },
-            UnixNanos::new(1),
+            1,
         )
-        .await
-        .unwrap();
+        .await;
 
     let mut execution = create_test_stock_execution_data(265_598, 1, "late-identity");
     execution.execution.perm_id = 10;
@@ -37346,11 +36440,7 @@ async fn test_terminal_recovery_filled_status_binds_late_permanent_id() {
         .await
         .unwrap();
 
-    nautilus_common::testing::wait_until_async(
-        || async { tasks.all_finished() },
-        Duration::from_secs(20),
-    )
-    .await;
+    wait_for_tasks_within(&tasks, Duration::from_secs(20)).await;
     venue.disconnect().await;
     done_tx.send(()).unwrap();
     let requests = server.await.unwrap();
@@ -38333,15 +37423,9 @@ async fn cancel_not_found_of_an_order_finished_while_disconnected_keeps_its_fill
     } else {
         format!("OrderId 55 that needs to be cancelled cannot be cancelled, state: {listed}.")
     };
-    let refusal = Notice {
-        request_id: Some(ORDER_ID),
-        ..system_notice(code, &message)
-    };
+    let refusal = order_notice(ORDER_ID, code, &message);
 
-    fixture
-        .session
-        .handle_order_notice(&refusal, UnixNanos::new(2))
-        .unwrap();
+    fixture.notice(&refusal, 2);
     let session = fixture.session.clone();
     let reader = Arc::clone(&client);
     let unconfirmed = session.run_unconfirmed_orders(
@@ -38460,24 +37544,14 @@ async fn cancelled_listing_of_a_partly_filled_order_recovers_its_fills(#[case] n
     fixture.set_venue(&client, tasks.spawner().unwrap());
 
     if named {
-        fixture
-            .session
-            .handle_order_notice(
-                &system_notice(1104, "Pending to create 1 orders: 55"),
-                UnixNanos::new(2),
-            )
-            .unwrap();
+        fixture.notice(&system_notice(1104, "Pending to create 1 orders: 55"), 2);
     } else {
         let status = IBOrderStatus {
             perm_id: PERM_ID,
             client_id: NATIVE_CLIENT_ID,
             ..create_test_order_status(ORDER_ID, "Cancelled")
         };
-        fixture
-            .session
-            .handle_order_status(&status, UnixNanos::new(2))
-            .await
-            .unwrap();
+        fixture.status(&status, 2).await;
     }
     let session = fixture.session.clone();
     let reader = Arc::clone(&client);
@@ -38495,13 +37569,9 @@ async fn cancelled_listing_of_a_partly_filled_order_recovers_its_fills(#[case] n
             event.unwrap().unwrap()
         }
     };
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while !tasks.all_finished() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), wait_for_tasks(&tasks))
+        .await
+        .unwrap();
     client.disconnect().await;
     done_tx.send(()).unwrap();
     server.await.unwrap();
@@ -38691,13 +37761,9 @@ async fn recovery_of_a_working_order_leaves_only_the_execution_without_commissio
 
     for _ in 0..2 {
         process_recovery_gap(&fixture, Gap::Reconnected).await;
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !tasks.all_finished() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), wait_for_tasks(&tasks))
+            .await
+            .unwrap();
         passes.push(
             fixture
                 .events
@@ -38867,15 +37933,13 @@ async fn listed_end_without_executions_books_only_a_priced_fill(
     insert_tracked_order(fixture.orders(), ORDER_ID, order);
     let tasks = TaskGroup::new();
     fixture.set_venue(&client, tasks.spawner().unwrap());
-    let refusal = Notice {
-        request_id: Some(ORDER_ID),
-        ..system_notice(10147, "OrderId 55 that needs to be cancelled is not found.")
-    };
+    let refusal = order_notice(
+        ORDER_ID,
+        10147,
+        "OrderId 55 that needs to be cancelled is not found.",
+    );
 
-    fixture
-        .session
-        .handle_order_notice(&refusal, UnixNanos::new(2))
-        .unwrap();
+    fixture.notice(&refusal, 2);
     let session = fixture.session.clone();
     let reader = Arc::clone(&client);
     let unconfirmed = session.run_unconfirmed_orders(
@@ -39061,15 +38125,13 @@ async fn unlisted_fills_are_read_again_while_the_order_stays_open(
         .record_execution_seen(&data.execution);
     let tasks = TaskGroup::new();
     fixture.set_venue(&client, tasks.spawner().unwrap());
-    let refusal = Notice {
-        request_id: Some(ORDER_ID),
-        ..system_notice(10147, "OrderId 55 that needs to be cancelled is not found.")
-    };
+    let refusal = order_notice(
+        ORDER_ID,
+        10147,
+        "OrderId 55 that needs to be cancelled is not found.",
+    );
 
-    fixture
-        .session
-        .handle_order_notice(&refusal, UnixNanos::new(2))
-        .unwrap();
+    fixture.notice(&refusal, 2);
     let session = fixture.session.clone();
     let unconfirmed = session.run_unconfirmed_orders(
         || async { Ok(Vec::new()) },
@@ -39209,15 +38271,13 @@ async fn cancel_not_found_never_rejects_an_order_with_an_execution(
     }
     let tasks = TaskGroup::new();
     fixture.set_venue(&client, tasks.spawner().unwrap());
-    let refusal = Notice {
-        request_id: Some(ORDER_ID),
-        ..system_notice(10147, "OrderId 55 that needs to be cancelled is not found.")
-    };
+    let refusal = order_notice(
+        ORDER_ID,
+        10147,
+        "OrderId 55 that needs to be cancelled is not found.",
+    );
 
-    fixture
-        .session
-        .handle_order_notice(&refusal, UnixNanos::new(2))
-        .unwrap();
+    fixture.notice(&refusal, 2);
     let session = fixture.session.clone();
     let unconfirmed = session.run_unconfirmed_orders(
         || async { Ok(Vec::new()) },
