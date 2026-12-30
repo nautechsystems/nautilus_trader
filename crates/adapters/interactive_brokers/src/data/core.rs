@@ -2758,14 +2758,14 @@ mod tests {
     use super::*;
     use crate::{
         common::{consts::IB_CLIENT_ID, enums::IbHistoricalTickType},
-        config::InteractiveBrokersInstrumentProviderConfig,
         data::convert::ib_bar_timestamp_to_unix_nanos,
         historical::HistoricalInteractiveBrokersClient,
         providers::parse::parse_ib_contract_to_instrument,
         stubs::{
-            IbExchange, WARNINGS, accept_fake_tws, currency_pair, depth_frame, error_frame,
-            frame_message_id, historical_batch_frames, proto_bytes_field, proto_double_field,
-            proto_frame, proto_varint_field, proto_varint_value, read_ib_frame, with_ib_replay,
+            IbExchange, WARNINGS, accept_fake_tws, contract_data_frames, currency_pair,
+            default_provider, depth_frame, error_frame, frame_message_id, historical_batch_frames,
+            proto_bytes_field, proto_double_field, proto_frame, proto_varint_field,
+            proto_varint_value, read_ib_frame, with_ib_replay,
         },
     };
 
@@ -3579,10 +3579,7 @@ mod tests {
     #[case::listing_venue(Venue::from("IDEALPRO"), vec!["EUR/USD.IDEALPRO"])]
     #[case::venue_without_instruments(Venue::from("CME"), vec![])]
     fn test_venue_instruments(#[case] venue: Venue, #[case] expected: Vec<&str>) {
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            crate::config::InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
         let mut equity = nautilus_model::instruments::stubs::equity_aapl();
         equity.id = InstrumentId::from("AAPL.NASDAQ");
         provider.insert_test_instrument(InstrumentAny::Equity(equity), 265_598, 1);
@@ -4181,14 +4178,9 @@ mod tests {
             proto_bytes_field(&mut details, 24, b"1");
             proto_bytes_field(&mut details, 25, b"1");
 
-            let mut row = Vec::new();
-            proto_varint_field(&mut row, 1, request_id as u64);
-            proto_bytes_field(&mut row, 2, &contract);
-            proto_bytes_field(&mut row, 3, &details);
-            let mut end = Vec::new();
-            proto_varint_field(&mut end, 1, request_id as u64);
-            socket.write_all(&proto_frame(210, &row)).await.unwrap();
-            socket.write_all(&proto_frame(252, &end)).await.unwrap();
+            for response in contract_data_frames(request_id as u64, &contract, &details) {
+                socket.write_all(&response).await.unwrap();
+            }
         }
 
         requested
@@ -6258,12 +6250,7 @@ mod tests {
         log::set_max_level(log::LevelFilter::Warn);
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         nautilus_common::live::runner::replace_data_event_sender(sender);
-        let provider = Arc::new(
-            InteractiveBrokersInstrumentProvider::new(
-                InteractiveBrokersInstrumentProviderConfig::default(),
-            )
-            .unwrap(),
-        );
+        let provider = Arc::new(default_provider());
         let client = InteractiveBrokersDataClient::new(
             *IB_CLIENT_ID,
             InteractiveBrokersDataClientConfig::default(),

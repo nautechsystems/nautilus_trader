@@ -25,6 +25,7 @@ use nautilus_model::{
 use rstest::rstest;
 
 use super::*;
+use crate::stubs::{default_provider, future_contract, stock_contract};
 
 pub(super) fn contract_details_row(
     details: ibapi::contracts::ContractDetails,
@@ -410,14 +411,9 @@ pub(super) async fn serve_contract_details_without_details(
 pub(super) fn sub_dollar_stock_details() -> ibapi::contracts::ContractDetails {
     ibapi::contracts::ContractDetails {
         contract: Contract {
-            contract_id: 575_890_378,
-            symbol: ibapi::contracts::Symbol::from("SNDL"),
-            security_type: Some(SecurityType::Stock),
-            exchange: Exchange::from("SMART"),
             primary_exchange: Exchange::from("NASDAQ"),
-            currency: ibapi::contracts::Currency::from("USD"),
             local_symbol: "SNDL".to_string(),
-            ..Default::default()
+            ..stock_contract(575_890_378, "SNDL")
         },
         min_tick: 0.0001,
         valid_exchanges: vec!["SMART".to_string(), "NASDAQ".to_string()],
@@ -441,10 +437,7 @@ fn test_filter_sec_types_uses_typed_ib_codes() {
 
 #[rstest]
 fn price_magnifier_is_none_until_contract_metadata_is_loaded() {
-    let provider = InteractiveBrokersInstrumentProvider::new(
-        InteractiveBrokersInstrumentProviderConfig::default(),
-    )
-    .unwrap();
+    let provider = default_provider();
     let instrument_id = InstrumentId::from("ZCZ6.CBOT");
     provider
         .instruments
@@ -467,10 +460,7 @@ fn price_magnifier_is_none_until_contract_metadata_is_loaded() {
 
 #[tokio::test]
 async fn ensure_price_magnifier_skips_the_request_when_the_magnifier_is_known() {
-    let provider = InteractiveBrokersInstrumentProvider::new(
-        InteractiveBrokersInstrumentProviderConfig::default(),
-    )
-    .unwrap();
+    let provider = default_provider();
     let instrument_id = InstrumentId::from("ZCZ6.CBOT");
     provider.price_magnifiers.insert(instrument_id, 100);
     let requests = AtomicUsize::new(0);
@@ -489,10 +479,7 @@ async fn ensure_price_magnifier_skips_the_request_when_the_magnifier_is_known() 
 
 #[tokio::test]
 async fn ensure_price_magnifier_takes_it_from_requested_contract_details() {
-    let provider = InteractiveBrokersInstrumentProvider::new(
-        InteractiveBrokersInstrumentProviderConfig::default(),
-    )
-    .unwrap();
+    let provider = default_provider();
     let instrument_id = InstrumentId::from("ZCZ6.CBOT");
 
     let magnifier = provider
@@ -520,10 +507,7 @@ async fn ensure_price_magnifier_fails_when_ib_supplies_none(
     #[case] request_fails: bool,
     #[case] expected: &str,
 ) {
-    let provider = InteractiveBrokersInstrumentProvider::new(
-        InteractiveBrokersInstrumentProviderConfig::default(),
-    )
-    .unwrap();
+    let provider = default_provider();
     let instrument_id = InstrumentId::from("ZCZ6.CBOT");
 
     let error = provider
@@ -543,10 +527,7 @@ async fn ensure_price_magnifier_fails_when_ib_supplies_none(
 #[rstest]
 #[tokio::test(start_paused = true)]
 async fn ensure_price_magnifier_times_out_when_the_request_never_completes() {
-    let provider = InteractiveBrokersInstrumentProvider::new(
-        InteractiveBrokersInstrumentProviderConfig::default(),
-    )
-    .unwrap();
+    let provider = default_provider();
     let instrument_id = InstrumentId::from("ZCZ6.CBOT");
     let timeout = Duration::from_secs(5);
     let start = tokio::time::Instant::now();
@@ -707,10 +688,7 @@ async fn test_refresh_instruments_persists_fresh_definitions_and_reports_missing
 #[case::instrument_id(true)]
 #[tokio::test]
 async fn test_contract_request_keeps_definition_before_decode_error(#[case] by_id: bool) {
-    let provider = InteractiveBrokersInstrumentProvider::new(
-        InteractiveBrokersInstrumentProviderConfig::default(),
-    )
-    .unwrap();
+    let provider = default_provider();
     let mut exchanges = option_chain_exchanges();
     exchanges.remove(1);
 
@@ -831,10 +809,7 @@ async fn test_option_chain_returns_only_rows_for_requested_expiries(
     #[case] has_row: bool,
     #[case] clean_end: bool,
 ) {
-    let provider = InteractiveBrokersInstrumentProvider::new(
-        InteractiveBrokersInstrumentProviderConfig::default(),
-    )
-    .unwrap();
+    let provider = default_provider();
     let mut underlying = cached_option_underlying(&provider);
     let mut option = opra_option_contract_details(Contract::default());
 
@@ -909,10 +884,7 @@ async fn test_futures_chain_qualifies_contract_id_before_expanding(
     #[case] sec_type: Option<&str>,
     #[case] scenario: &str,
 ) {
-    let provider = InteractiveBrokersInstrumentProvider::new(
-        InteractiveBrokersInstrumentProviderConfig::default(),
-    )
-    .unwrap();
+    let provider = default_provider();
     let mut exchanges: Vec<crate::stubs::IbExchange> = serde_json::from_str(include_str!(
         "../../../test_data/futures_option_chain_responses.json"
     ))
@@ -951,10 +923,7 @@ async fn test_futures_chain_qualifies_contract_id_before_expanding(
 
 #[tokio::test]
 async fn test_contract_request_checks_explicit_option_selectors_before_using_cached_stock() {
-    let provider = InteractiveBrokersInstrumentProvider::new(
-        InteractiveBrokersInstrumentProviderConfig::default(),
-    )
-    .unwrap();
+    let provider = default_provider();
     cached_option_underlying(&provider);
     let mut exchanges = option_chain_exchanges();
     exchanges.remove(1);
@@ -1013,10 +982,7 @@ async fn test_futures_chain_applies_calendar_expiry_dates(
     for row in &mut exchanges[1].responses {
         row[9] -= 1;
     }
-    let provider = InteractiveBrokersInstrumentProvider::new(
-        InteractiveBrokersInstrumentProviderConfig::default(),
-    )
-    .unwrap();
+    let provider = default_provider();
     crate::stubs::with_ib_replay(exchanges, async |client| {
         let count = provider
             .fetch_futures_chain(
@@ -1042,19 +1008,12 @@ async fn test_futures_chain_applies_calendar_expiry_dates(
 #[case::partial_qualification(Some(1))]
 #[tokio::test]
 async fn test_option_chain_uses_only_observed_futures(#[case] partial_request: Option<usize>) {
-    let provider = InteractiveBrokersInstrumentProvider::new(
-        InteractiveBrokersInstrumentProviderConfig::default(),
-    )
-    .unwrap();
+    let provider = default_provider();
     let stale = ibapi::contracts::ContractDetails {
         contract: Contract {
-            contract_id: 503,
-            symbol: ibapi::contracts::Symbol::from("ES"),
-            security_type: Some(SecurityType::Future),
-            exchange: Exchange::from("CME"),
             local_symbol: "ESZ7".into(),
             last_trade_date_or_contract_month: Some("20271217".parse().unwrap()),
-            ..Default::default()
+            ..future_contract(503, "ES", "CME")
         },
         min_tick: 0.25,
         underlying_symbol: "ES".into(),
@@ -1103,10 +1062,7 @@ async fn test_option_chain_requires_qualified_continuous_future(
     #[case] requested_id: i32,
     #[case] has_qualification_row: bool,
 ) {
-    let provider = InteractiveBrokersInstrumentProvider::new(
-        InteractiveBrokersInstrumentProviderConfig::default(),
-    )
-    .unwrap();
+    let provider = default_provider();
     let mut exchanges: Vec<crate::stubs::IbExchange> = serde_json::from_str(include_str!(
         "../../../test_data/futures_option_chain_responses.json"
     ))
@@ -1176,10 +1132,7 @@ fn test_contract_rows_keep_equities_around_an_invalid_definition(
     #[case] currency: &str,
     #[case] reason: &str,
 ) {
-    let provider = InteractiveBrokersInstrumentProvider::new(
-        InteractiveBrokersInstrumentProviderConfig::default(),
-    )
-    .unwrap();
+    let provider = default_provider();
     let mut load = ContractSpecLoad::default();
 
     let rows = [
@@ -1228,10 +1181,7 @@ fn test_contract_rows_keep_equities_around_an_invalid_definition(
 
 #[rstest]
 fn test_process_contract_detail_fails_a_contract_that_does_not_parse() {
-    let provider = InteractiveBrokersInstrumentProvider::new(
-        InteractiveBrokersInstrumentProviderConfig::default(),
-    )
-    .unwrap();
+    let provider = default_provider();
     let mut details = opra_option_contract_details(Contract::default());
     details.contract.last_trade_date_or_contract_month = None;
 
@@ -1263,10 +1213,7 @@ fn test_lists_in_us(
     #[case] currency: &str,
     #[case] expected: bool,
 ) {
-    let provider = InteractiveBrokersInstrumentProvider::new(
-        InteractiveBrokersInstrumentProviderConfig::default(),
-    )
-    .unwrap();
+    let provider = default_provider();
     let mut equity = nautilus_model::instruments::stubs::equity_aapl();
     equity.currency = Currency::from(currency);
     let instrument_id = equity.id;

@@ -1027,6 +1027,7 @@ mod tests {
         parse_ib_contract_with_last_trade_zone, parse_option_spread_instrument_id,
         parse_spread_instrument_any,
     };
+    use crate::stubs::{contract_data_frames, default_provider};
 
     #[rstest]
     fn test_parse_crypto_contract_creates_spot_currency_pair() {
@@ -1261,13 +1262,9 @@ mod tests {
     ) -> (InstrumentAny, ContractDetails) {
         use tokio::io::AsyncWriteExt;
 
-        use crate::{
-            config::InteractiveBrokersInstrumentProviderConfig,
-            providers::instruments::InteractiveBrokersInstrumentProvider,
-            stubs::{
-                accept_fake_tws, frame_message_id, proto_bytes_field, proto_double_field,
-                proto_frame, proto_varint_field, proto_varint_value, read_ib_frame,
-            },
+        use crate::stubs::{
+            accept_fake_tws, frame_message_id, proto_bytes_field, proto_double_field,
+            proto_varint_field, proto_varint_value, read_ib_frame,
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1294,26 +1291,14 @@ mod tests {
             proto_bytes_field(&mut details, 19, b"ES");
             proto_bytes_field(&mut details, 20, b"IND");
 
-            let mut response = Vec::new();
-            proto_varint_field(&mut response, 1, request_id);
-            proto_bytes_field(&mut response, 2, &contract);
-            proto_bytes_field(&mut response, 3, &details);
-            socket
-                .write_all(&proto_frame(210, &response))
-                .await
-                .unwrap();
-
-            let mut end = Vec::new();
-            proto_varint_field(&mut end, 1, request_id);
-            socket.write_all(&proto_frame(252, &end)).await.unwrap();
+            for response in contract_data_frames(request_id, &contract, &details) {
+                socket.write_all(&response).await.unwrap();
+            }
             assert!(read_ib_frame(&mut socket).await.is_none());
         };
         let query = async {
             let client = ibapi::Client::connect(&address, 7).await.unwrap();
-            let provider = InteractiveBrokersInstrumentProvider::new(
-                InteractiveBrokersInstrumentProviderConfig::default(),
-            )
-            .unwrap();
+            let provider = default_provider();
             let contract = Contract {
                 contract_id: 515_416_632,
                 ..Default::default()

@@ -1777,9 +1777,10 @@ mod tests {
         config::InteractiveBrokersInstrumentProviderConfig,
         execution::parse::parse_execution_time,
         stubs::{
-            IbExchange, accept_fake_tws, error_frame, frame_message_id, proto_bytes_field,
-            proto_double_field, proto_frame, proto_varint_field, proto_varint_value,
-            serve_ib_exchanges, serve_unanswering_venue,
+            IbExchange, accept_fake_tws, contract_data_frames, default_provider, error_frame,
+            frame_message_id, option_contract, proto_bytes_field, proto_double_field, proto_frame,
+            proto_varint_field, proto_varint_value, serve_ib_exchanges, serve_unanswering_venue,
+            stock_contract,
         },
     };
 
@@ -1821,10 +1822,7 @@ mod tests {
         #[case] instrument_filter: Option<&str>,
         #[case] expected_count: Option<usize>,
     ) {
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
         provider
             .insert_test_contract_lookup(12_087_792, Some(InstrumentId::from("EUR/USD.IDEALPRO")));
         let context = IbReportContext::new(
@@ -1899,10 +1897,7 @@ mod tests {
         #[case] venue_order_filter: Option<&str>,
         #[case] expect_report: bool,
     ) {
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
         let instrument_id = equity_aapl().id;
         provider.insert_test_instrument(equity_aapl().into(), 265_598, 1);
         let context = IbReportContext::new(
@@ -1920,13 +1915,9 @@ mod tests {
         let mut collector = FillReportCollector::new(&context, &cmd, UnixNanos::default());
         let execution = ExecutionData {
             contract: Contract {
-                contract_id: 265_598,
-                symbol: ibapi::contracts::Symbol::from("AAPL"),
-                security_type: Some(ibapi::contracts::SecurityType::Stock),
                 exchange: ibapi::contracts::Exchange::from("NASDAQ"),
-                currency: ibapi::contracts::Currency::from("USD"),
                 local_symbol: String::from("AAPL"),
-                ..Default::default()
+                ..stock_contract(265_598, "AAPL")
             },
             execution: ibapi::orders::Execution {
                 execution_id: String::from("exec-aapl-1"),
@@ -2027,8 +2018,7 @@ mod tests {
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(serve_ib_exchanges(listener, exchanges, done_rx));
 
-        let config = InteractiveBrokersInstrumentProviderConfig::default();
-        let provider = InteractiveBrokersInstrumentProvider::new(config).unwrap();
+        let provider = default_provider();
         let provider = Arc::new(provider);
         provider.insert_test_instrument(equity_aapl().into(), 265_598, 1);
         let command = GenerateOrderStatusReportsBuilder::default()
@@ -2161,8 +2151,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(serve_ib_exchanges(listener, exchanges, done_rx));
-        let config = InteractiveBrokersInstrumentProviderConfig::default();
-        let provider = InteractiveBrokersInstrumentProvider::new(config).unwrap();
+        let provider = default_provider();
         let instrument = equity_aapl();
         let instrument_id = instrument.id;
         if !matches!(case, CompletedOrderCase::UnresolvedContract) {
@@ -2263,8 +2252,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(serve_report_exchanges(listener, exchanges, done_rx));
-        let config = InteractiveBrokersInstrumentProviderConfig::default();
-        let provider = InteractiveBrokersInstrumentProvider::new(config).unwrap();
+        let provider = default_provider();
         provider.insert_test_instrument(equity_aapl().into(), 265_598, 1);
         let context = IbReportContext::new(
             Arc::new(provider),
@@ -2354,12 +2342,7 @@ mod tests {
             },
             done_rx,
         ));
-        let provider = Arc::new(
-            InteractiveBrokersInstrumentProvider::new(
-                InteractiveBrokersInstrumentProviderConfig::default(),
-            )
-            .unwrap(),
-        );
+        let provider = Arc::new(default_provider());
         let (data_sender, mut data_receiver) = tokio::sync::mpsc::unbounded_channel();
         provider.set_reported_instrument_sender(data_sender.into());
         let command = GenerateOrderStatusReportsBuilder::default()
@@ -2451,12 +2434,7 @@ mod tests {
             },
             done_rx,
         ));
-        let provider = Arc::new(
-            InteractiveBrokersInstrumentProvider::new(
-                InteractiveBrokersInstrumentProviderConfig::default(),
-            )
-            .unwrap(),
-        );
+        let provider = Arc::new(default_provider());
         let command = GenerateFillReportsBuilder::default()
             .ts_init(UnixNanos::new(1))
             .build()
@@ -2534,12 +2512,7 @@ mod tests {
             },
             done_rx,
         ));
-        let provider = Arc::new(
-            InteractiveBrokersInstrumentProvider::new(
-                InteractiveBrokersInstrumentProviderConfig::default(),
-            )
-            .unwrap(),
-        );
+        let provider = Arc::new(default_provider());
         // Without the skip the row resolves to this pair and is reported
         provider.insert_test_instrument(audusd_sim().into(), 12_087_792, 1);
         let command = GeneratePositionStatusReportsBuilder::default()
@@ -2596,12 +2569,7 @@ mod tests {
             },
             done_rx,
         ));
-        let provider = Arc::new(
-            InteractiveBrokersInstrumentProvider::new(
-                InteractiveBrokersInstrumentProviderConfig::default(),
-            )
-            .unwrap(),
-        );
+        let provider = Arc::new(default_provider());
         let command = GeneratePositionStatusReportsBuilder::default()
             .ts_init(UnixNanos::new(1))
             .build()
@@ -2763,13 +2731,7 @@ mod tests {
                             proto_bytes_field(&mut details, 12, b"US/Eastern");
                             proto_bytes_field(&mut details, 24, b"1");
                             proto_bytes_field(&mut details, 25, b"1");
-                            let mut data = Vec::new();
-                            proto_varint_field(&mut data, 1, request_id as u64);
-                            proto_bytes_field(&mut data, 2, &contract);
-                            proto_bytes_field(&mut data, 3, &details);
-                            let mut end = Vec::new();
-                            proto_varint_field(&mut end, 1, request_id as u64);
-                            vec![proto_frame(210, &data), proto_frame(252, &end)]
+                            contract_data_frames(request_id as u64, &contract, &details).to_vec()
                         }
                         None => vec![error_frame(
                             request_id,
@@ -2826,12 +2788,7 @@ mod tests {
         let owner = loaded.id;
         provider.insert_test_instrument(loaded.into(), 265_598, 1);
 
-        let contract = Contract {
-            contract_id: 265_598,
-            security_type: Some(SecurityType::Option),
-            local_symbol: owner.symbol.to_string(),
-            ..Default::default()
-        };
+        let contract = option_contract(265_598, owner.symbol.as_str());
         provider.insert_test_contract(owner, contract.clone());
         let mut published = nautilus_model::instruments::stubs::option_contract_appl();
         published.id = InstrumentId::from("AAPL  211217C00150000.XCBO");
@@ -2909,10 +2866,7 @@ mod tests {
     #[case::conflicting_leg_ids(true)]
     #[tokio::test]
     async fn test_mass_order_evidence_resolves_cached_open_bag(#[case] conflicting_alias: bool) {
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
         let mut long = nautilus_model::instruments::stubs::option_contract_appl();
         long.id = InstrumentId::from("AAPL  270115C00150000.XCBO");
         let long_id = long.id;
@@ -3025,10 +2979,7 @@ mod tests {
             .build()
             .unwrap();
 
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
         provider.insert_test_instrument(equity_aapl().into(), 265_598, 1);
         let context = IbReportContext::new(
             Arc::new(provider),
@@ -3087,10 +3038,7 @@ mod tests {
             .build()
             .unwrap();
 
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
         provider.insert_test_instrument(equity_aapl().into(), 265_598, 1);
         let context = IbReportContext::new(
             Arc::new(provider),
@@ -3261,12 +3209,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(serve_endless_positions(listener, done_rx));
-        let provider = Arc::new(
-            InteractiveBrokersInstrumentProvider::new(
-                InteractiveBrokersInstrumentProviderConfig::default(),
-            )
-            .unwrap(),
-        );
+        let provider = Arc::new(default_provider());
         let timeout = Duration::from_millis(500);
         let cmd = GeneratePositionStatusReportsBuilder::default()
             .ts_init(UnixNanos::new(1))
@@ -3316,12 +3259,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(serve_unanswering_venue(listener, done_rx, None));
-        let provider = Arc::new(
-            InteractiveBrokersInstrumentProvider::new(
-                InteractiveBrokersInstrumentProviderConfig::default(),
-            )
-            .unwrap(),
-        );
+        let provider = Arc::new(default_provider());
         let timeout = Duration::from_millis(300);
 
         let error = tokio::time::timeout(Duration::from_secs(10), async {
@@ -3383,12 +3321,7 @@ mod tests {
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let notice = error_frame(-1, 2151, "Positions info is not available yet.");
         let server = tokio::spawn(serve_unanswering_venue(listener, done_rx, Some(notice)));
-        let provider = Arc::new(
-            InteractiveBrokersInstrumentProvider::new(
-                InteractiveBrokersInstrumentProviderConfig::default(),
-            )
-            .unwrap(),
-        );
+        let provider = Arc::new(default_provider());
         let cmd = GeneratePositionStatusReportsBuilder::default()
             .ts_init(UnixNanos::new(1))
             .build()

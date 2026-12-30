@@ -350,7 +350,7 @@ mod tests {
             IbBuilderTimeInForce, IbOrderOpenClose, IbOrderOrigin, IbReferencePriceType,
             IbRiskAversion, IbRule80A, IbShortSaleSlot, IbTwapStrategyType, IbVolatilityType,
         },
-        config::InteractiveBrokersInstrumentProviderConfig,
+        stubs::default_provider,
     };
 
     fn create_quote_quantity_order(
@@ -361,10 +361,7 @@ mod tests {
     ) -> (OrderAny, InteractiveBrokersInstrumentProvider) {
         let pair = crate::stubs::currency_pair("EUR", "USD", 5, "0.00005");
         let instrument_id = pair.id();
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
         provider.insert_test_instrument(pair, 12_087_792, 1);
         provider.insert_test_contract(
             instrument_id,
@@ -544,10 +541,7 @@ mod tests {
     fn test_quote_quantity_on_stock_is_denied() {
         let instrument = equity_aapl();
         let instrument_id = instrument.id;
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
         provider.insert_test_instrument(InstrumentAny::Equity(instrument), 265_598, 1);
         provider.insert_test_contract(
             instrument_id,
@@ -583,10 +577,7 @@ mod tests {
     ) -> (OrderAny, InteractiveBrokersInstrumentProvider) {
         let pair = crate::stubs::currency_pair("BTC", "USD", 2, "0.01");
         let instrument_id = pair.id();
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
         provider.insert_test_instrument(pair, 479_624_278, 1);
         provider.insert_test_contract(
             instrument_id,
@@ -742,10 +733,7 @@ mod tests {
         #[case] expected: Action,
     ) {
         let order = create_test_order_with_side_and_tags(side, tags_json);
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
 
         let ib_order = nautilus_order_to_ib_order(&order, &provider, 1, "TEST-001")
             .expect("an action within the order side is valid");
@@ -801,10 +789,7 @@ mod tests {
         #[case] expected: &str,
     ) {
         let order = create_test_order_with_side_and_tags(side, tags_json);
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
 
         let err = nautilus_order_to_ib_order(&order, &provider, 1, "TEST-001")
             .expect_err("the tag must be rejected");
@@ -842,8 +827,7 @@ mod tests {
     fn test_active_start_time_encoding() {
         let tags_json = r#"{"activeStartTime": "20250101 09:30:00 UTC"}"#;
         let order = create_test_order_with_tags(tags_json);
-        let config = InteractiveBrokersInstrumentProviderConfig::default();
-        let provider = InteractiveBrokersInstrumentProvider::new(config).unwrap();
+        let provider = default_provider();
 
         let result = nautilus_order_to_ib_order(&order, &provider, 1, "TEST-001");
         assert!(result.is_ok());
@@ -856,8 +840,7 @@ mod tests {
     fn test_active_stop_time_encoding() {
         let tags_json = r#"{"activeStopTime": "20250101 16:00:00 UTC"}"#;
         let order = create_test_order_with_tags(tags_json);
-        let config = InteractiveBrokersInstrumentProviderConfig::default();
-        let provider = InteractiveBrokersInstrumentProvider::new(config).unwrap();
+        let provider = default_provider();
 
         let result = nautilus_order_to_ib_order(&order, &provider, 1, "TEST-001");
         assert!(result.is_ok());
@@ -870,8 +853,7 @@ mod tests {
     fn test_both_active_times_encoding() {
         let tags_json = r#"{"activeStartTime": "20250101 09:30:00 UTC", "activeStopTime": "20250101 16:00:00 UTC"}"#;
         let order = create_test_order_with_tags(tags_json);
-        let config = InteractiveBrokersInstrumentProviderConfig::default();
-        let provider = InteractiveBrokersInstrumentProvider::new(config).unwrap();
+        let provider = default_provider();
 
         let result = nautilus_order_to_ib_order(&order, &provider, 1, "TEST-001");
         assert!(result.is_ok());
@@ -893,10 +875,7 @@ mod tests {
             .time_in_force(NautilusTimeInForce::AtTheOpen)
             .build();
 
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
 
         let ib_order = nautilus_order_to_ib_order(&order, &provider, 1, "TEST-001")
             .expect("order transform should succeed");
@@ -909,10 +888,7 @@ mod tests {
         let tags_json = r#"{"orderType":"MarketOnOpen"}"#;
         let order = create_test_order_with_tags(tags_json);
 
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
 
         let ib_order = nautilus_order_to_ib_order(&order, &provider, 1, "TEST-001")
             .expect("order transform should succeed");
@@ -928,10 +904,7 @@ mod tests {
     fn test_tags_apply_time_in_force(#[case] tags_json: &str, #[case] expected: TimeInForce) {
         let order = create_test_order_with_tags(tags_json);
 
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
 
         let ib_order = nautilus_order_to_ib_order(&order, &provider, 1, "TEST-001")
             .expect("order transform should succeed");
@@ -944,10 +917,7 @@ mod tests {
         let tags_json = r#"{"orderType":"AtAuction","limitPrice":150.0}"#;
         let order = create_test_order_with_tags(tags_json);
 
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
 
         let ib_order = nautilus_order_to_ib_order(&order, &provider, 1, "TEST-001")
             .expect("order transform should succeed");
@@ -969,10 +939,7 @@ mod tests {
         }"#;
         let order = create_test_order_with_tags(tags_json);
 
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
 
         let ib_order = nautilus_order_to_ib_order(&order, &provider, 1, "TEST-001")
             .expect("order transform should succeed");
@@ -990,10 +957,7 @@ mod tests {
         let tags_json = r#"{"orderType":"AuctionRelative","auxPrice":0.01}"#;
         let order = create_test_order_with_tags(tags_json);
 
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
 
         let ib_order = nautilus_order_to_ib_order(&order, &provider, 1, "TEST-001")
             .expect("order transform should succeed");
@@ -1050,10 +1014,7 @@ mod tests {
         }"#;
         let order = create_test_order_with_tags(tags_json);
 
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
 
         let ib_order = nautilus_order_to_ib_order(&order, &provider, 1, "TEST-001")
             .expect("order transform should succeed");
@@ -1133,10 +1094,7 @@ mod tests {
 
     fn transform_order_with_tags(tags: &serde_json::Value) -> anyhow::Result<IBOrder> {
         let order = create_test_order_with_tags(&tags.to_string());
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
 
         nautilus_order_to_ib_order(&order, &provider, 1, "TEST-001")
     }
@@ -1357,10 +1315,7 @@ mod tests {
                     .collect(),
             )
             .build();
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
 
         nautilus_order_to_ib_order(&order, &provider, 1, "TEST-001")
     }
@@ -1661,44 +1616,24 @@ mod tests {
     }
 
     #[rstest]
-    fn test_invalid_tag_set_rejects_order_transform() {
-        let tags_json = r#"{"whatIf": true, "displaySize": "invalid"}"#;
+    #[case::invalid_tag_set(r#"{"whatIf": true, "displaySize": "invalid"}"#, "display_size")]
+    #[case::non_utc_datetime(
+        r#"{"activeStartTime": "20250101 09:30:00 EST"}"#,
+        "active_start_time"
+    )]
+    fn test_invalid_tag_rejects_order_transform(#[case] tags_json: &str, #[case] field: &str) {
         let order = create_test_order_with_tags(tags_json);
 
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
 
         let result = nautilus_order_to_ib_order(&order, &provider, 1, "TEST-001");
 
         assert!(result.is_err());
         assert!(
             result
-                .expect_err("invalid tag set should reject the order")
+                .expect_err("an invalid tag should reject the order")
                 .to_string()
-                .contains("Invalid IBOrderTags field display_size")
-        );
-    }
-
-    #[rstest]
-    fn test_non_utc_datetime_tag_rejects_order_transform() {
-        let tags_json = r#"{"activeStartTime": "20250101 09:30:00 EST"}"#;
-        let order = create_test_order_with_tags(tags_json);
-
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
-
-        let result = nautilus_order_to_ib_order(&order, &provider, 1, "TEST-001");
-
-        assert!(result.is_err());
-        assert!(
-            result
-                .expect_err("non-UTC datetime tag should reject the order")
-                .to_string()
-                .contains("Invalid IBOrderTags field active_start_time")
+                .contains(&format!("Invalid IBOrderTags field {field}"))
         );
     }
 
@@ -1726,10 +1661,7 @@ mod tests {
             .build();
         order.set_quantity(Quantity::from(quantity));
 
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
 
         let ib_order = nautilus_order_to_ib_order(&order, &provider, 1, "TEST-001")
             .expect("order transform should succeed");
@@ -1763,10 +1695,7 @@ mod tests {
             .display_qty(Quantity::from_decimal_dp(dec!(40), precision).unwrap())
             .build();
 
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
 
         let ib_order = nautilus_order_to_ib_order(&order, &provider, 1, "TEST-001")
             .expect("order transform should succeed");
@@ -1832,10 +1761,7 @@ mod tests {
             NautilusTimeInForce::Gtc,
             tags_json,
         );
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
 
         let err = nautilus_order_to_ib_order(&order, &provider, 1, "TEST-001")
             .expect_err("IB reads a display size of 0 as unset and shows the whole order");
@@ -1908,10 +1834,7 @@ mod tests {
         let order =
             create_display_order(order_type, quantity, display_qty, time_in_force, tags_json);
         assert_eq!(order.display_qty(), display_qty.map(Quantity::from));
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
 
         let ib_order = nautilus_order_to_ib_order(&order, &provider, 1, "TEST-001")
             .expect("nothing is hidden on the book");
@@ -1939,10 +1862,7 @@ mod tests {
             .expire_time(expire_time)
             .build();
 
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
 
         let ib_order = nautilus_order_to_ib_order(&order, &provider, 1, "TEST-001")
             .expect("order transform should succeed");
@@ -1952,7 +1872,14 @@ mod tests {
     }
 
     #[rstest]
-    fn test_trailing_stop_market_uses_aux_price_not_trailing_percent() {
+    #[case::price(dec!(0.5), TrailingOffsetType::Price, Some(0.5), None)]
+    #[case::basis_points(dec!(25), TrailingOffsetType::BasisPoints, None, Some(0.25))]
+    fn test_trailing_stop_market_maps_trailing_offset_by_type(
+        #[case] trailing_offset: Decimal,
+        #[case] trailing_offset_type: TrailingOffsetType,
+        #[case] expected_aux_price: Option<f64>,
+        #[case] expected_trailing_percent: Option<f64>,
+    ) {
         let order = OrderTestBuilder::new(OrderType::TrailingStopMarket)
             .instrument_id(InstrumentId::new(
                 NautilusSymbol::from("AAPL"),
@@ -1961,47 +1888,17 @@ mod tests {
             .side(OrderSide::Sell)
             .quantity(Quantity::from(100))
             .trigger_price(Price::from("149.50"))
-            .trailing_offset(dec!(0.5))
-            .trailing_offset_type(TrailingOffsetType::Price)
+            .trailing_offset(trailing_offset)
+            .trailing_offset_type(trailing_offset_type)
             .build();
 
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
 
         let ib_order = nautilus_order_to_ib_order(&order, &provider, 1, "TEST-001")
             .expect("order transform should succeed");
 
-        assert_eq!(ib_order.aux_price, Some(0.5));
-        assert_eq!(ib_order.trail_stop_price, Some(149.5));
-        assert_eq!(ib_order.trailing_percent, None);
-    }
-
-    #[rstest]
-    fn test_trailing_stop_market_uses_trailing_percent_for_basis_points() {
-        let order = OrderTestBuilder::new(OrderType::TrailingStopMarket)
-            .instrument_id(InstrumentId::new(
-                NautilusSymbol::from("AAPL"),
-                Venue::from("NASDAQ"),
-            ))
-            .side(OrderSide::Sell)
-            .quantity(Quantity::from(100))
-            .trigger_price(Price::from("149.50"))
-            .trailing_offset(dec!(25))
-            .trailing_offset_type(TrailingOffsetType::BasisPoints)
-            .build();
-
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
-
-        let ib_order = nautilus_order_to_ib_order(&order, &provider, 1, "TEST-001")
-            .expect("order transform should succeed");
-
-        assert_eq!(ib_order.aux_price, None);
-        assert_eq!(ib_order.trailing_percent, Some(0.25));
+        assert_eq!(ib_order.aux_price, expected_aux_price);
+        assert_eq!(ib_order.trailing_percent, expected_trailing_percent);
         assert_eq!(ib_order.trail_stop_price, Some(149.5));
     }
 
@@ -2019,10 +1916,7 @@ mod tests {
             .trailing_offset_type(TrailingOffsetType::Ticks)
             .build();
 
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
 
         let err = nautilus_order_to_ib_order(&order, &provider, 1, "TEST-001")
             .expect_err("unsupported trailing offset type should fail");
@@ -2059,10 +1953,7 @@ mod tests {
         }"#;
         let order = create_test_order_with_tags(tags_json);
 
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
 
         let ib_order = nautilus_order_to_ib_order(&order, &provider, 1, "TEST-001")
             .expect("order transform should succeed");
@@ -2106,43 +1997,12 @@ mod tests {
             .order_list_id(OrderListId::from("OL-001"))
             .build();
 
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
 
         let ib_order = nautilus_order_to_ib_order(&order, &provider, 1, "TEST-001")
             .expect("order transform should succeed");
 
         assert!(ib_order.oca_group.is_empty());
-    }
-
-    #[rstest]
-    fn test_explicit_oca_group_tag_overrides_order_list_default() {
-        let order = OrderTestBuilder::new(OrderType::Limit)
-            .instrument_id(InstrumentId::new(
-                NautilusSymbol::from("AAPL"),
-                Venue::from("NASDAQ"),
-            ))
-            .side(OrderSide::Buy)
-            .quantity(Quantity::from(100))
-            .price(Price::from("150.00"))
-            .order_list_id(OrderListId::from("OL-001"))
-            .tags(vec![Ustr::from(
-                r#"IBOrderTags:{"ocaGroup":"CUSTOM-GROUP","ocaType":1}"#,
-            )])
-            .build();
-
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
-
-        let ib_order = nautilus_order_to_ib_order(&order, &provider, 1, "TEST-001")
-            .expect("order transform should succeed");
-
-        assert_eq!(ib_order.oca_group, "CUSTOM-GROUP");
-        assert_eq!(ib_order.oca_type, ibapi::orders::OcaType::from(1));
     }
 
     // A bracket's exits are OUO children of the entry, which IB already links through the parent
@@ -2173,10 +2033,7 @@ mod tests {
             builder.parent_order_id(ClientOrderId::from(parent_order_id));
         }
         let order = builder.build();
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
 
         let ib_order = nautilus_order_to_ib_order(&order, &provider, 1, "TEST-001")
             .expect("order transform should succeed");
@@ -2189,8 +2046,15 @@ mod tests {
     }
 
     #[rstest]
-    fn test_oca_group_tag_overrides_contingency_group() {
-        let order = OrderTestBuilder::new(OrderType::Limit)
+    #[case::order_list_default(None, 1)]
+    #[case::contingency_group(Some(ContingencyType::Oco), 3)]
+    fn test_explicit_oca_group_tag_overrides(
+        #[case] contingency_type: Option<ContingencyType>,
+        #[case] oca_type: i32,
+    ) {
+        let tags = format!(r#"IBOrderTags:{{"ocaGroup":"CUSTOM-GROUP","ocaType":{oca_type}}}"#);
+        let mut builder = OrderTestBuilder::new(OrderType::Limit);
+        builder
             .instrument_id(InstrumentId::new(
                 NautilusSymbol::from("AAPL"),
                 Venue::from("NASDAQ"),
@@ -2199,29 +2063,25 @@ mod tests {
             .quantity(Quantity::from(100))
             .price(Price::from("150.00"))
             .order_list_id(OrderListId::from("OL-001"))
-            .contingency_type(ContingencyType::Oco)
-            .linked_order_ids(vec![ClientOrderId::from("O-OTHER")])
-            .tags(vec![Ustr::from(
-                r#"IBOrderTags:{"ocaGroup":"CUSTOM-GROUP","ocaType":3}"#,
-            )])
-            .build();
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+            .tags(vec![Ustr::from(&tags)]);
+
+        if let Some(contingency_type) = contingency_type {
+            builder
+                .contingency_type(contingency_type)
+                .linked_order_ids(vec![ClientOrderId::from("O-OTHER")]);
+        }
+        let order = builder.build();
+        let provider = default_provider();
 
         let ib_order = nautilus_order_to_ib_order(&order, &provider, 1, "TEST-001")
             .expect("order transform should succeed");
 
         assert_eq!(ib_order.oca_group, "CUSTOM-GROUP");
-        assert_eq!(ib_order.oca_type, ibapi::orders::OcaType::from(3));
+        assert_eq!(ib_order.oca_type, ibapi::orders::OcaType::from(oca_type));
     }
 
     fn magnified_provider(price_magnifier: i32) -> InteractiveBrokersInstrumentProvider {
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
         provider.insert_test_instrument(
             InstrumentAny::Equity(equity_aapl()),
             4242,

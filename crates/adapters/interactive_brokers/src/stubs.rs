@@ -16,7 +16,11 @@
 //! Test stubs shared by the data and execution tests.
 
 use futures_util::Stream;
-use ibapi::{Error, subscriptions::SubscriptionItem};
+use ibapi::{
+    Error,
+    contracts::{Contract, Exchange, SecurityType, Symbol as IbSymbol},
+    subscriptions::SubscriptionItem,
+};
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     identifiers::{InstrumentId, Symbol},
@@ -24,6 +28,11 @@ use nautilus_model::{
     types::{Currency, Price, Quantity},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use crate::{
+    config::InteractiveBrokersInstrumentProviderConfig,
+    providers::instruments::InteractiveBrokersInstrumentProvider,
+};
 
 /// Channel-backed stand-in for an ibapi subscription; items arrive as data.
 pub(crate) struct ChannelSubscription<T>(tokio::sync::mpsc::UnboundedReceiver<Result<T, Error>>);
@@ -46,6 +55,41 @@ impl<T> Stream for ChannelSubscription<T> {
         self.0
             .poll_recv(cx)
             .map(|item| item.map(|result| result.map(SubscriptionItem::Data)))
+    }
+}
+
+/// Builds an instrument provider with the default config.
+pub(crate) fn default_provider() -> InteractiveBrokersInstrumentProvider {
+    InteractiveBrokersInstrumentProvider::new(InteractiveBrokersInstrumentProviderConfig::default())
+        .unwrap()
+}
+
+/// Builds a stock contract in USD, routed by SMART.
+pub(crate) fn stock_contract(contract_id: i32, symbol: &str) -> Contract {
+    Contract {
+        contract_id,
+        ..Contract::stock(symbol).build()
+    }
+}
+
+/// Builds a futures contract in USD.
+pub(crate) fn future_contract(contract_id: i32, symbol: &str, exchange: &str) -> Contract {
+    Contract {
+        contract_id,
+        symbol: IbSymbol::from(symbol),
+        security_type: Some(SecurityType::Future),
+        exchange: Exchange::from(exchange),
+        ..Default::default()
+    }
+}
+
+/// Builds an option contract in USD, routed by SMART, that has no underlying symbol.
+pub(crate) fn option_contract(contract_id: i32, local_symbol: &str) -> Contract {
+    Contract {
+        contract_id,
+        security_type: Some(SecurityType::Option),
+        local_symbol: local_symbol.to_string(),
+        ..Default::default()
     }
 }
 
@@ -195,6 +239,29 @@ pub(crate) fn proto_frame(message_id: u32, body: &[u8]) -> Vec<u8> {
     frame.extend_from_slice(&message_id.to_be_bytes());
     frame.extend_from_slice(body);
     frame
+}
+
+// One ContractData row of request `request_id`, from an encoded contract and its details
+pub(crate) fn contract_data_frame(request_id: u64, contract: &[u8], details: &[u8]) -> Vec<u8> {
+    let mut row = Vec::new();
+    proto_varint_field(&mut row, 1, request_id);
+    proto_bytes_field(&mut row, 2, contract);
+    proto_bytes_field(&mut row, 3, details);
+    proto_frame(210, &row)
+}
+
+// The ContractData row of the one match of request `request_id`, and the end marker
+pub(crate) fn contract_data_frames(
+    request_id: u64,
+    contract: &[u8],
+    details: &[u8],
+) -> [Vec<u8>; 2] {
+    let mut end = Vec::new();
+    proto_varint_field(&mut end, 1, request_id);
+    [
+        contract_data_frame(request_id, contract, details),
+        proto_frame(252, &end),
+    ]
 }
 
 // One historical bars batch and its end marker. Each bar takes its open time and price.

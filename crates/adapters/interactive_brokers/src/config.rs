@@ -519,7 +519,7 @@ mod tests {
         DockerizedIBGatewayConfig, InteractiveBrokersExecutionClientConfig,
         InteractiveBrokersInstrumentProviderConfig,
     };
-    use crate::common::enums::IbSecurityType;
+    use crate::{common::enums::IbSecurityType, stubs::default_provider};
 
     #[rstest]
     fn test_gateway_password_is_redacted_from_debug_and_serialization() {
@@ -756,7 +756,6 @@ mod tests {
 
         use crate::{
             data::InteractiveBrokersDataClient, execution::InteractiveBrokersExecutionClient,
-            providers::instruments::InteractiveBrokersInstrumentProvider,
         };
 
         let duplicate_config: InteractiveBrokersInstrumentProviderConfig =
@@ -765,12 +764,7 @@ mod tests {
             }))
             .unwrap();
 
-        let provider = Arc::new(
-            InteractiveBrokersInstrumentProvider::new(
-                InteractiveBrokersInstrumentProviderConfig::default(),
-            )
-            .unwrap(),
-        );
+        let provider = Arc::new(default_provider());
 
         let error = if execution {
             let core = ExecutionClientCore::new(

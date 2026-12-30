@@ -43,12 +43,8 @@ use crate::{
     },
     config::{InteractiveBrokersInstrumentProviderConfig, SymbologyMethod},
     providers::instruments::{ContractSource, InteractiveBrokersInstrumentProvider},
+    stubs::{contract_data_frames, default_provider, stock_contract},
 };
-
-fn create_test_provider() -> InteractiveBrokersInstrumentProvider {
-    let config = InteractiveBrokersInstrumentProviderConfig::default();
-    InteractiveBrokersInstrumentProvider::new(config).unwrap()
-}
 
 fn create_test_option_spread(instrument_id: InstrumentId) -> OptionSpread {
     OptionSpread::builder()
@@ -78,7 +74,7 @@ fn create_test_option_spread(instrument_id: InstrumentId) -> OptionSpread {
 
 #[rstest]
 fn test_get_instrument_id_by_contract_id() {
-    let provider = create_test_provider();
+    let provider = default_provider();
     let contract_id = 265_598;
 
     // Before loading, should return None
@@ -91,19 +87,12 @@ fn test_get_instrument_id_by_contract_id() {
 
 #[rstest]
 fn test_resolve_instrument_id_for_contract_uses_cached_contract_id() {
-    let provider = create_test_provider();
+    let provider = default_provider();
     let instrument = equity_aapl();
     let expected_id = instrument.id();
     provider.insert_test_instrument(InstrumentAny::from(instrument), 265_598, 1);
 
-    let contract = Contract {
-        contract_id: 265_598,
-        symbol: Symbol::from("AAPL"),
-        security_type: Some(SecurityType::Stock),
-        exchange: Exchange::from("SMART"),
-        currency: Currency::from("USD"),
-        ..Default::default()
-    };
+    let contract = stock_contract(265_598, "AAPL");
 
     let instrument_id = provider
         .resolve_instrument_id_for_contract(&contract, ContractSource::OrderEcho)
@@ -114,19 +103,12 @@ fn test_resolve_instrument_id_for_contract_uses_cached_contract_id() {
 
 #[rstest]
 fn test_resolve_instrument_id_for_contract_reuses_cached_stock_venue() {
-    let provider = create_test_provider();
+    let provider = default_provider();
     let instrument = equity_aapl();
     let expected_id = instrument.id();
     provider.insert_test_instrument(InstrumentAny::from(instrument), 265_598, 1);
 
-    let contract = Contract {
-        contract_id: 0,
-        symbol: Symbol::from("AAPL"),
-        security_type: Some(SecurityType::Stock),
-        exchange: Exchange::from("SMART"),
-        currency: Currency::from("USD"),
-        ..Default::default()
-    };
+    let contract = stock_contract(0, "AAPL");
 
     let instrument_id = provider
         .resolve_instrument_id_for_contract(&contract, ContractSource::OrderEcho)
@@ -137,7 +119,7 @@ fn test_resolve_instrument_id_for_contract_reuses_cached_stock_venue() {
 
 #[rstest]
 fn test_resolve_instrument_id_for_bag_contract_uses_cached_combo_legs() {
-    let provider = create_test_provider();
+    let provider = default_provider();
     let long_leg = InstrumentId::from("SPY C400.OPRA");
     let short_leg = InstrumentId::from("SPY C410.OPRA");
     let expected_id = create_spread_instrument_id(&[(long_leg, 1), (short_leg, -1)]).unwrap();
@@ -186,7 +168,7 @@ fn test_resolve_instrument_id_for_bag_contract_uses_cached_combo_legs() {
 // spreads apart even when an earlier session mapped that ID to one of them
 #[rstest]
 fn test_resolve_instrument_id_for_bag_contracts_sharing_contract_id_uses_legs() {
-    let provider = create_test_provider();
+    let provider = default_provider();
     let legs = [
         (1001, InstrumentId::from("SPY C400.OPRA")),
         (1002, InstrumentId::from("SPY C410.OPRA")),
@@ -239,7 +221,7 @@ fn test_resolve_instrument_id_for_bag_contracts_sharing_contract_id_uses_legs() 
 
 #[rstest]
 fn test_instrument_id_to_ib_contract_details() {
-    let provider = create_test_provider();
+    let provider = default_provider();
     let instrument_id = InstrumentId::new(NautilusSymbol::from("AAPL"), Venue::from("NASDAQ"));
 
     // Before loading, should return None
@@ -252,7 +234,7 @@ fn test_instrument_id_to_ib_contract_details() {
 
 #[rstest]
 fn test_find_all_returns_only_requested_cached_instruments() {
-    let provider = create_test_provider();
+    let provider = default_provider();
     let audusd = audusd_sim();
     let gbpusd = gbpusd_sim();
     let aapl = equity_aapl();
@@ -275,22 +257,31 @@ fn test_find_all_returns_only_requested_cached_instruments() {
 }
 
 #[rstest]
-fn test_determine_venue() {
-    let provider = create_test_provider();
+// Should use the MIC of primaryExchange when exchange is SMART
+#[case::smart_takes_primary_exchange("AAPL", "SMART", Exchange::from("NASDAQ"), "XNAS")]
+// Should use the MIC of the exchange when not SMART
+#[case::direct_exchange("SPY", "ARCA", Exchange::default(), "ARCX")]
+fn test_determine_venue(
+    #[case] symbol: &str,
+    #[case] exchange: &str,
+    #[case] primary_exchange: Exchange,
+    #[case] expected: &str,
+) {
+    let provider = default_provider();
 
     let contract = Contract {
         contract_id: 0,
-        symbol: Symbol::from("AAPL"),
+        symbol: Symbol::from(symbol),
         security_type: Some(SecurityType::Stock),
-        exchange: Exchange::from("SMART"),
-        primary_exchange: Exchange::from("NASDAQ"),
+        exchange: Exchange::from(exchange),
+        primary_exchange,
         currency: Currency::from("USD"),
         ..Default::default()
     };
 
     let venue = provider.determine_venue(&contract, None).unwrap();
-    // Should use the MIC of primaryExchange when exchange is SMART
-    assert_eq!(venue.as_str(), "XNAS");
+
+    assert_eq!(venue.as_str(), expected);
 }
 
 #[rstest]
@@ -324,25 +315,6 @@ fn test_determine_venue_takes_opra_for_smart_us_option(
         .unwrap();
 
     assert_eq!(venue.as_str(), "OPRA");
-}
-
-#[rstest]
-fn test_determine_venue_with_direct_exchange() {
-    let provider = create_test_provider();
-
-    let contract = Contract {
-        contract_id: 0,
-        symbol: Symbol::from("SPY"),
-        security_type: Some(SecurityType::Stock),
-        exchange: Exchange::from("ARCA"),
-        primary_exchange: Exchange::default(),
-        currency: Currency::from("USD"),
-        ..Default::default()
-    };
-
-    let venue = provider.determine_venue(&contract, None).unwrap();
-    // Should use the MIC of the exchange when not SMART
-    assert_eq!(venue.as_str(), "ARCX");
 }
 
 // Contract details of a stock requested on an exchange other than its listing, such as AAPL on
@@ -379,7 +351,7 @@ fn test_determine_stock_venue_takes_direct_exchange_over_primary_exchange(
 
 #[rstest]
 fn test_determine_stock_smart_venue_reuses_cached_symbol_venue() {
-    let provider = create_test_provider();
+    let provider = default_provider();
     provider.insert_test_instrument(InstrumentAny::from(equity_aapl()), 265_598, 1);
 
     let contract = Contract {
@@ -408,7 +380,7 @@ fn test_determine_stock_smart_venue_ignores_unusable_cached_symbol_venue(
     #[case] symbol: &str,
     #[case] cached_ids: &[&str],
 ) {
-    let provider = create_test_provider();
+    let provider = default_provider();
 
     for (contract_id, cached_id) in (1..).zip(cached_ids) {
         let instrument_id = InstrumentId::from(*cached_id);
@@ -500,7 +472,7 @@ fn test_determine_stock_venue_symbol_mapping_wins_over_cached_venue() {
 
 #[rstest]
 fn test_get_price_magnifier_defaults_zero_to_one() {
-    let provider = create_test_provider();
+    let provider = default_provider();
     let instrument = equity_aapl();
     let instrument_id = instrument.id();
 
@@ -514,7 +486,7 @@ fn test_force_instrument_update_caching() {
     // Test that force_instrument_update parameter affects caching behavior
     // This is tested indirectly through the load methods
     // The actual caching logic is in fetch_contract_details
-    let provider = create_test_provider();
+    let provider = default_provider();
     let instrument_id = InstrumentId::new(NautilusSymbol::from("AAPL"), Venue::from("NASDAQ"));
 
     // Initially, instrument should not be cached
@@ -750,7 +722,7 @@ async fn serve_listed_contracts(
     use tokio::io::AsyncWriteExt;
 
     use crate::stubs::{
-        accept_fake_tws, frame_message_id, proto_bytes_field, proto_frame, proto_varint_field,
+        accept_fake_tws, frame_message_id, proto_bytes_field, proto_varint_field,
         proto_varint_value, read_ib_frame,
     };
 
@@ -797,13 +769,8 @@ async fn serve_listed_contracts(
         proto_bytes_field(&mut details, 19, b"AAPL");
         proto_bytes_field(&mut details, 24, b"1");
         proto_bytes_field(&mut details, 25, b"1");
-        let mut data = Vec::new();
-        proto_varint_field(&mut data, 1, request_id);
-        proto_bytes_field(&mut data, 2, &listed_contract(contract_id));
-        proto_bytes_field(&mut data, 3, &details);
-        let mut end = Vec::new();
-        proto_varint_field(&mut end, 1, request_id);
-        for response in [proto_frame(210, &data), proto_frame(252, &end)] {
+
+        for response in contract_data_frames(request_id, &listed_contract(contract_id), &details) {
             socket.write_all(&response).await.unwrap();
         }
     }
@@ -874,7 +841,7 @@ async fn test_unloaded_contract_gets_one_id_from_every_source(
     let address = listener.local_addr().unwrap();
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(serve_listed_contracts(listener, done_rx));
-    let provider = create_test_provider();
+    let provider = default_provider();
     let mut sap = equity_aapl();
     sap.id = InstrumentId::from("SAP.IBIS");
     provider.insert_test_instrument(InstrumentAny::from(sap), 14_204, 1);
@@ -977,7 +944,7 @@ fn test_unloaded_contract_without_lookup_gets_no_id(
     #[case] exchange: &str,
     #[case] source: ContractSource,
 ) {
-    let provider = create_test_provider();
+    let provider = default_provider();
     let mut sap = equity_aapl();
     sap.id = InstrumentId::from("SAP.IBIS");
     provider.insert_test_instrument(InstrumentAny::from(sap), 14_204, 1);
@@ -1043,7 +1010,7 @@ fn test_loaded_routes_sharing_contract_id_resolve_by_source(
     #[case] exchange: &str,
     #[case] expected: &str,
 ) {
-    let provider = create_test_provider();
+    let provider = default_provider();
     let (contract_id, routes) = if security_type == SecurityType::Option {
         (
             AAPL_OPTION_ID,
@@ -1110,8 +1077,8 @@ async fn serve_sap_refused_on_smart(
     use tokio::io::AsyncWriteExt;
 
     use crate::stubs::{
-        accept_fake_tws, error_frame, frame_message_id, proto_bytes_field, proto_frame,
-        proto_varint_field, proto_varint_value, read_ib_frame,
+        accept_fake_tws, error_frame, frame_message_id, proto_bytes_field, proto_varint_field,
+        proto_varint_value, read_ib_frame,
     };
 
     let mut socket = accept_fake_tws(&listener).await;
@@ -1156,13 +1123,7 @@ async fn serve_sap_refused_on_smart(
             proto_bytes_field(&mut details, 4, b"SMART,IBIS,BATEEN");
             proto_varint_field(&mut details, 5, 1);
             proto_bytes_field(&mut details, 12, b"MET");
-            let mut data = Vec::new();
-            proto_varint_field(&mut data, 1, request_id as u64);
-            proto_bytes_field(&mut data, 2, &contract);
-            proto_bytes_field(&mut data, 3, &details);
-            let mut end = Vec::new();
-            proto_varint_field(&mut end, 1, request_id as u64);
-            vec![proto_frame(210, &data), proto_frame(252, &end)]
+            contract_data_frames(request_id as u64, &contract, &details).to_vec()
         };
 
         for response in responses {
@@ -1180,7 +1141,7 @@ async fn test_execution_lookup_names_listing_not_fill_venue() {
     let address = listener.local_addr().unwrap();
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(serve_sap_refused_on_smart(listener, 200, true, done_rx));
-    let provider = create_test_provider();
+    let provider = default_provider();
     let execution = sap_execution_contract();
 
     let resolved = tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -1217,7 +1178,7 @@ async fn test_contract_lookup_remembers_only_no_definition(
     let server = tokio::spawn(serve_sap_refused_on_smart(
         listener, refusal, false, done_rx,
     ));
-    let provider = create_test_provider();
+    let provider = default_provider();
     let execution = sap_execution_contract();
 
     let deadline = std::time::Duration::from_secs(10);

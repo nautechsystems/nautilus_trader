@@ -32,8 +32,9 @@ use crate::{
         serve_contract_details_without_details,
     },
     stubs::{
-        accept_fake_tws, error_frame, frame_message_id, proto_bytes_field, proto_double_field,
-        proto_frame, proto_varint_field, read_ib_frame,
+        accept_fake_tws, contract_data_frames, default_provider, error_frame, frame_message_id,
+        future_contract, proto_bytes_field, proto_double_field, proto_frame, proto_varint_field,
+        read_ib_frame,
     },
 };
 
@@ -42,10 +43,7 @@ use crate::{
 #[case::forced_spread_with_other_contract(true)]
 #[tokio::test]
 async fn test_held_spread_leg_requests_its_qualified_eurex_contract(#[case] force: bool) {
-    let provider = InteractiveBrokersInstrumentProvider::new(
-        InteractiveBrokersInstrumentProviderConfig::default(),
-    )
-    .unwrap();
+    let provider = default_provider();
     let leg = InstrumentId::from("C OESX 20270219 4775.EUREX");
     let contract = parse_contract_with_legs(&serde_json::json!({
         "conId": 9001, "symbol": "ESTX50", "secType": "OPT",
@@ -123,10 +121,7 @@ async fn test_forced_spread_refresh_falls_back_after_empty_held_reply(#[case] an
             other => panic!("unexpected contract ID {other}"),
         },
     ));
-    let provider = InteractiveBrokersInstrumentProvider::new(
-        InteractiveBrokersInstrumentProviderConfig::default(),
-    )
-    .unwrap();
+    let provider = default_provider();
     let front = InstrumentId::from("ESU27.XCME");
     let back = InstrumentId::from("ESZ27.XCME");
     let spread = create_spread_instrument_id(&[(front, 1), (back, -1)]).unwrap();
@@ -137,14 +132,9 @@ async fn test_forced_spread_refresh_falls_back_after_empty_held_reply(#[case] an
     .map(|(id, contract_id, local_symbol, expiry)| {
         let row = contract_details_row(ContractDetails {
             contract: Contract {
-                contract_id,
-                symbol: "ES".into(),
-                security_type: Some(SecurityType::Future),
                 last_trade_date_or_contract_month: Some(expiry.parse().unwrap()),
-                exchange: "CME".into(),
-                currency: "USD".into(),
                 local_symbol: local_symbol.to_string(),
-                ..Default::default()
+                ..future_contract(contract_id, "ES", "CME")
             },
             min_tick: 0.5,
             underlying_symbol: "ES".to_string(),
@@ -201,12 +191,7 @@ async fn test_regression_historical_bag_qualifies_with_one_seeded_leg() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(serve_es_calendars(listener));
-    let provider = Arc::new(
-        InteractiveBrokersInstrumentProvider::new(
-            InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap(),
-    );
+    let provider = Arc::new(default_provider());
     let front_id = InstrumentId::from("ESZ25.XCME");
     let back_id = InstrumentId::from("ESH26.XCME");
     let spread_id = create_spread_instrument_id(&[(front_id, -1), (back_id, 1)]).unwrap();
@@ -310,14 +295,9 @@ async fn test_regression_legacy_cached_calendar_restores_leg_expiry(
     let spread_id = create_spread_instrument_id(&[(front_id, -1), (back_id, 1)]).unwrap();
     let leg = |contract_id, local_symbol: &str, expiry: &str| ContractDetails {
         contract: Contract {
-            contract_id,
-            symbol: "ES".into(),
-            security_type: Some(SecurityType::Future),
             last_trade_date_or_contract_month: Some(expiry.parse().unwrap()),
-            exchange: Exchange::from("CME"),
-            currency: "USD".into(),
             local_symbol: local_symbol.to_string(),
-            ..Default::default()
+            ..future_contract(contract_id, "ES", "CME")
         },
         min_tick: 0.25,
         underlying_symbol: "ES".to_string(),
@@ -367,10 +347,7 @@ async fn test_regression_futures_chain_carries_explicit_include_expired(#[case] 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(serve_es_calendars(listener));
-    let provider = InteractiveBrokersInstrumentProvider::new(
-        InteractiveBrokersInstrumentProviderConfig::default(),
-    )
-    .unwrap();
+    let provider = default_provider();
     let spec = serde_json::json!({
         "symbol": "ES", "secType": "FUT", "exchange": "CME", "currency": "USD",
         "includeExpired": true, "build_futures_chain": true
@@ -466,11 +443,9 @@ async fn serve_es_contract_requests(
         proto_string(2, "0.25", &mut details);
         proto_varint_field(&mut details, 5, 1);
         proto_string(19, "ES", &mut details);
-        let mut row = body.clone();
-        proto_bytes_field(&mut row, 2, &contract);
-        proto_bytes_field(&mut row, 3, &details);
-        socket.write_all(&proto_frame(210, &row)).await.unwrap();
-        socket.write_all(&proto_frame(252, &body)).await.unwrap();
+        for response in contract_data_frames(request_id, &contract, &details) {
+            socket.write_all(&response).await.unwrap();
+        }
     }
     requests
 }
@@ -481,10 +456,7 @@ async fn test_regression_startup_futures_chain_returns_current_rows() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(serve_es_calendars(listener));
-    let provider = InteractiveBrokersInstrumentProvider::new(
-        InteractiveBrokersInstrumentProviderConfig::default(),
-    )
-    .unwrap();
+    let provider = default_provider();
     let client = ibapi::Client::connect(&address.to_string(), 7)
         .await
         .unwrap();
@@ -543,10 +515,7 @@ fn create_test_option_leg_details(
 
 #[rstest]
 fn test_cache_spread_instrument_builds_bag_from_legs() {
-    let provider = InteractiveBrokersInstrumentProvider::new(
-        InteractiveBrokersInstrumentProviderConfig::default(),
-    )
-    .unwrap();
+    let provider = default_provider();
     let spread_id = create_spread_instrument_id(&[
         (InstrumentId::from("AAPL C300.OPRA"), 1),
         (InstrumentId::from("AAPL C310.OPRA"), -1),
@@ -610,15 +579,10 @@ fn test_regression_cached_zc_calendar_restores_market_data_contract() {
     .unwrap();
     let leg = |contract_id, local_symbol, expiry: &str| ContractDetails {
         contract: Contract {
-            contract_id,
-            symbol: "ZC".into(),
-            security_type: Some(SecurityType::Future),
             last_trade_date_or_contract_month: Some(expiry.parse().unwrap()),
             multiplier: Some(50.0),
-            exchange: Exchange::from("CBOT"),
             local_symbol,
-            currency: "USD".into(),
-            ..Default::default()
+            ..future_contract(contract_id, "ZC", "CBOT")
         },
         min_tick: 0.0025,
         price_magnifier: 100,
@@ -672,10 +636,7 @@ fn test_regression_cached_zc_calendar_restores_market_data_contract() {
 
 #[rstest]
 fn test_cache_spread_instrument_rejects_ratios_with_common_factor() {
-    let provider = InteractiveBrokersInstrumentProvider::new(
-        InteractiveBrokersInstrumentProviderConfig::default(),
-    )
-    .unwrap();
+    let provider = default_provider();
     let spread_id = create_spread_instrument_id(&[
         (InstrumentId::from("AAPL C300.OPRA"), 2),
         (InstrumentId::from("AAPL C310.OPRA"), -2),
@@ -720,10 +681,7 @@ async fn test_fetch_bag_contract_fails_on_a_leg_without_details() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(serve_contract_details_without_details(listener, 1));
-    let provider = InteractiveBrokersInstrumentProvider::new(
-        InteractiveBrokersInstrumentProviderConfig::default(),
-    )
-    .unwrap();
+    let provider = default_provider();
     let leg = |contract_id, action| ibapi::contracts::ComboLeg {
         contract_id,
         ratio: 1,
@@ -769,10 +727,7 @@ async fn test_fetch_futures_chain_preserves_contract_request() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(serve_contract_details_without_details(listener, 2));
-    let provider = InteractiveBrokersInstrumentProvider::new(
-        InteractiveBrokersInstrumentProviderConfig::default(),
-    )
-    .unwrap();
+    let provider = default_provider();
     let previous_contract = Contract {
         contract_id: 0,
         symbol: Symbol::from("HSI"),
@@ -897,10 +852,7 @@ async fn test_fetch_option_chain_requests(
         currency: ibapi::contracts::Currency::from("USD"),
         ..Default::default()
     };
-    let provider = InteractiveBrokersInstrumentProvider::new(
-        InteractiveBrokersInstrumentProviderConfig::default(),
-    )
-    .unwrap();
+    let provider = default_provider();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(serve_option_contracts(

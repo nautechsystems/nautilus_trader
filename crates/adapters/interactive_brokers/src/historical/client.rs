@@ -961,9 +961,9 @@ mod tests {
     use crate::{
         config::InteractiveBrokersInstrumentProviderConfig,
         stubs::{
-            accept_fake_tws, currency_pair, error_frame, frame_message_id, historical_batch_frames,
-            proto_bytes_field, proto_varint_field, proto_varint_value, read_ib_frame,
-            with_ib_replay,
+            accept_fake_tws, currency_pair, default_provider, error_frame, frame_message_id,
+            historical_batch_frames, proto_bytes_field, proto_varint_field, proto_varint_value,
+            read_ib_frame, with_ib_replay,
         },
     };
 
@@ -1019,12 +1019,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let provider = Arc::new(
-            InteractiveBrokersInstrumentProvider::new(
-                InteractiveBrokersInstrumentProviderConfig::default(),
-            )
-            .unwrap(),
-        );
+        let provider = Arc::new(default_provider());
         let instrument = equity_aapl();
         let instrument_id = instrument.id;
         provider.insert_test_instrument(instrument.into(), 265_598, 1);
@@ -1128,12 +1123,7 @@ mod tests {
             assert_eq!(read_ib_frame(&mut socket).await, None);
         });
         let ib_client = Arc::new(Client::connect(&address, 936).await.unwrap());
-        let provider = Arc::new(
-            InteractiveBrokersInstrumentProvider::new(
-                InteractiveBrokersInstrumentProviderConfig::default(),
-            )
-            .unwrap(),
-        );
+        let provider = Arc::new(default_provider());
         let instrument = equity_aapl();
         let instrument_id = instrument.id;
         provider.insert_test_instrument(instrument.into(), 265_598, 1);
@@ -1208,12 +1198,7 @@ mod tests {
                     .await
                     .unwrap(),
             );
-            let provider = Arc::new(
-                InteractiveBrokersInstrumentProvider::new(
-                    InteractiveBrokersInstrumentProviderConfig::default(),
-                )
-                .unwrap(),
-            );
+            let provider = Arc::new(default_provider());
             let instrument = equity_aapl();
             let instrument_id = instrument.id;
             provider.insert_test_instrument(instrument.into(), 265_598, 1);
@@ -1270,12 +1255,7 @@ mod tests {
         ))
         .unwrap();
         let result = with_ib_replay(exchanges.into_iter().take(1).collect(), async |ib| {
-            let provider = Arc::new(
-                InteractiveBrokersInstrumentProvider::new(
-                    InteractiveBrokersInstrumentProviderConfig::default(),
-                )
-                .unwrap(),
-            );
+            let provider = Arc::new(default_provider());
             let client = HistoricalInteractiveBrokersClient::new(ib, provider);
             let contract = Contract {
                 symbol: "ES".into(),
@@ -1314,12 +1294,7 @@ mod tests {
         .unwrap();
         crate::stubs::check_ib_request_bodies(&mut exchanges, "historical_bars");
         let bars = with_ib_replay(exchanges, async |ib| {
-            let provider = Arc::new(
-                InteractiveBrokersInstrumentProvider::new(
-                    InteractiveBrokersInstrumentProviderConfig::default(),
-                )
-                .unwrap(),
-            );
+            let provider = Arc::new(default_provider());
             provider.insert_test_instrument(equity_aapl().into(), 265_598, 1);
             let client = HistoricalInteractiveBrokersClient::new(ib, provider);
             let contract = Contract {
@@ -1391,12 +1366,7 @@ mod tests {
             assert!(read_ib_frame(&mut socket).await.is_none());
         });
         let ib_client = Arc::new(Client::connect(&address.to_string(), 936).await.unwrap());
-        let provider = Arc::new(
-            InteractiveBrokersInstrumentProvider::new(
-                InteractiveBrokersInstrumentProviderConfig::default(),
-            )
-            .unwrap(),
-        );
+        let provider = Arc::new(default_provider());
         let instrument = currency_pair("EUR", "USD", 5, "0.00005");
         let instrument_id = instrument.id();
         let contract = Contract {
@@ -1512,12 +1482,7 @@ mod tests {
             assert_eq!(read_ib_frame(&mut socket).await, None);
         });
         let ib_client = Arc::new(Client::connect(&address, 936).await.unwrap());
-        let provider = Arc::new(
-            InteractiveBrokersInstrumentProvider::new(
-                InteractiveBrokersInstrumentProviderConfig::default(),
-            )
-            .unwrap(),
-        );
+        let provider = Arc::new(default_provider());
         let instrument = equity_aapl();
         let instrument_id = instrument.id;
         provider.insert_test_instrument(instrument.into(), 265_598, 1);
@@ -1620,12 +1585,7 @@ mod tests {
             }
         });
         let ib_client = Arc::new(Client::connect(&address, 936).await.unwrap());
-        let provider = Arc::new(
-            InteractiveBrokersInstrumentProvider::new(
-                InteractiveBrokersInstrumentProviderConfig::default(),
-            )
-            .unwrap(),
-        );
+        let provider = Arc::new(default_provider());
         let instrument = equity_aapl();
         let instrument_id = instrument.id;
         provider.insert_test_instrument(instrument.into(), 265_598, 1);
@@ -1710,12 +1670,7 @@ mod tests {
             assert_eq!(read_ib_frame(&mut socket).await, None);
         });
         let ib_client = Arc::new(Client::connect(&address, 937).await.unwrap());
-        let provider = Arc::new(
-            InteractiveBrokersInstrumentProvider::new(
-                InteractiveBrokersInstrumentProviderConfig::default(),
-            )
-            .unwrap(),
-        );
+        let provider = Arc::new(default_provider());
         let instrument = equity_aapl();
         let instrument_id = instrument.id;
         provider.insert_test_instrument(instrument.into(), 265_598, 1);
@@ -1930,12 +1885,7 @@ mod tests {
             extra_requests
         });
         let ib_client = Arc::new(Client::connect(&address.to_string(), 936).await.unwrap());
-        let provider = Arc::new(
-            InteractiveBrokersInstrumentProvider::new(
-                InteractiveBrokersInstrumentProviderConfig::default(),
-            )
-            .unwrap(),
-        );
+        let provider = Arc::new(default_provider());
         let (instrument, contract_id, security_type) = if continuous_future {
             (
                 InstrumentAny::from(futures_contract_es(None, None)),
@@ -2026,12 +1976,7 @@ mod tests {
             assert_eq!(read_ib_frame(&mut socket).await, None);
         });
         let ib_client = Arc::new(Client::connect(&address.to_string(), 936).await.unwrap());
-        let provider = Arc::new(
-            InteractiveBrokersInstrumentProvider::new(
-                InteractiveBrokersInstrumentProviderConfig::default(),
-            )
-            .unwrap(),
-        );
+        let provider = Arc::new(default_provider());
         let instrument = InstrumentAny::from(equity_aapl());
         let instrument_id = instrument.id();
         provider.insert_test_instrument(instrument, 265_598, 1);
@@ -2128,12 +2073,7 @@ mod tests {
         .unwrap();
         let client = HistoricalInteractiveBrokersClient::from_shared_client(
             handle,
-            Arc::new(
-                InteractiveBrokersInstrumentProvider::new(
-                    InteractiveBrokersInstrumentProviderConfig::default(),
-                )
-                .unwrap(),
-            ),
+            Arc::new(default_provider()),
         );
         let instrument_ids = with_id.then(|| vec![InstrumentId::from("ZZZQ.XNAS")]);
         let end = Timestamp::from_second(1_795_000_000).unwrap();
@@ -2211,12 +2151,7 @@ mod tests {
         .unwrap();
         let client = HistoricalInteractiveBrokersClient::from_shared_client(
             handle,
-            Arc::new(
-                InteractiveBrokersInstrumentProvider::new(
-                    InteractiveBrokersInstrumentProviderConfig::default(),
-                )
-                .unwrap(),
-            ),
+            Arc::new(default_provider()),
         );
         let instrument_ids = vec![InstrumentId::from("ZZZQ.XNAS")];
         let end = Timestamp::from_second(1_795_000_000).unwrap();
@@ -2296,10 +2231,7 @@ mod tests {
         };
 
         let result = if supplied {
-            let provider = InteractiveBrokersInstrumentProvider::new(
-                InteractiveBrokersInstrumentProviderConfig::default(),
-            )
-            .unwrap();
+            let provider = default_provider();
 
             HistoricalInteractiveBrokersClient::connect_with_provider(provider, config).await
         } else {

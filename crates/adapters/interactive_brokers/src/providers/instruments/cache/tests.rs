@@ -32,6 +32,7 @@ use crate::{
         SMART_BAG_CONTRACT_ID, contract_details_row, create_test_instrument,
         create_test_instrument_with_info, sub_dollar_stock_details,
     },
+    stubs::{default_provider, future_contract, stock_contract},
 };
 
 fn create_test_provider_with_cache() -> (InteractiveBrokersInstrumentProvider, TempDir) {
@@ -287,13 +288,8 @@ async fn test_load_cache_restores_contract_details() {
     let instrument = create_test_instrument(instrument_id);
 
     let contract = Contract {
-        contract_id: 265_598,
-        symbol: ibapi::contracts::Symbol::from("AAPL"),
-        security_type: Some(SecurityType::Stock),
-        exchange: Exchange::from("SMART"),
         primary_exchange: Exchange::from("NASDAQ"),
-        currency: ibapi::contracts::Currency::from("USD"),
-        ..Default::default()
+        ..stock_contract(265_598, "AAPL")
     };
 
     let details = ibapi::contracts::ContractDetails {
@@ -349,14 +345,9 @@ async fn test_cache_round_trip_keeps_last_trade_zone(
     let row = ContractDetailsWithLastTrade {
         details: ibapi::contracts::ContractDetails {
             contract: Contract {
-                contract_id: 495_512_563,
-                symbol: ibapi::contracts::Symbol::from("ES"),
-                security_type: Some(SecurityType::Future),
                 last_trade_date_or_contract_month: Some("20261218".parse().unwrap()),
-                exchange: Exchange::from("CME"),
-                currency: ibapi::contracts::Currency::from("USD"),
                 local_symbol: String::from("ESZ6"),
-                ..Default::default()
+                ..future_contract(495_512_563, "ES", "CME")
             },
             time_zone_id: String::from("US/Central"),
             last_trade_time: tag_4.map_or_else(String::new, |tag_4| tag_4[9..17].to_string()),
@@ -395,21 +386,13 @@ async fn test_cache_round_trip_keeps_last_trade_zone(
 
 #[rstest]
 fn test_add_cached_instruments_only_seeds_ib_contracts() {
-    let provider = InteractiveBrokersInstrumentProvider::new(
-        InteractiveBrokersInstrumentProviderConfig::default(),
-    )
-    .unwrap();
+    let provider = default_provider();
     let ib_instrument_id = InstrumentId::new(Symbol::from("AAPL"), Venue::from("XNAS"));
     let non_ib_instrument_id = InstrumentId::new(Symbol::from("BTCUSDT"), Venue::from("BINANCE"));
 
     let contract = Contract {
-        contract_id: 265_598,
-        symbol: ibapi::contracts::Symbol::from("AAPL"),
-        security_type: Some(SecurityType::Stock),
-        exchange: Exchange::from("SMART"),
         primary_exchange: Exchange::from("NASDAQ"),
-        currency: ibapi::contracts::Currency::from("USD"),
-        ..Default::default()
+        ..stock_contract(265_598, "AAPL")
     };
 
     let ib_instrument = create_test_instrument_with_info(
@@ -438,18 +421,10 @@ fn test_add_cached_instruments_only_seeds_ib_contracts() {
 // seeded, so no order, fill, or position is reported under SMART
 #[rstest]
 fn test_add_cached_instruments_skips_instruments_on_smart() {
-    let provider = InteractiveBrokersInstrumentProvider::new(
-        InteractiveBrokersInstrumentProviderConfig::default(),
-    )
-    .unwrap();
+    let provider = default_provider();
     let contract = Contract {
-        contract_id: 265_598,
-        symbol: ibapi::contracts::Symbol::from("AAPL"),
-        security_type: Some(SecurityType::Stock),
-        exchange: Exchange::from("SMART"),
         primary_exchange: Exchange::from("NASDAQ"),
-        currency: ibapi::contracts::Currency::from("USD"),
-        ..Default::default()
+        ..stock_contract(265_598, "AAPL")
     };
     let on_smart = InstrumentId::from("AAPL.SMART");
     let on_market = InstrumentId::from("AAPL.NASDAQ");
@@ -483,13 +458,8 @@ fn test_add_cached_instruments_skips_converted_exchange_venues_with_mic_venues()
         })
         .unwrap();
     let contract = Contract {
-        contract_id: 48_834_358,
-        symbol: ibapi::contracts::Symbol::from("BTG"),
-        security_type: Some(SecurityType::Stock),
-        exchange: Exchange::from("SMART"),
         primary_exchange: Exchange::from("AMEX"),
-        currency: ibapi::contracts::Currency::from("USD"),
-        ..Default::default()
+        ..stock_contract(48_834_358, "BTG")
     };
     let stale = InstrumentId::from("BTG.AMEX");
     let current = InstrumentId::from("BTG.XASE");
@@ -528,13 +498,8 @@ fn test_update_cached_instrument_respects_existing_mic_contract(
         })
         .unwrap();
     let contract = Contract {
-        contract_id: 48_834_358,
-        symbol: ibapi::contracts::Symbol::from("BTG"),
-        security_type: Some(SecurityType::Stock),
-        exchange: Exchange::from("SMART"),
         primary_exchange: Exchange::from("AMEX"),
-        currency: ibapi::contracts::Currency::from("USD"),
-        ..Default::default()
+        ..stock_contract(48_834_358, "BTG")
     };
     let canonical = InstrumentId::from("BTG.XASE");
     let alias = InstrumentId::from(alias);
@@ -585,13 +550,8 @@ fn test_update_cached_instrument_refreshes_exchange_and_mic_ids_of_one_contract(
         })
         .unwrap();
     let contract = Contract {
-        contract_id: 265_598,
-        symbol: ibapi::contracts::Symbol::from("AAPL"),
-        security_type: Some(SecurityType::Stock),
-        exchange: Exchange::from("SMART"),
         primary_exchange: Exchange::from("NASDAQ"),
-        currency: ibapi::contracts::Currency::from("USD"),
-        ..Default::default()
+        ..stock_contract(265_598, "AAPL")
     };
     let exchange_id = InstrumentId::from("AAPL.NASDAQ");
     let mic_id = InstrumentId::from("AAPL.XNAS");
@@ -629,15 +589,7 @@ fn test_update_cached_instrument_refreshes_exchange_and_mic_ids_of_one_contract(
 // client's provider seeds it from the cache, so an order on it is sent with the cached
 // contract rather than one built from symbology
 #[rstest]
-#[case::stock("AAPL.NASDAQ", Contract {
-    contract_id: 265_598,
-    symbol: ibapi::contracts::Symbol::from("AAPL"),
-    security_type: Some(SecurityType::Stock),
-    exchange: Exchange::from("SMART"),
-    primary_exchange: Exchange::from("NASDAQ"),
-    currency: ibapi::contracts::Currency::from("USD"),
-    ..Default::default()
-})]
+#[case::stock("AAPL.NASDAQ", Contract { primary_exchange: Exchange::from("NASDAQ"), ..stock_contract(265_598, "AAPL") })]
 #[case::future("ESZ6.CME", create_future_contract_with_expiry_time())]
 fn test_add_cached_instruments_keeps_requested_exchange_venues_with_mic_venues(
     #[case] instrument_id: &str,
@@ -676,18 +628,10 @@ fn test_add_cached_instruments_keeps_requested_exchange_venues_with_mic_venues(
 // orders, and positions keep the IDs they were created with
 #[rstest]
 fn test_add_cached_instruments_seeds_ib_code_ids_after_mic_default() {
-    let provider = InteractiveBrokersInstrumentProvider::new(
-        InteractiveBrokersInstrumentProviderConfig::default(),
-    )
-    .unwrap();
+    let provider = default_provider();
     let stock = |contract_id: i32, symbol: &str, primary: &str| Contract {
-        contract_id,
-        symbol: ibapi::contracts::Symbol::from(symbol),
-        security_type: Some(SecurityType::Stock),
-        exchange: Exchange::from("SMART"),
         primary_exchange: Exchange::from(primary),
-        currency: ibapi::contracts::Currency::from("USD"),
-        ..Default::default()
+        ..stock_contract(contract_id, symbol)
     };
     let cached = [
         ("AAPL.NASDAQ", stock(265_598, "AAPL", "NASDAQ")),
@@ -720,25 +664,17 @@ fn test_add_cached_instruments_seeds_ib_code_ids_after_mic_default() {
 
 fn create_future_contract_with_expiry_time() -> Contract {
     Contract {
-        contract_id: 515_416_632,
-        symbol: ibapi::contracts::Symbol::from("ES"),
-        security_type: Some(SecurityType::Future),
-        exchange: Exchange::from("CME"),
-        currency: ibapi::contracts::Currency::from("USD"),
         local_symbol: String::from("ESZ6"),
         last_trade_date_or_contract_month: Some(Expiry::Unknown(String::from(
             "20261218 08:30:00 US/Central",
         ))),
-        ..Default::default()
+        ..future_contract(515_416_632, "ES", "CME")
     }
 }
 
 #[rstest]
 fn test_add_cached_instruments_cuts_stored_expiry_to_date() {
-    let provider = InteractiveBrokersInstrumentProvider::new(
-        InteractiveBrokersInstrumentProviderConfig::default(),
-    )
-    .unwrap();
+    let provider = default_provider();
     let instrument_id = InstrumentId::new(Symbol::from("ESZ6"), Venue::from("CME"));
     let contract = create_future_contract_with_expiry_time();
     let instrument = create_test_instrument_with_info(
@@ -833,22 +769,12 @@ async fn test_load_cache_expired() {
 }
 #[rstest]
 fn restored_cache_seeds_provider_with_price_magnifier() {
-    let provider = InteractiveBrokersInstrumentProvider::new(
-        InteractiveBrokersInstrumentProviderConfig::default(),
-    )
-    .unwrap();
+    let provider = default_provider();
     let mut cache = Cache::default();
     assert_eq!(provider.seed_from_cache(&cache), 0);
     let instrument_id = InstrumentId::from("AAPL.NASDAQ");
 
-    let contract = Contract {
-        contract_id: 265_598,
-        symbol: ibapi::contracts::Symbol::from("AAPL"),
-        security_type: Some(SecurityType::Stock),
-        exchange: Exchange::from("SMART"),
-        currency: ibapi::contracts::Currency::from("USD"),
-        ..Default::default()
-    };
+    let contract = stock_contract(265_598, "AAPL");
 
     let instrument = create_test_instrument_with_info(
         instrument_id,
@@ -873,10 +799,7 @@ fn restored_cache_seeds_provider_with_price_magnifier() {
 fn cached_instrument_without_valid_magnifier_requires_qualification(
     #[case] magnifier: Option<i32>,
 ) {
-    let provider = InteractiveBrokersInstrumentProvider::new(
-        InteractiveBrokersInstrumentProviderConfig::default(),
-    )
-    .unwrap();
+    let provider = default_provider();
     let instrument_id = InstrumentId::from("AAPL.NASDAQ");
 
     let contract = Contract {
@@ -894,10 +817,7 @@ fn cached_instrument_without_valid_magnifier_requires_qualification(
 
 #[rstest]
 fn instrument_cached_after_seeding_supplies_its_price_magnifier() {
-    let provider = InteractiveBrokersInstrumentProvider::new(
-        InteractiveBrokersInstrumentProviderConfig::default(),
-    )
-    .unwrap();
+    let provider = default_provider();
     let mut cache = Cache::default();
     let instrument_id = InstrumentId::from("ZCZ6.CBOT");
     assert_eq!(provider.seed_from_cache(&cache), 0);
@@ -906,14 +826,7 @@ fn instrument_cached_after_seeding_supplies_its_price_magnifier() {
         None
     );
 
-    let contract = Contract {
-        contract_id: 815_824_252,
-        symbol: ibapi::contracts::Symbol::from("ZC"),
-        security_type: Some(SecurityType::Future),
-        exchange: Exchange::from("CBOT"),
-        currency: ibapi::contracts::Currency::from("USD"),
-        ..Default::default()
-    };
+    let contract = future_contract(815_824_252, "ZC", "CBOT");
     let instrument = create_test_instrument_with_info(
         instrument_id,
         Some(create_contract_info(&contract, Some(100))),

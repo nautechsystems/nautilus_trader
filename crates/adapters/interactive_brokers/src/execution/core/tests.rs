@@ -127,8 +127,9 @@ use crate::{
     stubs::{
         ChannelSubscription, accept_fake_tws, accept_fake_tws_with_accounts,
         accept_fake_tws_with_startup_frames, account_ledger_frames, account_ledger_row,
-        error_frame, frame_message_id, proto_bytes_field, proto_double_field, proto_frame,
-        proto_varint_field, proto_varint_value, read_ib_frame, serve_unanswering_venue,
+        contract_data_frames, default_provider, error_frame, frame_message_id, future_contract,
+        option_contract, proto_bytes_field, proto_double_field, proto_frame, proto_varint_field,
+        proto_varint_value, read_ib_frame, serve_unanswering_venue, stock_contract,
     },
 };
 
@@ -162,8 +163,7 @@ fn test_order_requires_a_resolved_ib_security_type() {
 }
 
 fn create_test_instrument_provider() -> Arc<InteractiveBrokersInstrumentProvider> {
-    let config = InteractiveBrokersInstrumentProviderConfig::default();
-    Arc::new(InteractiveBrokersInstrumentProvider::new(config).unwrap())
+    Arc::new(default_provider())
 }
 
 fn create_test_execution_client() -> (
@@ -247,15 +247,9 @@ fn test_bulk_position_coverage_for_non_owner_listing(
 
     if symbol.contains(' ') {
         for id in [owner_id, alias_id] {
-            client.instrument_provider.insert_test_contract(
-                id,
-                Contract {
-                    contract_id: 1001,
-                    security_type: Some(SecurityType::Option),
-                    local_symbol: symbol.to_string(),
-                    ..Default::default()
-                },
-            );
+            client
+                .instrument_provider
+                .insert_test_contract(id, option_contract(1001, symbol));
         }
     }
 
@@ -11355,14 +11349,7 @@ async fn test_restored_fill_replay_keeps_tracked_quantity() {
     let seed = fixture.orders().lock().unwrap().active_orders[&ORDER_ID].clone();
 
     let mut replay = create_test_execution_data(ORDER_ID, CACHED_EXECUTION_ID, 6.0, 150.25, "BOT");
-    replay.contract = Contract {
-        contract_id: 265_598,
-        symbol: IBSymbol::from("AAPL"),
-        security_type: Some(SecurityType::Stock),
-        exchange: Exchange::from("SMART"),
-        currency: IBCurrency::from("USD"),
-        ..Default::default()
-    };
+    replay.contract = stock_contract(265_598, "AAPL");
     replay.execution.account = "DU123".to_string();
     replay.execution.perm_id = PERM_ID;
     replay.execution.order_ref = ORDER_REF.to_string();
@@ -12492,14 +12479,7 @@ fn create_test_stock_execution_data(
     order_id: i32,
     execution_id: &str,
 ) -> ExecutionData {
-    let contract = Contract {
-        contract_id,
-        symbol: IBSymbol::from("AAPL"),
-        security_type: Some(SecurityType::Stock),
-        exchange: Exchange::from("SMART"),
-        currency: IBCurrency::from("USD"),
-        ..Default::default()
-    };
+    let contract = stock_contract(contract_id, "AAPL");
 
     let execution = Execution {
         execution_id: execution_id.to_string(),
@@ -12657,14 +12637,7 @@ fn completed_row(data: IBOrderData) -> ListedOrder {
 
 fn create_test_open_order(order_id: i32, status: &str, order_ref: &str) -> IBOrderData {
     IBOrderData {
-        contract: Contract {
-            contract_id: 12345,
-            symbol: IBSymbol::from("AAPL"),
-            security_type: Some(SecurityType::Stock),
-            exchange: Exchange::from("SMART"),
-            currency: IBCurrency::from("USD"),
-            ..Default::default()
-        },
+        contract: stock_contract(12345, "AAPL"),
         order: IBOrder {
             order_id,
             account: String::from("001"),
@@ -12749,13 +12722,9 @@ async fn open_order_routed_by_exchange_param_keeps_tracked_instrument(
         fixture.provider().insert_test_contract(
             id,
             Contract {
-                contract_id: 12345,
-                symbol: IBSymbol::from("AAPL"),
-                security_type: Some(SecurityType::Stock),
                 exchange: Exchange::from(exchange),
                 primary_exchange: Exchange::from("NASDAQ"),
-                currency: IBCurrency::from("USD"),
-                ..Default::default()
+                ..stock_contract(12345, "AAPL")
             },
         );
     }
@@ -13203,13 +13172,9 @@ fn test_reports_keep_instrument_of_cached_order_routed_by_exchange_param(
         client.instrument_provider.insert_test_contract(
             InstrumentId::from(id),
             Contract {
-                contract_id: 265_598,
-                symbol: IBSymbol::from("AAPL"),
-                security_type: Some(SecurityType::Stock),
                 exchange: Exchange::from(exchange),
                 primary_exchange: Exchange::from("NASDAQ"),
-                currency: IBCurrency::from("USD"),
-                ..Default::default()
+                ..stock_contract(265_598, "AAPL")
             },
         );
     }
@@ -13869,11 +13834,8 @@ fn cache_occ_spread(
         provider.insert_test_contract(
             id,
             Contract {
-                contract_id: con_id,
-                security_type: Some(SecurityType::Option),
-                local_symbol: id.symbol.to_string(),
                 exchange: exchange.into(),
-                ..Default::default()
+                ..option_contract(con_id, id.symbol.as_str())
             },
         );
     }
@@ -22353,16 +22315,11 @@ fn create_test_mes_execution_data(index: usize) -> ExecutionData {
     let (execution_id, time, side, shares, price, order_id, perm_id, _) =
         MES_SESSION_EXECUTIONS[index];
     let contract = Contract {
-        contract_id: MES_CONTRACT_ID,
-        symbol: IBSymbol::from("MES"),
-        security_type: Some(SecurityType::Future),
         last_trade_date_or_contract_month: "20261218".parse().ok(),
         multiplier: Some(5.0),
-        exchange: Exchange::from("CME"),
-        currency: IBCurrency::from("USD"),
         local_symbol: String::from("MESZ6"),
         trading_class: String::from("MES"),
-        ..Default::default()
+        ..future_contract(MES_CONTRACT_ID, "MES", "CME")
     };
     let execution = Execution {
         execution_id: execution_id.to_string(),
@@ -23150,14 +23107,7 @@ fn test_fill_report_collector_reports_combo_fill_on_spread_from_leg_fills(
 
 // ZCZ6 as a data client caches it: IB contract and price magnifier 100 in `info`
 fn create_magnified_zc_future() -> InstrumentAny {
-    let contract = Contract {
-        contract_id: 815_824_252,
-        symbol: IBSymbol::from("ZC"),
-        security_type: Some(SecurityType::Future),
-        exchange: Exchange::from("CBOT"),
-        currency: IBCurrency::from("USD"),
-        ..Default::default()
-    };
+    let contract = future_contract(815_824_252, "ZC", "CBOT");
 
     let info = Params::new(
         [
@@ -23530,14 +23480,7 @@ fn seed_instruments_from_cache_adds_instruments_loaded_by_data_client() {
     let instrument_id = InstrumentId::from("AAPL.NASDAQ");
     let absent_id = InstrumentId::from("MSFT.NASDAQ");
 
-    let contract = Contract {
-        contract_id: 265_598,
-        symbol: IBSymbol::from("AAPL"),
-        security_type: Some(SecurityType::Stock),
-        exchange: Exchange::from("SMART"),
-        currency: IBCurrency::from("USD"),
-        ..Default::default()
-    };
+    let contract = stock_contract(265_598, "AAPL");
 
     let info = Params::new(
         [
@@ -23603,12 +23546,7 @@ fn seed_instruments_from_cache_keeps_runtime_occ_listing_provenance(
 
     let contract_id = 12345;
 
-    let contract = Contract {
-        contract_id,
-        security_type: Some(SecurityType::Option),
-        local_symbol: xcbo.symbol.to_string(),
-        ..Default::default()
-    };
+    let contract = option_contract(contract_id, xcbo.symbol.as_str());
 
     let mut option = nautilus_model::instruments::stubs::option_contract_appl();
     option.id = alias_id;
@@ -24074,16 +24012,9 @@ async fn test_preload_cached_spreads_shares_one_qualification_deadline() {
     ];
 
     for (id, contract_id) in [(first_leg, 1001), (second_leg, 1002)] {
-        client.instrument_provider.insert_test_contract(
-            id,
-            Contract {
-                contract_id,
-                security_type: Some(SecurityType::Option),
-                exchange: "SMART".into(),
-                local_symbol: id.symbol.to_string(),
-                ..Default::default()
-            },
-        );
+        client
+            .instrument_provider
+            .insert_test_contract(id, option_contract(contract_id, id.symbol.as_str()));
     }
 
     for (index, spread) in spreads.into_iter().enumerate() {
@@ -24138,14 +24069,7 @@ fn seed_instruments_from_cache_adds_a_spreads_legs() {
     ];
 
     for (leg_id, contract_id) in legs {
-        let contract = Contract {
-            contract_id,
-            symbol: IBSymbol::from(leg_id.symbol.as_str()),
-            security_type: Some(SecurityType::Stock),
-            exchange: Exchange::from("SMART"),
-            currency: IBCurrency::from("USD"),
-            ..Default::default()
-        };
+        let contract = stock_contract(contract_id, leg_id.symbol.as_str());
         let mut instrument = equity_aapl();
         instrument.id = leg_id;
         instrument.raw_symbol = leg_id.symbol;
@@ -25105,24 +25029,8 @@ async fn serve_mass_status_venue(
             209 => {
                 assert_eq!(frame[4], 0x08);
                 let request_id = proto_varint_value(&frame[5..]) as u64;
-                let mut details = Vec::new();
-                proto_bytes_field(&mut details, 1, b"NMS");
-                proto_bytes_field(&mut details, 2, b"0.01");
-                proto_bytes_field(&mut details, 3, b"LMT,MKT");
-                proto_bytes_field(&mut details, 4, b"SMART,NASDAQ");
-                proto_varint_field(&mut details, 5, 1);
-                proto_bytes_field(&mut details, 7, b"APPLE INC");
-                proto_bytes_field(&mut details, 12, b"US/Eastern");
-                proto_bytes_field(&mut details, 24, b"1");
-                proto_bytes_field(&mut details, 25, b"1");
-                let mut data = Vec::new();
-                proto_varint_field(&mut data, 1, request_id);
-                proto_bytes_field(&mut data, 2, &aapl_contract_proto(b"SMART"));
-                proto_bytes_field(&mut data, 3, &details);
-                let mut end = Vec::new();
-                proto_varint_field(&mut end, 1, request_id);
                 tokio::time::sleep(Duration::from_millis(200)).await;
-                vec![proto_frame(210, &data), proto_frame(252, &end)]
+                aapl_details_frames(request_id)
             }
             // The positions subscription cancels itself when dropped
             264 => continue,
@@ -25422,12 +25330,9 @@ async fn test_generate_position_status_reports_attributes_routed_stock_position(
         instrument_provider.insert_test_contract(
             instrument_id,
             Contract {
-                contract_id: 14_204,
-                symbol: IBSymbol::from("SAP"),
-                security_type: Some(SecurityType::Stock),
                 exchange: Exchange::from(route),
                 primary_exchange: Exchange::from("IBIS"),
-                ..Default::default()
+                ..stock_contract(14_204, "SAP")
             },
         );
         instruments.insert(instrument_id, instrument);
@@ -25590,13 +25495,9 @@ async fn test_occ_alias_position_reports(
         provider.insert_test_contract(
             id,
             Contract {
-                contract_id,
                 symbol: IBSymbol::from("AAPL"),
-                security_type: Some(SecurityType::Option),
-                local_symbol: id.symbol.to_string(),
                 exchange: exchange.into(),
-                currency: IBCurrency::from("USD"),
-                ..Default::default()
+                ..option_contract(contract_id, id.symbol.as_str())
             },
         );
     }
@@ -25930,13 +25831,7 @@ async fn test_publish_position_instruments_waits_one_timeout_for_all_positions()
     replace_data_event_sender(data_sender);
     let contracts: Vec<Contract> = [(265_598, "AAPL"), (272_093, "MSFT"), (76_792_991, "TSLA")]
         .into_iter()
-        .map(|(contract_id, symbol)| Contract {
-            contract_id,
-            symbol: ibapi::contracts::Symbol::from(symbol),
-            security_type: Some(SecurityType::Future),
-            exchange: Exchange::from("CME"),
-            ..Default::default()
-        })
+        .map(|(contract_id, symbol)| future_contract(contract_id, symbol, "CME"))
         .collect();
     let ib_client = Client::connect(&address.to_string(), 7).await.unwrap();
 
@@ -32125,13 +32020,7 @@ async fn serve_combo_recovery_venue(
                 proto_bytes_field(&mut details, 12, b"US/Eastern");
                 proto_bytes_field(&mut details, 24, b"1");
                 proto_bytes_field(&mut details, 25, b"1");
-                let mut data = Vec::new();
-                proto_varint_field(&mut data, 1, request_id() as u64);
-                proto_bytes_field(&mut data, 2, &contract);
-                proto_bytes_field(&mut data, 3, &details);
-                let mut end = Vec::new();
-                proto_varint_field(&mut end, 1, request_id() as u64);
-                vec![proto_frame(210, &data), proto_frame(252, &end)]
+                contract_data_frames(request_id() as u64, &contract, &details).to_vec()
             }
             209 => vec![crate::stubs::error_frame(
                 request_id(),
@@ -32242,13 +32131,7 @@ fn aapl_details_frames(request_id: u64) -> Vec<Vec<u8>> {
     proto_bytes_field(&mut details, 12, b"US/Eastern");
     proto_bytes_field(&mut details, 24, b"1");
     proto_bytes_field(&mut details, 25, b"1");
-    let mut data = Vec::new();
-    proto_varint_field(&mut data, 1, request_id);
-    proto_bytes_field(&mut data, 2, &aapl_contract_proto(b"SMART"));
-    proto_bytes_field(&mut data, 3, &details);
-    let mut end = Vec::new();
-    proto_varint_field(&mut end, 1, request_id);
-    vec![proto_frame(210, &data), proto_frame(252, &end)]
+    contract_data_frames(request_id, &aapl_contract_proto(b"SMART"), &details).to_vec()
 }
 
 // Answers execution startup requests, with `open_orders` and AAPL contract details.
@@ -32992,12 +32875,8 @@ fn insert_aapl_routes(instrument_provider: &InteractiveBrokersInstrumentProvider
         instrument_provider.insert_test_contract(
             InstrumentId::from(id),
             Contract {
-                contract_id: 265_598,
-                symbol: IBSymbol::from("AAPL"),
-                security_type: Some(SecurityType::Stock),
                 exchange: Exchange::from(route),
-                currency: IBCurrency::from("USD"),
-                ..Default::default()
+                ..stock_contract(265_598, "AAPL")
             },
         );
     }

@@ -1462,20 +1462,15 @@ mod tests {
 
     use super::*;
     use crate::{
-        config::InteractiveBrokersInstrumentProviderConfig,
         execution::{order_references::OrderReferences, reports::IbReportContext},
         providers::instruments::InteractiveBrokersInstrumentProvider,
+        stubs::default_provider,
     };
 
     // The report under the client order ID its order reference identifies on its own
     fn identify_report(report: Unidentified<OrderStatusReport>) -> OrderStatusReport {
         let (mut reports, _) = OrderReferences::default().identify(None, vec![report], Vec::new());
         reports.remove(0)
-    }
-
-    fn create_test_instrument_provider() -> InteractiveBrokersInstrumentProvider {
-        let config = InteractiveBrokersInstrumentProviderConfig::default();
-        InteractiveBrokersInstrumentProvider::new(config).unwrap()
     }
 
     fn create_test_instrument_id() -> InstrumentId {
@@ -1485,10 +1480,7 @@ mod tests {
     use rstest::rstest;
 
     fn create_test_avg_px_provider() -> InteractiveBrokersInstrumentProvider {
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            crate::config::InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
         provider.insert_test_instrument(InstrumentAny::Equity(equity_aapl()), 265_598, 1);
         provider
     }
@@ -1672,10 +1664,7 @@ mod tests {
         #[case] missing: &[&str],
         #[case] expected: &str,
     ) {
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            crate::config::InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
 
         for (id, route) in [("SAP.IBIS", "SMART"), ("SAP.FWB", "FWB")] {
             let instrument_id = InstrumentId::from(id);
@@ -1728,10 +1717,7 @@ mod tests {
     #[case::routed_sibling("AAPL.ARCA", "AAPL.ARCA")]
     #[case::other_contract("MSFT.NASDAQ", "AAPL.NASDAQ")]
     fn test_align_fill_instruments_to_orders(#[case] order_id: &str, #[case] expected: &str) {
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            crate::config::InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
 
         for (id, route) in [("AAPL.NASDAQ", "SMART"), ("AAPL.ARCA", "ARCA")] {
             let instrument_id = InstrumentId::from(id);
@@ -1796,7 +1782,7 @@ mod tests {
                 .unwrap(),
         );
         let instrument_id = instrument.id();
-        let provider = create_test_instrument_provider();
+        let provider = default_provider();
         provider.insert_test_instrument(instrument.clone(), 265_598, 100);
 
         // IB's average cost is the price in the contract's currency times the multiplier, so the
@@ -1951,10 +1937,7 @@ mod tests {
             .build()
             .unwrap();
         let instrument_id = instrument.id;
-        let provider = InteractiveBrokersInstrumentProvider::new(
-            crate::config::InteractiveBrokersInstrumentProviderConfig::default(),
-        )
-        .unwrap();
+        let provider = default_provider();
         provider.insert_test_instrument(InstrumentAny::CurrencyPair(instrument), 495_759_171, 1);
         let reports = fills
             .into_iter()
@@ -2597,7 +2580,7 @@ mod tests {
 
     #[rstest]
     fn test_parse_order_status_to_report_cash_quantity_filled_below_estimate() {
-        let instrument_provider = create_test_instrument_provider();
+        let instrument_provider = default_provider();
         let pair = crate::stubs::currency_pair("EUR", "USD", 5, "0.00005");
         let instrument_id = pair.id();
         instrument_provider.insert_test_instrument(pair, 12_087_792, 1);
@@ -2636,59 +2619,27 @@ mod tests {
     }
 
     #[rstest]
-    fn test_parse_order_status_to_report_submitted() {
-        let instrument_provider = create_test_instrument_provider();
+    #[case::submitted(OrderStatusKind::Submitted, 0.0, 100.0, 0.0)]
+    #[case::filled(OrderStatusKind::Filled, 100.0, 0.0, 150.25)]
+    fn test_parse_order_status_to_report_without_order(
+        #[case] status: OrderStatusKind,
+        #[case] filled: f64,
+        #[case] remaining: f64,
+        #[case] price: f64,
+    ) {
+        let instrument_provider = default_provider();
         let instrument_id = create_test_instrument_id();
         let account_id = AccountId::from("IB-001");
 
         let order_status = OrderStatus {
             order_id: 12345,
-            status: OrderStatusKind::Submitted,
-            filled: 0.0,
-            remaining: 100.0,
-            average_fill_price: Some(0.0),
+            status,
+            filled,
+            remaining,
+            average_fill_price: Some(price),
             perm_id: 0,
             parent_id: 0,
-            last_fill_price: Some(0.0),
-            client_id: 0,
-            why_held: String::new(),
-            market_cap_price: Some(0.0),
-        };
-
-        let result = parse_order_status_to_report(
-            &order_status,
-            None,
-            instrument_id,
-            account_id,
-            &instrument_provider,
-            UnixNanos::new(0),
-        );
-
-        // May fail if instrument not in provider, but that's expected
-        if let Err(e) = result {
-            let error_msg = e.to_string();
-            assert!(
-                error_msg.contains("not found") || error_msg.contains("instrument"),
-                "Unexpected error: {error_msg}"
-            );
-        }
-    }
-
-    #[rstest]
-    fn test_parse_order_status_to_report_filled() {
-        let instrument_provider = create_test_instrument_provider();
-        let instrument_id = create_test_instrument_id();
-        let account_id = AccountId::from("IB-001");
-
-        let order_status = OrderStatus {
-            order_id: 12345,
-            status: OrderStatusKind::Filled,
-            filled: 100.0,
-            remaining: 0.0,
-            average_fill_price: Some(150.25),
-            perm_id: 0,
-            parent_id: 0,
-            last_fill_price: Some(150.25),
+            last_fill_price: Some(price),
             client_id: 0,
             why_held: String::new(),
             market_cap_price: Some(0.0),
@@ -2715,7 +2666,7 @@ mod tests {
 
     #[rstest]
     fn test_parse_order_status_to_report_spread_allows_negative_avg_fill_price() {
-        let instrument_provider = create_test_instrument_provider();
+        let instrument_provider = default_provider();
 
         let instrument_id = InstrumentId::new(
             Symbol::from("(1)SPY C400___((1))SPY C410"),
@@ -2752,7 +2703,7 @@ mod tests {
 
     #[rstest]
     fn test_parse_order_status_to_report_inactive_maps_to_accepted() {
-        let instrument_provider = create_test_instrument_provider();
+        let instrument_provider = default_provider();
         let instrument_id = create_test_instrument_id();
         let account_id = AccountId::from("IB-001");
 
@@ -2785,7 +2736,7 @@ mod tests {
 
     #[rstest]
     fn test_parse_order_status_to_report_partial_fill_and_perm_fallback() {
-        let instrument_provider = create_test_instrument_provider();
+        let instrument_provider = default_provider();
         let instrument_id = create_test_instrument_id();
         let account_id = AccountId::from("IB-001");
 
@@ -2858,7 +2809,7 @@ mod tests {
             with_order.then_some(&order),
             create_test_instrument_id(),
             AccountId::from("IB-001"),
-            &create_test_instrument_provider(),
+            &default_provider(),
             UnixNanos::default(),
         )
         .unwrap();
@@ -2918,7 +2869,7 @@ mod tests {
             None,
             create_test_instrument_id(),
             AccountId::from("IB-001"),
-            &create_test_instrument_provider(),
+            &default_provider(),
             UnixNanos::default(),
         )
         .unwrap();
@@ -2930,7 +2881,7 @@ mod tests {
 
     #[rstest]
     fn test_parse_order_status_to_report_recovers_completed_order_quantity() {
-        let instrument_provider = create_test_instrument_provider();
+        let instrument_provider = default_provider();
         let instrument_id = create_test_instrument_id();
 
         let order_status = OrderStatus {
@@ -2962,7 +2913,7 @@ mod tests {
 
     #[rstest]
     fn test_parse_order_status_to_report_sets_stop_trigger_type() {
-        let instrument_provider = create_test_instrument_provider();
+        let instrument_provider = default_provider();
         let instrument_id = create_test_instrument_id();
 
         let order_status = OrderStatus {
@@ -3015,7 +2966,7 @@ mod tests {
         #[case] expected_time_in_force: TimeInForce,
         #[case] expected_expire_time: Option<u64>,
     ) {
-        let instrument_provider = create_test_instrument_provider();
+        let instrument_provider = default_provider();
         let instrument_id = create_test_instrument_id();
 
         let order_status = OrderStatus {
@@ -3060,7 +3011,7 @@ mod tests {
         #[case] expected_order_type: OrderType,
         #[case] expected_price: Option<Price>,
     ) {
-        let instrument_provider = create_test_instrument_provider();
+        let instrument_provider = default_provider();
         let instrument_id = create_test_instrument_id();
 
         let order_status = OrderStatus {
@@ -3297,7 +3248,7 @@ mod tests {
         #[case] limit_price_offset: Option<f64>,
         #[case] expected: PricingExpectation,
     ) {
-        let instrument_provider = create_test_instrument_provider();
+        let instrument_provider = default_provider();
         let instrument_id = create_test_instrument_id();
         let account_id = AccountId::from("IB-001");
 
@@ -3347,7 +3298,7 @@ mod tests {
 
     #[rstest]
     fn test_parse_order_status_to_report_maps_trailing_percent_to_basis_points() {
-        let instrument_provider = create_test_instrument_provider();
+        let instrument_provider = default_provider();
         let instrument_id = create_test_instrument_id();
         let account_id = AccountId::from("IB-001");
 
@@ -3399,26 +3350,44 @@ mod tests {
     }
 
     #[rstest]
-    fn test_parse_execution_to_fill_report_buy() {
-        let instrument_provider = create_test_instrument_provider();
+    #[case::buy(
+        ExecutionSide::Bought,
+        "EXEC-001",
+        "ORDER-REF-001",
+        100.0,
+        150.25,
+        1.0,
+        OrderSide::Buy
+    )]
+    #[case::sell(ExecutionSide::Sold, "EXEC-002", "", 50.0, 151.0, 0.5, OrderSide::Sell)]
+    fn test_parse_execution_to_fill_report_side(
+        #[case] side: ExecutionSide,
+        #[case] execution_id: &str,
+        #[case] order_ref: &str,
+        #[case] shares: f64,
+        #[case] price: f64,
+        #[case] price_magnifier: f64,
+        #[case] expected_side: OrderSide,
+    ) {
+        let instrument_provider = default_provider();
         let instrument_id = create_test_instrument_id();
         let account_id = AccountId::from("IB-001");
 
         let execution = Execution {
             order_id: 12345,
             client_id: 0,
-            execution_id: String::from("EXEC-001"),
+            execution_id: String::from(execution_id),
             time: String::from("20230223 00:43:36 Universal"),
             account: String::new(),
             exchange: String::new(),
-            side: ExecutionSide::Bought,
-            shares: 100.0,
-            price: 150.25,
+            side,
+            shares,
+            price,
             perm_id: 0,
             is_liquidation: false,
-            cumulative_quantity: 100.0,
-            average_price: 150.25,
-            order_ref: String::from("ORDER-REF-001"),
+            cumulative_quantity: shares,
+            average_price: price,
+            order_ref: String::from(order_ref),
             ev_rule: String::new(),
             ev_multiplier: None,
             model_code: String::new(),
@@ -3432,7 +3401,7 @@ mod tests {
         let result = parse_execution_to_fill_report(
             &execution,
             &contract,
-            1.0,
+            price_magnifier,
             "USD",
             instrument_id,
             account_id,
@@ -3451,8 +3420,8 @@ mod tests {
                 );
             }
             Ok(fill) => {
-                assert_eq!(fill.order_side, OrderSide::Buy);
-                assert_eq!(fill.trade_id.to_string(), "EXEC-001");
+                assert_eq!(fill.order_side, expected_side);
+                assert_eq!(fill.trade_id.to_string(), execution_id);
             }
         }
     }
@@ -3466,7 +3435,7 @@ mod tests {
         #[case] option_exercise_type: OptionExerciseType,
         #[case] expected_venue_order_id: &str,
     ) {
-        let instrument_provider = create_test_instrument_provider();
+        let instrument_provider = default_provider();
         let instrument = equity_aapl();
         let instrument_id = instrument.id();
         instrument_provider.insert_test_instrument(InstrumentAny::from(instrument), 265_598, 1);
@@ -3516,64 +3485,6 @@ mod tests {
         assert_eq!(report.last_qty, Quantity::from(100));
         assert_eq!(report.last_px, Price::from("755.00"));
         assert_eq!(report.client_order_id, None);
-    }
-
-    #[rstest]
-    fn test_parse_execution_to_fill_report_sell() {
-        let instrument_provider = create_test_instrument_provider();
-        let instrument_id = create_test_instrument_id();
-        let account_id = AccountId::from("IB-001");
-
-        let execution = Execution {
-            order_id: 12345,
-            client_id: 0,
-            execution_id: String::from("EXEC-002"),
-            time: String::from("20230223 00:43:36 Universal"),
-            account: String::new(),
-            exchange: String::new(),
-            side: ExecutionSide::Sold,
-            shares: 50.0,
-            price: 151.0,
-            perm_id: 0,
-            is_liquidation: false,
-            cumulative_quantity: 50.0,
-            average_price: 151.0,
-            order_ref: String::new(),
-            ev_rule: String::new(),
-            ev_multiplier: None,
-            model_code: String::new(),
-            last_liquidity: Liquidity::None,
-            is_price_revision_pending: false,
-            submitter: String::new(),
-            option_exercise_type: OptionExerciseType::None,
-        };
-
-        let contract = Contract::default();
-        let result = parse_execution_to_fill_report(
-            &execution,
-            &contract,
-            0.5,
-            "USD",
-            instrument_id,
-            account_id,
-            &instrument_provider,
-            UnixNanos::new(0),
-            None, // avg_px
-        );
-
-        // May fail if instrument not in provider, but that's expected
-        match result {
-            Err(e) => {
-                let error_msg = e.to_string();
-                assert!(
-                    error_msg.contains("not found") || error_msg.contains("instrument"),
-                    "Unexpected error: {error_msg}"
-                );
-            }
-            Ok(fill) => {
-                assert_eq!(fill.order_side, OrderSide::Sell);
-            }
-        }
     }
 
     fn contingency_report(
@@ -3735,7 +3646,7 @@ mod tests {
         #[case] display_size: Option<i32>,
         #[case] expected: Option<Quantity>,
     ) {
-        let instrument_provider = create_test_instrument_provider();
+        let instrument_provider = default_provider();
 
         let order = Order {
             total_quantity: 5.0,
@@ -3772,7 +3683,7 @@ mod tests {
         #[case] completed_time: &str,
         #[case] expected_ts_last: u64,
     ) {
-        let instrument_provider = create_test_instrument_provider();
+        let instrument_provider = default_provider();
 
         let mut data = OrderData {
             order: Order {
@@ -3860,7 +3771,7 @@ mod tests {
                 true,
                 create_test_instrument_id(),
                 AccountId::from("IB-001"),
-                &create_test_instrument_provider(),
+                &default_provider(),
                 UnixNanos::new(7),
             )
             .unwrap(),
@@ -3920,49 +3831,9 @@ mod tests {
         NautilusOrderStatus::Filled,
         None
     )]
-    fn test_parse_order_data_to_report_completed_status_text(
-        #[case] status: OrderStatusKind,
-        #[case] filled_quantity: f64,
-        #[case] completed_status: &str,
-        #[case] expected_status: NautilusOrderStatus,
-        #[case] expected_reason: Option<&str>,
-    ) {
-        let mut data = OrderData {
-            order: Order {
-                order_id: 7,
-                total_quantity: 70.0,
-                filled_quantity,
-                perm_id: 123_456,
-                order_type: "LMT".parse().ok(),
-                limit_price: Some(150.25),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        data.order_state.status = status;
-        data.order_state.completed_status = completed_status.to_string();
-
-        let report = identify_report(
-            parse_order_data_to_report(
-                &data,
-                true,
-                create_test_instrument_id(),
-                AccountId::from("IB-001"),
-                &create_test_instrument_provider(),
-                UnixNanos::new(7),
-            )
-            .unwrap(),
-        );
-
-        assert_eq!(report.order_status, expected_status);
-        assert_eq!(report.cancel_reason.as_deref(), expected_reason);
-        assert_eq!(completed_rejection_reason(&data), expected_reason);
-    }
-
     // The completed row cells L15-L19 for the reports, which recovery and `query_order` share: the
     // library reads the row, and a row it calls `Finished` keeps the status mapping. A report has
     // no rejection notice, so L17 reads as L16
-    #[rstest]
     #[case::l15_filled(OrderStatusKind::Filled, 70.0, "", NautilusOrderStatus::Filled, None)]
     #[case::l16_cancelled_by_trader(
         OrderStatusKind::Cancelled,
@@ -4034,7 +3905,7 @@ mod tests {
         NautilusOrderStatus::Submitted,
         None
     )]
-    fn test_parse_order_data_to_report_completed_row_cells(
+    fn test_parse_order_data_to_report_completed_status_text(
         #[case] status: OrderStatusKind,
         #[case] filled_quantity: f64,
         #[case] completed_status: &str,
@@ -4062,16 +3933,14 @@ mod tests {
                 true,
                 create_test_instrument_id(),
                 AccountId::from("IB-001"),
-                &create_test_instrument_provider(),
+                &default_provider(),
                 UnixNanos::new(7),
             )
             .unwrap(),
         );
 
-        assert_eq!(
-            (report.order_status, report.cancel_reason.as_deref()),
-            (expected_status, expected_reason)
-        );
+        assert_eq!(report.order_status, expected_status);
+        assert_eq!(report.cancel_reason.as_deref(), expected_reason);
         assert_eq!(completed_rejection_reason(&data), expected_reason);
     }
 
@@ -4169,7 +4038,7 @@ mod tests {
 
     // A 4-decimal instrument whose contract IB prices in a sub-unit 100 times the currency
     fn create_magnified_provider() -> (InteractiveBrokersInstrumentProvider, InstrumentId) {
-        let provider = create_test_instrument_provider();
+        let provider = default_provider();
         let instrument = equity_aapl_itch();
         let instrument_id = instrument.id();
         provider.insert_test_instrument(InstrumentAny::from(instrument), 265_598, 100);

@@ -1420,10 +1420,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::{
-        config::InteractiveBrokersInstrumentProviderConfig,
-        execution::transform::requested_display_size,
-    };
+    use crate::{execution::transform::requested_display_size, stubs::default_provider};
 
     fn modify_trigger_cmd() -> ModifyOrder {
         ModifyOrder::new(
@@ -1465,12 +1462,7 @@ mod tests {
     }
 
     fn instrument_provider() -> Arc<InteractiveBrokersInstrumentProvider> {
-        Arc::new(
-            InteractiveBrokersInstrumentProvider::new(
-                InteractiveBrokersInstrumentProviderConfig::default(),
-            )
-            .unwrap(),
-        )
+        Arc::new(default_provider())
     }
 
     #[rstest::rstest]

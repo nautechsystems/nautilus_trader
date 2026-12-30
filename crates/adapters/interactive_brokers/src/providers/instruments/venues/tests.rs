@@ -16,7 +16,10 @@
 use rstest::rstest;
 
 use super::*;
-use crate::providers::instruments::tests::contract_details_row;
+use crate::{
+    providers::instruments::tests::contract_details_row,
+    stubs::{default_provider, stock_contract},
+};
 
 // AAPL.NASDAQ routes by SMART and AAPL.IEX and AAPL.ARCA to their exchanges, all under
 // AAPL's one contract ID, whichever loaded last holding the contract ID mapping
@@ -29,10 +32,7 @@ fn test_stock_routed_to_exchange_resolves_by_contract_exchange(
     #[case] exchange: &str,
     #[case] expected: InstrumentId,
 ) {
-    let provider = InteractiveBrokersInstrumentProvider::new(
-        InteractiveBrokersInstrumentProviderConfig::default(),
-    )
-    .unwrap();
+    let provider = default_provider();
 
     for (instrument_id, route) in [
         ("AAPL.NASDAQ", "SMART"),
@@ -44,21 +44,15 @@ fn test_stock_routed_to_exchange_resolves_by_contract_exchange(
         provider.insert_test_contract(
             instrument_id,
             Contract {
-                contract_id: 265_598,
-                symbol: ibapi::contracts::Symbol::from("AAPL"),
-                security_type: Some(SecurityType::Stock),
                 exchange: Exchange::from(route),
                 primary_exchange: Exchange::from("NASDAQ"),
-                ..Default::default()
+                ..stock_contract(265_598, "AAPL")
             },
         );
     }
     let contract = Contract {
-        contract_id: 265_598,
-        symbol: ibapi::contracts::Symbol::from("AAPL"),
-        security_type: Some(SecurityType::Stock),
         exchange: Exchange::from(exchange),
-        ..Default::default()
+        ..stock_contract(265_598, "AAPL")
     };
 
     let instrument_id = provider
@@ -89,10 +83,7 @@ fn test_contract_identifies_instrument_by_contract_id(
     #[case] instrument_id: InstrumentId,
     #[case] expected: bool,
 ) {
-    let provider = InteractiveBrokersInstrumentProvider::new(
-        InteractiveBrokersInstrumentProviderConfig::default(),
-    )
-    .unwrap();
+    let provider = default_provider();
 
     for (id, cached_id, cached_type, route) in [
         ("AAPL.NASDAQ", 265_598, SecurityType::Stock, "SMART"),
@@ -205,10 +196,7 @@ fn test_determine_venue_symbol_mapping_wins_over_loaded_exchange_venue() {
 // venue is none, and loading the details fails with an error instead of panicking
 #[rstest]
 fn test_contract_without_exchange_has_no_venue() {
-    let provider = InteractiveBrokersInstrumentProvider::new(
-        InteractiveBrokersInstrumentProviderConfig::default(),
-    )
-    .unwrap();
+    let provider = default_provider();
     let details = ibapi::contracts::ContractDetails {
         contract: Contract {
             contract_id: 598_796_519,
