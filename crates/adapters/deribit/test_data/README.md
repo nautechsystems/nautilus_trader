@@ -51,6 +51,17 @@ milliseconds, and exact financial values. An empty `label` maps to an absent Nau
   `http_get_instrument_option_combo.json` captures the `public/get_instrument` response for its
   instrument, `ETH_USDC-IBUT-29JAN27-1000_1400_1700`, on the same day.
 
+## Private orders and submit replies
+
+Both fixtures are synthetic.
+
+- `ws_user_orders_malformed.json` contains a `user.orders` notification with a numeric `label`, an empty
+  `order_id`, a blank `label`, and then a valid order. The client skips the first three orders and accepts
+  the valid one.
+- `ws_order_buy_mixed_trades.json` contains a `private/buy` reply with a valid order and the three trades
+  of `ws_user_trades_mixed.json`. The client skips the second trade, which has a null fee, and accepts the
+  order with the other two fills.
+
 ## Account currencies
 
 Instrument definitions supply the currency codes, and account summaries supply balances and margins by

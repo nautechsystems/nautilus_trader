@@ -897,6 +897,11 @@ fn parse_deribit_order_status(msg: &DeribitOrderMsg) -> anyhow::Result<OrderStat
     }
 }
 
+pub(super) fn is_working_order_state(state: &str) -> bool {
+    // Deribit holds a speed-bumped order before it enters the book, and accepts its cancellation
+    matches!(state, "open" | "untriggered" | "triggered" | "speed_bumped")
+}
+
 pub(crate) fn parse_deribit_closed_order_status(state: &str) -> Option<OrderStatus> {
     match state {
         "filled" => Some(OrderStatus::Filled),

@@ -700,6 +700,14 @@ pub struct DeribitOrderResponse {
     pub trades: Vec<DeribitUserTradeMsg>,
 }
 
+// Keeps the trades raw, so that an unreadable trade does not hide the order result
+#[derive(Debug, Deserialize)]
+pub(super) struct DeribitSubmitReply<'a> {
+    pub order: DeribitOrderMsg,
+    #[serde(borrow)]
+    pub trades: Option<&'a RawValue>,
+}
+
 /// Order message structure from Deribit.
 ///
 /// Received from order responses and user.orders subscription.
@@ -858,7 +866,7 @@ pub struct DeribitUserTradeMsg {
     pub profit_loss: Option<Decimal>,
 }
 
-// HTTP history and order replies decode the same trade with different field requirements
+// HTTP history and edit replies decode the same trade with different field requirements
 #[derive(Debug, Deserialize)]
 #[serde(remote = "DeribitUserTradeMsg")]
 pub(super) struct DeribitUserTradeNotification {

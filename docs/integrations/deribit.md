@@ -410,9 +410,17 @@ for the first change after a quiet period. See the [Deribit JSON-RPC changelog](
 The adapter receives fills as separate trade records on `user.trades.any.any.raw`, a channel
 outside the announced 10 ms rule.
 
-The adapter decodes each trade in a notification separately. It skips a trade that it cannot read, logs a
-warning with the reason, and still processes the other trades. It accepts a trade without `order_type`
-or `liquidity`. Without `liquidity`, the fill has no liquidity side.
+The adapter decodes each order or trade in a `user.orders` or `user.trades` notification separately, and
+each trade in a submit reply. It skips a record that it cannot read, such as an order without a valid
+`order_id`, logs a warning with the reason, and still processes the others. It accepts a trade without
+`order_type` or `liquidity`. Without `liquidity`, the fill has no liquidity side.
+
+A trade without a price, amount, or fee is unreadable. The order lacks that fill until Deribit sends a
+readable copy of the trade. Nautilus can also infer the fill when reconciliation or a
+[`QueryOrder` with a venue order ID](#order-querying) reports the filled quantity.
+
+If Nautilus has already inferred the fill, a readable copy of the trade that arrives later counts it a
+second time. This applies to trades in submit replies and in notifications.
 
 A fill can arrive before the first status of an order that this client did not submit. The adapter
 holds the fill until that status arrives, so that Nautilus creates the order before it applies the
@@ -874,6 +882,29 @@ This allows strategies to differentiate between:
 - Orders rejected due to post-only violation (attempted to take liquidity).
 - Orders rejected for other reasons (insufficient margin, invalid price, etc.).
 
+### Order replies
+
+An order result in Deribit's submit reply resolves an order that is still `SUBMITTED` as follows:
+
+- **Accepted**: the result carries a valid fill for the order, or it carries no valid fill and
+  `order_state` is `open`, `untriggered`, `triggered`, or `speed_bumped`. The adapter emits
+  `OrderAccepted`, then `OrderFilled` for each valid fill.
+- **Rejected**: `order_state` is `rejected`. The adapter emits `OrderRejected`, even if the result has no
+  valid `order_id`.
+- **Canceled**: `order_state` is `cancelled` and `filled_amount` is zero, as for an `IOC` order that finds no
+  match. The adapter emits `OrderAccepted`, then `OrderCanceled`.
+- **Unresolved**: in any other case, the order stays `SUBMITTED` until an order update, a fill, or an
+  [order query](#order-querying) resolves it.
+
+The adapter logs an error when it cannot read an order result:
+
+- **Any command**: it discards a result without a valid `order_id`, except to reject a submitted order.
+- **Edit**: it also discards a result with a trade that it cannot read or that lacks `order_type` or
+  `liquidity`. In a submit result, it skips only the [unreadable trade](#notification-coalescing).
+
+After a discarded result, the command stays [in flight](../concepts/execution/policies.md#command-outcomes),
+and the adapter takes the order update and any fills from the notifications.
+
 ### Order modification
 
 The adapter uses Deribit's native `private/edit` endpoint rather than cancel-and-replace.
@@ -959,8 +990,8 @@ positions every 30 seconds, independently of startup reconciliation.
 
 #### Orders without a venue order ID
 
-An order can lack a venue order ID, for example when Deribit's reply to its submission is lost.
-`QueryOrder` then searches for the order over HTTP:
+An order can lack a venue order ID, for example when Deribit's reply to its submission is lost or
+unusable. `QueryOrder` then searches for the order over HTTP:
 
 1. The adapter searches the open orders and recent order history of the command's instrument for a
    Deribit `label` equal to the client order ID.
@@ -990,7 +1021,7 @@ Some orders can stay unresolved, however often you repeat the query:
 
 - **Triggered stop orders**: when a stop or take-profit order triggers, Deribit creates a new order
   with its own order ID. A lookup may not resolve an order that triggered while its submit reply was
-  lost.
+  lost or unusable.
 - **Reused client order IDs**: if the same client session still tracks an earlier order with the same
   client order ID, a lookup cannot resolve the new order. Use a unique ID for each order.
 - **Older closed orders**: Deribit removes closed orders from [recent history][deribit-retention]
