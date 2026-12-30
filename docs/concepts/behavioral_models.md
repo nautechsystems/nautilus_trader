@@ -125,9 +125,9 @@ Pass an instance as `latency_model` to `BacktestVenueConfig`, `BacktestEngine.ad
 `SandboxExecutionClientConfig`. Custom objects that do not subclass `LatencyModel` raise `TypeError`.
 An unimplemented callback raises `NotImplementedError` when called and triggers the failure handling below.
 
-In backtests, the engine calls the model only for queued commands. Venues created from `BacktestVenueConfig`
-always queue commands. `BacktestEngine.add_venue()` queues commands by default; with `use_message_queue=False`,
-it processes them immediately without calling the latency model.
+In backtests, the engine calls the model only for queued commands. Both `BacktestVenueConfig` and
+`BacktestEngine.add_venue()` queue commands by default; with `use_message_queue=False`, commands
+are processed immediately without calling the latency model.
 
 Each callback receives the concrete command and `ts_now`, the current clock time in Unix nanoseconds:
 simulation time in backtests and the sandbox client's clock time in sandbox.

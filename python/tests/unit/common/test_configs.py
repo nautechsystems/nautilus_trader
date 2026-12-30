@@ -275,11 +275,15 @@ def test_logger_config_readback(tmp_path: Path) -> None:
         clear_log_file=True,
         fileout_sync_on_flush=False,
         buffered_stdout=True,
+        module_levels={"nautilus_backtest::engine": "DEBUG"},
+        use_tracing=True,
     )
 
     assert config.stdout_level == LogLevel.DEBUG
     assert config.fileout_level == LogLevel.ERROR
     assert config.component_levels == {"RiskEngine": "WARN"}
+    assert config.module_levels == {"nautilus_backtest::engine": "DEBUG"}
+    assert config.use_tracing is True
     assert config.is_colored is False
     assert config.print_config is True
     assert config.bypass_logging is True

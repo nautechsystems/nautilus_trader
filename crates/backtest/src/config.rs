@@ -25,7 +25,7 @@ use nautilus_common::{
     logging::logger::LoggerConfig,
     msgbus::MessageBusConfig,
 };
-use nautilus_core::{UUID4, UnixNanos};
+use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_data::engine::config::DataEngineConfig;
 use nautilus_execution::{
     engine::config::ExecutionEngineConfig,
@@ -41,6 +41,7 @@ use nautilus_model::{
     data::{BarSpecification, BarType, NautilusDataType},
     enums::{AccountType, BookType, OmsType, OtoTriggerMode},
     identifiers::{ClientId, InstrumentId, TraderId, Venue},
+    instruments::NautilusInstrumentType,
     types::{Currency, Money},
 };
 #[cfg(feature = "streaming")]
@@ -482,6 +483,9 @@ pub struct BacktestVenueConfig {
     /// If false, reduce-only orders are rejected.
     #[builder(default = true)]
     use_reduce_only: bool,
+    /// If trading commands are queued instead of processed immediately.
+    #[builder(default = true)]
+    use_message_queue: bool,
     /// If bars should be processed by the matching engine(s) (and move the market).
     #[builder(default = true)]
     bar_execution: bool,
@@ -511,6 +515,9 @@ pub struct BacktestVenueConfig {
     /// When OTO child orders are released relative to parent fills.
     #[builder(default)]
     oto_trigger_mode: OtoTriggerMode,
+    /// If option settlement waits for expiry processing after same-timestamp market data.
+    #[builder(default = true)]
+    defer_option_settlement: bool,
     /// The account base currency for the exchange. Use `None` for multi-currency accounts.
     base_currency: Option<Currency>,
     /// The account default leverage, or `None` to use the account-type default.
@@ -568,20 +575,12 @@ impl<S: backtest_venue_config_builder::IsComplete> BacktestVenueConfigBuilder<S>
         starting_balances: Vec<Money>,
         models: BehavioralModels,
         modules: Vec<SimulationModuleHandle>,
-        use_message_queue: bool,
     ) -> ConfigResult<SimulatedVenueConfig> {
         // Runtime balances and models replace builder values; validate only the simulated
         // config to preserve Python's validation errors and their timing.
         let mut config = self.build_inner();
         let leverages = config.leverages.take().unwrap_or_default();
-        build_simulated_venue(
-            &config,
-            starting_balances,
-            leverages,
-            models,
-            modules,
-            use_message_queue,
-        )
+        build_simulated_venue(&config, starting_balances, leverages, models, modules)
     }
 }
 
@@ -714,6 +713,11 @@ impl BacktestVenueConfig {
     }
 
     #[must_use]
+    pub fn use_message_queue(&self) -> bool {
+        self.use_message_queue
+    }
+
+    #[must_use]
     pub fn bar_execution(&self) -> bool {
         self.bar_execution
     }
@@ -756,6 +760,11 @@ impl BacktestVenueConfig {
     #[must_use]
     pub fn oto_trigger_mode(&self) -> OtoTriggerMode {
         self.oto_trigger_mode
+    }
+
+    #[must_use]
+    pub fn defer_option_settlement(&self) -> bool {
+        self.defer_option_settlement
     }
 
     #[must_use]
@@ -860,7 +869,6 @@ impl BacktestVenueConfig {
             leverages,
             models,
             modules,
-            true,
         )?)
     }
 }
@@ -872,7 +880,6 @@ fn build_simulated_venue(
     leverages: AHashMap<InstrumentId, Decimal>,
     models: BehavioralModels,
     modules: Vec<SimulationModuleHandle>,
-    use_message_queue: bool,
 ) -> ConfigResult<SimulatedVenueConfig> {
     SimulatedVenueConfig::builder()
         .venue(Venue::from(config.name().as_str()))
@@ -895,7 +902,7 @@ fn build_simulated_venue(
         .use_position_ids(config.use_position_ids())
         .use_random_ids(config.use_random_ids())
         .use_reduce_only(config.use_reduce_only())
-        .use_message_queue(use_message_queue)
+        .use_message_queue(config.use_message_queue())
         .use_market_order_acks(config.use_market_order_acks())
         .bar_execution(config.bar_execution())
         .bar_adaptive_high_low_ordering(config.bar_adaptive_high_low_ordering())
@@ -906,6 +913,7 @@ fn build_simulated_venue(
         .queue_position(config.queue_position())
         .order_priority_reset_policy(config.order_priority_reset_policy())
         .oto_full_trigger(config.oto_trigger_mode() == OtoTriggerMode::Full)
+        .defer_option_settlement(config.defer_option_settlement())
         .price_protection_points(config.price_protection_points())
         .liquidation_enabled(config.liquidation_enabled())
         .liquidation_trigger_ratio(config.liquidation_trigger_ratio())
@@ -963,6 +971,10 @@ pub struct BacktestDataConfig {
     /// If order book deltas should replay as `OrderBookDeltas` batches closed by the `F_LAST` flag.
     #[builder(default = true)]
     batch_deltas: bool,
+    /// Optional instrument class filter when `data_type` is `Instrument`.
+    instrument_type: Option<NautilusInstrumentType>,
+    /// Backend-specific query parameters forwarded to catalog data queries (not startup instrument loads).
+    params: Option<Params>,
 }
 
 impl<S: backtest_data_config_builder::IsComplete> BacktestDataConfigBuilder<S> {
@@ -1040,6 +1052,37 @@ impl BacktestDataConfig {
             ConfigError::required_one_of(["instrument_id", "instrument_ids", "bar_types"]),
         );
 
+        if self.instrument_type.is_some() {
+            errors.check(
+                self.data_type == NautilusDataType::Instrument,
+                ConfigError::dependency(
+                    "instrument_type",
+                    "data_type",
+                    "requires data_type to be Instrument",
+                ),
+            );
+        }
+
+        if let Some(params) = &self.params {
+            errors.check(
+                !params.contains_key("optimize_file_loading"),
+                ConfigError::invalid_value(
+                    "params",
+                    "must not contain 'optimize_file_loading'; use the optimize_file_loading field instead",
+                ),
+            );
+
+            if self.data_type == NautilusDataType::Instrument {
+                errors.check(
+                    !params.contains_key("only_last"),
+                    ConfigError::invalid_value(
+                        "params",
+                        "must not contain 'only_last' for Instrument data; replay always disables only_last",
+                    ),
+                );
+            }
+        }
+
         errors.into_result()
     }
 
@@ -1108,6 +1151,16 @@ impl BacktestDataConfig {
     #[must_use]
     pub fn batch_deltas(&self) -> bool {
         self.batch_deltas
+    }
+
+    #[must_use]
+    pub const fn instrument_type(&self) -> Option<NautilusInstrumentType> {
+        self.instrument_type
+    }
+
+    #[must_use]
+    pub const fn params(&self) -> Option<&Params> {
+        self.params.as_ref()
     }
 
     /// Constructs identifier strings for catalog queries.
@@ -1469,6 +1522,7 @@ mod tests {
             .use_position_ids(false)
             .use_random_ids(true)
             .use_reduce_only(false)
+            .use_message_queue(false)
             .use_market_order_acks(true)
             .bar_execution(false)
             .bar_adaptive_high_low_ordering(true)
@@ -1478,6 +1532,7 @@ mod tests {
             .frozen_account(true)
             .queue_position(true)
             .oto_trigger_mode(OtoTriggerMode::Full)
+            .defer_option_settlement(false)
             .price_protection_points(7)
             .liquidation_enabled(true)
             .liquidation_trigger_ratio(1.5)
@@ -1511,7 +1566,7 @@ mod tests {
                 runtime.use_message_queue,
                 runtime.use_market_order_acks
             ),
-            (true, false, false, false, false, true, false, true, true),
+            (true, false, false, false, false, true, false, false, true),
         );
         assert_eq!(
             (
@@ -1525,7 +1580,7 @@ mod tests {
                 runtime.oto_full_trigger,
                 runtime.defer_option_settlement
             ),
-            (false, true, false, true, true, true, true, true, true),
+            (false, true, false, true, true, true, true, true, false),
         );
         assert_eq!(runtime.price_protection_points, 7);
         assert!(runtime.liquidation_enabled);
@@ -1542,7 +1597,9 @@ mod tests {
 
     #[rstest]
     fn test_minimal_config_is_valid() {
-        assert!(minimal_builder!().build().is_ok());
+        let config = minimal_builder!().build().unwrap();
+        assert!(config.use_message_queue());
+        assert!(config.defer_option_settlement());
     }
 
     #[cfg(feature = "python")]
@@ -1737,6 +1794,74 @@ mod tests {
             .instrument_id(InstrumentId::from("ETH/USDT.BINANCE"))
             .build();
         assert!(result.is_ok());
+    }
+
+    #[rstest]
+    fn test_data_config_preserves_instrument_type_and_params() {
+        let params = Params::new(indexmap::IndexMap::from([(
+            "snapshot_id".to_string(),
+            serde_json::json!(42),
+        )]));
+
+        let config = data_builder!(NautilusDataType::Instrument, "/tmp/catalog".to_string())
+            .instrument_id(InstrumentId::from("AAPL.XNAS"))
+            .instrument_type(NautilusInstrumentType::Equity)
+            .params(params.clone())
+            .build()
+            .unwrap();
+
+        assert_eq!(
+            config.instrument_type(),
+            Some(NautilusInstrumentType::Equity)
+        );
+        assert_eq!(config.params(), Some(&params));
+    }
+
+    #[rstest]
+    fn test_data_config_rejects_instrument_type_for_non_instrument_data() {
+        let result = data_builder!(NautilusDataType::QuoteTick, "/tmp/catalog".to_string())
+            .instrument_id(InstrumentId::from("EUR/USD.SIM"))
+            .instrument_type(NautilusInstrumentType::Equity)
+            .build();
+        assert!(matches!(
+            result,
+            Err(ConfigError::Dependency { field, depends_on, .. })
+                if field == "instrument_type" && depends_on == "data_type"
+        ));
+    }
+
+    #[rstest]
+    fn test_data_config_rejects_optimize_file_loading_in_params() {
+        let params = Params::new(indexmap::IndexMap::from([(
+            "optimize_file_loading".to_string(),
+            serde_json::json!(true),
+        )]));
+
+        let result = data_builder!(NautilusDataType::QuoteTick, "/tmp/catalog".to_string())
+            .instrument_id(InstrumentId::from("EUR/USD.SIM"))
+            .params(params)
+            .build();
+        assert!(matches!(
+            result,
+            Err(ConfigError::InvalidValue { field, .. }) if field == "params"
+        ));
+    }
+
+    #[rstest]
+    fn test_data_config_rejects_only_last_in_params_for_instrument_data() {
+        let params = Params::new(indexmap::IndexMap::from([(
+            "only_last".to_string(),
+            serde_json::json!(true),
+        )]));
+
+        let result = data_builder!(NautilusDataType::Instrument, "/tmp/catalog".to_string())
+            .instrument_id(InstrumentId::from("AAPL.XNAS"))
+            .params(params)
+            .build();
+        assert!(matches!(
+            result,
+            Err(ConfigError::InvalidValue { field, .. }) if field == "params"
+        ));
     }
 
     #[cfg(feature = "streaming")]

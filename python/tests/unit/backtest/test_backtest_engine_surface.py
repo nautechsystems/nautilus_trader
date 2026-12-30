@@ -47,6 +47,7 @@ from nautilus_trader.model import AccountType
 from nautilus_trader.model import ActorId
 from nautilus_trader.model import AggregationSource
 from nautilus_trader.model import AggressorSide
+from nautilus_trader.model import AssetClass
 from nautilus_trader.model import Bar
 from nautilus_trader.model import BarAggregation
 from nautilus_trader.model import BarSpecification
@@ -68,6 +69,8 @@ from nautilus_trader.model import MarketStatusAction
 from nautilus_trader.model import MarkPriceUpdate
 from nautilus_trader.model import Money
 from nautilus_trader.model import OmsType
+from nautilus_trader.model import OptionContract
+from nautilus_trader.model import OptionKind
 from nautilus_trader.model import OrderBook
 from nautilus_trader.model import OrderBookDelta
 from nautilus_trader.model import OrderBookDeltas
@@ -78,6 +81,7 @@ from nautilus_trader.model import Price
 from nautilus_trader.model import PriceType
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import QuoteTick
+from nautilus_trader.model import SettlementType
 from nautilus_trader.model import StandardMarginModel
 from nautilus_trader.model import StrategyId
 from nautilus_trader.model import Symbol
@@ -224,6 +228,145 @@ def test_add_venue_uses_margin_account_default_leverage() -> None:
     account = engine.cache.account_for_venue(venue)
 
     assert account.default_leverage == Decimal(10)
+    engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("defer_option_settlement", "expected_settlement_price"),
+    [
+        (False, Price.from_str("5.00")),
+        (True, Price.from_str("10.00")),
+    ],
+)
+def test_add_venue_defer_option_settlement_controls_expiry_settlement_price(
+    defer_option_settlement: bool,
+    expected_settlement_price: Price,
+) -> None:
+    """
+    Test direct add venue forwards defer_option_settlement to option expiry handling.
+    """
+    venue = Venue("OPRA")
+    t_open = 1_000_000_000
+    t_expiry = 2_000_000_000
+
+    underlying = Equity(
+        instrument_id=InstrumentId.from_str("AAPL.OPRA"),
+        raw_symbol=Symbol("AAPL"),
+        isin="US0378331005",
+        currency=USD,
+        price_precision=2,
+        price_increment=Price.from_str("0.01"),
+        lot_size=Quantity.from_int(1),
+        ts_event=0,
+        ts_init=0,
+    )
+
+    option = OptionContract(
+        instrument_id=InstrumentId.from_str("AAPL250407C00150000.OPRA"),
+        raw_symbol=Symbol("AAPL250407C00150000"),
+        underlying="AAPL",
+        underlying_instrument_id=underlying.id,
+        settlement_type=SettlementType.CASH,
+        asset_class=AssetClass.EQUITY,
+        exchange="OPRA",
+        quote_currency=USD,
+        settlement_currency=USD,
+        strike_currency=USD,
+        price_precision=2,
+        price_increment=Price.from_str("0.01"),
+        multiplier=Quantity.from_int(100),
+        lot_size=Quantity.from_int(1),
+        option_kind=OptionKind.CALL,
+        strike_price=Price.from_str("150.00"),
+        activation_ns=0,
+        expiration_ns=t_expiry,
+        ts_event=0,
+        ts_init=0,
+    )
+
+    class BuyOptionOnceStrategy(Strategy):
+        def __init__(self) -> None:
+            super().__init__()
+            self._submitted = False
+            self.fill_prices: list[Price] = []
+
+        def on_start(self) -> None:
+            self.subscribe_quotes(option.id)
+            self.subscribe_trades(underlying.id)
+
+        def on_quote(self, quote: QuoteTick) -> None:
+            if not self._submitted and quote.instrument_id == option.id:
+                self._submitted = True
+                order = self.order_factory.market(
+                    instrument_id=option.id,
+                    order_side=OrderSide.BUY,
+                    quantity=Quantity.from_int(1),
+                )
+                self.submit_order(order)
+
+        def on_order_filled(self, event: object) -> None:
+            self.fill_prices.append(event.last_px)  # type: ignore[attr-defined]
+
+    strategy = BuyOptionOnceStrategy()
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    engine.add_venue(
+        venue=venue,
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        starting_balances=[Money.from_str("1_000_000 USD")],
+        fee_model=MakerTakerFeeModel(
+            maker_rate=Decimal(0),
+            taker_rate=Decimal(0),
+        ),
+        defer_option_settlement=defer_option_settlement,
+    )
+    engine.add_instrument(underlying)
+    engine.add_instrument(option)
+    engine.add_strategy(strategy)
+    engine.add_data(
+        [
+            TradeTick(
+                underlying.id,
+                Price.from_str("155.00"),
+                Quantity.from_int(100),
+                AggressorSide.BUY,
+                TradeId("T1"),
+                t_open,
+                t_open,
+            ),
+            QuoteTick(
+                option.id,
+                Price.from_str("5.00"),
+                Price.from_str("5.00"),
+                Quantity.from_int(10),
+                Quantity.from_int(10),
+                t_open,
+                t_open,
+            ),
+            QuoteTick(
+                option.id,
+                Price.from_str("5.00"),
+                Price.from_str("5.00"),
+                Quantity.from_int(10),
+                Quantity.from_int(10),
+                t_expiry,
+                t_expiry,
+            ),
+            TradeTick(
+                underlying.id,
+                Price.from_str("160.00"),
+                Quantity.from_int(100),
+                AggressorSide.BUY,
+                TradeId("T2"),
+                t_expiry,
+                t_expiry,
+            ),
+        ],
+    )
+
+    engine.run()
+
+    assert strategy.fill_prices == [Price.from_str("5.00"), expected_settlement_price]
     engine.dispose()
 
 

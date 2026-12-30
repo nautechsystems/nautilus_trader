@@ -45,6 +45,7 @@ impl ExecutionEngineConfig {
         purge_account_events_lookback_mins = None,
         purge_from_database = None,
         debug = None,
+        filter_unclaimed_external_orders = None,
     ))]
     fn py_new(
         load_cache: Option<bool>,
@@ -63,6 +64,7 @@ impl ExecutionEngineConfig {
         purge_account_events_lookback_mins: Option<u32>,
         purge_from_database: Option<bool>,
         debug: Option<bool>,
+        filter_unclaimed_external_orders: Option<bool>,
     ) -> PyResult<Self> {
         Self::builder()
             .maybe_load_cache(load_cache)
@@ -72,6 +74,7 @@ impl ExecutionEngineConfig {
             .maybe_snapshot_positions_interval_secs(snapshot_positions_interval_secs)
             .maybe_carry_replay_events_on_reopen(carry_replay_events_on_reopen)
             .maybe_allow_overfills(allow_overfills)
+            .maybe_filter_unclaimed_external_orders(filter_unclaimed_external_orders)
             .maybe_external_clients(external_clients)
             .maybe_purge_closed_orders_interval_mins(purge_closed_orders_interval_mins)
             .maybe_purge_closed_orders_buffer_mins(purge_closed_orders_buffer_mins)
@@ -102,6 +105,7 @@ impl_pyo3_config_getters!(ExecutionEngineConfig {
     snapshot_positions_interval_secs: Option<f64>,
     carry_replay_events_on_reopen: bool,
     allow_overfills: bool,
+    filter_unclaimed_external_orders: bool,
     external_clients: Option<Vec<ClientId>>,
     purge_closed_orders_interval_mins: Option<u32>,
     purge_closed_orders_buffer_mins: Option<u32>,

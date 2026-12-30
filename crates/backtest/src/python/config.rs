@@ -18,12 +18,12 @@
 use std::{collections::HashMap, fmt::Display, str::FromStr, time::Duration};
 
 use nautilus_common::{
-    cache::CacheConfig, enums::Environment, logging::logger::LoggerConfig,
+    cache::CacheConfig, config::ConfigError, enums::Environment, logging::logger::LoggerConfig,
     msgbus::MessageBusConfig, python::config_error_to_pyvalue_err,
 };
 use nautilus_core::{
-    UUID4, UnixNanos,
-    python::{to_pytype_err, to_pyvalue_err},
+    DurationNanos, UUID4, UnixNanos, from_pydict,
+    python::{params::params_to_pydict, to_pytype_err, to_pyvalue_err},
 };
 use nautilus_data::engine::config::DataEngineConfig;
 use nautilus_execution::{
@@ -42,6 +42,7 @@ use nautilus_model::{
     python::{
         account::margin_model::{margin_model_any_to_pyobject, pyobject_to_margin_model_any},
         data::PyNautilusDataType,
+        instruments::PyNautilusInstrumentType,
     },
     types::Currency,
 };
@@ -49,7 +50,10 @@ use nautilus_persistence::config::{DataCatalogConfig, StreamingConfig};
 use nautilus_portfolio::config::PortfolioConfig;
 use nautilus_risk::engine::config::RiskEngineConfig;
 use nautilus_trading::ImportableControllerConfig;
-use pyo3::{Bound, Py, PyAny, PyResult, Python, types::PyAnyMethods};
+use pyo3::{
+    Bound, Py, PyAny, PyResult, Python,
+    types::{PyAnyMethods, PyDict},
+};
 use rust_decimal::Decimal;
 use ustr::Ustr;
 
@@ -95,11 +99,11 @@ impl BacktestEngineConfig {
         shutdown_on_error: Option<bool>,
         bypass_logging: Option<bool>,
         run_analysis: Option<bool>,
-        timeout_connection_secs: Option<u64>,
-        timeout_reconciliation_secs: Option<u64>,
-        timeout_portfolio_secs: Option<u64>,
-        timeout_disconnection_secs: Option<u64>,
-        delay_post_stop_secs: Option<u64>,
+        timeout_connection_secs: Option<f64>,
+        timeout_reconciliation_secs: Option<f64>,
+        timeout_portfolio_secs: Option<f64>,
+        timeout_disconnection_secs: Option<f64>,
+        delay_post_stop_secs: Option<f64>,
         logging: Option<LoggerConfig>,
         instance_id: Option<UUID4>,
         cache: Option<CacheConfig>,
@@ -111,9 +115,35 @@ impl BacktestEngineConfig {
         controller: Option<ImportableControllerConfig>,
         streaming: Option<StreamingConfig>,
         catalogs: Option<Vec<DataCatalogConfig>>,
-    ) -> Self {
+    ) -> PyResult<Self> {
         let defaults = Self::default();
-        Self {
+
+        let timeout_connection = match timeout_connection_secs {
+            Some(secs) => duration_from_secs_f64("timeout_connection_secs", secs)?,
+            None => defaults.timeout_connection,
+        };
+
+        let timeout_reconciliation = match timeout_reconciliation_secs {
+            Some(secs) => duration_from_secs_f64("timeout_reconciliation_secs", secs)?,
+            None => defaults.timeout_reconciliation,
+        };
+
+        let timeout_portfolio = match timeout_portfolio_secs {
+            Some(secs) => duration_from_secs_f64("timeout_portfolio_secs", secs)?,
+            None => defaults.timeout_portfolio,
+        };
+
+        let timeout_disconnection = match timeout_disconnection_secs {
+            Some(secs) => duration_from_secs_f64("timeout_disconnection_secs", secs)?,
+            None => defaults.timeout_disconnection,
+        };
+
+        let delay_post_stop = match delay_post_stop_secs {
+            Some(secs) => duration_from_secs_f64("delay_post_stop_secs", secs)?,
+            None => defaults.delay_post_stop,
+        };
+
+        Ok(Self {
             environment: Environment::Backtest,
             trader_id: trader_id.unwrap_or_default(),
             load_state: load_state.unwrap_or(defaults.load_state),
@@ -121,11 +151,11 @@ impl BacktestEngineConfig {
             shutdown_on_error: shutdown_on_error.unwrap_or(defaults.shutdown_on_error),
             bypass_logging: bypass_logging.unwrap_or(defaults.bypass_logging),
             run_analysis: run_analysis.unwrap_or(defaults.run_analysis),
-            timeout_connection: Duration::from_secs(timeout_connection_secs.unwrap_or(60)),
-            timeout_reconciliation: Duration::from_secs(timeout_reconciliation_secs.unwrap_or(30)),
-            timeout_portfolio: Duration::from_secs(timeout_portfolio_secs.unwrap_or(10)),
-            timeout_disconnection: Duration::from_secs(timeout_disconnection_secs.unwrap_or(10)),
-            delay_post_stop: Duration::from_secs(delay_post_stop_secs.unwrap_or(10)),
+            timeout_connection,
+            timeout_reconciliation,
+            timeout_portfolio,
+            timeout_disconnection,
+            delay_post_stop,
             logging: logging.unwrap_or_default(),
             instance_id,
             cache,
@@ -137,7 +167,7 @@ impl BacktestEngineConfig {
             controller,
             streaming,
             catalogs: catalogs.unwrap_or_default(),
-        }
+        })
     }
 
     #[getter]
@@ -317,6 +347,8 @@ impl BacktestVenueConfig {
         liquidation_trigger_ratio = None,
         liquidation_cancel_open_orders = None,
         order_priority_reset_policy = None,
+        use_message_queue = None,
+        defer_option_settlement = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -360,6 +392,8 @@ impl BacktestVenueConfig {
         liquidation_trigger_ratio: Option<f64>,
         liquidation_cancel_open_orders: Option<bool>,
         order_priority_reset_policy: Option<OrderPriorityResetPolicy>,
+        use_message_queue: Option<bool>,
+        defer_option_settlement: Option<bool>,
     ) -> pyo3::PyResult<Self> {
         let oms_type = enum_from_python(oms_type)?;
         let account_type = enum_from_python(account_type)?;
@@ -407,6 +441,7 @@ impl BacktestVenueConfig {
             .maybe_use_position_ids(use_position_ids)
             .maybe_use_random_ids(use_random_ids)
             .maybe_use_reduce_only(use_reduce_only)
+            .maybe_use_message_queue(use_message_queue)
             .maybe_bar_execution(bar_execution)
             .maybe_bar_adaptive_high_low_ordering(bar_adaptive_high_low_ordering)
             .maybe_trade_execution(trade_execution)
@@ -416,6 +451,7 @@ impl BacktestVenueConfig {
             .maybe_queue_position(queue_position)
             .maybe_order_priority_reset_policy(order_priority_reset_policy)
             .maybe_oto_trigger_mode(oto_trigger_mode)
+            .maybe_defer_option_settlement(defer_option_settlement)
             .maybe_base_currency(base_currency)
             .maybe_default_leverage(default_leverage)
             .maybe_leverages(leverages.map(|m| m.into_iter().collect()))
@@ -511,6 +547,12 @@ impl BacktestVenueConfig {
     }
 
     #[getter]
+    #[pyo3(name = "use_message_queue")]
+    fn py_use_message_queue(&self) -> bool {
+        self.use_message_queue()
+    }
+
+    #[getter]
     #[pyo3(name = "bar_execution")]
     fn py_bar_execution(&self) -> bool {
         self.bar_execution()
@@ -562,6 +604,12 @@ impl BacktestVenueConfig {
     #[pyo3(name = "oto_trigger_mode")]
     fn py_oto_trigger_mode(&self) -> OtoTriggerMode {
         self.oto_trigger_mode()
+    }
+
+    #[getter]
+    #[pyo3(name = "defer_option_settlement")]
+    fn py_defer_option_settlement(&self) -> bool {
+        self.defer_option_settlement()
     }
 
     #[getter]
@@ -676,6 +724,8 @@ impl BacktestDataConfig {
         bar_types = None,
         optimize_file_loading = None,
         batch_deltas = None,
+        instrument_type = None,
+        params = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -703,11 +753,29 @@ impl BacktestDataConfig {
         bar_types: Option<Vec<String>>,
         optimize_file_loading: Option<bool>,
         batch_deltas: Option<bool>,
+        #[gen_stub(override_type(type_repr = "model.NautilusInstrumentType | None"))]
+        instrument_type: Option<&Bound<'_, PyAny>>,
+        params: Option<Py<PyDict>>,
     ) -> pyo3::PyResult<Self> {
         let data_type = data_type
             .extract::<pyo3::PyRef<'_, PyNautilusDataType>>()
             .map(|data_type| data_type.inner())
             .map_err(|_| to_pytype_err("data_type must be NautilusDataType"))?;
+
+        let instrument_type = instrument_type
+            .map(|value| {
+                value
+                    .extract::<pyo3::PyRef<'_, PyNautilusInstrumentType>>()
+                    .map(|instrument_type| instrument_type.inner())
+                    .map_err(|_| to_pytype_err("instrument_type must be NautilusInstrumentType"))
+            })
+            .transpose()?;
+
+        let params = Python::attach(|py| match params {
+            Some(params) => from_pydict(py, &params),
+            None => Ok(None),
+        })?;
+
         let start_time = timestamp_from_python(start_time)?;
         let end_time = timestamp_from_python(end_time)?;
         Self::builder()
@@ -724,6 +792,8 @@ impl BacktestDataConfig {
             .maybe_bar_types(bar_types)
             .maybe_optimize_file_loading(optimize_file_loading)
             .maybe_batch_deltas(batch_deltas)
+            .maybe_instrument_type(instrument_type)
+            .maybe_params(params)
             .build()
             .map_err(config_error_to_pyvalue_err)
     }
@@ -810,6 +880,20 @@ impl BacktestDataConfig {
     #[pyo3(name = "batch_deltas")]
     fn py_batch_deltas(&self) -> bool {
         self.batch_deltas()
+    }
+
+    #[getter]
+    #[pyo3(name = "instrument_type")]
+    fn py_instrument_type(&self) -> Option<PyNautilusInstrumentType> {
+        self.instrument_type().map(PyNautilusInstrumentType::new)
+    }
+
+    #[getter]
+    #[pyo3(name = "params")]
+    fn py_params(&self, py: Python<'_>) -> PyResult<Option<Py<PyDict>>> {
+        self.params()
+            .map(|params| params_to_pydict(py, params))
+            .transpose()
     }
 
     fn __repr__(&self) -> String {
@@ -929,6 +1013,25 @@ impl BacktestRunConfig {
     }
 }
 
+fn duration_from_secs_f64(field: &str, value: f64) -> PyResult<Duration> {
+    if !value.is_finite() || value < 0.0 {
+        return Err(config_error_to_pyvalue_err(ConfigError::range(
+            field,
+            format!("must be a non-negative finite number of seconds, was {value}"),
+        )));
+    }
+
+    Duration::try_from_secs_f64(value)
+        .ok()
+        .filter(|duration| DurationNanos::try_from(*duration).is_ok())
+        .ok_or_else(|| {
+            config_error_to_pyvalue_err(ConfigError::range(
+                field,
+                format!("must fit within u64 nanoseconds, was {value}"),
+            ))
+        })
+}
+
 fn timestamp_from_python(value: Option<Py<PyAny>>) -> PyResult<Option<UnixNanos>> {
     value
         .map(|value| {
@@ -991,6 +1094,8 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
+                None,
             )
             .unwrap()
         });
@@ -1034,11 +1139,90 @@ mod tests {
                 None,
                 None,
                 batch_deltas,
+                None,
+                None,
             )
             .unwrap()
         });
 
         assert_eq!(config.batch_deltas(), expected);
         assert_eq!(config.py_batch_deltas(), expected);
+    }
+
+    #[rstest]
+    fn test_engine_config_py_new_accepts_fractional_timeouts() {
+        let config = BacktestEngineConfig::py_new(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(1.5),
+            Some(2.25),
+            Some(0.5),
+            Some(0.0),
+            Some(3.75),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(config.timeout_connection, Duration::from_millis(1500));
+        assert_eq!(config.timeout_reconciliation, Duration::from_millis(2250));
+        assert_eq!(config.timeout_portfolio, Duration::from_millis(500));
+        assert_eq!(config.timeout_disconnection, Duration::ZERO);
+        assert_eq!(config.delay_post_stop, Duration::from_millis(3750));
+    }
+
+    #[rstest]
+    #[case(-1.0, "non-negative finite")]
+    #[case(f64::NAN, "non-negative finite")]
+    #[case(f64::INFINITY, "non-negative finite")]
+    #[case(18_446_744_074.5, "u64 nanoseconds")]
+    #[case(1e20, "u64 nanoseconds")]
+    fn test_engine_config_py_new_rejects_invalid_timeout(
+        #[case] timeout: f64,
+        #[case] expected_msg: &str,
+    ) {
+        Python::initialize();
+        let err = BacktestEngineConfig::py_new(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(timeout),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+
+        let message = err.to_string();
+        assert!(message.contains("timeout_connection_secs"));
+        assert!(message.contains(expected_msg));
     }
 }
