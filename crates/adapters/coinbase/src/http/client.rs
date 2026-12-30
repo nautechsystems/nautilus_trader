@@ -1409,7 +1409,9 @@ impl CoinbaseHttpClient {
             };
 
             match parse_order_status_report_with_times(order, &instrument, account_id, ts_init) {
-                Ok((_, ts_fill, _)) if fills_since.is_some_and(|start| ts_fill < start) => {}
+                Ok((report, ts_fill, _))
+                    if report.filled_qty.is_positive()
+                        && fills_since.is_some_and(|start| ts_fill < start) => {}
                 Ok((report, _, _)) => reports.push(report),
                 Err(e) => log::warn!("Failed to parse order {}: {e}", order.order_id),
             }

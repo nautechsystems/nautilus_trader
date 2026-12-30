@@ -60,7 +60,7 @@ use crate::{
 };
 
 pub(super) const CASH_PRODUCT: &str = "BTC-USD";
-const CFM_PRODUCT: &str = "BIP-20DEC30-CDE";
+pub(super) const CFM_PRODUCT: &str = "BIP-20DEC30-CDE";
 const UNSUPPORTED_PRODUCT: &str = "STOCKS-20DEC30-CDE";
 pub(super) const ORDER_ID: &str = "venue-order-1";
 const CLIENT_ORDER_ID: &str = "client-order-1";
@@ -75,7 +75,7 @@ const ACTIVE_ORDER_PATHS: [&str; 5] = [
 pub(super) struct ReportsVenue {
     pub(super) client: CoinbaseExecutionClient,
     responses: Arc<Mutex<AHashMap<String, Value>>>,
-    requests: Arc<Mutex<Vec<String>>>,
+    pub(super) requests: Arc<Mutex<Vec<String>>>,
     server: JoinHandle<()>,
 }
 
@@ -161,7 +161,7 @@ impl ReportsVenue {
             .on_instrument(parse_instrument(&product, UnixNanos::default()).unwrap());
     }
 
-    fn load_future(&mut self) {
+    pub(super) fn load_future(&mut self) {
         let products: Value =
             serde_json::from_str(&load_test_fixture("http_products_future.json")).unwrap();
         let product = serde_json::from_value(products["products"][0].clone()).unwrap();
