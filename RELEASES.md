@@ -105,6 +105,7 @@ Released on TBD (UTC).
 - Improved test coverage for Hyperliquid compact `l2` depth-only stream recovery
 - Improved Kalshi resting order recovery query reuse and test coverage (#6046), thanks @wangschien
 - Added deterministic simulation tests for Lighter market data and order execution
+- Added fuzz targets for Lighter wire decoding, execution reports, and numeric parsing
 - Standardized the location of OKX algo order acknowledgment models
 - Optimized queue position updates in L1 backtests with queue tracking enabled
 - Optimized `OrderBook::get_avg_px_for_quantity` when the `defi` feature is disabled

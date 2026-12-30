@@ -96,9 +96,10 @@ recorded in [`benches/BENCHMARKS.md`](benches/BENCHMARKS.md).
 
 ## Fuzzing
 
-Coverage-guided fuzz targets for the L2 signer live in [`fuzz/`](fuzz/README.md). They require the
-workspace-pinned `cargo-fuzz` binary and a Rust nightly toolchain; install them from the repository
-root with `make install-tools` and `rustup toolchain install nightly`.
+Coverage-guided fuzz targets for the L2 signer, REST and WebSocket parsers, execution and
+account-state parsers, and numeric converters require the workspace-pinned `cargo-fuzz` binary and a
+Rust nightly toolchain. See the [fuzz targets and setup guide](fuzz/README.md) for installation and
+run commands.
 
 ## Documentation
 
