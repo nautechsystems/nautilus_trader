@@ -395,7 +395,8 @@ The pass uses the following evidence.
   is pending or its published fills have yet to reach the cache, so the engine reads it again
   later. A bulk order status report leaves out only the affected orders.
 - **Working order**: An order IB still works receives `OrderAccepted` if the outage hid its acceptance,
-  and IB's fills as fill reports. The adapter skips trade IDs already accounted for by the tracker.
+  and IB's fills as fill reports. It leaves out an execution still without its commission report.
+  The adapter skips trade IDs already accounted for by the tracker.
   The pass infers no terminal state for a working order.
 - **Unresolved order**: The pass logs a warning and leaves the order for reconciliation when IB lists
   it nowhere, when the query fails or times out, when IB never reported the order's permanent ID, or

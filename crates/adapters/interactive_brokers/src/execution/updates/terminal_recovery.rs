@@ -341,17 +341,11 @@ impl ExecutionSession {
         // Keep complete executions when another execution in the reply still awaits its fee. The
         // last retry reports an execution still without a fee at zero commission, as the live
         // stream does after `COMMISSION_REPORT_TIMEOUT`, so its fill is not lost.
-        let (_, unpaired) =
-            parse::fill_matcher().pair_executions(pending.executions.iter().cloned());
-        let fee_missing: Vec<_> = unpaired
-            .executions
-            .iter()
-            .filter(|data| parse::expects_commission_report(data))
-            .collect();
+        let unreported = unreported_executions(&pending.executions);
         let mut rows: Vec<_> = pending.executions.clone();
 
         if exhausted {
-            for data in fee_missing {
+            for data in unreported {
                 log::warn!(
                     "IB sent no commission report for execution {} of order {} before terminal recovery ended; reporting it with zero commission",
                     data.execution.execution_id,
@@ -367,14 +361,7 @@ impl ExecutionSession {
                 ));
             }
         } else {
-            let missing: AHashSet<_> = fee_missing
-                .iter()
-                .map(|data| &data.execution.execution_id)
-                .collect();
-            rows.retain(|row| match row {
-                Executions::ExecutionData(data) => !missing.contains(&data.execution.execution_id),
-                Executions::CommissionAndFeesReport(fee) => !missing.contains(&fee.execution_id),
-            });
+            remove_executions(&mut rows, &unreported);
         }
         let fills = if let Some(mut report) = pending.report.clone() {
             self.order_report_fills(&mut report, rows, get_atomic_clock_realtime().get_time_ns())

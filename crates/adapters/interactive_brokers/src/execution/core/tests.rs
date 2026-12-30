@@ -38739,6 +38739,115 @@ async fn test_ambiguous_cancel_recovers_the_fills_of_a_cancelled_listing(
     );
 }
 
+// An execution IB sends without its commission report leaves only its own fill for a later read:
+// the pass accepts the working order and books the others, each once
+#[rstest]
+#[tokio::test]
+async fn recovery_of_a_working_order_leaves_only_the_execution_without_commission() {
+    const ORDER_ID: i32 = 55;
+    const PERM_ID: i64 = 106;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let open = stock_order_frame_with_quantity(
+        ORDER_ID,
+        PERM_ID,
+        "Submitted",
+        false,
+        NATIVE_CLIENT_ID,
+        "DU123",
+        "O-WORKING",
+        "",
+        "",
+        "3",
+        0.0,
+        None,
+    );
+    let mut reads = 0;
+    let server = tokio::spawn(serve_order_lists_venue(
+        listener,
+        vec![open],
+        Vec::new(),
+        move |request_id| {
+            reads += 1;
+            let execution = |fill| {
+                stock_execution_frames(
+                    request_id,
+                    ORDER_ID as u64,
+                    PERM_ID as u64,
+                    "O-WORKING",
+                    NATIVE_CLIENT_ID as u64,
+                    fill,
+                )
+            };
+            let mut frames = execution(("0001.106.01", b"1", b"1"));
+            frames.pop();
+            let mut second = execution(("0001.107.01", b"1", b"2"));
+
+            // The first read lacks the second execution's commission report
+            if reads == 1 {
+                second.remove(1);
+            }
+            frames.extend(second);
+            frames
+        },
+        done_rx,
+    ));
+    let client = Arc::new(
+        Client::connect(&address.to_string(), NATIVE_CLIENT_ID)
+            .await
+            .unwrap(),
+    );
+    let mut fixture = SessionFixture::with_account(NATIVE_CLIENT_ID, "DU123");
+    fixture
+        .provider()
+        .insert_test_instrument(equity_aapl().into(), 265_598, 1);
+    let mut order =
+        create_tracked_order_context(ClientOrderId::from("O-WORKING"), equity_aapl().id);
+    order.perm_id = PERM_ID;
+    insert_tracked_order(fixture.orders(), ORDER_ID, order);
+    let tasks = TaskGroup::new();
+    fixture.set_venue(&client, tasks.spawner().unwrap());
+    let mut passes = Vec::new();
+
+    for _ in 0..2 {
+        process_recovery_gap(&fixture, Gap::Reconnected).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !tasks.all_finished() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        passes.push(
+            fixture
+                .events
+                .drain_events()
+                .iter()
+                .map(|event| match event {
+                    ExecutionEvent::Report(ExecutionReport::Fill(fill)) => {
+                        format!("{} {} {}", fill.trade_id, fill.last_qty, fill.commission)
+                    }
+                    event => event_label(event).to_string(),
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    client.disconnect().await;
+    done_tx.send(()).unwrap();
+    server.await.unwrap();
+
+    assert_eq!(
+        passes,
+        [
+            vec!["accepted", "0001.106.01 1 1.25 USD"],
+            vec!["0001.107.01 1 1.25 USD"],
+        ]
+    );
+    let state = fixture.orders().lock().unwrap();
+    assert_eq!(state.active_orders[&ORDER_ID].filled, Decimal::from(2));
+}
+
 // IB's lists carry no average fill price, so the engine books a listed fill that no execution
 // shows only at a limit price, or at an average an earlier status gave for the same quantity
 #[rstest]

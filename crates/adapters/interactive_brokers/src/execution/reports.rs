@@ -1372,6 +1372,28 @@ pub(super) async fn load_execution_contracts(
         .await;
 }
 
+// The executions of `rows` IB expects a commission report for and sent none
+pub(super) fn unreported_executions(rows: &[Executions]) -> Vec<ExecutionData> {
+    let (_, unpaired) = parse::fill_matcher().pair_executions(rows.iter().cloned());
+    unpaired
+        .executions
+        .into_iter()
+        .filter(parse::expects_commission_report)
+        .collect()
+}
+
+// Leaves `executions` and their commission reports out of `rows`
+pub(super) fn remove_executions(rows: &mut Vec<Executions>, executions: &[ExecutionData]) {
+    let ids: AHashSet<_> = executions
+        .iter()
+        .map(|data| &data.execution.execution_id)
+        .collect();
+    rows.retain(|row| match row {
+        Executions::ExecutionData(data) => !ids.contains(&data.execution.execution_id),
+        Executions::CommissionAndFeesReport(fee) => !ids.contains(&fee.execution_id),
+    });
+}
+
 const EXECUTION_COMMISSION_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 // Re-read once to fill fees that raced the first snapshot. Keep the original executions

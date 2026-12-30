@@ -126,7 +126,8 @@ pub(super) use super::{
     },
     reports::{
         FillReportCollector, IbReportClient, IbReportContext, OrderEvidence, execution_ids,
-        load_execution_contracts, merge_executions, reread_execution_commissions,
+        load_execution_contracts, merge_executions, remove_executions,
+        reread_execution_commissions, unreported_executions,
     },
     transform::{nautilus_order_to_ib_order, requested_display_size},
 };

@@ -251,10 +251,27 @@ impl OrderSnapshot {
         let (report, fills) = if snapshot.report().order_status.is_closed() {
             (snapshot, Vec::new())
         } else {
+            // As a terminal record does, this leaves out an execution still without its
+            // commission report, so it blocks no other fill. The retry of a pending record, the
+            // stream, or a later read books it
+            let unreported = unreported_executions(&self.executions);
+
+            for data in unreported.iter().filter(|data| {
+                data.execution.account == ib_account
+                    && target.matches_execution(&data.execution, client_id)
+            }) {
+                log::warn!(
+                    "IB sent no commission report for execution {} of order {}, so this recovery does not book it",
+                    data.execution.execution_id,
+                    order.client_order_id
+                );
+            }
+            let mut executions = self.executions.clone();
+            remove_executions(&mut executions, &unreported);
             session.order_details(
                 data,
                 completed,
-                &self.executions,
+                &executions,
                 target,
                 Some(order.instrument_id),
                 ts_init,
