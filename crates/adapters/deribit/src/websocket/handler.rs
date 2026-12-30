@@ -83,7 +83,8 @@ use super::{
         DeribitJsonRpcRequest, DeribitJsonRpcResponse, DeribitOrderMsg, DeribitOrderParams,
         DeribitOrderResponse, DeribitPerpetualMsg, DeribitPortfolioMsg, DeribitQuoteMsg,
         DeribitSubscribeParams, DeribitTickerMsg, DeribitTradeMsg, DeribitUserTradeMsg,
-        DeribitVolatilityIndexMsg, DeribitWsMessage, NautilusWsMessage, parse_raw_message,
+        DeribitUserTradeNotification, DeribitVolatilityIndexMsg, DeribitWsMessage,
+        NautilusWsMessage, parse_raw_message,
     },
     parse::{
         OrderEventType, determine_order_event_type, parse_book_depth, parse_book_msg,
@@ -1668,6 +1669,33 @@ impl DeribitWsFeedHandler {
         }
     }
 
+    fn process_user_trades(&mut self, data: &RawValue, ts_init: UnixNanos) {
+        // Deribit can also send one trade as a bare object
+        let rows =
+            serde_json::from_str::<Vec<&RawValue>>(data.get()).unwrap_or_else(|_| vec![data]);
+        let mut trades = Vec::with_capacity(rows.len());
+
+        for row in rows {
+            match DeribitUserTradeNotification::deserialize(row) {
+                Ok(trade) => trades.push(trade),
+                Err(e) => {
+                    let fields: serde_json::Value =
+                        serde_json::from_str(row.get()).unwrap_or_default();
+                    let detail = format!(
+                        "trade_id={}, order_id={}, instrument_name={}: {e}",
+                        fields["trade_id"], fields["order_id"], fields["instrument_name"],
+                    );
+                    log::warn!("Skipping unreadable user trade {detail:.512}");
+                }
+            }
+        }
+
+        log::debug!("Received {} user trade updates", trades.len());
+
+        let outgoing = self.route_user_trades(&trades, ts_init);
+        self.pending_outgoing.extend(outgoing);
+    }
+
     fn process_portfolio(&mut self, data: &str, ts_init: UnixNanos) -> Option<NautilusWsMessage> {
         let Some(account_id) = self.account_id else {
             log::warn!("Cannot parse portfolio: account_id not set");
@@ -2796,32 +2824,12 @@ impl DeribitWsFeedHandler {
                             }
                         }
                         DeribitWsChannel::UserTrades => {
-                            // Handle both array and single object responses
-                            let trades_result =
-                                serde_json::from_str::<Vec<DeribitUserTradeMsg>>(data.get())
-                                    .or_else(|_| {
-                                        serde_json::from_str::<DeribitUserTradeMsg>(data.get())
-                                            .map(|trade| vec![trade])
-                                    });
-
-                            match trades_result {
-                                Ok(trades) => {
-                                    log::debug!("Received {} user trade updates", trades.len());
-
-                                    if self.account_id.is_none() {
-                                        log::warn!("Cannot parse user trades: account_id not set");
-                                        return Some(NautilusWsMessage::Raw(data.clone()));
-                                    }
-
-                                    let outgoing = self.route_user_trades(&trades, ts_init);
-                                    if !outgoing.is_empty() {
-                                        self.pending_outgoing.extend(outgoing);
-                                    }
-                                }
-                                Err(e) => {
-                                    log::warn!("Failed to deserialize user trades: {e}");
-                                }
+                            if self.account_id.is_none() {
+                                log::warn!("Cannot parse user trades: account_id not set");
+                                return Some(NautilusWsMessage::Raw(data.clone()));
                             }
+
+                            self.process_user_trades(data, ts_init);
                         }
                         DeribitWsChannel::UserPortfolio => {
                             return self.process_portfolio(data.get(), ts_init);
@@ -4709,8 +4717,14 @@ mod tests {
     }
 
     #[rstest]
+    #[case::ordinary(None, LiquiditySide::Taker)]
+    #[case::missing_order_type(Some("order_type"), LiquiditySide::Taker)]
+    #[case::missing_liquidity(Some("liquidity"), LiquiditySide::NoLiquiditySide)]
     #[tokio::test]
-    async fn tracked_fast_fill_synthesizes_accepted_before_filled() {
+    async fn tracked_fast_fill_synthesizes_accepted_before_filled(
+        #[case] omitted: Option<&str>,
+        #[case] liquidity_side: LiquiditySide,
+    ) {
         let mut handler = routing_test_handler();
         let client_order_id = ClientOrderId::from("O-19700101-000000-001-001-1");
         let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
@@ -4757,10 +4771,15 @@ mod tests {
                 .accepted
         );
 
+        let mut trade = trade_data();
+        if let Some(field) = omitted {
+            trade.as_object_mut().unwrap().remove(field).unwrap();
+        }
+
         handler
             .process_raw_message(&subscription(
                 "user.trades.any.any.raw",
-                &serde_json::json!([trade_data()]),
+                &serde_json::json!([trade]),
             ))
             .await;
 
@@ -4778,7 +4797,7 @@ mod tests {
                     && event.order_type == OrderType::Market
                     && event.last_qty.to_string() == "2"
                     && event.last_px.to_string() == "203.8"
-                    && event.liquidity_side == LiquiditySide::Taker
+                    && event.liquidity_side == liquidity_side
                     && event.commission == Some(Money::from("0.00073602 USDT"))
         ));
         assert!(handler.pending_outgoing.is_empty());
@@ -4793,16 +4812,114 @@ mod tests {
         assert!(handler.pending_outgoing.is_empty());
     }
 
+    #[tokio::test]
+    async fn user_trades_without_account_return_raw_data() {
+        let mut handler = routing_test_handler();
+        handler.account_id = None;
+        let mixed = load_test_json("ws_user_trades_mixed.json");
+        let expected: serde_json::Value = serde_json::from_str(&mixed).unwrap();
+
+        let Some(NautilusWsMessage::Raw(raw)) = handler.process_raw_message(&mixed).await else {
+            panic!("expected raw user trades");
+        };
+
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(raw.get()).unwrap(),
+            expected["params"]["data"]
+        );
+        assert!(handler.pending_outgoing.is_empty());
+    }
+
+    #[tokio::test]
+    async fn mixed_user_trades_keep_valid_fills_and_recover_corrected_trade_once() {
+        let mut handler = routing_test_handler();
+        let ts_init = UnixNanos::from(1_790_000_542_310_000_000);
+        handler.clock = Box::leak(Box::new(AtomicTime::new(false, ts_init)));
+        let venue_order_id = VenueOrderId::from("BTC-104817402701");
+        handler.reported_order_ids.add(venue_order_id);
+        let mixed = load_test_json("ws_user_trades_mixed.json");
+        let replay = load_test_json("ws_user_trades_replay.json");
+        for frame in [&mixed, &mixed, &replay, &replay] {
+            assert!(handler.process_raw_message(frame).await.is_none());
+        }
+
+        let [
+            NautilusWsMessage::FillReports(first),
+            NautilusWsMessage::FillReports(corrected),
+        ] = handler.pending_outgoing.make_contiguous()
+        else {
+            panic!("expected two fill batches");
+        };
+
+        let [missing, ordinary] = first.as_slice() else {
+            panic!("expected both valid siblings");
+        };
+
+        let [repaired] = corrected.as_slice() else {
+            panic!("expected only the corrected fill");
+        };
+
+        for fill in [missing, ordinary, repaired] {
+            assert_eq!(fill.account_id, AccountId::from("DERIBIT-001"));
+            assert_eq!(
+                fill.instrument_id,
+                InstrumentId::from("BTC-PERPETUAL.DERIBIT")
+            );
+            assert_eq!(fill.venue_order_id, venue_order_id);
+            assert_eq!(
+                fill.client_order_id,
+                Some(ClientOrderId::from("O-19700101-000000-001-001-1"))
+            );
+            assert_eq!(fill.venue_position_id, None);
+            assert_eq!(fill.order_side, OrderSide::Buy);
+            assert_eq!(fill.ts_init, ts_init);
+        }
+
+        assert_eq!(missing.trade_id, TradeId::from("307519301"));
+        assert_eq!(missing.last_qty, Quantity::from("250"));
+        assert_eq!(missing.last_px, Price::from("46512.5"));
+        assert_eq!(missing.commission, Money::from("0.00000269 BTC"));
+        assert_eq!(missing.liquidity_side, LiquiditySide::NoLiquiditySide);
+        assert_eq!(missing.ts_event, UnixNanos::from_millis(1_790_000_542_307));
+        assert_eq!(ordinary.trade_id, TradeId::from("307519303"));
+        assert_eq!(ordinary.last_qty, Quantity::from("50"));
+        assert_eq!(ordinary.last_px, Price::from("46513.5"));
+        assert_eq!(ordinary.commission, Money::from("-0.00000012 BTC"));
+        assert_eq!(ordinary.liquidity_side, LiquiditySide::Maker);
+        assert_eq!(ordinary.ts_event, UnixNanos::from_millis(1_790_000_542_309));
+        assert_eq!(repaired.trade_id, TradeId::from("307519302"));
+        assert_eq!(repaired.last_qty, Quantity::from("100"));
+        assert_eq!(repaired.last_px, Price::from("46513.0"));
+        assert_eq!(repaired.commission, Money::zero(Currency::BTC()));
+        assert_eq!(repaired.liquidity_side, LiquiditySide::Taker);
+        assert_eq!(repaired.ts_event, UnixNanos::from_millis(1_790_000_542_308));
+    }
+
     #[rstest]
-    #[case::blank_currency("fee_currency", "")]
-    #[case::unknown_currency("fee_currency", "UNREGISTERED-FEE")]
-    #[case::empty_order_id("order_id", "")]
-    #[case::empty_trade_id("trade_id", "")]
-    #[case::whitespace_label("label", " ")]
+    #[case::blank_currency("fee_currency", Some("".into()))]
+    #[case::unknown_currency("fee_currency", Some("UNREGISTERED-FEE".into()))]
+    #[case::empty_order_id("order_id", Some("".into()))]
+    #[case::empty_trade_id("trade_id", Some("".into()))]
+    #[case::whitespace_label("label", Some(" ".into()))]
+    #[case::uncached_instrument("instrument_name", Some("UNKNOWN".into()))]
+    #[case::missing_price("price", None)]
+    #[case::null_price("price", Some(serde_json::Value::Null))]
+    #[case::empty_price("price", Some("".into()))]
+    #[case::missing_amount("amount", None)]
+    #[case::null_amount("amount", Some(serde_json::Value::Null))]
+    #[case::empty_amount("amount", Some("".into()))]
+    #[case::zero_amount("amount", Some(0.into()))]
+    #[case::rounded_amount("amount", Some("0.4".into()))]
+    #[case::missing_fee("fee", None)]
+    #[case::null_fee("fee", Some(serde_json::Value::Null))]
+    #[case::empty_fee("fee", Some("".into()))]
+    #[case::invalid_fee("fee", Some("bad".into()))]
+    #[case::unrepresentable_fee("fee", Some("79228162514264337593543950335".into()))]
+    #[case::overflow("timestamp", Some(18_446_744_073_710_u64.into()))]
     #[tokio::test]
     async fn invalid_trade_leaves_tracked_fill_available_for_replay(
         #[case] field: &str,
-        #[case] value: &str,
+        #[case] value: Option<serde_json::Value>,
     ) {
         let mut handler = routing_test_handler();
         let client_order_id = ClientOrderId::from("O-19700101-000000-001-001-1");
@@ -4827,7 +4944,17 @@ mod tests {
 
         let corrected_trade = trade_data();
         let mut invalid_trade = corrected_trade.clone();
-        invalid_trade[field] = serde_json::json!(value);
+        match value {
+            Some(value) => invalid_trade[field] = value,
+            None => {
+                invalid_trade
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(field)
+                    .unwrap();
+            }
+        }
+
         let mut other_trade = corrected_trade.clone();
         other_trade["order_id"] = serde_json::json!("ETH-584830575");
         other_trade["trade_id"] = serde_json::json!("ETH-2696069");

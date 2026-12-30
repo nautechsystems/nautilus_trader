@@ -351,6 +351,9 @@ async fn handle_get_instrument(
             })
         }
         Some("BTC_USDT") => load_json("http_get_instrument_spot.json"),
+        Some("ETH_USDC-IBUT-29JAN27-1000_1400_1700") => {
+            load_json("http_get_instrument_option_combo.json")
+        }
         _ => load_json("http_get_instrument.json"),
     };
 
@@ -1997,6 +2000,42 @@ async fn test_external_fill_before_status_reports_opening_status_first() {
     assert_valid_fill(fill);
     assert_eq!(actual.order_status, OrderStatus::Filled);
     assert_eq!(actual.filled_qty, Quantity::from("10"));
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_option_combo_fill_keeps_negative_price() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument_id = InstrumentId::from("ETH_USDC-IBUT-29JAN27-1000_1400_1700.DERIBIT");
+    let mut config = create_test_exec_config(addr);
+    config.load_ids = Some(vec![instrument_id]);
+    let (mut client, mut rx, cache) = create_test_execution_client_with_config(config);
+    add_test_account_to_cache(&cache, client.account_id());
+    client.connect().await.unwrap();
+
+    *state.notification.lock().await = Some(load_json("ws_user_trades_option_combo.json"));
+
+    let event = recv_until(&mut rx, |event| {
+        matches!(event, ExecutionEvent::Report(ExecutionReport::Fill(_)))
+    })
+    .await;
+
+    let ExecutionEvent::Report(ExecutionReport::Fill(fill)) = event else {
+        unreachable!();
+    };
+
+    assert_eq!(fill.account_id, client.account_id());
+    assert_eq!(fill.instrument_id, instrument_id);
+    assert_eq!(fill.venue_order_id, VenueOrderId::from("USDC-104817402901"));
+    assert_eq!(fill.trade_id, TradeId::from("USDC-307519401"));
+    assert_eq!(fill.client_order_id, Some(ClientOrderId::from("O-COMBO")));
+    assert_eq!(fill.order_side, OrderSide::Sell);
+    assert_eq!(fill.last_qty, Quantity::from("0.3"));
+    assert_eq!(fill.last_px, Price::from("-192.6"));
+    assert_eq!(fill.commission, Money::from("0.01380000 USDC"));
+    assert_eq!(fill.liquidity_side, LiquiditySide::Maker);
+    assert_eq!(fill.ts_event, UnixNanos::from_millis(1_798_594_144_048));
     client.disconnect().await.unwrap();
 }
 
@@ -4802,6 +4841,43 @@ async fn test_request_fill_reports_fails_in_scope_historical_miss() {
     assert_eq!(scoped.len(), 1);
     assert_valid_fill(&scoped[0]);
     assert!(uncached.to_string().contains("ETH-PERPETUAL.DERIBIT"));
+}
+
+#[rstest]
+#[case::missing_price("price", None, "missing field `price`")]
+#[case::missing_amount("amount", None, "missing field `amount`")]
+#[case::missing_fee("fee", None, "missing field `fee`")]
+#[case::invalid_fee("fee", Some("bad"), "Invalid decimal")]
+#[case::rounded_amount("amount", Some("0.4"), "rounds to zero at precision 0")]
+#[tokio::test]
+async fn test_invalid_trade_economics_fail_fill_reports(
+    #[case] field: &str,
+    #[case] value: Option<&str>,
+    #[case] reason: &str,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let client = cached_http_client(addr).await;
+    let mut invalid = bad_btc_trade(CORRECTED_FEE);
+    match value {
+        Some(value) => invalid[field] = json!(value),
+        None => {
+            invalid.as_object_mut().unwrap().remove(field).unwrap();
+        }
+    }
+
+    *state.user_trades_result.lock().await = trades_result(&[valid_btc_trade(), invalid]);
+
+    for instrument in [Some(test_instrument_id()), None] {
+        let error = client
+            .request_fill_reports(AccountId::from("DERIBIT-001"), instrument, None, None)
+            .await
+            .expect_err("a malformed required trade must fail the whole request");
+
+        assert!(
+            error.root_cause().to_string().contains(reason),
+            "error was {error:#}"
+        );
+    }
 }
 
 #[rstest]

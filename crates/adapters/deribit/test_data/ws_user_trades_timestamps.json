@@ -1,0 +1,51 @@
+{
+  "jsonrpc": "2.0",
+  "method": "subscription",
+  "params": {
+    "channel": "user.trades.any.any.raw",
+    "data": [
+      {
+        "trade_seq": 74405,
+        "trade_id": "48079262",
+        "timestamp": 18446744073709,
+        "tick_direction": 2,
+        "state": "filled",
+        "reduce_only": false,
+        "price": 8947,
+        "post_only": false,
+        "order_type": "limit",
+        "order_id": "4008978075",
+        "matching_id": null,
+        "mark_price": 8970.03,
+        "liquidity": "T",
+        "instrument_name": "BTC-PERPETUAL",
+        "index_price": 8953.53,
+        "fee_currency": "BTC",
+        "fee": 0.00049961,
+        "direction": "sell",
+        "amount": 8940
+      },
+      {
+        "trade_seq": 74406,
+        "trade_id": "48079263",
+        "timestamp": 18446744073710,
+        "tick_direction": 2,
+        "state": "filled",
+        "reduce_only": false,
+        "price": 8947,
+        "post_only": false,
+        "order_type": "limit",
+        "order_id": "4008978075",
+        "matching_id": null,
+        "mark_price": 8970.03,
+        "liquidity": "T",
+        "instrument_name": "BTC-PERPETUAL",
+        "index_price": 8953.53,
+        "fee_currency": "BTC",
+        "fee": 0.00049961,
+        "direction": "sell",
+        "amount": 8940
+      }
+    ]
+  }
+}

@@ -410,6 +410,10 @@ for the first change after a quiet period. See the [Deribit JSON-RPC changelog](
 The adapter receives fills as separate trade records on `user.trades.any.any.raw`, a channel
 outside the announced 10 ms rule.
 
+The adapter decodes each trade in a notification separately. It skips a trade that it cannot read, logs a
+warning with the reason, and still processes the other trades. It accepts a trade without `order_type`
+or `liquidity`. Without `liquidity`, the fill has no liquidity side.
+
 A fill can arrive before the first status of an order that this client did not submit. The adapter
 holds the fill until that status arrives, so that Nautilus creates the order before it applies the
 fill. Without a status, it releases the fill after about 500 ms, or earlier on a reconnect, a stop,

@@ -34,6 +34,23 @@ Public and private trade, combo-leg, and order-response fixtures include synthet
 Parser tests verify that the adapter uses the standard order and trade IDs, timestamps in
 milliseconds, and exact financial values. An empty `label` maps to an absent Nautilus client order ID.
 
+## Private trades
+
+- `ws_user_trades_mixed.json` adapts `ws_user_trades_extra_fields.json` into a synthetic batch.
+  The first trade omits `order_type` and `liquidity`, the second has a null fee, and the third
+  has a maker rebate. The client skips the second trade and emits the other two fills in order,
+  the first without a liquidity side.
+- `ws_user_trades_replay.json` repeats the second trade as a single object with a numeric zero fee.
+  The client emits the corrected fill once even when it receives the replay twice.
+- `ws_user_trades_timestamps.json` adapts the [Deribit private trade example](https://docs.deribit.com/subscriptions/user/usertradeskindcurrencyinterval.md)
+  to `BTC-PERPETUAL`. The two synthetic trades use the last millisecond that fits in unsigned
+  64-bit nanoseconds and the next millisecond.
+
+- `ws_user_trades_option_combo.json` contains one synthetic sell of 0.3 at a negative price in USDC. It follows
+  the shape of a private combo trade that Deribit Testnet sent on 2026-12-30 UTC.
+  `http_get_instrument_option_combo.json` captures the `public/get_instrument` response for its
+  instrument, `ETH_USDC-IBUT-29JAN27-1000_1400_1700`, on the same day.
+
 ## Account currencies
 
 Instrument definitions supply the currency codes, and account summaries supply balances and margins by

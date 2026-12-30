@@ -937,7 +937,13 @@ fn parse_deribit_trigger_type(msg: &DeribitOrderMsg, order_type: OrderType) -> O
 ///
 /// # Errors
 ///
-/// Returns an error if the trade data cannot be parsed.
+/// Returns an error if:
+///
+/// - `order_id`, `trade_id`, `direction`, or `fee_currency` is invalid.
+/// - A nonempty `label` is not a valid client order ID.
+/// - `price`, `amount`, or `fee` cannot be represented.
+/// - `amount` is zero or rounds to zero at the instrument's size precision.
+/// - Converting `timestamp` from milliseconds to nanoseconds overflows `u64`.
 pub fn parse_user_trade_msg(
     msg: &DeribitUserTradeMsg,
     instrument: &InstrumentAny,
@@ -981,6 +987,13 @@ pub fn parse_user_trade_msg(
     let size_precision = instrument.size_precision();
 
     let last_qty = Quantity::from_decimal_dp(msg.amount, size_precision)?;
+    if last_qty.is_zero() {
+        anyhow::bail!(
+            "Deribit fill amount {} rounds to zero at precision {size_precision}",
+            msg.amount
+        );
+    }
+
     let last_px = Price::from_decimal_dp(msg.price, price_precision)?;
 
     let liquidity_side = match msg.liquidity.as_str() {
@@ -1001,7 +1014,11 @@ pub fn parse_user_trade_msg(
         .transpose()
         .context("invalid Deribit fill label")?;
 
-    let ts_event = UnixNanos::new(msg.timestamp * NANOSECONDS_IN_MILLISECOND);
+    let ts_event = msg
+        .timestamp
+        .checked_mul(NANOSECONDS_IN_MILLISECOND)
+        .map(UnixNanos::new)
+        .context("Deribit fill timestamp overflows nanoseconds")?;
 
     Ok(FillReport::new(
         account_id,
@@ -3100,6 +3117,25 @@ mod tests {
         assert_eq!(
             fill.client_order_id.as_ref().map(ClientOrderId::as_str),
             expected
+        );
+    }
+
+    #[rstest]
+    fn test_parse_user_trade_msg_timestamp_boundary() {
+        let [last, overflow]: [DeribitUserTradeMsg; 2] =
+            parse_notification_data("ws_user_trades_timestamps.json");
+        let instrument = test_perpetual_instrument();
+        let account_id = AccountId::from("DERIBIT-001");
+        let ts_init = UnixNanos::new(1_590_484_255_887_000_000);
+
+        let fill = parse_user_trade_msg(&last, &instrument, account_id, ts_init).unwrap();
+        let error = parse_user_trade_msg(&overflow, &instrument, account_id, ts_init).unwrap_err();
+
+        assert_eq!(fill.ts_event, UnixNanos::new(18_446_744_073_709_000_000));
+        assert_eq!(fill.ts_init, ts_init);
+        assert_eq!(
+            error.to_string(),
+            "Deribit fill timestamp overflows nanoseconds"
         );
     }
 
