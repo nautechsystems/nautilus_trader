@@ -9,6 +9,12 @@ responses on 2026-12-29 UTC (`usOut`). Each response includes one entry in `tick
 - **Inverse** [`BTC-29JAN27-48000-C`](http_get_instrument_option_inverse.json)
 - **Linear** [`BTC_USDC-29JAN27-48000-C`](http_get_instrument_option_linear.json)
 
+## Native spot instrument
+
+`http_get_instrument_spot.json` captures the 2026-12-30 UTC Deribit Testnet response to
+`public/get_instrument` for `BTC_USDT`. The response omits `is_cbe_routed` and `is_csr`, which
+identifies the pair as not routed to Coinbase at capture time.
+
 ## Funding rate history
 
 `http_get_funding_rate_history.json` captures the 2026-12-23 Deribit Testnet response to

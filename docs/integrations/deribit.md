@@ -708,6 +708,8 @@ For the following cases, the adapter queues `OrderDenied` and returns `Ok(())` w
 - `UNSUPPORTED_QUOTE_QUANTITY` for a quote quantity in unsupported units.
 - `UNSUPPORTED_REDUCE_ONLY` for a reduce-only spot order.
 - `UNSUPPORTED_TIME_IN_FORCE: FOK` for a spot market-style order with `FOK`.
+- `UNSUPPORTED_TIME_IN_FORCE: <value>` for a non-routed spot market-style order with `DAY`,
+  `AT_THE_OPEN`, or `AT_THE_CLOSE`.
 - `UNSUPPORTED_TIME_IN_FORCE: <value>` for a derivative market-style order with any value other than
   `GTC` or `GTD`.
 - `VALIDATION_FAILED: Deribit does not support display_qty` for an explicit display quantity.
@@ -795,8 +797,12 @@ Market-style orders (`MARKET`, `STOP_MARKET`, and `MARKET_IF_TOUCHED`) follow th
   A Nautilus `MARKET` order cannot use `GTD`.
 - **Derivatives with any other value**: the adapter denies the order. Deribit refuses `immediate_or_cancel`
   and `fill_or_kill` on these types. To use `IOC` or `FOK`, submit a `LIMIT` order.
-- **Spot**: the adapter omits `time_in_force` on orders that pass validation, including `IOC`. It denies
-  `FOK` locally because omitting the field would lose the fill-or-kill guarantee.
+- **Spot with `GTC` or `IOC`**: the adapter omits `time_in_force` on orders that pass validation.
+- **Spot with `FOK`**: the adapter denies the order locally because omitting the field would lose the
+  fill-or-kill guarantee.
+- **Spot with `DAY`, `AT_THE_OPEN`, or `AT_THE_CLOSE`**: the adapter denies the order locally because
+  omitting the field would lose the session or auction constraint. [Routed pairs](#spot) report
+  their own reasons.
 
 For spot `MARKET` orders, Deribit accepts an omitted `time_in_force` on both routes. It also
 accepts `good_til_cancelled` on its own matching engine and `immediate_or_cancel` on the Coinbase

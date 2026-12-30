@@ -336,24 +336,25 @@ async fn handle_get_instrument(
         .and_then(|value| value.get("instrument_name"))
         .and_then(Value::as_str);
 
-    let mut data = if name == Some("BTC_USDC") {
-        let mut spot = load_json("http_get_instrument_routed_spot.json");
-        if let Some(tick) = state.spot_tick_size.lock().await.clone() {
-            spot["tick_size"] = tick;
-        }
+    let mut data = match name {
+        Some("BTC_USDC") => {
+            let mut spot = load_json("http_get_instrument_routed_spot.json");
+            if let Some(tick) = state.spot_tick_size.lock().await.clone() {
+                spot["tick_size"] = tick;
+            }
 
-        json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": spot,
-            "usOut": 1_765_297_564_479_750_u64,
-            "testnet": true
-        })
-    } else {
-        let mut future = load_json("http_get_instrument.json");
-        future["id"] = json!(id);
-        future
+            json!({
+                "jsonrpc": "2.0",
+                "result": spot,
+                "usOut": 1_765_297_564_479_750_u64,
+                "testnet": true
+            })
+        }
+        Some("BTC_USDT") => load_json("http_get_instrument_spot.json"),
+        _ => load_json("http_get_instrument.json"),
     };
+
+    data["id"] = json!(id);
 
     if let Some(name) = name
         && let Some(result) = data.get_mut("result")
@@ -3419,6 +3420,105 @@ async fn test_market_style_unsupported_time_in_force_denies_before_sending(
 
     assert_eq!(events, expected);
     assert_eq!(labels, [Value::from("control")]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_native_spot_market_style_session_time_in_force_denies_before_sending(
+    #[values(OrderType::Market, OrderType::StopMarket, OrderType::MarketIfTouched)]
+    order_type: OrderType,
+    #[values(TimeInForce::Day, TimeInForce::AtTheOpen, TimeInForce::AtTheClose)] tif: TimeInForce,
+    #[values(false, true)] batch: bool,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let instrument_id = InstrumentId::from("BTC_USDT.DERIBIT");
+    let mut config = create_test_exec_config(addr);
+    config.load_ids = Some(vec![instrument_id]);
+    let (mut client, mut rx, cache) = create_test_execution_client_with_config(config);
+    add_test_account_to_cache(&cache, client.account_id());
+    client.connect().await.unwrap();
+
+    let add_order = |id, order_type, tif| {
+        let order = OrderTestBuilder::new(order_type)
+            .trader_id(test_trader_id())
+            .strategy_id(test_strategy_id())
+            .instrument_id(instrument_id)
+            .client_order_id(id)
+            .quantity(Quantity::from("0.0003"))
+            .price(Price::from("41000"))
+            .trigger_price(Price::from("42000"))
+            .trigger_type(TriggerType::IndexPrice)
+            .time_in_force(tif)
+            .build();
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+        order
+    };
+
+    let denied_id = ClientOrderId::from("session-tif");
+    let denied = add_order(denied_id, order_type, tif);
+    let mut expected = Vec::new();
+
+    if batch {
+        let valid_id = ClientOrderId::from("supported-tif");
+        let valid = add_order(valid_id, OrderType::Limit, TimeInForce::Gtc);
+
+        client
+            .submit_order_list(submit_order_list_command("spot-list", &[valid, denied]))
+            .unwrap();
+        expected.push((valid_id, "ORDER_LIST_DENIED: spot-list".to_string()));
+    } else {
+        client.submit_order(submit_order_command(&denied)).unwrap();
+    }
+
+    expected.push((denied_id, format!("UNSUPPORTED_TIME_IN_FORCE: {tif}")));
+
+    let events = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|event| match event {
+            ExecutionEvent::Order(OrderEventAny::Denied(denied)) => {
+                assert_eq!(denied.instrument_id, instrument_id);
+                Some((denied.client_order_id, denied.reason.to_string()))
+            }
+            ExecutionEvent::Order(event) => panic!("Expected only denials, was {event:?}"),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+
+    // The later request proves the server had the chance to receive an earlier one
+    let control_id = ClientOrderId::from("control");
+    let control = add_order(control_id, OrderType::Limit, TimeInForce::Gtc);
+    client.submit_order(submit_order_command(&control)).unwrap();
+    wait_for_command_requests(&state.command_request_count, 1).await;
+    client.disconnect().await.unwrap();
+    wait_until_async(
+        || async { *state.connection_count.lock().await == 0 },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let labels = state
+        .command_requests
+        .lock()
+        .await
+        .iter()
+        .map(|request| request["params"]["label"].clone())
+        .collect::<Vec<_>>();
+
+    let later_event = std::iter::from_fn(|| rx.try_recv().ok()).find(|event| {
+        matches!(event, ExecutionEvent::Order(event) if event.client_order_id() != control_id)
+    });
+
+    let statuses = expected
+        .iter()
+        .map(|(id, _)| cache.borrow().order(id).unwrap().status())
+        .collect::<Vec<_>>();
+
+    assert_eq!(events, expected);
+    assert_eq!(statuses, vec![OrderStatus::Initialized; expected.len()]);
+    assert_eq!(labels, [Value::from("control")]);
+    assert!(later_event.is_none(), "{later_event:?}");
 }
 
 #[rstest]

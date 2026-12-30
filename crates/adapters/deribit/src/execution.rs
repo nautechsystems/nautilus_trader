@@ -2981,14 +2981,20 @@ mod tests {
     #[rstest]
     #[case(true)]
     #[case(false)]
-    fn all_spot_rejects_gtd(#[case] routed: bool) {
+    fn all_spot_rejects_gtd(
+        #[case] routed: bool,
+        #[values(OrderType::Limit, OrderType::StopMarket, OrderType::MarketIfTouched)]
+        order_type: OrderType,
+    ) {
         let (client, _, _) = submission_test_rig(TimeInForce::Gtc);
         let instrument = spot_instrument(routed);
         client.http_client.cache_instruments(&[instrument]);
-        let order = OrderTestBuilder::new(OrderType::Limit)
+        let order = OrderTestBuilder::new(order_type)
             .instrument_id(InstrumentId::from("BTC_USDC.DERIBIT"))
             .quantity(Quantity::from("0.0042"))
             .price(Price::from("45000.25"))
+            .trigger_price(Price::from("46000.50"))
+            .trigger_type(TriggerType::LastPrice)
             .time_in_force(TimeInForce::Gtd)
             .expire_time(UnixNanos::from(1_800_000_000_000_000_000))
             .build();
@@ -3173,6 +3179,27 @@ mod tests {
         false,
         "UNSUPPORTED_TIME_IN_FORCE: FOK"
     )]
+    #[case::ordinary_market_at_the_open(
+        spot_instrument(false),
+        OrderType::Market,
+        TimeInForce::AtTheOpen,
+        false,
+        "UNSUPPORTED_TIME_IN_FORCE: AT_THE_OPEN"
+    )]
+    #[case::ordinary_stop_market_at_the_close(
+        spot_instrument(false),
+        OrderType::StopMarket,
+        TimeInForce::AtTheClose,
+        false,
+        "UNSUPPORTED_TIME_IN_FORCE: AT_THE_CLOSE"
+    )]
+    #[case::ordinary_market_if_touched_day(
+        spot_instrument(false),
+        OrderType::MarketIfTouched,
+        TimeInForce::Day,
+        false,
+        "UNSUPPORTED_TIME_IN_FORCE: DAY"
+    )]
     #[case::routed_market_fok(
         spot_instrument(true),
         OrderType::Market,
@@ -3186,6 +3213,27 @@ mod tests {
         TimeInForce::Gtc,
         true,
         "UNSUPPORTED_REDUCE_ONLY"
+    )]
+    #[case::ordinary_market_reduce_only(
+        spot_instrument(false),
+        OrderType::Market,
+        TimeInForce::Gtc,
+        true,
+        "UNSUPPORTED_REDUCE_ONLY"
+    )]
+    #[case::ordinary_market_ioc_reduce_only(
+        spot_instrument(false),
+        OrderType::Market,
+        TimeInForce::Ioc,
+        true,
+        "UNSUPPORTED_REDUCE_ONLY"
+    )]
+    #[case::ordinary_market_day_reduce_only(
+        spot_instrument(false),
+        OrderType::Market,
+        TimeInForce::Day,
+        true,
+        "UNSUPPORTED_TIME_IN_FORCE: DAY"
     )]
     #[case::routed_reduce_only(
         spot_instrument(true),
