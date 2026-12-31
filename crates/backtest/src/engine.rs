@@ -72,9 +72,7 @@ use nautilus_model::{
 #[cfg(feature = "streaming")]
 use nautilus_persistence::catalog::worker::CatalogReadTimeout;
 use nautilus_portfolio::portfolio::is_snapshot_timer;
-#[cfg(feature = "python")]
-use nautilus_system::trader::Trader;
-use nautilus_system::{config::NautilusKernelConfig, kernel::NautilusKernel};
+use nautilus_system::{config::NautilusKernelConfig, kernel::NautilusKernel, trader::Trader};
 use nautilus_trading::{
     ExecutionAlgorithm, ExecutionAlgorithmNative,
     strategy::{MarketExitStopErrors, Strategy, StrategyNative},
@@ -713,7 +711,7 @@ impl BacktestEngine {
     where
         T: DataActor + DataActorNative + Component + Debug + 'static,
     {
-        self.kernel.trader.borrow_mut().add_actor(actor)
+        Trader::add_actor_with_callbacks(&self.kernel.trader, actor)
     }
 
     /// Adds the given actors to the backtest engine. Stops at the first error.
@@ -741,7 +739,7 @@ impl BacktestEngine {
     where
         T: Strategy + StrategyNative + DataActorNative + Component + Debug + 'static,
     {
-        self.kernel.trader.borrow_mut().add_strategy(strategy)
+        Trader::add_strategy_with_callbacks(&self.kernel.trader, strategy)
     }
 
     /// Adds the given strategies to the backtest engine. Stops at the first error.
@@ -768,10 +766,7 @@ impl BacktestEngine {
     where
         T: ExecutionAlgorithm + ExecutionAlgorithmNative + Component + Debug + 'static,
     {
-        self.kernel
-            .trader
-            .borrow_mut()
-            .add_exec_algorithm(exec_algorithm)
+        Trader::add_exec_algorithm_with_callbacks(&self.kernel.trader, exec_algorithm)
     }
 
     /// Adds the given execution algorithms to the backtest engine. Stops at the first error.
@@ -1076,6 +1071,27 @@ impl BacktestEngine {
         }
 
         self.drain_startup_data_commands()?;
+
+        let trader_state = self.kernel.trader.borrow().state();
+        if trader_state != ComponentState::Running {
+            let state_err = anyhow::anyhow!(
+                "Trader expected RUNNING after startup callbacks, was {trader_state}"
+            );
+
+            if actor::callback_failure().is_none() {
+                self.abort_run();
+            }
+
+            if let Err(stop_err) = self.kernel.stop_trader_after_start_failure() {
+                anyhow::bail!(
+                    "{state_err}; failed to stop active components after aborted startup: \
+                     {stop_err:#}"
+                );
+            }
+
+            return Err(state_err);
+        }
+
         self.log_pre_run();
         Ok(())
     }
@@ -1774,7 +1790,7 @@ impl BacktestEngine {
         self.kernel.clock.borrow_mut().reset();
         self.kernel.reset_run_state();
 
-        let trader_reset = self.kernel.trader.borrow_mut().reset_backtest();
+        let trader_reset = Trader::reset_backtest_with_callbacks(&self.kernel.trader);
         if let Err(e) = &trader_reset {
             log::error!("Error resetting trader: {e:?}");
         }
@@ -1910,7 +1926,7 @@ impl BacktestEngine {
 
         let stop_result = self.kernel.stop_trader_after_start_failure();
         // Cancel managed exits and stop components that an interrupted or deferred stop left running
-        let residual_result = self.kernel.trader.borrow_mut().stop_components();
+        let residual_result = Trader::stop_components_with_callbacks(&self.kernel.trader);
         stop_result.and(residual_result)
     }
 
@@ -1972,7 +1988,7 @@ impl BacktestEngine {
     ///
     /// Returns an error if any actor fails to dispose.
     pub fn clear_actors(&mut self) -> anyhow::Result<()> {
-        self.kernel.trader.borrow_mut().clear_actors()
+        Trader::clear_actors_with_callbacks(&self.kernel.trader)
     }
 
     /// Clear all trading strategies from the engine's internal trader.
@@ -1981,7 +1997,7 @@ impl BacktestEngine {
     ///
     /// Returns an error if any strategy fails to dispose.
     pub fn clear_strategies(&mut self) -> anyhow::Result<()> {
-        self.kernel.trader.borrow_mut().clear_strategies()
+        Trader::clear_strategies_with_callbacks(&self.kernel.trader)
     }
 
     /// Clear all execution algorithms from the engine's internal trader.
@@ -1990,7 +2006,7 @@ impl BacktestEngine {
     ///
     /// Returns an error if any execution algorithm fails to dispose.
     pub fn clear_exec_algorithms(&mut self) -> anyhow::Result<()> {
-        self.kernel.trader.borrow_mut().clear_exec_algorithms()
+        Trader::clear_exec_algorithms_with_callbacks(&self.kernel.trader)
     }
 
     /// Disposes of the backtest engine and releases its resources.
@@ -3463,6 +3479,7 @@ mod tests {
                 BatchModifyOrders, CancelAllOrders, ModifyOrder, QueryAccount, SubmitOrder,
                 TradingCommand,
             },
+            system::ComponentStateChanged,
         },
         msgbus::{
             self, MessagingSwitchboard, TypedHandler, TypedIntoHandler,
@@ -7157,5 +7174,191 @@ mod tests {
         expected.extend(vec!["delivered quote"; callbacks]);
         expected.push("command");
         assert_eq!(*trace.borrow(), expected);
+    }
+
+    #[rstest]
+    fn test_clear_components_release_trader_borrow_for_state_subscribers() {
+        use nautilus_common::msgbus::ShareableMessageHandler;
+        use nautilus_model::identifiers::ExecAlgorithmId;
+        use nautilus_trading::{
+            algorithm::{ExecutionAlgorithmConfig, ExecutionAlgorithmCore},
+            nautilus_execution_algorithm,
+        };
+        use ustr::Ustr;
+
+        #[derive(Debug)]
+        struct NoopActor {
+            core: DataActorCore,
+        }
+
+        nautilus_actor!(NoopActor);
+
+        impl DataActor for NoopActor {}
+
+        #[derive(Debug)]
+        struct NoopStrategy {
+            core: StrategyCore,
+        }
+
+        nautilus_strategy!(NoopStrategy);
+
+        impl DataActor for NoopStrategy {}
+
+        #[derive(Debug)]
+        struct NoopAlgorithm {
+            core: ExecutionAlgorithmCore,
+        }
+
+        nautilus_execution_algorithm!(NoopAlgorithm, {
+            fn on_order(&mut self, _order: OrderAny) -> anyhow::Result<()> {
+                Ok(())
+            }
+        });
+
+        impl DataActor for NoopAlgorithm {}
+
+        let mut engine = create_engine();
+        let actor_id = ActorId::from("ClearActor-001");
+        let strategy_id = StrategyId::from("ClearStrat-001");
+        let algorithm_id = ExecAlgorithmId::from("ClearAlgo");
+
+        let observed = Rc::new(RefCell::new(Vec::<(Ustr, ComponentState)>::new()));
+        let observed_sink = observed.clone();
+        let trader_reader = engine.kernel.trader.clone();
+        msgbus::subscribe_any(
+            MessagingSwitchboard::component_state_changed_pattern(None),
+            ShareableMessageHandler::from_typed(move |event: &ComponentStateChanged| {
+                let _trader_state = trader_reader.borrow().state();
+                observed_sink
+                    .borrow_mut()
+                    .push((event.component_id, event.state));
+            }),
+            None,
+        );
+
+        engine
+            .add_actor(NoopActor {
+                core: DataActorCore::new(DataActorConfig {
+                    actor_id: Some(actor_id),
+                    ..Default::default()
+                }),
+            })
+            .unwrap();
+
+        engine
+            .add_strategy(NoopStrategy {
+                core: StrategyCore::new(StrategyConfig {
+                    strategy_id: Some(strategy_id),
+                    ..Default::default()
+                }),
+            })
+            .unwrap();
+
+        engine
+            .add_exec_algorithm(NoopAlgorithm {
+                core: ExecutionAlgorithmCore::new(ExecutionAlgorithmConfig {
+                    exec_algorithm_id: Some(algorithm_id),
+                    ..Default::default()
+                }),
+            })
+            .unwrap();
+
+        engine.clear_actors().unwrap();
+        engine.clear_strategies().unwrap();
+        engine.clear_exec_algorithms().unwrap();
+
+        let events = observed.borrow();
+        assert!(events.contains(&(actor_id.inner(), ComponentState::Ready)));
+        assert!(events.contains(&(actor_id.inner(), ComponentState::Disposing)));
+        assert!(events.contains(&(actor_id.inner(), ComponentState::Disposed)));
+        assert!(events.contains(&(strategy_id.inner(), ComponentState::Ready)));
+        assert!(events.contains(&(strategy_id.inner(), ComponentState::Disposing)));
+        assert!(events.contains(&(strategy_id.inner(), ComponentState::Disposed)));
+        assert!(events.contains(&(algorithm_id.inner(), ComponentState::Ready)));
+        assert!(events.contains(&(algorithm_id.inner(), ComponentState::Disposing)));
+        assert!(events.contains(&(algorithm_id.inner(), ComponentState::Disposed)));
+    }
+
+    #[rstest]
+    fn test_backtest_run_stops_children_when_queued_startup_observer_faults_trader() {
+        use nautilus_common::{
+            actor::{DataActor, DataActorCore, data_actor::DataActorConfig},
+            component::component_state,
+            messages::system::ComponentStateChanged,
+            nautilus_actor,
+        };
+        use nautilus_model::identifiers::{ActorId, ComponentId};
+        use nautilus_system::trader::Trader;
+
+        #[derive(Debug)]
+        struct FaultingStartupObserver {
+            core: DataActorCore,
+            trader: Rc<RefCell<Trader>>,
+            trader_component_id: ComponentId,
+        }
+
+        nautilus_actor!(FaultingStartupObserver);
+
+        impl DataActor for FaultingStartupObserver {
+            fn on_start(&mut self) -> anyhow::Result<()> {
+                self.subscribe_component_state(Some(self.trader_component_id), None);
+                Ok(())
+            }
+
+            fn on_component_state(&mut self, event: &ComponentStateChanged) -> anyhow::Result<()> {
+                if event.state == ComponentState::Running {
+                    self.trader.borrow_mut().fault()?;
+                }
+
+                Ok(())
+            }
+        }
+
+        #[derive(Debug)]
+        struct ChildActor {
+            core: DataActorCore,
+        }
+
+        nautilus_actor!(ChildActor);
+
+        impl DataActor for ChildActor {}
+
+        let mut engine = create_engine();
+        let observer_id = ActorId::from("QueuedFaultObserver-001");
+        let child_id = ActorId::from("QueuedFaultChild-001");
+        let trader = engine.kernel.trader.clone();
+        let trader_component_id = trader.borrow().component_id();
+
+        engine
+            .add_actor(FaultingStartupObserver {
+                core: DataActorCore::new(DataActorConfig {
+                    actor_id: Some(observer_id),
+                    ..Default::default()
+                }),
+                trader: trader.clone(),
+                trader_component_id,
+            })
+            .unwrap();
+
+        engine
+            .add_actor(ChildActor {
+                core: DataActorCore::new(DataActorConfig {
+                    actor_id: Some(child_id),
+                    ..Default::default()
+                }),
+            })
+            .unwrap();
+
+        let err = engine.run(None, None, None, false).unwrap_err();
+        assert!(err.to_string().contains("RUNNING"), "{err:#}");
+        assert_eq!(trader.borrow().state(), ComponentState::Faulted);
+        assert_eq!(
+            component_state(&observer_id.inner()).unwrap(),
+            ComponentState::Stopped
+        );
+        assert_eq!(
+            component_state(&child_id.inner()).unwrap(),
+            ComponentState::Stopped
+        );
     }
 }

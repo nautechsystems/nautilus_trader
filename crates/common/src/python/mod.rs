@@ -77,6 +77,7 @@ pub fn common(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<crate::python::response::PyDataResponse>()?;
     m.add_class::<crate::signal::Signal>()?;
     m.add_class::<crate::runner::SystemChannel>()?;
+    m.add_class::<crate::messages::system::ComponentStateChanged>()?;
     m.add_class::<crate::messages::system::QueueCondition>()?;
     m.add_class::<crate::messages::system::QueueState>()?;
     m.add_class::<crate::messages::system::QueueStateChanged>()?;

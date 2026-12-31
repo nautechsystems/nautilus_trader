@@ -1460,6 +1460,14 @@ pub fn send_response(correlation_id: &UUID4, message: &DataResponse) {
 /// callbacks queued in this scope run after that publication's pending callbacks. A panic that
 /// unwinds through this call latches a fatal callback dispatch failure.
 pub fn send_response_envelope(message: &DataResponseEnvelope) {
+    if crate::component::defer_sync_response_if_publishing(message) {
+        return;
+    }
+
+    send_response_envelope_direct(message);
+}
+
+pub(crate) fn send_response_envelope_direct(message: &DataResponseEnvelope) {
     let _publication = PublicationScope::enter();
     let correlation_id = message.correlation_id();
     dispatch_tap_response(correlation_id, message);

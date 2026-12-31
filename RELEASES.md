@@ -12,6 +12,7 @@ Released on TBD (UTC).
 - Added `StrategyConfig.cancel_algo_orders_on_start` to request cancellation of algorithm orders on start
 - Added `Strategy::submit_order_with` and `submit_order_list_with` builders for order submission options
 - Added risk `initial_trading_state` and `LiveNodeHandle.set_trading_state` (#5556), thanks for reporting @raphaelnz
+- Added `ComponentStateChanged` lifecycle events and subscriptions for actors, strategies, execution algorithms, `Controller`, and `Trader`
 - Added optional `max_quote_age_ns` for aggregated spread leg quotes (#6004), thanks @faysou
 - Added support for Binance Global Spot order book snapshots up to 7,500 levels per side
 - Added FinFeed WebSocket streaming for live Polymarket and Kalshi quotes and trades
