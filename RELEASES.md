@@ -67,6 +67,7 @@ Released on TBD (UTC).
 - Fixed `NautilusDataType` round trips for custom type names beginning with `Custom:`
 - Fixed FFI `quote_tick_eq` aborting on unequal quotes instead of returning `0`
 - Fixed `StopOrderAny::stop_px` returning `activation_price` after trailing stop activation
+- Fixed `nautilus-testkit` placing downloaded files at the target path before checksum verification
 - Fixed Binance Spot sending `icebergQty` when `display_qty` is not below the order quantity
 - Fixed Binance book snapshot and bulk instrument requests hanging on failure or cancellation
 - Fixed Binance trade, bar, and open interest requests hanging on failure or cancellation
