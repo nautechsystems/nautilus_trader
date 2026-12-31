@@ -394,7 +394,7 @@ fn list_runs_repairs_hard_crashed_run_file_and_recovery_seals_it() {
         .append_batch(&[append_entry(1, 110)])
         .expect("append");
 
-    let live_path = backend.run_path(INSTANCE_ID, "run-1");
+    let live_path = backend.run_path(INSTANCE_ID, "run-1").expect("run path");
     let crashed_path = crashed.path().join(INSTANCE_ID).join("run-1.redb");
     std::fs::create_dir_all(crashed_path.parent().expect("parent")).expect("create dir");
     std::fs::copy(&live_path, &crashed_path).expect("copy run file");

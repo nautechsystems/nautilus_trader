@@ -37,10 +37,13 @@ Released on TBD (UTC).
 - Changed Python `FillReport` and `OrderStatusReport` `to_dict()["avg_px"]` to `str | None`. Parse `str` with `Decimal`
 - Changed Python `ExecutionMassStatus.to_dict()` to encode nested `avg_px` values as strings when set
 - Changed Python `@customdataclass` `to_dict()` to encode set `Decimal` fields as `str`; parse `str` with `Decimal`
+- Changed `RedbBackend::run_dir` and `run_path` to return `Result`; handle `EventStoreError`
 - Changed exhaustive `FinFeedDataClientConfig` literals to require `ws` (use `..Default::default()`)
 - Changed exhaustive `GridNewsEvent` literals to require `withheld`
 
 ### Security
+
+- Fixed `RedbBackend` accessing files outside the instance directory and retention selecting them for reclamation
 
 ### Fixes
 
