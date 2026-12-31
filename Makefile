@@ -995,6 +995,7 @@ test-scripts:  #-- Run repository script tests
 	$(call run_script_test,bash .pre-commit-hooks/test_check_logging_conventions.sh)
 	$(call run_script_test,bash .pre-commit-hooks/test_check_nautilus_conventions.bash)
 	$(call run_script_test,bash .pre-commit-hooks/test_check_pyo3_conventions.sh)
+	$(call run_script_test,bash .pre-commit-hooks/test_check_tokio_usage.bash)
 	$(call run_script_test,bash .pre-commit-hooks/test_check_typos.sh)
 	$(call run_script_test,bash .pre-commit-hooks/test_check_unicode_typography.sh)
 	$(call run_script_test,bash .pre-commit-hooks/test_check_ustr_conventions.sh)
