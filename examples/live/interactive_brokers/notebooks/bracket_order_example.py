@@ -43,6 +43,7 @@ from _common import schedule_node_stop
 from ib_v2_order_strategies import IbV2OrderStrategy
 from ib_v2_order_strategies import env_price
 from ib_v2_order_strategies import env_quantity
+from ib_v2_order_strategies import ib_client_id
 
 from nautilus_trader.model import ContingencyType
 from nautilus_trader.model import OrderListId
@@ -113,9 +114,7 @@ class BracketOrderExample(IbV2OrderStrategy):
             parent_order_id=entry_id,
         )
 
-        self.submit_ib_order(entry)
-        self.submit_ib_order(target)
-        self.submit_ib_order(stop)
+        self.submit_order_list([entry, target, stop], client_id=ib_client_id())
 
 
 # %% [markdown]

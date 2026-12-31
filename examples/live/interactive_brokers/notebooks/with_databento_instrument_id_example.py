@@ -185,9 +185,7 @@ class DatabentoInstrumentIdExample(IbV2OrderStrategy):
             linked_order_ids=linked_ids,
             parent_order_id=entry_id,
         )
-        self.submit_ib_order(entry)
-        self.submit_ib_order(target)
-        self.submit_ib_order(stop)
+        self.submit_order_list([entry, target, stop], client_id=ib_client_id())
 
     def on_trade(self, trade: Any) -> None:
         """

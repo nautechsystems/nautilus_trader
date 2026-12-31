@@ -17,7 +17,7 @@ Test Interactive Brokers execution with the built-in ExecTester strategy.
 
 WARNING: This example connects to TWS or IB Gateway and places live orders on the
 configured account (paper port 7497 by default). On start it opens a position with
-an IOC order, then maintains post-only limit quotes on both sides of the book. On
+an IOC order, then maintains limit quotes on both sides of the book. On
 stop it cancels all orders and closes all positions. Run only against an account
 you intend to test. The strategy has no alpha advantage whatsoever and is not
 intended for production trading.

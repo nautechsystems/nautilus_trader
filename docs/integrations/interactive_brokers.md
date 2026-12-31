@@ -119,7 +119,7 @@ gateway = ib.DockerizedIBGateway(
         timeout=300,
     ),
 )
-gateway.safe_start_blocking()
+gateway.safe_start_blocking(None)
 
 data_config = ib.InteractiveBrokersDataClientConfig(
     host=gateway.host,
@@ -223,9 +223,10 @@ connect at once.
 Each data stream opens through ibapi's `Client::resubscribing`, which requests the stream again after a transport
 reconnect and after a 10182 on keep-up-to-date bars. ibapi delivers a 1101 to its notice stream only, so the
 adapter wraps `resubscribing` to request the stream again after a 1101 too, or after a lag of the notice stream,
-which may have evicted one. Data from the outage is missing, except the real-time bars described below. One generic
-stream driver owns this lifecycle policy for every stream type, so recovery behavior cannot drift between quotes,
-trades, depth, bars, greeks, and index prices. TWS resets the session's market-data type to realtime after a
+which may have evicted one. Data from the outage is missing, except bars: real-time bars are back-filled, and
+keep-up-to-date bars resume from the last bar sent. One generic stream driver owns this lifecycle policy for
+every stream type, so recovery behavior cannot drift between quotes, trades, depth, bars, greeks, and index
+prices. TWS resets the session's market-data type to realtime after a
 reconnect. The `ibapi` transport sends the configured frozen or delayed mode again before the reconnected session
 takes requests, so resubscribed streams keep that mode.
 
@@ -244,8 +245,9 @@ bars again when the broken farm reports inactive (2107) or when its watch of TWS
 the new request until the farm is back, so the warning that the request sent no bars within `request_timeout`
 can appear although nothing is wrong; the bars arrive when the farm returns. The bars of the outage arrive in the first batch of the new request, and no bar is sent
 twice. Without revised bars, the bar forming when the request broke is not published from its pre-outage
-values while the stream waits for the farm or the socket: its final comes with the first batch of the new
-request. The 10182 can arrive 20 to 50 seconds after the cut, so a bar can close and be published from its
+values while the stream waits for the farm or the socket. If it has closed by then, its final comes with the
+first batch of the new request; if it is still open, it [can miss earlier prices](#data-client). The 10182
+can arrive 20 to 50 seconds after the cut, so a bar can close and be published from its
 pre-outage values before it. If a late update or the replay then gives other values for that bar, the adapter
 publishes it again under the same `ts_event`, the way revised bars are, and a warning names the bar. A late
 update also corrects, without an outage, a bar published because no update completed it within 10 seconds of
@@ -305,8 +307,9 @@ that may have evicted one, it cancels its request and requests it again, the can
 keep-up-to-date bars, and PnL. Depth clears its book before applying the replacement rows and cancels
 any pending reopen for dropped rows. Quotes and greeks drop the values cached from
 the old request, and keep-up-to-date bars resume from the last bar sent. The streaming account summary is requested again too. A 1102 (restored,
-data maintained) requests nothing again, except keep-up-to-date bars as described above. A PnL stream can send an all-zero first frame, also on a fresh request (2 of 18 at connect), so a
-reopen can publish a zero PnL first. Depth gets one reset at the first farm break of an outage, and the whole book as inserts when it resumes.
+data maintained) requests nothing again, except keep-up-to-date bars as described above. The adapter logs PnL
+updates at debug level and publishes no PnL event. Depth gets one reset at the first farm break of an outage,
+and the whole book as inserts when it resumes.
 
 TWS does not back-fill a real-time bars request that a 1101, a transport reconnect, or a lag of the notice stream
 reopened. After any of them, or after a lag of the bars stream itself, the 5-second bars stream requests historical 5-second bars from the last bar it published to now, with the stream's
@@ -320,7 +323,7 @@ and the historical data farm's return, not refused (0.2 to 1.0 s after the 1102 
 after it in a cut of 20 minutes), so only `request_timeout` ends it. A stream that has published no bar requests nothing.
 
 Only a transport reconnect, a 1101, a lag of the notice stream, or a 10182 on keep-up-to-date bars requests a
-stream again, with six exceptions:
+stream again, with seven exceptions:
 
 - **Keep-up-to-date bars after an outage**: the stream requests the bars again as described above.
 
@@ -340,6 +343,8 @@ stream again, with six exceptions:
   to the request made after a reconnect or a 1101. The client retries at once, then with a growing delay, up
   to eight attempts in 180 s, and then every 1 to 15 minutes until a row arrives or you unsubscribe, so an
   empty market keeps retrying. After a 317 reset TWS resends the book, and the client requests nothing.
+- **One-sided depth**: when one side of a depth stream stops updating, the client requests the depth again, as
+  described below.
 
 Other errors from TWS stop the stream.
 
@@ -375,8 +380,9 @@ The pass uses the following evidence.
   TWS can hold or omit executions then; the pass after the restore notice reads again. A retry
   read that fails or times out also resolves nothing, as TWS can hold an executions request
   before it reports the link loss: the adapter schedules another retry, and a second failed
-  read with no outage between reports the terminal snapshot as above. An order query cannot
-  schedule a retry, so its failed read reports the snapshot at once. An executions reply that
+  read with no outage between reports the terminal snapshot as above. An explicit order query
+  schedules the retry too. An order query whose reads overlap a loss of TWS's link to IB, or a
+  new socket, reports nothing and infers no cancel. An executions reply that
   TWS answers from its own state before it reports the link loss looks like a complete reply,
   and the adapter cannot tell it apart. The retry
   reports an execution whose commission report is still missing or pending with zero commission,
@@ -398,9 +404,10 @@ The pass uses the following evidence.
   and IB's fills as fill reports. It leaves out an execution still without its commission report.
   The adapter skips trade IDs already accounted for by the tracker.
   The pass infers no terminal state for a working order.
-- **Unresolved order**: The pass logs a warning and leaves the order for reconciliation when IB lists
-  it nowhere, when the query fails or times out, when IB never reported the order's permanent ID, or
-  when the order has duplicate broker identities.
+- **Unresolved order**: The pass logs a warning and leaves the order for reconciliation when the query
+  fails or times out, when the order has duplicate broker identities, or when IB lists it nowhere. An
+  order TWS never acknowledged and IB lists nowhere goes to
+  [the reads](#orders-tws-may-never-have-created) instead.
 
 The executions query covers the current day only, so a fill from before midnight of an outage that
 spans midnight is not recovered.
@@ -495,6 +502,15 @@ not establish group completion.
 Risk checks and execution use the same account routing. The risk engine denies an order whose
 account is unresolved rather than skipping account checks.
 
+While the client is not connected, including during a transport reconnect, the adapter denies a submit with
+`IB_CLIENT_NOT_READY`, a modify with `OrderModifyDenied`, and a cancel with `OrderCancelDenied`. Cancel-all
+cancels only orders not yet sent to IB. For the rest it emits no event and they stay working, so repeat it
+after the reconnect.
+
+While TWS reports its link to IB lost, the adapter sends no modify, and no cancel that must look up a `PERM-`
+venue order ID or that covers duplicate orders. It emits `OrderModifyRejected` or `OrderCancelRejected` with the
+reason `TWS link to IB is lost; order listing deferred until it reconnects`.
+
 ### Execution order flow
 
 The execution client is split along message direction: outbound commands (submit, modify, cancel), inbound
@@ -548,17 +564,16 @@ If an order is acknowledged while a cancel or modify is pending, a working statu
 is still in flight. A modify can produce `OrderUpdated` or `OrderModifyRejected`. An echo that confirms
 unchanged terms clears the pending modify without an `OrderUpdated` event.
 
-Before acceptance, an order rejection code (`[200, 399]`, 103, 110, 388, 461, 10243, 10244, 10311, 10317, or
-10318) emits a terminal `OrderRejected` at once when it is the first message about the order, such as a 200,
-110, 388, or 461, or
-when a 201 follows an `Inactive` status. When IB reports the order `Inactive` without a reason, the adapter waits
+Before acceptance, codes 103, 110, 200, 201, 321, 388, 461, 10243, 10244, 10311, 10317, and 10318 emit a
+terminal `OrderRejected` at once when they are the first message about the order, and 201 also when it follows
+an `Inactive` status. When IB reports the order `Inactive` without a reason, the adapter waits
 up to 3 seconds for the rejection notice and uses its text as the reason. On paper TWS, the notice for a BTC/USD
 order on PAXOS arrived about 0.7 seconds after the `Inactive` status. Without a notice, the reason is
 `IB reported order as inactive`. Any other notice that can refuse the order triggers a venue query: a rejection
 code after an advisory notice, an `ApiPending`, `PendingSubmit`, or working status, or a cancel sent before any
-status, and any other error code. The order is rejected, with the notice text as the reason, only when IB lists
-it neither as open nor as completed, since such a notice does not prove IB refused the order. rust-ibapi
-classifies informational codes, such as 10349 (time in force set from an order preset), as warnings. A warning
+status, and any other error code, also one in `[200, 399]`. The order is rejected, with the notice text as the
+reason, only when IB lists it neither as open nor as completed, since such a notice does not prove IB refused
+the order. rust-ibapi classifies informational codes, such as 10349 (time in force set from an order preset), as warnings. A warning
 for an order, or any other notice that proves nothing, starts a query with no rejection reason, which never
 rejects an order IB lists nowhere: only a completed record that says the order was rejected or canceled ends it.
 A presence query that fails, times out, or ends early leaves the order working. A notice that refuses a modify of
@@ -636,6 +651,9 @@ while a cancel waits does not replace the cancel, so a cancel reply still answer
 holds for a short-sale locate keeps its earlier handling, as do `Filled` without an earlier working status or
 while a cancel is pending, and `Inactive` with a fill, with another reason, or for an accepted order; an
 accepted order reported `Inactive` again still has its pending modify refused.
+
+When IB reports a partially filled order as `Inactive` and no modify is pending, the adapter emits
+`OrderCanceled`. An accepted order with no fill stays open with a warning.
 
 #### Cancels TWS has not confirmed
 
@@ -846,9 +864,10 @@ only this client's open orders. Other open-order queries read only this client's
 `reqAllOpenOrders` listing returns and keeps the raise, so on a login shared by several API clients IB then
 refuses the client's next orders with error 103.
 
-Warning codes in `[2100, 2169]`, warning-form order messages (code 399 with a `Warning:` line), and the cancel
-confirmation (202) never terminalize an order. The global notice stream handles error frames that cannot be
-routed to an individual request or order.
+Warning codes in `[2100, 2169]` and warning-form order messages (code 399 with a `Warning:` line) never
+terminalize an order. A cancel confirmation (202) only confirms a cancellation: it cancels an order after a
+`Cancelled` status, or when TWS reports that it discarded a held order. The global notice stream handles error
+frames that cannot be routed to an individual request or order.
 
 Ambiguous command outcomes resolve through a venue query. It recovers missed fills from execution history
 before inferring any terminal state. Thus, a fill can never be misreported as a cancellation. Cancel-all
@@ -878,6 +897,8 @@ Set `batch_quotes=False` to prefer tick-by-tick bid/ask subscriptions. The clien
 `reqMktData` when tick-by-tick quotes are unavailable, such as at IB's limit of tick-by-tick requests
 (error 10190), and BAG spread quotes always use
 `reqMktData`. `ignore_quote_tick_size_updates=True` filters quote events whose only change is size.
+A quote subscription can override `batch_quotes` with `params={"batch_quotes": "False"}`. The value must be
+a string: the adapter ignores a boolean.
 
 The 10190 limit counts instruments rather than requests. IB serves a second data type on an instrument
 that already holds a tick-by-tick request, and the instrument's slot frees only when all of its
@@ -888,6 +909,7 @@ Book delta subscriptions support `L1_MBP` and `L2_MBP`; IB publishes no order-by
 `L3_MBO` is rejected. An `L2_MBP` book holds one level per price: rows that IB depth reports for
 different market makers at the same price add up into that level. An `L1_MBP` subscription requests
 only the top depth row of each side.
+Book subscriptions use SMART depth unless `params={"is_smart_depth": "False"}`, with a string value.
 
 IB can remove a level with an insert or update of size 0, which the client treats as a delete of
 that row. A row with a negative or non-finite size is ignored with a warning.
@@ -943,6 +965,9 @@ client = ib.HistoricalInteractiveBrokersClient(provider, config)
 | `request_bars`        | Accepts bar specification strings, an end time, and either a start time or IB duration string; contracts or instrument IDs select the instruments.           |
 | `request_ticks`       | Accepts `IbHistoricalTickType.TRADES` or `BID_ASK`, a bounded time range, contracts or instrument IDs, regular-hours filtering, timeout, and a result limit. |
 
+`request_bars` and `request_ticks` default to `timeout=60` seconds and `use_rth=True`. They ignore the config's
+`request_timeout` and `use_regular_trading_hours`, so raise `timeout` for long requests.
+
 Historical tick requests need both a start and an end time. rust-ibapi pages them backward from the end time
 and returns each tick in the range once. Each page request sends only an end bound because IB misinterprets
 requests with both bounds. A request has a default cap of 10,000 ticks when no limit is given. The limit counts
@@ -950,10 +975,14 @@ ticks after conversion, so a response holds fewer ticks than the limit when conv
 the earliest second adds.
 
 The standalone request's timeout bounds all pages for one instrument. A timeout or an IB error fails the
-request. The error keeps complete seconds from earlier pages and rows received on the interrupted page.
+request. The Rust error keeps complete seconds from earlier pages and rows received on the interrupted page;
+the Python `RuntimeError` carries only the message.
 If a quote re-fetch fails, the partial second from the previous page is discarded. rust-ibapi rejects
 a page with a missing or out-of-range tick time. Both the historical and data clients also reject returned epoch, negative, or
 unrepresentable timestamps and decreasing tick times. Equal times are valid.
+
+A data client quote or trade request with neither `start` nor `limit` returns the latest 10,000 ticks. With
+`start` and no `limit`, it pages the whole window.
 
 A historical trade whose size the instrument cannot represent, such as 0.295 shares of a US stock,
 is skipped, and one warning per contract gives their count. A price finer than the price precision
@@ -962,6 +991,10 @@ with one warning per contract.
 
 A bar request with a start time returns bars within `[start, end]`, so a start equal to the end
 returns the bar that closes then. The adapter drops bars still open at request time.
+
+A data client bar request without `start` asks IB for `1 D` ending at `end`, or now, and `limit` only trims
+that reply. Give `start` to get more history. `HistoricalInteractiveBrokersClient.request_bars` also uses `1 D`
+without a start or duration.
 
 IB builds a weekly or monthly bar from the part of its period before the request time and the request's
 end, so the adapter drops the bar until the period is complete at both, counting the end's last second.
@@ -1030,6 +1063,10 @@ reach IB.
 
 A live subscription IB refuses, such as with error 10089 when the account lacks the market data
 subscription, ends and logs IB's code and text. It does not resubscribe.
+
+A subscription to bars longer than 5 seconds starts at the subscribe time. Pass
+`params={"start_ns": <UNIX nanoseconds>}` to receive the earlier bars from that time first. 5-second bars
+ignore it.
 
 The adapter limits historical requests for bars of 30 seconds or less to 60 requests in any 10-minute window.
 Connections with the same configured IB account share one budget in the process. Connections opened
@@ -1121,6 +1158,9 @@ the requested venue. When IB has qualified a contract, the refresh uses its IB c
 including on a bounded lookup. A bounded lookup uses a temporary provider and leaves the live provider's disk
 cache untouched.
 
+`request_instruments` on the data client also takes IB contract dictionaries in
+`params={"ib_contracts": [...]}`, as a list or a JSON string.
+
 An invalid `ib_contracts` value or a contract specification that fails to parse, fails to load, or produces no
 instruments fails the request. A `conId` must be a JSON integer in the range [0, 2147483647]. Zero means
 unspecified and requires another contract selector, such as a symbol. If a spec fails, the response includes
@@ -1160,10 +1200,16 @@ instruments lack `orderTypes`, and reloads the instruments from IB.
 The adapter maps `DAY`, `GTC`, `IOC`, `FOK`, `GTD`, and `AT_THE_OPEN` time in force values. A market
 or limit order with `AT_THE_CLOSE` becomes the corresponding market-on-close or limit-on-close IB
 order. GTD orders include their Nautilus expiry time in the IB order.
+Use `AT_THE_CLOSE` with market and limit orders only. The adapter sends a stop, if-touched, trailing, or
+market-to-limit order with it as a `DAY` order, which can fill before the close.
 
-The adapter rejects post-only and reduce-only orders. A quote-quantity order on a forex pair is sent
-with its quantity as IB's `cashQty`, in the quote currency, for any side and order type, subject to the
-display size rule below. IB fills it in the base currency. A crypto market buy order must use a quote quantity, which IB requires (error 10289),
+The adapter denies reduce-only orders, and a post-only order submitted alone. It does not check post-only in
+an order list: such an order, including a bracket's take-profit (post-only by default), goes to IB as an
+ordinary order that can take liquidity.
+
+A quote-quantity order on a forex pair is sent with its quantity as IB's `cashQty`, in the quote currency, for
+any side and order type, subject to the display size rule below. IB fills it in the base currency. A crypto market
+buy order must use a quote quantity, which IB requires (error 10289),
 and is sent the same way. The adapter denies a quote-quantity order on any other instrument or crypto
 order, since IB rejects a cash quantity there (error 10244). IB accepts a crypto buy order only with
 `IOC` or its `Minutes` time in force, which Nautilus does not have, a crypto market order only with `IOC`,
@@ -1211,6 +1257,10 @@ cancels it sends. Trailing orders support price offsets and
 basis-point offsets, which IB receives as a trailing percent. These checks, and any order the
 adapter cannot resolve or transform for IB, emit coded `OrderDenied` reasons before the adapter
 sends an order to IB.
+
+A `BASIS_POINTS` trailing stop limit with a `limit_offset` needs a limit price or the `lmtPriceOffset` tag,
+or the adapter denies it. The adapter also denies a stop, if-touched, or trailing order with trigger type
+`MARK_PRICE` or `INDEX_PRICE`, unless a `triggerMethod` tag sets the trigger method.
 
 ### Commands and order attributes
 
@@ -1296,7 +1346,8 @@ type 2, which reduces the others. Both types block: IB routes one order of the g
 two orders cannot fill together and overfill. IB reduces the others in proportion to a fill, which
 matches one-updates-other only for equal quantities, so the adapter denies an OUO list without a
 parent whose quantities differ. IB rejects an OCA order that arrives after its group filled ("OCA
-group is already filled"). An `ocaGroup` or `ocaType` in `IBOrderTags` replaces these values. A
+group is already filled"). An `ocaGroup` or `ocaType` in `IBOrderTags` replaces these values. An `ocaGroup` tag
+without an `ocaType` uses type 3 (reduce without block), unless an OCO or OUO contingency sets the type. A
 bracket's exits keep the link IB gives the children of one parent and take no OCA group.
 
 Pass `params={"exchange": "IEX"}` to submit, submit-list, or modify commands to override the
@@ -1335,6 +1386,8 @@ modify that sets a trailing stop's trigger must pass `params={"trailing_offset":
 order's offset units: a price amount for `PRICE` offsets, or basis points for `BASIS_POINTS`
 offsets. An offset equal to the current one is rejected by IB, and a trigger modify without the
 parameter is rejected before it is sent.
+The adapter reads `trailing_offset` only when the modify also sets a trigger price. To change only the offset,
+set a new trigger price with it, since `modify_order` does not send an unchanged one alone.
 
 IB refuses a modify of a partly filled order to a quantity at or below its filled quantity: error
 434 at the filled quantity, and error 355 under order ID 0 below it. The adapter denies such a
@@ -1523,9 +1576,9 @@ Mass status requests query three independent IB sources:
   nothing more, which fails the position report and the position read at connect at once, with
   that notice. The position report also fails when the positions, with the instrument lookups they
   need, do not end within `request_timeout`, and the fill report when the executions do not. At
-  connect, the position read, the account updates read, and the first account state fail the same
-  way with a warning, and connect goes on; the account summary and ledger subscriptions stay open and
-  deliver the account state when TWS answers.
+  connect, the position read and the account updates read fail the same way with a warning, and
+  connect goes on. A first account state that does not arrive within `request_timeout` fails the
+  connect.
 
 IB answers these requests one at a time, so a fill can fall between them. A mass status therefore reads the
 executions, the positions, the orders, and the executions again. It accepts that read when the second
@@ -1909,7 +1962,16 @@ instrument cannot be resolved.
 | `symbol_to_mic_venue`           | Empty        | Override venues for matching symbol prefixes.           |
 | `filter_sec_types`              | Empty        | Exclude selected IB security types.                     |
 | `filter_callable`               | `None`       | Apply a Python callable by fully qualified import path. |
-| `cache_path`                    | `None`       | Persist the instrument cache at the selected path.      |
+| `cache_path`                    | `None`       | Read and write the instrument cache at this path.       |
+
+With `cache_validity_days=None`, the cache file never expires. The adapter reads `cache_path` at startup. It
+writes the file after loading a chain or a `BAG` contract, after an instruments request with contract specs,
+and after a forced instruments refresh. Loading `load_ids` or single contracts does not write it.
+
+`filter_sec_types` takes IB security type codes: `STK`, `OPT`, `FUT`, `CONTFUT`, `IND`, `FOP`, `CASH`,
+`BAG`, `WAR`, `BOND`, `CMDTY`, `NEWS`, `FUND`, `CRYPTO`, and `CFD`. `filter_callable` is a `module.function`
+path. The function receives each instrument and returns a boolean: `False` drops it, and an exception fails
+that load. Startup fails when a filter leaves a `load_ids` or `load_contracts` entry without an instrument.
 
 Contract dictionaries use IB field names. Chain bounds are days from the request date:
 
@@ -1946,12 +2008,48 @@ dictionary without `secType` leaves the security type unset: the adapter does no
 (`STK`), as earlier versions did, so name `STK` for a stock given by symbol.
 :::
 
+The dictionaries take these keys. The adapter ignores any other key, so a misspelled one such as
+`primary_exchange` has no effect.
+
+| Key                                              | Value                                                           |
+| ------------------------------------------------ | --------------------------------------------------------------- |
+| `secType`                                        | IB security type code, such as `STK`.                           |
+| `conId`                                          | IB contract ID, a number.                                       |
+| `symbol`, `localSymbol`                          | IB symbol and local symbol.                                     |
+| `exchange`, `primaryExchange`                    | IB exchange codes.                                              |
+| `currency`, `tradingClass`                       | Currency code and IB trading class.                             |
+| `lastTradeDateOrContractMonth`                   | `YYYYMMDD` or `YYYYMM`.                                         |
+| `strike`                                         | Number.                                                         |
+| `right`                                          | `C`, `CALL`, `P`, or `PUT`.                                     |
+| `multiplier`                                     | Number in a string.                                             |
+| `includeExpired`                                 | Boolean.                                                        |
+| `secIdType`, `secId`                             | `CUSIP`, `ISIN`, `SEDOL`, `RIC`, or `FIGI`, and the identifier. |
+| `issuerId`, `description`                        | IB issuer ID and contract description.                          |
+| `comboLegs`, `comboLegsDescrip`                  | Legs of a `BAG` contract and their description.                 |
+| `build_options_chain`, `build_futures_chain`     | Boolean chain flags.                                            |
+| `min_expiry_days`, `max_expiry_days`             | Chain bounds in days.                                           |
+| `options_chain_exchange`, `optionsChainExchange` | Exchange of the option chain.                                   |
+
 Set `includeExpired` to `True` in a futures contract dictionary to request expired contracts when
 building its futures chain. The adapter includes expired contracts by default when building a
 continuous future's chain. The chain's expiry bounds still apply.
 
 Without a chain flag, `CONTFUT` represents IB's continuous future. IB limits continuous futures to historical
 data. They do not support live subscriptions or orders.
+
+Chain loading follows these rules:
+
+- **Entry contract**: `build_futures_chain` on its own loads the dated futures and not the entry's own
+  contract, so a `CONTFUT` entry with it loads no continuous future. `build_options_chain` also loads the
+  underlying, except for `CONTFUT`.
+- **Provider flags**: the provider-level chain flags apply to every `load_contracts` entry without its own
+  flag, and never to `load_ids`.
+- **Expiry bounds**: a dictionary's `min_expiry_days` and `max_expiry_days` override the provider's values,
+  except for option chains loaded at startup, where the stricter of the two applies.
+- **Option exchange**: options load from `options_chain_exchange`, else from the entry's `exchange`, else from
+  the exchange of the underlying.
+- **`conId` alone**: a chain entry can give a `conId` without a symbol or exchange, and TWS completes it. Its
+  futures chain then holds only the trading class of that contract.
 
 ### Generic spreads
 
@@ -2135,6 +2233,11 @@ IB sends updates for an open bar every 5 seconds and usually sends its final val
 3 seconds of the close. A delayed partial update can therefore complete the bar before the final
 values arrive. Set `handle_revised_bars=True` to receive every revision.
 
+TWS can leave earlier prices out of a bar that is already open when a keep-up-to-date request goes
+out, so the bar's open, high, or low can differ from history. This concerns the first bar after each
+subscription and after each request the adapter sends again, such as after an outage. The adapter
+does not correct it. When the exact values of that bar matter, request it from history after it closes.
+
 When `subscription_idle_timeout_secs` is set, each live subscription emits
 `InteractiveBrokersSubscriptionIdle` once per interval of inactivity. A new market-data update rearms the
 notification. Subscribe to `DataType("InteractiveBrokersSubscriptionIdle")` through the message bus to receive
@@ -2186,12 +2289,18 @@ stale if the advertised accounts change.
 | `read_only_api`   | `True`                             | Disable order entry through the Gateway API.                         |
 | `timeout`         | `300` seconds                      | Bound startup readiness; valid values are `1` through `3600`.        |
 | `container_image` | `ghcr.io/gnzsnz/ib-gateway:stable` | Select the container image reference.                                |
-| `vnc_port`        | `None`                             | Expose VNC on a port from `5900` through `5999`; `None` disables it. |
+| `vnc_port`        | `None`                             | Publish VNC on a port from `5900` through `5999`; `None` does not.   |
 
 `DockerizedIBGateway` exposes asynchronous and blocking `start`, `safe_start`, and `stop` methods,
-plus `container_status`. The safe start variants reuse a ready container, wait for a starting one to
-log in, and replace an unhealthy one. A running container that never logs in is not replaced: the
-call fails at the timeout, and `stop` removes it.
+plus `container_status`. The `start` and `safe_start` methods require `wait` in seconds; pass `None` to use
+`timeout`. All start methods reuse a ready or starting container of the same trading mode as it is, wait for
+its login, and replace an unhealthy one. A change to credentials, `read_only_api`, `container_image`, or
+`vnc_port` takes effect only after `stop`. A running container that never logs in is not replaced: the call
+fails at the timeout, and `stop` removes it. `container_status` reports a running container that has not
+logged in as `CONTAINER_STARTING`.
+
+The container has the Docker restart policy `always`: it keeps running, logged in to IB, after the node exits
+until you call `stop`. The adapter sets no VNC password.
 
 ## Python enum reference
 
@@ -2248,8 +2357,9 @@ instrument with the built-in `DataTester` actor, and the Rust equivalent runs wi
 `cargo run --example ib-data-tester --package nautilus-interactive-brokers --features examples`.
 Both connect to a locally running TWS or IB Gateway and place no orders.
 
-The Python examples construct offline by default. Their run flags separate connection from order
-submission. The Rust execution tester uses the same boundary:
+Like `data_tester.py`, `exec_tester.py` connects as soon as you run it, and it places orders on the account in
+`TWS_ACCOUNT`. The other Python examples construct offline by default, and their run flags separate connection
+from order submission. The Rust execution tester uses the same boundary:
 
 ```bash
 # Construct the tester without connecting.
@@ -2284,8 +2394,8 @@ and instruments intended for the selected profile.
 - Confirm the port matches the application and trading mode.
 - Confirm no other process uses the same IB API client ID.
 - Confirm the account has permission for the requested market data type and instrument.
-- Run the ignored connection smoke explicitly when a paper session is available:
-  `cargo test -p nautilus-interactive-brokers --test connection -- --ignored`.
+- Check the connection with `cargo run --example ib-data-tester --package nautilus-interactive-brokers
+  --features examples`, which places no orders.
 
 For IB error codes, pacing, and connection settings, see the
 [official TWS API reference](https://ibkrcampus.com/campus/ibkr-api-page/twsapi-doc/).
