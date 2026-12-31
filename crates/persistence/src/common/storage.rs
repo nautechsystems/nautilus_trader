@@ -498,8 +498,19 @@ pub(crate) fn retain_catalog_batch(
     remaining_bytes: &mut usize,
     kind: &'static str,
 ) -> anyhow::Result<()> {
+    let size = batch.get_array_memory_size();
+    retain_catalog_batch_of_size(batches, batch, size, remaining_bytes, kind)
+}
+
+pub(crate) fn retain_catalog_batch_of_size(
+    batches: &mut Vec<RecordBatch>,
+    batch: RecordBatch,
+    size: usize,
+    remaining_bytes: &mut usize,
+    kind: &'static str,
+) -> anyhow::Result<()> {
     *remaining_bytes = remaining_bytes
-        .checked_sub(batch.get_array_memory_size())
+        .checked_sub(size)
         .ok_or(CatalogReadError::DecodedSize { kind })?;
     batches.push(batch);
     Ok(())

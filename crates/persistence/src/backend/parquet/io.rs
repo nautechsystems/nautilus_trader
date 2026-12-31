@@ -25,7 +25,7 @@ use anyhow::Context;
 use arrow::{
     array::{Array, UInt32Array, UInt64Array},
     compute::{SortColumn, SortOptions, concat_batches, lexsort_to_indices, take_record_batch},
-    datatypes::{Metadata, Schema, SchemaRef},
+    datatypes::{DataType, Metadata, Schema, SchemaRef},
     record_batch::RecordBatch,
 };
 #[cfg(feature = "cloud")]
@@ -64,7 +64,7 @@ use crate::common::{
     storage::{
         CatalogReadError, MAX_CATALOG_ARRAY_BYTES, MAX_CATALOG_DATA_BYTES, can_read_without_head,
         check_object_size, get_bounded_object, get_object_range, get_object_tail,
-        retain_catalog_batch,
+        retain_catalog_batch, retain_catalog_batch_of_size,
     },
 };
 
@@ -160,10 +160,43 @@ pub async fn read_parquet_from_object_store(
     object_store: Arc<dyn ObjectStore>,
     path: &ObjectPath,
 ) -> anyhow::Result<(Vec<RecordBatch>, Arc<Schema>)> {
+    read_parquet_within_limits(
+        object_store,
+        path,
+        MAX_CATALOG_DATA_BYTES,
+        MAX_CATALOG_ARRAY_BYTES,
+    )
+    .await
+}
+
+pub(super) async fn read_parquet_within_limits(
+    object_store: Arc<dyn ObjectStore>,
+    path: &ObjectPath,
+    max_data_bytes: u64,
+    max_array_bytes: usize,
+) -> anyhow::Result<(Vec<RecordBatch>, Arc<Schema>)> {
+    read_parquet_sized_within_limits(
+        object_store,
+        path,
+        max_data_bytes,
+        max_array_bytes,
+        |batch| Ok(batch.get_array_memory_size()),
+    )
+    .await
+}
+
+// As `read_parquet_within_limits`, with `batch_size` giving the decoded size of each batch
+pub(super) async fn read_parquet_sized_within_limits(
+    object_store: Arc<dyn ObjectStore>,
+    path: &ObjectPath,
+    max_data_bytes: u64,
+    max_array_bytes: usize,
+    batch_size: fn(&RecordBatch) -> anyhow::Result<usize>,
+) -> anyhow::Result<(Vec<RecordBatch>, Arc<Schema>)> {
     let object = get_bounded_object(
         object_store.as_ref(),
         path,
-        MAX_CATALOG_DATA_BYTES,
+        max_data_bytes,
         "Parquet object",
     )
     .await?;
@@ -176,14 +209,15 @@ pub async fn read_parquet_from_object_store(
         ParquetRecordBatchReaderBuilder::try_new(data).context("failed to parse Parquet object")?;
     let schema = builder.schema().clone();
     let mut batches = Vec::new();
-    let mut remaining = MAX_CATALOG_ARRAY_BYTES;
+    let mut remaining = max_array_bytes;
     let reader = builder
         .build()
         .context("failed to open Parquet batch reader")?;
 
     for batch in reader {
         let batch = batch.context("failed to decode Parquet batch")?;
-        retain_catalog_batch(&mut batches, batch, &mut remaining, "Parquet object")?;
+        let size = batch_size(&batch)?;
+        retain_catalog_batch_of_size(&mut batches, batch, size, &mut remaining, "Parquet object")?;
     }
 
     Ok((batches, schema))
@@ -265,6 +299,20 @@ async fn write_batches_to_object_store_with_mode(
         .await?;
 
     Ok(())
+}
+
+// A record write stores top-level `Utf8View` columns as `Utf8`, as typed record writes do
+pub(super) fn stored_record_schema(schema: &Schema) -> Schema {
+    let fields: Vec<_> = schema
+        .fields()
+        .iter()
+        .map(|field| match field.data_type() {
+            DataType::Utf8View => Arc::new(field.as_ref().clone().with_data_type(DataType::Utf8)),
+            _ => field.clone(),
+        })
+        .collect();
+
+    Schema::new_with_metadata(fields, schema.metadata().clone())
 }
 
 // Writes the batches under `schema` when set, or else under the schema of the first batch

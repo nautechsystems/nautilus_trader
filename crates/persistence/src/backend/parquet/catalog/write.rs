@@ -22,8 +22,9 @@
 
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType as ArrowDataType, Schema};
+use arrow::datatypes::SchemaRef;
 use nautilus_serialization::arrow::catalog_identifier_from_metadata;
+use object_store::PutMode;
 
 use super::{
     BTreeMap, CustomData, Data, DataBatch, EncodeToRecordBatch, HasCatalogDataType, HasTsInit,
@@ -32,16 +33,19 @@ use super::{
     WRITE_SKIP_DISJOINT_CHECK, are_intervals_disjoint, group_custom_data_by_type,
     instrument_any_type, instrument_path_prefix, local_to_object_store_path,
     parquet_data_path_prefix, prepare_custom_data_batch, record_batch_without_identifier_column,
-    record_path_prefix, timestamps_to_filename, to_snake_case, write_batches_to_object_store,
-    write_catalog_batch,
+    record_path_prefix, timestamps_to_filename, to_snake_case, write_catalog_batch,
 };
 use crate::{
     backend::parquet::{
         intervals::check_new_intervals_disjoint,
-        io::{encode_parquet_batches, write_batches_to_object_store_create},
+        io::{encode_parquet_batches, stored_record_schema},
         paths::catalog_filename,
     },
-    common::metadata::record_batch_ts_init_range,
+    common::{
+        metadata::record_batch_ts_init_range,
+        storage::{MAX_CATALOG_ARRAY_BYTES, MAX_CATALOG_DATA_BYTES},
+    },
+    errors::CatalogOverlapError,
 };
 
 impl ParquetDataCatalog {
@@ -135,11 +139,13 @@ impl ParquetDataCatalog {
 
     /// Writes Arrow batches into catalog under a record type optional identifier.
     ///
-    /// Stores top-level `Utf8View` columns as `Utf8` to match typed record writes.
+    /// Stores top-level `Utf8View` columns as `Utf8` to match typed record writes. If the target
+    /// file already holds the same rows, returns without writing.
     ///
     /// # Errors
     ///
-    /// Returns an error if batches do not contain `ts_init` or cannot be persisted.
+    /// Returns an error if batches do not contain `ts_init` or cannot be persisted, if the target
+    /// file exists with different rows, or if the interval overlaps another file (unless skipped).
     pub fn write_record_batches(
         &mut self,
         record_type: &NautilusRecordType,
@@ -154,35 +160,18 @@ impl ParquetDataCatalog {
         let (start_ts, end_ts) = record_batch_ts_init_range(batches)?;
         let record_prefix = record_path_prefix(record_type);
         let directory = self.make_path(record_prefix.as_ref(), identifier)?;
-        self.recover_consolidation(&self.to_object_path(&directory)?)?;
-        let filename = timestamps_to_filename(UnixNanos::from(start_ts), UnixNanos::from(end_ts));
-        let path = PathBuf::from(directory.clone()).join(&filename);
-        let object_path = self.to_object_path(&path.to_string_lossy())?;
-        let skip_disjoint_check = params.get_bool(WRITE_SKIP_DISJOINT_CHECK).unwrap_or(false);
-
-        if !skip_disjoint_check {
-            let current_intervals = self.get_directory_intervals(&directory)?;
-            let mut intervals = current_intervals.clone();
-            intervals.push((start_ts, end_ts));
-            anyhow::ensure!(
-                are_intervals_disjoint(&intervals),
-                "Writing file {filename} interval ({start_ts}, {end_ts}) would create non-disjoint intervals. Existing intervals: {current_intervals:?}",
-            );
-        }
-
-        self.execute_async(|| async {
-            let buffer = encode_parquet_batches(
-                batches,
-                Some(Arc::new(stored_record_schema(batches[0].schema_ref()))),
-                &object_path,
-                Some(self.compression),
-                Some(self.max_row_group_size),
-                None,
-                None,
-            )?;
-            self.object_store.put(&object_path, buffer.into()).await?;
-            Ok(())
-        })
+        self.write_parquet_file_checked_with_schema(
+            &directory,
+            UnixNanos::from(start_ts),
+            UnixNanos::from(end_ts),
+            batches,
+            Some(&Arc::new(stored_record_schema(batches[0].schema_ref()))),
+            params.get_bool(WRITE_SKIP_DISJOINT_CHECK).unwrap_or(false),
+            "File",
+            None,
+            None,
+        )?;
+        Ok(())
     }
 
     /// Writes typed data to a Parquet file in the catalog.
@@ -204,7 +193,7 @@ impl ParquetDataCatalog {
     /// # Returns
     ///
     /// Returns the [`PathBuf`] of the created file, or an empty path if no data was provided.
-    /// If the target file already exists, returns the path without writing (skips write).
+    /// If the target file already holds the same rows, returns the path without writing.
     ///
     /// # Errors
     ///
@@ -212,6 +201,7 @@ impl ParquetDataCatalog {
     /// - Data serialization to Arrow record batches fails.
     /// - Object store write operations fail.
     /// - File path construction fails.
+    /// - The target file exists with different rows.
     /// - Writing would create non-disjoint timestamp intervals.
     ///
     /// # Panics
@@ -305,6 +295,7 @@ impl ParquetDataCatalog {
     /// - Data serialization to Arrow record batches fails.
     /// - Object store write operations fail.
     /// - File path construction fails.
+    /// - The target file exists with different rows.
     /// - Writing would create non-disjoint timestamp intervals (unless skipped).
     pub fn write_custom_data_batch<D>(
         &self,
@@ -456,6 +447,7 @@ impl ParquetDataCatalog {
     /// - Data serialization fails.
     /// - Object store write operations fail.
     /// - File path construction fails.
+    /// - A target file exists with different rows.
     ///
     /// # Examples
     ///
@@ -528,8 +520,9 @@ impl ParquetDataCatalog {
         Ok(paths)
     }
 
-    /// Writes `batches` to a timestamp-named parquet file in `directory`, skipping when the
-    /// target file already exists and validating interval disjointness unless `skip_disjoint_check`.
+    /// Writes `batches` to a timestamp-named parquet file in `directory`, validating interval
+    /// disjointness unless `skip_disjoint_check`. A file which already exists with these rows is
+    /// left as it is, and one with different rows is an overlap error.
     ///
     /// `file_label` and `data_description` parameterize the log messages so callers keep their
     /// site-specific wording (`data_description = None` suppresses the pre-write log).
@@ -545,18 +538,64 @@ impl ParquetDataCatalog {
         data_description: Option<&str>,
         replay_identity: Option<&str>,
     ) -> anyhow::Result<PathBuf> {
+        self.write_parquet_file_checked_with_schema(
+            directory,
+            start_ts,
+            end_ts,
+            batches,
+            None,
+            skip_disjoint_check,
+            file_label,
+            data_description,
+            replay_identity,
+        )
+    }
+
+    // As `write_parquet_file_checked`, storing the file under `schema` when set
+    #[expect(clippy::too_many_arguments)]
+    fn write_parquet_file_checked_with_schema(
+        &self,
+        directory: &str,
+        start_ts: UnixNanos,
+        end_ts: UnixNanos,
+        batches: &[RecordBatch],
+        schema: Option<&SchemaRef>,
+        skip_disjoint_check: bool,
+        file_label: &str,
+        data_description: Option<&str>,
+        replay_identity: Option<&str>,
+    ) -> anyhow::Result<PathBuf> {
         self.recover_consolidation(&self.to_object_path(directory)?)?;
         let filename = catalog_filename(start_ts, end_ts, replay_identity);
 
         let path = PathBuf::from(directory).join(&filename);
         let object_path = self.to_object_path(&path.to_string_lossy())?;
 
+        // A replay identity names the file after the staged source of its rows
+        let keep_existing = || -> anyhow::Result<PathBuf> {
+            if replay_identity.is_some()
+                || self.file_matches_rows(
+                    &object_path,
+                    batches,
+                    MAX_CATALOG_DATA_BYTES,
+                    MAX_CATALOG_ARRAY_BYTES,
+                )?
+            {
+                log::info!(
+                    "{file_label} {} already exists, skipping write",
+                    path.display()
+                );
+                return Ok(path.clone());
+            }
+            Err(CatalogOverlapError(format!(
+                "Writing file {filename} with interval ({start_ts}, {end_ts}) would create \
+                 non-disjoint intervals: the file exists with different rows"
+            ))
+            .into())
+        };
+
         if self.file_exists(&path.to_string_lossy())? {
-            log::info!(
-                "{file_label} {} already exists, skipping write",
-                path.display()
-            );
-            return Ok(path);
+            return keep_existing();
         }
 
         if !skip_disjoint_check {
@@ -581,43 +620,60 @@ impl ParquetDataCatalog {
             );
         }
 
-        self.execute_async(|| async {
-            if replay_identity.is_none() {
-                return write_batches_to_object_store(
-                    batches,
-                    self.object_store.clone(),
-                    &object_path,
-                    Some(self.compression),
-                    Some(self.max_row_group_size),
-                    None,
-                )
-                .await;
-            }
+        let upload = |mode: PutMode| {
+            self.execute_async(|| self.put_parquet_file(batches, schema, &object_path, mode))
+        };
 
-            let result = write_batches_to_object_store_create(
-                batches,
-                self.object_store.clone(),
-                &object_path,
-                Some(self.compression),
-                Some(self.max_row_group_size),
-                None,
-            )
-            .await;
+        // Create-only, so that of two processes which write one interval, the second compares rows
+        let Err(e) = upload(PutMode::Create) else {
+            return Ok(path);
+        };
 
-            match result {
-                Err(e)
-                    if matches!(
-                        e.downcast_ref::<object_store::Error>(),
-                        Some(object_store::Error::AlreadyExists { .. })
-                    ) =>
-                {
-                    Ok(())
-                }
-                result => result,
-            }
-        })?;
+        let create_error = e.downcast_ref::<object_store::Error>();
+
+        if matches!(
+            create_error,
+            Some(object_store::Error::AlreadyExists { .. })
+        ) {
+            return keep_existing();
+        }
+
+        // Stores without a create-only write, and a local filesystem without hard links, which
+        // fails one with a platform error, keep the replacing write
+        let replace = replay_identity.is_none()
+            && (create_error.is_some_and(is_create_unsupported)
+                || !self.is_remote_uri() && !self.file_exists(&path.to_string_lossy())?);
+
+        if !replace {
+            return Err(e);
+        }
+
+        upload(PutMode::Overwrite)?;
 
         Ok(path)
+    }
+
+    // Writes under `schema` when set, or else under the schema of the first batch
+    async fn put_parquet_file(
+        &self,
+        batches: &[RecordBatch],
+        schema: Option<&SchemaRef>,
+        path: &ObjectPath,
+        mode: PutMode,
+    ) -> anyhow::Result<()> {
+        let buffer = encode_parquet_batches(
+            batches,
+            schema.cloned(),
+            path,
+            Some(self.compression),
+            Some(self.max_row_group_size),
+            None,
+            None,
+        )?;
+        self.object_store
+            .put_opts(path, buffer.into(), mode.into())
+            .await?;
+        Ok(())
     }
 
     /// Writes typed data to a JSON file in the catalog.
@@ -833,20 +889,18 @@ impl CustomDataWrite {
     }
 }
 
-// Parquet stores `Utf8View` and `Utf8` values the same way, so only the schema has to change
-fn stored_record_schema(schema: &Schema) -> Schema {
-    let fields: Vec<_> = schema
-        .fields()
-        .iter()
-        .map(|field| match field.data_type() {
-            ArrowDataType::Utf8View => {
-                Arc::new(field.as_ref().clone().with_data_type(ArrowDataType::Utf8))
-            }
-            _ => field.clone(),
-        })
-        .collect();
-
-    Schema::new_with_metadata(fields, schema.metadata().clone())
+// HTTP stores report `NotImplemented`. Some S3-compatible stores answer `If-None-Match` with a
+// 501, which `object_store` reports as a generic error
+fn is_create_unsupported(error: &object_store::Error) -> bool {
+    match error {
+        object_store::Error::NotImplemented { .. } => true,
+        #[cfg(feature = "cloud")]
+        object_store::Error::Generic { source, .. } => source
+            .downcast_ref::<object_store::RetryError>()
+            .and_then(object_store::RetryError::status)
+            .is_some_and(|status| status.as_u16() == 501),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -855,19 +909,33 @@ mod tests {
         collections::HashMap,
         fmt::Display,
         fs::File,
+        path::PathBuf,
         sync::{
             Arc,
             atomic::{AtomicBool, AtomicUsize, Ordering},
         },
     };
+    #[cfg(feature = "cloud")]
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        sync::mpsc,
+    };
 
+    #[cfg(feature = "cloud")]
+    use ahash::AHashMap;
+    #[cfg(feature = "cloud")]
     use arrow::{
-        array::Int64Array,
+        array::{ArrayRef, Int64Array, StringArray, StringViewArray, UInt64Array},
         datatypes::{DataType, Field, Schema},
         record_batch::RecordBatch,
     };
     use futures::{StreamExt, TryStreamExt, stream::BoxStream};
+    #[cfg(feature = "cloud")]
+    use nautilus_core::Params;
     use nautilus_core::UnixNanos;
+    #[cfg(feature = "cloud")]
+    use nautilus_model::data::NautilusRecordType;
     use nautilus_model::{
         data::{
             NautilusDataType, OrderBookDelta, OrderBookDepth, QuoteTick,
@@ -877,19 +945,31 @@ mod tests {
         types::{Price, Quantity},
     };
     use nautilus_serialization::arrow::{
-        DecodeFromRecordBatch, KEY_PRICE_PRECISION, KEY_SIZE_PRECISION,
+        DecodeFromRecordBatch, KEY_IDENTIFIER, KEY_PRICE_PRECISION, KEY_SIZE_PRECISION,
     };
+    #[cfg(feature = "cloud")]
+    use nautilus_serialization::arrow::{timestamp_array, timestamp_data_type};
     use object_store::{
-        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-        ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-        Result as ObjectStoreResult, memory::InMemory, path::Path as ObjectPath,
+        CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
+        ObjectStore, ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload,
+        PutResult, Result as ObjectStoreResult, memory::InMemory, path::Path as ObjectPath,
     };
-    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use parquet::{
+        arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder},
+        basic::{Compression, ZstdLevel},
+    };
     use rstest::rstest;
     use tempfile::TempDir;
 
     use super::ParquetDataCatalog;
-    use crate::common::datafusion::DataBackendSession;
+    use crate::{
+        backend::parquet::{io::read_parquet_from_object_store, paths::catalog_filename},
+        common::{
+            datafusion::DataBackendSession,
+            storage::{CatalogReadError, MAX_CATALOG_DATA_BYTES, tests::RecordingStore},
+        },
+        errors::CatalogOverlapError,
+    };
 
     #[rstest]
     fn depth_write_shares_file_metadata_across_chunks(stub_depth10: OrderBookDepth) {
@@ -972,12 +1052,17 @@ mod tests {
         assert_eq!(decoded[2].order.price.precision, 2);
     }
 
-    #[derive(Debug)]
+    #[derive(Debug, Default)]
     struct CreateRaceStore {
         inner: InMemory,
         create_calls: AtomicUsize,
         already_exists: bool,
         fail_head: AtomicBool,
+        // The file that another process stores between the existence check and this write
+        winner: Option<Vec<u8>>,
+        create_unsupported: bool,
+        // Reported for HEAD and ranged reads, as if the stored bytes ended a file of this size
+        reported_size: Option<u64>,
     }
 
     impl Display for CreateRaceStore {
@@ -994,8 +1079,19 @@ mod tests {
             payload: PutPayload,
             opts: PutOptions,
         ) -> ObjectStoreResult<PutResult> {
+            if let Some(winner) = &self.winner {
+                self.inner.put(location, winner.clone().into()).await?;
+            }
+
             if opts.mode == PutMode::Create {
                 self.create_calls.fetch_add(1, Ordering::Relaxed);
+
+                if self.create_unsupported {
+                    return Err(object_store::Error::NotImplemented {
+                        operation: "create-only `put_opts`".into(),
+                        implementer: self.to_string(),
+                    });
+                }
 
                 if !self.already_exists {
                     return Err(object_store::Error::Generic {
@@ -1027,7 +1123,7 @@ mod tests {
         async fn get_opts(
             &self,
             location: &ObjectPath,
-            options: GetOptions,
+            mut options: GetOptions,
         ) -> ObjectStoreResult<GetResult> {
             if options.head && self.fail_head.load(Ordering::Relaxed) {
                 return Err(object_store::Error::Generic {
@@ -1036,7 +1132,29 @@ mod tests {
                 });
             }
 
-            self.inner.get_opts(location, options).await
+            let Some(size) = self.reported_size else {
+                return self.inner.get_opts(location, options).await;
+            };
+            let head = options.head;
+            let range = match &options.range {
+                Some(GetRange::Bounded(range)) => Some(range.clone()),
+                _ => None,
+            };
+
+            if let Some(range) = &range {
+                let shift = size - self.inner.head(location).await?.size;
+                options.range = Some(GetRange::Bounded(range.start - shift..range.end - shift));
+            }
+            let mut result = self.inner.get_opts(location, options).await?;
+
+            if head || range.is_some() {
+                result.meta.size = size;
+            }
+
+            if let Some(range) = range {
+                result.range = range;
+            }
+            Ok(result)
         }
 
         fn list(
@@ -1068,6 +1186,136 @@ mod tests {
         ) -> ObjectStoreResult<()> {
             self.inner.copy_opts(from, to, opts).await
         }
+    }
+
+    // Writes one file of `rows` and returns its path
+    fn write_rows_file(catalog: &ParquetDataCatalog, rows: &[RecordBatch]) -> PathBuf {
+        catalog
+            .write_parquet_file_checked(
+                "data/custom/rows",
+                UnixNanos::from(1),
+                UnixNanos::from(2),
+                rows,
+                false,
+                "Rows file",
+                None,
+                None,
+            )
+            .unwrap()
+    }
+
+    fn rows_of(columns: Vec<(&str, ArrayRef)>) -> Vec<RecordBatch> {
+        vec![RecordBatch::try_from_iter(columns).unwrap()]
+    }
+
+    fn timestamps(count: usize) -> ArrayRef {
+        Arc::new(UInt64Array::from_iter_values(0..count as u64))
+    }
+
+    fn texts(count: usize, length: usize) -> ArrayRef {
+        Arc::new(StringArray::from_iter_values(
+            (0..count).map(|i| format!("{i:0>length$}")),
+        ))
+    }
+
+    fn text_views(count: usize, length: usize) -> ArrayRef {
+        Arc::new(StringViewArray::from_iter_values(
+            (0..count).map(|i| format!("{i:0>length$}")),
+        ))
+    }
+
+    // A compressed file passes the limit for the stored bytes and fails the one for the decoded
+    // bytes. The last row group is damaged, so a read which goes past the limit fails
+    #[rstest]
+    #[case::stored_bytes(Compression::UNCOMPRESSED)]
+    #[case::decoded_bytes(Compression::ZSTD(ZstdLevel::default()))]
+    fn stored_rows_far_larger_than_the_incoming_ones_are_not_read(
+        #[case] compression: Compression,
+    ) {
+        let directory = TempDir::new().unwrap();
+        let catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .compression(compression)
+            .max_row_group_size(2_000)
+            .build()
+            .unwrap();
+        let stored = rows_of(vec![
+            ("ts_init", timestamps(3_000)),
+            ("value", texts(3_000, 4_096)),
+        ]);
+        let incoming = rows_of(vec![
+            ("ts_init", timestamps(3_000)),
+            ("value", texts(3_000, 4)),
+        ]);
+        let path = directory.path().join(write_rows_file(&catalog, &stored));
+        let mut bytes = std::fs::read(&path).unwrap();
+        let (start, length) = ParquetRecordBatchReaderBuilder::try_new(File::open(&path).unwrap())
+            .unwrap()
+            .metadata()
+            .row_group(1)
+            .column(1)
+            .byte_range();
+        let start = usize::try_from(start).unwrap();
+        bytes[start..start + usize::try_from(length).unwrap()].fill(0xff);
+        std::fs::write(&path, bytes).unwrap();
+        let object_path = catalog.to_object_path(&path.to_string_lossy()).unwrap();
+
+        let matches = catalog.file_matches_rows(&object_path, &incoming, 65_536, 65_536);
+        let unbounded = catalog.file_matches_rows(&object_path, &incoming, u64::MAX, usize::MAX);
+
+        assert!(!matches.unwrap());
+        assert!(unbounded.is_err());
+    }
+
+    // The floors of one byte leave the limits to the incoming rows alone
+    #[rstest]
+    #[case::text(
+        rows_of(vec![("ts_init", timestamps(3_000)), ("value", texts(3_000, 200))]),
+        None
+    )]
+    #[case::text_views_in_large_row_groups(
+        rows_of(vec![("value", text_views(50_000, 60))]),
+        None
+    )]
+    #[case::identifier_in_the_file_only(
+        rows_of(vec![("ts_init", timestamps(3_000))]),
+        Some("ETHUSDT-PERP.BINANCE-1-MINUTE-LAST-EXTERNAL")
+    )]
+    fn equal_rows_above_the_floors_match(
+        #[case] incoming: Vec<RecordBatch>,
+        #[case] stored_identifier: Option<&str>,
+        #[values(Compression::UNCOMPRESSED, Compression::ZSTD(ZstdLevel::default()))]
+        compression: Compression,
+    ) {
+        let directory = TempDir::new().unwrap();
+        let catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .compression(compression)
+            .max_row_group_size(100_000)
+            .build()
+            .unwrap();
+        let stored = match stored_identifier {
+            Some(identifier) => {
+                let count = incoming[0].num_rows();
+                let identifiers = StringArray::from_iter_values(vec![identifier; count]);
+                let mut columns: Vec<(String, ArrayRef)> = incoming[0]
+                    .schema()
+                    .fields()
+                    .iter()
+                    .map(|field| field.name().clone())
+                    .zip(incoming[0].columns().iter().cloned())
+                    .collect();
+                columns.push((KEY_IDENTIFIER.to_string(), Arc::new(identifiers)));
+                vec![RecordBatch::try_from_iter(columns).unwrap()]
+            }
+            None => incoming.clone(),
+        };
+        let path = directory.path().join(write_rows_file(&catalog, &stored));
+        let object_path = catalog.to_object_path(&path.to_string_lossy()).unwrap();
+
+        let matches = catalog.file_matches_rows(&object_path, &incoming, 1, 1);
+
+        assert!(matches.unwrap());
     }
 
     #[rstest]
@@ -1120,6 +1368,7 @@ mod tests {
             create_calls: AtomicUsize::new(0),
             already_exists: true,
             fail_head: AtomicBool::new(false),
+            ..Default::default()
         });
 
         let catalog = ParquetDataCatalog {
@@ -1159,12 +1408,367 @@ mod tests {
     }
 
     #[rstest]
+    #[case::same_rows(1, true)]
+    #[case::other_rows(2, false)]
+    fn write_compares_the_file_that_another_process_stored_first(
+        #[case] winner_ts: i64,
+        #[case] accepted: bool,
+    ) {
+        let winner = ts_init_batch(winner_ts);
+        let mut bytes = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut bytes, winner.schema(), None).unwrap();
+        writer.write(&winner).unwrap();
+        writer.close().unwrap();
+        let catalog = race_catalog(CreateRaceStore {
+            already_exists: true,
+            winner: Some(bytes),
+            ..Default::default()
+        });
+
+        let result = write_first_interval(&catalog, 1, None);
+        let stored = stored_ts_inits(&catalog);
+
+        match result {
+            Ok(_) => assert!(accepted),
+            Err(e) => {
+                assert!(!accepted, "{e:#}");
+                assert!(e.is::<CatalogOverlapError>(), "{e:#}");
+            }
+        }
+        assert_eq!(stored, [winner_ts]);
+    }
+
+    #[rstest]
+    #[case::http_store("https://host/catalog", true)]
+    #[case::local_filesystem_without_hard_links("/catalog", false)]
+    fn write_replaces_on_a_store_without_create_only_writes(
+        #[case] uri: &str,
+        #[case] create_unsupported: bool,
+    ) {
+        let mut catalog = race_catalog(CreateRaceStore {
+            create_unsupported,
+            ..Default::default()
+        });
+        catalog.original_uri = uri.to_string();
+
+        write_first_interval(&catalog, 1, None).unwrap();
+
+        assert_eq!(stored_ts_inits(&catalog), [1]);
+    }
+
+    #[rstest]
+    fn write_propagates_a_create_error_from_a_remote_store() {
+        let mut catalog = race_catalog(CreateRaceStore::default());
+        catalog.original_uri = "s3://bucket/catalog".to_string();
+
+        let error = write_first_interval(&catalog, 1, None).unwrap_err();
+        let files = catalog.list_parquet_files("quotes/TEST").unwrap();
+
+        assert!(
+            format!("{error:#}").contains("injected create failure"),
+            "unexpected error: {error:#}"
+        );
+        assert!(files.is_empty(), "{files:?}");
+    }
+
+    // One row does not fill a file past the read limit, so such a file holds other rows
+    #[rstest]
+    fn write_reads_a_stored_file_past_the_read_limit_as_other_rows() {
+        let catalog = race_catalog(CreateRaceStore {
+            create_unsupported: true,
+            reported_size: Some(MAX_CATALOG_DATA_BYTES + 1),
+            ..Default::default()
+        });
+        let filename = catalog_filename(UnixNanos::from(1), UnixNanos::from(1), None);
+        let path = catalog
+            .to_object_path(&format!("quotes/TEST/{filename}"))
+            .unwrap();
+        write_first_interval(&catalog, 1, None).unwrap();
+
+        let error = write_first_interval(&catalog, 1, None).unwrap_err();
+        let limited_read = catalog.execute_async(|| async {
+            read_parquet_from_object_store(catalog.object_store.clone(), &path).await
+        });
+
+        assert!(error.is::<CatalogOverlapError>(), "{error:#}");
+        assert!(matches!(
+            limited_read.unwrap_err().downcast_ref(),
+            Some(CatalogReadError::Size { .. })
+        ));
+    }
+
+    #[rstest]
+    #[case::other_row_count(&[1, 1], 0)]
+    #[case::same_row_count(&[2], 1)]
+    fn write_downloads_a_stored_file_only_when_its_row_count_matches(
+        #[case] written: &[i64],
+        #[case] expected_downloads: usize,
+    ) {
+        let object_store = Arc::new(RecordingStore::default());
+        let mut catalog = race_catalog(CreateRaceStore::default());
+        catalog.base_path = String::new();
+        catalog.object_store = object_store.clone();
+        let path = write_first_interval(&catalog, 1, None).unwrap();
+        let path = catalog.to_object_path(&path.to_string_lossy()).unwrap();
+        let earlier_reads = object_store.reads().len();
+        let batch = RecordBatch::try_new(
+            ts_init_batch(1).schema(),
+            vec![Arc::new(Int64Array::from(written.to_vec()))],
+        )
+        .unwrap();
+
+        let error = catalog
+            .write_parquet_file_checked(
+                "quotes/TEST",
+                UnixNanos::from(1),
+                UnixNanos::from(1),
+                &[batch],
+                false,
+                "File",
+                None,
+                None,
+            )
+            .unwrap_err();
+        let downloads = object_store.reads()[earlier_reads..]
+            .iter()
+            .filter(|(location, head, range)| *location == path && !head && range.is_none())
+            .count();
+
+        assert!(error.is::<CatalogOverlapError>(), "{error:#}");
+        assert_eq!(downloads, expected_downloads);
+    }
+
+    #[cfg(feature = "cloud")]
+    #[rstest]
+    #[case::not_implemented("501 Not Implemented", true, &[true, false])]
+    #[case::bad_request("400 Bad Request", false, &[true])]
+    fn write_replaces_when_an_s3_store_answers_a_create_with_501(
+        #[case] create_status: &'static str,
+        #[case] accepted: bool,
+        #[case] expected_create_only: &[bool],
+        #[values(false, true)] record_write: bool,
+    ) {
+        let (endpoint, puts) = serve_s3(create_status);
+        let options = AHashMap::from([
+            ("aws_endpoint".to_string(), endpoint),
+            ("aws_allow_http".to_string(), "true".to_string()),
+            ("aws_access_key_id".to_string(), "TESTKEYID".to_string()),
+            (
+                "aws_secret_access_key".to_string(),
+                "test-secret".to_string(),
+            ),
+        ]);
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri("s3://test-bucket/catalog")
+            .storage_options(options)
+            .build()
+            .unwrap();
+
+        let result = if record_write {
+            let schema = Schema::new(vec![
+                Field::new("ts_init", timestamp_data_type(), false),
+                Field::new("name", DataType::Utf8View, false),
+            ]);
+            let batch = RecordBatch::try_new(
+                Arc::new(schema),
+                vec![
+                    Arc::new(timestamp_array([1]).unwrap()),
+                    Arc::new(StringViewArray::from(vec!["a"])),
+                ],
+            )
+            .unwrap();
+            catalog.write_record_batches(
+                &NautilusRecordType::AccountState,
+                Some("AUD/USD.SIM"),
+                &[batch],
+                &Params::default(),
+            )
+        } else {
+            let quote = QuoteTick::new(
+                InstrumentId::from("ETH/USDT.BINANCE"),
+                Price::from("1.0001"),
+                Price::from("1.0002"),
+                Quantity::from("100"),
+                Quantity::from("100"),
+                UnixNanos::from(1),
+                UnixNanos::from(1),
+            );
+            catalog
+                .write_to_parquet(&[quote], None, None, None)
+                .map(|_| ())
+        };
+        let puts = puts.try_iter().collect::<Vec<_>>();
+        let create_only = puts.iter().map(|put| put.0).collect::<Vec<_>>();
+
+        match result {
+            Ok(()) => assert!(accepted),
+            Err(e) => {
+                assert!(!accepted, "{e:#}");
+                assert!(format!("{e:#}").contains(create_status), "{e:#}");
+            }
+        }
+        assert_eq!(create_only, expected_create_only);
+
+        if record_write {
+            for (_, body) in puts {
+                let stored = Arc::new(InMemory::new());
+                let path = ObjectPath::from("put.parquet");
+                let (_, schema) = catalog
+                    .execute_async(|| async {
+                        stored.put(&path, body.into()).await?;
+                        read_parquet_from_object_store(stored.clone(), &path).await
+                    })
+                    .unwrap();
+                assert_eq!(
+                    schema.field_with_name("name").unwrap().data_type(),
+                    &DataType::Utf8
+                );
+            }
+        }
+    }
+
+    // Serves an empty S3 bucket which answers a create-only PUT with `create_status` and any other
+    // PUT with success. Sends whether each PUT is create-only, with its body
+    #[cfg(feature = "cloud")]
+    fn serve_s3(create_status: &'static str) -> (String, mpsc::Receiver<(bool, Vec<u8>)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let (sender, puts) = mpsc::channel();
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut head = String::new();
+
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+
+                    if line.trim_end().is_empty() {
+                        break;
+                    }
+                    head.push_str(&line.to_ascii_lowercase());
+                }
+                let length = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                    .map_or(0, |length| length.parse().unwrap());
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+
+                let (status, content) = if head.starts_with("put ") {
+                    let create_only = head.contains("\r\nif-none-match: *");
+                    sender.send((create_only, body)).unwrap();
+                    let status = if create_only { create_status } else { "200 OK" };
+                    (status, "")
+                } else if head.contains("list-type=2") {
+                    ("200 OK", "<ListBucketResult></ListBucketResult>")
+                } else {
+                    ("404 Not Found", "")
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\netag: \"1\"\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{content}",
+                    content.len(),
+                )
+                .unwrap();
+            }
+        });
+        (endpoint, puts)
+    }
+
+    #[rstest]
+    fn replay_write_keeps_the_existing_file() {
+        let directory = TempDir::new().unwrap();
+        let catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
+        let path = write_first_interval(&catalog, 1, Some("replay")).unwrap();
+        let stored = std::fs::read(directory.path().join(&path)).unwrap();
+
+        let repeated = write_first_interval(&catalog, 2, Some("replay")).unwrap();
+
+        assert_eq!(repeated, path);
+        assert_eq!(std::fs::read(directory.path().join(path)).unwrap(), stored);
+    }
+
+    fn race_catalog(object_store: CreateRaceStore) -> ParquetDataCatalog {
+        ParquetDataCatalog {
+            base_path: "catalog".to_string(),
+            original_uri: "memory://".to_string(),
+            object_store: Arc::new(object_store),
+            session: DataBackendSession::new(5_000),
+            batch_size: 5_000,
+            compression: parquet::basic::Compression::SNAPPY,
+            max_row_group_size: 5_000,
+        }
+    }
+
+    // Writes one row under the interval (1, 1), so that every call targets the same interval
+    fn write_first_interval(
+        catalog: &ParquetDataCatalog,
+        ts_init: i64,
+        replay_identity: Option<&str>,
+    ) -> anyhow::Result<PathBuf> {
+        catalog.write_parquet_file_checked(
+            "quotes/TEST",
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+            &[ts_init_batch(ts_init)],
+            false,
+            "File",
+            None,
+            replay_identity,
+        )
+    }
+
+    fn stored_ts_inits(catalog: &ParquetDataCatalog) -> Vec<i64> {
+        let filename = catalog_filename(UnixNanos::from(1), UnixNanos::from(1), None);
+        let path = catalog
+            .to_object_path(&format!("quotes/TEST/{filename}"))
+            .unwrap();
+        let (batches, _) = catalog
+            .execute_async(|| async {
+                read_parquet_from_object_store(catalog.object_store.clone(), &path).await
+            })
+            .unwrap();
+        batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect()
+    }
+
+    fn ts_init_batch(ts_init: i64) -> RecordBatch {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "ts_init",
+                DataType::Int64,
+                false,
+            )])),
+            vec![Arc::new(Int64Array::from(vec![ts_init]))],
+        )
+        .unwrap()
+    }
+
+    #[rstest]
     fn promotion_propagates_create_errors_other_than_already_exists() {
         let object_store = Arc::new(CreateRaceStore {
             inner: InMemory::new(),
             create_calls: AtomicUsize::new(0),
             already_exists: false,
             fail_head: AtomicBool::new(false),
+            ..Default::default()
         });
 
         let catalog = ParquetDataCatalog {
@@ -1222,6 +1826,7 @@ mod tests {
                 create_calls: AtomicUsize::new(0),
                 already_exists: true,
                 fail_head: AtomicBool::new(fail_head),
+                ..Default::default()
             }),
             session: DataBackendSession::new(5_000),
             batch_size: 5_000,
@@ -1247,6 +1852,7 @@ mod tests {
             create_calls: AtomicUsize::new(0),
             already_exists: true,
             fail_head: AtomicBool::new(true),
+            ..Default::default()
         });
 
         let catalog = ParquetDataCatalog {
@@ -1305,8 +1911,10 @@ mod tests {
         let object_store = Arc::new(CreateRaceStore {
             inner: InMemory::new(),
             create_calls: AtomicUsize::new(0),
-            already_exists: true,
+            already_exists: false,
             fail_head: AtomicBool::new(false),
+            create_unsupported: true,
+            ..Default::default()
         });
 
         let mut catalog = ParquetDataCatalog {
