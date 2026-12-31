@@ -13,6 +13,8 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+use std::cell::Cell;
+
 use indexmap::IndexMap;
 
 use super::*;
@@ -1310,6 +1312,185 @@ fn test_reset_stops_spread_quote_timer_and_removes_leg_handlers(
         msgbus::exact_subscriber_count_quotes(switchboard::get_quotes_topic(leg_b)),
         0
     );
+}
+
+#[rstest]
+fn test_dispose_stops_spread_quotes_and_removes_book_updaters(
+    data_engine: Rc<RefCell<DataEngine>>,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let mut data_engine = data_engine.borrow_mut();
+    let recorder: Rc<RefCell<Vec<DataCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        clock,
+        cache,
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+
+    let spread = generic_futures_spread();
+    let spread_id = spread.id();
+    let (leg_a, leg_b) = generic_futures_spread_legs();
+    let spread_any = InstrumentAny::FuturesSpread(spread);
+    data_engine.process(&spread_any as &dyn Any);
+
+    let quotes = SubscribeQuotes::new(
+        spread_id,
+        Some(client_id),
+        Some(venue),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        Some(spread_quote_default_interval_params()),
+    );
+    data_engine.execute(DataCommand::Subscribe(SubscribeCommand::Quotes(quotes)));
+    let deltas = SubscribeBookDeltas::new(
+        leg_a,
+        BookType::L2_MBP,
+        Some(client_id),
+        Some(venue),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        true,
+        None,
+        None,
+    );
+    data_engine.execute(DataCommand::Subscribe(SubscribeCommand::BookDeltas(deltas)));
+    let deltas_topic = switchboard::get_book_deltas_topic(leg_a);
+    assert_eq!(msgbus::subscriber_count_deltas(deltas_topic), 1);
+    assert_eq!(data_engine.clock().borrow().timer_names().len(), 1);
+
+    data_engine.dispose();
+
+    assert!(data_engine.clock().borrow().timer_names().is_empty());
+    assert_eq!(
+        msgbus::exact_subscriber_count_quotes(switchboard::get_quotes_topic(leg_a)),
+        0
+    );
+    assert_eq!(
+        msgbus::exact_subscriber_count_quotes(switchboard::get_quotes_topic(leg_b)),
+        0
+    );
+    assert_eq!(msgbus::subscriber_count_deltas(deltas_topic), 0);
+}
+
+#[rstest]
+#[case::on_timer(spread_quote_default_interval_params(), false)]
+#[case::on_leg_quote(spread_quote_params(), true)]
+fn test_dispose_from_spread_quote_subscriber(
+    #[case] params: Params,
+    #[case] publishes_on_leg_quote: bool,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let data_engine = create_snapshot_test_engine(Rc::clone(&clock), Rc::clone(&cache));
+    let recorder: Rc<RefCell<Vec<DataCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        Rc::clone(&clock),
+        cache,
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut data_engine.borrow_mut(),
+    );
+
+    let spread = generic_futures_spread();
+    let spread_id = spread.id();
+    let (leg_a, leg_b) = generic_futures_spread_legs();
+    let spread_any = InstrumentAny::FuturesSpread(spread);
+    data_engine.borrow_mut().process(&spread_any as &dyn Any);
+
+    let disposals = Rc::new(Cell::new(0));
+    let handler = TypedHandler::from({
+        let data_engine = Rc::clone(&data_engine);
+        let disposals = Rc::clone(&disposals);
+        move |_: &QuoteTick| {
+            disposals.set(disposals.get() + 1);
+            data_engine.borrow_mut().dispose();
+        }
+    });
+    msgbus::subscribe_quotes(
+        switchboard::get_quotes_topic(spread_id).into(),
+        handler,
+        None,
+    );
+
+    let quotes = SubscribeQuotes::new(
+        spread_id,
+        Some(client_id),
+        Some(venue),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        Some(params),
+    );
+    let deltas = SubscribeBookDeltas::new(
+        leg_a,
+        BookType::L2_MBP,
+        Some(client_id),
+        Some(venue),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        true,
+        None,
+        None,
+    );
+    data_engine
+        .borrow_mut()
+        .execute(DataCommand::Subscribe(SubscribeCommand::Quotes(quotes)));
+    data_engine
+        .borrow_mut()
+        .execute(DataCommand::Subscribe(SubscribeCommand::BookDeltas(deltas)));
+
+    let leg_quotes =
+        [(leg_a, "101.00", "102.00"), (leg_b, "99.00", "100.00")].map(|(leg_id, bid, ask)| {
+            QuoteTick::new(
+                leg_id,
+                Price::from(bid),
+                Price::from(ask),
+                Quantity::from(5),
+                Quantity::from(6),
+                UnixNanos::from(1),
+                UnixNanos::from(1),
+            )
+        });
+
+    // The engine is borrowed while it processes a leg quote, so a quote which reaches the
+    // subscriber from inside a leg handler is published on the bus
+    let publish_leg_quotes = || {
+        for quote in &leg_quotes {
+            msgbus::publish_quote(switchboard::get_quotes_topic(quote.instrument_id), quote);
+        }
+    };
+
+    publish_leg_quotes();
+    assert_eq!(disposals.get(), usize::from(publishes_on_leg_quote));
+    advance_clock_and_dispatch(&clock, 2_000_000_000);
+
+    assert_eq!(disposals.get(), 1);
+    assert!(clock.borrow().timer_names().is_empty());
+
+    for leg_id in [leg_a, leg_b] {
+        let topic = switchboard::get_quotes_topic(leg_id);
+        assert_eq!(msgbus::exact_subscriber_count_quotes(topic), 0);
+    }
+    let deltas_topic = switchboard::get_book_deltas_topic(leg_a);
+    assert_eq!(msgbus::subscriber_count_deltas(deltas_topic), 0);
+
+    publish_leg_quotes();
+    advance_clock_and_dispatch(&clock, 2_000_000_000);
+    assert_eq!(disposals.get(), 1);
 }
 
 pub(super) fn generic_futures_spread() -> FuturesSpread {

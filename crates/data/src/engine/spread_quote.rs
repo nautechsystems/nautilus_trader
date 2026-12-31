@@ -189,11 +189,7 @@ impl DataEngine {
 
         state.aggregator.borrow_mut().stop_timer();
         state.aggregator.borrow_mut().set_running(false);
-
-        for (leg_id, handler) in state.handlers {
-            let topic = switchboard::get_quotes_topic(leg_id);
-            msgbus::unsubscribe_quotes(topic.into(), &handler);
-        }
+        state.unsubscribe_leg_quotes();
 
         Some(state.sources)
     }
@@ -219,4 +215,13 @@ pub(super) struct SpreadQuoteState {
     handlers: Vec<(InstrumentId, TypedHandler<QuoteTick>)>,
     owners: usize,
     sources: Vec<SubscribeCommand>,
+}
+
+impl SpreadQuoteState {
+    pub(super) fn unsubscribe_leg_quotes(&self) {
+        for (leg_id, handler) in &self.handlers {
+            let topic = switchboard::get_quotes_topic(*leg_id);
+            msgbus::unsubscribe_quotes(topic.into(), handler);
+        }
+    }
 }
