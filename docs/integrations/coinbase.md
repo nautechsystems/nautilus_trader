@@ -868,12 +868,22 @@ updates, and the channel has no trigger type field. For `GTD` limit orders, the 
   the client logs a warning and publishes no order status report for that update. It reads the order again on
   the next unfilled, non-terminal update.
 
-For orders submitted by this client, non-snapshot user updates emit native amendments using the
+For orders submitted by this client, non-snapshot user updates can emit native amendments using the
 reported quantity and captured submission or modification metadata. User-channel snapshots and fill
 recovery preserve cached limit and trigger prices. Recovery updates cached base quantity before
 fills when complete fill coverage exceeds it or a terminal `Filled` report establishes the final total.
-Quote-sized market orders wait for terminal REST totals, then normalize their quantity to base units
-before publishing fills. Order statuses `PENDING`, `QUEUED`, and `OPEN` map to `OrderStatus::Accepted`.
+
+When a tracked quote-sized market order closes with fills, recovery uses the terminal REST report
+to publish an `OrderUpdated` with the base quantity and clear the quote-quantity flag before
+publishing fill reports. Recovery suppresses repeat updates for that quantity even while the first
+update waits for the engine.
+
+After earlier recovery fills the cached order, a matching terminal REST report can still revise
+the base quantity if it confirms a greater filled quantity. Recovery uses the venue order ID to
+match the order when REST omits the client order ID. The quantity update leaves the order `Filled`.
+The order model declines new trades after a normal `Filled` transition.
+
+Order statuses `PENDING`, `QUEUED`, and `OPEN` map to `OrderStatus::Accepted`.
 
 `OrderStatusReport.cancel_reason` carries the reason that Coinbase gives for three statuses. Reports with
 any other status carry none:

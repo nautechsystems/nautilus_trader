@@ -27,9 +27,9 @@ use nautilus_common::{
     clients::ExecutionClient,
     config::{ConfigError, check_range},
     factories::OrderEventFactory,
-    live::runner::get_exec_event_sender,
+    live::{runner::get_exec_event_sender, sender::EventSender},
     messages::{
-        ExecutionReport,
+        ExecutionEvent, ExecutionReport,
         execution::{
             BatchCancelOrders, CancelAllOrders, CancelOrder, GenerateFillReports,
             GenerateOrderStatusReport, GenerateOrderStatusReports, GeneratePositionStatusReports,
@@ -103,6 +103,7 @@ pub struct CoinbaseExecutionClient {
     clock: &'static AtomicTime,
     config: CoinbaseExecutionClientConfig,
     emitter: ExecutionEventEmitter,
+    event_sender: Option<EventSender<ExecutionEvent>>,
     http_client: CoinbaseHttpClient,
     ws_user: CoinbaseWebSocketClient,
     instrument_subscription: Option<InstrumentSubscription>,
@@ -232,6 +233,7 @@ impl CoinbaseExecutionClient {
             clock,
             config,
             emitter,
+            event_sender: None,
             http_client,
             ws_user,
             instrument_subscription: None,
@@ -293,6 +295,10 @@ impl CoinbaseExecutionClient {
                 && order.account_id().is_none_or(|id| id == core.account_id)
             {
                 let mut lifecycle = lifecycle.lock();
+                if matches!(event, OrderEventAny::Updated(_)) {
+                    lifecycle.confirm_quote_market_update(&order, std::slice::from_ref(event));
+                }
+
                 lifecycle.track(order);
                 if let Err(e) = lifecycle.dispatch(&emitter) {
                     log::warn!("Retaining Coinbase lifecycle recovery: {e}");
@@ -311,6 +317,7 @@ impl CoinbaseExecutionClient {
                 .account_id()
                 .is_none_or(|id| id == self.core.account_id)
             {
+                lifecycle.confirm_quote_market_update(&order, order.events_ref());
                 lifecycle.track(order.clone());
             }
         }
@@ -763,8 +770,23 @@ impl ExecutionClient for CoinbaseExecutionClient {
             return Ok(());
         }
 
-        let sender = get_exec_event_sender();
-        self.emitter.set_sender(sender);
+        {
+            let mut lifecycle = self.lifecycle.lock();
+            let sender = get_exec_event_sender();
+
+            // A replacement queue does not carry conversions sent to the previous queue.
+            if self
+                .event_sender
+                .as_ref()
+                .is_some_and(|previous| !previous.same_channel(&sender))
+            {
+                lifecycle.quote_market_updates_pending.clear();
+            }
+
+            self.event_sender = Some(sender.clone());
+            self.emitter.set_sender(sender);
+        }
+
         self.subscribe_order_events();
         self.core.set_started();
 
@@ -2415,6 +2437,7 @@ struct RecoveryLifecycle {
     venue_ids: AHashMap<VenueOrderId, ClientOrderId>,
     pending: AHashMap<VenueOrderId, OrderStatusReport>,
     accepted: AHashSet<VenueOrderId>,
+    quote_market_updates_pending: AHashMap<VenueOrderId, (Quantity, UUID4)>,
     opened: AHashSet<VenueOrderId>,
     waiting: AHashMap<VenueOrderId, usize>,
     closed: AHashSet<VenueOrderId>,
@@ -2430,6 +2453,7 @@ impl RecoveryLifecycle {
             venue_ids: AHashMap::new(),
             pending: AHashMap::new(),
             accepted: AHashSet::new(),
+            quote_market_updates_pending: AHashMap::new(),
             opened: AHashSet::new(),
             waiting: AHashMap::new(),
             closed: AHashSet::new(),
@@ -2455,6 +2479,18 @@ impl RecoveryLifecycle {
         }
 
         self.orders.insert(order.client_order_id(), order);
+    }
+
+    fn confirm_quote_market_update(&mut self, order: &OrderAny, events: &[OrderEventAny]) {
+        if let Some(venue_order_id) = order.venue_order_id()
+            && let Entry::Occupied(entry) = self.quote_market_updates_pending.entry(venue_order_id)
+            && events
+                .iter()
+                .rev()
+                .any(|event| event.event_id() == entry.get().1)
+        {
+            entry.remove();
+        }
     }
 
     fn record_open(&mut self, report: &OrderStatusReport) {
@@ -2536,45 +2572,29 @@ impl RecoveryLifecycle {
             return Ok(false);
         };
 
-        if order.is_closed() {
+        let closed = order.is_closed();
+        let terminal_quote_market = is_quote_market_order(&order)
+            && report.order_status.is_closed()
+            && report.filled_qty.is_positive();
+        let update_needed = self.needs_qty_update(&order, report, terminal_quote_market);
+        if closed && !update_needed {
             return Ok(true);
         }
 
-        let factory = &self.factory;
         let now = get_atomic_clock_realtime().get_time_ns();
+        if update_needed {
+            self.update_qty(&order, report, emitter, now, terminal_quote_market)?;
+        }
 
-        if (order.order_type() == OrderType::Market
-            && order.is_quote_quantity()
-            && report.order_status.is_closed()
-            && report.filled_qty.is_positive())
-            || (!order.is_quote_quantity() && report.filled_qty > order.quantity())
-            || (report.order_status == OrderStatus::Filled && report.quantity != order.quantity())
-        {
-            let updated = OrderUpdated::new(
-                order.trader_id(),
-                order.strategy_id(),
-                order.instrument_id(),
-                order.client_order_id(),
-                report.quantity,
-                UUID4::new(),
-                report.ts_last,
-                now,
-                true,
-                Some(report.venue_order_id),
-                Some(emitter.account_id()),
-                None,
-                None,
-                None,
-                false,
-                None,
-            );
-            emitter.try_send_order_event(OrderEventAny::Updated(updated))?;
+        if closed {
+            return Ok(true);
         }
 
         if order.filled_qty() < report.filled_qty {
             return Ok(false);
         }
 
+        let factory = &self.factory;
         let event = match report.order_status {
             OrderStatus::Canceled => factory.generate_order_canceled(
                 &order,
@@ -2603,6 +2623,79 @@ impl RecoveryLifecycle {
 
         emitter.try_send_order_event(event)?;
         Ok(true)
+    }
+
+    fn update_qty(
+        &mut self,
+        order: &OrderAny,
+        report: &OrderStatusReport,
+        emitter: &ExecutionEventEmitter,
+        now: UnixNanos,
+        terminal_quote_market: bool,
+    ) -> anyhow::Result<()> {
+        let event_id = UUID4::new();
+
+        let updated = OrderUpdated::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            report.quantity,
+            event_id,
+            report.ts_last,
+            now,
+            true,
+            Some(report.venue_order_id),
+            Some(emitter.account_id()),
+            None,
+            None,
+            None,
+            false,
+            None,
+        );
+
+        emitter.try_send_order_event(OrderEventAny::Updated(updated))?;
+
+        if terminal_quote_market {
+            self.quote_market_updates_pending
+                .insert(report.venue_order_id, (report.quantity, event_id));
+        }
+
+        Ok(())
+    }
+
+    fn needs_qty_update(
+        &self,
+        order: &OrderAny,
+        report: &OrderStatusReport,
+        terminal_quote_market: bool,
+    ) -> bool {
+        if !terminal_quote_market {
+            return !order.is_closed()
+                && ((!order.is_quote_quantity() && report.filled_qty > order.quantity())
+                    || (report.order_status == OrderStatus::Filled
+                        && report.quantity != order.quantity()));
+        }
+
+        // Queued fills can close the order while recovery reads a greater terminal total.
+        if order.is_closed()
+            && !(order.status() == OrderStatus::Filled
+                && !order.is_quote_quantity()
+                && order.filled_qty() < report.filled_qty
+                && self.closed.contains(&report.venue_order_id)
+                && order.venue_order_id() == Some(report.venue_order_id)
+                && order.instrument_id() == report.instrument_id
+                && report.order_side == Some(order.order_side()))
+        {
+            return false;
+        }
+
+        self.quote_market_updates_pending
+            .get(&report.venue_order_id)
+            .map_or_else(
+                || order.is_quote_quantity() || order.quantity() != report.quantity,
+                |(quantity, _)| *quantity != report.quantity,
+            )
     }
 
     fn accept(
@@ -2649,7 +2742,7 @@ impl RecoveryLifecycle {
         };
 
         if order.is_closed()
-            || (order.order_type() == OrderType::Market && order.is_quote_quantity())
+            || is_quote_market_order(order)
             || (order.quantity() == report.quantity
                 && order.price() == report.price
                 && order.trigger_price() == report.trigger_price)
@@ -2683,6 +2776,11 @@ impl RecoveryLifecycle {
                     .and_then(|id| self.orders.get(id))
             })
     }
+}
+
+fn is_quote_market_order(order: &OrderAny) -> bool {
+    order.order_type() == OrderType::Market
+        && (order.is_quote_quantity() || order.init_event().quote_quantity)
 }
 
 // The acceptance time falls back to the initialization time when the venue omits the creation time
@@ -2902,6 +3000,7 @@ mod tests {
     use nautilus_common::{
         cache::Cache,
         enums::Environment,
+        live::runner::replace_exec_event_sender,
         messages::{ExecutionEvent, ExecutionReport, execution::GenerateOrderStatusReportsBuilder},
         msgbus::{publish_instrument, switchboard::get_instrument_topic},
         testing::wait_until_async,
@@ -7967,59 +8066,13 @@ mod tests {
         #[values(false, true)] partial: bool,
     ) {
         let mut spec = RecoverySpec::new().await;
-        {
-            let mut state = spec.state.lock();
-            state.order["order"]["order_type"] = "MARKET".into();
-            state.order["order"]["time_in_force"] = "IMMEDIATE_OR_CANCEL".into();
-            state.order["order"]["order_configuration"] =
-                serde_json::json!({"market_market_ioc": {"quote_size": "112"}});
-            state.order["order"]["size_in_quote"] = true.into();
-            state.fills["fills"][0]["size_in_quote"] = true.into();
-            state.fills["fills"][0]["size"] = "72".into();
-            state.fills["fills"][1]["size_in_quote"] = true.into();
-            state.fills["fills"][1]["size"] = "40".into();
-        }
-
         let node = recovery_node();
-
-        if known {
-            let mut order = OrderTestBuilder::new(OrderType::Market)
-                .trader_id(TraderId::from("TRADER-001"))
-                .strategy_id(StrategyId::from("STRATEGY-007"))
-                .instrument_id(InstrumentId::from("BTC-USD.COINBASE"))
-                .client_order_id(ClientOrderId::from("client-1"))
-                .side(OrderSide::Buy)
-                .quantity(Quantity::from("112.00"))
-                .quote_quantity(true)
-                .time_in_force(TimeInForce::Ioc)
-                .build();
-
-            let factory = OrderEventFactory::new(
-                TraderId::from("TRADER-001"),
-                AccountId::from("COINBASE-001"),
-                AccountType::Cash,
-                None,
-            );
-            let accepted = factory.generate_order_accepted(
-                &order,
-                VenueOrderId::from("venue-1"),
-                UnixNanos::from(1),
-                UnixNanos::from(1),
-                None,
-            );
-            order.apply(accepted).unwrap();
-            node.kernel()
-                .cache
-                .borrow_mut()
-                .add_order(order, None, None, false)
-                .unwrap();
-            spec.recovery
-                .order_contexts
-                .lock()
-                .insert("client-1".into(), OrderContext::default());
-        }
-
-        spec.attach(&node);
+        setup_market_recovery(
+            &mut spec,
+            &node,
+            true,
+            known.then_some(OrderStatus::Accepted),
+        );
         let final_order = spec.state.lock().order.clone();
         let final_fills = spec.state.lock().fills.clone();
 
@@ -8076,6 +8129,515 @@ mod tests {
         assert_eq!(positions[0].quantity, Quantity::from("1.00000000"));
         assert_eq!(positions[0].avg_px_open, Decimal::from(112));
         assert_eq!(positions[0].commissions(), vec![Money::from("0.10 USD")]);
+    }
+
+    #[rstest]
+    #[case::quote(true)]
+    #[case::base(false)]
+    #[tokio::test]
+    async fn test_quote_market_recovery_late_update_before_cache_applies(
+        #[case] quote_quantity: bool,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let node = recovery_node();
+        setup_market_recovery(
+            &mut spec,
+            &node,
+            quote_quantity,
+            Some(OrderStatus::Accepted),
+        );
+
+        let mut other = make_user_order_update("0", "1", "0", "0", CbStatus::Open);
+        other.order_id = "venue-2".into();
+        other.client_order_id = "client-2".into();
+        other.order_type = CbType::Market;
+
+        spec.recovery.retry().await;
+        assert_eq!(spec.state.lock().requests.len(), 4);
+        // This message dispatches the pending reports while the engine queue is still undrained.
+        spec.receive(make_carrier(other.clone())).await;
+        assert_eq!(spec.state.lock().requests.len(), 4);
+        spec.apply(&node);
+
+        let closed = market_recovery_update("1", "0", CbStatus::Filled);
+        spec.receive(closed).await;
+        spec.receive(make_carrier(other)).await;
+        spec.apply(&node);
+
+        assert_eq!(spec.state.lock().requests.len(), 4);
+        assert_eq!(
+            market_recovery_events(&node),
+            expected_market_recovery_events(quote_quantity, false),
+        );
+        assert_market_recovery_qty(&node, "1", "1");
+    }
+
+    #[tokio::test]
+    async fn test_quote_market_recovery_timer_discovers_submitted_order() {
+        let mut spec = RecoverySpec::new().await;
+        let node = recovery_node();
+        setup_market_recovery(&mut spec, &node, true, Some(OrderStatus::Submitted));
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let process = spec.recovery.process(
+            rx,
+            Duration::from_secs(3_600),
+            get_atomic_clock_realtime(),
+            false,
+        );
+
+        let drain = async {
+            let mut deliveries = Vec::new();
+            for _ in 0..4 {
+                deliveries.push(spec.rx.recv().await.unwrap());
+            }
+
+            for delivery in deliveries {
+                process_event(&node, delivery);
+            }
+
+            drop(tx);
+        };
+
+        let recovery = Box::pin(async {
+            tokio::join!(process, drain);
+        });
+
+        tokio::time::timeout(Duration::from_secs(10), recovery)
+            .await
+            .expect("timer discovery completes");
+
+        spec.apply(&node);
+        spec.receive(market_recovery_update("1", "0", CbStatus::Filled))
+            .await;
+        spec.apply(&node);
+
+        assert_eq!(spec.state.lock().requests.len(), 4);
+        assert_eq!(
+            market_recovery_events(&node),
+            expected_market_recovery_events(true, true),
+        );
+        assert_market_recovery_qty(&node, "1", "1");
+    }
+
+    #[tokio::test]
+    async fn test_quote_market_recovery_retries_failed_conversion_send() {
+        let mut spec = RecoverySpec::new().await;
+        let node = recovery_node();
+        setup_market_recovery(&mut spec, &node, true, Some(OrderStatus::Accepted));
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(rx);
+        spec.recovery.emitter.set_sender(tx);
+
+        spec.recovery.retry().await;
+        assert_eq!(spec.recovery.pending.lock().len(), 1);
+        assert_eq!(market_recovery_events(&node).len(), 2);
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        spec.recovery.emitter.set_sender(tx);
+        spec.rx = rx;
+        spec.recovery.retry().await;
+        spec.apply(&node);
+
+        assert_eq!(
+            market_recovery_events(&node),
+            expected_market_recovery_events(true, false),
+        );
+        assert_market_recovery_qty(&node, "1", "1");
+    }
+
+    enum RestartQueue {
+        Reuse,
+        ReuseApplied,
+        ReplaceDiscarded,
+        ReplaceOpen,
+        ReplaceApplied,
+    }
+
+    #[rstest]
+    #[case::reuse(RestartQueue::Reuse)]
+    #[case::reuse_applied(RestartQueue::ReuseApplied)]
+    #[case::replace_discarded(RestartQueue::ReplaceDiscarded)]
+    #[case::replace_open(RestartQueue::ReplaceOpen)]
+    #[case::replace_applied(RestartQueue::ReplaceApplied)]
+    #[tokio::test]
+    async fn test_quote_market_recovery_restarts_with_execution_queue(#[case] queue: RestartQueue) {
+        let mut spec = RecoverySpec::new().await;
+        let node = recovery_node();
+        setup_market_recovery(&mut spec, &node, true, Some(OrderStatus::Accepted));
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        spec.rx = rx;
+        replace_exec_event_sender(tx);
+        spec.client.as_mut().unwrap().start().unwrap();
+        spec.recovery.retry().await;
+        assert_eq!(spec.rx.len(), 3);
+        spec.client.as_mut().unwrap().stop().unwrap();
+
+        let applied = matches!(
+            queue,
+            RestartQueue::ReuseApplied | RestartQueue::ReplaceApplied
+        );
+
+        if applied {
+            let event = spec.rx.try_recv().unwrap();
+            assert!(matches!(
+                event,
+                ExecutionEvent::Order(OrderEventAny::Updated(_))
+            ));
+            process_event(&node, event);
+        }
+
+        let previous_rx = if matches!(queue, RestartQueue::Reuse | RestartQueue::ReuseApplied) {
+            None
+        } else {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            replace_exec_event_sender(tx);
+
+            let previous_rx = std::mem::replace(&mut spec.rx, rx);
+            (!matches!(queue, RestartQueue::ReplaceDiscarded)).then_some(previous_rx)
+        };
+
+        spec.client.as_mut().unwrap().start().unwrap();
+        spec.recovery.retry().await;
+        spec.apply(&node);
+
+        if let Some(previous_rx) = previous_rx {
+            assert_eq!(previous_rx.len(), if applied { 2 } else { 3 });
+        }
+
+        assert_eq!(
+            market_recovery_events(&node),
+            expected_market_recovery_events(true, false),
+        );
+        assert_market_recovery_qty(&node, "1", "1");
+    }
+
+    #[rstest]
+    #[case::unbound_response("")]
+    #[case::identified_response("client-1")]
+    #[tokio::test]
+    async fn test_quote_market_recovery_corrects_qty_after_queued_fills_close(
+        #[case] rest_client_id: &str,
+        #[values(false, true)] fills_close_during_read: bool,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let node = recovery_node();
+        setup_market_recovery(&mut spec, &node, true, Some(OrderStatus::Accepted));
+        spec.state.lock().order["order"]["client_order_id"] = rest_client_id.into();
+        spec.recovery.retry().await;
+
+        let gate = Arc::new(ReadGate::default());
+
+        {
+            let mut state = spec.state.lock();
+            state.order_gate = Some(Arc::clone(&gate));
+            state.order["order"]["filled_size"] = "1.5".into();
+            let mut third = state.fills["fills"][0].clone();
+            third["trade_id"] = "trade-gamma".into();
+            third["size"] = "60".into();
+            state.fills["fills"].as_array_mut().unwrap().push(third);
+        }
+
+        let recovery = &spec.recovery;
+        let rx = &mut spec.rx;
+        let carrier = market_recovery_update("1.5", "0", CbStatus::Filled);
+
+        let release_read = async {
+            gate.started.notified().await;
+
+            if fills_close_during_read {
+                for _ in 0..3 {
+                    process_event(&node, rx.try_recv().unwrap());
+                }
+
+                assert_market_recovery_qty(&node, "1", "1");
+            }
+
+            gate.released.notify_one();
+        };
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(recovery.handle_update(carrier), release_read);
+        })
+        .await
+        .expect("revised order read completes");
+
+        let mut fills = Vec::new();
+
+        while let Ok(event) = spec.rx.try_recv() {
+            if let ExecutionEvent::Report(ExecutionReport::Fill(report)) = &event {
+                if report.trade_id == TradeId::from("trade-gamma") {
+                    assert_market_recovery_qty(&node, "1.5", "1");
+                }
+
+                fills.push((report.trade_id, report.last_qty, report.client_order_id));
+            }
+
+            process_event(&node, event);
+        }
+
+        let client_id = (!rest_client_id.is_empty()).then(|| ClientOrderId::from(rest_client_id));
+
+        let first = (
+            TradeId::from("trade-alpha"),
+            Quantity::from("0.4"),
+            client_id,
+        );
+
+        let second = (
+            TradeId::from("trade-beta"),
+            Quantity::from("0.6"),
+            client_id,
+        );
+
+        let revised = (
+            TradeId::from("trade-gamma"),
+            Quantity::from("0.5"),
+            client_id,
+        );
+
+        if fills_close_during_read {
+            assert_eq!(fills, [first, second, revised]);
+        } else {
+            assert_eq!(fills, [first, second, first, second, revised]);
+        }
+
+        let mut expected = expected_market_recovery_events(true, false);
+        expected.push((
+            OrderEventType::Updated,
+            Some(Quantity::from("1.5")),
+            Some(false),
+            None,
+        ));
+        assert_eq!(market_recovery_events(&node), expected);
+        // The model already declines new trade IDs after a normal Filled transition.
+        assert_market_recovery_qty(&node, "1.5", "1");
+    }
+
+    #[tokio::test]
+    async fn test_quote_market_recovery_ignores_late_nonterminal_channel_qty() {
+        let mut spec = RecoverySpec::new().await;
+        let node = recovery_node();
+        setup_market_recovery(&mut spec, &node, true, Some(OrderStatus::Accepted));
+        spec.state.lock().order["order"]["client_order_id"] = "".into();
+        spec.recovery.retry().await;
+        process_event(&node, spec.rx.try_recv().unwrap());
+        process_event(&node, spec.rx.try_recv().unwrap());
+
+        spec.receive(market_recovery_update("0.4", "72", CbStatus::Open))
+            .await;
+        spec.apply(&node);
+
+        assert_eq!(
+            market_recovery_events(&node),
+            expected_market_recovery_events(true, false),
+        );
+        assert_market_recovery_qty(&node, "1", "1");
+    }
+
+    #[rstest]
+    #[case::venue_order_id("venue-2", "BTC-USD.COINBASE", OrderSide::Buy)]
+    #[case::instrument("venue-1", "ETH-USD.COINBASE", OrderSide::Buy)]
+    #[case::side("venue-1", "BTC-USD.COINBASE", OrderSide::Sell)]
+    #[tokio::test]
+    async fn test_quote_market_recovery_rejects_correction_for_different_identity(
+        #[case] venue_order_id: &str,
+        #[case] instrument_id: &str,
+        #[case] side: OrderSide,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let node = recovery_node();
+        setup_market_recovery(&mut spec, &node, true, Some(OrderStatus::Accepted));
+        spec.recovery.retry().await;
+        spec.apply(&node);
+
+        let id = VenueOrderId::from("venue-1");
+        let mut report = spec.recovery.published.lock().await[&id].clone();
+        report.venue_order_id = VenueOrderId::from(venue_order_id);
+        report.instrument_id = InstrumentId::from(instrument_id);
+        report.order_side = Some(side);
+        report.quantity = Quantity::from("1.5");
+        report.filled_qty = Quantity::from("1.5");
+        spec.recovery
+            .lifecycle
+            .lock()
+            .closed
+            .insert(report.venue_order_id);
+
+        spec.recovery.publish(&[(report, Vec::new())]).unwrap();
+        assert!(spec.rx.try_recv().is_err());
+        assert_market_recovery_qty(&node, "1", "1");
+    }
+
+    fn setup_market_recovery(
+        spec: &mut RecoverySpec,
+        node: &LiveNode,
+        quote_quantity: bool,
+        status: Option<OrderStatus>,
+    ) {
+        let quantity = if quote_quantity { "112" } else { "1" };
+
+        let size = if quote_quantity {
+            "quote_size"
+        } else {
+            "base_size"
+        };
+
+        {
+            let mut state = spec.state.lock();
+            state.order["order"]["order_type"] = "MARKET".into();
+            state.order["order"]["time_in_force"] = "IMMEDIATE_OR_CANCEL".into();
+            state.order["order"]["order_configuration"] =
+                json!({"market_market_ioc": {size: quantity}});
+            state.order["order"]["size_in_quote"] = quote_quantity.into();
+
+            if quote_quantity {
+                state.fills["fills"][0]["size_in_quote"] = true.into();
+                state.fills["fills"][0]["size"] = "72".into();
+                state.fills["fills"][1]["size_in_quote"] = true.into();
+                state.fills["fills"][1]["size"] = "40".into();
+            }
+        }
+
+        let Some(status) = status else {
+            spec.attach(node);
+            return;
+        };
+
+        let mut order = OrderTestBuilder::new(OrderType::Market)
+            .trader_id(TraderId::from("TRADER-001"))
+            .strategy_id(StrategyId::from("STRATEGY-007"))
+            .instrument_id(InstrumentId::from("BTC-USD.COINBASE"))
+            .client_order_id(ClientOrderId::from("client-1"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(if quote_quantity {
+                "112.00"
+            } else {
+                "1.00000000"
+            }))
+            .quote_quantity(quote_quantity)
+            .time_in_force(TimeInForce::Ioc)
+            .build();
+
+        let ts = UnixNanos::from(1);
+
+        let event = {
+            let lifecycle = spec.recovery.lifecycle.lock();
+            let factory = &lifecycle.factory;
+            if status == OrderStatus::Submitted {
+                factory.generate_order_submitted(&order, ts, None)
+            } else {
+                factory.generate_order_accepted(&order, VenueOrderId::from("venue-1"), ts, ts, None)
+            }
+        };
+
+        order.apply(event).unwrap();
+        node.kernel()
+            .cache
+            .borrow_mut()
+            .add_order(order, None, None, false)
+            .unwrap();
+        spec.recovery
+            .order_contexts
+            .lock()
+            .insert("client-1".into(), OrderContext::default());
+        spec.attach(node);
+    }
+
+    fn market_recovery_update(cumulative: &str, leaves: &str, status: CbStatus) -> UserOrderUpdate {
+        let mut update = make_user_order_update(cumulative, leaves, "112", "0.10", status);
+        update.order_type = CbType::Market;
+        make_carrier(update)
+    }
+
+    type MarketRecoveryEvent = (
+        OrderEventType,
+        Option<Quantity>,
+        Option<bool>,
+        Option<TradeId>,
+    );
+
+    fn market_recovery_events(node: &LiveNode) -> Vec<MarketRecoveryEvent> {
+        let cache = node.kernel().cache.borrow();
+        let order = cache.order(&ClientOrderId::from("client-1")).unwrap();
+        order
+            .events_ref()
+            .iter()
+            .map(|event| match event {
+                OrderEventAny::Initialized(event) => (
+                    OrderEventType::Initialized,
+                    Some(event.quantity),
+                    Some(event.quote_quantity),
+                    None,
+                ),
+                OrderEventAny::Updated(event) => (
+                    OrderEventType::Updated,
+                    Some(event.quantity),
+                    Some(event.is_quote_quantity),
+                    None,
+                ),
+                OrderEventAny::Filled(event) => (
+                    OrderEventType::Filled,
+                    Some(event.last_qty),
+                    None,
+                    Some(event.trade_id),
+                ),
+                _ => (event.event_type(), None, None, None),
+            })
+            .collect()
+    }
+
+    fn expected_market_recovery_events(
+        quote_quantity: bool,
+        submitted: bool,
+    ) -> Vec<MarketRecoveryEvent> {
+        let quantity = if quote_quantity { "112" } else { "1" };
+        let mut events = vec![(
+            OrderEventType::Initialized,
+            Some(Quantity::from(quantity)),
+            Some(quote_quantity),
+            None,
+        )];
+
+        if submitted {
+            events.push((OrderEventType::Submitted, None, None, None));
+        }
+
+        events.push((OrderEventType::Accepted, None, None, None));
+        if quote_quantity {
+            events.push((
+                OrderEventType::Updated,
+                Some(Quantity::from("1")),
+                Some(false),
+                None,
+            ));
+        }
+
+        events.extend([
+            (
+                OrderEventType::Filled,
+                Some(Quantity::from("0.4")),
+                None,
+                Some(TradeId::from("trade-alpha")),
+            ),
+            (
+                OrderEventType::Filled,
+                Some(Quantity::from("0.6")),
+                None,
+                Some(TradeId::from("trade-beta")),
+            ),
+        ]);
+        events
+    }
+
+    fn assert_market_recovery_qty(node: &LiveNode, qty: &str, filled: &str) {
+        let cache = node.kernel().cache.borrow();
+        let order = cache.order(&ClientOrderId::from("client-1")).unwrap();
+        assert_eq!(order.status(), OrderStatus::Filled);
+        assert_eq!(order.quantity(), Quantity::from(qty));
+        assert_eq!(order.filled_qty(), Quantity::from(filled));
+        assert!(!order.is_quote_quantity());
     }
 
     #[rstest]
