@@ -458,9 +458,8 @@ spreads flagged inverse. This keeps `Bar.volume` and `TradeTick.size` on one uni
 
 ## Order book subscriptions
 
-Deribit publishes L2 (market-by-price) book data only, so `subscribe_book_deltas` and
-`subscribe_book_depth` reject any book type other than `BookType.L2_MBP`. Two feed families
-are available, each suited to different use cases.
+Deribit publishes L2 (market-by-price) book data. Use `BookType.L2_MBP` for
+`subscribe_book_deltas`, `subscribe_book_depth`, and `subscribe_book_at_interval`.
 
 ### Raw feeds
 
@@ -489,19 +488,35 @@ updates linked by `prev_change_id`.
 
 ### Subscription parameters
 
-The Nautilus adapter supports both feed types via subscription parameters:
+Use these parameters to select a Deribit book feed.
 
-| Parameter  | Values                 | Notes                                                                     |
-| ---------- | ---------------------- | ------------------------------------------------------------------------- |
-| `interval` | `raw`, `100ms`, `agg2` | `agg2` batches at about 1 second intervals. `raw` requires auth.          |
-| `group`    | `none`, price group    | Default: `none`. Applies only to grouped non-raw book channels.           |
-| `depth`    | `1`, `10`, `20`        | Default: `10`. Number of price levels per side for grouped book channels. |
+| Parameter  | Values                                      | Notes                                                                      |
+| ---------- | ------------------------------------------- | -------------------------------------------------------------------------- |
+| `interval` | `raw`, `100ms`, `agg2`                      | `agg2` batches at about 1 second intervals. `raw` requires authentication. |
+| `group`    | `none`, [price group][deribit-grouped-book] | Defaults to `none`. Applies only to grouped channels.                      |
+| `depth`    | `1`, `10`, `20`                             | Grouped levels per side for book delta subscriptions. Defaults to `10`.    |
 
-The data client chooses the order book interval as follows:
+For book deltas, pass `params["interval"]` to set the interval explicitly. If you omit it, the data
+client uses `raw` on an authenticated connection and the grouped `100ms` feed otherwise.
 
-1. Uses `params["interval"]` when supplied.
-2. Uses `raw` when the WebSocket connection is authenticated and no interval is supplied.
-3. Uses Deribit's public `100ms` grouped feed when the connection is not authenticated.
+The typed `depth` argument takes precedence over `params["depth"]`. The data client validates the
+selected depth and explicit interval before routing book deltas. The [raw channel][deribit-raw-book]
+delivers the full book.
+
+`subscribe_book_at_interval` uses the delta subscription rules to select the source feed.
+Its `interval_ms` sets the local snapshot interval. `subscribe_book_depth` uses 10 levels and
+maps an omitted or `raw` interval to grouped `100ms`.
+
+The final delta unsubscribe releases its reference to the original channel. Deribit receives an
+unsubscribe when the channel loses its last reference. An active depth subscription keeps its
+channel open, whether it shares the delta channel or uses a different one.
+
+When calling the Rust data client directly, send one matching unsubscribe per accepted acquisition.
+Reuse the original `params` and leave any omitted values omitted. Use distinct Deribit feed
+parameters for different delta channels on the same instrument.
+
+[deribit-grouped-book]: https://docs.deribit.com/subscriptions/orderbook/bookinstrument_namegroupdepthinterval
+[deribit-raw-book]: https://docs.deribit.com/subscriptions/orderbook/bookinstrument_nameinterval
 
 ```python
 from nautilus_trader.model import BookType
