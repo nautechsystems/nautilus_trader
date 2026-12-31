@@ -284,6 +284,10 @@ The adapter denies in-place trigger price changes locally and emits `OrderModify
 To change the trigger price, cancel the conditional order and wait for confirmation
 before submitting its replacement.
 
+For Futures `LIMIT` amendments on the private WebSocket stream, the adapter sets `OrderUpdated.ts_event`
+to the transaction time in the message's top-level `T` field. This lets reconciliation compare an amendment
+with a REST snapshot even when Binance publishes the WebSocket update later.
+
 Spot price and quantity changes cancel the active venue order before submitting a replacement.
 The replacement quantity is the requested total minus confirmed fills across all venue orders
 for the logical order, including fills during cancellation. A price-only change keeps the
@@ -300,6 +304,12 @@ quantity for the selected leg as a standalone order.
 | Batch Submit | ✓    | ✓            | ✓            | Spot OCO or Futures `batchOrders`.      |
 | Batch Modify | -    | -            | -            | Not implemented.                        |
 | Batch Cancel | -*   | ✓            | ✓            | *Spot falls back to individual cancels. |
+
+For individual and batch Futures cancels, the adapter checks the target venue order ID against the cache.
+If an individual cancel targets a triggered conditional order's child, the adapter checks both the
+supplied ID and the child order ID.
+If another order owns either ID, the adapter emits `OrderCancelDenied` without sending the cancel to Binance.
+It still sends the other valid cancels in the batch.
 
 #### Cancel all orders behavior
 
@@ -417,12 +427,9 @@ Binance Futures can trigger exchange-generated orders in response to risk events
 - **Insurance fund**: Takeover by the insurance fund uses status `NEW_INSURANCE` (deprecated on the
   public changelog but still observed on the wire).
 
-The adapter detects these special order types via their client ID patterns
-(checked before the execution type), then:
-
-1. Logs a warning with order details for monitoring.
-2. Generates a `FillReport` with correct fill details and TAKER liquidity side.
-3. Generates an `OrderStatusReport` for reconciliation.
+The adapter checks the four client order ID prefixes above before checking the execution type.
+`NEW_INSURANCE` alone does not identify an exchange-generated order. For a matching fill, the adapter
+logs a warning with the order details and uses the venue's maker flag to determine the fill's liquidity side.
 
 Upstream references:
 
@@ -437,12 +444,13 @@ configured initially with `external_order_instrument_ids`, or to the `EXTERNAL`
 strategy by default.
 
 :::note
-The status report and fill report are emitted bundled as a single
-`OrderWithFills` execution report. The engine creates the external order
-from the status report and then applies the real fill, preserving the
-venue's `trade_id` and `commission`. Any residual quantity not covered by
-the bundled fills is closed with an inferred fill from the status report's
-`avg_px`.
+The adapter skips duplicate trade IDs for the same symbol. It sends no report if the last fill quantity
+is zero or cannot be parsed as a decimal. Otherwise, it sends the `OrderStatusReport` and `FillReport` together in
+an `OrderWithFills` report when both parse.
+If only one report parses, the adapter sends it alone.
+The engine applies each fill with its `trade_id` and `commission`. If the reported filled
+quantity still exceeds the local total, the engine waits for the remaining trades
+instead of inferring a fill from `avg_px`.
 :::
 
 #### Commission estimation
@@ -463,9 +471,75 @@ the fallback depends on the contract.
 | Order status updates | ✓    | ✓            | ✓            | Real-time order state changes. |
 | Trade history        | ✓    | ✓            | ✓            | Execution and fill reports.    |
 
-When a Spot order query reports more filled quantity than the local order has recorded, the
-adapter fetches the venue trades. The trade records supply the trade IDs and commissions used for
-order and position accounting. Reconciliation waits for trade records before booking missing fills.
+#### Missed fills on order queries
+
+On Spot, USD-M, and COIN-M, `QueryOrder` checks for missing trades when Binance reports a larger filled
+quantity than the local order records. Reconciliation waits for venue trades to book missing fills with
+their trade IDs and commissions.
+
+- **Spot** retries the trade lookup as needed to account for the reported filled quantity. If the order
+  is missing from the cache, the adapter can count fills it already tracks for a replacement order.
+- **Futures** adds the quantities of trades whose IDs are missing from the cache to the cached filled
+  quantity. The total must match the reported filled quantity. Only open orders of types other than
+  `LIMIT` allow a higher total, up to the reported order quantity. If the total falls outside these limits,
+  `QueryOrder` emits neither status nor fills.
+
+For a Futures `LIMIT` order with a pending cancel and no pending amendment, `QueryOrder` defers recovery
+if Binance reports a larger open order and the filled quantity reaches or exceeds the cached order
+quantity. A later query can recover the trades once the cancel resolves or Binance reports a terminal status.
+
+#### Futures order status reports
+
+When a conditional order reports fills, the adapter requires a distinct matching-engine child order ID.
+For those fills, it also requires the child's quantity if the order is reduce-only, closes a hedge-mode
+position, or lacks a position side.
+
+- **Single-order status** returns only an order report. When the Algo Service supplies a child ID,
+  `generate_order_status_report` looks up the child. The request fails if required details are missing
+  or the filled quantity exceeds the order quantity.
+- **Open orders** come from the regular and conditional open-order lists. With `open_only` enabled,
+  `generate_order_status_reports` matches the lists by symbol and child ID. It combines the parent's
+  client order ID with the child's status and quantity without a separate child-order request.
+
+If a matching child fails validation or an active order lacks required child details, the open-order check
+or startup mass status request fails. With `open_only` enabled, the adapter skips closed conditional orders
+that lack required child details.
+
+#### Futures position checks
+
+Set `LiveExecutionEngineConfig.position_check_interval_secs` to a positive value to enable periodic
+[position checks](../concepts/execution/reconciliation_runtime.md#position-checks). They are off by default.
+When the live node detects a position discrepancy, it can request trades before the private stream
+acknowledges an order.
+
+The adapter looks up missing venue order IDs by client order ID. For triggered conditional orders,
+it requires the matching engine's child order ID. For reduce-only orders, it also checks the quantity
+because Binance can reduce the size before execution.
+
+- **Order update required.** Before deferring fills, the adapter can acknowledge a `SUBMITTED` order
+  or update the venue order ID or quantity.
+- **Trade attribution unresolved.** If a trade could belong to an unresolved order, the adapter sends
+  no order updates.
+
+In both cases, the fill request returns an error. The live node discards the batch for that instrument
+and account. A later check can retry if the discrepancy persists.
+
+#### Futures recovery with Rust report tasks
+
+The live node links fill requests to position checks automatically. Rust callers can request recovery directly.
+
+1. Create a `generate_position_status_reports_task` without instrument or time filters. Use a fresh command ID
+   for each check. Await `collection`, then call `finish` on the core thread. The last successful `finish`
+   of an unfiltered position task on that client sets the current ID. It remains current until another
+   check replaces it or the session ends.
+1. On the same client, create a `generate_fill_reports_task` with an `instrument_id`, a `correlation_id`
+   matching the current ID, and no `venue_order_id`. Several instruments can share the ID. If the ID
+   is already stale at task creation, the task reads history only.
+1. Await `collection`, then call `finish` on the core thread. If the ID became stale after task creation,
+   `finish` returns an error without emitting order updates or returning fills.
+
+Other fill tasks read history only. Direct calls to `generate_position_status_reports`
+leave the recorded ID unchanged, and `generate_fill_reports` reads history even with a matching ID.
 
 #### Startup recovery
 
@@ -492,13 +566,18 @@ Position recovery requires saved owned orders and positions in the configured ca
 Wallet balances do not establish ownership of individual positions. Startup history does not create missing
 Spot positions or advance stale saved positions.
 
-On USD-M and COIN-M Futures, the start of mass-status collection sets the upper bound for historical
-order updates and fill times. After the active-order and position reads succeed, the adapter keeps
-open orders, positions, and recovered history. It sets `reports_complete` to `false` if a required
-history read fails, a historical record cannot be parsed or resolved, or a historical fill lacks a
-matching order report or linked cached order. The adapter omits historical orders and fills that would
-be linked to the wrong order and marks the snapshot incomplete. Mass status fails if it encounters
-conflicting linkage for an active order or cannot parse or construct the commission for a required fill.
+On USD-M and COIN-M Futures, the adapter can link a closed conditional order from the open-order list
+to a child in the instrument's order history even if the parent predates the lookback window.
+
+The start of Futures mass-status collection sets the upper bound for historical order updates and fill times.
+
+- **Incomplete snapshot.** After successful active-order and position reads, the adapter keeps open orders,
+  positions, and recovered history. It sets `reports_complete` to `false` if a required history read fails,
+  a historical record cannot be parsed or resolved, or historical links are missing or conflicting.
+  Each historical fill needs a matching order report or linked cached order. The adapter omits orders
+  and fills with conflicting links.
+- **Failed request.** Mass status fails if the adapter finds conflicting links for an active order or
+  cannot parse or construct the commission for a required fill.
 
 #### Futures history retention
 

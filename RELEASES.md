@@ -82,6 +82,10 @@ Released on TBD (UTC).
 - Fixed Binance historical trades to use the venue trade time for `ts_init`
 - Fixed Binance historical bars becoming available for replay before the candle closed
 - Fixed Binance Futures accepting oversized order book depths for snapshots and delta subscriptions
+- Fixed Binance Futures `QueryOrder` to recover missed fills with venue trade IDs and commissions
+- Fixed Binance Futures WebSocket `LIMIT` updates to use transaction time (`T`) for `OrderUpdated.ts_event`
+- Fixed Binance Futures orders staying `SUBMITTED` when reconciliation found fills before stream acknowledgment
+- Fixed Binance Futures cancels targeting a venue order ID that belongs to another cached order
 - Fixed Bybit execution startup to wait for authentication on all required WebSocket connections
 - Fixed Bybit clients accepting official endpoints for the wrong environment, product, or stream
 - Fixed `bybit-flatten` falling back to Mainnet on invalid network flags or a malformed `.env` file
