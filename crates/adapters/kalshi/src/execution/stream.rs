@@ -5807,6 +5807,8 @@ mod tests {
                     .instrument_id(id)
                     .quantity(Quantity::from("2.00"))
                     .price(Price::from("0.600000"))
+                    // A record adopted here is newer than the venue's order and its fills
+                    .ts_init(start)
                     .build();
 
                 let accepted = OrderAccepted::new(
@@ -5899,6 +5901,20 @@ mod tests {
             }
 
             let requests = requests.lock().unwrap();
+
+            if resting && !canceled_empty {
+                let created = timestamp(&snapshot.orders[0].created_time)
+                    .unwrap()
+                    .as_u64();
+                let min_ts = format!("min_ts={}", created / 1_000_000_000 - 1);
+                assert!(
+                    requests.iter().any(|target| {
+                        target.starts_with("/historical/fills?ticker=") && target.contains(&min_ts)
+                    }),
+                    "order fills not read from its venue creation: {requests:?}"
+                );
+            }
+
             assert!(requests.iter().any(
                 |target| target.starts_with("/portfolio/orders?") && target.contains("min_ts=")
             ));
