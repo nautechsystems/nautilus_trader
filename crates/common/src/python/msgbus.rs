@@ -360,6 +360,8 @@ fn make_handler(py: Python<'_>, callable: Py<PyAny>) -> PyResult<ShareableMessag
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.common")]
 #[pyclass(module = "nautilus_trader.common", name = "MessageBus", unsendable)]
 pub struct PyMessageBus {
+    // Weak, so that a bus which a later one replaced is still released
+    msgbus: Weak<RefCell<MessageBus>>,
     trader_id: TraderId,
     instance_id: UUID4,
     name: String,
@@ -411,7 +413,7 @@ impl PyMessageBus {
         let has_backing = backing.is_some();
 
         let msgbus = MessageBus::new(trader_id, instance_id, bus_name, None);
-        msgbus.register_message_bus();
+        let msgbus = Rc::downgrade(&msgbus.register_message_bus());
 
         let types_filter = if let Some(ref cfg) = config {
             let tf = cfg.getattr(py, "types_filter")?;
@@ -430,6 +432,7 @@ impl PyMessageBus {
         };
 
         Ok(Self {
+            msgbus,
             trader_id,
             instance_id,
             name: name.unwrap_or_else(|| "MessageBus".to_owned()),
@@ -719,7 +722,15 @@ impl PyMessageBus {
     fn py_dispose(&mut self, py: Python<'_>) -> PyResult<()> {
         log::debug!("Closing message bus");
 
-        get_message_bus().borrow_mut().dispose();
+        // First, so that a refused disposal leaves this object and its bus as they are
+        if let Some(msgbus) = self.msgbus.upgrade() {
+            let mut bus = msgbus.try_borrow_mut().map_err(to_pyruntime_err)?;
+            let handlers = bus.take_handlers();
+            bus.dispose();
+            drop(bus);
+            // Handler finalizers run here, and can use the bus
+            drop(handlers);
+        }
 
         self.correlation_index.clear();
         self.listeners.clear();
@@ -1041,6 +1052,172 @@ mod tests {
         msgbus::set_message_bus,
         python::{actor::PyDataActor, wrappers::release_python_wrapper},
     };
+
+    #[rstest]
+    #[case::next_bus(1)]
+    #[case::bus_after_next(2)]
+    fn test_dispose_leaves_a_later_bus_registered(#[case] later_buses: usize) {
+        Python::initialize();
+        Python::attach(|py| {
+            let locals = PyDict::new(py);
+            locals
+                .set_item("MessageBus", py.get_type::<PyMessageBus>())
+                .unwrap();
+            locals
+                .set_item("trader_id", TraderId::from("TRADER-001"))
+                .unwrap();
+            locals.set_item("later_buses", later_buses).unwrap();
+            py.run(
+                c_str!(
+                    r#"
+first = MessageBus(trader_id)
+for _ in range(later_buses):
+    bus = MessageBus(trader_id)
+received = []
+bus.subscribe("topic", received.append)
+first.dispose()
+bus.publish("topic", b"data")
+assert received == [b"data"]
+"#
+                ),
+                Some(&locals),
+                None,
+            )
+            .unwrap();
+            get_message_bus().borrow_mut().dispose();
+        });
+    }
+
+    // A handler's finalizer runs when the bus releases it, and can use the bus
+    #[rstest]
+    #[case::deregistered("register", "deregister")]
+    #[case::registered_again("register", "register")]
+    #[case::disposed_endpoint("register", "dispose")]
+    #[case::disposed_subscription("subscribe", "dispose")]
+    fn test_handler_finalizer_can_use_the_bus(#[case] add: &str, #[case] release: &str) {
+        Python::initialize();
+        Python::attach(|py| {
+            let locals = PyDict::new(py);
+            locals
+                .set_item("MessageBus", py.get_type::<PyMessageBus>())
+                .unwrap();
+            locals
+                .set_item("trader_id", TraderId::from("TRADER-001"))
+                .unwrap();
+            locals.set_item("add", add).unwrap();
+            locals.set_item("release", release).unwrap();
+            py.run(
+                c_str!(
+                    r#"
+observer = MessageBus(trader_id)
+first = MessageBus(trader_id)
+outcome = []
+
+class Handler:
+    def __call__(self, msg):
+        pass
+
+    def __del__(self):
+        try:
+            if release == "dispose":
+                observer.has_subscribers()
+            else:
+                MessageBus(trader_id)
+                first.dispose()
+            outcome.append("ok")
+        except BaseException as e:
+            outcome.append(type(e).__name__)
+
+getattr(first, add)("app.events", Handler())
+"#
+                ),
+                Some(&locals),
+                None,
+            )
+            .unwrap();
+            let original = get_message_bus();
+
+            match release {
+                "deregister" => msgbus_api::deregister_any("app.events".into()),
+                "register" => {
+                    let callable = py.eval(c_str!("len"), None, None).unwrap().unbind();
+                    let handler = make_handler(py, callable).unwrap();
+                    msgbus_api::register_any("app.events".into(), handler);
+                }
+                _ => py
+                    .run(c_str!("first.dispose()"), Some(&locals), None)
+                    .unwrap(),
+            }
+
+            let outcome: Vec<String> = locals
+                .get_item("outcome")
+                .unwrap()
+                .unwrap()
+                .extract()
+                .unwrap();
+            assert_eq!(outcome, ["ok"]);
+            assert_eq!(original.borrow().endpoints(), Vec::<&str>::new());
+            assert_eq!(original.borrow().subscriptions().len(), 0);
+            get_message_bus().borrow_mut().dispose();
+        });
+    }
+
+    #[rstest]
+    fn test_dispose_of_a_borrowed_bus_changes_nothing() {
+        Python::initialize();
+        Python::attach(|py| {
+            let locals = PyDict::new(py);
+            locals
+                .set_item("MessageBus", py.get_type::<PyMessageBus>())
+                .unwrap();
+            locals
+                .set_item("trader_id", TraderId::from("TRADER-001"))
+                .unwrap();
+            py.run(
+                c_str!(
+                    r#"
+bus = MessageBus(trader_id)
+bus.add_streaming_type(bytes)
+bus.subscribe("topic", len)
+"#
+                ),
+                Some(&locals),
+                None,
+            )
+            .unwrap();
+            let original = get_message_bus();
+            let borrowed = original.borrow();
+
+            py.run(
+                c_str!(
+                    r#"
+try:
+    bus.dispose()
+except BaseException as e:
+    error = type(e).__name__
+kept = bus.streaming_types()
+"#
+                ),
+                Some(&locals),
+                None,
+            )
+            .unwrap();
+            drop(borrowed);
+
+            let error: String = locals
+                .get_item("error")
+                .unwrap()
+                .unwrap()
+                .extract()
+                .unwrap();
+            let kept = locals.get_item("kept").unwrap().unwrap();
+            assert_eq!(error, "RuntimeError");
+            assert_eq!(kept.len().unwrap(), 1);
+            assert!(kept.get_item(0).unwrap().is(py.get_type::<PyBytes>()));
+            assert_eq!(original.borrow().subscriptions().len(), 1);
+            original.borrow_mut().dispose();
+        });
+    }
 
     #[rstest]
     fn test_publish_checks_facade_borrow_before_delivery() {

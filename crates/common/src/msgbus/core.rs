@@ -448,7 +448,10 @@ impl MessageBus {
         self.encoding_builtin = None;
         self.timestamps_as_iso8601 = false;
         self.has_backing = true;
-        HAS_EXTERNAL_EGRESS.with(|flag| flag.set(true));
+
+        if self.is_active() {
+            HAS_EXTERNAL_EGRESS.with(|flag| flag.set(true));
+        }
     }
 
     /// Sets external egress and category encoding policy from a validated config.
@@ -475,7 +478,10 @@ impl MessageBus {
         self.encoding_builtin = config.encoding_builtin;
         self.timestamps_as_iso8601 = config.timestamps_as_iso8601;
         self.has_backing = true;
-        HAS_EXTERNAL_EGRESS.with(|flag| flag.set(true));
+
+        if self.is_active() {
+            HAS_EXTERNAL_EGRESS.with(|flag| flag.set(true));
+        }
 
         Ok(())
     }
@@ -529,9 +535,15 @@ impl MessageBus {
     /// this value in thread-local storage for a fast eligibility check.
     pub fn set_external_data_ingress(&mut self, enabled: bool) {
         self.has_external_data_ingress = enabled;
-        if try_get_message_bus().is_some_and(|bus| eq(bus.as_ptr(), self)) {
+
+        if self.is_active() {
             HAS_EXTERNAL_DATA_INGRESS.with(|flag| flag.set(enabled));
         }
+    }
+
+    // Whether this is the bus registered on the current thread, which the thread-local flags mirror
+    fn is_active(&self) -> bool {
+        try_get_message_bus().is_some_and(|bus| eq(bus.as_ptr(), self))
     }
 
     pub(super) fn has_external_data_ingress(&self) -> bool {
@@ -623,7 +635,21 @@ impl MessageBus {
 
         self.has_external_streams = false;
         self.has_backing = false;
-        HAS_EXTERNAL_EGRESS.with(|flag| flag.set(false));
+
+        if self.is_active() {
+            HAS_EXTERNAL_EGRESS.with(|flag| flag.set(false));
+        }
+    }
+
+    // Removes the Any-based handlers for the caller to drop after its borrow of the bus ends,
+    // as the finalizer of a Python handler can use the bus
+    #[cfg(feature = "python")]
+    pub(crate) fn take_handlers(&mut self) -> impl Sized + use<> {
+        (
+            std::mem::take(&mut self.subscriptions),
+            std::mem::take(&mut self.topics),
+            std::mem::take(&mut self.endpoints),
+        )
     }
 
     /// Returns the memory address of this instance as a hexadecimal string.
@@ -767,7 +793,10 @@ impl MessageBus {
 
         self.has_external_streams = false;
         self.has_backing = false;
-        HAS_EXTERNAL_EGRESS.with(|flag| flag.set(false));
+
+        if self.is_active() {
+            HAS_EXTERNAL_EGRESS.with(|flag| flag.set(false));
+        }
         Ok(())
     }
 

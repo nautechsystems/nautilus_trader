@@ -85,7 +85,8 @@ pub fn register_any(endpoint: MStr<Endpoint>, handler: ShareableMessageHandler) 
         "Registering endpoint '{endpoint}' with handler ID {}",
         handler.0.id(),
     );
-    get_message_bus()
+    // A replaced handler is dropped after the borrow, as its finalizer can use the bus
+    let _replaced = get_message_bus()
         .borrow_mut()
         .endpoints
         .insert(endpoint, handler);
@@ -223,7 +224,8 @@ pub fn register_defi_data_endpoint(endpoint: MStr<Endpoint>, handler: TypedIntoH
 /// Deregisters the handler for an endpoint (Any-based).
 pub fn deregister_any(endpoint: MStr<Endpoint>) {
     log::debug!("Deregistering endpoint '{endpoint}'");
-    get_message_bus()
+    // The handler is dropped after the borrow, as its finalizer can use the bus
+    let _removed = get_message_bus()
         .borrow_mut()
         .endpoints
         .shift_remove(&endpoint);
@@ -1820,6 +1822,49 @@ mod tests {
             .borrow_mut()
             .set_external_egress(Box::new(external_egress), encoding);
         publications
+    }
+
+    #[rstest]
+    #[case::dispose(true)]
+    #[case::close(false)]
+    fn test_releasing_a_replaced_bus_keeps_the_active_bus_forwarding(#[case] dispose: bool) {
+        let original = Rc::new(RefCell::new(MessageBus::default()));
+        set_message_bus(Rc::clone(&original));
+        let publications = install_capturing_external_egress(SerializationEncoding::Json);
+        let quote = QuoteTick::default();
+
+        if dispose {
+            original.borrow_mut().dispose();
+        } else {
+            original.borrow_mut().close().unwrap();
+        }
+        publish_quote(get_quotes_topic(quote.instrument_id), &quote);
+
+        let topics: Vec<String> = publications
+            .borrow()
+            .iter()
+            .map(|message| message.topic.clone())
+            .collect();
+        assert_eq!(topics, ["data.quotes.SIM.AUDUSD"]);
+    }
+
+    #[rstest]
+    #[case::egress(false)]
+    #[case::egress_config(true)]
+    fn test_egress_of_a_replaced_bus_does_not_mark_the_active_bus(#[case] with_config: bool) {
+        set_message_bus(Rc::new(RefCell::new(MessageBus::default())));
+        let mut replaced = MessageBus::default();
+        let (external_egress, _) = CapturingExternalEgress::new();
+
+        if with_config {
+            replaced
+                .set_external_egress_config(Box::new(external_egress), &MessageBusConfig::default())
+                .unwrap();
+        } else {
+            replaced.set_external_egress(Box::new(external_egress), SerializationEncoding::Json);
+        }
+
+        assert!(!crate::msgbus::HAS_EXTERNAL_EGRESS.get());
     }
 
     fn install_capturing_external_egress_config(
