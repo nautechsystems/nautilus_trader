@@ -3251,6 +3251,7 @@ struct ReportRouteState {
     regular_child_response: Option<serde_json::Value>,
     regular_pending_response: Option<serde_json::Value>,
     balance_response: Option<serde_json::Value>,
+    regular_fill_pages: HashMap<String, Value>,
     position_response: Option<serde_json::Value>,
     position_queries: tokio::sync::Mutex<Vec<HashMap<String, String>>>,
     regular_order_detail_queries: tokio::sync::Mutex<Vec<HashMap<String, String>>>,
@@ -3263,6 +3264,13 @@ struct ReportRouteState {
     regular_fill_queries: tokio::sync::Mutex<Vec<HashMap<String, String>>>,
     regular_fill_history_queries: tokio::sync::Mutex<Vec<HashMap<String, String>>>,
     spread_trade_queries: tokio::sync::Mutex<Vec<HashMap<String, String>>>,
+}
+
+impl ReportRouteState {
+    fn regular_fill_page(&self, params: &HashMap<String, String>) -> Option<Value> {
+        let cursor = params.get("after").map_or("", String::as_str);
+        self.regular_fill_pages.get(cursor).cloned()
+    }
 }
 
 async fn start_exec_test_server() -> SocketAddr {
@@ -3487,19 +3495,21 @@ fn create_exec_report_test_router(state: Arc<ReportRouteState>) -> Router {
 
                 async move {
                     let is_spot = params.get("instType").is_some_and(|value| value == "SPOT");
+                    let page = state.regular_fill_page(&params).or_else(|| {
+                        is_spot.then(|| {
+                            let mut response =
+                                load_test_data("ws_orders_algo_child_filled_empty_cl_ord_id.json");
+                            response["code"] = json!("0");
+                            response["msg"] = json!("");
+                            response["data"][0]["billId"] = json!("bill-margin-spot-1");
+                            response["data"][0]["ts"] = json!("1786550400100");
+                            response
+                        })
+                    });
+
                     state.regular_fill_queries.lock().await.push(params);
-
-                    if !is_spot {
-                        return Json(json!({"code": "0", "msg": "", "data": []})).into_response();
-                    }
-
-                    let mut response =
-                        load_test_data("ws_orders_algo_child_filled_empty_cl_ord_id.json");
-                    response["code"] = json!("0");
-                    response["msg"] = json!("");
-                    response["data"][0]["billId"] = json!("bill-margin-spot-1");
-                    response["data"][0]["ts"] = json!("1786550400100");
-                    Json(response).into_response()
+                    let page = page.unwrap_or_else(|| json!({"code": "0", "msg": "", "data": []}));
+                    Json(page).into_response()
                 }
             }),
         )
@@ -3508,8 +3518,10 @@ fn create_exec_report_test_router(state: Arc<ReportRouteState>) -> Router {
             get(move |Query(params): Query<HashMap<String, String>>| {
                 let state = Arc::clone(&regular_fill_history_state);
                 async move {
+                    let page = state.regular_fill_page(&params);
                     state.regular_fill_history_queries.lock().await.push(params);
-                    Json(json!({"code": "0", "msg": "", "data": []})).into_response()
+                    let page = page.unwrap_or_else(|| json!({"code": "0", "msg": "", "data": []}));
+                    Json(page).into_response()
                 }
             }),
         )
@@ -7871,6 +7883,259 @@ async fn test_generate_mass_status_position_coverage(
             avg_px_open,
         ),
     );
+}
+
+fn swap_fill_row(ts_ms: i64) -> Value {
+    let mut row = load_test_data("http_transaction_detail.json");
+    row["instId"] = json!("BTC-USDT-SWAP");
+    row["instType"] = json!("SWAP");
+    row["fillSz"] = json!("2.04");
+    row["fillTime"] = json!("1625097599990");
+    row["ts"] = json!(ts_ms.to_string());
+    row["fee"] = json!("-0.042");
+    row
+}
+
+fn block_trade_row(fill: &Value) -> Value {
+    // OKX v5 documents empty order IDs and subtype 206 for a block trade that opens a long position
+    let mut row = fill.clone();
+    row["ordId"] = json!("");
+    row["clOrdId"] = json!("");
+    row["subType"] = json!("206");
+    row["tradeId"] = json!("872648");
+    row
+}
+
+#[rstest]
+#[case::valid_only(None, false)]
+#[case::mixed(Some("BTC-USDT-SWAP"), false)]
+#[case::uncached(Some("ETH-USDT-SWAP"), false)]
+#[case::irrelevant(None, true)]
+#[tokio::test]
+async fn test_generate_mass_status_with_block_trade_fills(
+    #[case] block_instrument: Option<&str>,
+    #[case] include_irrelevant_rows: bool,
+    #[values(None, Some(OKX_RECONCILIATION_LOOKBACK_DEFAULT_MINS + 60))] lookback_mins: Option<u64>,
+) {
+    let fill = swap_fill_row(jiff::Timestamp::now().as_millisecond());
+    let mut block_trade = block_trade_row(&fill);
+    let mut omitted_rows = Vec::new();
+
+    if let Some(symbol) = block_instrument {
+        block_trade["instId"] = json!(symbol);
+        omitted_rows.push(block_trade);
+    } else if include_irrelevant_rows {
+        for qty in ["", "0", "-1"] {
+            let mut row = block_trade.clone();
+            row["fillSz"] = json!(qty);
+            omitted_rows.push(row);
+        }
+
+        let mut outside_window = block_trade.clone();
+        outside_window["ts"] = json!("1625097600000");
+        omitted_rows.push(outside_window);
+
+        let mut outside_scope = block_trade;
+        outside_scope["instType"] = json!("SPOT");
+        outside_scope["instId"] = json!("BTC-USDT");
+        omitted_rows.push(outside_scope);
+    }
+
+    let first_page_size = 100;
+    let first_page_fill_count = first_page_size - omitted_rows.len();
+    let first_trade_id = 815_000;
+    let first_bill_id = 781_000;
+
+    let first_page: Vec<_> = (0..first_page_size)
+        .map(|index| {
+            let mut row = omitted_rows.get(index).unwrap_or(&fill).clone();
+            row["tradeId"] = json!((first_trade_id + index).to_string());
+            row["billId"] = json!((first_bill_id + index).to_string());
+            row
+        })
+        .rev()
+        .collect();
+
+    let cursor = first_bill_id.to_string();
+    let mut older_fill = fill;
+    older_fill["ordId"] = json!("987654300");
+    older_fill["tradeId"] = json!("814999");
+    older_fill["billId"] = json!("780999");
+
+    let state = Arc::new(ReportRouteState {
+        regular_fill_pages: HashMap::from([
+            (
+                String::new(),
+                json!({"code": "0", "msg": "", "data": first_page}),
+            ),
+            (
+                cursor.clone(),
+                json!({"code": "0", "msg": "", "data": [older_fill]}),
+            ),
+        ]),
+        position_response: Some(load_test_data("http_get_positions.json")),
+        ..Default::default()
+    });
+
+    let addr = start_exec_report_test_server(Arc::clone(&state)).await;
+
+    let (mut client, _rx, _cache) =
+        create_test_execution_client_configured(&format!("http://{addr}"), |config| {
+            config.instrument_types = vec![OKXInstrumentType::Swap];
+        });
+
+    let instrument = swap_instrument("BTC-USDT-SWAP");
+    let instrument_id = instrument.id();
+    client.on_instrument(instrument);
+
+    let status = client
+        .generate_mass_status(lookback_mins)
+        .await
+        .unwrap()
+        .unwrap();
+    let fills = status.fill_reports();
+    let positions = status.position_reports();
+    let recent_queries = state.regular_fill_queries.lock().await;
+    let historical_queries = state.regular_fill_history_queries.lock().await;
+    let (queries, unused_queries) = if lookback_mins.is_some() {
+        (&historical_queries, &recent_queries)
+    } else {
+        (&recent_queries, &historical_queries)
+    };
+
+    assert_eq!(status.reports_complete(), block_instrument.is_none());
+    assert!(unused_queries.is_empty());
+    assert_eq!(queries.len(), 2);
+    assert!(!queries[0].contains_key("after"));
+    assert_eq!(queries[1]["after"], cursor);
+    assert_eq!(fills.len(), 2);
+    let first_page_fills = &fills[&VenueOrderId::from("987654321")];
+    assert_eq!(first_page_fills.len(), first_page_fill_count);
+    let actual_trade_ids: Vec<_> = first_page_fills.iter().map(|fill| fill.trade_id).collect();
+    let expected_trade_ids: Vec<_> = (first_trade_id + omitted_rows.len()
+        ..first_trade_id + first_page_size)
+        .rev()
+        .map(|id| TradeId::new(id.to_string()))
+        .collect();
+    assert_eq!(actual_trade_ids, expected_trade_ids);
+    let older_fills = &fills[&VenueOrderId::from("987654300")];
+    assert_eq!(older_fills.len(), 1);
+    assert_eq!(older_fills[0].trade_id, TradeId::new("814999"));
+    assert_eq!(positions.len(), 1);
+
+    let [position] = positions[&instrument_id].as_slice() else {
+        panic!("expected one explicit position report");
+    };
+
+    assert_eq!(
+        *position,
+        PositionStatusReport::new(
+            AccountId::from("OKX-001"),
+            instrument_id,
+            PositionSide::Long,
+            Quantity::from("0.50"),
+            UnixNanos::from(1_622_559_930_237_000_000),
+            position.ts_init,
+            Some(position.report_id),
+            Some(PositionId::new("BTC-USDT-SWAP.OKX-LONG")),
+            Some(dec!(10000)),
+        ),
+    );
+}
+
+#[rstest]
+#[case::ordinary(false)]
+#[case::targeted(true)]
+#[tokio::test]
+async fn test_generate_fill_reports_with_block_trade(#[case] targeted: bool) {
+    let fill = swap_fill_row(1_625_097_600_000);
+    let block_trade = block_trade_row(&fill);
+    let mut other_fill = fill.clone();
+    other_fill["ordId"] = json!("987654300");
+    other_fill["tradeId"] = json!("872649");
+    other_fill["billId"] = json!("bill_455");
+
+    let state = Arc::new(ReportRouteState {
+        regular_fill_pages: HashMap::from([(
+            String::new(),
+            json!({"code": "0", "msg": "", "data": [fill, block_trade, other_fill]}),
+        )]),
+        ..Default::default()
+    });
+
+    let addr = start_exec_report_test_server(Arc::clone(&state)).await;
+
+    let (mut client, _rx, _cache) =
+        create_test_execution_client_configured(&format!("http://{addr}"), |config| {
+            config.instrument_types = vec![OKXInstrumentType::Swap];
+        });
+
+    let instrument = swap_instrument("BTC-USDT-SWAP");
+    let instrument_id = instrument.id();
+    client.on_instrument(instrument);
+
+    let venue_order_id = VenueOrderId::from("987654321");
+
+    let cmd = GenerateFillReports::new(
+        UUID4::new(),
+        UnixNanos::default(),
+        targeted.then_some(instrument_id),
+        targeted.then_some(venue_order_id),
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let reports = if targeted {
+        let task = client.generate_fill_reports_task(&cmd).unwrap();
+
+        nautilus_common::live::get_runtime()
+            .spawn(task.collection)
+            .await
+            .unwrap();
+        (task.finish)().unwrap()
+    } else {
+        client.generate_fill_reports(cmd).await.unwrap()
+    };
+
+    let queries = state.regular_fill_queries.lock().await;
+
+    assert_eq!(queries.len(), 1);
+    assert_eq!(queries[0]["instType"], "SWAP");
+    assert_eq!(
+        queries[0].get("instId").map(String::as_str),
+        targeted.then_some("BTC-USDT-SWAP")
+    );
+    assert!(state.regular_fill_history_queries.lock().await.is_empty());
+    assert_eq!(reports.len(), if targeted { 1 } else { 2 });
+
+    let report = &reports[0];
+    assert_eq!(
+        *report,
+        FillReport::new(
+            AccountId::from("OKX-001"),
+            instrument_id,
+            venue_order_id,
+            TradeId::new("123456789"),
+            OrderSide::Buy,
+            Quantity::from("2.04"),
+            Price::from("42000.5"),
+            Money::from("0.042 USDT"),
+            LiquiditySide::Taker,
+            Some(ClientOrderId::from("client_123")),
+            None,
+            UnixNanos::from(1_625_097_599_990_000_000),
+            report.ts_init,
+            Some(report.report_id),
+        ),
+    );
+
+    if !targeted {
+        assert_eq!(reports[1].venue_order_id, VenueOrderId::from("987654300"));
+        assert_eq!(reports[1].trade_id, TradeId::new("872649"));
+    }
 }
 
 #[rstest]

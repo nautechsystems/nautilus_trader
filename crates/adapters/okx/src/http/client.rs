@@ -5274,6 +5274,18 @@ impl OKXHttpClient {
                 reconciliation_history_page_limit(max_history_pages),
             )
             .await?;
+        self.parse_fill_reports(account_id, sweep, start, end, scope)
+            .await
+    }
+
+    async fn parse_fill_reports(
+        &self,
+        account_id: AccountId,
+        sweep: PageSweep<OKXTransactionDetailWithFillTime>,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        scope: Option<ReportInstrumentScope<'_>>,
+    ) -> anyhow::Result<ReportSweep<FillReport>> {
         let mut complete = sweep.complete;
 
         // Prepare time range filter
@@ -5303,10 +5315,21 @@ impl OKXHttpClient {
                 continue;
             }
 
-            let inst = match self
+            let resolution = self
                 .resolve_report_instrument(detail.inst_id, detail.inst_type, false, false, scope)
-                .await?
-            {
+                .await?;
+
+            if detail.ord_id.is_empty() && !matches!(resolution, InstrumentResolution::Skip) {
+                log::warn!(
+                    "Skipping fill without an order ID: instrument={}, trade_id={}",
+                    detail.inst_id,
+                    detail.trade_id,
+                );
+                complete = false;
+                continue;
+            }
+
+            let inst = match resolution {
                 InstrumentResolution::Found(inst) => inst,
                 InstrumentResolution::Skip => continue,
                 InstrumentResolution::Incomplete => {

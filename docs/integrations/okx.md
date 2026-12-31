@@ -1991,6 +1991,15 @@ generation time (`ts`). Reports from these endpoints use the execution time (`fi
 `ts_event`, or use `ts` when `fillTime` is absent. The adapter converts either value from Unix
 milliseconds to nanoseconds. A report's `ts_event` can fall outside the requested window.
 
+Both fill endpoints return empty `ordId` and `clOrdId` for block trades. The adapter skips an in-scope
+fill in the requested window if `ordId` is empty and logs its instrument and trade ID. Skipping such
+a fill marks the whole bounded startup history incomplete.
+
+Startup still reconciles explicit position reports. For instruments without a position report to apply,
+the remaining bounded fills can update only order state. A cached spot or margin position can therefore
+remain open after it closes at OKX while the node is offline. See
+[Bounded history safety](../concepts/execution/reconciliation.md#bounded-history-safety).
+
 Order reconciliation, including startup, does not infer executions from order status. Executions retain
 the venue trade IDs and fees provided by private updates or fill reports. Queries do not request
 additional fill history. Reconciliation accepts orders while fills are missing, including open orders at
