@@ -336,7 +336,16 @@ fn handle_sequenced_book_changes(
         return false;
     }
 
+    let last = subscriptions.last_snapshot_ticks.get_mut(&instrument_id);
+    if let Some(last) = &last {
+        last.discard_retired_changes(changes);
+    }
+
     let selected = select_sequenced_changes(changes, state, true);
+
+    if let Some(mut last) = last {
+        last.preserve_publishers(state);
+    }
 
     if changes.is_empty() {
         return false;
@@ -764,7 +773,7 @@ fn apply_price_change(
     OrderBookDeltas::new(instrument_id, batch)
 }
 
-fn is_crossed(book: &OrderBook) -> bool {
+pub(super) fn is_crossed(book: &OrderBook) -> bool {
     matches!(
         (book.best_bid_price(), book.best_ask_price()),
         (Some(bid), Some(ask)) if bid > ask

@@ -357,10 +357,7 @@ impl BookIntegrity {
 
             let off_grid = |value: &str, is_missing: fn(Decimal) -> bool| {
                 parse_decimal_exact(value).map_or(true, |price| {
-                    !is_missing(price)
-                        && (price < tick
-                            || price > Decimal::ONE - tick
-                            || price_off_grid(price, tick))
+                    !is_missing(price) && invalid_book_price(price, tick)
                 })
             };
 
@@ -452,11 +449,20 @@ impl BookIntegrity {
             || (self
                 .reseed_tick(timestamp)
                 .is_some_and(|expected| expected != tick)
+                && !self.is_publisher_change(position.map(|(epoch, _)| epoch))
                 && !matches!(
                     (self.position, position),
                     (Some((prev_epoch, prev_seq)), Some((epoch, seq)))
                         if epoch != prev_epoch || seq > prev_seq
                 ))
+    }
+
+    pub(crate) fn preserve_publishers(&mut self, book: &Self) {
+        self.retired_epochs.extend(&book.retired_epochs);
+
+        if let Some(epoch) = book.publisher_epoch {
+            self.observe_epoch(epoch);
+        }
     }
 
     pub(crate) fn record_snapshot_tick(
@@ -479,9 +485,20 @@ impl BookIntegrity {
             expected.tick = tick;
         }
 
-        if let Some((epoch, _)) = position {
-            self.observe_epoch(epoch);
-            self.position = position;
+        if let Some(position) = position {
+            self.record_snapshot_position(timestamp, position);
+        }
+    }
+
+    pub(crate) fn record_snapshot_position(
+        &mut self,
+        timestamp: UnixNanos,
+        position: BookPosition,
+    ) {
+        self.observe_epoch(position.0);
+
+        if self.reseeded_at(timestamp) {
+            self.position = Some(position);
         }
     }
 
@@ -508,9 +525,15 @@ pub(crate) fn prices_off_grid<'a>(
     tick: Decimal,
     prices: impl IntoIterator<Item = &'a str>,
 ) -> bool {
-    prices
-        .into_iter()
-        .any(|price| parse_decimal_exact(price).map_or(true, |price| price_off_grid(price, tick)))
+    tick <= Decimal::ZERO
+        || tick > Decimal::ONE - tick
+        || prices.into_iter().any(|price| {
+            parse_decimal_exact(price).map_or(true, |price| invalid_book_price(price, tick))
+        })
+}
+
+pub(crate) fn invalid_book_price(price: Decimal, tick: Decimal) -> bool {
+    price < tick || price > Decimal::ONE - tick || price_off_grid(price, tick)
 }
 
 pub(crate) fn price_off_grid(price: Decimal, tick: Decimal) -> bool {

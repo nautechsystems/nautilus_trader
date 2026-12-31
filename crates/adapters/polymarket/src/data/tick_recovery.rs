@@ -625,6 +625,7 @@ mod tests {
             };
 
             book.tick_size = Some(tick.to_string());
+            client.subscriptions.active_trade_subs.insert(id);
             handle_market_message(MarketWsMessage::Book(book), &make_client_ws_ctx(&client));
         } else {
             client.subscriptions.retire_instrument(id).await;
