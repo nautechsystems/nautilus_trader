@@ -123,8 +123,8 @@ use crate::{
         BatchModifyOrder, ImportableStrategyConfig, ManagedTimer, StopStep, Strategy,
         StrategyConfig, StrategyCore, StrategyNative, begin_market_exit,
         begin_market_exit_finalize, begin_stop, cancel_algo_orders_on_start, complete_market_exit,
-        complete_stop, maintain_order_event, maintain_position_event, managed_timer,
-        market_exit_finished, route_time_event,
+        complete_stop, expire_gtd_order_native, maintain_order_event, maintain_position_event,
+        managed_timer, market_exit_finished, route_time_event,
     },
 };
 
@@ -580,6 +580,17 @@ impl Strategy for PyStrategyInner {
         Err(direct_call_error("on_market_exit"))
     }
 
+    fn stop(&mut self) -> bool {
+        match begin_stop(self) {
+            StopStep::Proceed => true,
+            StopStep::Defer => false,
+            StopStep::ExitMarket => {
+                let result = self.market_exit();
+                complete_stop(self, result)
+            }
+        }
+    }
+
     fn run_market_exit(entry: &ActorEntry<Self>) -> anyhow::Result<()> {
         let prepared = entry.step(|strategy| {
             begin_market_exit(strategy).map(|started| {
@@ -980,7 +991,7 @@ impl Backend for PyStrategyInner {
         };
 
         match managed_timer(self, event) {
-            Some(ManagedTimer::GtdExpiry) => self.expire_gtd_order(event.clone()),
+            Some(ManagedTimer::GtdExpiry) => expire_gtd_order_native(self, event),
             Some(ManagedTimer::MarketExit) if market_exit_finished(self) => {
                 let stop = begin_market_exit_finalize(self);
                 return Maintenance::MarketExit { stop };
@@ -5928,6 +5939,38 @@ class IndicatorEventStrategy:
 
             assert_eq!(error.to_string(), direct_call_error(hook).to_string());
             assert_eq!(python_method_call_count(&tracker, py, hook), 0);
+        });
+    }
+
+    #[rstest::rstest]
+    fn test_direct_managed_stop_rejects_python_market_exit() {
+        pyo3::Python::initialize();
+        Python::attach(|py| {
+            let config = StrategyConfig {
+                strategy_id: Some(StrategyId::from("TEST-001")),
+                order_id_tag: Some("001".to_string()),
+                manage_stop: true,
+                ..Default::default()
+            };
+
+            let (tracker, strategy) =
+                create_registered_tracking_strategy_with_config(py, Some(config));
+            PyStrategy::run(&strategy.component(), Lifecycle::Start).unwrap();
+
+            let mut inner = strategy.inner_mut().unwrap();
+            let proceed = Strategy::stop(&mut *inner);
+            let timer_name = inner.core.market_exit_timer_name;
+            let clock = DataActorNative::clock_rc(&*inner);
+            let has_exit_timer = clock.borrow().timer_names().contains(&timer_name.as_str());
+            let is_exiting = inner.core.is_exiting;
+            let pending_stop = inner.core.pending_stop;
+            drop(inner);
+
+            assert!(proceed);
+            assert!(!is_exiting);
+            assert!(!pending_stop);
+            assert!(!has_exit_timer);
+            assert_eq!(python_method_call_count(&tracker, py, "on_market_exit"), 0);
         });
     }
 

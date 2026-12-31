@@ -26,6 +26,8 @@ Released on TBD (UTC).
 - Renamed `Position::inverse_gross_pnl_closed` to `gross_pnl_closed`
 - Changed position `realized_return` to divide total closing PnL by the entry value of the closed quantity
 - Changed order, fill, and mass-status Arrow columns; migrate catalogs before filtering on new columns
+- Changed `Strategy` facade, timer, denial, and pending-marker overrides to direct calls; enforce limits in risk engine
+- Changed `ExecutionAlgorithm` command routing to bypass `execute` overrides; implement `on_order` or `on_order_list`
 - Changed Python `StrategyConfig` argument order after `market_exit_reduce_only`; pass later arguments by keyword
 - Changed exhaustive `RiskEngineConfig`/`LiveRiskEngineConfig` literals to require `initial_trading_state` (`Active`)
 - Changed Python `FillReport` and `OrderStatusReport` `to_dict()["avg_px"]` to `str | None`. Parse `str` with `Decimal`

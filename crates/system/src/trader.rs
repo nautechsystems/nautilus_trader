@@ -67,7 +67,8 @@ use nautilus_trading::{
     ExecutionAlgorithm, ExecutionAlgorithmNative,
     algorithm::{reset_registered, reset_state},
     strategy::{
-        MarketExitStopErrors, Strategy, StrategyNative, core::StopDependencies, route_time_event,
+        MarketExitStopErrors, Strategy, StrategyNative, binding::StrategyMarketExitBinding,
+        core::StopDependencies, route_time_event,
     },
 };
 use ustr::Ustr;
@@ -121,12 +122,12 @@ struct ComponentStateCallbacks {
 ///
 /// # Notes
 ///
-/// Strategies implement `Strategy::stop() -> bool` which returns whether to proceed
-/// with the component stop. This enables `manage_stop` behavior where the strategy
-/// can defer stopping until a market exit completes.
+/// Stopping a strategy runs canonical stop preparation through `Strategy::run_stop`,
+/// bypassing `Strategy::stop()` overrides. Returning `Ok(false)` enables `manage_stop`
+/// behavior where the strategy defers stopping until a market exit completes.
 ///
 /// The component registry stores trait objects. At registration, the trader stores a
-/// function pointer for each strategy so it can call `Strategy::stop()` on the concrete type.
+/// function pointer for each strategy so it can prepare the stop on the concrete type.
 pub struct Trader {
     /// The unique trader identifier.
     pub trader_id: TraderId,
@@ -676,7 +677,7 @@ impl Trader {
                 return Ok(entry.read(|strategy| strategy.strategy_core().is_user_timer(name))?);
             }
             StrategyStop::Force => entry.step(|strategy| {
-                if strategy.is_exiting() {
+                if strategy.binding_is_exiting() {
                     let reason = if callback_failure().is_some() {
                         "callback dispatch failure"
                     } else {
@@ -684,7 +685,7 @@ impl Trader {
                     };
 
                     log::error!("Strategy {actor_id} market exit interrupted by {reason}, open orders and positions may remain");
-                    strategy.cancel_market_exit();
+                    strategy.binding_cancel_market_exit();
                 }
 
                 strategy.strategy_core_mut().cancel_gtd_expiries();
@@ -2451,7 +2452,7 @@ mod tests {
             arm_shutdown_on_error, disarm_shutdown_on_error, init_logging, logger::LoggerConfig,
             take_shutdown_on_error_trigger, writer::FileWriterConfig,
         },
-        messages::execution::SubmitOrder,
+        messages::execution::{SubmitOrder, SubmitOrderList},
         msgbus,
         msgbus::{
             MessageBus, MessagingSwitchboard, TypedHandler, set_message_bus,
@@ -2494,11 +2495,11 @@ mod tests {
             },
         },
         identifiers::{
-            AccountId, ActorId, ClientOrderId, ComponentId, InstrumentId, PositionId, TraderId,
-            VenueOrderId,
+            AccountId, ActorId, ClientOrderId, ComponentId, InstrumentId, OrderListId, PositionId,
+            TraderId, VenueOrderId,
         },
         instruments::{Instrument, InstrumentAny, stubs::audusd_sim},
-        orders::{OrderAny, OrderTestBuilder},
+        orders::{OrderAny, OrderList, OrderTestBuilder},
         position::Position,
         stubs::TestDefault,
         types::{Price, Quantity},
@@ -3082,25 +3083,39 @@ mod tests {
         }
     });
 
-    // Overrides the trait methods that the trader entries call
+    // Overrides facade and maintenance methods that Trader entries must bypass
     #[derive(Debug)]
     struct OverridingStrategy {
         core: StrategyCore,
         market_exits: usize,
         stops: usize,
+        cancel_market_exits: usize,
+        on_market_exits: usize,
     }
 
     impl DataActor for OverridingStrategy {}
 
     nautilus_strategy!(OverridingStrategy, {
+        fn is_exiting(&self) -> bool {
+            false
+        }
+
         fn market_exit(&mut self) -> anyhow::Result<()> {
             self.market_exits += 1;
-            Ok(())
+            anyhow::bail!("market_exit rejected by override")
+        }
+
+        fn cancel_market_exit(&mut self) {
+            self.cancel_market_exits += 1;
         }
 
         fn stop(&mut self) -> bool {
             self.stops += 1;
             false
+        }
+
+        fn on_market_exit(&mut self) {
+            self.on_market_exits += 1;
         }
     });
 
@@ -3108,18 +3123,20 @@ mod tests {
     struct OverridingAlgorithm {
         core: ExecutionAlgorithmCore,
         commands: usize,
+        on_orders: Vec<ClientOrderId>,
     }
 
     impl DataActor for OverridingAlgorithm {}
 
     nautilus_execution_algorithm!(OverridingAlgorithm, {
-        fn on_order(&mut self, _order: OrderAny) -> anyhow::Result<()> {
+        fn on_order(&mut self, order: OrderAny) -> anyhow::Result<()> {
+            self.on_orders.push(order.client_order_id());
             Ok(())
         }
 
         fn execute(&mut self, _command: TradingCommand) -> anyhow::Result<()> {
             self.commands += 1;
-            Ok(())
+            anyhow::bail!("execute rejected by override")
         }
     });
 
@@ -5178,7 +5195,7 @@ finalizer_errors = []
     }
 
     #[rstest]
-    fn test_trader_entries_call_overridden_trait_methods() {
+    fn test_trader_entries_bypass_overridden_facade_and_execute_methods() {
         let (_msgbus, cache, portfolio, _data_engine, _risk_engine, _exec_engine, clock_factory) =
             create_trader_components();
         let trader_id = TraderId::test_default();
@@ -5198,10 +5215,13 @@ finalizer_errors = []
         let strategy = OverridingStrategy {
             core: StrategyCore::new(StrategyConfig {
                 strategy_id: Some(strategy_id),
+                manage_stop: true,
                 ..Default::default()
             }),
             market_exits: 0,
             stops: 0,
+            cancel_market_exits: 0,
+            on_market_exits: 0,
         };
 
         let algorithm = OverridingAlgorithm {
@@ -5210,6 +5230,7 @@ finalizer_errors = []
                 ..Default::default()
             }),
             commands: 0,
+            on_orders: Vec::new(),
         };
 
         trader.add_strategy(strategy).unwrap();
@@ -5217,11 +5238,81 @@ finalizer_errors = []
         trader.start_components().unwrap();
 
         let order = OrderTestBuilder::new(OrderType::Market)
+            .strategy_id(strategy_id)
             .instrument_id(InstrumentId::from("AUD/USD.SIM"))
+            .client_order_id(ClientOrderId::from("O-ALGO-SINGLE"))
             .quantity(Quantity::from("1"))
             .build();
+        let list_order_1 = OrderTestBuilder::new(OrderType::Market)
+            .strategy_id(strategy_id)
+            .instrument_id(InstrumentId::from("AUD/USD.SIM"))
+            .client_order_id(ClientOrderId::from("O-ALGO-LIST-1"))
+            .quantity(Quantity::from("1"))
+            .build();
+        let list_order_2 = OrderTestBuilder::new(OrderType::Market)
+            .strategy_id(strategy_id)
+            .instrument_id(InstrumentId::from("AUD/USD.SIM"))
+            .client_order_id(ClientOrderId::from("O-ALGO-LIST-2"))
+            .quantity(Quantity::from("1"))
+            .build();
+        let stopped_order = OrderTestBuilder::new(OrderType::Market)
+            .strategy_id(strategy_id)
+            .instrument_id(InstrumentId::from("AUD/USD.SIM"))
+            .client_order_id(ClientOrderId::from("O-ALGO-STOPPED"))
+            .quantity(Quantity::from("1"))
+            .build();
+
+        {
+            let mut cache = trader.cache.borrow_mut();
+            cache.add_order(order.clone(), None, None, false).unwrap();
+            cache
+                .add_order(list_order_1.clone(), None, None, false)
+                .unwrap();
+            cache
+                .add_order(list_order_2.clone(), None, None, false)
+                .unwrap();
+        }
+
         let submit = SubmitOrder::from_order(
             &order,
+            trader_id,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+        );
+
+        let order_list = OrderList::new(
+            OrderListId::from("OL-OVERRIDE-1"),
+            InstrumentId::from("AUD/USD.SIM"),
+            strategy_id,
+            vec![
+                list_order_1.client_order_id(),
+                list_order_2.client_order_id(),
+            ],
+            UnixNanos::default(),
+        );
+
+        let submit_list = SubmitOrderList::new(
+            trader_id,
+            None,
+            strategy_id,
+            order_list,
+            vec![
+                list_order_1.init_event().clone(),
+                list_order_2.init_event().clone(),
+            ],
+            Some(exec_algorithm_id),
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        let stopped_submit = SubmitOrder::from_order(
+            &stopped_order,
             trader_id,
             None,
             None,
@@ -5237,39 +5328,89 @@ finalizer_errors = []
             .unwrap();
         let execute_endpoint: Ustr = format!("{exec_algorithm_id}.execute").into();
 
+        // Trader market_exit runs canonical market exit and invokes on_market_exit
         control_handler.handle(&StrategyCommand::ExitMarket);
-        let proceeds =
+        // Trader normal stop defers behind the active canonical market exit without calling overridden stop
+        let proceeds_normal =
             trader.strategy_stop_fns[&strategy_id](strategy_id.inner(), StrategyStop::Normal(None))
                 .unwrap();
+        // Trader forced shutdown cancels the active canonical market exit despite is_exiting/cancel_market_exit overrides
+        let proceeds_force =
+            trader.strategy_stop_fns[&strategy_id](strategy_id.inner(), StrategyStop::Force)
+                .unwrap();
+
+        // Trader execute bypasses overridden execute and runs on_order and default on_order_list -> on_order
         msgbus::send_any(
             execute_endpoint.into(),
-            &TradingCommand::SubmitOrder(submit.clone()),
+            &TradingCommand::SubmitOrder(submit),
+        );
+        msgbus::send_any(
+            execute_endpoint.into(),
+            &TradingCommand::SubmitOrderList(submit_list),
         );
         stop_component(&exec_algorithm_id.inner()).unwrap();
         msgbus::send_any(
             execute_endpoint.into(),
-            &TradingCommand::SubmitOrder(submit),
+            &TradingCommand::SubmitOrder(stopped_submit),
         );
         assert_eq!(
             trader
                 .cache
                 .borrow()
-                .order(&order.client_order_id())
+                .order(&stopped_order.client_order_id())
                 .unwrap()
                 .status(),
             OrderStatus::Denied
         );
 
-        let strategy = get_actor_unchecked::<OverridingStrategy>(&strategy_id.inner());
-        let algorithm = get_actor_unchecked::<OverridingAlgorithm>(&exec_algorithm_id.inner());
+        let mut strategy = get_actor_unchecked::<OverridingStrategy>(&strategy_id.inner());
+        let mut algorithm = get_actor_unchecked::<OverridingAlgorithm>(&exec_algorithm_id.inner());
+        assert!(!strategy.binding_is_exiting());
         assert_eq!(
             (
                 strategy.market_exits,
                 strategy.stops,
-                proceeds,
-                algorithm.commands
+                strategy.cancel_market_exits,
+                strategy.on_market_exits,
+                proceeds_normal,
+                proceeds_force,
+                algorithm.commands,
             ),
-            (1, 1, false, 1)
+            (0, 0, 0, 1, false, true, 0)
+        );
+        assert_eq!(
+            algorithm.on_orders,
+            [
+                order.client_order_id(),
+                list_order_1.client_order_id(),
+                list_order_2.client_order_id(),
+            ]
+        );
+
+        // Direct calls still reach the overrides
+        assert!(strategy.market_exit().is_err());
+        assert!(!Strategy::stop(&mut *strategy));
+        strategy.cancel_market_exit();
+        assert!(
+            algorithm
+                .execute(TradingCommand::SubmitOrder(SubmitOrder::from_order(
+                    &order,
+                    trader_id,
+                    None,
+                    None,
+                    UUID4::new(),
+                    UnixNanos::default(),
+                )))
+                .is_err()
+        );
+        assert_eq!(
+            (
+                strategy.market_exits,
+                strategy.stops,
+                strategy.cancel_market_exits,
+                algorithm.commands,
+            ),
+            (1, 1, 1, 1)
         );
     }
 

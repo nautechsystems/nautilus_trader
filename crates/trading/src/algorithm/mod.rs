@@ -148,8 +148,8 @@ pub trait ExecutionAlgorithm: DataActor {
 
     /// Executes a trading command.
     ///
-    /// This is the main entry point for commands routed to the algorithm.
-    /// Dispatches to the appropriate handler based on command type.
+    /// Dispatches `command` directly; trader-routed commands bypass overrides of this method and
+    /// invoke [`on_order`](Self::on_order) or [`on_order_list`](Self::on_order_list).
     ///
     /// A registered algorithm outside `Running` denies submits, modifications, and cancellations.
     ///
@@ -168,11 +168,15 @@ pub trait ExecutionAlgorithm: DataActor {
         }
     }
 
-    /// Calls [`execute`](Self::execute) for a synchronous entry.
+    /// Runs canonical command execution for a synchronous entry, bypassing overrides of
+    /// [`execute`](Self::execute) and invoking [`on_order`](Self::on_order) or
+    /// [`on_order_list`](Self::on_order_list).
     ///
-    /// The provided implementation holds access to the algorithm for the whole call. An
-    /// algorithm whose hooks run Python must override this to call `on_order` and
-    /// `on_order_list` after releasing that access.
+    /// The provided implementation holds access to the algorithm during command handling and
+    /// submission hooks. Inactive-command denials publish after that step releases access; the
+    /// default running modify and cancel handlers publish their own denials while the step holds
+    /// access. An algorithm whose hooks run Python must override this to call `on_order` and
+    /// `on_order_list` after releasing access.
     ///
     /// # Errors
     ///
@@ -183,12 +187,10 @@ pub trait ExecutionAlgorithm: DataActor {
         Self: ExecutionAlgorithmNative + Debug + Sized + 'static,
     {
         with_denials(|events| {
-            entry.step(|algo| {
-                if DataActorNative::core(algo.exec_algorithm_core()).is_running() {
-                    algo.execute(command)
-                } else {
-                    begin_execute(algo, command, events).map(|_| ())
-                }
+            entry.step(|algo| match begin_execute(algo, command, events)? {
+                Some(Primary::Order(order)) => algo.on_order(order),
+                Some(Primary::List(order_list, orders)) => algo.on_order_list(order_list, orders),
+                None => Ok(()),
             })?
         })
     }
@@ -1263,29 +1265,7 @@ pub trait ExecutionAlgorithm: DataActor {
             return;
         }
 
-        match &event {
-            OrderEventAny::Initialized(e) => self.on_order_initialized(e.clone()),
-            OrderEventAny::Denied(e) => self.on_order_denied(*e),
-            OrderEventAny::Emulated(e) => self.on_order_emulated(*e),
-            OrderEventAny::Released(e) => self.on_order_released(*e),
-            OrderEventAny::Submitted(e) => self.on_order_submitted(*e),
-            OrderEventAny::Rejected(e) => self.on_order_rejected(*e),
-            OrderEventAny::Accepted(e) => self.on_order_accepted(*e),
-            OrderEventAny::Canceled(e) => self.on_algo_order_canceled(*e),
-            OrderEventAny::Expired(e) => self.on_order_expired(*e),
-            OrderEventAny::Triggered(e) => self.on_order_triggered(*e),
-            OrderEventAny::PendingUpdate(e) => self.on_order_pending_update(*e),
-            OrderEventAny::PendingCancel(e) => self.on_order_pending_cancel(*e),
-            OrderEventAny::ModifyDenied(e) => self.on_order_modify_denied(*e),
-            OrderEventAny::ModifyRejected(e) => self.on_order_modify_rejected(*e),
-            OrderEventAny::CancelDenied(e) => self.on_order_cancel_denied(*e),
-            OrderEventAny::CancelRejected(e) => self.on_order_cancel_rejected(*e),
-            OrderEventAny::Updated(e) => self.on_order_updated(*e),
-            OrderEventAny::Filled(e) => self.on_algo_order_filled(e.clone()),
-            OrderEventAny::FillVoided(e) => self.on_order_fill_voided(e),
-        }
-
-        self.on_order_event(event);
+        dispatch_order_event(self, event);
     }
 
     /// Handles a position event.
@@ -1297,14 +1277,7 @@ pub trait ExecutionAlgorithm: DataActor {
             return;
         }
 
-        match &event {
-            PositionEvent::PositionOpened(e) => self.on_position_opened(e.clone()),
-            PositionEvent::PositionChanged(e) => self.on_position_changed(e.clone()),
-            PositionEvent::PositionClosed(e) => self.on_position_closed(e.clone()),
-            PositionEvent::PositionAdjusted(_) => {}
-        }
-
-        self.on_position_event(event);
+        dispatch_position_event(self, event);
     }
 
     /// Called when the algorithm is started.
@@ -1536,6 +1509,58 @@ where
         let params = self.exec_algorithm_core().submit_params(&primary_id);
         submit_order_with_params(self, &order, position_id, client_id, params)
     }
+}
+
+/// Dispatches an order event to the specific [`ExecutionAlgorithm`] hook and then
+/// [`ExecutionAlgorithm::on_order_event`].
+///
+/// Runtime hosts and adapters call this after framework maintenance admits the event.
+pub fn dispatch_order_event<T>(algo: &mut T, event: OrderEventAny)
+where
+    T: ExecutionAlgorithm + ?Sized,
+{
+    match &event {
+        OrderEventAny::Initialized(e) => algo.on_order_initialized(e.clone()),
+        OrderEventAny::Denied(e) => algo.on_order_denied(*e),
+        OrderEventAny::Emulated(e) => algo.on_order_emulated(*e),
+        OrderEventAny::Released(e) => algo.on_order_released(*e),
+        OrderEventAny::Submitted(e) => algo.on_order_submitted(*e),
+        OrderEventAny::Rejected(e) => algo.on_order_rejected(*e),
+        OrderEventAny::Accepted(e) => algo.on_order_accepted(*e),
+        OrderEventAny::Canceled(e) => algo.on_algo_order_canceled(*e),
+        OrderEventAny::Expired(e) => algo.on_order_expired(*e),
+        OrderEventAny::Triggered(e) => algo.on_order_triggered(*e),
+        OrderEventAny::PendingUpdate(e) => algo.on_order_pending_update(*e),
+        OrderEventAny::PendingCancel(e) => algo.on_order_pending_cancel(*e),
+        OrderEventAny::ModifyDenied(e) => algo.on_order_modify_denied(*e),
+        OrderEventAny::ModifyRejected(e) => algo.on_order_modify_rejected(*e),
+        OrderEventAny::CancelDenied(e) => algo.on_order_cancel_denied(*e),
+        OrderEventAny::CancelRejected(e) => algo.on_order_cancel_rejected(*e),
+        OrderEventAny::Updated(e) => algo.on_order_updated(*e),
+        OrderEventAny::Filled(e) => algo.on_algo_order_filled(e.clone()),
+        OrderEventAny::FillVoided(e) => algo.on_order_fill_voided(e),
+    }
+
+    algo.on_order_event(event);
+}
+
+/// Dispatches a position event to its specific [`ExecutionAlgorithm`] hook when one exists, then
+/// [`ExecutionAlgorithm::on_position_event`]; [`PositionEvent::PositionAdjusted`] calls
+/// [`ExecutionAlgorithm::on_position_event`] only.
+///
+/// Runtime hosts and adapters call this after framework maintenance admits the event.
+pub fn dispatch_position_event<T>(algo: &mut T, event: PositionEvent)
+where
+    T: ExecutionAlgorithm + ?Sized,
+{
+    match &event {
+        PositionEvent::PositionOpened(e) => algo.on_position_opened(e.clone()),
+        PositionEvent::PositionChanged(e) => algo.on_position_changed(e.clone()),
+        PositionEvent::PositionClosed(e) => algo.on_position_closed(e.clone()),
+        PositionEvent::PositionAdjusted(_) => {}
+    }
+
+    algo.on_position_event(event);
 }
 
 fn submit_order_with_params<T>(
@@ -2565,10 +2590,14 @@ mod tests {
             stubs::{TypedIntoMessageSavingHandler, get_typed_into_message_saving_handler},
         },
     };
+    use nautilus_core::DurationNanos;
     use nautilus_model::{
-        enums::{LiquiditySide, OrderSide, OrderStatus, OrderType},
+        enums::{
+            LiquiditySide, OrderSide, OrderStatus, OrderType, PositionAdjustmentType, PositionSide,
+        },
         events::{
             OrderAccepted, OrderCanceled, OrderDenied, OrderDeniedReason, OrderRejected,
+            PositionAdjusted,
             order::spec::{
                 OrderAcceptedSpec, OrderCanceledSpec, OrderDeniedSpec, OrderEmulatedSpec,
                 OrderExpiredSpec, OrderFillVoidedSpec, OrderFilledSpec, OrderRejectedSpec,
@@ -2580,7 +2609,7 @@ mod tests {
             TraderId, VenueOrderId,
         },
         orders::{LimitOrder, MarketOrder, OrderAny, OrderTestBuilder, stubs::TestOrderStubs},
-        types::{Currency, Price, Quantity},
+        types::{Currency, Money, Price, Quantity},
     };
     use rstest::rstest;
 
@@ -7157,5 +7186,589 @@ mod tests {
                 true,
             )
             .unwrap();
+    }
+
+    #[rstest]
+    fn test_dispatch_order_event_calls_specific_then_aggregate_for_every_variant() {
+        #[derive(Default)]
+        struct CoreFreeAlgoOrderRecorder {
+            calls: Vec<(&'static str, OrderEventAny)>,
+        }
+
+        impl DataActor for CoreFreeAlgoOrderRecorder {}
+
+        impl ExecutionAlgorithm for CoreFreeAlgoOrderRecorder {
+            fn on_order(&mut self, _order: OrderAny) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn on_order_initialized(&mut self, event: OrderInitialized) {
+                self.calls
+                    .push(("on_order_initialized", OrderEventAny::Initialized(event)));
+            }
+
+            fn on_order_denied(&mut self, event: OrderDenied) {
+                self.calls
+                    .push(("on_order_denied", OrderEventAny::Denied(event)));
+            }
+
+            fn on_order_emulated(&mut self, event: OrderEmulated) {
+                self.calls
+                    .push(("on_order_emulated", OrderEventAny::Emulated(event)));
+            }
+
+            fn on_order_released(&mut self, event: OrderReleased) {
+                self.calls
+                    .push(("on_order_released", OrderEventAny::Released(event)));
+            }
+
+            fn on_order_submitted(&mut self, event: OrderSubmitted) {
+                self.calls
+                    .push(("on_order_submitted", OrderEventAny::Submitted(event)));
+            }
+
+            fn on_order_rejected(&mut self, event: OrderRejected) {
+                self.calls
+                    .push(("on_order_rejected", OrderEventAny::Rejected(event)));
+            }
+
+            fn on_order_accepted(&mut self, event: OrderAccepted) {
+                self.calls
+                    .push(("on_order_accepted", OrderEventAny::Accepted(event)));
+            }
+
+            fn on_algo_order_canceled(&mut self, event: OrderCanceled) {
+                self.calls
+                    .push(("on_algo_order_canceled", OrderEventAny::Canceled(event)));
+            }
+
+            fn on_order_expired(&mut self, event: OrderExpired) {
+                self.calls
+                    .push(("on_order_expired", OrderEventAny::Expired(event)));
+            }
+
+            fn on_order_triggered(&mut self, event: OrderTriggered) {
+                self.calls
+                    .push(("on_order_triggered", OrderEventAny::Triggered(event)));
+            }
+
+            fn on_order_pending_update(&mut self, event: OrderPendingUpdate) {
+                self.calls.push((
+                    "on_order_pending_update",
+                    OrderEventAny::PendingUpdate(event),
+                ));
+            }
+
+            fn on_order_pending_cancel(&mut self, event: OrderPendingCancel) {
+                self.calls.push((
+                    "on_order_pending_cancel",
+                    OrderEventAny::PendingCancel(event),
+                ));
+            }
+
+            fn on_order_modify_denied(&mut self, event: OrderModifyDenied) {
+                self.calls
+                    .push(("on_order_modify_denied", OrderEventAny::ModifyDenied(event)));
+            }
+
+            fn on_order_modify_rejected(&mut self, event: OrderModifyRejected) {
+                self.calls.push((
+                    "on_order_modify_rejected",
+                    OrderEventAny::ModifyRejected(event),
+                ));
+            }
+
+            fn on_order_cancel_denied(&mut self, event: OrderCancelDenied) {
+                self.calls
+                    .push(("on_order_cancel_denied", OrderEventAny::CancelDenied(event)));
+            }
+
+            fn on_order_cancel_rejected(&mut self, event: OrderCancelRejected) {
+                self.calls.push((
+                    "on_order_cancel_rejected",
+                    OrderEventAny::CancelRejected(event),
+                ));
+            }
+
+            fn on_order_updated(&mut self, event: OrderUpdated) {
+                self.calls
+                    .push(("on_order_updated", OrderEventAny::Updated(event)));
+            }
+
+            fn on_algo_order_filled(&mut self, event: OrderFilled) {
+                self.calls
+                    .push(("on_algo_order_filled", OrderEventAny::Filled(event)));
+            }
+
+            fn on_order_fill_voided(&mut self, event: &OrderFillVoided) {
+                self.calls.push((
+                    "on_order_fill_voided",
+                    OrderEventAny::FillVoided(event.clone()),
+                ));
+            }
+
+            fn on_order_event(&mut self, event: OrderEventAny) {
+                self.calls.push(("on_order_event", event));
+            }
+        }
+
+        let trader_id = TraderId::from("TRADER-001");
+        let strategy_id = StrategyId::from("STRAT-001");
+        let instrument_id = InstrumentId::from("BTC/USDT.BINANCE");
+        let account_id = AccountId::from("ACC-001");
+        let client_order_id = ClientOrderId::from("O-ALGO-DISPATCH-001");
+        let base_order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(trader_id)
+            .strategy_id(strategy_id)
+            .instrument_id(instrument_id)
+            .client_order_id(client_order_id)
+            .quantity(Quantity::from("1.0"))
+            .price(Price::from("100.00"))
+            .build();
+
+        let cases: Vec<(&'static str, OrderEventAny)> = vec![
+            (
+                "on_order_initialized",
+                OrderEventAny::Initialized(base_order.init_event().clone()),
+            ),
+            (
+                "on_order_denied",
+                OrderEventAny::Denied(
+                    OrderDeniedSpec::builder()
+                        .trader_id(trader_id)
+                        .strategy_id(strategy_id)
+                        .instrument_id(instrument_id)
+                        .client_order_id(client_order_id)
+                        .reason("DENIED".into())
+                        .build(),
+                ),
+            ),
+            (
+                "on_order_emulated",
+                OrderEventAny::Emulated(
+                    OrderEmulatedSpec::builder()
+                        .trader_id(trader_id)
+                        .strategy_id(strategy_id)
+                        .instrument_id(instrument_id)
+                        .client_order_id(client_order_id)
+                        .build(),
+                ),
+            ),
+            (
+                "on_order_released",
+                OrderEventAny::Released(
+                    OrderReleasedSpec::builder()
+                        .trader_id(trader_id)
+                        .strategy_id(strategy_id)
+                        .instrument_id(instrument_id)
+                        .client_order_id(client_order_id)
+                        .build(),
+                ),
+            ),
+            (
+                "on_order_submitted",
+                OrderEventAny::Submitted(
+                    OrderSubmittedSpec::builder()
+                        .trader_id(trader_id)
+                        .strategy_id(strategy_id)
+                        .instrument_id(instrument_id)
+                        .client_order_id(client_order_id)
+                        .account_id(account_id)
+                        .build(),
+                ),
+            ),
+            (
+                "on_order_rejected",
+                OrderEventAny::Rejected(
+                    OrderRejectedSpec::builder()
+                        .trader_id(trader_id)
+                        .strategy_id(strategy_id)
+                        .instrument_id(instrument_id)
+                        .client_order_id(client_order_id)
+                        .account_id(account_id)
+                        .reason("REJECTED".into())
+                        .build(),
+                ),
+            ),
+            (
+                "on_order_accepted",
+                OrderEventAny::Accepted(
+                    OrderAcceptedSpec::builder()
+                        .trader_id(trader_id)
+                        .strategy_id(strategy_id)
+                        .instrument_id(instrument_id)
+                        .client_order_id(client_order_id)
+                        .account_id(account_id)
+                        .venue_order_id(VenueOrderId::from("V-1"))
+                        .build(),
+                ),
+            ),
+            (
+                "on_algo_order_canceled",
+                OrderEventAny::Canceled(
+                    OrderCanceledSpec::builder()
+                        .trader_id(trader_id)
+                        .strategy_id(strategy_id)
+                        .instrument_id(instrument_id)
+                        .client_order_id(client_order_id)
+                        .account_id(account_id)
+                        .build(),
+                ),
+            ),
+            (
+                "on_order_expired",
+                OrderEventAny::Expired(
+                    OrderExpiredSpec::builder()
+                        .trader_id(trader_id)
+                        .strategy_id(strategy_id)
+                        .instrument_id(instrument_id)
+                        .client_order_id(client_order_id)
+                        .account_id(account_id)
+                        .build(),
+                ),
+            ),
+            (
+                "on_order_triggered",
+                OrderEventAny::Triggered(OrderTriggered::new(
+                    trader_id,
+                    strategy_id,
+                    instrument_id,
+                    client_order_id,
+                    UUID4::new(),
+                    UnixNanos::from(1),
+                    UnixNanos::from(2),
+                    false,
+                    None,
+                    Some(account_id),
+                    None,
+                )),
+            ),
+            (
+                "on_order_pending_update",
+                OrderEventAny::PendingUpdate(OrderPendingUpdate::new(
+                    trader_id,
+                    strategy_id,
+                    instrument_id,
+                    client_order_id,
+                    Some(account_id),
+                    UUID4::new(),
+                    UnixNanos::from(1),
+                    UnixNanos::from(2),
+                    false,
+                    None,
+                    None,
+                    None,
+                )),
+            ),
+            (
+                "on_order_pending_cancel",
+                OrderEventAny::PendingCancel(OrderPendingCancel::new(
+                    trader_id,
+                    strategy_id,
+                    instrument_id,
+                    client_order_id,
+                    Some(account_id),
+                    UUID4::new(),
+                    UnixNanos::from(1),
+                    UnixNanos::from(2),
+                    false,
+                    None,
+                    None,
+                )),
+            ),
+            (
+                "on_order_modify_denied",
+                OrderEventAny::ModifyDenied(OrderModifyDenied::new(
+                    trader_id,
+                    strategy_id,
+                    instrument_id,
+                    client_order_id,
+                    Ustr::from("MOD_DENIED"),
+                    UUID4::new(),
+                    UnixNanos::from(1),
+                    UnixNanos::from(2),
+                    None,
+                    Some(account_id),
+                    None,
+                )),
+            ),
+            (
+                "on_order_modify_rejected",
+                OrderEventAny::ModifyRejected(OrderModifyRejected::new(
+                    trader_id,
+                    strategy_id,
+                    instrument_id,
+                    client_order_id,
+                    Ustr::from("MOD_REJECTED"),
+                    UUID4::new(),
+                    UnixNanos::from(1),
+                    UnixNanos::from(2),
+                    false,
+                    None,
+                    Some(account_id),
+                    None,
+                )),
+            ),
+            (
+                "on_order_cancel_denied",
+                OrderEventAny::CancelDenied(OrderCancelDenied::new(
+                    trader_id,
+                    strategy_id,
+                    instrument_id,
+                    client_order_id,
+                    Ustr::from("CXL_DENIED"),
+                    UUID4::new(),
+                    UnixNanos::from(1),
+                    UnixNanos::from(2),
+                    None,
+                    Some(account_id),
+                    None,
+                )),
+            ),
+            (
+                "on_order_cancel_rejected",
+                OrderEventAny::CancelRejected(OrderCancelRejected::new(
+                    trader_id,
+                    strategy_id,
+                    instrument_id,
+                    client_order_id,
+                    Ustr::from("CXL_REJECTED"),
+                    UUID4::new(),
+                    UnixNanos::from(1),
+                    UnixNanos::from(2),
+                    false,
+                    None,
+                    Some(account_id),
+                    None,
+                )),
+            ),
+            (
+                "on_order_updated",
+                OrderEventAny::Updated(
+                    OrderUpdatedSpec::builder()
+                        .trader_id(trader_id)
+                        .strategy_id(strategy_id)
+                        .instrument_id(instrument_id)
+                        .client_order_id(client_order_id)
+                        .quantity(Quantity::from("2.0"))
+                        .build(),
+                ),
+            ),
+            (
+                "on_algo_order_filled",
+                OrderEventAny::Filled(
+                    OrderFilledSpec::builder()
+                        .trader_id(trader_id)
+                        .strategy_id(strategy_id)
+                        .instrument_id(instrument_id)
+                        .client_order_id(client_order_id)
+                        .venue_order_id(VenueOrderId::from("V-1"))
+                        .account_id(account_id)
+                        .trade_id(TradeId::from("T-1"))
+                        .last_qty(Quantity::from("1.0"))
+                        .last_px(Price::from("100.00"))
+                        .currency(Currency::from("USDT"))
+                        .liquidity_side(LiquiditySide::Taker)
+                        .build(),
+                ),
+            ),
+            (
+                "on_order_fill_voided",
+                OrderEventAny::FillVoided(
+                    OrderFillVoidedSpec::builder()
+                        .trader_id(trader_id)
+                        .strategy_id(strategy_id)
+                        .instrument_id(instrument_id)
+                        .client_order_id(client_order_id)
+                        .venue_order_id(VenueOrderId::from("V-1"))
+                        .account_id(account_id)
+                        .is_reopened(false)
+                        .build(),
+                ),
+            ),
+        ];
+
+        assert_eq!(cases.len(), 19);
+
+        let mut algo = CoreFreeAlgoOrderRecorder::default();
+        for (expected_hook, event) in cases {
+            algo.calls.clear();
+            dispatch_order_event(&mut algo, event.clone());
+            assert_eq!(algo.calls.len(), 2);
+            assert_eq!(algo.calls[0], (expected_hook, event.clone()));
+            assert_eq!(algo.calls[1], ("on_order_event", event));
+        }
+    }
+
+    #[rstest]
+    fn test_dispatch_position_event_calls_specific_then_aggregate_and_delivers_adjusted() {
+        #[derive(Default)]
+        struct CoreFreeAlgoPositionRecorder {
+            calls: Vec<(&'static str, PositionEvent)>,
+        }
+
+        impl DataActor for CoreFreeAlgoPositionRecorder {}
+
+        impl ExecutionAlgorithm for CoreFreeAlgoPositionRecorder {
+            fn on_order(&mut self, _order: OrderAny) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn on_position_opened(&mut self, event: PositionOpened) {
+                self.calls
+                    .push(("on_position_opened", PositionEvent::PositionOpened(event)));
+            }
+
+            fn on_position_changed(&mut self, event: PositionChanged) {
+                self.calls
+                    .push(("on_position_changed", PositionEvent::PositionChanged(event)));
+            }
+
+            fn on_position_closed(&mut self, event: PositionClosed) {
+                self.calls
+                    .push(("on_position_closed", PositionEvent::PositionClosed(event)));
+            }
+
+            fn on_position_event(&mut self, event: PositionEvent) {
+                self.calls.push(("on_position_event", event));
+            }
+        }
+
+        let trader_id = TraderId::from("TRADER-001");
+        let strategy_id = StrategyId::from("STRAT-001");
+        let instrument_id = InstrumentId::from("BTC/USDT.BINANCE");
+        let position_id = PositionId::from("P-ALGO-001");
+        let account_id = AccountId::from("ACC-001");
+        let currency = Currency::from("USD");
+
+        let opened = PositionEvent::PositionOpened(PositionOpened {
+            trader_id,
+            strategy_id,
+            instrument_id,
+            position_id,
+            account_id,
+            opening_order_id: ClientOrderId::from("O-1"),
+            entry: OrderSide::Buy,
+            side: PositionSide::Long,
+            signed_qty: 1.into(),
+            quantity: Quantity::from("1.0"),
+            last_qty: Quantity::from("1.0"),
+            last_px: Price::from("100.00"),
+            currency,
+            avg_px_open: 100.into(),
+            realized_pnl: None,
+            event_id: UUID4::new(),
+            ts_event: UnixNanos::from(1),
+            ts_init: UnixNanos::from(1),
+        });
+
+        let changed = PositionEvent::PositionChanged(PositionChanged {
+            trader_id,
+            strategy_id,
+            instrument_id,
+            position_id,
+            account_id,
+            opening_order_id: ClientOrderId::from("O-1"),
+            entry: OrderSide::Buy,
+            side: PositionSide::Long,
+            signed_qty: 2.into(),
+            quantity: Quantity::from("2.0"),
+            peak_quantity: Quantity::from("2.0"),
+            last_qty: Quantity::from("1.0"),
+            last_px: Price::from("101.00"),
+            currency,
+            avg_px_open: 100.into(),
+            avg_px_close: None,
+            realized_return: 0.0,
+            realized_pnl: None,
+            unrealized_pnl: Money::zero(currency),
+            event_id: UUID4::new(),
+            ts_opened: UnixNanos::from(1),
+            ts_event: UnixNanos::from(2),
+            ts_init: UnixNanos::from(2),
+        });
+
+        let closed = PositionEvent::PositionClosed(PositionClosed {
+            trader_id,
+            strategy_id,
+            instrument_id,
+            position_id,
+            account_id,
+            opening_order_id: ClientOrderId::from("O-1"),
+            closing_order_id: Some(ClientOrderId::from("O-2")),
+            entry: OrderSide::Buy,
+            side: PositionSide::Flat,
+            signed_qty: 0.into(),
+            quantity: Quantity::zero(1),
+            peak_quantity: Quantity::from("2.0"),
+            last_qty: Quantity::from("2.0"),
+            last_px: Price::from("102.00"),
+            currency,
+            avg_px_open: 100.into(),
+            avg_px_close: None,
+            realized_return: 0.0,
+            realized_pnl: None,
+            unrealized_pnl: Money::zero(currency),
+            duration: DurationNanos::default(),
+            event_id: UUID4::new(),
+            ts_opened: UnixNanos::from(1),
+            ts_closed: Some(UnixNanos::from(3)),
+            ts_event: UnixNanos::from(3),
+            ts_init: UnixNanos::from(3),
+        });
+
+        let adjusted = PositionEvent::PositionAdjusted(PositionAdjusted {
+            trader_id,
+            strategy_id,
+            instrument_id,
+            position_id,
+            account_id,
+            adjustment_type: PositionAdjustmentType::Funding,
+            quantity_change: None,
+            pnl_change: None,
+            reason: None,
+            event_id: UUID4::new(),
+            ts_event: UnixNanos::from(4),
+            ts_init: UnixNanos::from(4),
+        });
+
+        let assert_position_call =
+            |actual: &(&str, PositionEvent), expected_hook: &str, expected: &PositionEvent| {
+                assert_eq!(actual.0, expected_hook);
+
+                match (&actual.1, expected) {
+                    (PositionEvent::PositionOpened(a), PositionEvent::PositionOpened(b)) => {
+                        assert_eq!(a, b);
+                    }
+                    (PositionEvent::PositionChanged(a), PositionEvent::PositionChanged(b)) => {
+                        assert_eq!(a, b);
+                    }
+                    (PositionEvent::PositionClosed(a), PositionEvent::PositionClosed(b)) => {
+                        assert_eq!(a, b);
+                    }
+                    (PositionEvent::PositionAdjusted(a), PositionEvent::PositionAdjusted(b)) => {
+                        assert_eq!(a, b);
+                    }
+                    (a, b) => panic!("PositionEvent mismatch: {a:?} != {b:?}"),
+                }
+            };
+
+        let mut algo = CoreFreeAlgoPositionRecorder::default();
+        for (expected_hook, event) in [
+            ("on_position_opened", opened),
+            ("on_position_changed", changed),
+            ("on_position_closed", closed),
+        ] {
+            algo.calls.clear();
+            dispatch_position_event(&mut algo, event.clone());
+            assert_eq!(algo.calls.len(), 2);
+            assert_position_call(&algo.calls[0], expected_hook, &event);
+            assert_position_call(&algo.calls[1], "on_position_event", &event);
+        }
+
+        algo.calls.clear();
+        dispatch_position_event(&mut algo, adjusted.clone());
+        assert_eq!(algo.calls.len(), 1);
+        assert_position_call(&algo.calls[0], "on_position_event", &adjusted);
     }
 }
