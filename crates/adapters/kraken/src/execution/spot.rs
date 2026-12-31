@@ -1352,6 +1352,31 @@ impl KrakenSpotExecutionClient {
                 Self::apply_instrument(&http, &instruments, instrument.clone());
             }),
         ));
+
+        if self.core.instruments_initialized() {
+            self.sync_instruments_from_cache();
+        }
+    }
+
+    fn sync_instruments_from_cache(&self) {
+        let cached: Vec<InstrumentAny> = {
+            let cache = self.core.cache();
+            cache
+                .instruments(&self.core.venue, None)
+                .into_iter()
+                .filter(|instrument| {
+                    matches!(
+                        instrument,
+                        InstrumentAny::CurrencyPair(_) | InstrumentAny::TokenizedAsset(_)
+                    )
+                })
+                .cloned()
+                .collect()
+        };
+
+        for instrument in cached {
+            Self::apply_instrument(&self.http, &self.instruments, instrument);
+        }
     }
 
     fn apply_instrument(
@@ -1479,7 +1504,9 @@ impl ExecutionClient for KrakenSpotExecutionClient {
         self.http.reset_cancellation_token();
         self.prepare_task_groups().await?;
 
-        if !self.core.instruments_initialized() {
+        if self.core.instruments_initialized() {
+            self.sync_instruments_from_cache();
+        } else {
             let snapshot = self
                 .http
                 .fetch_instruments(None)
@@ -3031,5 +3058,137 @@ mod tests {
         let trade_ids: Vec<TradeId> = fills.iter().map(|fill| fill.trade_id).collect();
         let expected: Vec<TradeId> = read_trades.iter().chain(added).map(TradeId::new).collect();
         assert_eq!(trade_ids, expected);
+    }
+
+    #[rstest]
+    fn test_spot_exec_sync_instruments_from_cache_on_restart() {
+        use nautilus_common::clients::ExecutionClient;
+        use nautilus_model::{
+            enums::{AssetClass, CurrencyType},
+            instruments::{
+                Instrument, crypto_perpetual::CryptoPerpetual, tokenized_asset::TokenizedAsset,
+            },
+        };
+
+        let make_pair = |id_str: &str, raw: &str, price_dp: u8, inc: &str, ts: u64| {
+            InstrumentAny::CurrencyPair(
+                CurrencyPair::builder()
+                    .instrument_id(InstrumentId::from(id_str))
+                    .raw_symbol(Symbol::new(raw))
+                    .base_currency(Currency::BTC())
+                    .quote_currency(Currency::USD())
+                    .price_precision(price_dp)
+                    .size_precision(8)
+                    .price_increment(Price::from(inc))
+                    .size_increment(Quantity::from("0.00000001"))
+                    .ts_event(UnixNanos::new(ts))
+                    .ts_init(UnixNanos::new(ts))
+                    .build()
+                    .unwrap(),
+            )
+        };
+
+        let make_spyx = |price_dp: u8, inc: &str, ts: u64| {
+            InstrumentAny::TokenizedAsset(
+                TokenizedAsset::builder()
+                    .instrument_id(InstrumentId::from("SPYx/USD.KRAKEN"))
+                    .raw_symbol(Symbol::new("SPYxUSD"))
+                    .asset_class(AssetClass::Equity)
+                    .base_currency(Currency::new("SPYx", 8, 0, "SPYx", CurrencyType::Crypto))
+                    .quote_currency(Currency::USD())
+                    .price_precision(price_dp)
+                    .size_precision(8)
+                    .price_increment(Price::from(inc))
+                    .size_increment(Quantity::from("0.00000100"))
+                    .ts_event(UnixNanos::new(ts))
+                    .ts_init(UnixNanos::new(ts))
+                    .build()
+                    .unwrap(),
+            )
+        };
+
+        let perp = InstrumentAny::CryptoPerpetual(
+            CryptoPerpetual::builder()
+                .instrument_id(InstrumentId::from("PF_XBTUSD.KRAKEN"))
+                .raw_symbol(Symbol::new("PF_XBTUSD"))
+                .base_currency(Currency::BTC())
+                .quote_currency(Currency::USD())
+                .settlement_currency(Currency::USD())
+                .is_inverse(false)
+                .price_precision(1)
+                .size_precision(4)
+                .price_increment(Price::from("0.5"))
+                .size_increment(Quantity::from("0.0001"))
+                .ts_event(UnixNanos::new(300))
+                .ts_init(UnixNanos::new(300))
+                .build()
+                .unwrap(),
+        );
+
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let core = ExecutionClientCore::new(
+            TraderId::from("TRADER-001"),
+            ClientId::from("KRAKEN"),
+            *KRAKEN_VENUE,
+            OmsType::Netting,
+            AccountId::from("KRAKEN-001"),
+            AccountType::Cash,
+            None,
+            Rc::clone(&cache),
+        );
+        let config = KrakenExecutionClientConfig {
+            api_key: "test-key".into(),
+            api_secret: "c2VjcmV0".into(),
+            ..Default::default()
+        };
+        let mut client = KrakenSpotExecutionClient::new(core, config).unwrap();
+
+        let btc_id = InstrumentId::from("BTC/USD.KRAKEN");
+        let eth_id = InstrumentId::from("ETH/USD.KRAKEN");
+        let spyx_id = InstrumentId::from("SPYx/USD.KRAKEN");
+        let perp_id = perp.id();
+
+        let btc_v1 = make_pair("BTC/USD.KRAKEN", "XXBTZUSD", 1, "0.1", 100);
+        let eth_fresh = make_pair("ETH/USD.KRAKEN", "XETHZUSD", 2, "0.01", 250);
+        let spyx_v1 = make_spyx(2, "0.01", 100);
+        client.on_instrument(btc_v1);
+        client.on_instrument(eth_fresh);
+        client.on_instrument(spyx_v1);
+        client.core.set_instruments_initialized();
+        client.stop().unwrap();
+
+        // While stopped, the shared cache learns newer BTC/SPYx definitions, an older ETH
+        // definition (which must not overwrite the fresher local one), and a Futures perp
+        // (which Spot must ignore).
+        {
+            let mut cache_ref = cache.borrow_mut();
+            cache_ref
+                .add_instrument(make_pair("BTC/USD.KRAKEN", "XXBTZUSD", 2, "0.05", 200))
+                .unwrap();
+            cache_ref
+                .add_instrument(make_pair("ETH/USD.KRAKEN", "XETHZUSD", 1, "0.1", 150))
+                .unwrap();
+            cache_ref
+                .add_instrument(make_spyx(5, "0.01000", 200))
+                .unwrap();
+            cache_ref.add_instrument(perp).unwrap();
+        }
+
+        // Re-subscribing on restart reconciles the missed cache updates immediately.
+        client.subscribe_instruments();
+
+        let loaded = client.instruments.load();
+        assert_eq!(loaded.get(&btc_id).unwrap().price_precision(), 2);
+        assert_eq!(
+            client
+                .http
+                .get_cached_instrument(&btc_id.symbol.inner())
+                .unwrap()
+                .price_precision(),
+            2
+        );
+        assert_eq!(loaded.get(&eth_id).unwrap().price_precision(), 2);
+        assert_eq!(loaded.get(&spyx_id).unwrap().price_precision(), 5);
+        assert!(!loaded.contains_key(&perp_id));
     }
 }

@@ -661,6 +661,26 @@ impl KrakenFuturesExecutionClient {
                 Self::apply_instrument(&http, &instruments, instrument.clone());
             }),
         ));
+
+        if self.core.instruments_initialized() {
+            self.sync_instruments_from_cache();
+        }
+    }
+
+    fn sync_instruments_from_cache(&self) {
+        let cached: Vec<InstrumentAny> = {
+            let cache = self.core.cache();
+            cache
+                .instruments(&self.core.venue, None)
+                .into_iter()
+                .filter(|instrument| matches!(instrument, InstrumentAny::CryptoPerpetual(_)))
+                .cloned()
+                .collect()
+        };
+
+        for instrument in cached {
+            Self::apply_instrument(&self.http, &self.instruments, instrument);
+        }
     }
 
     fn apply_instrument(
@@ -774,7 +794,9 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
         self.http.reset_cancellation_token();
         self.prepare_task_groups().await?;
 
-        if !self.core.instruments_initialized() {
+        if self.core.instruments_initialized() {
+            self.sync_instruments_from_cache();
+        } else {
             let mut instruments = self
                 .http
                 .request_instruments()
@@ -3160,5 +3182,108 @@ mod tests {
             );
             assert_eq!(report.order_status, OrderStatus::Filled);
         }
+    }
+
+    #[rstest]
+    fn test_futures_exec_sync_instruments_from_cache_on_restart() {
+        use std::{cell::RefCell, rc::Rc};
+
+        use nautilus_common::clients::ExecutionClient;
+        use nautilus_model::{
+            identifiers::{Symbol, TraderId},
+            instruments::{
+                Instrument, crypto_perpetual::CryptoPerpetual, currency_pair::CurrencyPair,
+            },
+            types::{Currency, Price, Quantity},
+        };
+
+        let make_perp = |id_str: &str, raw: &str, price_dp: u8, inc: &str, ts: u64| {
+            InstrumentAny::CryptoPerpetual(
+                CryptoPerpetual::builder()
+                    .instrument_id(InstrumentId::from(id_str))
+                    .raw_symbol(Symbol::new(raw))
+                    .base_currency(Currency::BTC())
+                    .quote_currency(Currency::USD())
+                    .settlement_currency(Currency::USD())
+                    .is_inverse(false)
+                    .price_precision(price_dp)
+                    .size_precision(4)
+                    .price_increment(Price::from(inc))
+                    .size_increment(Quantity::from("0.0001"))
+                    .ts_event(UnixNanos::new(ts))
+                    .ts_init(UnixNanos::new(ts))
+                    .build()
+                    .unwrap(),
+            )
+        };
+
+        let spot_pair = InstrumentAny::CurrencyPair(
+            CurrencyPair::builder()
+                .instrument_id(InstrumentId::from("BTC/USD.KRAKEN"))
+                .raw_symbol(Symbol::new("XXBTZUSD"))
+                .base_currency(Currency::BTC())
+                .quote_currency(Currency::USD())
+                .price_precision(1)
+                .size_precision(8)
+                .price_increment(Price::from("0.1"))
+                .size_increment(Quantity::from("0.00000001"))
+                .ts_event(UnixNanos::new(300))
+                .ts_init(UnixNanos::new(300))
+                .build()
+                .unwrap(),
+        );
+
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let core = ExecutionClientCore::new(
+            TraderId::from("TRADER-001"),
+            ClientId::from("KRAKEN"),
+            *KRAKEN_VENUE,
+            OmsType::Netting,
+            AccountId::from("KRAKEN-001"),
+            AccountType::Margin,
+            None,
+            Rc::clone(&cache),
+        );
+        let config = KrakenExecutionClientConfig {
+            api_key: "test-key".into(),
+            api_secret: "c2VjcmV0".into(),
+            ..Default::default()
+        };
+        let mut client = KrakenFuturesExecutionClient::new(core, config).unwrap();
+
+        let xbt_id = InstrumentId::from("PF_XBTUSD.KRAKEN");
+        let eth_id = InstrumentId::from("PF_ETHUSD.KRAKEN");
+        let spot_id = spot_pair.id();
+
+        client.on_instrument(make_perp("PF_XBTUSD.KRAKEN", "PF_XBTUSD", 1, "0.5", 100));
+        client.on_instrument(make_perp("PF_ETHUSD.KRAKEN", "PF_ETHUSD", 2, "0.05", 250));
+        client.core.set_instruments_initialized();
+        client.stop().unwrap();
+
+        {
+            let mut cache_ref = cache.borrow_mut();
+            cache_ref
+                .add_instrument(make_perp("PF_XBTUSD.KRAKEN", "PF_XBTUSD", 2, "0.10", 200))
+                .unwrap();
+            cache_ref
+                .add_instrument(make_perp("PF_ETHUSD.KRAKEN", "PF_ETHUSD", 1, "0.5", 150))
+                .unwrap();
+            cache_ref.add_instrument(spot_pair).unwrap();
+        }
+
+        client.subscribe_instruments();
+
+        let loaded = client.instruments.load();
+        assert_eq!(loaded.get(&xbt_id).unwrap().price_precision(), 2);
+        assert_eq!(
+            client
+                .http
+                .get_cached_instrument(&xbt_id.symbol.inner())
+                .unwrap()
+                .price_precision(),
+            2
+        );
+        assert_eq!(loaded.get(&eth_id).unwrap().price_precision(), 2);
+        assert!(!loaded.contains_key(&spot_id));
     }
 }
