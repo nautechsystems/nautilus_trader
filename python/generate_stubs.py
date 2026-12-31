@@ -513,12 +513,13 @@ def format_stub_files(root: Path) -> None:
 
     file_args = [str(f) for f in stub_files]
     config = str(Path(__file__).resolve().with_name("pyproject.toml"))
+    ruff = [sys.executable, "-m", "ruff"]
     run_command(
-        ["ruff", "check", "--config", config, "--fix", *file_args],
+        [*ruff, "check", "--config", config, "--fix", *file_args],
         cwd=root.parent,
         stream_output=True,
     )
-    run_command(["ruff", "format", "--config", config, *file_args], cwd=root.parent)
+    run_command([*ruff, "format", "--config", config, *file_args], cwd=root.parent)
 
 
 def main() -> int:
