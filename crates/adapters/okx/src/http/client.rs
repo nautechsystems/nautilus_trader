@@ -135,8 +135,8 @@ use crate::{
         enums::{
             OKXAdvanceOrderType, OKXAlgoOrderStatus, OKXAlgoOrderType, OKXEnvironment,
             OKXInstrumentStatus, OKXInstrumentType, OKXMarginMode, OKXOrderStatus, OKXOrderType,
-            OKXPositionMode, OKXPositionSide, OKXSide, OKXTradeMode, OKXTriggerType,
-            conditional_order_to_algo_type,
+            OKXPositionMode, OKXPositionSide, OKXSide, OKXSpreadTradeState, OKXTradeMode,
+            OKXTriggerType, conditional_order_to_algo_type,
         },
         models::OKXInstrument,
         parse::{
@@ -5439,7 +5439,7 @@ impl OKXHttpClient {
         let mut reports = Vec::with_capacity(sweep.items.len());
 
         for detail in sweep.items {
-            if detail.fill_sz.is_empty() {
+            if detail.state == OKXSpreadTradeState::Rejected || detail.fill_sz.is_empty() {
                 continue;
             }
 
@@ -5488,18 +5488,6 @@ impl OKXHttpClient {
                     detail.sprd_id
                 )
             })?;
-
-            if let Some(start_ns) = start_ns
-                && report.ts_event < start_ns
-            {
-                continue;
-            }
-
-            if let Some(end_ns) = end_ns
-                && report.ts_event > end_ns
-            {
-                continue;
-            }
 
             reports.push(report);
         }

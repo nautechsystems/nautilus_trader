@@ -423,6 +423,18 @@ pub enum OKXSpreadState {
     Unknown,
 }
 
+/// Represents the settlement state of a spread trade on OKX.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OKXSpreadTradeState {
+    Filled,
+    Rejected,
+    /// Unknown or future state.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
 /// Represents an instrument contract type on OKX.
 #[derive(
     Clone,

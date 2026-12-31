@@ -3252,6 +3252,8 @@ struct ReportRouteState {
     regular_pending_response: Option<serde_json::Value>,
     balance_response: Option<serde_json::Value>,
     regular_fill_pages: HashMap<String, Value>,
+    spread_order_history_response: Option<Value>,
+    spread_trade_response: Option<Value>,
     position_response: Option<serde_json::Value>,
     position_queries: tokio::sync::Mutex<Vec<HashMap<String, String>>>,
     regular_order_detail_queries: tokio::sync::Mutex<Vec<HashMap<String, String>>>,
@@ -3480,6 +3482,11 @@ fn create_exec_report_test_router(state: Arc<ReportRouteState>) -> Router {
                 let state = Arc::clone(&spread_history_state);
                 async move {
                     state.spread_order_history_queries.lock().await.push(params);
+
+                    if let Some(response) = &state.spread_order_history_response {
+                        return Json(response.clone()).into_response();
+                    }
+
                     let mut response = load_test_data("http_get_spread_orders.json");
                     response["data"][0]["ordId"] = json!("12346");
                     response["data"][0]["clOrdId"] = json!("O-spread-closed");
@@ -3531,7 +3538,13 @@ fn create_exec_report_test_router(state: Arc<ReportRouteState>) -> Router {
                 let state = Arc::clone(&spread_trade_state);
                 async move {
                     state.spread_trade_queries.lock().await.push(params);
-                    Json(load_test_data("http_get_spread_trades.json")).into_response()
+                    Json(
+                        state
+                            .spread_trade_response
+                            .clone()
+                            .unwrap_or_else(|| load_test_data("http_get_spread_trades.json")),
+                    )
+                    .into_response()
                 }
             }),
         )
@@ -5076,6 +5089,95 @@ async fn test_generate_fill_reports_includes_spreads_when_enabled(
     assert_eq!(regular_fill_queries.len(), 1);
     assert_eq!(spread_trade_queries.len(), 1);
     assert!(!spread_trade_queries[0].contains_key("sprdId"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_generate_mass_status_reports_filled_spread_and_ignores_rejected_trades() {
+    let now = jiff::Timestamp::now().as_millisecond();
+    let mut spread_fills = load_test_data("http_get_spread_trades.json");
+    let filled = &mut spread_fills["data"][0];
+    filled["ts"] = json!(now.to_string());
+    filled["ordId"] = json!("12347");
+    filled["clOrdId"] = json!("O-spread-filled");
+    filled["side"] = json!("sell");
+    let mut rejected = filled.clone();
+    rejected["state"] = json!("rejected");
+    rejected["tradeId"] = json!("9002");
+    rejected["ordId"] = json!("12348");
+    rejected["clOrdId"] = json!("O-spread-rejected");
+    rejected["sprdId"] = json!("ETH-USD-SWAP_ETH-USD-240329");
+    rejected["legs"] = json!([]);
+    spread_fills["data"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, rejected);
+
+    let mut spread_orders = load_test_data("http_get_spread_orders.json");
+    let closed = &mut spread_orders["data"][0];
+    closed["ordId"] = json!("12347");
+    closed["clOrdId"] = json!("O-spread-filled");
+    closed["ordType"] = json!("ioc");
+    closed["px"] = json!("0");
+    closed["sz"] = json!("5");
+    closed["side"] = json!("sell");
+    closed["state"] = json!("filled");
+    closed["uTime"] = json!(now.to_string());
+
+    let state = Arc::new(ReportRouteState {
+        spread_order_history_response: Some(spread_orders),
+        spread_trade_response: Some(spread_fills),
+        ..Default::default()
+    });
+
+    let addr = start_exec_report_test_server(state).await;
+
+    let (mut client, _rx, _cache) =
+        create_test_execution_client_configured(&format!("http://{addr}"), |config| {
+            config.instrument_types = vec![OKXInstrumentType::Swap];
+            config.load_spreads = true;
+        });
+
+    let instrument = make_report_spread_instrument();
+    let instrument_id = instrument.id();
+    client.on_instrument(instrument);
+
+    let mass = client
+        .generate_mass_status(Some(60))
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(mass.reports_complete());
+    let venue_order_id = VenueOrderId::from("12347");
+    let client_order_id = ClientOrderId::from("O-spread-filled");
+    let order = &mass.order_reports()[&venue_order_id];
+    assert_eq!(order.client_order_id, Some(client_order_id));
+    assert_eq!(order.instrument_id, instrument_id);
+    assert_eq!(order.order_type, OrderType::Limit);
+    assert_eq!(order.order_side, Some(OrderSide::Sell));
+    assert_eq!(order.time_in_force, TimeInForce::Ioc);
+    assert_eq!(order.order_status, OrderStatus::Filled);
+    assert_eq!(order.price, Some(Price::from("0.00")));
+    assert_eq!(order.filled_qty, Quantity::from("5"));
+
+    let fills = mass.fill_reports();
+    assert_eq!(fills.len(), 1);
+
+    let [fill] = fills[&venue_order_id].as_slice() else {
+        panic!("expected exactly one spread fill");
+    };
+
+    assert_eq!(fill.client_order_id, Some(client_order_id));
+    assert_eq!(fill.instrument_id, instrument_id);
+    assert_eq!(fill.trade_id, TradeId::new("9001"));
+    assert_eq!(fill.order_side, OrderSide::Sell);
+    assert_eq!(fill.last_px, Price::from("1.20"));
+    assert_eq!(fill.last_qty, Quantity::from("5"));
+    assert_eq!(
+        fill.commission,
+        Money::from_decimal_exact(dec!(0.00000304), Currency::ETH()).unwrap()
+    );
 }
 
 fn make_report_spread_instrument() -> InstrumentAny {
@@ -11160,35 +11262,16 @@ async fn test_generate_order_status_reports_fails_on_open_algo_cache_miss() {
 
 #[rstest]
 #[tokio::test]
-async fn test_generate_fill_reports_fails_on_spread_missing_fee() {
+async fn test_fill_reports_and_mass_status_fail_on_missing_spread_leg_fee() {
     let mut fill = load_test_data("http_get_spread_trades.json");
-    fill["data"][0]["fee"] = json!("");
-    fill["data"][0]["sprdId"] = json!("BCH-USDT_BCH-USDT-SWAP");
+    fill["data"][0]["legs"][0]["fee"] = json!("");
+    fill["data"][0]["ts"] = json!(jiff::Timestamp::now().as_millisecond().to_string());
 
-    let router = Router::new()
-        .route(
-            "/api/v5/trade/fills",
-            get(|| async { Json(json!({"code": "0", "msg": "", "data": []})).into_response() }),
-        )
-        .route(
-            "/api/v5/sprd/trades",
-            get(move || {
-                let fill = fill.clone();
-                async move { Json(fill).into_response() }
-            }),
-        )
-        .route(
-            "/api/v5/account/balance",
-            get(|| async { Json(load_test_data("http_get_account_balance.json")).into_response() }),
-        );
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router.into_make_service())
-            .await
-            .unwrap();
-    });
+    let addr = start_exec_report_test_server(Arc::new(ReportRouteState {
+        spread_trade_response: Some(fill),
+        ..Default::default()
+    }))
+    .await;
 
     let (mut client, _rx, _cache) =
         create_test_execution_client_configured(&format!("http://{addr}"), |config| {
@@ -11196,7 +11279,7 @@ async fn test_generate_fill_reports_fails_on_spread_missing_fee() {
             config.load_spreads = true;
         });
 
-    client.on_instrument(make_spread_instrument());
+    client.on_instrument(make_report_spread_instrument());
 
     let cmd = GenerateFillReports::new(
         UUID4::new(),
@@ -11210,11 +11293,16 @@ async fn test_generate_fill_reports_fails_on_spread_missing_fee() {
         None,
     );
 
-    let error = client.generate_fill_reports(cmd).await.unwrap_err();
+    let fill_error = client.generate_fill_reports(cmd).await.unwrap_err();
+    let mass_error = client.generate_mass_status(Some(60)).await.unwrap_err();
 
     assert!(
-        format!("{error:#}").contains("missing fee"),
-        "was {error:#}"
+        format!("{fill_error:#}").contains("missing fee"),
+        "was {fill_error:#}"
+    );
+    assert!(
+        format!("{mass_error:#}").contains("missing fee"),
+        "was {mass_error:#}"
     );
 }
 

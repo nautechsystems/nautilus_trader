@@ -760,26 +760,32 @@ See [chase trigger orders](#chase-trigger-orders) for futures and swaps.
 ### Spread orders
 
 OKX spread instruments use a separate spread trading order book and API family. The
-execution client routes spread orders by spread instrument ID, for example
+execution client routes spread orders by spread instrument ID, such as the historical symbol
 `ETH-USD-SWAP_ETH-USD-261225.OKX`, through the HTTP `/api/v5/sprd/*` endpoints.
 
 The adapter uses OKX's spread REST endpoints for submit, cancel, mass cancel, order
 status, and trade reports. With `load_spreads=True`, the execution client subscribes to the business WebSocket
 [`sprd-orders` channel](https://www.okx.com/docs-v5/en/#spread-trading-websocket-private-channel-order-channel)
-and includes spreads in order status and fill report requests that omit the instrument ID. Startup
-reconciliation uses these requests. See [Execution client](#execution-client) for configuration.
+and includes spreads in order status and fill report requests that omit the instrument ID.
+See [Execution client](#execution-client) for configuration.
 
-OKX `sprd-orders` WebSocket updates do not include fee fields. The adapter fails closed and discards the whole
-update, so it emits neither a fill event nor an order-state update. Startup reconciliation recovers the order
-from REST. Set `open_check_interval_secs` to poll open orders continuously. Historical and reconciliation fill
-reports from the REST
-[`sprd/trades` endpoint](https://www.okx.com/docs-v5/en/#spread-trading-rest-api-get-trades-last-7-days) include OKX fee
-data.
+The `sprd-orders` WebSocket channel omits fees. The adapter discards `filled` and `partially_filled`
+updates that report a new fill. Cancellation updates can still produce a cancellation event.
+Startup reconciliation recovers spread orders and fills from REST. For periodic open-order checks,
+set `LiveExecutionEngineConfig.open_check_interval_secs`. See [Reconciliation](#reconciliation).
+
+The adapter skips rejected trades from the REST
+[`GET /api/v5/sprd/trades`](https://www.okx.com/docs-v5/en/#spread-trading-rest-api-get-trades-last-7-days)
+response. It combines both legs' fees and rebates into one commission in the reported currency.
+
+The fill report request fails if a required fill has missing or invalid leg fee data, fees in different
+currencies, or a total that the adapter cannot represent exactly. During startup, this prevents reconciliation.
 
 Supported spread order instructions:
 
 - `LIMIT` with GTC time-in-force.
-- `LIMIT` with IOC time-in-force.
+- `LIMIT` with IOC time-in-force. A priced IOC appears as `LIMIT` in order status reports, including at
+  zero or a negative price.
 - `LIMIT` with post-only execution.
 
 Spread order lists, conditional orders, FOK time-in-force, and modify requests are not
@@ -789,7 +795,6 @@ Relevant OKX docs:
 
 - [Spread order placement](https://www.okx.com/docs-v5/en/#spread-trading-rest-api-place-order).
 - [Spread order details](https://www.okx.com/docs-v5/en/#spread-trading-rest-api-get-order-details).
-- [Spread order channel](https://www.okx.com/docs-v5/en/#spread-trading-websocket-private-channel-order-channel).
 
 ### Execution instructions
 
