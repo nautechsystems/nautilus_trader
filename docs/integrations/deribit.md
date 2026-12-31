@@ -1384,6 +1384,17 @@ For in-scope orders and fills inside the request window, direct bulk reads fail 
 or fill has no cached instrument or the adapter cannot parse a closed history order. Unbounded
 mass status logs missing historical instruments and fails on closed history parse errors.
 
+HTTP fill history accepts trades that omit `order_type` or `liquidity`. The adapter first applies
+the instrument and time filters. A fill request filtered by venue order ID then skips a trade
+whose valid order ID differs from the requested ID before parsing its fill data.
+
+Direct reads, filtered reads, and mass status fail on any of these conditions.
+
+- A trade that cannot be excluded by the filters has invalid required data, such as an unreadable
+  order ID or an invalid commission.
+- Copies of the same trade for the same order contain conflicting fill data.
+- Pagination cannot cover the request window.
+
 Bounded mass status uses and declares the same cutoff for closed orders and fills. It includes
 active orders regardless of age.
 
@@ -1391,7 +1402,6 @@ active orders regardless of age.
   parsed, an in-window closed order or fill lacks a cached instrument, or a fill lacks an order
   report. It also marks history incomplete if the cutoff is at least 30 minutes old when report
   collection ends because of Deribit's [recent closed-order retention][deribit-retention].
-- A fill parse error, including a commission conversion error, fails the request.
 - If a successful position snapshot omits an instrument in the order or fill reports, the adapter
   emits an explicit flat report when the cache has an open position or the adapter skipped an
   in-window historical row it could not parse or map. This rule excludes spot pairs and expired

@@ -955,14 +955,62 @@ pub fn parse_user_trade_msg(
     account_id: AccountId,
     ts_init: UnixNanos,
 ) -> anyhow::Result<FillReport> {
-    let instrument_id = instrument.id();
+    let trade = parse_user_trade_fields(msg, Some(instrument), |_| None)?;
+    Ok(trade.into_report(account_id, instrument.id(), ts_init))
+}
+
+pub(crate) struct ParsedUserTrade {
+    pub(crate) venue_order_id: VenueOrderId,
+    pub(crate) trade_id: TradeId,
+    pub(crate) order_side: OrderSide,
+    pub(crate) last_qty: Quantity,
+    pub(crate) last_px: Price,
+    pub(crate) commission: Money,
+    pub(crate) liquidity_side: LiquiditySide,
+    pub(crate) client_order_id: Option<ClientOrderId>,
+    pub(crate) ts_event: UnixNanos,
+}
+
+impl ParsedUserTrade {
+    pub(crate) fn into_report(
+        self,
+        account_id: AccountId,
+        instrument_id: InstrumentId,
+        ts_init: UnixNanos,
+    ) -> FillReport {
+        FillReport::new(
+            account_id,
+            instrument_id,
+            self.venue_order_id,
+            self.trade_id,
+            self.order_side,
+            self.last_qty,
+            self.last_px,
+            self.commission,
+            self.liquidity_side,
+            self.client_order_id,
+            None, // venue_position_id
+            self.ts_event,
+            ts_init,
+            None, // report_id
+        )
+    }
+}
+
+pub(crate) fn parse_user_trade_fields(
+    msg: &DeribitUserTradeMsg,
+    instrument: Option<&InstrumentAny>,
+    fee_currency_fallback: impl FnOnce(&str) -> Option<Currency>,
+) -> anyhow::Result<ParsedUserTrade> {
     let venue_order_id =
         VenueOrderId::new_checked(&msg.order_id).context("invalid Deribit fill order_id")?;
     let trade_id = TradeId::new_checked(&msg.trade_id).context("invalid Deribit fill trade_id")?;
 
     // Deribit marks liquidation-triggered trades with "M" (maker liquidated),
     // "T" (taker liquidated), or "MT" (both). Absent means a normal trade.
-    if let Some(liq) = msg.liquidation.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(instrument) = instrument
+        && let Some(liq) = msg.liquidation.as_deref().filter(|s| !s.is_empty())
+    {
         let who = match liq {
             "M" => "maker",
             "T" => "taker",
@@ -972,7 +1020,7 @@ pub fn parse_user_trade_msg(
 
         log::warn!(
             "Liquidation trade: {} trade_id={} order_id={} liquidation_side={} direction={} amount={} price={}",
-            instrument_id,
+            instrument.id(),
             msg.trade_id,
             msg.order_id,
             who,
@@ -988,18 +1036,7 @@ pub fn parse_user_trade_msg(
         _ => anyhow::bail!("Unknown trade direction: {}", msg.direction),
     };
 
-    let price_precision = instrument.price_precision();
-    let size_precision = instrument.size_precision();
-
-    let last_qty = Quantity::from_decimal_dp(msg.amount, size_precision)?;
-    if last_qty.is_zero() {
-        anyhow::bail!(
-            "Deribit fill amount {} rounds to zero at precision {size_precision}",
-            msg.amount
-        );
-    }
-
-    let last_px = Price::from_decimal_dp(msg.price, price_precision)?;
+    let (last_qty, last_px) = parse_user_trade_economics(msg, instrument)?;
 
     let liquidity_side = match msg.liquidity.as_str() {
         "M" => LiquiditySide::Maker,
@@ -1007,10 +1044,11 @@ pub fn parse_user_trade_msg(
         _ => LiquiditySide::NoLiquiditySide,
     };
 
-    // Get fee currency from the fee_currency field
-    let fee_currency = msg.fee_currency.parse::<Currency>()?;
-    let commission = Money::from_decimal(msg.fee, fee_currency)?;
-
+    let currency = msg
+        .fee_currency
+        .parse::<Currency>()
+        .or_else(|e| fee_currency_fallback(&msg.fee_currency).ok_or(e))?;
+    let commission = Money::from_decimal(msg.fee, currency)?;
     let client_order_id = msg
         .label
         .as_deref()
@@ -1018,16 +1056,13 @@ pub fn parse_user_trade_msg(
         .map(ClientOrderId::new_checked)
         .transpose()
         .context("invalid Deribit fill label")?;
-
     let ts_event = msg
         .timestamp
         .checked_mul(NANOSECONDS_IN_MILLISECOND)
         .map(UnixNanos::new)
         .context("Deribit fill timestamp overflows nanoseconds")?;
 
-    Ok(FillReport::new(
-        account_id,
-        instrument_id,
+    Ok(ParsedUserTrade {
         venue_order_id,
         trade_id,
         order_side,
@@ -1036,11 +1071,34 @@ pub fn parse_user_trade_msg(
         commission,
         liquidity_side,
         client_order_id,
-        None, // venue_position_id
         ts_event,
-        ts_init,
-        None, // report_id
-    ))
+    })
+}
+
+fn parse_user_trade_economics(
+    msg: &DeribitUserTradeMsg,
+    instrument: Option<&InstrumentAny>,
+) -> anyhow::Result<(Quantity, Price)> {
+    if let Some(instrument) = instrument {
+        let size_precision = instrument.size_precision();
+        let quantity = Quantity::from_decimal_dp(msg.amount, size_precision)?;
+        anyhow::ensure!(
+            !quantity.is_zero(),
+            "Deribit fill amount {} rounds to zero at precision {size_precision}",
+            msg.amount,
+        );
+        let price = Price::from_decimal_dp(msg.price, instrument.price_precision())?;
+        return Ok((quantity, price));
+    }
+
+    let quantity = Quantity::from_decimal(msg.amount).context("invalid Deribit fill amount")?;
+    anyhow::ensure!(
+        !quantity.is_zero(),
+        "Deribit fill amount {} cannot be represented as a positive quantity",
+        msg.amount,
+    );
+    let price = Price::from_decimal(msg.price).context("invalid Deribit fill price")?;
+    Ok((quantity, price))
 }
 
 /// Parses a Deribit position into a Nautilus [`PositionStatusReport`].

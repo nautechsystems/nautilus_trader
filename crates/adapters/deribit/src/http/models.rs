@@ -23,7 +23,8 @@ use nautilus_core::serialization::{
     decimal, deserialize_decimal_token_borrowed, deserialize_optional_decimal_token_borrowed,
 };
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+use serde_json::value::RawValue;
 use ustr::Ustr;
 
 use crate::common::serialization::{
@@ -1257,6 +1258,34 @@ pub struct DeribitUserTradesResponse {
     pub has_more: bool,
     /// Array of user trade objects.
     pub trades: Vec<crate::websocket::messages::DeribitUserTradeMsg>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct DeribitFillHistoryPage {
+    pub(super) has_more: bool,
+    pub(super) trades: Vec<Box<RawValue>>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct DeribitFillHistoryRow<'a> {
+    #[serde(default, deserialize_with = "deserialize_fill_history_field")]
+    pub(super) instrument_name: Option<Ustr>,
+    #[serde(default, deserialize_with = "deserialize_fill_history_field")]
+    pub(super) order_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_fill_history_field")]
+    pub(super) timestamp: Option<u64>,
+    #[serde(borrow)]
+    pub(super) trade_id: Option<&'a RawValue>,
+}
+
+fn deserialize_fill_history_field<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    // An independently readable field can still exclude the row from a scoped request
+    let raw = <&RawValue>::deserialize(deserializer)?;
+    Ok(serde_json::from_str(raw.get()).ok())
 }
 
 #[cfg(test)]
