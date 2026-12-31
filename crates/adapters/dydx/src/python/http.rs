@@ -412,8 +412,15 @@ impl DydxHttpClient {
     /// `Bar` objects. Supports time-chunked pagination for large date ranges.
     ///
     /// The resolution is derived internally from `bar_type` (no need to pass
-    /// `DydxCandleResolution`). Incomplete bars (where `ts_event >= now`) are
-    /// filtered out.
+    /// `DydxCandleResolution`). `start` and `end` bound the bar close, and bars which
+    /// are still forming are left out.
+    ///
+    /// With both bounds, the request pages from `start`, through windows without bars,
+    /// and `limit` keeps the first bars. It makes one request for each 1000 intervals,
+    /// so a `start` long before the first candle costs many requests, which the rate
+    /// limit paces. Otherwise it makes one request, which returns the newest bars in
+    /// the window: at most `limit`, and never more than 1000. Equal bounds return the
+    /// bar which closes then, if any, and an `end` before `start` returns no bars.
     ///
     /// Results are returned in chronological order (oldest first).
     ///
@@ -423,6 +430,7 @@ impl DydxHttpClient {
     /// - The bar type uses unsupported aggregation/price type.
     /// - The HTTP request fails or response cannot be parsed.
     /// - The instrument is not found in the cache.
+    /// - A bound is too close to the limits of a timestamp to apply the bar interval.
     #[pyo3(name = "request_bars")]
     #[pyo3(signature = (bar_type, start=None, end=None, limit=None, timestamp_on_close=true))]
     fn py_request_bars<'py>(

@@ -46,7 +46,10 @@ pub fn ax_timestamp_s_to_unix_nanos(seconds: i64) -> anyhow::Result<UnixNanos> {
         seconds >= 0,
         "AX timestamp must be non-negative, was {seconds}"
     );
-    Ok(UnixNanos::from(seconds as u64 * NANOSECONDS_IN_SECOND))
+    (seconds as u64)
+        .checked_mul(NANOSECONDS_IN_SECOND)
+        .map(UnixNanos::from)
+        .with_context(|| format!("AX timestamp out of range, was {seconds}"))
 }
 
 /// Converts AX `ts` (seconds) + `tn` (nanoseconds) fields to [`UnixNanos`].
@@ -60,9 +63,11 @@ pub fn ax_timestamp_stn_to_unix_nanos(seconds: i64, nanos: i64) -> anyhow::Resul
         "AX timestamp must be non-negative, was {seconds}"
     );
     let nanos_part = nanos.max(0) as u64;
-    Ok(UnixNanos::from(
-        seconds as u64 * NANOSECONDS_IN_SECOND + nanos_part,
-    ))
+    (seconds as u64)
+        .checked_mul(NANOSECONDS_IN_SECOND)
+        .and_then(|ts| ts.checked_add(nanos_part))
+        .map(UnixNanos::from)
+        .with_context(|| format!("AX timestamp out of range, was {seconds}"))
 }
 
 /// Converts an AX nanosecond timestamp to [`UnixNanos`].

@@ -513,7 +513,11 @@ impl AxDataClient {
                         .request_funding_rates(instrument_id, Some(start), Some(now))
                         .await
                         .map_err(|e| anyhow::anyhow!(e))?;
-                    Ok(funding_rates.first().copied())
+                    Ok(funding_rates.last().copied().map(|mut update| {
+                        // A polled update is live data, stamped when it arrives
+                        update.ts_init = clock.get_time_ns();
+                        update
+                    }))
                 }
             },
         )

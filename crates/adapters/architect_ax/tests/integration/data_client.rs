@@ -44,16 +44,16 @@ use nautilus_common::{
     messages::{
         DataEvent, DataResponse, SystemEvent,
         data::{
-            RequestInstrument, RequestInstruments, SubscribeBars, SubscribeBookDeltas,
-            SubscribeFundingRates, SubscribeIndexPrices, SubscribeInstrumentStatus,
-            SubscribeQuotes, SubscribeTrades, UnsubscribeBookDeltas, UnsubscribeIndexPrices,
-            UnsubscribeQuotes,
+            RequestFundingRates, RequestInstrument, RequestInstruments, SubscribeBars,
+            SubscribeBookDeltas, SubscribeFundingRates, SubscribeIndexPrices,
+            SubscribeInstrumentStatus, SubscribeQuotes, SubscribeTrades, UnsubscribeBookDeltas,
+            UnsubscribeIndexPrices, UnsubscribeQuotes,
         },
         system::SocketState,
     },
     testing::wait_until_async,
 };
-use nautilus_core::UUID4;
+use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::{SocketReconnectRegistry, SocketReconnectRequestOutcome};
 use nautilus_model::{
     data::{BarType, Data, IndexPriceUpdate, InstrumentStatus, OrderBookDeltas, QuoteTick},
@@ -1360,6 +1360,7 @@ async fn test_data_client_publishes_latest_settled_funding_rate() {
     client.connect().await.unwrap();
 
     let instrument_id = InstrumentId::from("JPYUSD-PERP.AX");
+    let before = get_atomic_clock_realtime().get_time_ns();
     client
         .subscribe_funding_rates(SubscribeFundingRates::new(
             instrument_id,
@@ -1386,7 +1387,60 @@ async fn test_data_client_publishes_latest_settled_funding_rate() {
 
     assert_eq!(update.instrument_id, instrument_id);
     assert_eq!(update.ts_event.as_u64(), 1_770_393_600_000_000_000);
+    assert!(update.ts_init >= before);
     assert_eq!(update.rate, dec!(0.003558290026));
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_data_client_request_funding_rates_responds_in_ascending_order() {
+    let mut rx = setup_data_channel();
+    let (addr, _) = start_test_server().await.unwrap();
+    let client_id = ClientId::from("AX-TEST");
+    let mut client = create_data_client(addr, client_id, test_data_config());
+    client.connect().await.unwrap();
+
+    let end = UnixNanos::from(1_770_393_600_000_000_000);
+    client
+        .request_funding_rates(RequestFundingRates::new(
+            InstrumentId::from("JPYUSD-PERP.AX"),
+            None,
+            Some(end.to_datetime_utc()),
+            None,
+            Some(client_id),
+            UUID4::new(),
+            0.into(),
+            None,
+        ))
+        .unwrap();
+
+    let mut response = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let DataEvent::Response(response) = rx.recv().await.unwrap() {
+                break response;
+            }
+        }
+    })
+    .await
+    .expect("Funding rate request did not respond");
+
+    client.disconnect().await.unwrap();
+
+    // Rows carry their own time, so the data engine's trim keeps them
+    response.trim_to_bounds();
+    let DataResponse::FundingRates(response) = response else {
+        panic!("expected funding rates response");
+    };
+    let times: Vec<_> = response
+        .data
+        .iter()
+        .map(|rate| (rate.ts_event, rate.ts_init))
+        .collect();
+    assert_eq!(
+        times,
+        [1_770_307_200_000_000_000, 1_770_393_600_000_000_000]
+            .map(|ts: u64| (UnixNanos::from(ts), UnixNanos::from(ts)))
+    );
 }
 
 #[rstest]

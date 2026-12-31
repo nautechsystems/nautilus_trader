@@ -1586,16 +1586,17 @@ impl DataClient for DeriveDataClient {
                         }
                     };
 
-                let ts_init = clock.get_time_ns();
-
                 for trade in &result.trades {
                     match parse_trade_tick_from_rest(
                         trade,
                         price_precision,
                         size_precision,
-                        ts_init,
+                        UnixNanos::default(),
                     ) {
-                        Ok(tick) => {
+                        Ok(mut tick) => {
+                            // The data engine trims responses on `ts_init`
+                            tick.ts_init = tick.ts_event;
+
                             let within_start =
                                 start_nanos.is_none_or(|nanos| tick.ts_event >= nanos);
                             let within_end = end_nanos.is_none_or(|nanos| tick.ts_event <= nanos);
@@ -1673,7 +1674,8 @@ impl DataClient for DeriveDataClient {
         let start_nanos = datetime_to_unix_nanos(start);
         let end_nanos = datetime_to_unix_nanos(end);
         let start_ms = start.map(|dt| dt.as_millisecond());
-        let end_ms = end.map(|dt| dt.as_millisecond());
+        // Derive leaves out the sample at `end` unless `end_timestamp` is a second past it
+        let end_ms = end.map(|dt| dt.as_millisecond() + 1_000);
 
         self.spawn_task("request_funding_rates", async move {
             let result = match http_client
@@ -1689,11 +1691,18 @@ impl DataClient for DeriveDataClient {
                 }
             };
 
-            let ts_init = clock.get_time_ns();
             let mut updates = Vec::with_capacity(result.funding_rate_history.len());
             for record in &result.funding_rate_history {
-                match parse_funding_rate_history_record(record, instrument_id, None, ts_init) {
-                    Ok(update) => {
+                match parse_funding_rate_history_record(
+                    record,
+                    instrument_id,
+                    None,
+                    UnixNanos::default(),
+                ) {
+                    Ok(mut update) => {
+                        // The data engine trims responses on `ts_init`
+                        update.ts_init = update.ts_event;
+
                         let within_start = start_nanos.is_none_or(|nanos| update.ts_event >= nanos);
                         let within_end = end_nanos.is_none_or(|nanos| update.ts_event <= nanos);
                         if within_start && within_end {
@@ -1773,24 +1782,29 @@ impl DataClient for DeriveDataClient {
         let end_nanos = datetime_to_unix_nanos(end);
 
         // The venue requires both bounds in UNIX seconds. Default end to now and
-        // start to `limit` buckets (or 1000) before end, bounded by the epoch.
+        // start to 1000 buckets before end, or more for a larger `limit`, bounded by the epoch.
         let request_time = clock.get_time_ns();
         let now_secs = (request_time.as_u64() / NANOSECONDS_IN_SECOND) as i64;
         let end_ts = end.map_or(now_secs, |dt| dt.as_second());
 
+        // The data engine trims on `ts_init`, the close, while Derive selects candles on their
+        // bucket start, so the first bucket is one period before `start`
         let start_ts = start.map_or_else(
             || {
-                let buckets = i64::try_from(limit.unwrap_or(DERIVE_CANDLES_DEFAULT_LIMIT))
-                    .unwrap_or(i64::MAX);
+                // Beyond `limit` and the forming bucket, so that a missing candle does not cost
+                // an older one
+                let buckets = limit.map_or(DERIVE_CANDLES_DEFAULT_LIMIT, |cap| {
+                    cap.saturating_add(1).max(DERIVE_CANDLES_DEFAULT_LIMIT)
+                });
+                let buckets = i64::try_from(buckets).unwrap_or(i64::MAX);
                 let span = i64::from(period).saturating_mul(buckets);
-                end_ts.saturating_sub(span).max(0)
+                end_ts.min(now_secs).saturating_sub(span).max(0)
             },
-            |dt| dt.as_second(),
+            |dt| dt.as_second().saturating_sub(i64::from(period)).max(0),
         );
 
         let fetch = CandleFetchRequest {
             http_client,
-            clock,
             venue_symbol,
             bar_type,
             price_precision,
@@ -1799,7 +1813,9 @@ impl DataClient for DeriveDataClient {
             start_ts,
             end_ts,
             limit,
-            request_time,
+            earliest_close: start_nanos.unwrap_or_default(),
+            // A close after now marks a candle which is still forming
+            latest_close: end_nanos.map_or(request_time, |end| end.min(request_time)),
         };
 
         self.spawn_task("request_bars", async move {
@@ -2719,7 +2735,6 @@ fn retain_channel_for_reconnect(
 
 struct CandleFetchRequest {
     http_client: DeriveHttpClient,
-    clock: &'static AtomicTime,
     venue_symbol: String,
     bar_type: BarType,
     price_precision: u8,
@@ -2728,7 +2743,8 @@ struct CandleFetchRequest {
     start_ts: i64,
     end_ts: i64,
     limit: Option<usize>,
-    request_time: UnixNanos,
+    earliest_close: UnixNanos,
+    latest_close: UnixNanos,
 }
 
 impl CandleFetchRequest {
@@ -2812,7 +2828,6 @@ impl CandleFetchRequest {
         records: &[DerivePublicCandle],
         seen_timestamps: &mut AHashSet<i64>,
     ) -> Vec<Bar> {
-        let ts_init = self.clock.get_time_ns();
         let mut page_bars = Vec::with_capacity(records.len());
 
         for record in records {
@@ -2826,9 +2841,13 @@ impl CandleFetchRequest {
                 self.bar_type,
                 self.price_precision,
                 self.size_precision,
-                ts_init,
+                UnixNanos::default(),
             ) {
-                Ok(bar) => bar,
+                // The data engine trims responses on `ts_init`, and `ts_event` is the close
+                Ok(mut bar) => {
+                    bar.ts_init = bar.ts_event;
+                    bar
+                }
                 Err(e) => {
                     log::warn!(
                         "Failed to parse Derive candle for {} at {bucket}: {e}",
@@ -2840,7 +2859,8 @@ impl CandleFetchRequest {
 
             seen_timestamps.insert(bucket);
 
-            if bar.ts_event <= self.request_time {
+            // Apply the bounds before `limit`, so that it counts only rows which stay
+            if bar.ts_event >= self.earliest_close && bar.ts_event <= self.latest_close {
                 page_bars.push(bar);
             }
         }

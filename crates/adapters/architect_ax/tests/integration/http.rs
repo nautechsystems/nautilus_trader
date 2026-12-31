@@ -15,7 +15,13 @@
 
 //! Integration tests for the Ax HTTP client using a mock Axum server.
 
-use std::{collections::HashMap, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use axum::{Router, extract::Query, http::StatusCode, response::Json, routing::get};
 use jiff::civil::Date;
@@ -33,11 +39,14 @@ use nautilus_architect_ax::{
         },
     },
 };
-use nautilus_common::testing::wait_until_async;
-use nautilus_core::UnixNanos;
+use nautilus_common::{
+    messages::data::{DataResponse, TradesResponse},
+    testing::wait_until_async,
+};
+use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
     enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
-    identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
+    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     types::{Currency, Price},
 };
@@ -257,7 +266,7 @@ async fn handle_underlying_prices(
 async fn handle_funding_rates(
     Query(params): Query<GetFundingRatesParams>,
 ) -> Json<serde_json::Value> {
-    let rates = (0..101)
+    let mut rates = (0..101)
         .map(|index| {
             json!({
                 "symbol": params.symbol,
@@ -269,6 +278,10 @@ async fn handle_funding_rates(
             })
         })
         .collect::<Vec<_>>();
+
+    if params.sort_ts.as_deref() == Some("desc") {
+        rates.reverse();
+    }
     let total_count = rates.len();
     let offset = params
         .cursor
@@ -1215,7 +1228,192 @@ async fn test_domain_http_request_funding_rates_reads_all_cursor_pages() {
         .await
         .unwrap();
 
-    assert_eq!(updates.len(), 101);
+    // AX pages newest first; the client returns ascending order
+    let times: Vec<_> = updates.iter().map(|u| u.ts_event.as_u64()).collect();
+    assert_eq!(times, (0..101).collect::<Vec<u64>>());
+    assert!(updates.iter().all(|u| u.ts_init == u.ts_event));
+}
+
+// The fixture holds trades at 1704067200.5 and 1704067201.25
+#[rstest]
+#[case::end_before_the_newest(Some(1_704_067_200_500_000_000), Some(1), &[1_704_067_200_500_000_000])]
+#[case::count_only(None, Some(1), &[1_704_067_201_250_000_000])]
+#[case::unbounded(None, None, &[1_704_067_200_500_000_000, 1_704_067_201_250_000_000])]
+#[tokio::test]
+async fn test_domain_http_request_trades_filters_before_the_limit(
+    #[case] end: Option<u64>,
+    #[case] limit: Option<i32>,
+    #[case] expected: &[u64],
+) {
+    // As AX does, serve the newest `limit` trades, ten unless asked
+    let limits = Arc::new(Mutex::new(Vec::new()));
+    let server_limits = Arc::clone(&limits);
+    let router = create_router().route(
+        "/trades",
+        get(move |Query(params): Query<HashMap<String, String>>| {
+            let limits = Arc::clone(&server_limits);
+
+            async move {
+                let limit = params
+                    .get("limit")
+                    .map_or(10, |value| value.parse::<usize>().unwrap());
+                limits.lock().unwrap().push(params.get("limit").cloned());
+                let mut payload = load_test_data("http_get_trades.json");
+                let trades = payload["trades"].as_array_mut().unwrap();
+                trades.reverse();
+                trades.truncate(limit);
+                Json(payload)
+            }
+        }),
+    );
+    let addr = start_server(router).await;
+    wait_for_server(addr, "/instruments").await;
+    let base_url = format!("http://{addr}");
+    let client = AxHttpClient::new(Some(base_url), None, 60, 3, 1000, 10_000, None).unwrap();
+    client.set_session_token("test_session_token".into());
+    client.cache_instruments(&client.request_instruments().await.unwrap());
+    let end = end.map(UnixNanos::from);
+
+    let trades = client
+        .request_trades(Ustr::from("EURUSD-PERP"), limit, None, end)
+        .await
+        .unwrap();
+
+    let mut response = DataResponse::Trades(TradesResponse::new(
+        UUID4::new(),
+        ClientId::from("AX"),
+        InstrumentId::from("EURUSD-PERP.AX"),
+        trades,
+        None,
+        end,
+        UnixNanos::default(),
+        None,
+    ));
+    response.trim_to_bounds();
+    let DataResponse::Trades(response) = response else {
+        unreachable!();
+    };
+    let times: Vec<_> = response.data.iter().map(|t| t.ts_event.as_u64()).collect();
+    assert_eq!(times, expected);
+    assert_eq!(*limits.lock().unwrap(), [Some("100".to_string())]);
+}
+
+// The first row overflows as seconds to nanoseconds, the second only at the bar close
+#[rstest]
+#[tokio::test]
+async fn test_domain_http_history_drops_rows_out_of_time_range() {
+    const LAST_SECOND: u64 = u64::MAX / 1_000_000_000;
+    let router = create_router()
+        .route(
+            "/trades",
+            get(|| async {
+                let mut payload = load_test_data("http_get_trades.json");
+                payload["trades"][0]["ts"] = json!(i64::MAX);
+                Json(payload)
+            }),
+        )
+        .route(
+            "/candles",
+            get(|| async {
+                let mut payload = load_test_data("http_get_candles.json");
+                let candles = payload["candles"].as_array_mut().unwrap();
+                let valid = candles[0].clone();
+
+                for ts in [i64::MAX as u64, LAST_SECOND - 30] {
+                    let mut candle = valid.clone();
+                    candle["ts"] = json!(ts);
+                    candles.push(candle);
+                }
+                Json(payload)
+            }),
+        );
+    let addr = start_server(router).await;
+    wait_for_server(addr, "/instruments").await;
+    let base_url = format!("http://{addr}");
+    let client = AxHttpClient::new(Some(base_url), None, 60, 3, 1000, 10_000, None).unwrap();
+    client.set_session_token("test_session_token".into());
+    client.cache_instruments(&client.request_instruments().await.unwrap());
+    let symbol = Ustr::from("EURUSD-PERP");
+
+    let trades = client
+        .request_trades(symbol, None, None, None)
+        .await
+        .unwrap();
+    let bars = client
+        .request_bars(symbol, None, None, AxCandleWidth::Minutes1)
+        .await
+        .unwrap();
+
+    let trade_times: Vec<_> = trades.iter().map(|t| t.ts_event.as_u64()).collect();
+    let bar_times: Vec<_> = bars.iter().map(|b| b.ts_event.as_u64()).collect();
+    assert_eq!(trade_times, [1_704_067_201_250_000_000]);
+    assert_eq!(
+        bar_times,
+        [1_705_312_800_000_000_000, 1_705_312_860_000_000_000]
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_domain_http_history_rows_carry_their_own_time() {
+    // Serve both newest first: the response must be in ascending order
+    let router = create_router()
+        .route(
+            "/trades",
+            get(|| async {
+                let mut payload = load_test_data("http_get_trades.json");
+                payload["trades"].as_array_mut().unwrap().reverse();
+                Json(payload)
+            }),
+        )
+        .route(
+            "/candles",
+            get(|| async {
+                let mut payload = load_test_data("http_get_candles.json");
+                payload["candles"].as_array_mut().unwrap().reverse();
+                Json(payload)
+            }),
+        );
+    let addr = start_server(router).await;
+    wait_for_server(addr, "/instruments").await;
+    let base_url = format!("http://{addr}");
+    let client = AxHttpClient::new(Some(base_url), None, 60, 3, 1000, 10_000, None).unwrap();
+    client.set_session_token("test_session_token".into());
+    client.cache_instruments(&client.request_instruments().await.unwrap());
+    let symbol = Ustr::from("EURUSD-PERP");
+
+    // Rows carry their own time, so a past `end` keeps them in the response window
+    let end = UnixNanos::from(1_705_312_920_000_000_000);
+    let trades = client
+        .request_trades(symbol, None, None, Some(end))
+        .await
+        .unwrap();
+    let bars = client
+        .request_bars(
+            symbol,
+            None,
+            Some(end.to_datetime_utc()),
+            AxCandleWidth::Minutes1,
+        )
+        .await
+        .unwrap();
+
+    let trade_times: Vec<_> = trades.iter().map(|t| (t.ts_event, t.ts_init)).collect();
+    let bar_times: Vec<_> = bars.iter().map(|b| (b.ts_event, b.ts_init)).collect();
+    assert_eq!(
+        trade_times,
+        [1_704_067_200_500_000_000, 1_704_067_201_250_000_000]
+            .map(|ts: u64| (UnixNanos::from(ts), UnixNanos::from(ts)))
+    );
+    assert_eq!(
+        bar_times,
+        [1_705_312_800, 1_705_312_860].map(|open: u64| {
+            (
+                UnixNanos::from(open * 1_000_000_000),
+                UnixNanos::from((open + 60) * 1_000_000_000),
+            )
+        })
+    );
 }
 
 #[rstest]

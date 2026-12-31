@@ -258,6 +258,7 @@ impl AxHttpClient {
     ///
     /// The AX trades endpoint does not accept time range parameters, so
     /// `start` and `end` are applied as client-side filters after fetching.
+    /// `limit` keeps the newest of the trades within them.
     ///
     /// Requires the instrument to be cached.
     ///
@@ -368,6 +369,8 @@ impl AxHttpClient {
     }
 
     /// Requests funding rates from Ax and parses them to Nautilus types.
+    ///
+    /// Returns the updates in ascending order of `ts_event`.
     ///
     /// Traverses the provider's cursor chain. This is a best-effort historical
     /// read, not an atomic snapshot if AX corrects rows during the traversal.

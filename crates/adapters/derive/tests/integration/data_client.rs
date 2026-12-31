@@ -109,6 +109,7 @@ struct RestState {
     instruments_gate: Arc<tokio::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
     instrument_response: Arc<tokio::sync::Mutex<Value>>,
     instrument_calls: Arc<tokio::sync::Mutex<Vec<Value>>>,
+    venue_bounds: bool,
 }
 
 impl RestState {
@@ -274,9 +275,20 @@ async fn handle_get_funding_rate_history(
     body: axum::body::Bytes,
 ) -> Response {
     let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let end_ms = parsed.get("end_timestamp").and_then(Value::as_i64);
     state.funding_rate_history_calls.lock().await.push(parsed);
 
-    let result = state.funding_rate_history_response.lock().await.clone();
+    let mut result = state.funding_rate_history_response.lock().await.clone();
+
+    // Derive leaves out a sample unless `end_timestamp` is a second past it
+    if state.venue_bounds
+        && let Some(end_ms) = end_ms
+    {
+        result["funding_rate_history"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|row| row["timestamp"].as_i64().unwrap() / 1_000 < end_ms / 1_000);
+    }
     (StatusCode::OK, Json(json!({"id": 1, "result": result}))).into_response()
 }
 
@@ -285,9 +297,25 @@ async fn handle_get_tradingview_chart_data(
     body: axum::body::Bytes,
 ) -> Response {
     let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let start_ts = parsed.get("start_timestamp").and_then(Value::as_i64);
     let end_ts = parsed.get("end_timestamp").and_then(Value::as_i64);
     let period = parsed.get("period").and_then(Value::as_i64);
     state.candles_calls.lock().await.push(parsed);
+
+    // Derive selects on the bucket start, including `start_timestamp` and excluding
+    // `end_timestamp`, and returns the forming bucket
+    if state.venue_bounds
+        && let (Some(start_ts), Some(end_ts), Some(period)) = (start_ts, end_ts, period)
+    {
+        let first = (start_ts + period - 1) / period * period;
+        let last = Timestamp::now().as_second().min(end_ts - 1);
+        let result: Vec<_> = (first..=last)
+            .step_by(usize::try_from(period).unwrap())
+            .map(candle_json)
+            .collect();
+        return (StatusCode::OK, Json(json!({"id": 1, "result": result}))).into_response();
+    }
+
     if let Some(per_call) = *state.candles_generated_per_call.lock().await
         && let (Some(end_ts), Some(period)) = (end_ts, period)
     {
@@ -321,7 +349,7 @@ async fn handle_get_tradingview_chart_data(
 fn synth_candles_page(end_ts: i64, period: i64, per_call: usize) -> Value {
     let mut bars = Vec::with_capacity(per_call);
     for i in 0..per_call {
-        let bucket = end_ts - period * i as i64;
+        let bucket = end_ts - period * (i as i64 + 1);
 
         bars.push(json!({
             "open_price": "100.0",
@@ -2544,7 +2572,6 @@ async fn test_request_trades_preserves_unknown_aggressor(#[case] direction: &str
     replace_data_event_sender(tx);
     let mut client = connect_with_eth_currency(rest_addr, ws_addr).await;
     let instrument_id = InstrumentId::from("ETH-PERP.DERIVE");
-    let before = get_atomic_clock_realtime().get_time_ns();
 
     client
         .request_trades(request_trades(instrument_id, None))
@@ -2554,7 +2581,6 @@ async fn test_request_trades_preserves_unknown_aggressor(#[case] direction: &str
         panic!("expected trades response");
     };
 
-    let after = get_atomic_clock_realtime().get_time_ns();
     client.disconnect().await.unwrap();
 
     assert_eq!(trades.data.len(), 1);
@@ -2565,7 +2591,7 @@ async fn test_request_trades_preserves_unknown_aggressor(#[case] direction: &str
     assert_eq!(tick.aggressor_side, AggressorSide::NoAggressor);
     assert_eq!(tick.trade_id, TradeId::from("trade-1"));
     assert_eq!(tick.ts_event, UnixNanos::from(1_700_000_000_000_000_000));
-    assert!((before..=after).contains(&tick.ts_init));
+    assert_eq!(tick.ts_init, tick.ts_event);
 }
 
 #[rstest]
@@ -2611,7 +2637,7 @@ async fn test_request_trades_testnet() {
             assert_eq!(tick.instrument_id, instrument_id);
             assert_eq!(tick.price.precision, instrument.price_precision());
             assert_eq!(tick.size.precision, instrument.size_precision());
-            assert!((before..=response.ts_init).contains(&tick.ts_init));
+            assert_eq!(tick.ts_init, tick.ts_event);
             assert!(ids.insert(tick.trade_id));
         }
 
@@ -2806,7 +2832,7 @@ async fn test_request_trades_rejects_foreign_instrument_and_recovers(#[case] mix
         assert_eq!(tick.size.precision, 3);
         assert_eq!(tick.aggressor_side, side);
         assert_eq!(tick.ts_event, UnixNanos::from(timestamp));
-        assert!((before..=response.ts_init).contains(&tick.ts_init));
+        assert_eq!(tick.ts_init, tick.ts_event);
     }
 }
 
@@ -2973,7 +2999,7 @@ async fn test_request_trades_filters_original_time_bounds(
             event.ts_event,
             UnixNanos::from((base_ns + offset * 1_000_000) as u64)
         );
-        assert!((before..=response.ts_init).contains(&event.ts_init));
+        assert_eq!(event.ts_init, event.ts_event);
     }
 
     let expected_pages = if limit.is_some() { 2 } else { 3 };
@@ -3008,6 +3034,11 @@ async fn test_request_trades_filters_original_time_bounds(
         next_response.data[0].ts_event,
         UnixNanos::from((base_ns + 4_000_000) as u64)
     );
+
+    // Rows carry their own time, so the data engine's trim keeps them
+    let mut trimmed = DataResponse::Trades(response);
+    trimmed.trim_to_bounds();
+    assert_eq!(trimmed.record_count(), Some(expected_offsets.len()));
 }
 
 #[rstest]
@@ -3404,14 +3435,12 @@ async fn test_required_candle_decimals_reject_and_recover(
     *rest_state.candles_response.lock().await = valid;
     let request = request_bars(bar_type, None);
     let request_id = request.request_id;
-    let before = get_atomic_clock_realtime().get_time_ns();
     client.request_bars(request).unwrap();
 
     let DataResponse::Bars(response) = recv_response(&mut rx).await else {
         panic!("expected recovered bars");
     };
 
-    let after = get_atomic_clock_realtime().get_time_ns();
     client.disconnect().await.unwrap();
 
     assert_eq!(response.correlation_id, request_id);
@@ -3436,7 +3465,7 @@ async fn test_required_candle_decimals_reject_and_recover(
     );
     assert_eq!(bar.volume.precision, 3);
     assert_eq!(bar.ts_event, UnixNanos::from(1_700_000_900_000_000_000));
-    assert!((before..=after).contains(&bar.ts_init));
+    assert_eq!(bar.ts_init, bar.ts_event);
     assert!(rx.try_recv().is_err());
 }
 
@@ -3474,14 +3503,12 @@ async fn test_required_funding_decimal_rejects_and_recovers(
     *rest_state.funding_rate_history_response.lock().await = valid;
     let request = request_funding_rates(id, None);
     let request_id = request.request_id;
-    let before = get_atomic_clock_realtime().get_time_ns();
     client.request_funding_rates(request).unwrap();
 
     let DataResponse::FundingRates(response) = recv_response(&mut rx).await else {
         panic!("expected recovered funding rates");
     };
 
-    let after = get_atomic_clock_realtime().get_time_ns();
     client.disconnect().await.unwrap();
 
     assert_eq!(response.correlation_id, request_id);
@@ -3494,7 +3521,7 @@ async fn test_required_funding_decimal_rejects_and_recovers(
     assert_eq!(rate.interval, None);
     assert_eq!(rate.next_funding_ns, None);
     assert_eq!(rate.ts_event, UnixNanos::from(1_700_000_000_000_000_000));
-    assert!((before..=after).contains(&rate.ts_init));
+    assert_eq!(rate.ts_init, rate.ts_event);
     assert!(rx.try_recv().is_err());
 }
 
@@ -3642,7 +3669,7 @@ async fn test_request_funding_rates_filters_original_time_bounds(
             event.ts_event,
             UnixNanos::from((base_ns + offset * 1_000_000) as u64)
         );
-        assert!((before..=response.ts_init).contains(&event.ts_init));
+        assert_eq!(event.ts_init, event.ts_event);
     }
 
     assert_eq!(calls.len(), 1);
@@ -3653,7 +3680,7 @@ async fn test_request_funding_rates_filters_original_time_bounds(
     );
     assert_eq!(
         calls[0]["end_timestamp"],
-        json!(end.map(|dt| dt.as_millisecond()))
+        json!(end.map(|dt| dt.as_millisecond() + 1_000))
     );
     assert_eq!(next_response.correlation_id, next_id);
     assert_eq!(next_response.client_id, *DERIVE_CLIENT_ID);
@@ -3665,6 +3692,11 @@ async fn test_request_funding_rates_filters_original_time_bounds(
         next_response.data[0].ts_event,
         UnixNanos::from((base_ns + 4_000_000) as u64)
     );
+
+    // Rows carry their own time, so the data engine's trim keeps them
+    let mut trimmed = DataResponse::FundingRates(response);
+    trimmed.trim_to_bounds();
+    assert_eq!(trimmed.record_count(), Some(expected_offsets.len()));
 }
 
 #[rstest]
@@ -3823,7 +3855,7 @@ async fn test_request_bars_emits_response_with_records() {
 #[case::implicit_pre_epoch(None, 5_000, 0)]
 #[case::implicit_span_overflow(None, usize::MAX / 2, 0)]
 #[case::implicit_limit_overflow(None, usize::MAX, 0)]
-#[case::explicit_span_overflow(Some(1_698_537_600), usize::MAX / 2, 1_698_537_600)]
+#[case::explicit_span_overflow(Some(1_698_537_600), usize::MAX / 2, 1_697_932_800)]
 #[tokio::test]
 async fn test_request_bars_bounds_weekly_lookback(
     #[case] start_secs: Option<i64>,
@@ -3958,6 +3990,156 @@ async fn test_request_bars_excludes_forming_bucket() {
     );
 }
 
+async fn request_trimmed_bar_rows(request: RequestBars) -> Vec<(u64, u64)> {
+    let rest_state = RestState {
+        venue_bounds: true,
+        ..Default::default()
+    };
+    let rest_addr = start_rest_server(rest_state).await;
+    let ws_addr = start_ws_server(WsState::default()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    replace_data_event_sender(tx);
+    let client = connect_with_eth_currency(rest_addr, ws_addr).await;
+
+    client.request_bars(request).unwrap();
+
+    let mut response = recv_response(&mut rx).await;
+    response.trim_to_bounds();
+
+    let DataResponse::Bars(bars) = response else {
+        panic!("expected bars response");
+    };
+    bars.data
+        .iter()
+        .map(|bar| (bar.ts_event.as_u64(), bar.ts_init.as_u64()))
+        .collect()
+}
+
+fn close_rows(closes: &[i64]) -> Vec<(u64, u64)> {
+    closes
+        .iter()
+        .map(|secs| *secs as u64 * 1_000_000_000)
+        .map(|close| (close, close))
+        .collect()
+}
+
+#[rstest]
+#[case::start_and_end(Some(120), Some(240), None, &[120, 180, 240])]
+#[case::start_with_limit(Some(120), Some(240), Some(3), &[120, 180, 240])]
+#[case::end_inside_a_bar(None, Some(210), Some(2), &[120, 180])]
+#[tokio::test]
+async fn test_request_bars_selects_by_close_before_the_limit(
+    #[case] start: Option<i64>,
+    #[case] end: Option<i64>,
+    #[case] limit: Option<usize>,
+    #[case] expected: &[i64],
+) {
+    // A minute boundary, which the cases offset from
+    const BASE: i64 = 1_700_000_040;
+    let bar_type = BarType::from("ETH-PERP.DERIVE-1-MINUTE-LAST-EXTERNAL");
+    let request = request_bars_window(
+        bar_type,
+        start.map(|secs| datetime_from_secs(BASE + secs)),
+        end.map(|secs| datetime_from_secs(BASE + secs)),
+        limit,
+    );
+
+    let rows = request_trimmed_bar_rows(request).await;
+
+    let expected: Vec<i64> = expected.iter().map(|secs| BASE + secs).collect();
+    assert_eq!(rows, close_rows(&expected));
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_request_bars_count_only_returns_limit_closed_bars() {
+    const DAY: i64 = 86_400;
+    let today = Timestamp::now().as_second() / DAY * DAY;
+    let rest_state = RestState::default();
+    // The bucket of tomorrow stands for the forming one, also when midnight passes during the test
+    let buckets = [today - 3 * DAY, today - 2 * DAY, today - DAY, today + DAY];
+    *rest_state.candles_response.lock().await =
+        Value::Array(buckets.into_iter().map(candle_json).collect());
+    let rest_addr = start_rest_server(rest_state.clone()).await;
+    let ws_addr = start_ws_server(WsState::default()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    replace_data_event_sender(tx);
+    let client = connect_with_eth_currency(rest_addr, ws_addr).await;
+    let bar_type = BarType::from("ETH-PERP.DERIVE-1-DAY-LAST-EXTERNAL");
+
+    client
+        .request_bars(request_bars(bar_type, Some(2)))
+        .unwrap();
+
+    let mut response = recv_response(&mut rx).await;
+    response.trim_to_bounds();
+
+    let DataResponse::Bars(bars) = response else {
+        panic!("expected bars response");
+    };
+    let rows: Vec<_> = bars
+        .data
+        .iter()
+        .map(|bar| (bar.ts_event.as_u64(), bar.ts_init.as_u64()))
+        .collect();
+    let calls = rest_state.candles_calls().await;
+    assert_eq!(rows, close_rows(&[today - DAY, today]));
+
+    // The window holds more than `limit`, so that a missing candle does not cost an older one
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0]["end_timestamp"].as_i64().unwrap() - calls[0]["start_timestamp"].as_i64().unwrap(),
+        1_000 * DAY
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_request_funding_rates_includes_the_sample_at_end() {
+    const HOUR_MS: i64 = 3_600_000;
+    let base_ms = 1_700_000_000_000;
+    let rest_state = RestState {
+        venue_bounds: true,
+        ..Default::default()
+    };
+    let rows: Vec<_> = (0..3)
+        .map(|i| json!({"funding_rate": "0.00013", "timestamp": base_ms + i * HOUR_MS}))
+        .collect();
+    *rest_state.funding_rate_history_response.lock().await = json!({"funding_rate_history": rows});
+    let rest_addr = start_rest_server(rest_state).await;
+    let ws_addr = start_ws_server(WsState::default()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    replace_data_event_sender(tx);
+    let client = connect_with_eth_currency(rest_addr, ws_addr).await;
+    let request = RequestFundingRates::new(
+        InstrumentId::from("ETH-PERP.DERIVE"),
+        Some(Timestamp::from_millisecond(base_ms).unwrap()),
+        Some(Timestamp::from_millisecond(base_ms + HOUR_MS).unwrap()),
+        None,
+        Some(*DERIVE_CLIENT_ID),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+    );
+
+    client.request_funding_rates(request).unwrap();
+
+    let mut response = recv_response(&mut rx).await;
+    response.trim_to_bounds();
+    let DataResponse::FundingRates(rates) = response else {
+        panic!("expected funding rates response");
+    };
+    let times: Vec<u64> = rates
+        .data
+        .iter()
+        .map(|rate| rate.ts_init.as_u64())
+        .collect();
+    assert_eq!(
+        times,
+        [base_ms, base_ms + HOUR_MS].map(|ms| ms as u64 * 1_000_000)
+    );
+}
+
 #[rstest]
 #[tokio::test]
 async fn test_request_bars_honors_limit() {
@@ -3972,17 +4154,20 @@ async fn test_request_bars_honors_limit() {
     let client = connect_with_eth_currency(rest_addr, ws_addr).await;
     let bar_type = BarType::from("ETH-PERP.DERIVE-15-MINUTE-LAST-EXTERNAL");
 
+    let end = datetime_from_secs(1_700_002_700);
     client
-        .request_bars(request_bars(bar_type, Some(2)))
+        .request_bars(request_bars_window(bar_type, None, Some(end), Some(2)))
         .unwrap();
 
-    let response = recv_response(&mut rx).await;
+    let mut response = recv_response(&mut rx).await;
+    response.trim_to_bounds();
 
     let DataResponse::Bars(bars) = response else {
         panic!("expected bars response");
     };
 
     assert_eq!(bars.data.len(), 2);
+    assert!(bars.data.iter().all(|bar| bar.ts_init == bar.ts_event));
 }
 
 #[rstest]
@@ -4125,7 +4310,7 @@ async fn test_request_bars_walks_multiple_pages_to_start(#[case] invalid_earlies
     let ws_state = WsState::default();
     let period: i64 = 60;
     let start_secs: i64 = 1_700_000_000;
-    let end_secs: i64 = start_secs + period * 8;
+    let end_secs: i64 = start_secs + period * 9;
     let mut earliest = candle_json(start_secs + period * 6);
     if invalid_earliest {
         earliest["volume_contracts"] = json!("-1.0");
@@ -4170,7 +4355,7 @@ async fn test_request_bars_walks_multiple_pages_to_start(#[case] invalid_earlies
     client
         .request_bars(request_bars_window(
             bar_type,
-            Some(datetime_from_secs(start_secs)),
+            Some(datetime_from_secs(start_secs + period)),
             Some(datetime_from_secs(end_secs)),
             None,
         ))
@@ -4210,7 +4395,7 @@ async fn test_request_bars_honors_limit_across_pages() {
     let ws_state = WsState::default();
     let period: i64 = 60;
     let start_secs: i64 = 1_700_000_000;
-    let end_secs: i64 = start_secs + period * 8;
+    let end_secs: i64 = start_secs + period * 9;
 
     {
         let mut pages = rest_state.candles_pages.lock().await;
@@ -4251,7 +4436,7 @@ async fn test_request_bars_honors_limit_across_pages() {
     client
         .request_bars(request_bars_window(
             bar_type,
-            Some(datetime_from_secs(start_secs)),
+            Some(datetime_from_secs(start_secs + period)),
             Some(datetime_from_secs(end_secs)),
             Some(5),
         ))
@@ -4288,7 +4473,7 @@ async fn test_request_bars_dedups_overlapping_pages() {
     let ws_state = WsState::default();
     let period: i64 = 60;
     let start_secs: i64 = 1_700_000_000;
-    let end_secs: i64 = start_secs + period * 5;
+    let end_secs: i64 = start_secs + period * 6;
 
     {
         let mut pages = rest_state.candles_pages.lock().await;
