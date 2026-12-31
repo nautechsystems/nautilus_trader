@@ -132,7 +132,8 @@ Equity and mark-value failures depend on scope:
 
 ### Equity formula
 
-Equity starts with `balances_total` and adds open-position values per currency:
+Equity starts with `balances_total` and adds open-position values per currency. The balances stay
+exact: only the added values round.
 
 | Account type                            | Values added to the balance                               |
 | --------------------------------------- | --------------------------------------------------------- |
@@ -143,15 +144,15 @@ Equity starts with `balances_total` and adds open-position values per currency:
 | Reported margin with cash balances      | See [reported cash balances](#reported-cash-balances)     |
 | Reported equity balances, any type      | Nothing: see [equity balances](#reported-equity-balances) |
 
-Balances cover the whole account. When they are cash (cash, betting, and wallet accounts, and reported
-margin accounts with [cash balances](#reported-cash-balances)), `equity()` takes the account's open
-positions on every venue, whichever venue the query names. You can query it at the account venue or at
-the venue of any open position. For other margin accounts, it takes only the positions on the queried
-venue, as `mark_values()` and the exposure queries do for every account.
+A reported margin account with [cash balances](#reported-cash-balances) covers its whole account:
+`equity()` takes its open positions on every venue, so you can query it at the account venue or at the
+venue of any open position. Every other account takes the positions on the queried venue.
 
-Without `account_id`, an account that reports cash or equity balances and has a position on the queried
-venue goes before any other account, the one with the lowest account ID when several do. `equity()` then
-takes only that account. Pass `account_id` to query another account.
+Without `account_id`, `equity()` takes the account issued under the venue. If there is none, it takes
+the account of a position on the venue: an open position before a closed one, and among open ones an
+account that reports cash or equity balances first, the lowest account ID when several do. The sum for
+an account without cash or equity balances covers every account's positions on the venue, so pass
+`account_id` where accounts share a venue.
 
 #### Cash and Wallet valuation
 
@@ -188,13 +189,16 @@ held in that currency. The total excludes the market value of holdings paid for 
 includes the unsettled variation of open futures. The last account state decides, so each state must
 carry the key.
 
-For a reported margin account with the key, equity adds these values per open position:
+For a reported margin account with the key, equity adds these values for each of its open positions.
+When another account's sum includes them, a margin account adds their unrealized PnL and any other
+account their mark value.
 
 | Position                                                          | Value added                                    |
 | ----------------------------------------------------------------- | ---------------------------------------------- |
-| Stock, bond, spot commodity, tokenized asset, or non-fiat pair    | Signed mark value                              |
+| Stock, bond, spot commodity, or tokenized asset                   | Signed mark value                              |
+| Currency pair with a non-fiat base or quote currency              | Signed mark value                              |
 | Warrant, binary option, or option without a futures-style premium | Signed mark value                              |
-| Fiat currency pair                                                | Nothing: the two cash balances already hold it |
+| Pair of two fiat currencies                                       | Nothing: the two cash balances already hold it |
 | Future, futures spread, or option with a futures-style premium    | Nothing: the cash balance holds the variation  |
 | Any other                                                         | Unrealized PnL                                 |
 
@@ -320,8 +324,9 @@ the account has an open position.
 
 The tracker keeps the latest missing set for each account-filtered query scope and the unfiltered venue scope.
 `missing_price_instruments(venue)` returns their venue-wide union. Pass `account_id` to return only that
-account's current set. `equity()` records what it cannot value under the queried venue, also for a
-position on another venue. `mark_values()` does not value that position, so it leaves the record.
+account's current set. For an account with cash balances, `equity()` also records under the queried
+venue what it cannot value on other venues. `mark_values()` does not value those positions, so it
+leaves the record.
 Without `account_id`, an `equity()` query that takes a margin account with cash balances records under
 that account, so the record of another account's instrument stays. For an account with equity balances,
 `equity()` values no position and records nothing.

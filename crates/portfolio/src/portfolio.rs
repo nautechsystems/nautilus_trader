@@ -923,18 +923,20 @@ impl Portfolio {
     /// total alone. No position is valued, so no missing price is tracked.
     /// Calculated accounts have `calculate_account_state` enabled and update balances from fills.
     ///
-    /// Balances are those of the whole account. When they are cash, as for cash, betting, and wallet
-    /// accounts and for reported margin accounts with the key, equity also takes the account's open
-    /// positions on every other venue, so it can be queried at any of them or at the account venue.
-    /// Without `account_id`, an account with either key that has a position on the queried venue
-    /// goes before any other account, the lowest account ID when several do, and is then the only
-    /// account counted.
+    /// Without `account_id`, the account is the one issued under the venue. If there is none, it
+    /// is the account of a position on the venue: an open position before a closed one, and among
+    /// open ones an account with either key first, the lowest account ID when several do.
+    ///
+    /// A reported margin account with [`BALANCES_ARE_CASH_INFO_KEY`] counts its own open positions
+    /// on every venue, so it can be queried at any of them or at the account venue. Any other account
+    /// takes the positions on the queried venue, those of every account without `account_id`.
+    /// Balances stay exact: only the added values round.
     ///
     /// Open-position instruments that cannot be priced are tracked via
     /// [`Portfolio::missing_price_instruments`] (and warned once) under the queried venue for all
     /// account types, so equity understatement does not go unnoticed. Pass `account_id` to scope
     /// the aggregation to a single account when multiple accounts share the venue. A query that
-    /// takes one account on its own records them as that account's.
+    /// takes an account reporting cash records them as that account's.
     /// Venue-wide queries select mark or PnL valuation by each position's owning account.
     /// Returns an empty map if a per-currency total exceeds [`Money`] bounds.
     #[must_use]
@@ -943,20 +945,13 @@ impl Portfolio {
         venue: &Venue,
         account_id: Option<&AccountId>,
     ) -> IndexMap<Currency, Money> {
-        let (mut equity, is_margin, cash_account_id) = {
+        let (mut equity, mut values, is_margin, cash_account_id) = {
             let cache = self.cache.borrow();
             let account = match account_id {
                 Some(id) => cache.account(id),
-                None => marked_account_id(&cache, *venue)
-                    .and_then(|id| cache.account(&id))
-                    .or_else(|| cache.account_for_venue(venue))
-                    .or_else(|| {
-                        cache
-                            .positions(Some(venue), None, None, None, None)
-                            .into_iter()
-                            .next()
-                            .and_then(|p| cache.account(&p.account_id))
-                    }),
+                None => cache.account_for_venue(venue).or_else(|| {
+                    venue_position_account_id(&cache, *venue).and_then(|id| cache.account(&id))
+                }),
             };
 
             match account {
@@ -964,59 +959,55 @@ impl Portfolio {
                     return account.balances_total();
                 }
                 Some(account) => {
-                    let mut equity: IndexMap<Currency, Decimal> = account
-                        .balances_total()
-                        .into_iter()
-                        .map(|(c, m)| (c, m.as_decimal()))
-                        .collect();
-                    add_accrued_balances(&account, &mut equity);
                     let is_margin = matches!(&*account, AccountAny::Margin(_));
-                    let holds_cash = !is_margin || account_reports_cash(&account);
-                    (equity, is_margin, holds_cash.then(|| account.id()))
+                    let mut equity = account.balances_total();
+                    let mut values: IndexMap<Currency, Decimal> = IndexMap::new();
+
+                    // A margin total converts once: its native scale keeps a balance exact, and a
+                    // balance can offset values which exceed `Money` bounds. Other totals round to
+                    // the currency precision, so only the values go through it
+                    if is_margin {
+                        values = equity.drain(..).map(|(c, m)| (c, m.as_decimal())).collect();
+                    }
+                    add_accrued_balances(&account, &mut values);
+                    let cash_account_id = account_reports_cash(&account).then(|| account.id());
+                    (equity, values, is_margin, cash_account_id)
                 }
                 None => return IndexMap::new(),
             }
         };
 
-        // A margin account reporting cash counts only its own positions, as another account on the
-        // venue would add the whole value of its holdings
-        let venue_account_id = if is_margin {
-            cash_account_id.or(account_id.copied())
-        } else {
-            account_id.copied()
-        };
-        let mut scopes = vec![(*venue, venue_account_id)];
+        // An account reporting cash counts its own positions on every venue, and no other
+        // account's, which would add the whole value of their holdings
+        let venue_account_id = cash_account_id.or(account_id.copied());
+        let mut venues = IndexSet::from([*venue]);
 
         if let Some(id) = cash_account_id {
-            let venues: IndexSet<Venue> = self
-                .cache
-                .borrow()
-                .positions_open(None, None, None, Some(&id), None)
-                .iter()
-                .map(|position| position.instrument_id.venue)
-                .filter(|other| other != venue)
-                .collect();
-            scopes.extend(venues.into_iter().map(|other| (other, Some(id))));
+            venues.extend(
+                self.cache
+                    .borrow()
+                    .positions_open(None, None, None, Some(&id), None)
+                    .iter()
+                    .map(|position| position.instrument_id.venue),
+            );
         }
 
         let mut unpriced: AHashSet<InstrumentId> = AHashSet::new();
         let mut has_positions = false;
 
-        for (scope_venue, scope_account_id) in scopes {
-            let scope_account_id = scope_account_id.as_ref();
-
+        for scope_venue in venues {
             has_positions |= if is_margin {
                 self.accumulate_margin_equity(
                     scope_venue,
-                    scope_account_id,
-                    &mut equity,
+                    venue_account_id.as_ref(),
+                    &mut values,
                     &mut unpriced,
                 )
             } else {
                 self.accumulate_mark_values(
                     scope_venue,
-                    scope_account_id,
-                    &mut equity,
+                    venue_account_id.as_ref(),
+                    &mut values,
                     &mut unpriced,
                     MarkValueMode::Equity,
                 )
@@ -1054,7 +1045,10 @@ impl Portfolio {
             Money::from_decimal
         };
 
-        decimal_map_to_money(equity, amount_to_money).unwrap_or_default()
+        match add_amounts(&mut equity, values, amount_to_money) {
+            Some(()) => equity,
+            None => IndexMap::new(),
+        }
     }
 
     /// Builds a [`PortfolioSnapshot`] for the given account at the current clock time.
@@ -1391,15 +1385,17 @@ impl Portfolio {
             return Some(equity);
         }
 
-        // One map over all venues, so each currency total rounds once
-        let mut values: IndexMap<Currency, Decimal> = equity
-            .into_iter()
-            .map(|(currency, money)| (currency, money.as_decimal()))
-            .collect();
+        let mut margin_equity = matches!(account, AccountAny::Margin(_)).then(|| {
+            let mut values: IndexMap<Currency, Decimal> = equity
+                .iter()
+                .map(|(currency, money)| (*currency, money.as_decimal()))
+                .collect();
 
-        if let Some(account) = self.cache.borrow().account_ref(&account_id) {
-            add_accrued_balances(&account, &mut values);
-        }
+            if let Some(account) = self.cache.borrow().account_ref(&account_id) {
+                add_accrued_balances(&account, &mut values);
+            }
+            values
+        });
 
         let variation_venues = match account {
             AccountAny::Margin(account) => account
@@ -1411,6 +1407,7 @@ impl Portfolio {
         };
 
         for venue in open_venues.iter().chain(&variation_venues) {
+            let mut values = IndexMap::new();
             let mut venue_unpriced = AHashSet::new();
 
             match account {
@@ -1418,7 +1415,7 @@ impl Portfolio {
                     self.accumulate_margin_equity(
                         *venue,
                         Some(&account_id),
-                        &mut values,
+                        margin_equity.as_mut().unwrap_or(&mut values),
                         &mut venue_unpriced,
                     );
                 }
@@ -1438,15 +1435,17 @@ impl Portfolio {
             }
 
             snapshot_unpriced.extend(venue_unpriced);
+
+            if margin_equity.is_none() {
+                add_amounts(&mut equity, values, Money::from_decimal)?;
+            }
         }
 
-        let amount_to_money = if matches!(account, AccountAny::Margin(_)) {
-            Money::from_decimal_native
-        } else {
-            Money::from_decimal
-        };
+        if let Some(margin_equity) = margin_equity {
+            equity = decimal_map_to_money(margin_equity, Money::from_decimal_native)?;
+        }
 
-        decimal_map_to_money(values, amount_to_money)
+        Some(equity)
     }
 
     fn has_nonzero_realized_pnl(&self, venue: Venue, account_id: AccountId) -> bool {
@@ -1662,21 +1661,18 @@ impl Portfolio {
 
             positions.sort_unstable_by_key(|position| position.id);
 
-            // PnL by instrument would include what a cash account's positions add another way
-            let has_cash_account = positions
-                .iter()
-                .any(|position| position_account_reports_cash(position, &cache));
+            let reports_cash = scope_reports_cash(account_id, &cache);
 
             for position in &positions {
                 if position_uses_option_variation(position, &cache)
-                    || position_is_in_cash_balance(position, &cache)
+                    || reports_cash && position_is_in_cash_balance(position, &cache)
                 {
                     continue;
                 }
 
-                if position_uses_margin_mark(position, &cache) {
+                if position_uses_margin_mark(position, reports_cash, &cache) {
                     has_marks = true;
-                } else if has_cash_account || position.instrument_class.is_premium_based() {
+                } else if position.instrument_class.is_premium_based() {
                     instrument_accounts_reported
                         .insert((position.instrument_id, position.account_id));
                 } else {
@@ -1817,7 +1813,10 @@ impl Portfolio {
         };
         let mut xrate_cache: AHashMap<Currency, Option<Decimal>> = AHashMap::new();
 
-        positions.retain(|p| mode != MarkValueMode::Margin || position_uses_margin_mark(p, &cache));
+        let reports_cash = scope_reports_cash(account_id, &cache);
+        positions.retain(|p| {
+            mode != MarkValueMode::Margin || position_uses_margin_mark(p, reports_cash, &cache)
+        });
 
         for position in positions {
             let sign = match position.side {
@@ -3715,19 +3714,25 @@ fn account_reports_marker(account: &AccountAny, key: &str) -> bool {
             == Some(true)
 }
 
-// The account which says what its balances hold and has a position on the venue, the lowest ID
-// when several do
-fn marked_account_id(cache: &Cache, venue: Venue) -> Option<AccountId> {
-    cache
-        .accounts_all_refs()
-        .filter(|account| account_reports_cash(account) || account_reports_equity(account))
-        .map(|account| account.id())
+// The account of a position on the venue, an open one before a closed one. Among the open ones, an
+// account which says what its balances hold goes first, the lowest ID when several do
+fn venue_position_account_id(cache: &Cache, venue: Venue) -> Option<AccountId> {
+    let open = cache.positions_open(Some(&venue), None, None, None, None);
+    open.iter()
+        .map(|position| position.account_id)
         .filter(|id| {
-            !cache
-                .position_ids(Some(&venue), None, None, Some(id))
-                .is_empty()
+            cache.account_ref(id).is_some_and(|account| {
+                account_reports_cash(&account) || account_reports_equity(&account)
+            })
         })
         .min()
+        .or_else(|| open.first().map(|position| position.account_id))
+        .or_else(|| {
+            cache
+                .positions(Some(&venue), None, None, None, None)
+                .first()
+                .map(|position| position.account_id)
+        })
 }
 
 // Replaces what `tracked` holds for the venue and account
@@ -3784,14 +3789,17 @@ fn add_accrued_balances(account: &AccountAny, values: &mut IndexMap<Currency, De
     }
 }
 
-fn position_account_reports_cash(position: &Position, cache: &Cache) -> bool {
-    cache
-        .account_ref(&position.account_id)
+// Cash valuation takes one account on its own: in a sum over several accounts, the whole value of
+// a holding would add to another account's balance
+fn scope_reports_cash(account_id: Option<&AccountId>, cache: &Cache) -> bool {
+    account_id
+        .and_then(|id| cache.account_ref(id))
         .is_some_and(|account| account_reports_cash(&account))
 }
 
 fn position_is_fiat_pair(position: &Position) -> bool {
     position.is_currency_pair
+        && position.quote_currency.currency_type == CurrencyType::Fiat
         && position
             .base_currency
             .is_some_and(|currency| currency.currency_type == CurrencyType::Fiat)
@@ -3799,13 +3807,11 @@ fn position_is_fiat_pair(position: &Position) -> bool {
 
 // Cash balances already hold a fiat pair in its two currencies, and futures variation as it accrues
 fn position_is_in_cash_balance(position: &Position, cache: &Cache) -> bool {
-    let is_in_cash = match position.instrument_class {
+    match position.instrument_class {
         InstrumentClass::Spot => position_is_fiat_pair(position),
         InstrumentClass::Future | InstrumentClass::FuturesSpread => true,
         class => class.is_premium_based() && position_has_futures_style_premium(position, cache),
-    };
-
-    is_in_cash && position_account_reports_cash(position, cache)
+    }
 }
 
 fn position_has_futures_style_premium(position: &Position, cache: &Cache) -> bool {
@@ -3816,20 +3822,19 @@ fn position_has_futures_style_premium(position: &Position, cache: &Cache) -> boo
         })
 }
 
-// Margin equity adds the mark value of these positions in place of their unrealized PnL
-fn position_uses_margin_mark(position: &Position, cache: &Cache) -> bool {
-    position_uses_premium_mark(position, cache) || position_uses_cash_mark(position, cache)
-}
-
 // A holding paid for with cash is missing from a cash balance
-fn position_uses_cash_mark(position: &Position, cache: &Cache) -> bool {
-    let paid_with_cash = match position.instrument_class {
+fn position_is_paid_with_cash(position: &Position, cache: &Cache) -> bool {
+    match position.instrument_class {
         InstrumentClass::Spot => !position_is_fiat_pair(position),
         InstrumentClass::Bond => true,
         class => class.is_premium_based() && !position_has_futures_style_premium(position, cache),
-    };
+    }
+}
 
-    paid_with_cash && position_account_reports_cash(position, cache)
+// Margin equity adds the mark value of these positions in place of their unrealized PnL
+fn position_uses_margin_mark(position: &Position, reports_cash: bool, cache: &Cache) -> bool {
+    position_uses_premium_mark(position, cache)
+        || reports_cash && position_is_paid_with_cash(position, cache)
 }
 
 fn position_uses_premium_mark(position: &Position, cache: &Cache) -> bool {
@@ -3846,6 +3851,18 @@ fn position_uses_option_variation(position: &Position, cache: &Cache) -> bool {
         && cache
             .account_ref(&position.account_id)
             .is_some_and(|account| account.calculated_account_state())
+}
+
+// Rounds only the amounts, so the balances in `equity` stay exact
+fn add_amounts(
+    equity: &mut IndexMap<Currency, Money>,
+    amounts: IndexMap<Currency, Decimal>,
+    amount_to_money: impl Fn(Decimal, Currency) -> CorrectnessResult<Money>,
+) -> Option<()> {
+    for money in decimal_map_to_money(amounts, amount_to_money)?.into_values() {
+        checked_add_money_map(equity, money, "equity")?;
+    }
+    Some(())
 }
 
 fn decimal_map_to_money(

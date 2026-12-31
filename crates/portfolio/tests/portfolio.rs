@@ -15606,27 +15606,12 @@ fn test_margin_reported_equity_adds_accrued_balances(
 
 // A base currency account whose one total is its net liquidation value, as of the broker
 fn equity_balances_state(account_id: AccountId, account_type: AccountType) -> AccountState {
-    let total = Money::from("500000 USD");
     let info = Params::new(IndexMap::from([(
         BALANCES_ARE_EQUITY_INFO_KEY.to_string(),
         true.into(),
     )]));
-    AccountState::new(
-        account_id,
-        account_type,
-        vec![AccountBalance::new(
-            total,
-            Money::zero(Currency::USD()),
-            total,
-        )],
-        vec![],
-        true,
-        uuid4(),
-        0.into(),
-        0.into(),
-        Some(Currency::USD()),
-    )
-    .with_info(Some(info))
+    let total = Money::from("500000 USD");
+    balance_state(account_id, account_type, total, Some(Currency::USD())).with_info(Some(info))
 }
 
 // A stock, a future, an option, a stock in another currency, and a stock with no price
@@ -15777,33 +15762,30 @@ fn test_equity_of_a_calculated_account_ignores_the_equity_key(
     );
 }
 
-// The XNAS account holds nothing there, so the holdings on XNAS belong to the broker account
+// Neither account is issued under XNAS, and both hold a position there
 #[rstest]
 fn test_equity_of_a_shared_venue_takes_the_account_whose_balances_are_equity(
     mut portfolio: Portfolio,
 ) {
     let instrument = InstrumentAny::Equity(equity_aapl());
     let venue = instrument.id().venue;
+    let other_account_id = AccountId::new("IB-001");
     let broker_account_id = AccountId::new("IB-002");
-    portfolio.update_account(&get_margin_account(Some("XNAS-001")));
+    portfolio.update_account(&get_margin_account(Some(other_account_id.as_str())));
     portfolio.update_account(&equity_balances_state(
         broker_account_id,
         AccountType::Margin,
     ));
-    let fill = make_fill_for_account(
-        &instrument,
-        broker_account_id,
-        OrderSide::Buy,
-        Quantity::from("1"),
-        Price::from("150.00"),
-        PositionId::new("P-BROKER"),
-    );
-    {
-        let mut cache = portfolio.cache().borrow_mut();
-        cache.add_instrument(instrument.clone()).unwrap();
-        cache
-            .add_position(&Position::new(&instrument, fill), OmsType::Hedging)
-            .unwrap();
+
+    for (account_id, position_id) in [(other_account_id, "P-1"), (broker_account_id, "P-2")] {
+        add_marked_position(
+            &portfolio,
+            &instrument,
+            account_id,
+            (OrderSide::Buy, "1", "150.00"),
+            "160.00",
+            position_id,
+        );
     }
 
     assert_eq!(
@@ -15816,7 +15798,6 @@ fn test_equity_of_a_shared_venue_takes_the_account_whose_balances_are_equity(
 #[rstest]
 fn test_equity_cash_balances_count_holdings_on_every_venue(
     mut portfolio: Portfolio,
-    #[values(AccountType::Margin, AccountType::Cash)] account_type: AccountType,
     #[values(false, true)] priced: bool,
 ) {
     let account_id = AccountId::new("IB-001");
@@ -15824,23 +15805,8 @@ fn test_equity_cash_balances_count_holdings_on_every_venue(
     let mut vod = equity_aapl();
     vod.id = InstrumentId::from("VOD.XLON");
     let cash = Money::from("1000 USD");
-    let state = AccountState::new(
-        account_id,
-        account_type,
-        vec![AccountBalance::new(
-            cash,
-            Money::zero(Currency::USD()),
-            cash,
-        )],
-        vec![],
-        true,
-        uuid4(),
-        0.into(),
-        0.into(),
-        None,
-    );
-    let info = (account_type == AccountType::Margin).then(cash_balances_info);
-    portfolio.update_account(&state.with_info(info));
+    let state = balance_state(account_id, AccountType::Margin, cash, None);
+    portfolio.update_account(&state.with_info(Some(cash_balances_info())));
 
     for (instrument, quantity, price, position_id) in [
         (InstrumentAny::Equity(aapl), "10", "160.00", "P-AAPL"),
@@ -15898,6 +15864,53 @@ fn test_equity_cash_balances_count_holdings_on_every_venue(
 
     assert_eq!(snapshot.total_equity, vec![expected]);
     assert_eq!(snapshot.unpriced_instruments, unpriced);
+}
+
+#[rstest]
+fn test_equity_without_the_keys_counts_the_queried_venue(
+    mut portfolio: Portfolio,
+    #[values(AccountType::Margin, AccountType::Cash)] account_type: AccountType,
+) {
+    let account_id = AccountId::new("IB-001");
+    let mut vod = equity_aapl();
+    vod.id = InstrumentId::from("VOD.XLON");
+    let cash = Money::from("1000 USD");
+    portfolio.update_account(&balance_state(account_id, account_type, cash, None));
+
+    for (instrument, position_id) in [(equity_aapl(), "P-AAPL"), (vod, "P-VOD")] {
+        add_marked_position(
+            &portfolio,
+            &InstrumentAny::Equity(instrument),
+            account_id,
+            (OrderSide::Buy, "10", "150.00"),
+            "160.00",
+            position_id,
+        );
+    }
+
+    // A reported margin account adds the open profit, a cash account the value of the holding
+    let (at_account_venue, at_instrument_venue, in_snapshot) =
+        if account_type == AccountType::Margin {
+            ("1000 USD", "1100 USD", "1200 USD")
+        } else {
+            ("1000 USD", "2600 USD", "4200 USD")
+        };
+
+    for (venue, expected) in [
+        ("IB", at_account_venue),
+        ("XNAS", at_instrument_venue),
+        ("XLON", at_instrument_venue),
+    ] {
+        assert_eq!(
+            portfolio.equity(&Venue::new(venue), Some(&account_id)),
+            IndexMap::from([(Currency::USD(), Money::from(expected))]),
+            "{venue}",
+        );
+    }
+    assert_eq!(
+        portfolio.build_snapshot(&account_id).unwrap().total_equity,
+        vec![Money::from(in_snapshot)]
+    );
 }
 
 // Neither account is issued under XNAS. Without `account_id`, equity takes the account reporting
@@ -15973,6 +15986,228 @@ fn test_equity_cash_balances_count_only_the_resolved_account(
     assert_eq!(
         portfolio.equity(&venue, None),
         IndexMap::from([(Currency::USD(), Money::from(expected))])
+    );
+}
+
+fn balance_state(
+    account_id: AccountId,
+    account_type: AccountType,
+    total: Money,
+    base_currency: Option<Currency>,
+) -> AccountState {
+    AccountState::new(
+        account_id,
+        account_type,
+        vec![AccountBalance::new(
+            total,
+            Money::zero(total.currency),
+            total,
+        )],
+        vec![],
+        true,
+        uuid4(),
+        0.into(),
+        0.into(),
+        base_currency,
+    )
+}
+
+fn add_marked_position(
+    portfolio: &Portfolio,
+    instrument: &InstrumentAny,
+    account_id: AccountId,
+    fill: (OrderSide, &str, &str),
+    mark: &str,
+    position_id: &str,
+) -> Position {
+    let (side, quantity, price) = fill;
+    let fill = make_fill_for_account(
+        instrument,
+        account_id,
+        side,
+        Quantity::from(quantity),
+        Price::from(price),
+        PositionId::new(position_id),
+    );
+    let position = Position::new(instrument, fill);
+    let mut cache = portfolio.cache().borrow_mut();
+    cache.add_instrument(instrument.clone()).unwrap();
+    cache
+        .add_mark_price(MarkPriceUpdate::new(
+            instrument.id(),
+            Price::from(mark),
+            0.into(),
+            0.into(),
+        ))
+        .unwrap();
+    cache.add_position(&position, OmsType::Hedging).unwrap();
+    position
+}
+
+// The venue keeps the position which the account trading there before has closed
+#[rstest]
+#[case::account_of_the_venue("XNAS-001", false, true, "1100 USD")]
+#[case::flat_account_of_the_venue("XNAS-001", false, false, "1000 USD")]
+#[case::account_of_another_issuer("IB-002", false, true, "1100 USD")]
+#[case::account_reporting_cash("IB-002", true, true, "2600 USD")]
+fn test_equity_ranks_the_venue_account_and_open_positions_over_closed_ones(
+    mut portfolio: Portfolio,
+    #[case] active: &str,
+    #[case] active_reports_cash: bool,
+    #[case] active_is_open: bool,
+    #[case] expected: &str,
+) {
+    let instrument = InstrumentAny::Equity(equity_aapl());
+    let venue = instrument.id().venue;
+    let past_account_id = AccountId::new("IB-001");
+    let active_account_id = AccountId::new(active);
+
+    for (account_id, total, reports_cash) in [
+        (past_account_id, "5000 USD", true),
+        (active_account_id, "1000 USD", active_reports_cash),
+    ] {
+        let state = balance_state(account_id, AccountType::Margin, Money::from(total), None);
+        portfolio.update_account(&state.with_info(reports_cash.then(cash_balances_info)));
+    }
+    let mut closed = add_marked_position(
+        &portfolio,
+        &instrument,
+        past_account_id,
+        (OrderSide::Buy, "10", "150.00"),
+        "160.00",
+        "P-1",
+    );
+    closed.apply(&make_fill_for_account(
+        &instrument,
+        past_account_id,
+        OrderSide::Sell,
+        Quantity::from("10"),
+        Price::from("150.00"),
+        PositionId::new("P-1"),
+    ));
+    portfolio
+        .cache()
+        .borrow_mut()
+        .update_position(&closed)
+        .unwrap();
+
+    if active_is_open {
+        add_marked_position(
+            &portfolio,
+            &instrument,
+            active_account_id,
+            (OrderSide::Buy, "10", "150.00"),
+            "160.00",
+            "P-2",
+        );
+    }
+
+    assert_eq!(
+        portfolio.equity(&venue, None),
+        IndexMap::from([(Currency::USD(), Money::from(expected))])
+    );
+}
+
+// Kalshi balances have more decimals than the currency
+#[rstest]
+#[case::cash(AccountType::Cash, None, "0.9501")]
+#[case::cash_with_base_currency(AccountType::Cash, Some(Currency::USD()), "0.9501")]
+#[case::betting(AccountType::Betting, None, "0.9501")]
+// A reported margin account adds the open profit
+#[case::margin(AccountType::Margin, None, "0.6501")]
+fn test_equity_and_snapshot_keep_the_exact_balance(
+    mut portfolio: Portfolio,
+    #[case] account_type: AccountType,
+    #[case] base_currency: Option<Currency>,
+    #[case] equity_with_holding: &str,
+    #[values(false, true)] holds_position: bool,
+) {
+    let instrument = InstrumentAny::Equity(equity_aapl());
+    let venue = instrument.id().venue;
+    let account_id = AccountId::new("SIM-001");
+    let usd =
+        |amount: &str| Money::from_decimal_exact(amount.parse().unwrap(), Currency::USD()).unwrap();
+    portfolio.update_account(&balance_state(
+        account_id,
+        account_type,
+        usd("0.5501"),
+        base_currency,
+    ));
+
+    if holds_position {
+        add_marked_position(
+            &portfolio,
+            &instrument,
+            account_id,
+            (OrderSide::Buy, "1", "0.30"),
+            "0.40",
+            "P-1",
+        );
+    }
+
+    let expected = usd(if holds_position {
+        equity_with_holding
+    } else {
+        "0.5501"
+    });
+    let snapshot = portfolio.build_snapshot(&account_id).unwrap();
+
+    assert_eq!(
+        (
+            portfolio.equity(&venue, Some(&account_id)),
+            snapshot.total_equity,
+            snapshot.base_currency_equity,
+        ),
+        (
+            IndexMap::from([(Currency::USD(), expected)]),
+            vec![expected],
+            base_currency.map(|_| expected),
+        )
+    );
+}
+
+#[rstest]
+#[case::eur_usdt("EUR/USDT", "1110", "890")]
+#[case::btc_usd("BTC/USD", "1110", "890")]
+#[case::usdt_usd("USDT/USD", "1110", "890")]
+#[case::eur_usd("EUR/USD", "1000", "1000")]
+fn test_margin_cash_balances_hold_a_pair_only_when_both_currencies_are_fiat(
+    mut portfolio: Portfolio,
+    #[case] symbol: &str,
+    #[case] long_equity: &str,
+    #[case] short_equity: &str,
+    #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
+) {
+    let pair = default_fx_ccy(Symbol::from(symbol), None);
+    let currency = pair.quote_currency;
+    let instrument = InstrumentAny::CurrencyPair(pair);
+    let venue = instrument.id().venue;
+    let account_id = AccountId::new("SIM-001");
+    let cash = Money::from(format!("1000 {currency}").as_str());
+    let state = balance_state(account_id, AccountType::Margin, cash, None);
+    portfolio.update_account(&state.with_info(Some(cash_balances_info())));
+    add_marked_position(
+        &portfolio,
+        &instrument,
+        account_id,
+        (side, "100", "1.00000"),
+        "1.10000",
+        "P-1",
+    );
+    let expected = if side == OrderSide::Buy {
+        long_equity
+    } else {
+        short_equity
+    };
+    let expected = Money::from(format!("{expected} {currency}").as_str());
+
+    assert_eq!(
+        portfolio.equity(&venue, Some(&account_id)),
+        IndexMap::from([(currency, expected)])
+    );
+    assert_eq!(
+        portfolio.build_snapshot(&account_id).unwrap().total_equity,
+        vec![expected]
     );
 }
 
@@ -16079,7 +16314,8 @@ fn test_venue_queries_keep_unpriced_holdings_of_other_venues(
     let mut vod = equity_aapl();
     vod.id = InstrumentId::from("VOD.XLON");
     let vod = InstrumentAny::Equity(vod);
-    portfolio.update_account(&get_cash_account(Some(account_id.as_str())));
+    let state = get_margin_account(Some(account_id.as_str()));
+    portfolio.update_account(&state.with_info(Some(cash_balances_info())));
 
     for (instrument, position_id) in [(&aapl, "P-AAPL"), (&vod, "P-VOD")] {
         let fill = make_fill_for_account(
@@ -16133,66 +16369,16 @@ fn test_venue_queries_keep_unpriced_holdings_of_other_venues(
     );
 }
 
-// Two holdings of 10.004 USD each sum to 20.008 USD before rounding
 #[rstest]
-fn test_equity_cash_account_rounds_once_across_venues(mut portfolio: Portfolio) {
-    let account_id = AccountId::new("SIM-001");
-    let mut state = cash_account_state();
-    state.account_id = account_id;
-    state.base_currency = None;
-    let cash = Money::from("1000 USD");
-    state.balances = vec![AccountBalance::new(
-        cash,
-        Money::zero(Currency::USD()),
-        cash,
-    )];
-    portfolio.update_account(&state);
-
-    for venue in ["BINANCE", "COINBASE"] {
-        let instrument = InstrumentAny::CurrencyPair(default_fx_ccy(
-            Symbol::from("BTC/USD"),
-            Some(Venue::new(venue)),
-        ));
-        let fill = make_fill_for_account(
-            &instrument,
-            account_id,
-            OrderSide::Buy,
-            Quantity::from("1"),
-            Price::from("10.00400"),
-            PositionId::new(format!("P-{venue}")),
-        );
-        let mut cache = portfolio.cache().borrow_mut();
-        cache.add_instrument(instrument.clone()).unwrap();
-        cache
-            .add_mark_price(MarkPriceUpdate::new(
-                instrument.id(),
-                Price::from("10.00400"),
-                0.into(),
-                0.into(),
-            ))
-            .unwrap();
-        cache
-            .add_position(&Position::new(&instrument, fill), OmsType::Hedging)
-            .unwrap();
-    }
-
-    let expected = Money::from("1020.01 USD");
-
-    assert_eq!(
-        portfolio.equity(&Venue::new("BINANCE"), Some(&account_id)),
-        IndexMap::from([(Currency::USD(), expected)])
-    );
-    assert_eq!(
-        portfolio.build_snapshot(&account_id).unwrap().total_equity,
-        vec![expected]
-    );
-}
-
-#[rstest]
+// The venue issues both accounts, so the one reporting cash is taken for its open position, or the
+// calculated one alone, which goes first as the account of the venue
+#[case::venue_issues_both("XNAS-001", "7400 USD")]
+// 9000 balance + 100 * (160 - 150) + 40 * (160 - 155): the other account adds its open profit only
+#[case::venue_issues_the_calculated_one("IB-001", "10200 USD")]
 fn test_margin_equity_mixes_cash_balances_and_calculated_accounts(
     mut portfolio: Portfolio,
-    // The venue issues both accounts, or the calculated one alone
-    #[values("XNAS-001", "IB-001")] cash_account: &str,
+    #[case] cash_account: &str,
+    #[case] venue_equity: &str,
     #[values(("P-1", "P-2"), ("P-2", "P-1"))] position_ids: (&str, &str),
 ) {
     let instrument = InstrumentAny::Equity(equity_aapl());
@@ -16272,10 +16458,9 @@ fn test_margin_equity_mixes_cash_balances_and_calculated_accounts(
         portfolio.equity(&venue, Some(&calculated_account_id))[&Currency::USD()],
         Money::from("10000 USD")
     );
-    // The account reporting cash is taken, and only its own holdings count
     assert_eq!(
         portfolio.equity(&venue, None)[&Currency::USD()],
-        Money::from("7400 USD")
+        Money::from(venue_equity)
     );
 }
 
