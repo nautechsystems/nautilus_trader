@@ -20506,3 +20506,287 @@ async fn test_spot_query_order_open_partial_fill_fetches_trades_and_closes_on_re
     );
     assert_eq!(signed_open_qty(&cache, instrument.id()), dec!(10.0));
 }
+
+/// If a pending order binds to its real venue order ID on the WebSocket stream while `query_order`
+/// (without a venue order ID) is awaiting REST, an older canceled order sharing the shortened
+/// `cl_ord_id` within the 5-second match window must not be emitted under the live order's ID.
+#[tokio::test]
+async fn test_spot_query_order_inferred_closed_match_does_not_cancel_order_bound_during_read() {
+    let (state, mut harness, instrument, client_order_id, echoed, now) =
+        setup_ambiguous_spot_buy_submission().await;
+
+    let real_venue_id = VenueOrderId::from("OREAL1-AAAAA-000001");
+    let old_venue_id = VenueOrderId::from("OOLD01-AAAAA-000001");
+
+    let mut old_closed_row = spot_order_row_fixture(&echoed, "canceled", (now - 1) as f64);
+    old_closed_row["closetm"] = json!(now as f64);
+    old_closed_row["vol"] = json!("10.00000000");
+    old_closed_row["vol_exec"] = json!("0.00000000");
+
+    *state.spot_open_orders_json.lock().await =
+        Some(r#"{"error":[],"result":{"open":{}}}"#.to_string());
+    *state.closed_orders_json.lock().await = Some(
+        json!({"error": [], "result": {"closed": { old_venue_id.as_str(): old_closed_row }, "count": 1}})
+            .to_string(),
+    );
+
+    // Hold ClosedOrders while WS binds the live order to real_venue_id
+    let ws_live_new = external_btc_frame(json!({
+        "order_id": real_venue_id.as_str(),
+        "cl_ord_id": echoed,
+        "exec_type": "new",
+        "order_status": "new",
+        "side": "buy",
+        "order_qty": 10.0,
+        "limit_price": 29500.0,
+        "timestamp": "2026-04-11T00:00:01.000000Z",
+    }));
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    hold_response_for_message(&state, "/0/private/ClosedOrders", ws_live_new, release_rx).await;
+
+    dispatch_spot_query_order(&harness, instrument.id(), client_order_id);
+
+    assert!(
+        harness
+            .pump_until(Duration::from_secs(5), |cache| {
+                cache.order(&client_order_id).is_some_and(|o| {
+                    o.status() == OrderStatus::Accepted && o.venue_order_id() == Some(real_venue_id)
+                })
+            })
+            .await,
+        "live order should bind to its real venue order ID before ClosedOrders completes",
+    );
+
+    release_tx.send(()).unwrap();
+    harness.pump_for(Duration::from_millis(200)).await;
+
+    let cache = harness.cache().borrow();
+    let order = cache.order(&client_order_id).unwrap();
+    assert_eq!(
+        order.status(),
+        OrderStatus::Accepted,
+        "older canceled order sharing shortened cl_ord_id must not cancel the live order",
+    );
+    assert_eq!(order.venue_order_id(), Some(real_venue_id));
+}
+
+/// If a WebSocket `amended` frame raises quantity on an already-bound open order while `query_order`
+/// is awaiting a stale `OpenOrders` snapshot, dispatch must keep the amended quantity so a partial
+/// fill at the old quantity does not retire dispatch early and suppress a follow-up sparse cancel.
+#[tokio::test]
+async fn test_spot_query_order_keeps_ws_amended_quantity_when_already_bound() {
+    let (state, mut harness, instrument, client_order_id, echoed, now) =
+        setup_ambiguous_spot_buy_submission().await;
+
+    let venue_order_id = VenueOrderId::from("OAMND1-AAAAA-000001");
+    let ws_new = external_btc_frame(json!({
+        "order_id": venue_order_id.as_str(),
+        "cl_ord_id": echoed,
+        "exec_type": "new",
+        "order_status": "new",
+        "side": "buy",
+        "order_qty": 10.0,
+        "limit_price": 29500.0,
+        "timestamp": "2026-04-11T00:00:01.000000Z",
+    }));
+    state.ws_message_tx.send(ws_new).unwrap();
+
+    assert!(
+        harness
+            .pump_until(Duration::from_secs(5), |cache| {
+                cache.order(&client_order_id).is_some_and(|o| {
+                    o.status() == OrderStatus::Accepted
+                        && o.venue_order_id() == Some(venue_order_id)
+                })
+            })
+            .await,
+    );
+
+    // Stale OpenOrders still reports pre-amend qty=10.0
+    let mut stale_open_row = spot_order_row_fixture(&echoed, "open", now as f64 + 0.5);
+    stale_open_row["vol"] = json!("10.00000000");
+    *state.spot_open_orders_json.lock().await = Some(
+        json!({"error": [], "result": {"open": { venue_order_id.as_str(): stale_open_row }}})
+            .to_string(),
+    );
+
+    // Hold OpenOrders while WS delivers amended qty=20.0 followed by a partial fill of 2.0
+    let ws_amended = external_btc_frame(json!({
+        "order_id": venue_order_id.as_str(),
+        "exec_type": "amended",
+        "order_status": "new",
+        "side": "buy",
+        "order_qty": 20.0,
+        "limit_price": 29600.0,
+        "timestamp": "2026-04-11T00:00:02.000000Z",
+    }));
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    hold_response_for_message(&state, SPOT_OPEN_ORDERS_PATH, ws_amended, release_rx).await;
+
+    dispatch_spot_query_order(&harness, instrument.id(), client_order_id);
+
+    assert!(
+        harness
+            .pump_until(Duration::from_secs(5), |cache| {
+                cache
+                    .order(&client_order_id)
+                    .is_some_and(|o| o.quantity().as_decimal() == dec!(20.0))
+            })
+            .await,
+        "WS amended frame should raise cached quantity to 20 before OpenOrders returns",
+    );
+
+    let ws_first_partial = external_btc_frame(json!({
+        "order_id": venue_order_id.as_str(),
+        "exec_type": "trade",
+        "exec_id": "TAMND0-AAAAA-000001",
+        "order_status": "partially_filled",
+        "side": "buy",
+        "order_qty": 20.0,
+        "limit_price": 29600.0,
+        "last_qty": 2.0,
+        "last_price": 29600.0,
+        "cum_qty": 2.0,
+        "cum_cost": 59_200.0,
+        "avg_price": 29600.0,
+        "liquidity_ind": "m",
+        "fees": [{"asset": "USDT", "qty": 2.0}],
+        "timestamp": "2026-04-11T00:00:02.500000Z",
+    }));
+    state.ws_message_tx.send(ws_first_partial).unwrap();
+    assert!(
+        harness
+            .pump_until(Duration::from_secs(5), |cache| {
+                cache
+                    .order(&client_order_id)
+                    .is_some_and(|o| o.filled_qty().as_decimal() == dec!(2.0))
+            })
+            .await,
+    );
+
+    release_tx.send(()).unwrap();
+    harness.pump_for(Duration::from_millis(200)).await;
+
+    // A second fill bringing cumulative filled to 10.0 (old quantity) must leave the 20.0 order
+    // open in dispatch so a follow-up sparse cancel closes the remaining 10.0
+    let ws_partial = external_btc_frame(json!({
+        "order_id": venue_order_id.as_str(),
+        "exec_type": "trade",
+        "exec_id": "TAMND1-AAAAA-000001",
+        "order_status": "partially_filled",
+        "side": "buy",
+        "order_qty": 20.0,
+        "limit_price": 29600.0,
+        "last_qty": 8.0,
+        "last_price": 29600.0,
+        "cum_qty": 10.0,
+        "cum_cost": 296_000.0,
+        "avg_price": 29600.0,
+        "liquidity_ind": "m",
+        "fees": [{"asset": "USDT", "qty": 8.0}],
+        "timestamp": "2026-04-11T00:00:03.000000Z",
+    }));
+    state.ws_message_tx.send(ws_partial).unwrap();
+    state
+        .ws_message_tx
+        .send(spot_sparse_order_frame(4, venue_order_id.as_str()))
+        .unwrap();
+
+    assert!(
+        harness
+            .pump_until(Duration::from_secs(5), |cache| {
+                cache.order(&client_order_id).is_some_and(|o| {
+                    o.status() == OrderStatus::Canceled && o.filled_qty().as_decimal() == dec!(10.0)
+                })
+            })
+            .await,
+        "follow-up sparse cancel must close the remaining 10.0 instead of being dropped",
+    );
+}
+
+#[tokio::test]
+async fn test_spot_query_order_pending_status_accepts_and_applies_followup_ws_amend_and_cancel() {
+    let (state, mut harness, instrument, client_order_id, echoed, now) =
+        setup_ambiguous_spot_buy_submission().await;
+    let venue_order_id = VenueOrderId::from("OPEND0-AAAAA-000001");
+
+    // Kraken OpenOrders returns "status": "pending" -> OrderStatus::Initialized
+    let mut pending_row = spot_order_row_fixture(&echoed, "pending", now as f64 + 0.5);
+    pending_row["vol"] = json!("10.00000000");
+    *state.spot_open_orders_json.lock().await = Some(
+        json!({"error": [], "result": {"open": { venue_order_id.as_str(): pending_row }}})
+            .to_string(),
+    );
+    *state.closed_orders_json.lock().await =
+        Some(r#"{"error":[],"result":{"closed":{},"count":0}}"#.to_string());
+
+    dispatch_spot_query_order(&harness, instrument.id(), client_order_id);
+
+    // ExecutionEngine transitions Submitted -> Accepted on the Initialized report
+    assert!(
+        harness
+            .pump_until(Duration::from_secs(5), |cache| {
+                cache.order(&client_order_id).is_some_and(|o| {
+                    o.status() == OrderStatus::Accepted
+                        && o.venue_order_id() == Some(venue_order_id)
+                })
+            })
+            .await,
+        "query_order returning Kraken pending status should accept the submitted order",
+    );
+
+    // Follow-up WS amended frame must emit OrderUpdated (not be dropped as unaccepted) and sparse
+    // cancel must close cleanly without duplicate OrderAccepted transitions.
+    let ws_amended = external_btc_frame(json!({
+        "order_id": venue_order_id.as_str(),
+        "exec_type": "amended",
+        "order_status": "new",
+        "side": "buy",
+        "order_qty": 15.0,
+        "limit_price": 29600.0,
+        "timestamp": "2026-04-11T00:00:02.000000Z",
+    }));
+    state.ws_message_tx.send(ws_amended).unwrap();
+
+    assert!(
+        harness
+            .pump_until(Duration::from_secs(5), |cache| {
+                cache.order(&client_order_id).is_some_and(|o| {
+                    o.quantity().as_decimal() == dec!(15.0)
+                        && o.price().is_some_and(|p| p.as_decimal() == dec!(29600.0))
+                })
+            })
+            .await,
+        "WS amend after queried pending report should apply OrderUpdated",
+    );
+
+    state
+        .ws_message_tx
+        .send(spot_sparse_order_frame(4, venue_order_id.as_str()))
+        .unwrap();
+
+    assert!(
+        harness
+            .pump_until(Duration::from_secs(5), |cache| {
+                cache.order(&client_order_id).is_some_and(|o| {
+                    o.status() == OrderStatus::Canceled
+                        && o.quantity().as_decimal() == dec!(15.0)
+                        && o.price().is_some_and(|p| p.as_decimal() == dec!(29600.0))
+                })
+            })
+            .await,
+        "sparse WS cancel after queried pending report should cancel cleanly",
+    );
+
+    let cache = harness.cache().borrow();
+    let order = cache.order(&client_order_id).unwrap();
+    let accepted_count = order
+        .events()
+        .iter()
+        .filter(|event| matches!(event, OrderEventAny::Accepted(_)))
+        .count();
+    assert_eq!(
+        accepted_count, 1,
+        "must not emit duplicate OrderAccepted after queried pending report",
+    );
+}

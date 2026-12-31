@@ -424,17 +424,6 @@ pub(crate) struct RetainedOrderFields {
 }
 
 impl RetainedOrderFields {
-    /// Seeds retained fields from an open REST [`OrderStatusReport`], so later sparse or trade
-    /// WebSocket frames for an untracked order route as shaped `OrderWithFills` reports.
-    pub(crate) fn from_order_status_report(
-        report: &OrderStatusReport,
-        kraken_order_type: Option<KrakenOrderType>,
-    ) -> Self {
-        let mut fields = Self::from_order_status_report_terms(report, kraken_order_type);
-        fields.raise_filled(report.filled_qty.as_decimal(), report.avg_px);
-        fields
-    }
-
     /// Seeds retained non-fill fields from an open REST [`OrderStatusReport`] with zero fills,
     /// allowing explicit [`FillReport`]s to be recorded before applying any cumulative fill floor.
     pub(crate) fn from_order_status_report_terms(
@@ -510,37 +499,32 @@ impl RetainedOrderFields {
         }
     }
 
-    /// Merges terms from an open REST [`OrderStatusReport`] into an existing retained shape
-    /// without clobbering WebSocket-only fields such as iceberg `display_qty` or `reduce_only`.
+    /// Merges non-fill terms from an open REST [`OrderStatusReport`] into an existing retained
+    /// shape without clobbering stream-stated quantity, prices, or triggers.
     pub(crate) fn merge_order_status_report(
         &mut self,
         report: &OrderStatusReport,
         kraken_order_type: Option<KrakenOrderType>,
     ) {
         let seeded = Self::from_order_status_report_terms(report, kraken_order_type);
-        self.side = seeded.side.or(self.side);
+        self.side = self.side.or(seeded.side);
         self.order_type = kraken_order_type.or(self.order_type).or(seeded.order_type);
-        self.time_in_force = seeded.time_in_force.or(self.time_in_force);
-        self.expire_time = seeded.expire_time.or(self.expire_time);
-        self.display_qty = seeded.display_qty.or(self.display_qty);
+        self.time_in_force = self.time_in_force.or(seeded.time_in_force);
+        self.expire_time = self.expire_time.or(seeded.expire_time);
+        self.display_qty = self.display_qty.or(seeded.display_qty);
         self.post_only = self.post_only.or(seeded.post_only);
+        self.order_qty = self.order_qty.or(seeded.order_qty);
+        self.limit_price = self.limit_price.or(seeded.limit_price);
 
-        if report.order_status == OrderStatus::Accepted {
-            self.order_qty = seeded.order_qty.or(self.order_qty);
-            self.limit_price = seeded.limit_price.or(self.limit_price);
-
-            if seeded.triggers.price.is_some() {
-                self.triggers.price = seeded.triggers.price;
-                self.triggers.price_type = seeded.triggers.price_type;
-                self.triggers.reference =
-                    seeded.triggers.reference.or(self.triggers.reference.take());
-            }
-        } else {
-            self.order_qty = self.order_qty.or(seeded.order_qty);
-            self.limit_price = self.limit_price.or(seeded.limit_price);
+        if self.triggers.price.is_none() && seeded.triggers.price.is_some() {
+            self.triggers.price = seeded.triggers.price;
+            self.triggers.price_type = seeded.triggers.price_type;
+            self.triggers.reference = seeded.triggers.reference.or(self.triggers.reference.take());
         }
+    }
 
-        self.raise_filled(report.filled_qty.as_decimal(), report.avg_px);
+    pub(crate) fn order_qty(&self) -> Option<Decimal> {
+        self.order_qty
     }
 
     pub(crate) fn filled_qty(&self) -> Decimal {
