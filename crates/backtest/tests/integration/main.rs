@@ -42,6 +42,7 @@ use parking_lot::{Mutex, MutexGuard};
 
 struct CaptureState {
     thread_id: Option<ThreadId>,
+    max_level: LevelFilter,
     messages: Vec<(Level, String)>,
 }
 
@@ -50,15 +51,17 @@ struct CapturingLogger {
 }
 
 impl CapturingLogger {
-    fn start(&self, thread_id: ThreadId) {
+    fn start(&self, thread_id: ThreadId, max_level: LevelFilter) {
         let mut state = self.state.lock();
         state.thread_id = Some(thread_id);
+        state.max_level = max_level;
         state.messages.clear();
     }
 
     fn stop(&self) {
         let mut state = self.state.lock();
         state.thread_id = None;
+        state.max_level = LevelFilter::Warn;
         state.messages.clear();
     }
 
@@ -69,17 +72,15 @@ impl CapturingLogger {
 
 impl Log for CapturingLogger {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        metadata.level() <= Level::Warn
+        metadata.level() <= self.state.lock().max_level
     }
 
     fn log(&self, record: &Record<'_>) {
-        if self.enabled(record.metadata()) {
-            let mut state = self.state.lock();
-            if state.thread_id == Some(thread::current().id()) {
-                state
-                    .messages
-                    .push((record.level(), record.args().to_string()));
-            }
+        let mut state = self.state.lock();
+        if record.level() <= state.max_level && state.thread_id == Some(thread::current().id()) {
+            state
+                .messages
+                .push((record.level(), record.args().to_string()));
         }
     }
 
@@ -89,6 +90,7 @@ impl Log for CapturingLogger {
 static CAPTURING_LOGGER: CapturingLogger = CapturingLogger {
     state: Mutex::new(CaptureState {
         thread_id: None,
+        max_level: LevelFilter::Warn,
         messages: Vec::new(),
     }),
 };
@@ -111,9 +113,13 @@ impl Drop for LogCaptureGuard {
 }
 
 pub(crate) fn start_log_capture() -> LogCaptureGuard {
+    start_log_capture_with_level(LevelFilter::Warn)
+}
+
+pub(crate) fn start_log_capture_with_level(max_level: LevelFilter) -> LogCaptureGuard {
     let lock = CAPTURING_LOGGER_LOCK.lock();
     let _ = log::set_logger(&CAPTURING_LOGGER);
-    log::set_max_level(LevelFilter::Warn);
-    CAPTURING_LOGGER.start(thread::current().id());
+    log::set_max_level(max_level);
+    CAPTURING_LOGGER.start(thread::current().id(), max_level);
     LogCaptureGuard { _lock: lock }
 }

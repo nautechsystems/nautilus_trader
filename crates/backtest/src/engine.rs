@@ -1007,7 +1007,9 @@ impl BacktestEngine {
         self.run_config_id = run_config_id;
         self.run_id = Some(UUID4::new());
         self.run_started = Some(UnixNanos::from(nanos_since_unix_epoch()));
+        self.run_finished = None;
         self.backtest_start = Some(start_ns);
+        self.backtest_end = None;
 
         for exchange in self.venues.values() {
             let mut ex = exchange.borrow_mut();
@@ -1062,8 +1064,11 @@ impl BacktestEngine {
         }
 
         if let Err(e) = self.kernel.start_trader() {
-            // Callback failures use run's outer abort path
-            if actor::callback_failure().is_none() && !e.is::<CallbackDispatchError>() {
+            // Errors handled by run's outer abort path abort there once
+            if actor::callback_failure().is_none()
+                && !is_catalog_read_timeout(&e)
+                && !self.requires_abort(&e)
+            {
                 self.abort_run();
             }
 
@@ -1344,9 +1349,13 @@ impl BacktestEngine {
             log::error!("Callback dispatch failed while aborting backtest: {failure}");
         }
 
-        self.kernel.data_engine.borrow_mut().stop();
-        self.kernel.risk_engine.borrow_mut().stop();
-        self.kernel.exec_engine.borrow_mut().stop();
+        let already_finished = self.run_finished.is_some();
+        if !already_finished {
+            self.kernel.data_engine.borrow_mut().stop();
+            self.kernel.risk_engine.borrow_mut().stop();
+            self.kernel.exec_engine.borrow_mut().stop();
+        }
+
         self.discard_run_work();
 
         if matches!(self.terminal_error, Some(TerminalRunError::Liquidation(_)))
@@ -1355,8 +1364,11 @@ impl BacktestEngine {
             log::error!("Failed to seal streaming output after liquidation error: {e}");
         }
 
-        self.run_finished = Some(UnixNanos::from(nanos_since_unix_epoch()));
-        self.backtest_end = Some(self.kernel.clock.borrow().timestamp_ns());
+        if !already_finished {
+            self.run_finished = Some(UnixNanos::from(nanos_since_unix_epoch()));
+            self.backtest_end = Some(self.kernel.clock.borrow().timestamp_ns());
+        }
+
         logging_clock_set_realtime_mode();
     }
 
@@ -1547,14 +1559,19 @@ impl BacktestEngine {
         // Stop engines
         #[cfg(feature = "streaming")]
         self.cancel_catalog_reads();
-        self.kernel.data_engine.borrow_mut().stop();
-        self.kernel.risk_engine.borrow_mut().stop();
-        self.kernel.exec_engine.borrow_mut().stop();
+        let already_finished = self.run_finished.is_some();
+        if !already_finished {
+            self.kernel.data_engine.borrow_mut().stop();
+            self.kernel.risk_engine.borrow_mut().stop();
+            self.kernel.exec_engine.borrow_mut().stop();
+        }
 
         let streaming_result = self.kernel.close_streaming_writer();
 
-        self.run_finished = Some(UnixNanos::from(nanos_since_unix_epoch()));
-        self.backtest_end = Some(self.kernel.clock.borrow().timestamp_ns());
+        if !already_finished {
+            self.run_finished = Some(UnixNanos::from(nanos_since_unix_epoch()));
+            self.backtest_end = Some(self.kernel.clock.borrow().timestamp_ns());
+        }
 
         // Switch logging back to realtime mode
         logging_clock_set_realtime_mode();
@@ -1582,18 +1599,7 @@ impl BacktestEngine {
                 self.end_ns
             };
 
-            if let Err(e) = self.flush_accumulator_events(flush_ts, SettlementScope::Data(None)) {
-                if self.funding_error.is_some()
-                    || self
-                        .venues
-                        .values()
-                        .any(|exchange| exchange.borrow().has_callback_error())
-                {
-                    self.abort_run();
-                }
-
-                return Err(e);
-            }
+            self.flush_accumulator_events(flush_ts, SettlementScope::Data(None))?;
         }
 
         Ok(())
@@ -3494,7 +3500,7 @@ mod tests {
     #[cfg(feature = "streaming")]
     use nautilus_execution::matching_engine::config::OrderPriorityResetPolicy;
     use nautilus_execution::{
-        engine::{SnapshotAnchorer, stubs::StubExecutionClient},
+        engine::{ExecutionEngine, SnapshotAnchorer, stubs::StubExecutionClient},
         models::{
             fee::{FeeModelAny, MakerTakerFeeModel},
             latency::{LatencyModelHandle, StaticLatencyModel},
@@ -3545,7 +3551,10 @@ mod tests {
     use rust_decimal::Decimal;
 
     use super::{fixtures::*, *};
-    use crate::modules::SimulationModuleHandle;
+    use crate::modules::{
+        AccountAdjustmentOutcome, ExchangeContext, SimulationModule, SimulationModuleHandle,
+        SimulationModuleResult,
+    };
     #[cfg(feature = "python")]
     use crate::python::engine::PyBacktestEngine;
     #[cfg(feature = "streaming")]
@@ -6205,6 +6214,367 @@ mod tests {
                 .check_callback_error()
                 .is_ok()
         );
+    }
+
+    #[rstest]
+    fn test_end_timer_exchange_callback_error_stops_clients_once() {
+        let mut engine = create_engine();
+        let venue = Venue::from("BINANCE");
+
+        let stub = StubExecutionClient::new(
+            ClientId::from("STOP-COUNT"),
+            AccountId::from("STOP-COUNT-001"),
+            Venue::from("STOP-COUNT"),
+            OmsType::Netting,
+            None,
+        );
+
+        engine
+            .kernel
+            .exec_engine
+            .borrow_mut()
+            .register_client(Box::new(stub.clone()))
+            .unwrap();
+
+        let ts_start = UnixNanos::new(1);
+        let ts_end = UnixNanos::new(2);
+        engine
+            .run(Some(ts_start), Some(ts_end), None, true)
+            .unwrap();
+        assert_eq!(stub.stop_count(), 0);
+
+        engine.venues[&venue]
+            .borrow_mut()
+            .set_latency_model(LatencyModelHandle::new(StaticLatencyModel::new(
+                DurationNanos::ZERO,
+                DurationNanos::ZERO,
+                DurationNanos::ZERO,
+                DurationNanos::MAX,
+            )));
+
+        let exec_engine = Rc::clone(&engine.kernel.exec_engine);
+        let callback = TimeEventCallback::RustLocal(Rc::new(move |event: TimeEvent| {
+            exec_engine
+                .borrow()
+                .execute(TradingCommand::CancelAllOrders(CancelAllOrders::new(
+                    TraderId::from("TRADER-001"),
+                    None,
+                    StrategyId::from("LATENCY-001"),
+                    InstrumentId::from("ETHUSDT-PERP.BINANCE"),
+                    None,
+                    UUID4::new(),
+                    event.ts_event,
+                    None,
+                    None,
+                    None,
+                )));
+        }));
+
+        engine
+            .kernel
+            .clock
+            .borrow_mut()
+            .set_time_alert_ns("end-timer-latency-error", ts_end, Some(callback), None)
+            .unwrap();
+
+        let error = engine.end().unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("Latency arrival timestamp exceeds u64 nanoseconds"),
+            "unexpected error: {error:#}"
+        );
+        assert!(engine.kernel.trader.borrow().is_stopped());
+        assert_eq!(stub.stop_count(), 1);
+
+        let retry_run = engine.run(None, None, None, false).unwrap_err();
+        let retry_end = engine.end().unwrap_err();
+        assert_eq!(retry_run.to_string(), error.to_string());
+        assert_eq!(retry_end.to_string(), error.to_string());
+        assert_eq!(stub.stop_count(), 1);
+    }
+
+    #[derive(Debug)]
+    struct StartLatencyFailureActor {
+        core: DataActorCore,
+        exec_engine: Rc<RefCell<ExecutionEngine>>,
+    }
+
+    nautilus_actor!(StartLatencyFailureActor);
+
+    impl DataActor for StartLatencyFailureActor {
+        fn on_start(&mut self) -> anyhow::Result<()> {
+            self.exec_engine
+                .borrow()
+                .execute(TradingCommand::CancelAllOrders(CancelAllOrders::new(
+                    TraderId::from("TRADER-001"),
+                    None,
+                    StrategyId::from("LATENCY-001"),
+                    InstrumentId::from("ETHUSDT-PERP.BINANCE"),
+                    None,
+                    UUID4::new(),
+                    UnixNanos::new(1),
+                    None,
+                    None,
+                    None,
+                )));
+            anyhow::bail!("synthetic start failure");
+        }
+    }
+
+    #[rstest]
+    fn test_start_trader_exchange_callback_error_stops_clients_once() {
+        let mut engine = create_engine();
+        let venue = Venue::from("BINANCE");
+
+        let stub = StubExecutionClient::new(
+            ClientId::from("STOP-COUNT"),
+            AccountId::from("STOP-COUNT-001"),
+            Venue::from("STOP-COUNT"),
+            OmsType::Netting,
+            None,
+        );
+
+        engine
+            .kernel
+            .exec_engine
+            .borrow_mut()
+            .register_client(Box::new(stub.clone()))
+            .unwrap();
+        engine.venues[&venue]
+            .borrow_mut()
+            .set_latency_model(LatencyModelHandle::new(StaticLatencyModel::new(
+                DurationNanos::ZERO,
+                DurationNanos::ZERO,
+                DurationNanos::ZERO,
+                DurationNanos::MAX,
+            )));
+
+        let actor = StartLatencyFailureActor {
+            core: DataActorCore::new(DataActorConfig {
+                actor_id: Some(ActorId::from("START-LATENCY-001")),
+                ..Default::default()
+            }),
+            exec_engine: Rc::clone(&engine.kernel.exec_engine),
+        };
+
+        engine.add_actor(actor).unwrap();
+
+        let error = engine
+            .run(
+                Some(UnixNanos::new(1)),
+                Some(UnixNanos::new(2)),
+                None,
+                false,
+            )
+            .unwrap_err();
+
+        assert!(
+            error.to_string().contains("synthetic start failure"),
+            "unexpected error: {error:#}"
+        );
+        assert!(engine.kernel.trader.borrow().is_stopped());
+        assert_eq!(stub.stop_count(), 1);
+
+        let retry_run = engine.run(None, None, None, false).unwrap_err();
+        let retry_end = engine.end().unwrap_err();
+        assert!(
+            retry_run
+                .to_string()
+                .contains("Latency arrival timestamp exceeds u64 nanoseconds"),
+            "unexpected error: {retry_run:#}"
+        );
+        assert_eq!(retry_end.to_string(), retry_run.to_string());
+        assert_eq!(stub.stop_count(), 1);
+    }
+
+    #[rstest]
+    fn test_end_reports_latched_callback_failure_after_funding_abort_without_restopping() {
+        let mut engine = create_engine();
+
+        let stub = StubExecutionClient::new(
+            ClientId::from("STOP-COUNT"),
+            AccountId::from("STOP-COUNT-001"),
+            Venue::from("STOP-COUNT"),
+            OmsType::Netting,
+            None,
+        );
+
+        engine
+            .kernel
+            .exec_engine
+            .borrow_mut()
+            .register_client(Box::new(stub.clone()))
+            .unwrap();
+        engine
+            .run(Some(UnixNanos::new(1)), Some(UnixNanos::new(2)), None, true)
+            .unwrap();
+        let _ = engine.fail_funding::<()>("prior funding failure".to_string());
+        let first_error = engine.end().unwrap_err();
+        assert_eq!(first_error.to_string(), "prior funding failure");
+        assert_eq!(stub.stop_count(), 1);
+
+        latch_publication_failure();
+        let callback_error = engine.end().unwrap_err();
+        assert_eq!(
+            callback_error.downcast_ref::<CallbackDispatchError>(),
+            Some(&CallbackDispatchError::PublicationUnwound)
+        );
+        assert_eq!(actor::callback_failure(), None);
+        assert_eq!(stub.stop_count(), 1);
+
+        let retry_error = engine.end().unwrap_err();
+        assert_eq!(retry_error.to_string(), "prior funding failure");
+        assert_eq!(stub.stop_count(), 1);
+    }
+
+    #[rstest]
+    fn test_end_post_stop_callback_error_stops_clients_once() {
+        #[derive(Debug)]
+        struct DiagnosticsCallbackFailureModule;
+
+        impl SimulationModule for DiagnosticsCallbackFailureModule {
+            fn pre_process(&self, _data: &Data) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn process(
+                &self,
+                _ts_now: UnixNanos,
+                _ctx: &ExchangeContext,
+            ) -> anyhow::Result<SimulationModuleResult> {
+                Ok(SimulationModuleResult::NotReady)
+            }
+
+            fn acknowledge(&self, _outcomes: &[AccountAdjustmentOutcome]) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn log_diagnostics(&self) -> anyhow::Result<()> {
+                latch_publication_failure();
+                Ok(())
+            }
+
+            fn reset(&self) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut engine = create_engine_with_modules(vec![SimulationModuleHandle::new(
+            DiagnosticsCallbackFailureModule,
+        )]);
+
+        let stub = StubExecutionClient::new(
+            ClientId::from("STOP-COUNT"),
+            AccountId::from("STOP-COUNT-001"),
+            Venue::from("STOP-COUNT"),
+            OmsType::Netting,
+            None,
+        );
+
+        engine
+            .kernel
+            .exec_engine
+            .borrow_mut()
+            .register_client(Box::new(stub.clone()))
+            .unwrap();
+        engine
+            .run(Some(UnixNanos::new(1)), Some(UnixNanos::new(2)), None, true)
+            .unwrap();
+
+        let error = engine.end().unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<CallbackDispatchError>(),
+            Some(&CallbackDispatchError::PublicationUnwound)
+        );
+        assert_eq!(actor::callback_failure(), None);
+        assert!(engine.kernel.trader.borrow().is_stopped());
+        assert_eq!(stub.stop_count(), 1);
+
+        let retry_error = engine.end().unwrap_err();
+        assert_eq!(
+            retry_error.downcast_ref::<CallbackDispatchError>(),
+            Some(&CallbackDispatchError::PublicationUnwound)
+        );
+        assert_eq!(actor::callback_failure(), None);
+        assert_eq!(stub.stop_count(), 1);
+    }
+
+    #[rstest]
+    fn test_retry_run_after_pre_entry_callback_failure_aborts_cleanly() {
+        let mut engine = create_engine();
+        let venue = Venue::from("BINANCE");
+
+        let stub = StubExecutionClient::new(
+            ClientId::from("STOP-COUNT"),
+            AccountId::from("STOP-COUNT-001"),
+            Venue::from("STOP-COUNT"),
+            OmsType::Netting,
+            None,
+        );
+
+        engine
+            .kernel
+            .exec_engine
+            .borrow_mut()
+            .register_client(Box::new(stub.clone()))
+            .unwrap();
+
+        latch_publication_failure();
+        let first_error = engine
+            .run(Some(UnixNanos::new(1)), Some(UnixNanos::new(2)), None, true)
+            .unwrap_err();
+        assert_eq!(
+            first_error.downcast_ref::<CallbackDispatchError>(),
+            Some(&CallbackDispatchError::PublicationUnwound)
+        );
+        assert_eq!(engine.run_id, None);
+        assert_eq!(stub.stop_count(), 1);
+
+        engine.venues[&venue]
+            .borrow_mut()
+            .set_latency_model(LatencyModelHandle::new(StaticLatencyModel::new(
+                DurationNanos::ZERO,
+                DurationNanos::ZERO,
+                DurationNanos::ZERO,
+                DurationNanos::MAX,
+            )));
+
+        let actor = StartLatencyFailureActor {
+            core: DataActorCore::new(DataActorConfig {
+                actor_id: Some(ActorId::from("RETRY-START-LATENCY-001")),
+                ..Default::default()
+            }),
+            exec_engine: Rc::clone(&engine.kernel.exec_engine),
+        };
+
+        engine.add_actor(actor).unwrap();
+
+        let second_error = engine
+            .run(
+                Some(UnixNanos::new(1)),
+                Some(UnixNanos::new(2)),
+                None,
+                false,
+            )
+            .unwrap_err();
+        assert!(
+            second_error.to_string().contains("synthetic start failure"),
+            "unexpected error: {second_error:#}"
+        );
+        assert!(engine.kernel.trader.borrow().is_stopped());
+        let client_id = engine.exec_clients[0].client_id();
+        assert!(
+            !engine
+                .kernel
+                .exec_engine
+                .borrow()
+                .get_client(&client_id)
+                .unwrap()
+                .is_connected()
+        );
+        assert_eq!(stub.stop_count(), 2);
     }
 
     #[rstest]

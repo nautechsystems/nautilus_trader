@@ -24,7 +24,7 @@ use jiff::{
     civil::{Date, Time, Weekday},
     tz::TimeZone,
 };
-use log::Level;
+use log::{Level, LevelFilter};
 use nautilus_backtest::{
     config::SimulatedVenueConfig,
     exchange::SimulatedExchange,
@@ -53,10 +53,14 @@ use nautilus_model::{
     },
     enums::{AccountType, BookType, MarketStatusAction, OmsType, OrderSide, OrderType},
     events::AccountState,
-    identifiers::{AccountId, InstrumentId, PositionId, StrategyId, TradeId, TraderId, Venue},
+    identifiers::{
+        AccountId, InstrumentId, PositionId, StrategyId, Symbol, TradeId, TraderId, Venue,
+    },
     instruments::{
         CryptoPerpetual, CurrencyPair, Equity, Instrument, InstrumentAny,
-        stubs::{audusd_sim, cfd_gold, crypto_perpetual_ethusdt, equity_aapl, gbpusd_sim},
+        stubs::{
+            audusd_sim, cfd_gold, crypto_perpetual_ethusdt, default_fx_ccy, equity_aapl, gbpusd_sim,
+        },
     },
     orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
     position::Position,
@@ -68,7 +72,7 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use rust_decimal_macros::dec;
 
 use super::{add_fx_position, add_fx_quote, get_exchange, pre_populate_margin_account};
-use crate::start_log_capture;
+use crate::{start_log_capture, start_log_capture_with_level};
 
 #[derive(Clone)]
 struct MockModuleCounts {
@@ -1666,4 +1670,123 @@ fn test_module_lifecycle_hooks(crypto_perpetual_ethusdt: CryptoPerpetual) {
     );
     exchange.borrow_mut().reset().unwrap();
     assert_eq!(counts.reset.get(), 1);
+}
+
+#[rstest]
+fn test_fx_rollover_logs_totals_in_currency_code_order() {
+    let log_capture = start_log_capture_with_level(LevelFilter::Info);
+
+    let pairs = [
+        ("AUD/USD", "T-ROLL-USD", "1.00000"),
+        ("USD/JPY", "T-ROLL-JPY", "100.000"),
+        ("USD/CAD", "T-ROLL-CAD", "1.00000"),
+        ("EUR/AUD", "T-ROLL-AUD", "1.00000"),
+    ];
+
+    let mut raw_cache = Cache::default();
+    let mut instruments = AHashMap::new();
+    let venue = Venue::new("SIM");
+
+    for (symbol, trade_id, price) in pairs {
+        let instrument =
+            InstrumentAny::CurrencyPair(default_fx_ccy(Symbol::from(symbol), Some(venue)));
+        add_fx_position(&mut raw_cache, &instrument, trade_id, "100000", price);
+        instruments.insert(instrument.id(), instrument);
+    }
+
+    let cache = Rc::new(RefCell::new(raw_cache));
+    let exchange = get_exchange(
+        venue,
+        AccountType::Margin,
+        BookType::L1_MBP,
+        Some(cache.clone()),
+    );
+
+    for (symbol, _, price) in pairs {
+        let instrument_id = InstrumentId::new(Symbol::from(symbol), venue);
+        exchange
+            .borrow_mut()
+            .add_instrument(instruments[&instrument_id].clone())
+            .unwrap();
+        add_fx_quote(&exchange, &cache, instrument_id, price, price);
+    }
+
+    let records = [
+        ("AUS", dec!(0.75)),
+        ("CAN", dec!(1.75)),
+        ("EA19", dec!(-0.50)),
+        ("JPN", dec!(-0.10)),
+        ("USA", dec!(1.50)),
+    ]
+    .into_iter()
+    .map(|(location, value)| InterestRateRecord {
+        location: location.to_string(),
+        time: "2020-01".to_string(),
+        value,
+    })
+    .collect();
+
+    let module = FXRolloverInterestModule::new(records);
+
+    let applied_ts = rollover_timestamp(2020, 1, 13);
+    let applied_adjustments =
+        process_rollover(&module, &exchange, &cache, &instruments, applied_ts);
+    assert_eq!(applied_adjustments.len(), 4);
+
+    let unapplied_ts = rollover_timestamp(2020, 1, 14);
+
+    let unapplied_adjustments = {
+        let exchange = exchange.borrow();
+        let cache = cache.borrow();
+
+        let ctx = ExchangeContext {
+            venue,
+            base_currency: None,
+            instruments: &instruments,
+            matching_engines: exchange.get_matching_engines(),
+            cache: &cache,
+        };
+
+        match module.process(unapplied_ts, &ctx).unwrap() {
+            SimulationModuleResult::Completed(adjustments) => adjustments,
+            SimulationModuleResult::NotReady => panic!("expected rollover adjustments"),
+        }
+    };
+
+    assert_eq!(unapplied_adjustments.len(), 4);
+
+    let outcomes: Vec<_> = unapplied_adjustments
+        .iter()
+        .map(|amount| {
+            AccountAdjustmentOutcome::Failed(AccountAdjustmentError::MissingBalance(
+                amount.currency,
+            ))
+        })
+        .collect();
+
+    module.acknowledge(&outcomes).unwrap();
+
+    module.log_diagnostics().unwrap();
+
+    let expected_totals =
+        "Rollover interest (totals): -3.42 AUD, -0.68 CAD, 438 JPY, -2.05 USD".to_string();
+    let expected_unapplied =
+        "Rollover interest (unapplied totals): -3.42 AUD, -0.68 CAD, 438 JPY, -2.05 USD"
+            .to_string();
+
+    let info_messages: Vec<_> = log_capture
+        .messages()
+        .into_iter()
+        .filter(|(level, _)| *level == Level::Info)
+        .map(|(_, message)| message)
+        .collect();
+
+    assert!(
+        info_messages.contains(&expected_totals),
+        "expected {expected_totals:?} in {info_messages:?}"
+    );
+    assert!(
+        info_messages.contains(&expected_unapplied),
+        "expected {expected_unapplied:?} in {info_messages:?}"
+    );
 }

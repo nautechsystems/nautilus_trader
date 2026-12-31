@@ -13,22 +13,29 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+use std::{cell::Cell, rc::Rc};
+
 use nautilus_backtest::{
     config::{BacktestEngineConfig, SimulatedVenueConfig},
     engine::BacktestEngine,
 };
 use nautilus_common::{
+    clients::DataClient,
     component::Component,
     msgbus::{self, TypedHandler},
 };
 use nautilus_core::UnixNanos;
-use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
+use nautilus_data::client::DataClientAdapter;
+use nautilus_execution::{
+    engine::stubs::StubExecutionClient,
+    models::fee::{FeeModelAny, MakerTakerFeeModel},
+};
 use nautilus_model::{
     accounts::{Account, AccountAny},
     data::{Data, FundingRateUpdate, MarkPriceUpdate},
     enums::{AccountType, BookType, OmsType, PositionAdjustmentType},
     events::AccountState,
-    identifiers::{InstrumentId, Venue},
+    identifiers::{AccountId, ClientId, InstrumentId, Venue},
     instruments::{CryptoPerpetual, Instrument, InstrumentAny, stubs::crypto_perpetual_ethusdt},
     types::{Currency, Money, Price, Quantity},
 };
@@ -421,6 +428,7 @@ fn test_run_retries_funding_after_same_timestamp_mark_price() {
 #[rstest]
 fn test_run_stops_on_unpriced_funding_boundary() {
     let (mut engine, instrument_id) = create_inverse_funding_engine();
+    let (exec_client, data_stop_count) = register_stop_counting_clients(&engine);
     let boundary = UnixNanos::from(3_000_000_000);
     let data = vec![
         quote_with_size(instrument_id, "10000.0", "10001.0", "100000", 1_000_000_000),
@@ -445,6 +453,7 @@ fn test_run_stops_on_unpriced_funding_boundary() {
 
     let first_error = engine.run(None, None, None, false).unwrap_err();
     let second_error = engine.run(None, None, None, false).unwrap_err();
+    let end_error = engine.end().unwrap_err();
 
     assert!(
         first_error
@@ -453,13 +462,17 @@ fn test_run_stops_on_unpriced_funding_boundary() {
         "unexpected error: {first_error:#}"
     );
     assert_eq!(second_error.to_string(), first_error.to_string());
+    assert_eq!(end_error.to_string(), first_error.to_string());
     assert!(engine.kernel().trader.borrow().is_stopped());
     assert_eq!(engine.backtest_end(), Some(boundary));
+    assert_eq!(exec_client.stop_count(), 1);
+    assert_eq!(data_stop_count.get(), 1);
 }
 
 #[rstest]
 fn test_end_stops_on_unpriced_funding_boundary() {
     let (mut engine, instrument_id) = create_inverse_funding_engine();
+    let (exec_client, data_stop_count) = register_stop_counting_clients(&engine);
     let boundary = UnixNanos::from(4_000_000_000);
     let data = vec![
         quote_with_size(instrument_id, "10000.0", "10001.0", "100000", 1_000_000_000),
@@ -483,8 +496,12 @@ fn test_end_stops_on_unpriced_funding_boundary() {
     engine
         .run(None, Some(UnixNanos::from(5_000_000_000)), None, true)
         .unwrap();
+    assert_eq!(exec_client.stop_count(), 0);
+    assert_eq!(data_stop_count.get(), 0);
 
     let end_error = engine.end().unwrap_err();
+    assert_eq!(exec_client.stop_count(), 1);
+    assert_eq!(data_stop_count.get(), 1);
 
     let error = engine.run(None, None, None, false).unwrap_err();
 
@@ -501,6 +518,8 @@ fn test_end_stops_on_unpriced_funding_boundary() {
 
     let retry_error = engine.end().unwrap_err();
     assert_eq!(retry_error.to_string(), end_error.to_string());
+    assert_eq!(exec_client.stop_count(), 1);
+    assert_eq!(data_stop_count.get(), 1);
 }
 
 #[rstest]
@@ -610,4 +629,86 @@ fn create_inverse_funding_engine() -> (BacktestEngine, InstrumentId) {
         ))
         .unwrap();
     (engine, instrument_id)
+}
+
+#[derive(Debug)]
+struct StopCountingDataClient {
+    client_id: ClientId,
+    venue: Venue,
+    stop_count: Rc<Cell<usize>>,
+}
+
+impl DataClient for StopCountingDataClient {
+    fn client_id(&self) -> ClientId {
+        self.client_id
+    }
+
+    fn venue(&self) -> Option<Venue> {
+        Some(self.venue)
+    }
+
+    fn start(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn stop(&mut self) -> anyhow::Result<()> {
+        self.stop_count.set(self.stop_count.get() + 1);
+        Ok(())
+    }
+
+    fn reset(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn dispose(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn is_connected(&self) -> bool {
+        true
+    }
+
+    fn is_disconnected(&self) -> bool {
+        false
+    }
+}
+
+fn register_stop_counting_clients(
+    engine: &BacktestEngine,
+) -> (StubExecutionClient, Rc<Cell<usize>>) {
+    let client_id = ClientId::from("STOP-COUNT");
+    let venue = Venue::from("STOP-COUNT");
+
+    let exec_client = StubExecutionClient::new(
+        client_id,
+        AccountId::from("STOP-COUNT-001"),
+        venue,
+        OmsType::Netting,
+        None,
+    );
+
+    engine
+        .kernel()
+        .exec_engine
+        .borrow_mut()
+        .register_client(Box::new(exec_client.clone()))
+        .unwrap();
+
+    let data_stop_count = Rc::new(Cell::new(0));
+
+    let data_client = StopCountingDataClient {
+        client_id,
+        venue,
+        stop_count: Rc::clone(&data_stop_count),
+    };
+
+    let adapter =
+        DataClientAdapter::new(client_id, Some(venue), false, false, Box::new(data_client));
+    engine
+        .kernel()
+        .data_engine
+        .borrow_mut()
+        .register_client(adapter, Some(venue));
+
+    (exec_client, data_stop_count)
 }
