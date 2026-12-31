@@ -460,6 +460,8 @@ pub enum StopOrderAny {
 }
 
 impl StopOrderAny {
+    /// Returns the activation price when set on an unactivated trailing stop, otherwise the stop
+    /// trigger price.
     #[must_use]
     pub fn stop_px(&self) -> Option<Price> {
         match self {
@@ -467,8 +469,20 @@ impl StopOrderAny {
             Self::MarketIfTouched(o) => Some(o.trigger_price),
             Self::StopLimit(o) => Some(o.trigger_price),
             Self::StopMarket(o) => Some(o.trigger_price),
-            Self::TrailingStopLimit(o) => o.activation_price.or(o.trigger_price),
-            Self::TrailingStopMarket(o) => o.activation_price.or(o.trigger_price),
+            Self::TrailingStopLimit(o) => {
+                if o.is_activated {
+                    o.trigger_price
+                } else {
+                    o.activation_price.or(o.trigger_price)
+                }
+            }
+            Self::TrailingStopMarket(o) => {
+                if o.is_activated {
+                    o.trigger_price
+                } else {
+                    o.activation_price.or(o.trigger_price)
+                }
+            }
         }
     }
 }
@@ -1204,6 +1218,58 @@ mod tests {
         // Check stop price accessor
         let stop_px = stop_order_any.stop_px();
         assert_eq!(stop_px, Some(Price::new(100.0, 2)));
+    }
+
+    #[rstest]
+    #[case::trailing_stop_market(OrderType::TrailingStopMarket)]
+    #[case::trailing_stop_limit(OrderType::TrailingStopLimit)]
+    fn test_stop_order_any_stop_px_trailing_stop_activation(#[case] order_type: OrderType) {
+        let activation_price = Price::from("105.00");
+        let trigger_price = Price::from("102.00");
+
+        let mut builder = OrderTestBuilder::new(order_type);
+        builder
+            .instrument_id(InstrumentId::from("BTC-USDT.BINANCE"))
+            .quantity(Quantity::from(10))
+            .activation_price(activation_price)
+            .trigger_price(trigger_price)
+            .trigger_type(TriggerType::LastPrice)
+            .trailing_offset(dec!(1))
+            .trailing_offset_type(TrailingOffsetType::Price);
+
+        if order_type == OrderType::TrailingStopLimit {
+            builder.price(Price::from("101.00")).limit_offset(dec!(1));
+        }
+
+        let order = builder.build();
+        let mut stop_order = StopOrderAny::try_from(order).unwrap();
+
+        assert_eq!(stop_order.stop_px(), Some(activation_price));
+
+        let mut unactivated_no_activation = stop_order.clone();
+        match &mut unactivated_no_activation {
+            StopOrderAny::TrailingStopMarket(inner) => inner.activation_price = None,
+            StopOrderAny::TrailingStopLimit(inner) => inner.activation_price = None,
+            _ => unreachable!(),
+        }
+
+        assert_eq!(unactivated_no_activation.stop_px(), Some(trigger_price));
+
+        match &mut stop_order {
+            StopOrderAny::TrailingStopMarket(inner) => inner.set_activated(),
+            StopOrderAny::TrailingStopLimit(inner) => inner.set_activated(),
+            _ => unreachable!(),
+        }
+
+        assert_eq!(stop_order.stop_px(), Some(trigger_price));
+
+        match &mut stop_order {
+            StopOrderAny::TrailingStopMarket(inner) => inner.trigger_price = None,
+            StopOrderAny::TrailingStopLimit(inner) => inner.trigger_price = None,
+            _ => unreachable!(),
+        }
+
+        assert_eq!(stop_order.stop_px(), None);
     }
 
     #[rstest]

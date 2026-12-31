@@ -56,6 +56,12 @@ Released on TBD (UTC).
 - Fixed Python `@customdataclass` JSON, Arrow, and Parquet catalog round trips for `Decimal` fields
 - Fixed recurring calendar time bar schedules drifting off the calendar grid (#6002), thanks @faysou
 - Fixed reconciliation replacing valid fills after position flips (#6003), thanks @yutianjiang39
+- Fixed `next_bid_price` and `next_ask_price` to return `None` on decimal overflow without a tick scheme
+- Fixed `SyntheticInstrument` to return a validation error for `price_precision` 128 without `defi`
+- Fixed `AccountState::has_same_balances_and_margins` to compare all values and counts per key
+- Fixed `NautilusDataType` round trips for custom type names beginning with `Custom:`
+- Fixed FFI `quote_tick_eq` aborting on unequal quotes instead of returning `0`
+- Fixed `StopOrderAny::stop_px` returning `activation_price` after trailing stop activation
 - Fixed Binance Spot sending `icebergQty` when `display_qty` is not below the order quantity
 - Fixed Binance book snapshot and bulk instrument requests hanging on failure or cancellation
 - Fixed Binance trade, bar, and open interest requests hanging on failure or cancellation

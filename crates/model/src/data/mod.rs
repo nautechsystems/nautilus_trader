@@ -199,10 +199,13 @@ impl FromStr for NautilusDataType {
     type Err = anyhow::Error;
 
     fn from_str(s: &str) -> anyhow::Result<Self> {
+        if let Some(type_name) = s.strip_prefix("Custom:") {
+            return Ok(Self::Custom {
+                type_name: type_name.to_string(),
+            });
+        }
+
         match s {
-            custom if custom.starts_with("Custom:") => Ok(Self::Custom {
-                type_name: custom.trim_start_matches("Custom:").to_string(),
-            }),
             "Instrument" | "instruments" | "instrument" => Ok(Self::Instrument),
             "QuoteTick" | "quotes" | "quote" | "quote_tick" => Ok(Self::QuoteTick),
             "TradeTick" | "trades" | "trade" | "trade_tick" => Ok(Self::TradeTick),
@@ -1288,6 +1291,12 @@ mod tests {
             type_name: "Example".to_string()
         },
         "Custom:Example"
+    )]
+    #[case(
+        NautilusDataType::Custom {
+            type_name: "Custom:Foo".to_string()
+        },
+        "Custom:Custom:Foo"
     )]
     fn nautilus_data_type_display_from_str_roundtrips(
         #[case] nautilus_data_type: NautilusDataType,
