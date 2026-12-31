@@ -15,7 +15,7 @@
 
 //! Core Databento historical client for both Rust and Python usage.
 
-use std::{fmt::Debug, fs, num::NonZeroU64, path::PathBuf, str::FromStr, sync::Arc};
+use std::{fmt::Debug, num::NonZeroU64, path::PathBuf, str::FromStr, sync::Arc};
 
 use ahash::{AHashMap, AHashSet};
 use databento::{
@@ -37,7 +37,10 @@ use reqwest::{ClientBuilder, Url, redirect::Policy};
 use tokio::io::AsyncReadExt;
 
 use crate::{
-    common::{Credential, get_date_time_range, ohlcv_schema_from_aggregation},
+    common::{
+        Credential, build_publisher_venue_map, get_date_time_range, load_publishers,
+        ohlcv_schema_from_aggregation,
+    },
     decode::{
         MboDeltaBuffer, decode_imbalance_msg, decode_instrument_def_msg, decode_mbo_msg,
         decode_mbp10_msg, decode_record, decode_statistics_msg, decode_status_msg,
@@ -47,7 +50,7 @@ use crate::{
         MetadataCache, check_consistent_symbology, decode_nautilus_instrument_id,
         infer_symbology_type, nautilus_symbol, raw_symbol,
     },
-    types::{DatabentoImbalance, DatabentoPublisher, DatabentoStatistics, PublisherId},
+    types::{DatabentoImbalance, DatabentoStatistics, PublisherId},
 };
 
 /// Core Databento historical client for fetching historical market data.
@@ -186,13 +189,8 @@ impl DatabentoHistoricalClient {
             .build()
             .map_err(|e| anyhow::anyhow!("Failed to build client: {e}"))?;
 
-        let file_content = fs::read_to_string(publishers_filepath)?;
-        let publishers_vec: Vec<DatabentoPublisher> = serde_json::from_str(&file_content)?;
-
-        let publisher_venue_map = publishers_vec
-            .into_iter()
-            .map(|p| (p.publisher_id, Venue::from(p.venue.as_str())))
-            .collect::<IndexMap<u16, Venue>>();
+        let publishers = load_publishers(publishers_filepath)?;
+        let publisher_venue_map = build_publisher_venue_map(&publishers);
 
         Ok(Self {
             clock,
@@ -301,36 +299,10 @@ impl DatabentoHistoricalClient {
         &self,
         params: RangeQueryParams,
     ) -> anyhow::Result<Vec<InstrumentAny>> {
-        let (raw_symbols, requested_symbols) = self.prepare_symbols(&params);
-        let symbols: Vec<&str> = raw_symbols.iter().map(String::as_str).collect();
-        check_consistent_symbology(&symbols)?;
+        let (mut decoder, mut metadata_cache, requested_symbols) = self
+            .open_range_decoder(params, dbn::Schema::Definition)
+            .await?;
 
-        let first_symbol = params
-            .symbols
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("No symbols provided"))?;
-        let stype_in = infer_symbology_type(first_symbol);
-        let end = params.end.unwrap_or_else(|| self.clock.get_time_ns());
-        let time_range = get_date_time_range(params.start, end)?;
-
-        let range_params = GetRangeParams::builder()
-            .dataset(params.dataset)
-            .date_time_range(time_range)
-            .symbols(symbols)
-            .stype_in(stype_in)
-            .schema(dbn::Schema::Definition)
-            .maybe_limit(params.limit.and_then(NonZeroU64::new))
-            .build();
-
-        let mut client = (*self.inner).clone();
-        let mut decoder = client
-            .timeseries()
-            .get_range(&range_params)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to get range: {e}"))?;
-
-        let metadata = decoder.metadata().clone();
-        let mut metadata_cache = MetadataCache::new(metadata);
         let mut instruments = Vec::new();
         let mut futures_symbols = Vec::new();
 
@@ -416,58 +388,32 @@ impl DatabentoHistoricalClient {
         params: RangeQueryParams,
         schema: Option<String>,
     ) -> anyhow::Result<Vec<QuoteTick>> {
-        let (raw_symbols, requested_symbols) = self.prepare_symbols(&params);
-        let symbols: Vec<&str> = raw_symbols.iter().map(String::as_str).collect();
-        check_consistent_symbology(&symbols)?;
-
-        let first_symbol = params
-            .symbols
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("No symbols provided"))?;
-        let stype_in = infer_symbology_type(first_symbol);
-        let end = params.end.unwrap_or_else(|| self.clock.get_time_ns());
-        let time_range = get_date_time_range(params.start, end)?;
-        let schema = schema.unwrap_or_else(|| "mbp-1".to_string());
-        let dbn_schema = dbn::Schema::from_str(&schema)?;
-
-        match dbn_schema {
-            dbn::Schema::Mbp1
-            | dbn::Schema::Tbbo
-            | dbn::Schema::Bbo1S
-            | dbn::Schema::Bbo1M
-            | dbn::Schema::Cmbp1
-            | dbn::Schema::Tcbbo
-            | dbn::Schema::Cbbo1S
-            | dbn::Schema::Cbbo1M => (),
-            _ => anyhow::bail!(
-                "Invalid schema. Must be one of: mbp-1, tbbo, bbo-1s, bbo-1m, cmbp-1, tcbbo, cbbo-1s, cbbo-1m"
-            ),
-        }
-
-        let range_params = GetRangeParams::builder()
-            .dataset(params.dataset)
-            .date_time_range(time_range)
-            .symbols(symbols)
-            .stype_in(stype_in)
-            .schema(dbn_schema)
-            .maybe_limit(params.limit.and_then(NonZeroU64::new))
-            .build();
-
         let price_precision_arg = params.price_precision;
 
-        let mut client = (*self.inner).clone();
-        let mut decoder = client
-            .timeseries()
-            .get_range(&range_params)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to get range: {e}"))?;
+        let (mut decoder, mut metadata_cache, requested_symbols, dbn_schema) = self
+            .open_range_decoder_with_schema(params, || {
+                let schema = schema.unwrap_or_else(|| "mbp-1".to_string());
+                let dbn_schema = dbn::Schema::from_str(&schema)?;
+                match dbn_schema {
+                    dbn::Schema::Mbp1
+                    | dbn::Schema::Tbbo
+                    | dbn::Schema::Bbo1S
+                    | dbn::Schema::Bbo1M
+                    | dbn::Schema::Cmbp1
+                    | dbn::Schema::Tcbbo
+                    | dbn::Schema::Cbbo1S
+                    | dbn::Schema::Cbbo1M => Ok(dbn_schema),
+                    _ => anyhow::bail!(
+                        "Invalid schema. Must be one of: mbp-1, tbbo, bbo-1s, bbo-1m, cmbp-1, tcbbo, cbbo-1s, cbbo-1m"
+                    ),
+                }
+            })
+            .await?;
 
-        let metadata = decoder.metadata().clone();
-        let mut metadata_cache = MetadataCache::new(metadata);
         let mut precision_cache = AHashMap::new();
         let mut result: Vec<QuoteTick> = Vec::new();
 
-        let mut process_record = |record: dbn::RecordRef| -> anyhow::Result<()> {
+        let process_record = |record: dbn::RecordRef<'_>| -> anyhow::Result<()> {
             let instrument_id =
                 self.instrument_id(&record, &mut metadata_cache, &requested_symbols)?;
             let price_precision = self.resolve_cached_price_precision(
@@ -495,39 +441,25 @@ impl DatabentoHistoricalClient {
 
         match dbn_schema {
             dbn::Schema::Mbp1 => {
-                while let Some((record, _)) = next_record::<_, dbn::Mbp1Msg>(&mut decoder).await? {
-                    process_record(record)?;
-                }
+                for_each_record::<_, dbn::Mbp1Msg, _>(&mut decoder, process_record).await?;
             }
             dbn::Schema::Tbbo => {
-                while let Some((record, _)) = next_record::<_, dbn::TbboMsg>(&mut decoder).await? {
-                    process_record(record)?;
-                }
+                for_each_record::<_, dbn::TbboMsg, _>(&mut decoder, process_record).await?;
             }
             dbn::Schema::Cmbp1 => {
-                while let Some((record, _)) = next_record::<_, dbn::Cmbp1Msg>(&mut decoder).await? {
-                    process_record(record)?;
-                }
+                for_each_record::<_, dbn::Cmbp1Msg, _>(&mut decoder, process_record).await?;
             }
             dbn::Schema::Tcbbo => {
-                while let Some((record, _)) = next_record::<_, dbn::TcbboMsg>(&mut decoder).await? {
-                    process_record(record)?;
-                }
+                for_each_record::<_, dbn::TcbboMsg, _>(&mut decoder, process_record).await?;
             }
             dbn::Schema::Bbo1M => {
-                while let Some((record, _)) = next_record::<_, dbn::Bbo1MMsg>(&mut decoder).await? {
-                    process_record(record)?;
-                }
+                for_each_record::<_, dbn::Bbo1MMsg, _>(&mut decoder, process_record).await?;
             }
             dbn::Schema::Bbo1S => {
-                while let Some((record, _)) = next_record::<_, dbn::Bbo1SMsg>(&mut decoder).await? {
-                    process_record(record)?;
-                }
+                for_each_record::<_, dbn::Bbo1SMsg, _>(&mut decoder, process_record).await?;
             }
             dbn::Schema::Cbbo1S | dbn::Schema::Cbbo1M => {
-                while let Some((record, _)) = next_record::<_, dbn::CbboMsg>(&mut decoder).await? {
-                    process_record(record)?;
-                }
+                for_each_record::<_, dbn::CbboMsg, _>(&mut decoder, process_record).await?;
             }
             _ => anyhow::bail!("Invalid schema {dbn_schema}"),
         }
@@ -545,48 +477,23 @@ impl DatabentoHistoricalClient {
         params: RangeQueryParams,
         depth: Option<usize>,
     ) -> anyhow::Result<Vec<OrderBookDepth>> {
-        let (raw_symbols, requested_symbols) = self.prepare_symbols(&params);
-        let symbols: Vec<&str> = raw_symbols.iter().map(String::as_str).collect();
-        check_consistent_symbology(&symbols)?;
-
-        let first_symbol = params
-            .symbols
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("No symbols provided"))?;
-        let stype_in = infer_symbology_type(first_symbol);
-        let end = params.end.unwrap_or_else(|| self.clock.get_time_ns());
-        let time_range = get_date_time_range(params.start, end)?;
-
-        // For now, only support MBP_10 schema for depth 10
-        let _depth = depth.unwrap_or(10);
-        if _depth != 10 {
-            anyhow::bail!("Only depth=10 is currently supported for order book depths");
-        }
-
-        let range_params = GetRangeParams::builder()
-            .dataset(params.dataset)
-            .date_time_range(time_range)
-            .symbols(symbols)
-            .stype_in(stype_in)
-            .schema(dbn::Schema::Mbp10)
-            .maybe_limit(params.limit.and_then(NonZeroU64::new))
-            .build();
-
         let price_precision_arg = params.price_precision;
 
-        let mut client = (*self.inner).clone();
-        let mut decoder = client
-            .timeseries()
-            .get_range(&range_params)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to get range: {e}"))?;
+        let (mut decoder, mut metadata_cache, requested_symbols, _) = self
+            .open_range_decoder_with_schema(params, || {
+                // Only support MBP_10 schema for depth 10
+                if depth.unwrap_or(10) != 10 {
+                    anyhow::bail!("Only depth=10 is currently supported for order book depths");
+                }
 
-        let metadata = decoder.metadata().clone();
-        let mut metadata_cache = MetadataCache::new(metadata);
+                Ok(dbn::Schema::Mbp10)
+            })
+            .await?;
+
         let mut precision_cache = AHashMap::new();
         let mut result: Vec<OrderBookDepth> = Vec::new();
 
-        let mut process_record = |record: dbn::RecordRef| -> anyhow::Result<()> {
+        while let Some((record, msg)) = next_record::<_, dbn::Mbp10Msg>(&mut decoder).await? {
             let instrument_id =
                 self.instrument_id(&record, &mut metadata_cache, &requested_symbols)?;
             let price_precision = self.resolve_cached_price_precision(
@@ -595,16 +502,8 @@ impl DatabentoHistoricalClient {
                 &mut precision_cache,
             )?;
 
-            if let Some(msg) = record.get::<dbn::Mbp10Msg>() {
-                let depth = decode_mbp10_msg(msg, instrument_id, price_precision, None)?;
-                result.push(depth);
-            }
-
-            Ok(())
-        };
-
-        while let Some((record, _)) = next_record::<_, dbn::Mbp10Msg>(&mut decoder).await? {
-            process_record(record)?;
+            let depth = decode_mbp10_msg(msg, instrument_id, price_precision, None)?;
+            result.push(depth);
         }
 
         Ok(result)
@@ -619,43 +518,15 @@ impl DatabentoHistoricalClient {
         &self,
         params: RangeQueryParams,
     ) -> anyhow::Result<Vec<OrderBookDelta>> {
-        let (raw_symbols, requested_symbols) = self.prepare_symbols(&params);
-        let symbols: Vec<&str> = raw_symbols.iter().map(String::as_str).collect();
-        check_consistent_symbology(&symbols)?;
-
-        let first_symbol = params
-            .symbols
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("No symbols provided"))?;
-        let stype_in = infer_symbology_type(first_symbol);
-        let end = params.end.unwrap_or_else(|| self.clock.get_time_ns());
-        let time_range = get_date_time_range(params.start, end)?;
-
-        let range_params = GetRangeParams::builder()
-            .dataset(params.dataset)
-            .date_time_range(time_range)
-            .symbols(symbols)
-            .stype_in(stype_in)
-            .schema(dbn::Schema::Mbo)
-            .maybe_limit(params.limit.and_then(NonZeroU64::new))
-            .build();
-
         let price_precision_arg = params.price_precision;
+        let (mut decoder, mut metadata_cache, requested_symbols) =
+            self.open_range_decoder(params, dbn::Schema::Mbo).await?;
 
-        let mut client = (*self.inner).clone();
-        let mut decoder = client
-            .timeseries()
-            .get_range(&range_params)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to get range: {e}"))?;
-
-        let metadata = decoder.metadata().clone();
-        let mut metadata_cache = MetadataCache::new(metadata);
         let mut precision_cache = AHashMap::new();
         let mut result: Vec<OrderBookDelta> = Vec::new();
         let mut delta_buffer = MboDeltaBuffer::default();
 
-        let mut process_record = |record: dbn::RecordRef| -> anyhow::Result<()> {
+        while let Some((record, msg)) = next_record::<_, dbn::MboMsg>(&mut decoder).await? {
             let instrument_id =
                 self.instrument_id(&record, &mut metadata_cache, &requested_symbols)?;
             let price_precision = self.resolve_cached_price_precision(
@@ -664,20 +535,12 @@ impl DatabentoHistoricalClient {
                 &mut precision_cache,
             )?;
 
-            if let Some(msg) = record.get::<dbn::MboMsg>() {
-                let (delta, _trade) =
-                    decode_mbo_msg(msg, instrument_id, price_precision, None, false)?;
-                delta_buffer.push(msg, instrument_id, delta);
-                while let Some(delta) = delta_buffer.pop_ready() {
-                    result.push(delta);
-                }
+            let (delta, _trade) = decode_mbo_msg(msg, instrument_id, price_precision, None, false)?;
+            delta_buffer.push(msg, instrument_id, delta);
+
+            while let Some(delta) = delta_buffer.pop_ready() {
+                result.push(delta);
             }
-
-            Ok(())
-        };
-
-        while let Some((record, _)) = next_record::<_, dbn::MboMsg>(&mut decoder).await? {
-            process_record(record)?;
         }
 
         delta_buffer.finish();
@@ -698,55 +561,29 @@ impl DatabentoHistoricalClient {
         params: RangeQueryParams,
         schema: Option<String>,
     ) -> anyhow::Result<Vec<TradeTick>> {
-        let (raw_symbols, requested_symbols) = self.prepare_symbols(&params);
-        let symbols: Vec<&str> = raw_symbols.iter().map(String::as_str).collect();
-        check_consistent_symbology(&symbols)?;
-
-        let first_symbol = params
-            .symbols
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("No symbols provided"))?;
-        let stype_in = infer_symbology_type(first_symbol);
-        let end = params.end.unwrap_or_else(|| self.clock.get_time_ns());
-        let time_range = get_date_time_range(params.start, end)?;
-        let schema = schema.unwrap_or_else(|| "trades".to_string());
-        let dbn_schema = dbn::Schema::from_str(&schema)?;
-
-        match dbn_schema {
-            dbn::Schema::Trades
-            | dbn::Schema::Tbbo
-            | dbn::Schema::Tcbbo
-            | dbn::Schema::Mbp1
-            | dbn::Schema::Cmbp1 => (),
-            _ => {
-                anyhow::bail!("Invalid schema. Must be one of: trades, tbbo, tcbbo, mbp-1, cmbp-1")
-            }
-        }
-
-        let range_params = GetRangeParams::builder()
-            .dataset(params.dataset)
-            .date_time_range(time_range)
-            .symbols(symbols)
-            .stype_in(stype_in)
-            .schema(dbn_schema)
-            .maybe_limit(params.limit.and_then(NonZeroU64::new))
-            .build();
-
         let price_precision_arg = params.price_precision;
 
-        let mut client = (*self.inner).clone();
-        let mut decoder = client
-            .timeseries()
-            .get_range(&range_params)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to get range: {e}"))?;
+        let (mut decoder, mut metadata_cache, requested_symbols, dbn_schema) = self
+            .open_range_decoder_with_schema(params, || {
+                let schema = schema.unwrap_or_else(|| "trades".to_string());
+                let dbn_schema = dbn::Schema::from_str(&schema)?;
+                match dbn_schema {
+                    dbn::Schema::Trades
+                    | dbn::Schema::Tbbo
+                    | dbn::Schema::Tcbbo
+                    | dbn::Schema::Mbp1
+                    | dbn::Schema::Cmbp1 => Ok(dbn_schema),
+                    _ => anyhow::bail!(
+                        "Invalid schema. Must be one of: trades, tbbo, tcbbo, mbp-1, cmbp-1"
+                    ),
+                }
+            })
+            .await?;
 
-        let metadata = decoder.metadata().clone();
-        let mut metadata_cache = MetadataCache::new(metadata);
         let mut precision_cache = AHashMap::new();
         let mut result: Vec<TradeTick> = Vec::new();
 
-        let mut process_record = |record: dbn::RecordRef| -> anyhow::Result<()> {
+        let process_record = |record: dbn::RecordRef<'_>| -> anyhow::Result<()> {
             let instrument_id =
                 self.instrument_id(&record, &mut metadata_cache, &requested_symbols)?;
             let price_precision = self.resolve_cached_price_precision(
@@ -761,10 +598,7 @@ impl DatabentoHistoricalClient {
             match (data, data2) {
                 (Some(Data::Trade(trade)), _) | (_, Some(Data::Trade(trade))) => result.push(trade),
                 (Some(_) | None, None) => {}
-                (None, Some(data)) => {
-                    anyhow::bail!("Invalid data element not `TradeTick`, was {data:?}")
-                }
-                (Some(data), Some(_)) => {
+                (None, Some(data)) | (Some(data), Some(_)) => {
                     anyhow::bail!("Invalid data element not `TradeTick`, was {data:?}")
                 }
             }
@@ -773,29 +607,19 @@ impl DatabentoHistoricalClient {
 
         match dbn_schema {
             dbn::Schema::Trades => {
-                while let Some((record, _)) = next_record::<_, dbn::TradeMsg>(&mut decoder).await? {
-                    process_record(record)?;
-                }
+                for_each_record::<_, dbn::TradeMsg, _>(&mut decoder, process_record).await?;
             }
             dbn::Schema::Mbp1 => {
-                while let Some((record, _)) = next_record::<_, dbn::Mbp1Msg>(&mut decoder).await? {
-                    process_record(record)?;
-                }
+                for_each_record::<_, dbn::Mbp1Msg, _>(&mut decoder, process_record).await?;
             }
             dbn::Schema::Tbbo => {
-                while let Some((record, _)) = next_record::<_, dbn::TbboMsg>(&mut decoder).await? {
-                    process_record(record)?;
-                }
+                for_each_record::<_, dbn::TbboMsg, _>(&mut decoder, process_record).await?;
             }
             dbn::Schema::Cmbp1 => {
-                while let Some((record, _)) = next_record::<_, dbn::Cmbp1Msg>(&mut decoder).await? {
-                    process_record(record)?;
-                }
+                for_each_record::<_, dbn::Cmbp1Msg, _>(&mut decoder, process_record).await?;
             }
             dbn::Schema::Tcbbo => {
-                while let Some((record, _)) = next_record::<_, dbn::TcbboMsg>(&mut decoder).await? {
-                    process_record(record)?;
-                }
+                for_each_record::<_, dbn::TcbboMsg, _>(&mut decoder, process_record).await?;
             }
             _ => anyhow::bail!("Invalid schema {dbn_schema}"),
         }
@@ -814,40 +638,11 @@ impl DatabentoHistoricalClient {
         aggregation: BarAggregation,
         timestamp_on_close: bool,
     ) -> anyhow::Result<Vec<Bar>> {
-        let (raw_symbols, requested_symbols) = self.prepare_symbols(&params);
-        let symbols: Vec<&str> = raw_symbols.iter().map(String::as_str).collect();
-        check_consistent_symbology(&symbols)?;
-
-        let first_symbol = params
-            .symbols
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("No symbols provided"))?;
-        let stype_in = infer_symbology_type(first_symbol);
-        let schema = ohlcv_schema_from_aggregation(aggregation)?;
-
-        let end = params.end.unwrap_or_else(|| self.clock.get_time_ns());
-        let time_range = get_date_time_range(params.start, end)?;
-
-        let range_params = GetRangeParams::builder()
-            .dataset(params.dataset)
-            .date_time_range(time_range)
-            .symbols(symbols)
-            .stype_in(stype_in)
-            .schema(schema)
-            .maybe_limit(params.limit.and_then(NonZeroU64::new))
-            .build();
-
         let price_precision_arg = params.price_precision;
+        let (mut decoder, mut metadata_cache, requested_symbols, _) = self
+            .open_range_decoder_with_schema(params, || ohlcv_schema_from_aggregation(aggregation))
+            .await?;
 
-        let mut client = (*self.inner).clone();
-        let mut decoder = client
-            .timeseries()
-            .get_range(&range_params)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to get range: {e}"))?;
-
-        let metadata = decoder.metadata().clone();
-        let mut metadata_cache = MetadataCache::new(metadata);
         let mut precision_cache = AHashMap::new();
         let mut result: Vec<Bar> = Vec::new();
 
@@ -870,9 +665,7 @@ impl DatabentoHistoricalClient {
             )?;
 
             match data {
-                Some(Data::Bar(bar)) => {
-                    result.push(bar);
-                }
+                Some(Data::Bar(bar)) => result.push(bar),
                 _ => anyhow::bail!("Invalid data element not `Bar`, was {data:?}"),
             }
         }
@@ -889,38 +682,11 @@ impl DatabentoHistoricalClient {
         &self,
         params: RangeQueryParams,
     ) -> anyhow::Result<Vec<DatabentoImbalance>> {
-        let (raw_symbols, requested_symbols) = self.prepare_symbols(&params);
-        let symbols: Vec<&str> = raw_symbols.iter().map(String::as_str).collect();
-        check_consistent_symbology(&symbols)?;
-
-        let first_symbol = params
-            .symbols
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("No symbols provided"))?;
-        let stype_in = infer_symbology_type(first_symbol);
-        let end = params.end.unwrap_or_else(|| self.clock.get_time_ns());
-        let time_range = get_date_time_range(params.start, end)?;
-
-        let range_params = GetRangeParams::builder()
-            .dataset(params.dataset)
-            .date_time_range(time_range)
-            .symbols(symbols)
-            .stype_in(stype_in)
-            .schema(dbn::Schema::Imbalance)
-            .maybe_limit(params.limit.and_then(NonZeroU64::new))
-            .build();
-
         let price_precision_arg = params.price_precision;
+        let (mut decoder, mut metadata_cache, requested_symbols) = self
+            .open_range_decoder(params, dbn::Schema::Imbalance)
+            .await?;
 
-        let mut client = (*self.inner).clone();
-        let mut decoder = client
-            .timeseries()
-            .get_range(&range_params)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to get range: {e}"))?;
-
-        let metadata = decoder.metadata().clone();
-        let mut metadata_cache = MetadataCache::new(metadata);
         let mut precision_cache = AHashMap::new();
         let mut result: Vec<DatabentoImbalance> = Vec::new();
 
@@ -949,38 +715,11 @@ impl DatabentoHistoricalClient {
         &self,
         params: RangeQueryParams,
     ) -> anyhow::Result<Vec<DatabentoStatistics>> {
-        let (raw_symbols, requested_symbols) = self.prepare_symbols(&params);
-        let symbols: Vec<&str> = raw_symbols.iter().map(String::as_str).collect();
-        check_consistent_symbology(&symbols)?;
-
-        let first_symbol = params
-            .symbols
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("No symbols provided"))?;
-        let stype_in = infer_symbology_type(first_symbol);
-        let end = params.end.unwrap_or_else(|| self.clock.get_time_ns());
-        let time_range = get_date_time_range(params.start, end)?;
-
-        let range_params = GetRangeParams::builder()
-            .dataset(params.dataset)
-            .date_time_range(time_range)
-            .symbols(symbols)
-            .stype_in(stype_in)
-            .schema(dbn::Schema::Statistics)
-            .maybe_limit(params.limit.and_then(NonZeroU64::new))
-            .build();
-
         let price_precision_arg = params.price_precision;
+        let (mut decoder, mut metadata_cache, requested_symbols) = self
+            .open_range_decoder(params, dbn::Schema::Statistics)
+            .await?;
 
-        let mut client = (*self.inner).clone();
-        let mut decoder = client
-            .timeseries()
-            .get_range(&range_params)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to get range: {e}"))?;
-
-        let metadata = decoder.metadata().clone();
-        let mut metadata_cache = MetadataCache::new(metadata);
         let mut precision_cache = AHashMap::new();
         let mut result: Vec<DatabentoStatistics> = Vec::new();
 
@@ -1018,36 +757,9 @@ impl DatabentoHistoricalClient {
         &self,
         params: RangeQueryParams,
     ) -> anyhow::Result<Vec<InstrumentStatus>> {
-        let (raw_symbols, requested_symbols) = self.prepare_symbols(&params);
-        let symbols: Vec<&str> = raw_symbols.iter().map(String::as_str).collect();
-        check_consistent_symbology(&symbols)?;
+        let (mut decoder, mut metadata_cache, requested_symbols) =
+            self.open_range_decoder(params, dbn::Schema::Status).await?;
 
-        let first_symbol = params
-            .symbols
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("No symbols provided"))?;
-        let stype_in = infer_symbology_type(first_symbol);
-        let end = params.end.unwrap_or_else(|| self.clock.get_time_ns());
-        let time_range = get_date_time_range(params.start, end)?;
-
-        let range_params = GetRangeParams::builder()
-            .dataset(params.dataset)
-            .date_time_range(time_range)
-            .symbols(symbols)
-            .stype_in(stype_in)
-            .schema(dbn::Schema::Status)
-            .maybe_limit(params.limit.and_then(NonZeroU64::new))
-            .build();
-
-        let mut client = (*self.inner).clone();
-        let mut decoder = client
-            .timeseries()
-            .get_range(&range_params)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to get range: {e}"))?;
-
-        let metadata = decoder.metadata().clone();
-        let mut metadata_cache = MetadataCache::new(metadata);
         let mut result: Vec<InstrumentStatus> = Vec::new();
 
         while let Some((record, msg)) = next_record::<_, dbn::StatusMsg>(&mut decoder).await? {
@@ -1059,6 +771,65 @@ impl DatabentoHistoricalClient {
         }
 
         Ok(result)
+    }
+
+    async fn open_range_decoder(
+        &self,
+        params: RangeQueryParams,
+        schema: dbn::Schema,
+    ) -> anyhow::Result<(
+        AsyncDbnDecoder<impl AsyncReadExt + Unpin>,
+        MetadataCache,
+        AHashSet<Symbol>,
+    )> {
+        let (decoder, metadata_cache, requested_symbols, _) = self
+            .open_range_decoder_with_schema(params, move || Ok(schema))
+            .await?;
+        Ok((decoder, metadata_cache, requested_symbols))
+    }
+
+    async fn open_range_decoder_with_schema(
+        &self,
+        params: RangeQueryParams,
+        resolve_schema: impl FnOnce() -> anyhow::Result<dbn::Schema>,
+    ) -> anyhow::Result<(
+        AsyncDbnDecoder<impl AsyncReadExt + Unpin>,
+        MetadataCache,
+        AHashSet<Symbol>,
+        dbn::Schema,
+    )> {
+        let (raw_symbols, requested_symbols) = self.prepare_symbols(&params);
+        let symbols: Vec<&str> = raw_symbols.iter().map(String::as_str).collect();
+        check_consistent_symbology(&symbols)?;
+
+        let first_symbol = params
+            .symbols
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("No symbols provided"))?;
+        let stype_in = infer_symbology_type(first_symbol);
+        let end = params.end.unwrap_or_else(|| self.clock.get_time_ns());
+        let time_range = get_date_time_range(params.start, end)?;
+        let schema = resolve_schema()?;
+
+        let range_params = GetRangeParams::builder()
+            .dataset(params.dataset)
+            .date_time_range(time_range)
+            .symbols(symbols)
+            .stype_in(stype_in)
+            .schema(schema)
+            .maybe_limit(params.limit.and_then(NonZeroU64::new))
+            .build();
+
+        let mut client = (*self.inner).clone();
+        let decoder = client
+            .timeseries()
+            .get_range(&range_params)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to get range: {e}"))?;
+
+        let metadata_cache = MetadataCache::new(decoder.metadata().clone());
+
+        Ok((decoder, metadata_cache, requested_symbols, schema))
     }
 
     fn instrument_id(
@@ -1122,6 +893,22 @@ impl DatabentoHistoricalClient {
     }
 }
 
+async fn for_each_record<R, T, F>(
+    decoder: &mut AsyncDbnDecoder<R>,
+    mut process: F,
+) -> anyhow::Result<()>
+where
+    R: AsyncReadExt + Unpin,
+    T: dbn::v3::HasRType,
+    F: FnMut(dbn::RecordRef<'_>) -> anyhow::Result<()>,
+{
+    while let Some((record, _)) = next_record::<_, T>(decoder).await? {
+        process(record)?;
+    }
+
+    Ok(())
+}
+
 // Returns the decoder's own record reference, which keeps the `ts_out` suffix that a typed record
 // omits, with its typed view.
 async fn next_record<'a, R, T>(
@@ -1137,4 +924,61 @@ where
     let msg = record.try_get::<T>()?;
 
     Ok(Some((record, msg)))
+}
+
+#[cfg(test)]
+mod tests {
+    use nautilus_core::time::get_atomic_clock_realtime;
+    use rstest::rstest;
+
+    use super::*;
+
+    fn test_historical_client() -> DatabentoHistoricalClient {
+        DatabentoHistoricalClient::new(
+            Credential::new("32-character-with-lots-of-filler"),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("publishers.json"),
+            get_atomic_clock_realtime(),
+            false,
+        )
+        .unwrap()
+    }
+
+    fn empty_params() -> RangeQueryParams {
+        RangeQueryParams {
+            dataset: "GLBX.MDP3".to_string(),
+            symbols: Vec::new(),
+            start: UnixNanos::default(),
+            end: Some(UnixNanos::from(1)),
+            limit: None,
+            price_precision: None,
+        }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_empty_symbols_validation_precedes_endpoint_args() {
+        let client = test_historical_client();
+
+        let quotes_err = client
+            .get_range_quotes(empty_params(), Some("trades".to_string()))
+            .await
+            .unwrap_err();
+        let trades_err = client
+            .get_range_trades(empty_params(), Some("mbo".to_string()))
+            .await
+            .unwrap_err();
+        let depth_err = client
+            .get_range_order_book_depth(empty_params(), Some(5))
+            .await
+            .unwrap_err();
+        let bars_err = client
+            .get_range_bars(empty_params(), BarAggregation::Tick, true)
+            .await
+            .unwrap_err();
+
+        assert_eq!(quotes_err.to_string(), "No symbols provided");
+        assert_eq!(trades_err.to_string(), "No symbols provided");
+        assert_eq!(depth_err.to_string(), "No symbols provided");
+        assert_eq!(bars_err.to_string(), "No symbols provided");
+    }
 }

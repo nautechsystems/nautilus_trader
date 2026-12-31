@@ -2260,3 +2260,52 @@ fn test_decode_record() {
     assert!(data2.is_none());
     assert!(matches!(data1.unwrap(), Data::Trade(_)));
 }
+
+#[rstest]
+fn test_decode_record_rejects_unsupported_record_type() {
+    let msg = dbn::ErrorMsg::default();
+    let record_ref = dbn::RecordRef::from(&msg);
+    let instrument_id = InstrumentId::from("ESM4.GLBX");
+
+    let err = decode_record(&record_ref, instrument_id, 2, Some(0.into()), true, false)
+        .expect_err("ErrorMsg should be rejected by decode_record");
+
+    assert_eq!(
+        err.to_string(),
+        "DBN message type is not currently supported"
+    );
+}
+
+#[rstest]
+fn test_decode_option_spread_opra_ignores_invalid_cfi() {
+    let mut msg = dbn::InstrumentDefMsg {
+        hd: dbn::RecordHeader::new::<dbn::InstrumentDefMsg>(
+            dbn::rtype::INSTRUMENT_DEF,
+            dbn::Publisher::OpraPillarXcbo as u16,
+            1,
+            1_700_000_000_000_000_000,
+        ),
+        ts_recv: 1_700_000_000_000_000_000,
+        min_price_increment: 10_000_000,
+        expiration: 1_782_691_200_000_000_000,
+        instrument_class: b'T' as c_char,
+        cfi: [0xff_u8 as c_char; 7],
+        ..Default::default()
+    };
+
+    msg.currency[..3].copy_from_slice(&[b'U' as c_char, b'S' as c_char, b'D' as c_char]);
+    msg.exchange[..4].copy_from_slice(&[
+        b'O' as c_char,
+        b'P' as c_char,
+        b'R' as c_char,
+        b'A' as c_char,
+    ]);
+    msg.underlying[..3].copy_from_slice(&[b'S' as c_char, b'P' as c_char, b'X' as c_char]);
+    msg.secsubtype[..2].copy_from_slice(&[b'V' as c_char, b'T' as c_char]);
+
+    let instrument_id = InstrumentId::from("SPX_SPREAD.OPRA");
+    let spread = decode_option_spread(&msg, instrument_id, None, None).unwrap();
+
+    assert_eq!(spread.id, instrument_id);
+    assert_eq!(spread.asset_class, AssetClass::Equity);
+}

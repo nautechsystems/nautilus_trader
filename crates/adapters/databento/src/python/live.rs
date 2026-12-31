@@ -19,12 +19,12 @@ use std::path::PathBuf;
 
 use nautilus_core::python::{to_pyruntime_err, to_pyvalue_err};
 use nautilus_model::{
-    identifiers::{InstrumentId, futures::FuturesYearDigits},
+    identifiers::InstrumentId,
     python::{data::data_to_pyobject, instruments::instrument_any_to_pyobject},
 };
 use pyo3::{IntoPyObjectExt, prelude::*};
 
-use super::types::DatabentoSubscriptionAck;
+use super::{parse_futures_year_digits, types::DatabentoSubscriptionAck};
 pub use crate::live::DatabentoLiveClient;
 use crate::live::{DatabentoMessage, is_command_send_error};
 
@@ -51,30 +51,11 @@ impl DatabentoLiveClient {
                         Err(e) => log::error!("Failed creating instrument: {e}"),
                     });
                 }
-                DatabentoMessage::Status(data) => {
-                    Python::attach(|py| -> PyResult<()> {
-                        call_python(py, &callback_pyo3, data.into_py_any(py)?);
-                        Ok(())
-                    })?;
-                }
-                DatabentoMessage::Imbalance(data) => {
-                    Python::attach(|py| -> PyResult<()> {
-                        call_python(py, &callback_pyo3, data.into_py_any(py)?);
-                        Ok(())
-                    })?;
-                }
-                DatabentoMessage::Statistics(data) => {
-                    Python::attach(|py| -> PyResult<()> {
-                        call_python(py, &callback_pyo3, data.into_py_any(py)?);
-                        Ok(())
-                    })?;
-                }
+                DatabentoMessage::Status(data) => forward_pyo3(data, &callback_pyo3)?,
+                DatabentoMessage::Imbalance(data) => forward_pyo3(data, &callback_pyo3)?,
+                DatabentoMessage::Statistics(data) => forward_pyo3(data, &callback_pyo3)?,
                 DatabentoMessage::SubscriptionAck(ack) => {
-                    Python::attach(|py| -> PyResult<()> {
-                        let py_obj = DatabentoSubscriptionAck::from(ack).into_py_any(py)?;
-                        call_python(py, &callback_pyo3, py_obj);
-                        Ok(())
-                    })?;
+                    forward_pyo3(DatabentoSubscriptionAck::from(ack), &callback_pyo3)?;
                 }
                 DatabentoMessage::Close => {
                     // Graceful close
@@ -92,6 +73,17 @@ impl DatabentoLiveClient {
 
         Ok(())
     }
+}
+
+fn forward_pyo3<T>(value: T, callback: &Py<PyAny>) -> PyResult<()>
+where
+    T: for<'py> IntoPyObjectExt<'py>,
+{
+    Python::attach(|py| -> PyResult<()> {
+        let py_obj = value.into_py_any(py)?;
+        call_python(py, callback, py_obj);
+        Ok(())
+    })
 }
 
 fn call_python(py: Python, callback: &Py<PyAny>, py_obj: Py<PyAny>) {
@@ -132,11 +124,7 @@ impl DatabentoLiveClient {
         futures_year_digits: Option<u8>,
         share_class_space: bool,
     ) -> PyResult<Self> {
-        let futures_year_digits = futures_year_digits
-            .map(FuturesYearDigits::try_from)
-            .transpose()
-            .map_err(to_pyvalue_err)?
-            .unwrap_or_default();
+        let futures_year_digits = parse_futures_year_digits(futures_year_digits)?;
 
         Self::new(
             key,

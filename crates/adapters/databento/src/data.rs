@@ -65,14 +65,14 @@ use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    common::{Credential, DATABENTO_VENUE, ohlcv_schema_from_aggregation},
+    common::{
+        ALL_SYMBOLS, Credential, DATABENTO_VENUE, build_publisher_venue_map, load_publishers,
+        ohlcv_schema_from_aggregation,
+    },
     historical::{DatabentoHistoricalClient, RangeQueryParams},
     live::{DatabentoFeedHandler, DatabentoMessage, HandlerCommand},
     loader::DatabentoDataLoader,
-    symbology::{
-        check_consistent_symbology, infer_symbology_type, instrument_id_to_symbol_string,
-        raw_symbol,
-    },
+    symbology::{check_consistent_symbology, infer_symbology_type, raw_symbol},
     types::{DatabentoImbalance, DatabentoStatistics, Dataset, PublisherId},
 };
 
@@ -242,15 +242,8 @@ impl DatabentoDataClient {
             );
         }
 
-        // Load publisher configuration
-        let file_content = std::fs::read_to_string(&config.publishers_filepath)?;
-        let publishers_vec: Vec<crate::types::DatabentoPublisher> =
-            serde_json::from_str(&file_content)?;
-
-        let publisher_venue_map = publishers_vec
-            .into_iter()
-            .map(|p| (p.publisher_id, Venue::from(p.venue.as_str())))
-            .collect::<IndexMap<u16, Venue>>();
+        let publishers = load_publishers(&config.publishers_filepath)?;
+        let publisher_venue_map = build_publisher_venue_map(&publishers);
 
         let data_sender = get_data_event_sender();
 
@@ -360,25 +353,17 @@ impl DatabentoDataClient {
         )
     }
 
-    fn subscribe_schema(
+    fn subscribe_instrument_schema(
         &self,
         instrument_id: InstrumentId,
         schema: dbn::Schema,
     ) -> anyhow::Result<()> {
-        let symbol = instrument_id.symbol.to_string();
-        // Records resolve to the underlying contract, so a continuous or parent symbol would
-        // publish on topics that its subscriber does not listen on
-        anyhow::ensure!(
-            infer_symbology_type(&symbol) == dbn::SType::RawSymbol,
-            "Unsupported symbol {symbol} for a Databento {schema} subscription, only raw symbols \
-             are available (not continuous or parent symbols)",
-        );
-
         let dataset = self.get_dataset_for_venue(instrument_id.venue)?;
         let start_after_subscribe = self.get_or_create_feed_handler(&dataset);
 
         self.symbol_venue_map
             .insert(instrument_id.symbol, instrument_id.venue);
+        let symbol = instrument_id.symbol.to_string();
 
         let subscription = Subscription::builder()
             .schema(schema)
@@ -386,6 +371,23 @@ impl DatabentoDataClient {
             .build();
 
         self.send_subscription_to_dataset(&dataset, None, subscription, start_after_subscribe)
+    }
+
+    fn subscribe_schema(
+        &self,
+        instrument_id: InstrumentId,
+        schema: dbn::Schema,
+    ) -> anyhow::Result<()> {
+        let symbol = instrument_id.symbol.as_str();
+        // Records resolve to the underlying contract, so a continuous or parent symbol would
+        // publish on topics that its subscriber does not listen on
+        anyhow::ensure!(
+            infer_symbology_type(symbol) == dbn::SType::RawSymbol,
+            "Unsupported symbol {symbol} for a Databento {schema} subscription, only raw symbols \
+             are available (not continuous or parent symbols)",
+        );
+
+        self.subscribe_instrument_schema(instrument_id, schema)
     }
 
     fn send_close_to_active_feeds(&self) {
@@ -451,74 +453,7 @@ impl DatabentoDataClient {
 
         let cancellation_token = self.cancellation_token.clone();
         let data_sender = self.data_sender.clone();
-
-        // Spawn message processing task with cancellation support
-        let msg_future = async move {
-            let mut msg_rx = msg_rx;
-
-            loop {
-                tokio::select! {
-                    msg = msg_rx.recv() => {
-                        match msg {
-                            Some(DatabentoMessage::Data(data)) => {
-                                log::debug!("Received data: {data:?}");
-                                if let Err(e) = data_sender.send(DataEvent::Data(data)) {
-                                    log::error!("Failed to send data event: {e}");
-                                }
-                            }
-                            Some(DatabentoMessage::Instrument(instrument)) => {
-                                log::debug!("Received instrument definition: {}", instrument.id());
-                                if let Err(e) = data_sender.send(DataEvent::Data(Data::Instrument(instrument))) {
-                                    log::error!("Failed to send instrument: {e}");
-                                }
-                            }
-                            Some(DatabentoMessage::Status(status)) => {
-                                log::debug!("Received status: {status:?}");
-                                if let Err(e) =
-                                    data_sender.send(DataEvent::Data(Data::InstrumentStatus(status)))
-                                {
-                                    log::error!("Failed to send status data event: {e}");
-                                }
-                            }
-                            Some(DatabentoMessage::Imbalance(imbalance)) => {
-                                log::debug!("Received imbalance: {imbalance:?}");
-                                let instrument_id = imbalance.instrument_id;
-                                let data = Data::Custom(custom_data_for_instrument(Arc::new(imbalance), instrument_id));
-                                if let Err(e) = data_sender.send(DataEvent::Data(data)) {
-                                    log::error!("Failed to send imbalance data event: {e}");
-                                }
-                            }
-                            Some(DatabentoMessage::Statistics(statistics)) => {
-                                log::debug!("Received statistics: {statistics:?}");
-                                let instrument_id = statistics.instrument_id;
-                                let data = Data::Custom(custom_data_for_instrument(Arc::new(statistics), instrument_id));
-                                if let Err(e) = data_sender.send(DataEvent::Data(data)) {
-                                    log::error!("Failed to send statistics data event: {e}");
-                                }
-                            }
-                            Some(DatabentoMessage::SubscriptionAck(ack)) => {
-                                log::debug!("Received subscription ack: {}", ack.message);
-                            }
-                            Some(DatabentoMessage::Error(error)) => {
-                                log::error!("Feed handler error: {error}");
-                            }
-                            Some(DatabentoMessage::Close) => {
-                                log::debug!("Feed handler closed");
-                                break;
-                            }
-                            None => {
-                                log::debug!("Message channel closed");
-                                break;
-                            }
-                        }
-                    }
-                    () = cancellation_token.cancelled() => {
-                        log::debug!("Message processing cancelled");
-                        break;
-                    }
-                }
-            }
-        };
+        let msg_future = forward_feed_messages(msg_rx, data_sender, cancellation_token);
 
         if let Err(e) = self.task_handles.spawn(feed_future) {
             log::warn!("Skipping Databento feed task after shutdown began: {e}");
@@ -640,21 +575,7 @@ impl DataClient for DatabentoDataClient {
     /// Returns an error if the subscription request fails.
     fn subscribe_instrument(&mut self, cmd: SubscribeInstrument) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let dataset = self.get_dataset_for_venue(instrument_id.venue)?;
-            let start_after_subscribe = self.get_or_create_feed_handler(&dataset);
-
-            self.symbol_venue_map
-                .insert(instrument_id.symbol, instrument_id.venue);
-            let symbol = instrument_id.symbol.to_string();
-
-            let subscription = Subscription::builder()
-                .schema(databento::dbn::Schema::Definition)
-                .symbols(symbol)
-                .build();
-
-            self.send_subscription_to_dataset(&dataset, None, subscription, start_after_subscribe)?;
-
-            Ok(())
+            self.subscribe_instrument_schema(instrument_id, dbn::Schema::Definition)
         })
     }
 
@@ -693,21 +614,8 @@ impl DataClient for DatabentoDataClient {
     /// Returns an error if the subscription request fails.
     fn subscribe_book_deltas(&mut self, cmd: SubscribeBookDeltas) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let dataset = self.get_dataset_for_venue(instrument_id.venue)?;
-            let start_after_subscribe = self.get_or_create_feed_handler(&dataset);
-
-            self.symbol_venue_map
-                .insert(instrument_id.symbol, instrument_id.venue);
-            let symbol = instrument_id.symbol.to_string();
-
-            let subscription = Subscription::builder()
-                .schema(databento::dbn::Schema::Mbo) // Market by order for book deltas
-                .symbols(symbol)
-                .build();
-
-            self.send_subscription_to_dataset(&dataset, None, subscription, start_after_subscribe)?;
-
-            Ok(())
+            // Market by order for book deltas
+            self.subscribe_instrument_schema(instrument_id, dbn::Schema::Mbo)
         })
     }
 
@@ -732,7 +640,6 @@ impl DataClient for DatabentoDataClient {
     /// subscription request fails.
     fn subscribe_book_depth(&mut self, cmd: SubscribeBookDepth) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let cmd = cmd.with_instrument_ids(instrument_id);
             if let Some(depth) = cmd.depth {
                 anyhow::ensure!(
                     depth.get() == MBP10_DEPTH,
@@ -767,21 +674,7 @@ impl DataClient for DatabentoDataClient {
         cmd: SubscribeInstrumentStatus,
     ) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let dataset = self.get_dataset_for_venue(instrument_id.venue)?;
-            let start_after_subscribe = self.get_or_create_feed_handler(&dataset);
-
-            self.symbol_venue_map
-                .insert(instrument_id.symbol, instrument_id.venue);
-            let symbol = instrument_id.symbol.to_string();
-
-            let subscription = Subscription::builder()
-                .schema(databento::dbn::Schema::Status)
-                .symbols(symbol)
-                .build();
-
-            self.send_subscription_to_dataset(&dataset, None, subscription, start_after_subscribe)?;
-
-            Ok(())
+            self.subscribe_instrument_schema(instrument_id, dbn::Schema::Status)
         })
     }
 
@@ -1010,41 +903,16 @@ impl DataClient for DatabentoDataClient {
             .to_string();
         let (query_start, query_end) = resolve_request_time_range(start, end);
         self.spawn_task(async move {
-            let mut data = Vec::new();
-            let mut failures = Vec::new();
-
-            for (dataset, ids) in groups {
-                for &id in &ids {
-                    seed_price_precision_if_needed(
-                        &historical_client,
-                        &dataset,
-                        id,
-                        query_start,
-                        query_end,
-                        precision,
-                    )
-                    .await;
-                }
-
-                let symbols = historical_client.prepare_symbols_from_instrument_ids(&ids);
-
-                let params = RangeQueryParams {
-                    dataset: dataset.clone(),
-                    symbols,
-                    start: query_start,
-                    end: query_end,
-                    limit,
-                    price_precision: precision,
-                };
-
-                match historical_client
-                    .get_range_quotes(params, Some(schema.clone()))
-                    .await
-                {
-                    Ok(rows) => data.extend(rows),
-                    Err(e) => failures.push(format!("Dataset {dataset}: {e}")),
-                }
-            }
+            let (mut data, failures) = fetch_grouped_range(
+                &historical_client,
+                groups,
+                query_start,
+                query_end,
+                limit,
+                precision,
+                |params| historical_client.get_range_quotes(params, Some(schema.clone())),
+            )
+            .await;
 
             data.sort_by_key(|row| (row.ts_init, row.instrument_id));
             let response = DataResponse::Quotes(QuotesResponse::new(
@@ -1081,41 +949,16 @@ impl DataClient for DatabentoDataClient {
                 .to_string();
         let (query_start, query_end) = resolve_request_time_range(start, end);
         self.spawn_task(async move {
-            let mut data = Vec::new();
-            let mut failures = Vec::new();
-
-            for (dataset, ids) in groups {
-                for &id in &ids {
-                    seed_price_precision_if_needed(
-                        &historical_client,
-                        &dataset,
-                        id,
-                        query_start,
-                        query_end,
-                        precision,
-                    )
-                    .await;
-                }
-
-                let symbols = historical_client.prepare_symbols_from_instrument_ids(&ids);
-
-                let params = RangeQueryParams {
-                    dataset: dataset.clone(),
-                    symbols,
-                    start: query_start,
-                    end: query_end,
-                    limit,
-                    price_precision: precision,
-                };
-
-                match historical_client
-                    .get_range_trades(params, Some(schema.clone()))
-                    .await
-                {
-                    Ok(rows) => data.extend(rows),
-                    Err(e) => failures.push(format!("Dataset {dataset}: {e}")),
-                }
-            }
+            let (mut data, failures) = fetch_grouped_range(
+                &historical_client,
+                groups,
+                query_start,
+                query_end,
+                limit,
+                precision,
+                |params| historical_client.get_range_trades(params, Some(schema.clone())),
+            )
+            .await;
 
             data.sort_by_key(|row| (row.ts_init, row.instrument_id));
             let response = DataResponse::Trades(TradesResponse::new(
@@ -1136,23 +979,7 @@ impl DataClient for DatabentoDataClient {
 
     fn request_bars(&self, request: RequestBars) -> anyhow::Result<()> {
         let bar_type = request.single_bar_type()?;
-        let price_type = bar_type.spec().price_type;
-        anyhow::ensure!(
-            !matches!(price_type, PriceType::Mark | PriceType::Index),
-            "Databento OHLCV does not support {price_type} bars"
-        );
-
-        let aggregation = bar_type.spec().aggregation;
-        anyhow::ensure!(
-            matches!(
-                aggregation,
-                BarAggregation::Second
-                    | BarAggregation::Minute
-                    | BarAggregation::Hour
-                    | BarAggregation::Day
-            ),
-            "Unsupported bar aggregation: {aggregation:?}"
-        );
+        let (aggregation, interval) = validate_bar_request(bar_type)?;
 
         log::debug!("Request bars: {request:?}");
 
@@ -1169,8 +996,6 @@ impl DataClient for DatabentoDataClient {
         let request_params = request.params;
         let price_precision = price_precision_from_params(request_params.as_ref())?;
         let timestamp_on_close = self.config.bars_timestamp_on_close;
-        let spec = BarSpecification::new(1, aggregation, PriceType::Last);
-        let interval = DurationNanos::try_from(spec.timedelta()).expect("supported OHLCV interval");
         let (start, end) = resolve_request_bounds(start_nanos, end_nanos);
 
         // Databento indexes bars by open, while ts_init always records the close
@@ -1478,6 +1303,162 @@ impl DatabentoDataClient {
     }
 }
 
+async fn forward_feed_messages(
+    mut msg_rx: tokio::sync::mpsc::UnboundedReceiver<DatabentoMessage>,
+    data_sender: EventSender<DataEvent>,
+    cancellation_token: CancellationToken,
+) {
+    loop {
+        tokio::select! {
+            msg = msg_rx.recv() => {
+                let Some(msg) = msg else {
+                    log::debug!("Message channel closed");
+                    break;
+                };
+
+                if !handle_feed_message(msg, &data_sender) {
+                    break;
+                }
+            }
+            () = cancellation_token.cancelled() => {
+                log::debug!("Message processing cancelled");
+                break;
+            }
+        }
+    }
+}
+
+fn handle_feed_message(msg: DatabentoMessage, data_sender: &EventSender<DataEvent>) -> bool {
+    match msg {
+        DatabentoMessage::Data(data) => {
+            log::debug!("Received data: {data:?}");
+            send_data_event(data_sender, data, "data event");
+        }
+        DatabentoMessage::Instrument(instrument) => {
+            log::debug!("Received instrument definition: {}", instrument.id());
+            send_data_event(data_sender, Data::Instrument(instrument), "instrument");
+        }
+        DatabentoMessage::Status(status) => {
+            log::debug!("Received status: {status:?}");
+            send_data_event(
+                data_sender,
+                Data::InstrumentStatus(status),
+                "status data event",
+            );
+        }
+        DatabentoMessage::Imbalance(imbalance) => {
+            log::debug!("Received imbalance: {imbalance:?}");
+            let instrument_id = imbalance.instrument_id;
+            let data = Data::Custom(custom_data_for_instrument(
+                Arc::new(imbalance),
+                instrument_id,
+            ));
+            send_data_event(data_sender, data, "imbalance data event");
+        }
+        DatabentoMessage::Statistics(statistics) => {
+            log::debug!("Received statistics: {statistics:?}");
+            let instrument_id = statistics.instrument_id;
+            let data = Data::Custom(custom_data_for_instrument(
+                Arc::new(statistics),
+                instrument_id,
+            ));
+            send_data_event(data_sender, data, "statistics data event");
+        }
+        DatabentoMessage::SubscriptionAck(ack) => {
+            log::debug!("Received subscription ack: {}", ack.message);
+        }
+        DatabentoMessage::Error(error) => {
+            log::error!("Feed handler error: {error}");
+        }
+        DatabentoMessage::Close => {
+            log::debug!("Feed handler closed");
+            return false;
+        }
+    }
+
+    true
+}
+
+fn send_data_event(data_sender: &EventSender<DataEvent>, data: Data, label: &str) {
+    if let Err(e) = data_sender.send(DataEvent::Data(data)) {
+        log::error!("Failed to send {label}: {e}");
+    }
+}
+
+async fn fetch_grouped_range<T, F, Fut>(
+    historical_client: &DatabentoHistoricalClient,
+    groups: IndexMap<String, Vec<InstrumentId>>,
+    query_start: UnixNanos,
+    query_end: Option<UnixNanos>,
+    limit: Option<u64>,
+    precision: Option<u8>,
+    mut fetch: F,
+) -> (Vec<T>, Vec<String>)
+where
+    F: FnMut(RangeQueryParams) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Vec<T>>>,
+{
+    let mut data = Vec::new();
+    let mut failures = Vec::new();
+
+    for (dataset, ids) in groups {
+        for &id in &ids {
+            seed_price_precision_if_needed(
+                historical_client,
+                &dataset,
+                id,
+                query_start,
+                query_end,
+                precision,
+            )
+            .await;
+        }
+
+        let symbols = historical_client.prepare_symbols_from_instrument_ids(&ids);
+
+        let params = RangeQueryParams {
+            dataset: dataset.clone(),
+            symbols,
+            start: query_start,
+            end: query_end,
+            limit,
+            price_precision: precision,
+        };
+
+        match fetch(params).await {
+            Ok(rows) => data.extend(rows),
+            Err(e) => failures.push(format!("Dataset {dataset}: {e}")),
+        }
+    }
+
+    (data, failures)
+}
+
+fn validate_bar_request(bar_type: BarType) -> anyhow::Result<(BarAggregation, DurationNanos)> {
+    let price_type = bar_type.spec().price_type;
+    anyhow::ensure!(
+        !matches!(price_type, PriceType::Mark | PriceType::Index),
+        "Databento OHLCV does not support {price_type} bars"
+    );
+
+    let aggregation = bar_type.spec().aggregation;
+    anyhow::ensure!(
+        matches!(
+            aggregation,
+            BarAggregation::Second
+                | BarAggregation::Minute
+                | BarAggregation::Hour
+                | BarAggregation::Day
+        ),
+        "Unsupported bar aggregation: {aggregation:?}"
+    );
+
+    let spec = BarSpecification::new(1, aggregation, PriceType::Last);
+    let interval = DurationNanos::try_from(spec.timedelta()).expect("supported OHLCV interval");
+
+    Ok((aggregation, interval))
+}
+
 fn instruments_query_params(
     dataset: String,
     start_nanos: UnixNanos,
@@ -1485,7 +1466,7 @@ fn instruments_query_params(
 ) -> RangeQueryParams {
     RangeQueryParams {
         dataset,
-        symbols: vec!["ALL_SYMBOLS".to_string()],
+        symbols: vec![ALL_SYMBOLS.to_string()],
         start: start_nanos,
         end: end_nanos,
         limit: None,
@@ -1501,10 +1482,7 @@ fn instrument_query_params(
 ) -> RangeQueryParams {
     RangeQueryParams {
         dataset,
-        symbols: vec![instrument_id_to_symbol_string(
-            instrument_id,
-            &mut AHashMap::new(),
-        )],
+        symbols: vec![instrument_id.symbol.to_string()],
         start: start_nanos,
         end: end_nanos,
         limit: None,

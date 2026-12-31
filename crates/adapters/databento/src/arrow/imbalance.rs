@@ -27,9 +27,9 @@ use nautilus_model::{
 };
 use nautilus_serialization::arrow::{
     ArrowSchemaProvider, DecodeDataFromRecordBatch, EncodeToRecordBatch, EncodingError,
-    decode_decimal_price, decode_decimal_quantity, decode_timestamp, enum_dictionary_array,
-    enum_dictionary_data_type, extract_column, fixed_decimal_data_type, price_decimal_array,
-    quantity_decimal_array, timestamp_array, timestamp_data_type,
+    KEY_TYPE_NAME, decode_decimal_price, decode_decimal_quantity, decode_timestamp,
+    enum_dictionary_array, enum_dictionary_data_type, extract_column, fixed_decimal_data_type,
+    price_decimal_array, quantity_decimal_array, timestamp_array, timestamp_data_type,
 };
 
 use super::{EnumColumn, parse_metadata};
@@ -124,7 +124,7 @@ impl EncodeToRecordBatch for DatabentoImbalance {
             self.ref_price.precision,
             self.paired_qty.precision,
         );
-        metadata.insert("type_name".to_string(), "DatabentoImbalance".to_string());
+        metadata.insert(KEY_TYPE_NAME.to_string(), "DatabentoImbalance".to_string());
         metadata
     }
 }

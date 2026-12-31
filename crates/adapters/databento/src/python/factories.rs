@@ -18,13 +18,11 @@
 use std::path::PathBuf;
 
 use indexmap::IndexMap;
-use nautilus_core::{
-    python::{to_pyruntime_err, to_pyvalue_err},
-    time::get_atomic_clock_realtime,
-};
-use nautilus_model::identifiers::{ClientId, futures::FuturesYearDigits};
+use nautilus_core::{python::to_pyruntime_err, time::get_atomic_clock_realtime};
+use nautilus_model::identifiers::ClientId;
 use pyo3::prelude::*;
 
+use super::parse_futures_year_digits;
 use crate::{
     data::{DatabentoDataClient, DatabentoDataClientConfig},
     factories::DatabentoDataClientFactory,
@@ -51,11 +49,7 @@ impl DatabentoDataClientConfig {
         futures_year_digits: Option<u8>,
         share_class_space: bool,
     ) -> PyResult<Self> {
-        let futures_year_digits = futures_year_digits
-            .map(FuturesYearDigits::try_from)
-            .transpose()
-            .map_err(to_pyvalue_err)?
-            .unwrap_or_default();
+        let futures_year_digits = parse_futures_year_digits(futures_year_digits)?;
 
         let mut config = Self::new(
             api_key,

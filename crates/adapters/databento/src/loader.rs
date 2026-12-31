@@ -154,12 +154,6 @@ impl DatabentoDataLoader {
     pub fn load_publishers(&mut self, filepath: PathBuf) -> anyhow::Result<()> {
         let publishers = load_publishers(filepath)?;
 
-        self.publishers_map = publishers
-            .iter()
-            .cloned()
-            .map(|p| (p.publisher_id, p))
-            .collect();
-
         let mut venue_dataset_map = IndexMap::new();
 
         // Only insert a dataset if the venue key is not already in the map
@@ -173,6 +167,10 @@ impl DatabentoDataLoader {
         apply_default_venue_dataset_mappings(&mut self.venue_dataset_map);
 
         self.publisher_venue_map = build_publisher_venue_map(&publishers);
+        self.publishers_map = publishers
+            .into_iter()
+            .map(|p| (p.publisher_id, p))
+            .collect();
 
         Ok(())
     }
@@ -284,76 +282,79 @@ impl DatabentoDataLoader {
                     continue;
                 }
 
-                let result: anyhow::Result<Option<InstrumentAny>> = (|| {
-                    let raw_symbol = msg
-                        .raw_symbol()
-                        .map_err(|e| anyhow::anyhow!("Error decoding `raw_symbol`: {e}"))?;
-                    let symbol = nautilus_symbol(raw_symbol, self.share_class_space);
-
-                    let publisher = msg
-                        .hd
-                        .publisher()
-                        .map_err(|e| anyhow::anyhow!("Invalid `publisher` for record: {e}"))?;
-                    let venue = match publisher {
-                        Publisher::GlbxMdp3Glbx if use_exchange_as_venue => {
-                            let exchange = msg.exchange().map_err(|e| {
-                                anyhow::anyhow!("Missing `exchange` for record: {e}")
-                            })?;
-                            let venue = Venue::from_code(exchange).map_err(|e| {
-                                anyhow::anyhow!("Venue not found for exchange {exchange}: {e}")
-                            })?;
-                            self.symbol_venue_map.insert(symbol, venue);
-                            venue
-                        }
-                        _ => *self
-                            .publisher_venue_map
-                            .get(&msg.hd.publisher_id)
-                            .ok_or_else(|| {
-                                anyhow::anyhow!(
-                                    "Venue not found for publisher_id {}",
-                                    msg.hd.publisher_id
-                                )
-                            })?,
-                    };
-                    let instrument_id = InstrumentId::new(symbol, venue);
-                    let instrument_id = resolve_futures_instrument_id(
-                        &record,
-                        instrument_id,
-                        self.futures_year_digits,
-                        &self.symbol_venue_map,
-                        None,
-                    )?;
-                    self.symbol_venue_map.insert(instrument_id.symbol, venue);
-                    let ts_init = msg.ts_recv.into();
-
-                    let instrument = decode_instrument_def_msg(
-                        msg,
-                        instrument_id,
-                        Some(ts_init),
-                        decode_config,
-                    )?;
-
-                    if instrument.is_some() && instrument_id.symbol != symbol {
-                        let date = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(
-                            msg.ts_recv,
-                        ))?
-                        .date();
-                        self.futures_symbols.insert(
-                            (msg.hd.publisher_id, msg.hd.instrument_id, date),
-                            instrument_id.symbol,
-                        );
-                    }
-
-                    Ok(instrument)
-                })();
-
-                match result {
+                match self.decode_definition_record(
+                    &record,
+                    msg,
+                    use_exchange_as_venue,
+                    decode_config,
+                ) {
                     Ok(Some(item)) => return Some(Ok(item)),
                     Ok(None) => {}
                     Err(e) => return Some(Err(e)),
                 }
             }
         }))
+    }
+
+    fn decode_definition_record(
+        &mut self,
+        record: &dbn::RecordRef,
+        msg: &InstrumentDefMsg,
+        use_exchange_as_venue: bool,
+        decode_config: Option<&DatabentoDecodeConfig>,
+    ) -> anyhow::Result<Option<InstrumentAny>> {
+        let raw_symbol = msg
+            .raw_symbol()
+            .map_err(|e| anyhow::anyhow!("Error decoding `raw_symbol`: {e}"))?;
+        let symbol = nautilus_symbol(raw_symbol, self.share_class_space);
+
+        let publisher = msg
+            .hd
+            .publisher()
+            .map_err(|e| anyhow::anyhow!("Invalid `publisher` for record: {e}"))?;
+
+        let venue = match publisher {
+            Publisher::GlbxMdp3Glbx if use_exchange_as_venue => {
+                let exchange = msg
+                    .exchange()
+                    .map_err(|e| anyhow::anyhow!("Missing `exchange` for record: {e}"))?;
+                let venue = Venue::from_code(exchange)
+                    .map_err(|e| anyhow::anyhow!("Venue not found for exchange {exchange}: {e}"))?;
+                self.symbol_venue_map.insert(symbol, venue);
+                venue
+            }
+            _ => *self
+                .publisher_venue_map
+                .get(&msg.hd.publisher_id)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Venue not found for publisher_id {}", msg.hd.publisher_id)
+                })?,
+        };
+
+        let instrument_id = InstrumentId::new(symbol, venue);
+        let instrument_id = resolve_futures_instrument_id(
+            record,
+            instrument_id,
+            self.futures_year_digits,
+            &self.symbol_venue_map,
+            None,
+        )?;
+        self.symbol_venue_map.insert(instrument_id.symbol, venue);
+        let ts_init = msg.ts_recv.into();
+
+        let instrument =
+            decode_instrument_def_msg(msg, instrument_id, Some(ts_init), decode_config)?;
+
+        if instrument.is_some() && instrument_id.symbol != symbol {
+            let date =
+                time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(msg.ts_recv))?.date();
+            self.futures_symbols.insert(
+                (msg.hd.publisher_id, msg.hd.instrument_id, date),
+                instrument_id.symbol,
+            );
+        }
+
+        Ok(instrument)
     }
 
     /// Reads and decodes market data records from a DBN file.
@@ -383,39 +384,33 @@ impl DatabentoDataLoader {
         let mut fixed_price_precision = price_precision;
 
         Ok(std::iter::from_fn(move || {
-            let result: anyhow::Result<Option<(Option<Data>, Option<Data>)>> = (|| {
-                let record = stream
+            (|| -> anyhow::Result<Option<(Option<Data>, Option<Data>)>> {
+                let Some(record) = stream
                     .next_record()
-                    .map_err(|e| anyhow::anyhow!("Stream advance error: {e}"))?;
+                    .map_err(|e| anyhow::anyhow!("Stream advance error: {e}"))?
+                else {
+                    return Ok(None);
+                };
 
-                if let Some(record) = record {
-                    let instrument_id = self
-                        .resolve_record_instrument_id(&record, instrument_id, &mut metadata_cache)
-                        .context("failed to decode instrument id")?;
-                    let resolved_precision = self.resolve_stream_price_precision(
-                        &instrument_id,
-                        fixed_instrument_id,
-                        &mut fixed_price_precision,
-                    )?;
-                    let (item1, item2) = decode_record(
-                        &record,
-                        instrument_id,
-                        resolved_precision,
-                        None,
-                        include_trades,
-                        bars_timestamp_on_close.unwrap_or(true),
-                    )?;
-                    Ok(Some((item1, item2)))
-                } else {
-                    Ok(None)
-                }
-            })();
-
-            match result {
-                Ok(Some(v)) => Some(Ok(v)),
-                Ok(None) => None,
-                Err(e) => Some(Err(e)),
-            }
+                let instrument_id = self
+                    .resolve_record_instrument_id(&record, instrument_id, &mut metadata_cache)
+                    .context("failed to decode instrument id")?;
+                let resolved_precision = self.resolve_stream_price_precision(
+                    &instrument_id,
+                    fixed_instrument_id,
+                    &mut fixed_price_precision,
+                )?;
+                let (item1, item2) = decode_record(
+                    &record,
+                    instrument_id,
+                    resolved_precision,
+                    None,
+                    include_trades,
+                    bars_timestamp_on_close.unwrap_or(true),
+                )?;
+                Ok(Some((item1, item2)))
+            })()
+            .transpose()
         }))
     }
 
@@ -564,19 +559,17 @@ impl DatabentoDataLoader {
         instrument_id: Option<InstrumentId>,
         price_precision: Option<u8>,
     ) -> anyhow::Result<Vec<OrderBookDepth>> {
-        self.read_records::<dbn::Mbp10Msg>(filepath, instrument_id, price_precision, false, None)?
-            .filter_map(|result| match result {
-                Ok((Some(item1), _)) => {
-                    if let Data::BookDepth(depth) = item1 {
-                        Some(Ok(*depth))
-                    } else {
-                        None
-                    }
-                }
-                Ok((None, _)) => None,
-                Err(e) => Some(Err(e)),
-            })
-            .collect()
+        self.collect_records::<dbn::Mbp10Msg, _, _>(
+            filepath,
+            instrument_id,
+            price_precision,
+            false,
+            None,
+            |item1, _| match item1 {
+                Some(Data::BookDepth(depth)) => Some(*depth),
+                _ => None,
+            },
+        )
     }
 
     /// Loads quote tick messages from a DBN MBP-1 or TBBO schema file.
@@ -590,19 +583,7 @@ impl DatabentoDataLoader {
         instrument_id: Option<InstrumentId>,
         price_precision: Option<u8>,
     ) -> anyhow::Result<Vec<QuoteTick>> {
-        self.read_records::<dbn::Mbp1Msg>(filepath, instrument_id, price_precision, false, None)?
-            .filter_map(|result| match result {
-                Ok((Some(item1), _)) => {
-                    if let Data::Quote(quote) = item1 {
-                        Some(Ok(quote))
-                    } else {
-                        None
-                    }
-                }
-                Ok((None, _)) => None,
-                Err(e) => Some(Err(e)),
-            })
-            .collect()
+        self.collect_quotes::<dbn::Mbp1Msg>(filepath, instrument_id, price_precision)
     }
 
     /// Loads best bid/offer quote messages from a DBN BBO schema file.
@@ -616,19 +597,7 @@ impl DatabentoDataLoader {
         instrument_id: Option<InstrumentId>,
         price_precision: Option<u8>,
     ) -> anyhow::Result<Vec<QuoteTick>> {
-        self.read_records::<dbn::BboMsg>(filepath, instrument_id, price_precision, false, None)?
-            .filter_map(|result| match result {
-                Ok((Some(item1), _)) => {
-                    if let Data::Quote(quote) = item1 {
-                        Some(Ok(quote))
-                    } else {
-                        None
-                    }
-                }
-                Ok((None, _)) => None,
-                Err(e) => Some(Err(e)),
-            })
-            .collect()
+        self.collect_quotes::<dbn::BboMsg>(filepath, instrument_id, price_precision)
     }
 
     /// Loads consolidated MBP-1 quote messages from a DBN CMBP-1 schema file.
@@ -642,19 +611,7 @@ impl DatabentoDataLoader {
         instrument_id: Option<InstrumentId>,
         price_precision: Option<u8>,
     ) -> anyhow::Result<Vec<QuoteTick>> {
-        self.read_records::<dbn::Cmbp1Msg>(filepath, instrument_id, price_precision, false, None)?
-            .filter_map(|result| match result {
-                Ok((Some(item1), _)) => {
-                    if let Data::Quote(quote) = item1 {
-                        Some(Ok(quote))
-                    } else {
-                        None
-                    }
-                }
-                Ok((None, _)) => None,
-                Err(e) => Some(Err(e)),
-            })
-            .collect()
+        self.collect_quotes::<dbn::Cmbp1Msg>(filepath, instrument_id, price_precision)
     }
 
     /// Loads consolidated best bid/offer quote messages from a DBN CBBO schema file.
@@ -668,19 +625,7 @@ impl DatabentoDataLoader {
         instrument_id: Option<InstrumentId>,
         price_precision: Option<u8>,
     ) -> anyhow::Result<Vec<QuoteTick>> {
-        self.read_records::<dbn::CbboMsg>(filepath, instrument_id, price_precision, false, None)?
-            .filter_map(|result| match result {
-                Ok((Some(item1), _)) => {
-                    if let Data::Quote(quote) = item1 {
-                        Some(Ok(quote))
-                    } else {
-                        None
-                    }
-                }
-                Ok((None, _)) => None,
-                Err(e) => Some(Err(e)),
-            })
-            .collect()
+        self.collect_quotes::<dbn::CbboMsg>(filepath, instrument_id, price_precision)
     }
 
     /// Loads trade messages from a DBN TBBO schema file.
@@ -694,18 +639,17 @@ impl DatabentoDataLoader {
         instrument_id: Option<InstrumentId>,
         price_precision: Option<u8>,
     ) -> anyhow::Result<Vec<TradeTick>> {
-        self.read_records::<dbn::TbboMsg>(filepath, instrument_id, price_precision, true, None)?
-            .filter_map(|result| match result {
-                Ok((_, maybe_item2)) => {
-                    if let Some(Data::Trade(trade)) = maybe_item2 {
-                        Some(Ok(trade))
-                    } else {
-                        None
-                    }
-                }
-                Err(e) => Some(Err(e)),
-            })
-            .collect()
+        self.collect_records::<dbn::TbboMsg, _, _>(
+            filepath,
+            instrument_id,
+            price_precision,
+            true,
+            None,
+            |_, item2| match item2 {
+                Some(Data::Trade(trade)) => Some(trade),
+                _ => None,
+            },
+        )
     }
 
     /// Loads trade messages from a DBN TCBBO schema file.
@@ -719,18 +663,17 @@ impl DatabentoDataLoader {
         instrument_id: Option<InstrumentId>,
         price_precision: Option<u8>,
     ) -> anyhow::Result<Vec<TradeTick>> {
-        self.read_records::<dbn::TcbboMsg>(filepath, instrument_id, price_precision, true, None)?
-            .filter_map(|result| match result {
-                Ok((_, maybe_item2)) => {
-                    if let Some(Data::Trade(trade)) = maybe_item2 {
-                        Some(Ok(trade))
-                    } else {
-                        None
-                    }
-                }
-                Err(e) => Some(Err(e)),
-            })
-            .collect()
+        self.collect_records::<dbn::TcbboMsg, _, _>(
+            filepath,
+            instrument_id,
+            price_precision,
+            true,
+            None,
+            |_, item2| match item2 {
+                Some(Data::Trade(trade)) => Some(trade),
+                _ => None,
+            },
+        )
     }
 
     /// Loads trade messages from a DBN TRADES schema file.
@@ -744,19 +687,17 @@ impl DatabentoDataLoader {
         instrument_id: Option<InstrumentId>,
         price_precision: Option<u8>,
     ) -> anyhow::Result<Vec<TradeTick>> {
-        self.read_records::<dbn::TradeMsg>(filepath, instrument_id, price_precision, false, None)?
-            .filter_map(|result| match result {
-                Ok((Some(item1), _)) => {
-                    if let Data::Trade(trade) = item1 {
-                        Some(Ok(trade))
-                    } else {
-                        None
-                    }
-                }
-                Ok((None, _)) => None,
-                Err(e) => Some(Err(e)),
-            })
-            .collect()
+        self.collect_records::<dbn::TradeMsg, _, _>(
+            filepath,
+            instrument_id,
+            price_precision,
+            false,
+            None,
+            |item1, _| match item1 {
+                Some(Data::Trade(trade)) => Some(trade),
+                _ => None,
+            },
+        )
     }
 
     /// Loads OHLCV bar messages from a DBN OHLCV schema file.
@@ -771,25 +712,17 @@ impl DatabentoDataLoader {
         price_precision: Option<u8>,
         timestamp_on_close: Option<bool>,
     ) -> anyhow::Result<Vec<Bar>> {
-        self.read_records::<dbn::OhlcvMsg>(
+        self.collect_records::<dbn::OhlcvMsg, _, _>(
             filepath,
             instrument_id,
             price_precision,
             false,
             timestamp_on_close,
-        )?
-        .filter_map(|result| match result {
-            Ok((Some(item1), _)) => {
-                if let Data::Bar(bar) = item1 {
-                    Some(Ok(bar))
-                } else {
-                    None
-                }
-            }
-            Ok((None, _)) => None,
-            Err(e) => Some(Err(e)),
-        })
-        .collect()
+            |item1, _| match item1 {
+                Some(Data::Bar(bar)) => Some(bar),
+                _ => None,
+            },
+        )
     }
 
     /// Loads instrument status messages from a DBN STATUS schema file.
@@ -814,35 +747,20 @@ impl DatabentoDataLoader {
         let mut stream = RecordStream::<_, T>::new(decoder);
 
         Ok(std::iter::from_fn(move || {
-            let record = match stream.next_record() {
-                Ok(record) => record,
-                Err(e) => return Some(Err(e.into())),
-            };
+            (|| -> anyhow::Result<Option<InstrumentStatus>> {
+                let Some(record) = stream.next_record()? else {
+                    return Ok(None);
+                };
 
-            match record {
-                Some(record) => {
-                    let instrument_id = match self.resolve_record_instrument_id(
-                        &record,
-                        instrument_id,
-                        &mut metadata_cache,
-                    ) {
-                        Ok(id) => id,
-                        Err(e) => return Some(Err(e)),
-                    };
-
-                    let msg = match record.get::<dbn::StatusMsg>() {
-                        Some(m) => m,
-                        None => return Some(Err(anyhow::anyhow!("Invalid `StatusMsg`"))),
-                    };
-                    let ts_init = msg.ts_recv.into();
-
-                    match decode_status_msg(msg, instrument_id, Some(ts_init)) {
-                        Ok(data) => Some(Ok(data)),
-                        Err(e) => Some(Err(e)),
-                    }
-                }
-                None => None,
-            }
+                let instrument_id =
+                    self.resolve_record_instrument_id(&record, instrument_id, &mut metadata_cache)?;
+                let msg = record
+                    .get::<dbn::StatusMsg>()
+                    .ok_or_else(|| anyhow::anyhow!("Invalid `StatusMsg`"))?;
+                let ts_init = msg.ts_recv.into();
+                decode_status_msg(msg, instrument_id, Some(ts_init)).map(Some)
+            })()
+            .transpose()
         }))
     }
 
@@ -871,48 +789,26 @@ impl DatabentoDataLoader {
         let mut fixed_price_precision = price_precision;
 
         Ok(std::iter::from_fn(move || {
-            let record = match stream.next_record() {
-                Ok(record) => record,
-                Err(e) => return Some(Err(e.into())),
-            };
+            (|| -> anyhow::Result<Option<DatabentoImbalance>> {
+                let Some(record) = stream.next_record()? else {
+                    return Ok(None);
+                };
 
-            match record {
-                Some(record) => {
-                    let instrument_id = match self.resolve_record_instrument_id(
-                        &record,
-                        instrument_id,
-                        &mut metadata_cache,
-                    ) {
-                        Ok(id) => id,
-                        Err(e) => return Some(Err(e)),
-                    };
-                    let resolved_precision = match self.resolve_stream_price_precision(
-                        &instrument_id,
-                        fixed_instrument_id,
-                        &mut fixed_price_precision,
-                    ) {
-                        Ok(p) => p,
-                        Err(e) => return Some(Err(e)),
-                    };
-
-                    let msg = match record.get::<dbn::ImbalanceMsg>() {
-                        Some(m) => m,
-                        None => return Some(Err(anyhow::anyhow!("Invalid `ImbalanceMsg`"))),
-                    };
-                    let ts_init = msg.ts_recv.into();
-
-                    match decode_imbalance_msg(
-                        msg,
-                        instrument_id,
-                        resolved_precision,
-                        Some(ts_init),
-                    ) {
-                        Ok(data) => Some(Ok(data)),
-                        Err(e) => Some(Err(e)),
-                    }
-                }
-                None => None,
-            }
+                let instrument_id =
+                    self.resolve_record_instrument_id(&record, instrument_id, &mut metadata_cache)?;
+                let resolved_precision = self.resolve_stream_price_precision(
+                    &instrument_id,
+                    fixed_instrument_id,
+                    &mut fixed_price_precision,
+                )?;
+                let msg = record
+                    .get::<dbn::ImbalanceMsg>()
+                    .ok_or_else(|| anyhow::anyhow!("Invalid `ImbalanceMsg`"))?;
+                let ts_init = msg.ts_recv.into();
+                decode_imbalance_msg(msg, instrument_id, resolved_precision, Some(ts_init))
+                    .map(Some)
+            })()
+            .transpose()
         }))
     }
 
@@ -943,46 +839,94 @@ impl DatabentoDataLoader {
         // Loop over skipped records so one unsupported stat_type does not terminate
         // the stream; precheck before precision resolution.
         Ok(std::iter::from_fn(move || {
-            loop {
-                let record = match stream.next_record() {
-                    Ok(record) => record?,
-                    Err(e) => return Some(Err(e.into())),
-                };
-                let msg = match record.get::<dbn::StatMsg>() {
-                    Some(m) => m,
-                    None => return Some(Err(anyhow::anyhow!("Invalid `StatMsg`"))),
-                };
+            (|| -> anyhow::Result<Option<DatabentoStatistics>> {
+                loop {
+                    let Some(record) = stream.next_record()? else {
+                        return Ok(None);
+                    };
 
-                if !is_supported_stat_type(msg.stat_type) {
-                    log::warn!("Skipping unsupported `stat_type` {}", msg.stat_type);
-                    continue;
+                    let msg = record
+                        .get::<dbn::StatMsg>()
+                        .ok_or_else(|| anyhow::anyhow!("Invalid `StatMsg`"))?;
+
+                    if !is_supported_stat_type(msg.stat_type) {
+                        log::warn!("Skipping unsupported `stat_type` {}", msg.stat_type);
+                        continue;
+                    }
+
+                    let instrument_id = self.resolve_record_instrument_id(
+                        &record,
+                        instrument_id,
+                        &mut metadata_cache,
+                    )?;
+                    let resolved_precision = self.resolve_stream_price_precision(
+                        &instrument_id,
+                        fixed_instrument_id,
+                        &mut fixed_price_precision,
+                    )?;
+                    let ts_init = msg.ts_recv.into();
+
+                    if let Some(data) = decode_statistics_msg(
+                        msg,
+                        instrument_id,
+                        resolved_precision,
+                        Some(ts_init),
+                    )? {
+                        return Ok(Some(data));
+                    }
                 }
-
-                let instrument_id = match self.resolve_record_instrument_id(
-                    &record,
-                    instrument_id,
-                    &mut metadata_cache,
-                ) {
-                    Ok(id) => id,
-                    Err(e) => return Some(Err(e)),
-                };
-                let resolved_precision = match self.resolve_stream_price_precision(
-                    &instrument_id,
-                    fixed_instrument_id,
-                    &mut fixed_price_precision,
-                ) {
-                    Ok(p) => p,
-                    Err(e) => return Some(Err(e)),
-                };
-                let ts_init = msg.ts_recv.into();
-
-                match decode_statistics_msg(msg, instrument_id, resolved_precision, Some(ts_init)) {
-                    Ok(Some(data)) => return Some(Ok(data)),
-                    Ok(None) => {}
-                    Err(e) => return Some(Err(e)),
-                }
-            }
+            })()
+            .transpose()
         }))
+    }
+
+    fn collect_quotes<T>(
+        &self,
+        filepath: &Path,
+        instrument_id: Option<InstrumentId>,
+        price_precision: Option<u8>,
+    ) -> anyhow::Result<Vec<QuoteTick>>
+    where
+        T: dbn::v3::HasRType + 'static,
+    {
+        self.collect_records::<T, _, _>(
+            filepath,
+            instrument_id,
+            price_precision,
+            false,
+            None,
+            |item1, _| match item1 {
+                Some(Data::Quote(quote)) => Some(quote),
+                _ => None,
+            },
+        )
+    }
+
+    fn collect_records<T, U, F>(
+        &self,
+        filepath: &Path,
+        instrument_id: Option<InstrumentId>,
+        price_precision: Option<u8>,
+        include_trades: bool,
+        bars_timestamp_on_close: Option<bool>,
+        mut extract: F,
+    ) -> anyhow::Result<Vec<U>>
+    where
+        T: dbn::v3::HasRType + 'static,
+        F: FnMut(Option<Data>, Option<Data>) -> Option<U>,
+    {
+        self.read_records::<T>(
+            filepath,
+            instrument_id,
+            price_precision,
+            include_trades,
+            bars_timestamp_on_close,
+        )?
+        .filter_map(|result| match result {
+            Ok((item1, item2)) => extract(item1, item2).map(Ok),
+            Err(e) => Some(Err(e)),
+        })
+        .collect()
     }
 
     fn resolve_record_instrument_id(
