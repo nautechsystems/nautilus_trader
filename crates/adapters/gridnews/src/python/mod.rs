@@ -34,6 +34,24 @@ use crate::{
     news::{GridNewsEvent, GridNewsSource},
 };
 
+/// Registers `GridNews` custom data codecs and Python extractors.
+///
+/// Safe to call multiple times (idempotent).
+///
+/// # Errors
+///
+/// Returns an error if registering any custom data codec or extractor fails.
+pub fn register_custom_data() -> PyResult<()> {
+    ensure_custom_data_json_registered::<GridNewsEvent>().map_err(to_pyruntime_err)?;
+    ensure_rust_extractor_registered::<GridNewsEvent>().map_err(to_pyruntime_err)?;
+    let type_name = GridNewsEvent::type_name_static();
+    if let Some(extractor) = get_rust_extractor(type_name) {
+        ensure_py_extractor_registered(type_name, extractor).map_err(to_pyruntime_err)?;
+    }
+
+    Ok(())
+}
+
 /// `GridNews` Python module exposed as `nautilus_trader._libnautilus.gridnews`.
 ///
 /// # Errors
@@ -46,12 +64,7 @@ pub fn gridnews(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<GridNewsEvent>()?;
     m.add_class::<GridNewsSource>()?;
 
-    ensure_custom_data_json_registered::<GridNewsEvent>().map_err(to_pyruntime_err)?;
-    ensure_rust_extractor_registered::<GridNewsEvent>().map_err(to_pyruntime_err)?;
-    let type_name = GridNewsEvent::type_name_static();
-    if let Some(extractor) = get_rust_extractor(type_name) {
-        ensure_py_extractor_registered(type_name, extractor).map_err(to_pyruntime_err)?;
-    }
+    register_custom_data()?;
 
     let registry = get_global_pyo3_registry();
     let factory = GridNewsDataClientFactory;
