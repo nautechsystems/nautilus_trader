@@ -304,6 +304,7 @@ impl CoinbaseExecutionClient {
             .collect_fill_pages(
                 &query,
                 Some(self.report_product_type()),
+                None,
                 allow_partial_history,
                 &mut fills,
             )

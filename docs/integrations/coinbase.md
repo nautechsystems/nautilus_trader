@@ -918,9 +918,10 @@ instruments in the execution cache.
   reconciliation covers earlier closes. While a user update for the order waits for processing, scans leave
   the close, so an earlier amendment is published first. Later scans skip the order once recovery publishes
   the close. If a late user update repeats the close, the engine applies only the first event.
-- **Fills.** The client reads fills since the cutoff. If an observed fill's order is absent from
-  the selected reports, the client requests that order by venue ID. It logs a warning and skips a fill with
-  an [invalid ID](#invalid-ids).
+- **Fills.** The client reads fills since the cutoff. It requests 500 fills per page and follows
+  every continuation cursor. If an observed fill's order is absent from the selected reports,
+  the client requests that order by venue ID. It logs a warning and skips a fill with an
+  [invalid ID](#invalid-ids).
 
 A closed order can hold recovery pending until its fills appear in the trade history. If a skipped
 fill counts toward the filled quantity of a queued order, recovery stays pending for every queued order.
@@ -1053,19 +1054,21 @@ When the REST limit is exceeded, Coinbase returns HTTP `429` with this body:
 }
 ```
 
-Recovery makes these requests when every listed product is cached, before pagination and HTTP retries:
+The counts below assume every listed product is cached and exclude HTTP retries. Each page of
+fills or orders costs one request.
 
-- **Discovery.** Each scan makes two requests, one for fills since the first connection and one for
+- **Discovery.** Each scan reads fills since the first connection and
   [order history](#order-querying).
 - **Venue ID lookups.** Each scan makes one request for every order that has discovered fills but no
   selected order history report. This includes applied orders.
-- **Order reads.** Recovery makes up to two requests, for order details and fills, for each queued order.
+- **Order reads.** Recovery requests order details for each queued order. If the order has reported
+  or discovered fills, recovery requests each page of its fill history.
   Scans do not queue [applied orders](#applied-orders). A missed cancellation or expiry without fills
   adds one order details read per scan until recovery publishes it.
 
-A successful scan without venue ID lookups costs two requests with nothing queued. With one queued
-order, the total is four requests with fills or three without fills. `query_order` makes one order
-lookup before its scan. Each user update that queues an order triggers a scan.
+When each query fits on one page, a successful scan without venue ID lookups costs two requests with
+nothing queued. With one queued order, the total is four requests with fills or three without fills.
+`query_order` makes one order lookup before its scan. Each user update that queues an order triggers a scan.
 
 For terminal updates that meet the [skip conditions](#applied-orders), the cost depends on pending work.
 
