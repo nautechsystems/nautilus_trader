@@ -772,6 +772,13 @@ pub(crate) mod tests {
             }
         }
 
+        pub(crate) fn with_reported_version(version: &str) -> Self {
+            Self {
+                reported_version: Some(version.to_string()),
+                ..Self::default()
+            }
+        }
+
         pub(crate) fn without_etag() -> Self {
             Self {
                 omit_etag: true,

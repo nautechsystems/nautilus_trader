@@ -71,7 +71,7 @@ use crate::{
             round_trip_catalog_record_batches,
         },
         paths::normalize_path_separators,
-        storage::normalize_storage_location,
+        storage::{normalize_storage_location, strong_etag},
     },
 };
 
@@ -958,11 +958,15 @@ pub(crate) fn ensure_planned_file_unchanged(
     object_path: &ObjectPath,
 ) -> anyhow::Result<()> {
     let object = execute_async(|| async { Ok(source.object_store().head(object_path).await?) })?;
+
+    // A listing can omit the version and give another time precision than `HEAD`, so an equal
+    // strong `ETag` settles it
     anyhow::ensure!(
         object.size == file.size
             && object.e_tag == file.e_tag
-            && object.version == file.version
-            && object.last_modified.to_rfc3339() == file.last_modified,
+            && (strong_etag(file.e_tag.as_deref()).is_some()
+                || (object.version == file.version
+                    && object.last_modified.to_rfc3339() == file.last_modified)),
         "Source file changed after migration preflight: {}",
         file.relative_path,
     );
@@ -1920,6 +1924,40 @@ mod tests {
         assert_eq!(plan.files[0].relative_path, relative_path);
         assert_eq!(plan.files[0].size, 0);
         assert!(store.reads().is_empty());
+    }
+
+    #[rstest]
+    #[case::unchanged(false)]
+    #[case::replaced(true)]
+    fn migration_reads_a_versioned_object_whose_listing_omits_the_version(#[case] replaced: bool) {
+        let directory = TempDir::new().unwrap();
+        let mut source = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
+        let store = Arc::new(RecordingStore::with_reported_version("version-1"));
+        source.object_store = store.clone();
+        source.base_path.clear();
+        let relative_path = "data/quotes/AUDUSD.SIM/2023-11-14T22-13-20-000000123Z_2023-11-14T22-13-20-000000126Z.parquet";
+        let path = ObjectPath::from(relative_path);
+        let write = || {
+            execute_async(|| async {
+                store.put(&path, Vec::<u8>::new().into()).await?;
+                Ok(())
+            })
+            .unwrap();
+        };
+        write();
+        let plan = build_catalog_migration_plan(&source).unwrap();
+        assert_eq!(plan.files[0].version, None);
+
+        if replaced {
+            write();
+        }
+
+        let result = ensure_planned_file_unchanged(&source, &plan.files[0], &path);
+
+        assert_eq!(result.is_err(), replaced, "{result:?}");
     }
 
     #[rstest]
