@@ -34559,7 +34559,7 @@ async fn recovery_replays_deferred_open_order_with_permanent_id() {
     );
     let instrument = fixture.provider().find(&tracked.instrument_id).unwrap();
     let cache = Rc::new(RefCell::new(Cache::default()));
-    let order = OrderTestBuilder::new(OrderType::Limit)
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
         .instrument_id(tracked.instrument_id)
         .client_order_id(client_order_id)
         .trader_id(tracked.trader_id)
@@ -34567,8 +34567,13 @@ async fn recovery_replays_deferred_open_order_with_permanent_id() {
         .side(OrderSide::Buy)
         .quantity(Quantity::from(1))
         .price(Price::from("100.00"))
-        .submit(true)
         .build();
+    order
+        .apply(TestOrderEventStubs::submitted(
+            &order,
+            fixture.session.account_id,
+        ))
+        .unwrap();
     {
         let mut cache = cache.borrow_mut();
         cache.add_instrument(instrument).unwrap();
