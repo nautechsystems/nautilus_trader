@@ -617,12 +617,7 @@ impl AsyncRunner {
                 msgbus::send_order_event(MessagingSwitchboard::exec_engine_process(), order_event);
             }
             ExecutionEvent::OrderAcknowledged(event) => {
-                if ExecutionEngine::should_dispatch_order_acknowledgement(&event) {
-                    msgbus::send_order_event(
-                        MessagingSwitchboard::exec_engine_process(),
-                        OrderEventAny::Accepted(event),
-                    );
-                }
+                ExecutionEngine::dispatch_order_acknowledgement(&event);
             }
             ExecutionEvent::OrderSubmittedBatch(batch) => {
                 for submitted in batch {

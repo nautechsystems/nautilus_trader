@@ -77,7 +77,7 @@ pub enum SystemEvent {
 pub enum ExecutionEvent {
     #[strum(transparent)]
     Order(OrderEventAny),
-    /// Applies an acceptance only if the order has neither an acceptance nor a fill yet.
+    /// Applies the first valid acceptance unless the order has already triggered or filled.
     #[strum(transparent)]
     OrderAcknowledged(OrderAccepted),
     #[strum(transparent)]

@@ -69,9 +69,9 @@ use nautilus_model::{
         OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce, TriggerType,
     },
     events::{
-        AccountState, OrderCancelRejected, OrderCanceled, OrderEventAny, OrderExpired,
-        OrderFillVoided, OrderFilled, OrderModifyRejected, OrderPendingCancel, OrderPendingUpdate,
-        OrderRejected, OrderUpdated, PositionEvent, PositionOpened,
+        AccountState, OrderCancelRejected, OrderCanceled, OrderEventAny, OrderEventType,
+        OrderExpired, OrderFillVoided, OrderFilled, OrderModifyRejected, OrderPendingCancel,
+        OrderPendingUpdate, OrderRejected, OrderUpdated, PositionEvent, PositionOpened,
         order::spec::{
             OrderCancelDeniedSpec, OrderCancelRejectedSpec, OrderCanceledSpec, OrderDeniedSpec,
             OrderExpiredSpec, OrderFillVoidedSpec, OrderFilledSpec, OrderModifyDeniedSpec,
@@ -2070,18 +2070,61 @@ fn test_batch_modify_orders_routes_to_client_batch_modify_orders(
 }
 
 #[rstest]
-#[case::submitted(OrderStatus::Submitted, false, true, true)]
-#[case::accepted(OrderStatus::Accepted, true, true, false)]
-#[case::pending_cancel_before_acceptance(OrderStatus::PendingCancel, false, true, true)]
-#[case::pending_cancel_after_acceptance(OrderStatus::PendingCancel, true, true, false)]
-#[case::pending_update_before_acceptance(OrderStatus::PendingUpdate, false, true, true)]
-#[case::pending_update_after_acceptance(OrderStatus::PendingUpdate, true, true, false)]
-#[case::partially_filled_without_acceptance(OrderStatus::PartiallyFilled, false, true, false)]
-#[case::reconciliation_pending_cancel(OrderStatus::PendingCancel, true, false, true)]
+#[case::submitted(OrderStatus::Submitted, OrderEventType::Submitted, true, true)]
+#[case::updated(OrderStatus::Submitted, OrderEventType::Updated, true, true)]
+#[case::pending_cancel_after_update(
+    OrderStatus::PendingCancel,
+    OrderEventType::Updated,
+    true,
+    false
+)]
+#[case::pending_update_after_update(
+    OrderStatus::PendingUpdate,
+    OrderEventType::Updated,
+    true,
+    false
+)]
+#[case::accepted(OrderStatus::Accepted, OrderEventType::Accepted, true, false)]
+#[case::pending_cancel_before_acceptance(
+    OrderStatus::PendingCancel,
+    OrderEventType::Submitted,
+    true,
+    true
+)]
+#[case::pending_cancel_after_acceptance(
+    OrderStatus::PendingCancel,
+    OrderEventType::Accepted,
+    true,
+    false
+)]
+#[case::pending_update_before_acceptance(
+    OrderStatus::PendingUpdate,
+    OrderEventType::Submitted,
+    true,
+    true
+)]
+#[case::pending_update_after_acceptance(
+    OrderStatus::PendingUpdate,
+    OrderEventType::Accepted,
+    true,
+    false
+)]
+#[case::partially_filled_without_acceptance(
+    OrderStatus::PartiallyFilled,
+    OrderEventType::Submitted,
+    true,
+    false
+)]
+#[case::reconciliation_pending_cancel(
+    OrderStatus::PendingCancel,
+    OrderEventType::Accepted,
+    false,
+    true
+)]
 fn test_process_conditional_order_acceptance(
     mut execution_engine: ExecutionEngine,
     #[case] initial_status: OrderStatus,
-    #[case] prior_acceptance: bool,
+    #[case] prior_event: OrderEventType,
     #[case] first_acceptance_only: bool,
     #[case] applied: bool,
 ) {
@@ -2093,15 +2136,28 @@ fn test_process_conditional_order_acceptance(
     let venue_order_id = VenueOrderId::test_default();
     execution_engine.process(&TestOrderEventStubs::submitted(&order, account_id));
 
-    if prior_acceptance {
-        execution_engine.process(&TestOrderEventStubs::accepted(
+    match prior_event {
+        OrderEventType::Submitted => {}
+        OrderEventType::Accepted => execution_engine.process(&TestOrderEventStubs::accepted(
             &order,
             account_id,
             venue_order_id,
-        ));
+        )),
+        OrderEventType::Updated => execution_engine.process(&OrderEventAny::Updated(
+            OrderUpdatedSpec::builder()
+                .trader_id(order.trader_id())
+                .strategy_id(order.strategy_id())
+                .instrument_id(order.instrument_id())
+                .client_order_id(order.client_order_id())
+                .account_id(account_id)
+                .venue_order_id(venue_order_id)
+                .quantity(order.quantity())
+                .build(),
+        )),
+        _ => unreachable!(),
     }
 
-    let pending_venue_order_id = prior_acceptance.then_some(venue_order_id);
+    let pending_venue_order_id = cached_order_or(&execution_engine, &order).venue_order_id();
 
     match initial_status {
         OrderStatus::PendingCancel | OrderStatus::PartiallyFilled => {
@@ -2146,30 +2202,35 @@ fn test_process_conditional_order_acceptance(
     let before = cached_order_or(&execution_engine, &order);
     assert_eq!(before.status(), initial_status);
     let event_count = execution_engine.event_count();
+
     let OrderEventAny::Accepted(mut accepted) =
         TestOrderEventStubs::accepted(&order, account_id, venue_order_id)
     else {
         unreachable!()
     };
+
     accepted.ts_event = UnixNanos::from(53);
     accepted.reconciliation = !first_acceptance_only;
 
-    let engine = Rc::new(RefCell::new(execution_engine));
-    ExecutionEngine::register_msgbus_handlers(&engine);
-    let resolved = OrderEventAny::Accepted(accepted);
-    if !first_acceptance_only || ExecutionEngine::should_dispatch_order_acknowledgement(&accepted) {
-        msgbus::send_order_event(
-            MessagingSwitchboard::exec_engine_process(),
-            resolved.clone(),
-        );
+    let resolved = if first_acceptance_only {
+        execution_engine.resolve_order_acknowledgement(accepted)
+    } else {
+        Some(accepted)
+    };
+
+    assert_eq!(resolved, applied.then_some(accepted));
+
+    if let Some(event) = resolved {
+        execution_engine.process(&OrderEventAny::Accepted(event));
     }
 
-    let execution_engine = engine.borrow();
     let after = cached_order_or(&execution_engine, &order);
+    let expected = OrderEventAny::Accepted(accepted);
     let mut expected_events = before.events();
     if applied {
-        expected_events.push(&resolved);
+        expected_events.push(&expected);
     }
+
     assert_eq!(after.events(), expected_events);
     assert_eq!(
         execution_engine.event_count(),
@@ -2194,6 +2255,86 @@ fn test_process_conditional_order_acceptance(
 }
 
 #[rstest]
+fn test_order_acknowledgement_checks_routed_account_before_submission(
+    execution_engine: ExecutionEngine,
+) {
+    let (_, order) = prepare_initialized_market_order_with_account(
+        &execution_engine,
+        CashAccount::default().into(),
+    );
+    let account_id = AccountId::test_default();
+    execution_engine
+        .cache()
+        .borrow_mut()
+        .add_client_account(ClientId::from("STUB"), account_id);
+
+    let OrderEventAny::Accepted(mut event) = TestOrderEventStubs::accepted(
+        &order,
+        AccountId::from("OTHER-001"),
+        VenueOrderId::test_default(),
+    ) else {
+        unreachable!()
+    };
+
+    assert_eq!(execution_engine.resolve_order_acknowledgement(event), None);
+    event.account_id = account_id;
+    assert_eq!(
+        execution_engine.resolve_order_acknowledgement(event),
+        Some(event)
+    );
+}
+
+#[rstest]
+#[case::venue_owner("owner")]
+#[case::venue_order("venue")]
+#[case::trader("trader")]
+#[case::strategy("strategy")]
+#[case::instrument("instrument")]
+#[case::account("account")]
+fn test_order_acknowledgement_rejects_conflicting_identity(
+    mut execution_engine: ExecutionEngine,
+    #[case] field: &str,
+) {
+    let (_, order) = prepare_initialized_market_order_with_account(
+        &execution_engine,
+        CashAccount::default().into(),
+    );
+    let account_id = AccountId::test_default();
+    let venue_order_id = VenueOrderId::test_default();
+    execution_engine.process(&TestOrderEventStubs::submitted(&order, account_id));
+
+    let OrderEventAny::Accepted(mut event) =
+        TestOrderEventStubs::accepted(&order, account_id, venue_order_id)
+    else {
+        unreachable!()
+    };
+
+    match field {
+        "owner" => execution_engine
+            .cache()
+            .borrow_mut()
+            .add_venue_order_id(&ClientOrderId::from("O-OTHER"), &venue_order_id, false)
+            .unwrap(),
+        "venue" => execution_engine
+            .cache()
+            .borrow_mut()
+            .add_venue_order_id(
+                &order.client_order_id(),
+                &VenueOrderId::from("V-OTHER"),
+                false,
+            )
+            .unwrap(),
+        "trader" => event.trader_id = TraderId::from("OTHER-001"),
+        "strategy" => event.strategy_id = StrategyId::from("OTHER-001"),
+        "instrument" => event.instrument_id = InstrumentId::from("GBP/USD.SIM"),
+        "account" => event.account_id = AccountId::from("OTHER-001"),
+        _ => unreachable!(),
+    }
+
+    assert_eq!(execution_engine.resolve_order_acknowledgement(event), None);
+}
+
+#[rstest]
 #[case::missing("V-MISSING", false)]
 #[case::matched_by_venue_id("V-CACHED", true)]
 fn test_order_acknowledgement_resolves_venue_id_or_logs_missing_order(
@@ -2213,20 +2354,19 @@ fn test_order_acknowledgement_resolves_venue_id_or_logs_missing_order(
         account_id,
         VenueOrderId::from("V-CACHED"),
     ));
-    let engine = Rc::new(RefCell::new(execution_engine));
-    ExecutionEngine::register_msgbus_handlers(&engine);
+
     let OrderEventAny::Accepted(mut event) =
         TestOrderEventStubs::accepted(&order, account_id, VenueOrderId::from(incoming_venue_id))
     else {
         unreachable!()
     };
+
     event.client_order_id = ClientOrderId::from("O-MISSING");
 
-    assert!(!ExecutionEngine::should_dispatch_order_acknowledgement(
-        &event
-    ));
+    assert_eq!(execution_engine.resolve_order_acknowledgement(event), None);
 
     let logs = take_reconciliation_logs();
+
     if matched {
         assert_eq!(logs, []);
     } else {
