@@ -217,22 +217,26 @@ impl BookSyncTracker {
                 None
             };
 
-            if let Some(kind) = kind {
-                if book.sync.is_send_pending() {
-                    continue;
-                }
+            let Some(kind) = kind else {
+                continue;
+            };
 
-                if let Some(recovery) = book.sync.claim() {
-                    recoveries.push((
-                        channel.clone(),
-                        BookSyncSignal {
-                            instrument_id: book.instrument_id,
-                            kind,
-                        },
-                        recovery,
-                    ));
-                }
+            if book.sync.is_send_pending() {
+                continue;
             }
+
+            let Some(recovery) = book.sync.claim() else {
+                continue;
+            };
+
+            recoveries.push((
+                channel.clone(),
+                BookSyncSignal {
+                    instrument_id: book.instrument_id,
+                    kind,
+                },
+                recovery,
+            ));
         }
 
         recoveries.sort_by(|a, b| a.0.cmp(&b.0));
