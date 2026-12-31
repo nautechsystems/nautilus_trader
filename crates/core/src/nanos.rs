@@ -921,9 +921,7 @@ impl From<&str> for UnixNanos {
 /// a [`Result`].
 impl From<String> for UnixNanos {
     fn from(value: String) -> Self {
-        value
-            .parse()
-            .unwrap_or_else(|e| panic!("Failed to parse string '{value}' into UnixNanos: {e}. Use str::parse() for non-panicking error handling."))
+        Self::from(value.as_str())
     }
 }
 

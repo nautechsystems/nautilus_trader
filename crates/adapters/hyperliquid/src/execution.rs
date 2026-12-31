@@ -243,7 +243,7 @@ impl HyperliquidExecutionClient {
         &self,
         order: &OrderAny,
         slippage_bps: u32,
-    ) -> anyhow::Result<HyperliquidExchangePlaceOrderRequest> {
+    ) -> anyhow::Result<(HyperliquidExchangePlaceOrderRequest, Option<u8>)> {
         let symbol = order.instrument_id().symbol.inner();
         let asset = self
             .http_client
@@ -288,7 +288,7 @@ impl HyperliquidExecutionClient {
             }
         }
 
-        Ok(request)
+        Ok((request, price_decimals))
     }
 
     fn list_order_request(
@@ -297,7 +297,7 @@ impl HyperliquidExecutionClient {
         slippage_bps: Result<u32, OrderDeniedReason>,
     ) -> anyhow::Result<HyperliquidExchangePlaceOrderRequest> {
         self.validate_order_submission(order)?;
-        let request = self.order_request(order, slippage_bps?)?;
+        let (request, _) = self.order_request(order, slippage_bps?)?;
         let order_type = order.order_type();
         let instrument_id = order.instrument_id();
 
@@ -434,11 +434,16 @@ impl HyperliquidExecutionClient {
         orders.retain(|order| Self::can_restore_bracket_order(order, parent_id));
         let skipped_children = orders.len() < order_count;
 
+        let mut price_decimals = AHashMap::new();
+
         let (mut orders, mut requests) = match orders
             .iter()
             .map(|order| {
-                self.validate_order(order)
-                    .and_then(|()| self.order_request(order, self.config.market_order_slippage_bps))
+                self.validate_order(order)?;
+                let (request, decimals) =
+                    self.order_request(order, self.config.market_order_slippage_bps)?;
+                price_decimals.insert(order.client_order_id(), decimals);
+                Ok(request)
             })
             .collect::<anyhow::Result<Vec<_>>>()
         {
@@ -459,7 +464,11 @@ impl HyperliquidExecutionClient {
             .drain(..)
             .zip(requests.drain(..))
             .filter(|(order, _)| order.is_active_local())
-            .map(|(order, request)| StagedBracketChild { order, request })
+            .map(|(order, request)| StagedBracketChild {
+                order,
+                request,
+                slippage_bps: self.config.market_order_slippage_bps,
+            })
             .partition(|child| child.order.status() == OrderStatus::Initialized);
 
         if !self.can_restore_bracket_parent(
@@ -502,6 +511,13 @@ impl HyperliquidExecutionClient {
             self.request_held_children_action(&parent).await?
         };
 
+        if action != HeldChildrenAction::Cancel {
+            for child in &mut staged_children {
+                let decimals = price_decimals[&child.order.client_order_id()];
+                self.restore_held_price(&parent_id, child, decimals);
+            }
+        }
+
         Ok(Some(RestoredBracket {
             parent,
             parent_request,
@@ -510,6 +526,49 @@ impl HyperliquidExecutionClient {
             active_children,
             venue_order_ids,
         }))
+    }
+
+    fn restore_held_price(
+        &self,
+        parent_id: &ClientOrderId,
+        child: &mut StagedBracketChild,
+        price_decimals: Option<u8>,
+    ) {
+        let order = &child.order;
+        if order.price().is_some()
+            || !matches!(
+                order.order_type(),
+                OrderType::StopMarket | OrderType::MarketIfTouched
+            )
+        {
+            return;
+        }
+
+        let slippage_bps = self
+            .staged_brackets
+            .lock()
+            .held_slippage_bps(parent_id, order);
+
+        let Some(slippage_bps) = slippage_bps else {
+            log::warn!(
+                "Restoring bracket child {} with configured slippage of {} bps, \
+                 no matching staged price",
+                order.client_order_id(),
+                child.slippage_bps,
+            );
+            return;
+        };
+
+        if slippage_bps != child.slippage_bps {
+            let trigger = order.trigger_price().expect("validated trigger order");
+            child.request.price = derive_trigger_limit_price(
+                trigger.as_decimal(),
+                child.request.is_buy,
+                price_decimals.unwrap_or(2),
+                slippage_bps,
+            );
+            child.slippage_bps = slippage_bps;
+        }
     }
 
     fn apply_restored_bracket(&self, bracket: RestoredBracket) -> Option<ClientOrderId> {
@@ -1804,22 +1863,30 @@ impl ExecutionClient for HyperliquidExecutionClient {
         let (mut valid_orders, mut hyperliquid_orders) =
             order_normal_tpsl_submission(valid_orders, hyperliquid_orders, grouping);
 
-        let (submission_grouping, staged_children) =
-            if grouping == HyperliquidExchangeGrouping::NormalTpsl {
-                let parent = valid_orders.remove(0);
-                let parent_request = hyperliquid_orders.remove(0);
-                let children = valid_orders
-                    .drain(..)
-                    .zip(hyperliquid_orders.drain(..))
-                    .map(|(order, request)| StagedBracketChild { order, request })
-                    .collect();
-                let staged_children = Some((parent.client_order_id(), children));
-                valid_orders.push(parent);
-                hyperliquid_orders.push(parent_request);
-                (HyperliquidExchangeGrouping::Na, staged_children)
-            } else {
-                (grouping, None)
-            };
+        let (submission_grouping, staged_children) = if grouping
+            == HyperliquidExchangeGrouping::NormalTpsl
+        {
+            let slippage_bps = slippage_bps.expect("validated order list has resolved slippage");
+            let parent = valid_orders.remove(0);
+            let parent_request = hyperliquid_orders.remove(0);
+
+            let children = valid_orders
+                .drain(..)
+                .zip(hyperliquid_orders.drain(..))
+                .map(|(order, request)| StagedBracketChild {
+                    order,
+                    request,
+                    slippage_bps,
+                })
+                .collect();
+
+            let staged_children = Some((parent.client_order_id(), children));
+            valid_orders.push(parent);
+            hyperliquid_orders.push(parent_request);
+            (HyperliquidExchangeGrouping::Na, staged_children)
+        } else {
+            (grouping, None)
+        };
 
         let command_id = cmd.command_id;
         let emitter = self.emitter.clone();
@@ -4940,6 +5007,7 @@ fn staged_parent_terminal(
 struct StagedBracketChild {
     order: OrderAny,
     request: HyperliquidExchangePlaceOrderRequest,
+    slippage_bps: u32,
 }
 
 impl StagedBracketChild {
@@ -4975,6 +5043,17 @@ struct StagedBracketState {
 impl StagedBracketState {
     fn stage(&mut self, parent_id: ClientOrderId, children: Vec<StagedBracketChild>) {
         self.children_by_parent.insert(parent_id, children);
+    }
+
+    fn held_slippage_bps(&self, parent_id: &ClientOrderId, order: &OrderAny) -> Option<u32> {
+        self.children_by_parent
+            .get(parent_id)?
+            .iter()
+            .find(|child| {
+                child.order.client_order_id() == order.client_order_id()
+                    && child.order.init_id() == order.init_id()
+            })
+            .map(|child| child.slippage_bps)
     }
 
     fn activate(&mut self, parent_id: &ClientOrderId) -> Option<Vec<StagedBracketChild>> {
@@ -7778,7 +7857,22 @@ mod tests {
                 },
                 cloid: Some(Cloid::from_client_order_id(ClientOrderId::from(id))),
             },
+            slippage_bps: 50,
         }
+    }
+
+    #[rstest]
+    fn test_held_slippage_requires_matching_order_initialization() {
+        let parent_id = ClientOrderId::from("O-PARENT");
+        let mut held = staged_child("O-CHILD-1", "O-CHILD-2");
+        held.slippage_bps = 37;
+        let original = held.order.clone();
+        let reused = staged_child("O-CHILD-1", "O-CHILD-2").order;
+        let mut state = StagedBracketState::default();
+        state.stage(parent_id, vec![held]);
+
+        assert_eq!(state.held_slippage_bps(&parent_id, &original), Some(37));
+        assert_eq!(state.held_slippage_bps(&parent_id, &reused), None);
     }
 
     #[rstest]

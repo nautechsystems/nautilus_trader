@@ -423,7 +423,7 @@ impl Price {
     #[must_use]
     #[inline]
     pub fn is_negative(&self) -> bool {
-        self.raw != PRICE_UNDEF && self.raw < 0
+        self.raw < 0
     }
 
     #[cfg(feature = "high-precision")]

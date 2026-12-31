@@ -64,3 +64,14 @@ Both files replace only `order_id`.
 
 - `http_cancel_order.json` reports `success: true` with `failure_reason: UNKNOWN_CANCEL_FAILURE_REASON`.
 - `http_cancel_order_rejected.json` records the refusal after the order was canceled.
+
+## Sandbox history captures
+
+These files hold the complete responses that the Coinbase static sandbox
+(`https://api-sandbox.coinbase.com/api/v3/brokerage`) returned on 2026-12-30:
+
+- `http_orders_sandbox.json` records `GET /orders/historical/batch`. One order has `order_type`
+  `TAKE_PROFIT_STOP_LOSS`, a name known only from this capture. The List Orders reference does not
+  list it.
+- `http_fills_sandbox.json` records `GET /orders/historical/fills`. Two fills have
+  `liquidity_indicator` `UNKNOWN_LIQUIDITY_INDICATOR`.

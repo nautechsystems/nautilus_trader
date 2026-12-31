@@ -607,12 +607,22 @@ ADAPTER_CONFIG_CONSTRUCTOR_ONLY_FIELDS = {
     (
         "nautilus_trader.adapters.kalshi",
         "KalshiDataClientConfig",
+        "base_url_http_read",
+    ),
+    (
+        "nautilus_trader.adapters.kalshi",
+        "KalshiDataClientConfig",
         "base_url_ws",
     ),
     (
         "nautilus_trader.adapters.kalshi",
         "KalshiExecutionClientConfig",
         "base_url_http",
+    ),
+    (
+        "nautilus_trader.adapters.kalshi",
+        "KalshiExecutionClientConfig",
+        "base_url_http_read",
     ),
     (
         "nautilus_trader.adapters.kalshi",

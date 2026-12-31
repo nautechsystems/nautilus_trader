@@ -48,6 +48,7 @@ use nautilus_common::{
     cache::Cache,
     clients::{ExecutionClient, ExecutionReportTask},
     clock::VirtualClock,
+    factories::OrderFactory,
     live::runner::{replace_system_event_sender, set_exec_event_sender},
     messages::{
         ExecutionEvent, ExecutionReport, SystemEvent,
@@ -15166,6 +15167,169 @@ async fn test_submit_order_list_market_bracket_no_quote_denies_children() {
     assert!(client.ws_dispatch_state().lookup_context(&cid_sl).is_none());
 
     client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::quote_size(false, 25, None, Some("108900"), "891.6", true)]
+#[case::same_client(false, 25, None, Some("108900"), "891.6", false)]
+#[case::take_profit_at_venue(false, 10_000, None, None, "891.6", false)]
+#[case::protected_stop(true, 25, Some("888.8"), Some("109725"), "888.8", false)]
+#[case::cached_orders(true, 25, None, Some("109725"), "898.4", false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_connect_restores_held_trigger_market_prices(
+    #[case] restart: bool,
+    #[case] market_order_slippage_bps: u32,
+    #[case] protection_price: Option<&str>,
+    #[case] take_profit_price: Option<&str>,
+    #[case] stop_loss_price: &str,
+    #[case] quote_size: bool,
+) {
+    let _capture_guard = capture_execution_warnings().await;
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+
+    let config = HyperliquidExecutionClientConfig {
+        market_order_slippage_bps,
+        ..create_test_exec_config(addr)
+    };
+
+    let (mut client, mut rx, cache) = create_test_execution_client_from_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+    client.start().unwrap();
+
+    if !restart {
+        client.connect().await.unwrap();
+    }
+
+    let mut factory = OrderFactory::new(
+        TraderId::from("TESTER-001"),
+        StrategyId::from("S-001"),
+        None,
+        None,
+        Rc::new(RefCell::new(VirtualClock::new())),
+        false,
+        true,
+    );
+
+    let mut orders = factory
+        .bracket()
+        .instrument_id(InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT))
+        .order_side(OrderSide::Buy)
+        .quantity(Quantity::from("0.0001"))
+        .entry_client_order_id(ClientOrderId::from("O-HELD-P"))
+        .entry_order_type(OrderType::Limit)
+        .entry_price(Price::from("100000.0"))
+        .tp_client_order_id(ClientOrderId::from("O-HELD-PRICE-TP"))
+        .tp_order_type(OrderType::MarketIfTouched)
+        .tp_trigger_price(Price::from("110000.0"))
+        .tp_post_only(false)
+        .sl_client_order_id(ClientOrderId::from("O-HELD-PRICE-SL"))
+        .sl_trigger_price(Price::from("900.7"))
+        .call();
+
+    if let Some(price) = protection_price {
+        let OrderAny::StopMarket(stop) = &mut orders[1] else {
+            panic!("Expected a stop-market exit");
+        };
+
+        stop.protection_price = Some(Price::from(price));
+    }
+
+    if quote_size {
+        add_test_quote_to_cache(&cache, "100000.0", "100001.0");
+        let mut stop = orders[1].init_event().clone();
+        stop.quantity = Quantity::from("10");
+        stop.quote_quantity = true;
+        orders[1] = OrderAny::from_events(vec![OrderEventAny::Initialized(stop)]).unwrap();
+    }
+
+    let list_id = orders[0].order_list_id().unwrap();
+    let params = make_slippage_params(json!(100));
+    let cmd = make_submit_list_cmd(list_id.as_str(), &orders, Some(params));
+    add_orders_to_cache(&cache, &orders);
+    cache
+        .borrow_mut()
+        .add_order_list(cmd.order_list.clone())
+        .unwrap();
+
+    if !restart {
+        client.submit_order_list(cmd).unwrap();
+        let events = collect_order_events_after_tasks(&client, &mut rx).await;
+        assert_eq!(
+            sent_order_cloids(&state).await,
+            [held_bracket_cloid("P")],
+            "{events:?}"
+        );
+        client.disconnect().await.unwrap();
+    }
+
+    accept_order_in_cache(&cache, orders[0].clone(), VenueOrderId::from("12345"));
+
+    if take_profit_price.is_none() {
+        add_held_child_status(&state, "PRICE-TP", "open").await;
+    } else if !restart {
+        client.connect().await.unwrap();
+        client.disconnect().await.unwrap();
+    }
+
+    if quote_size {
+        state.pause_next_order_status.store(true, Ordering::Release);
+
+        let change_quote = async {
+            tokio::time::timeout(Duration::from_secs(5), state.info_started.notified())
+                .await
+                .unwrap();
+            add_test_quote_to_cache(&cache, "0.0", "100001.0");
+            state.info_release.notify_one();
+        };
+
+        let (connected, ()) = tokio::join!(client.connect(), change_quote);
+        connected.unwrap();
+    } else {
+        client.connect().await.unwrap();
+    }
+
+    let before_fill = *state.exchange_request_count.lock().await;
+    let submitted = drain_submitted_ids(&mut rx);
+    let warnings = EXECUTION_WARNINGS.0.lock().clone();
+    *state.last_exchange_action.lock().await = None;
+
+    send_held_order_fill(&state, "P", 12345, "0.0001");
+    wait_until_async(
+        || async { state.last_exchange_action.lock().await.is_some() },
+        Duration::from_secs(5),
+    )
+    .await;
+    client.disconnect().await.unwrap();
+
+    let action = state.last_exchange_action.lock().await.clone().unwrap();
+    let exits = action["orders"].as_array().unwrap();
+    let stop = exits.last().unwrap();
+    assert_eq!(before_fill, usize::from(!restart));
+    assert_eq!(*state.exchange_request_count.lock().await, before_fill + 1);
+    assert_eq!(stop["c"], held_bracket_cloid("PRICE-SL"));
+    assert_eq!(stop["p"], stop_loss_price);
+    assert_eq!(stop["s"], "0.0001");
+
+    if let Some(price) = take_profit_price {
+        assert!(submitted.is_empty());
+        assert_eq!(exits.len(), 2);
+        assert_eq!(exits[0]["c"], held_bracket_cloid("PRICE-TP"));
+        assert_eq!(exits[0]["p"], price);
+    } else {
+        assert_eq!(submitted, [ClientOrderId::from("O-HELD-PRICE-TP")]);
+        assert_eq!(exits.len(), 1);
+    }
+
+    for child in ["TP", "SL"] {
+        let message = format!(
+            "Restoring bracket child O-HELD-PRICE-{child} with configured slippage of \
+             {market_order_slippage_bps} bps, no matching staged price"
+        );
+        let expect_fallback = restart && (child == "TP" || protection_price.is_none());
+        assert_eq!(warnings.contains(&message), expect_fallback, "{warnings:?}");
+    }
 }
 
 #[rstest]

@@ -58,6 +58,7 @@ from nautilus_trader.model import ExecAlgorithmId
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import Money
 from nautilus_trader.model import NautilusDataType
+from nautilus_trader.model import NautilusInstrumentType
 from nautilus_trader.model import OmsType
 from nautilus_trader.model import OrderStatus
 from nautilus_trader.model import Price
@@ -361,6 +362,66 @@ def test_node_loads_every_instrument_class_from_one_instrument_config(tmp_path: 
             str(equity.id),
             str(currency_pair.id),
         ]
+    finally:
+        node.dispose()
+
+
+def test_node_filters_startup_instruments_by_instrument_type(tmp_path: Path) -> None:
+    """
+    Test instrument_type filters startup instruments by class.
+    """
+    currency_pair = TestInstrumentProvider.audusd_sim()
+    equity = TestInstrumentProvider.aapl_equity()
+    catalog_path = tmp_path / "catalog"
+    catalog_path.mkdir()
+    ParquetDataCatalog(str(catalog_path)).write_instruments([currency_pair, equity])
+
+    venues = [
+        BacktestVenueConfig(
+            name="SIM",
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            book_type=BookType.L1_MBP,
+            starting_balances=["1_000_000 USD"],
+            fee_model=MakerTakerFeeModel(
+                maker_rate=Decimal(0),
+                taker_rate=Decimal(0),
+            ),
+        ),
+        BacktestVenueConfig(
+            name="XNAS",
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            book_type=BookType.L1_MBP,
+            starting_balances=["1_000_000 USD"],
+            fee_model=MakerTakerFeeModel(
+                maker_rate=Decimal(0),
+                taker_rate=Decimal(0),
+            ),
+        ),
+    ]
+
+    data = BacktestDataConfig(
+        data_type=NautilusDataType.Instrument,
+        catalog=DataCatalogConfig(path=str(catalog_path)),
+        instrument_ids=[currency_pair.id, equity.id],
+        instrument_type=NautilusInstrumentType.Equity,
+    )
+
+    config = BacktestRunConfig(
+        venues=venues,
+        data=[data],
+        engine=BacktestEngineConfig(bypass_logging=True, run_analysis=False),
+        dispose_on_completion=False,
+    )
+
+    node = BacktestNode([config])
+
+    try:
+        assert len(node.run()) == 1
+        cache = node.get_engine_cache(config.id)
+
+        assert [str(instrument_id) for instrument_id in cache.instrument_ids()] == [str(equity.id)]
     finally:
         node.dispose()
 

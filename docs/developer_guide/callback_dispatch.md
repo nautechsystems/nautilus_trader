@@ -597,7 +597,7 @@ Boundary changes require exact sequence assertions for:
 Exercise queued routes through real native and Python components. Private dispatcher tests alone
 do not prove that runtime borrows end at the selected boundary.
 
-The [native](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/backtest/tests/integration/backtest_engine.rs) and
+The [native](https://github.com/nautechsystems/nautilus_trader/tree/develop/crates/backtest/tests/integration/backtest_engine) and
 [Python](https://github.com/nautechsystems/nautilus_trader/blob/develop/python/tests/unit/backtest/test_backtest_engine_custom_data.py) backtests
 check same-timestamp quotes followed by two timers. The first timer publishes enough signals to span
 two drain passes. The second sees the managed book that the last signal requested, before time advances.
@@ -1084,8 +1084,9 @@ Python hook runs after a step ends, so it can use the component.
   - **Allocation**: An entry keeps the allocation it found, so each step reaches the same component.
     `request_join` is the exception: each later step finds the actor by ID again.
   - **Native overrides**: A native strategy or execution algorithm runs its market-exit, stop, or
-    command entry in one step through its trait method, so an override of `market_exit`, `stop`, or
-    `execute` applies.
+    command entry in one step through its canonical runtime path, bypassing overrides of
+    `market_exit`, `stop`, and `execute` while still invoking eligible author callbacks
+    (`on_market_exit`, `on_order`, and `on_order_list`).
 - **Lifecycle**: A lifecycle operation applies its first transition, calls the hook, then applies the
   outcome of the hook. The component registry and the Python facades release their access to a
   Python component while its hook runs. The actor and strategy facades take the PyO3 receiver

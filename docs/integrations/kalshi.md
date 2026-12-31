@@ -262,12 +262,21 @@ settlement timestamp.
 
 ### API hosts
 
-The adapter defaults to Kalshi's recommended external API hosts.
+The adapter sends REST GET requests, including quota discovery, to the read host and sends
+writes to the trading host.
 
-| Environment | REST base URL                                      | WebSocket URL                                          |
-| ----------- | -------------------------------------------------- | ------------------------------------------------------ |
-| Production  | `https://external-api.kalshi.com/trade-api/v2`     | `wss://external-api-ws.kalshi.com/trade-api/ws/v2`     |
-| Demo        | `https://external-api.demo.kalshi.co/trade-api/v2` | `wss://external-api-ws.demo.kalshi.co/trade-api/ws/v2` |
+| Environment | REST read base URL                                      | REST trading base URL                              | WebSocket URL                                          |
+| ----------- | ------------------------------------------------------- | -------------------------------------------------- | ------------------------------------------------------ |
+| Production  | `https://external-api-read.kalshi.com/trade-api/v2`     | `https://external-api.kalshi.com/trade-api/v2`     | `wss://external-api-ws.kalshi.com/trade-api/ws/v2`     |
+| Demo        | `https://external-api-read.demo.kalshi.co/trade-api/v2` | `https://external-api.demo.kalshi.co/trade-api/v2` | `wss://external-api-ws.demo.kalshi.co/trade-api/ws/v2` |
+
+Setting only `base_url_http` sends both reads and writes to that URL. Set
+`base_url_http_read` to route GET requests to a separate host. If you explicitly set
+`base_url_http` to a dedicated Kalshi trading URL, remove that override to use the split
+defaults or set `base_url_http_read` to the environment's read URL.
+Setting only `base_url_http_read` leaves writes on the environment's trading host.
+If you set `base_url_http` to a dedicated read URL, writes also go to that host and
+can fail.
 
 Explicit overrides also support `api.elections.kalshi.com` for production and `demo-api.kalshi.co`
 for demo. Known hosts must match the selected environment.
@@ -1304,10 +1313,12 @@ cached orders. Keep clients active until their positions settle.
 - **Unscoped writes**: Shard-zero and batch writes use the unscoped bucket.
 - **Auto-routed writes**: These consume the unscoped and every nonzero shard bucket.
 - **Reads**: Read budgets are not shard-scoped.
-- **Quota sharing**: Use `new_authenticated_with_quota` to share a `KalshiQuota` across account
-  data and execution transports with distinct API keys. Use `new_with_quota` for public traffic
-  which must consume the same budget. Default authenticated construction shares quota for the same
-  key and origin. Clients with distinct keys do not share local quota unless explicitly configured.
+- **Quota sharing**: Each authenticated REST client uses one quota across its read and write
+  hosts. Authenticated clients with the same API key and trading origin share quota automatically.
+  For this purpose, each official dedicated read origin is equivalent to its corresponding trading
+  origin. Use `new_authenticated_with_quota` to share a `KalshiQuota` across distinct keys for the
+  same account. Public REST clients have their own quota by default. Use `new_with_quota` to
+  explicitly share an owner with public REST traffic.
 
 ### Retries and writes
 
@@ -1329,7 +1340,8 @@ cached orders. Keep clients active until their positions settle.
 | `instrument_ids`                   | `[]`         | Bootstrap and streaming markets; factories require a nonempty list.              |
 | `api_key_id`                       | `None`       | API key ID; must be paired with `private_key`.                                   |
 | `private_key`                      | `None`       | PEM private-key text; must be paired with `api_key_id`.                          |
-| `base_url_http`                    | `None`       | Optional REST URL override.                                                      |
+| `base_url_http`                    | `None`       | Trading REST override and fallback for GET requests.                             |
+| `base_url_http_read`               | `None`       | GET override. Falls back to the trading override, then the environment read URL. |
 | `base_url_ws`                      | `None`       | Optional WebSocket URL override.                                                 |
 | `proxy_url`                        | `None`       | Optional explicit HTTP or HTTPS proxy.                                           |
 | `http_timeout_secs`                | `60`         | REST attempt timeout in seconds.                                                 |
@@ -1349,7 +1361,8 @@ cached orders. Keep clients active until their positions settle.
 | `quota_tier_override` | `None`       | Set `basic` or `advanced` as a fallback when `/account/limits` discovery fails with a subaccount-restriction 403. Discovery always runs first; `None` uses automatic discovery. |
 | `api_key_id`          | `None`       | API key ID; must be paired with `private_key`.                                                                                                                                  |
 | `private_key`         | `None`       | PEM private-key text; must be paired with `api_key_id`.                                                                                                                         |
-| `base_url_http`       | `None`       | Optional REST URL override.                                                                                                                                                     |
+| `base_url_http`       | `None`       | Trading REST override and fallback for GET requests.                                                                                                                            |
+| `base_url_http_read`  | `None`       | GET override. Falls back to the trading override, then the environment read URL.                                                                                                |
 | `base_url_ws`         | `None`       | Optional WebSocket URL override.                                                                                                                                                |
 | `proxy_url`           | `None`       | Optional explicit HTTP or HTTPS proxy.                                                                                                                                          |
 | `http_timeout_secs`   | `60`         | REST attempt timeout in seconds.                                                                                                                                                |

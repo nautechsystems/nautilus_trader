@@ -3444,6 +3444,141 @@ fn test_limit_cancel_replace_arms_bracket_entry(
     assert_eq!(submit_orders(&risk_saver).len(), 1);
 }
 
+#[rstest]
+#[case::buy(OrderSide::Buy, ("2999.0", "3000.0"), ("3001.0", "3002.0"), "3000.95")]
+#[case::sell(OrderSide::Sell, ("3001.0", "3002.0"), ("2999.0", "3000.0"), "3000.05")]
+fn test_limit_drift_toward_market_submits_modify_once(
+    mut config: ExecTesterConfig,
+    instrument: InstrumentAny,
+    #[case] side: OrderSide,
+    #[case] away: (&str, &str),
+    #[case] toward: (&str, &str),
+    #[case] expected_price: &str,
+) {
+    config.enable_limit_buys = side == OrderSide::Buy;
+    config.enable_limit_sells = side == OrderSide::Sell;
+    config.modify_orders_to_maintain_tob_offset = true;
+    config.tob_offset_ticks = 5;
+    let client_id = config.client_id;
+    let cache = create_cache_with_instrument(&instrument);
+    let mut tester = ExecTester::new(config);
+    register_exec_tester(&mut tester, cache.clone());
+    tester.price_offset = Some(tester.get_price_offset(&instrument));
+    tester.instrument = Some(instrument);
+    tester.maintain_orders(Price::from("3000.0"), Price::from("3001.0"));
+    let order_id = tracked_limit_order(&tester, side).client_order_id();
+    ack_order_in_cache(&cache, order_id, "V-DRIFT");
+    let saver = capture_risk_commands();
+
+    tester.maintain_orders(Price::from(away.0), Price::from(away.1));
+    assert!(saver.get_messages().is_empty());
+
+    // The second quote finds the order pending update
+    for _ in 0..2 {
+        tester.maintain_orders(Price::from(toward.0), Price::from(toward.1));
+    }
+
+    let modifies = modify_orders(&saver);
+    assert_eq!(saver.get_messages().len(), 1);
+    assert_eq!(modifies[0].client_order_id, order_id);
+    assert_eq!(modifies[0].client_id, client_id);
+    assert_eq!(modifies[0].quantity, None);
+    assert_eq!(modifies[0].price, Some(Price::from(expected_price)));
+    assert_eq!(modifies[0].trigger_price, None);
+}
+
+#[rstest]
+#[case::buy(OrderSide::Buy, "2999.96")]
+#[case::sell(OrderSide::Sell, "3001.04")]
+fn test_modify_rejected_moves_price_one_tick_toward_market(
+    mut config: ExecTesterConfig,
+    instrument: InstrumentAny,
+    #[case] side: OrderSide,
+    #[case] expected_price: &str,
+) {
+    config.enable_limit_buys = side == OrderSide::Buy;
+    config.enable_limit_sells = side == OrderSide::Sell;
+    config.test_modify_rejected = true;
+    config.tob_offset_ticks = 5;
+    let client_id = config.client_id;
+    let cache = create_cache_with_instrument(&instrument);
+    let mut tester = ExecTester::new(config);
+    register_exec_tester(&mut tester, cache.clone());
+    tester.price_offset = Some(tester.get_price_offset(&instrument));
+    tester.instrument = Some(instrument);
+    let best_bid = Price::from("3000.0");
+    let best_ask = Price::from("3001.0");
+    tester.maintain_orders(best_bid, best_ask);
+    let order_id = tracked_limit_order(&tester, side).client_order_id();
+    ack_order_in_cache(&cache, order_id, "V-MODIFY");
+    let saver = capture_risk_commands();
+
+    tester.maintain_orders(best_bid, best_ask);
+
+    let modifies = modify_orders(&saver);
+    assert_eq!(saver.get_messages().len(), 1);
+    assert_eq!(modifies[0].client_order_id, order_id);
+    assert_eq!(modifies[0].client_id, client_id);
+    assert_eq!(modifies[0].quantity, None);
+    assert_eq!(modifies[0].price, Some(Price::from(expected_price)));
+    assert_eq!(modifies[0].trigger_price, None);
+}
+
+#[rstest]
+#[case::buy_stop_market(OrderSide::Buy, OrderType::StopMarket, "3003.0", None)]
+#[case::sell_stop_market(OrderSide::Sell, OrderType::StopMarket, "3000.0", None)]
+#[case::buy_stop_limit(OrderSide::Buy, OrderType::StopLimit, "3003.0", Some("3003.5"))]
+#[case::sell_stop_limit(OrderSide::Sell, OrderType::StopLimit, "3000.0", Some("2999.5"))]
+#[case::buy_limit_if_touched(OrderSide::Buy, OrderType::LimitIfTouched, "3000.0", Some("3000.5"))]
+#[case::sell_limit_if_touched(OrderSide::Sell, OrderType::LimitIfTouched, "3003.0", Some("3002.5"))]
+#[case::buy_market_if_touched(OrderSide::Buy, OrderType::MarketIfTouched, "3000.0", None)]
+#[case::sell_market_if_touched(OrderSide::Sell, OrderType::MarketIfTouched, "3003.0", None)]
+fn test_stop_drift_submits_modify_once(
+    mut config: ExecTesterConfig,
+    instrument: InstrumentAny,
+    #[case] side: OrderSide,
+    #[case] order_type: OrderType,
+    #[case] expected_trigger: &str,
+    #[case] expected_price: Option<&str>,
+) {
+    config.enable_limit_buys = false;
+    config.enable_limit_sells = false;
+    config.enable_stop_buys = side == OrderSide::Buy;
+    config.enable_stop_sells = side == OrderSide::Sell;
+    config.stop_order_type = order_type;
+    config.stop_offset_ticks = 100;
+    config.stop_limit_offset_ticks = Some(50);
+    config.modify_stop_orders_to_maintain_offset = true;
+    let client_id = config.client_id;
+    let cache = create_cache_with_instrument(&instrument);
+    let mut tester = ExecTester::new(config);
+    register_exec_tester(&mut tester, cache.clone());
+    tester.instrument = Some(instrument);
+    tester.maintain_orders(Price::from("3000.0"), Price::from("3001.0"));
+    let order_id = tracked_stop_order(&tester, side).client_order_id();
+    ack_order_in_cache(&cache, order_id, "V-STOP");
+    let saver = capture_risk_commands();
+
+    tester.maintain_orders(Price::from("3000.0"), Price::from("3001.0"));
+    assert!(saver.get_messages().is_empty());
+
+    // The second quote finds the order pending update
+    for _ in 0..2 {
+        tester.maintain_orders(Price::from("3001.0"), Price::from("3002.0"));
+    }
+
+    let modifies = modify_orders(&saver);
+    assert_eq!(saver.get_messages().len(), 1);
+    assert_eq!(modifies[0].client_order_id, order_id);
+    assert_eq!(modifies[0].client_id, client_id);
+    assert_eq!(modifies[0].quantity, None);
+    assert_eq!(modifies[0].price, expected_price.map(Price::from));
+    assert_eq!(
+        modifies[0].trigger_price,
+        Some(Price::from(expected_trigger))
+    );
+}
+
 // Batch-mode submission must also honor `limit_aggressive`, otherwise IOC/FOK
 // fill scenarios silently submit passive prices in batch mode.
 #[rstest]
@@ -4304,7 +4439,7 @@ fn test_maintain_buy_orders_clamps_price_to_instrument_min(
 ) {
     config.enable_limit_buys = true;
     config.enable_limit_sells = false;
-    config.tob_offset_ticks = 10_000_000; // Drives sub_price_ticks below min_price
+    config.tob_offset_ticks = 10_000_000; // Drives the buy price below min_price
     config.clamp_to_instrument_price_range = true;
     let cache = create_cache_with_instrument(&instrument);
     let mut tester = ExecTester::new(config);
@@ -4454,6 +4589,34 @@ fn test_limit_offset_without_price_bounds(
         assert_eq!(init.quantity, Quantity::from("1.000"));
         assert_eq!(init.order_type, OrderType::Limit);
     }
+}
+
+#[rstest]
+#[case::buy_active(OrderSide::Buy)]
+#[case::sell_active(OrderSide::Sell)]
+fn test_batch_limit_pair_waits_until_both_sides_need_orders(
+    mut config: ExecTesterConfig,
+    instrument: InstrumentAny,
+    #[case] active: OrderSide,
+) {
+    config.batch_submit_limit_pair = true;
+    let cache = create_cache_with_instrument(&instrument);
+    let mut tester = ExecTester::new(config);
+    register_exec_tester(&mut tester, cache.clone());
+    tester.price_offset = Some(tester.get_price_offset(&instrument));
+    tester.instrument = Some(instrument);
+    let best_bid = Price::from("3000.0");
+    let best_ask = Price::from("3001.0");
+    tester.maintain_orders(best_bid, best_ask);
+    let active_id = tracked_limit_order(&tester, active).client_order_id();
+    let rejected_id = tracked_limit_order(&tester, active.opposite()).client_order_id();
+    ack_order_in_cache(&cache, active_id, "V-ACTIVE");
+    apply_rejected_in_cache(&cache, rejected_id);
+    let saver = capture_risk_commands();
+
+    tester.maintain_orders(best_bid, best_ask);
+
+    assert!(saver.get_messages().is_empty());
 }
 
 #[rstest]
@@ -4711,6 +4874,48 @@ fn test_batch_submit_limit_pair_flows_through_batch_cancel(
     );
 }
 
+// The venue has no record of an INITIALIZED order, so batch mode must cancel it locally
+#[rstest]
+fn test_on_stop_batch_mode_cancels_initialized_order_individually(
+    mut config: ExecTesterConfig,
+    instrument: InstrumentAny,
+) {
+    config.batch_submit_limit_pair = true;
+    config.use_batch_cancel_on_stop = true;
+    config.close_positions_on_stop = false;
+    config.can_unsubscribe = false;
+    let cache = create_cache_with_instrument(&instrument);
+    let mut tester = ExecTester::new(config);
+    register_exec_tester(&mut tester, cache.clone());
+    tester.price_offset = Some(tester.get_price_offset(&instrument));
+    tester.instrument = Some(instrument);
+    tester.maintain_orders(Price::from("3000.0"), Price::from("3001.0"));
+    let buy_id = tester.buy_order.as_ref().unwrap().client_order_id();
+    let sell_id = tester.sell_order.as_ref().unwrap().client_order_id();
+    ack_order_in_cache(&cache, buy_id, "V-BATCH-BUY");
+    let saver = capture_exec_cancels();
+
+    tester.on_stop().unwrap();
+
+    let commands = saver.get_messages();
+
+    let [
+        TradingCommand::CancelOrder(local),
+        TradingCommand::CancelOrders(batch),
+    ] = commands.as_slice()
+    else {
+        panic!("Expected one local cancel then one batch, received {commands:?}");
+    };
+
+    let batched: Vec<_> = batch
+        .cancels
+        .iter()
+        .map(|cancel| cancel.client_order_id)
+        .collect();
+    assert_eq!(local.client_order_id, sell_id);
+    assert_eq!(batched, vec![buy_id]);
+}
+
 // Individual cancel mode must also reach INITIALIZED orders via
 // `orders_active_local` in `collect_cancellable_orders`.
 #[rstest]
@@ -4823,7 +5028,7 @@ fn test_maintain_sell_orders_clamps_price_to_instrument_max(
 ) {
     config.enable_limit_buys = false;
     config.enable_limit_sells = true;
-    config.tob_offset_ticks = 10_000_000; // Drives add_price_ticks above max_price
+    config.tob_offset_ticks = 10_000_000; // Drives the sell price above max_price
     config.clamp_to_instrument_price_range = true;
     let cache = create_cache_with_instrument(&instrument);
     let mut tester = ExecTester::new(config);

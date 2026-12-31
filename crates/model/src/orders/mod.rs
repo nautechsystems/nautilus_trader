@@ -51,7 +51,7 @@ pub mod builder;
 pub mod stubs;
 
 // Re-exports
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 use enum_dispatch::enum_dispatch;
 use indexmap::IndexMap;
 use nautilus_core::{
@@ -509,10 +509,7 @@ pub trait Order: 'static + Send {
     }
 
     fn is_active_local(&self) -> bool {
-        matches!(
-            self.status(),
-            OrderStatus::Initialized | OrderStatus::Emulated | OrderStatus::Released
-        )
+        LOCAL_ACTIVE_ORDER_STATUSES.contains(&self.status())
     }
 
     fn is_primary(&self) -> bool {
@@ -534,10 +531,7 @@ pub trait Order: 'static + Send {
     }
 
     fn is_parent_order(&self) -> bool {
-        match self.contingency_type() {
-            Some(c) => c == ContingencyType::Oto,
-            None => false,
-        }
+        self.contingency_type() == Some(ContingencyType::Oto)
     }
 
     fn is_child_order(&self) -> bool {
@@ -545,18 +539,7 @@ pub trait Order: 'static + Send {
     }
 
     fn is_open(&self) -> bool {
-        if self.emulation_trigger().is_some() {
-            return false;
-        }
-
-        matches!(
-            self.status(),
-            OrderStatus::Accepted
-                | OrderStatus::Triggered
-                | OrderStatus::PendingCancel
-                | OrderStatus::PendingUpdate
-                | OrderStatus::PartiallyFilled
-        )
+        self.emulation_trigger().is_none() && self.status().is_open()
     }
 
     fn is_canceled(&self) -> bool {
@@ -564,26 +547,11 @@ pub trait Order: 'static + Send {
     }
 
     fn is_closed(&self) -> bool {
-        matches!(
-            self.status(),
-            OrderStatus::Denied
-                | OrderStatus::Rejected
-                | OrderStatus::Canceled
-                | OrderStatus::Expired
-                | OrderStatus::Filled
-                | OrderStatus::Voided
-        )
+        self.status().is_closed()
     }
 
     fn is_inflight(&self) -> bool {
-        if self.emulation_trigger().is_some() {
-            return false;
-        }
-
-        matches!(
-            self.status(),
-            OrderStatus::Submitted | OrderStatus::PendingCancel | OrderStatus::PendingUpdate
-        )
+        self.emulation_trigger().is_none() && self.status().is_inflight()
     }
 
     fn is_pending_update(&self) -> bool {
@@ -978,7 +946,7 @@ impl OrderCore {
 
         // Save current status as previous_status for ALL transitions except:
         // - Initialized (no prior state exists)
-        // - ModifyRejected/CancelRejected (need to preserve the pre Pending state)
+        // - ModifyDenied/ModifyRejected/CancelDenied/CancelRejected (need to preserve the pre Pending state)
         // - When already in Pending* state (avoid overwriting the pre Pending state when receiving multiple pending requests)
         if !matches!(
             event,
@@ -1258,47 +1226,24 @@ impl OrderCore {
         let had_pending_upsize = self.has_pending_upsize_command();
 
         if let Some(command_id) = causation_id {
-            let mut matched = false;
-
-            if let Some(index) = self.pending_commands.iter().position(|pending| {
-                pending.status == kind && pending.causation_id == Some(command_id)
-            }) {
-                self.pending_commands.remove(index);
-                matched = true;
-            }
-
-            if kind == OrderStatus::PendingUpdate
-                && let Some(index) = self
-                    .pending_quantity_upsizes
-                    .iter()
-                    .position(|upsize| upsize.causation_id == Some(command_id))
-            {
-                self.pending_quantity_upsizes.remove(index);
-                matched = true;
-            }
-
-            if !matched {
+            if !self.remove_pending_command(command_id, kind) {
                 return;
             }
-        } else if legacy_status.is_some() {
-            if kind == OrderStatus::PendingUpdate {
-                if self.pending_quantity_upsizes.try_remove(0).is_none() {
-                    if let Some(index) = self
-                        .pending_commands
-                        .iter()
-                        .position(|pending| pending.status == OrderStatus::PendingUpdate)
-                    {
-                        self.pending_commands.remove(index);
-                    } else if self.status != OrderStatus::PendingUpdate {
-                        return;
-                    }
-                }
-            } else {
-                self.pending_commands
-                    .retain(|pending| pending.status != kind);
-            }
-        } else {
+        } else if legacy_status.is_none() {
             return;
+        } else if kind != OrderStatus::PendingUpdate {
+            self.pending_commands
+                .retain(|pending| pending.status != kind);
+        } else if self.pending_quantity_upsizes.try_remove(0).is_none() {
+            if let Some(index) = self
+                .pending_commands
+                .iter()
+                .position(|pending| pending.status == OrderStatus::PendingUpdate)
+            {
+                self.pending_commands.remove(index);
+            } else if self.status != OrderStatus::PendingUpdate {
+                return;
+            }
         }
 
         if self.pending_commands.is_empty() {
@@ -1315,10 +1260,25 @@ impl OrderCore {
         self.restore_status_after_pending_removal(previous_status, legacy_status);
     }
 
+    // Quantity upsizes belong to update commands, so only `PendingUpdate` clears them
+    fn remove_pending_command(&mut self, command_id: UUID4, kind: OrderStatus) -> bool {
+        let count = self.pending_commands.len() + self.pending_quantity_upsizes.len();
+
+        self.pending_commands
+            .retain(|pending| pending.status != kind || pending.causation_id != Some(command_id));
+
+        if kind == OrderStatus::PendingUpdate {
+            self.pending_quantity_upsizes
+                .retain(|upsize| upsize.causation_id != Some(command_id));
+        }
+
+        self.pending_commands.len() + self.pending_quantity_upsizes.len() < count
+    }
+
     fn time_out_pending_updates(
         &mut self,
         causation_id: Option<UUID4>,
-        legacy_status: Option<OrderStatus>,
+        legacy_status: OrderStatus,
     ) {
         let previous_status = self.pending_previous_status;
 
@@ -1332,7 +1292,7 @@ impl OrderCore {
 
             let pending = self.pending_commands.remove(index);
             self.retain_pending_quantity_upsize(pending);
-        } else if legacy_status.is_some() {
+        } else {
             let mut retained = Vec::with_capacity(self.pending_commands.len());
 
             for pending in std::mem::take(&mut self.pending_commands) {
@@ -1344,15 +1304,13 @@ impl OrderCore {
             }
 
             self.pending_commands = retained;
-        } else {
-            return;
         }
 
         if self.pending_commands.is_empty() {
             self.pending_previous_status = None;
         }
 
-        self.restore_status_after_pending_removal(previous_status, legacy_status);
+        self.restore_status_after_pending_removal(previous_status, Some(legacy_status));
     }
 
     fn restore_status_after_pending_removal(
@@ -1385,16 +1343,16 @@ impl OrderCore {
 
     fn record_pending_command(&mut self, event: &OrderEventAny, source_status: OrderStatus) {
         let command = match event {
-            OrderEventAny::PendingUpdate(event) => Some(PendingCommand {
+            OrderEventAny::PendingUpdate(event) => PendingCommand {
                 status: OrderStatus::PendingUpdate,
                 causation_id: event.causation_id,
                 quantity: event.quantity,
-            }),
-            OrderEventAny::PendingCancel(event) => Some(PendingCommand {
+            },
+            OrderEventAny::PendingCancel(event) => PendingCommand {
                 status: OrderStatus::PendingCancel,
                 causation_id: event.causation_id,
                 quantity: None,
-            }),
+            },
             OrderEventAny::Triggered(_) if self.status == OrderStatus::PendingCancel => {
                 if self.filled_qty.is_zero() {
                     self.previous_status = Some(OrderStatus::Triggered);
@@ -1418,12 +1376,10 @@ impl OrderCore {
                 self.resolve_pending_update(event);
                 return;
             }
-            _ => None,
+            _ => return,
         };
 
-        if let Some(command) = command {
-            self.push_pending_command(command, source_status);
-        }
+        self.push_pending_command(command, source_status);
     }
 
     fn move_pending_quantity_upsizes(&mut self) {
@@ -1511,34 +1467,32 @@ impl OrderCore {
             return UncorrelatedUpdateResolution::PendingQuantityUpsizeThrough(idx);
         }
 
-        let first_update_idx = self
+        let Some(first_idx) = self
             .pending_commands
             .iter()
-            .position(|pending| pending.status == OrderStatus::PendingUpdate);
+            .position(|pending| pending.status == OrderStatus::PendingUpdate)
+        else {
+            return UncorrelatedUpdateResolution::None;
+        };
 
-        if let Some(matched_idx) =
-            first_update_idx.filter(|&idx| match self.pending_commands[idx].quantity {
-                None => true,
-                Some(qty) if quantity > self.quantity => qty > self.quantity && qty <= quantity,
-                Some(qty) => qty < self.quantity,
-            })
-        {
-            let clear_pending_upsizes =
-                quantity > self.quantity && self.pending_commands[matched_idx].quantity.is_some();
+        let is_upsize = quantity > self.quantity;
+        let (matched_idx, clear_pending_upsizes) = match self.pending_commands[first_idx].quantity {
+            None if is_upsize => (first_idx, false),
+            Some(qty) if is_upsize && qty > self.quantity && qty <= quantity => (first_idx, true),
+            Some(qty) if is_upsize || qty >= self.quantity => {
+                return UncorrelatedUpdateResolution::None;
+            }
+            // An equal quantity returned early above, so this is always a downsize
+            _ => (
+                self.extend_clamped_downsize_match(first_idx, quantity),
+                false,
+            ),
+        };
 
-            let matched_idx = if quantity < self.quantity {
-                self.extend_clamped_downsize_match(matched_idx, quantity)
-            } else {
-                matched_idx
-            };
-
-            return UncorrelatedUpdateResolution::PendingUpdateThrough {
-                matched_idx,
-                clear_pending_upsizes,
-            };
+        UncorrelatedUpdateResolution::PendingUpdateThrough {
+            matched_idx,
+            clear_pending_upsizes,
         }
-
-        UncorrelatedUpdateResolution::None
     }
 
     fn extend_clamped_downsize_match(&self, mut matched_idx: usize, quantity: Quantity) -> usize {
@@ -1609,13 +1563,7 @@ impl OrderCore {
         }
 
         if let Some(cause) = event.causation_id {
-            self.pending_commands.retain(|pending| {
-                pending.status != OrderStatus::PendingUpdate || pending.causation_id != Some(cause)
-            });
-
-            self.pending_quantity_upsizes
-                .retain(|upsize| upsize.causation_id != Some(cause));
-
+            self.remove_pending_command(cause, OrderStatus::PendingUpdate);
             return;
         }
 
@@ -1652,16 +1600,11 @@ impl OrderCore {
             OrderStatus::PendingUpdate | OrderStatus::PendingCancel
         );
 
-        if self.pending_commands.is_empty() || !is_pending_source {
-            if !is_pending_source {
-                self.move_pending_quantity_upsizes();
-            }
-
-            self.pending_previous_status = Some(if is_pending_source {
-                self.previous_status.unwrap_or(source_status)
-            } else {
-                source_status
-            });
+        if !is_pending_source {
+            self.move_pending_quantity_upsizes();
+            self.pending_previous_status = Some(source_status);
+        } else if self.pending_commands.is_empty() {
+            self.pending_previous_status = Some(self.previous_status.unwrap_or(source_status));
         }
 
         let duplicate = match command.causation_id {
@@ -1757,7 +1700,7 @@ impl OrderCore {
 
     fn modify_rejected(&mut self, event: &OrderModifyRejected, rejection_status: OrderStatus) {
         if is_reconciliation_timeout_rejection(event) {
-            self.time_out_pending_updates(event.causation_id, Some(rejection_status));
+            self.time_out_pending_updates(event.causation_id, rejection_status);
         } else {
             self.command_refused(
                 event.causation_id,
@@ -1905,26 +1848,18 @@ impl OrderCore {
         let unfilled_qty = self.quantity.saturating_sub(self.filled_qty);
         let working_leaves = unfilled_qty.saturating_sub(non_reopened_voided_qty);
 
-        match source_status {
-            OrderStatus::Voided => {
-                self.status = OrderStatus::Voided;
-                self.leaves_qty = Quantity::zero(self.quantity.precision);
-            }
+        let (status, leaves_qty) = match source_status {
+            OrderStatus::Voided => (OrderStatus::Voided, Quantity::zero(self.quantity.precision)),
             _ if !has_local_fill && !event.is_reopened => {
-                self.status = OrderStatus::Voided;
-                self.leaves_qty = Quantity::zero(self.quantity.precision);
+                (OrderStatus::Voided, Quantity::zero(self.quantity.precision))
             }
-            OrderStatus::Canceled | OrderStatus::Expired => {
-                self.status = source_status;
-                self.leaves_qty = unfilled_qty;
-            }
+            OrderStatus::Canceled | OrderStatus::Expired => (source_status, unfilled_qty),
             _ if working_leaves.is_zero()
                 && (source_status.is_closed()
                     || (event.reconciliation && !event.is_reopened)
                     || !self.has_pending_upsize_command()) =>
             {
-                self.status = OrderStatus::Voided;
-                self.leaves_qty = working_leaves;
+                (OrderStatus::Voided, working_leaves)
             }
             OrderStatus::PendingUpdate | OrderStatus::PendingCancel => {
                 if self.filled_qty.is_zero()
@@ -1940,23 +1875,15 @@ impl OrderCore {
                     }
                 }
 
-                self.status = source_status;
-                self.leaves_qty = working_leaves;
+                (source_status, working_leaves)
             }
-            OrderStatus::Triggered => {
-                self.status = source_status;
-                self.leaves_qty = working_leaves;
-            }
-            _ => {
-                self.status = if self.filled_qty.is_zero() {
-                    OrderStatus::Accepted
-                } else {
-                    OrderStatus::PartiallyFilled
-                };
+            OrderStatus::Triggered => (source_status, working_leaves),
+            _ if self.filled_qty.is_zero() => (OrderStatus::Accepted, working_leaves),
+            _ => (OrderStatus::PartiallyFilled, working_leaves),
+        };
 
-                self.leaves_qty = working_leaves;
-            }
-        }
+        self.status = status;
+        self.leaves_qty = leaves_qty;
 
         if self.status.is_open() {
             self.ts_closed = None;
@@ -1978,15 +1905,9 @@ impl OrderCore {
         let mut last_trade_id = None;
         let mut position_id = None;
         let mut liquidity_side = Some(LiquiditySide::NoLiquiditySide);
-        let mut matched_corrections = AHashSet::new();
-        let prices = self.accounting_prices();
-
-        for fill in self.quantity_fills() {
+        let fills = self.priced_fills();
+        for &(fill, price) in fills.values() {
             let correction = corrections.get(&fill.trade_id).copied();
-            if correction.is_some() {
-                matched_corrections.insert(fill.trade_id);
-            }
-
             let removed = Self::removed_fill_qty(fill, correction);
             let effective = fill.last_qty - removed;
             voided = voided.saturating_add(removed);
@@ -1995,10 +1916,6 @@ impl OrderCore {
             }
 
             if !effective.is_zero() {
-                let price = prices
-                    .get(&fill.trade_id)
-                    .copied()
-                    .unwrap_or(fill.last_px.as_decimal());
                 totals.add(effective.as_decimal(), price);
                 filled = filled.saturating_add(effective);
                 trade_ids.push(fill.trade_id);
@@ -2023,7 +1940,7 @@ impl OrderCore {
         }
 
         for (trade_id, correction) in corrections {
-            if !matched_corrections.contains(&trade_id) {
+            if !fills.contains_key(&trade_id) {
                 voided = voided.saturating_add(correction.voided_qty);
             }
         }
@@ -2090,12 +2007,11 @@ impl OrderCore {
             self.ts_closed = None;
         }
 
-        if let Some(venue_order_id) = &event.venue_order_id
-            && (self.venue_order_id.is_none()
-                || venue_order_id != self.venue_order_id.as_ref().unwrap())
+        if let Some(venue_order_id) = event.venue_order_id
+            && self.venue_order_id != Some(venue_order_id)
         {
-            self.venue_order_id = Some(*venue_order_id);
-            self.venue_order_ids.push(*venue_order_id);
+            self.venue_order_id = Some(venue_order_id);
+            self.venue_order_ids.push(venue_order_id);
         }
 
         self.is_quote_quantity = event.is_quote_quantity;
@@ -2193,7 +2109,6 @@ impl OrderCore {
         self.matching_liquidity_side = None;
         self.filled_qty = new_filled_qty;
         self.leaves_qty = new_leaves_qty;
-        self.ts_last = event.ts_event;
 
         if let Some(commission) = event.commission {
             let commission_currency = commission.currency;
@@ -2309,14 +2224,8 @@ impl OrderCore {
         let mut record = FillRecord::default();
 
         for event in &self.events {
-            match event {
-                OrderEventAny::Filled(fill) if fill.trade_id == trade_id => {
-                    record.last_px = Some(fill.last_px);
-                }
-                OrderEventAny::FillVoided(void) if void.trade_id == trade_id => {
-                    record.is_voided = true;
-                }
-                _ => {}
+            if fill_trade_id(event) == Some(&trade_id) {
+                record.update(event);
             }
         }
 
@@ -2364,50 +2273,36 @@ impl OrderCore {
 
     fn effective_fills(&self) -> impl Iterator<Item = (UnixNanos, Quantity, Decimal)> + '_ {
         let corrections = self.fill_corrections(None);
-        let prices = self.accounting_prices();
 
-        self.quantity_fills().into_iter().filter_map(move |fill| {
-            let removed = Self::removed_fill_qty(fill, corrections.get(&fill.trade_id).copied());
-            let effective = fill.last_qty - removed;
-            if effective.is_zero() {
-                return None;
-            }
+        self.priced_fills()
+            .into_values()
+            .filter_map(move |(fill, price)| {
+                let removed =
+                    Self::removed_fill_qty(fill, corrections.get(&fill.trade_id).copied());
+                let effective = fill.last_qty - removed;
+                if effective.is_zero() {
+                    return None;
+                }
 
-            let price = prices
-                .get(&fill.trade_id)
-                .copied()
-                .unwrap_or(fill.last_px.as_decimal());
-            Some((fill.ts_event, effective, price))
-        })
+                Some((fill.ts_event, effective, price))
+            })
     }
 
-    fn quantity_fills(&self) -> Vec<&OrderFilled> {
-        let mut seen = AHashSet::new();
-        let mut fills = Vec::new();
+    // The first fill per trade ID with the latest price that trade reported
+    fn priced_fills(&self) -> IndexMap<TradeId, (&OrderFilled, Decimal)> {
+        let mut fills = IndexMap::new();
 
         for candidate in &self.events {
-            let OrderEventAny::Filled(fill) = candidate else {
-                continue;
-            };
-
-            if seen.insert(fill.trade_id) {
-                fills.push(fill);
+            if let OrderEventAny::Filled(fill) = candidate {
+                let price = fill.last_px.as_decimal();
+                fills
+                    .entry(fill.trade_id)
+                    .and_modify(|(_, latest)| *latest = price)
+                    .or_insert((fill, price));
             }
         }
 
         fills
-    }
-
-    fn accounting_prices(&self) -> AHashMap<TradeId, Decimal> {
-        let mut prices = AHashMap::new();
-
-        for candidate in &self.events {
-            if let OrderEventAny::Filled(fill) = candidate {
-                prices.insert(fill.trade_id, fill.last_px.as_decimal());
-            }
-        }
-
-        prices
     }
 
     fn fill_corrections<'a>(
@@ -2473,10 +2368,6 @@ impl OrderCore {
 
     #[must_use]
     pub fn would_reduce_only(&self, side: PositionSide, position_qty: Quantity) -> bool {
-        if side == PositionSide::Flat {
-            return false;
-        }
-
         match (self.side, side) {
             (OrderSide::Buy, PositionSide::Long) => false,
             (OrderSide::Buy, PositionSide::Short) => self.leaves_qty <= position_qty,
@@ -9869,5 +9760,68 @@ mod tests {
                 ))
                 .is_err()
         );
+    }
+
+    #[rstest]
+    #[case::initialized(None, false, true, false)]
+    #[case::submitted(None, true, false, true)]
+    #[case::submitted_with_emulation_trigger(Some(TriggerType::LastPrice), true, false, false)]
+    fn test_local_and_inflight_states(
+        #[case] emulation_trigger: Option<TriggerType>,
+        #[case] submit: bool,
+        #[case] expected_active_local: bool,
+        #[case] expected_inflight: bool,
+    ) {
+        let mut builder = OrderTestBuilder::new(OrderType::Limit);
+        builder
+            .instrument_id(InstrumentId::test_default())
+            .quantity(Quantity::from(10))
+            .price(Price::from("98.00"))
+            .submit(submit);
+
+        if let Some(trigger) = emulation_trigger {
+            builder.emulation_trigger(trigger);
+        }
+
+        let order = builder.build();
+
+        assert_eq!(
+            (order.is_active_local(), order.is_inflight()),
+            (expected_active_local, expected_inflight)
+        );
+    }
+
+    #[rstest]
+    fn test_fill_void_after_retrigger_keeps_triggered_status() {
+        let mut order = accepted_order(OrderType::StopLimit);
+        let fill = OrderFilledSpec::builder()
+            .order_type(OrderType::StopLimit)
+            .last_qty(Quantity::from(4))
+            .last_px(Price::from("97.50"))
+            .build();
+        let fill_voided = OrderFillVoidedSpec::builder()
+            .trade_id(fill.trade_id)
+            .order_type(OrderType::StopLimit)
+            .last_px(fill.last_px)
+            .voided_qty(fill.last_qty)
+            .is_reopened(true)
+            .build();
+
+        for event in [
+            OrderEventAny::Filled(fill),
+            OrderEventAny::PendingUpdate(OrderPendingUpdateSpec::builder().build()),
+            OrderEventAny::Triggered(OrderTriggeredSpec::builder().build()),
+        ] {
+            order.apply(event).unwrap();
+        }
+
+        let status_before = order.status();
+
+        order.apply(OrderEventAny::FillVoided(fill_voided)).unwrap();
+
+        assert_eq!(status_before, OrderStatus::Triggered);
+        assert_eq!(order.status(), OrderStatus::Triggered);
+        assert_eq!(order.filled_qty(), Quantity::zero(0));
+        assert_eq!(order.leaves_qty(), Quantity::from(10));
     }
 }

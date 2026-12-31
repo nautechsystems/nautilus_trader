@@ -18,8 +18,6 @@
 //! Requires the `high-precision` feature because the ITCH parquet data
 //! uses 128-bit fixed-point encoding.
 
-#![cfg(all(feature = "high-precision", feature = "examples"))]
-
 use nautilus_backtest::{
     config::{BacktestEngineConfig, SimulatedVenueConfig},
     engine::BacktestEngine,

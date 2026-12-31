@@ -119,8 +119,9 @@ impl BookLevel {
         self.exposure_raw()
     }
 
+    /// Returns a reference to the first order at this price level in FIFO order.
     #[pyo3(name = "first")]
-    fn py_fist(&self) -> Option<BookOrder> {
+    fn py_first(&self) -> Option<BookOrder> {
         self.first().copied()
     }
 

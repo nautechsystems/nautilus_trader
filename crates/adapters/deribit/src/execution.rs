@@ -62,7 +62,7 @@ use nautilus_live::{
 };
 use nautilus_model::{
     accounts::AccountAny,
-    enums::{AccountType, OmsType, OrderType, PositionSide, TimeInForce},
+    enums::{AccountType, OmsType, OrderSide, OrderType, PositionSide, TimeInForce},
     events::{AccountState, OrderDenied, OrderDeniedReason, OrderEventAny},
     identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, Venue, VenueOrderId},
     instruments::{CryptoOption, Instrument, InstrumentAny},
@@ -74,6 +74,7 @@ use nautilus_model::{
     types::{AccountBalance, MarginBalance, Quantity},
 };
 use parking_lot::Mutex;
+use rust_decimal::Decimal;
 use serde::Serialize;
 
 use crate::{
@@ -102,6 +103,8 @@ use crate::{
 const ACCOUNT_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCOUNT_INSTRUMENT_TIMEOUT: Duration = Duration::from_secs(5);
 const ORDER_HISTORY_RETENTION: DurationNanos = DurationNanos::from_mins(30);
+const FILL_LOOKUP_MARGIN: DurationNanos = DurationNanos::from_mins(1);
+const ORDER_LOOKUP_CLOCK_SKEW: DurationNanos = DurationNanos::from_secs(5);
 
 /// Deribit live execution client.
 ///
@@ -528,6 +531,33 @@ impl DeribitExecutionClient {
                 causation_id,
             );
         }
+    }
+
+    fn query_order_by_client_order_id(&self, cmd: &QueryOrder) {
+        let http_client = self.http_client.clone();
+        let ws_client = self.ws_client.clone();
+        let account_id = self.core.account_id;
+        let instrument_id = cmd.instrument_id;
+        let client_order_id = cmd.client_order_id;
+
+        let cached = self.core.cache().order(&client_order_id).map(|order| {
+            let ts_submitted = order.ts_submitted().unwrap_or(order.ts_init());
+            (order.instrument_id(), order.order_side(), ts_submitted)
+        });
+
+        self.spawn_task("query_order", async move {
+            let context = || format!("failed to query order {client_order_id}");
+            let (report, fills) = collect_order_with_fills(
+                http_client,
+                account_id,
+                instrument_id,
+                client_order_id,
+                cached,
+            )
+            .await
+            .with_context(context)?;
+            ws_client.report_order(report, fills).with_context(context)
+        });
     }
 
     /// Spawns a stream handler to dispatch WebSocket messages to the execution engine.
@@ -1408,15 +1438,13 @@ impl ExecutionClient for DeribitExecutionClient {
     }
 
     fn query_order(&self, cmd: QueryOrder) -> anyhow::Result<()> {
-        let ws_client = self.ws_client.clone();
-
         // Extract venue order ID (Deribit's order_id)
-        let order_id = cmd
-            .venue_order_id
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("venue_order_id required for query_order"))?
-            .to_string();
+        let Some(order_id) = cmd.venue_order_id.map(|id| id.to_string()) else {
+            self.query_order_by_client_order_id(&cmd);
+            return Ok(());
+        };
 
+        let ws_client = self.ws_client.clone();
         let client_order_id = cmd.client_order_id;
         let trader_id = cmd.trader_id;
         let strategy_id = cmd.strategy_id;
@@ -2088,6 +2116,78 @@ async fn collect_order_status_report(
     );
 
     Ok(Some(report))
+}
+
+async fn collect_order_with_fills(
+    http_client: DeribitHttpClient,
+    account_id: AccountId,
+    instrument_id: InstrumentId,
+    client_order_id: ClientOrderId,
+    cached: Option<(InstrumentId, OrderSide, UnixNanos)>,
+) -> anyhow::Result<(OrderStatusReport, Vec<FillReport>)> {
+    // The command names its instrument, so `load_ids` must not hide the order
+    let scope = ReconciliationScope::unrestricted();
+    let start = cached.map(|(_, _, ts)| ts.saturating_sub(ORDER_LOOKUP_CLOCK_SKEW));
+    let mut read = http_client
+        .request_order_status_reports_in_scope(
+            account_id,
+            Some(instrument_id),
+            Some(client_order_id),
+            start,
+            None,
+            false,
+            scope.clone(),
+        )
+        .await?;
+
+    if let Some(e) = read.historical_parse_error {
+        return Err(e);
+    }
+
+    // Deribit does not require unique labels: an order on another instrument or side, or created
+    // clearly before the submission, is another order that uses the client order ID
+    read.reports.retain(|report| {
+        cached.is_none_or(|(id, side, _)| {
+            report.instrument_id == id && report.order_side == Some(side)
+        }) && start.is_none_or(|start| report.ts_accepted >= start)
+    });
+
+    let [report] = <[_; 1]>::try_from(read.reports)
+        .map_err(|reports| anyhow::anyhow!("found {} matching orders", reports.len()))?;
+
+    if report.filled_qty.is_zero() {
+        return Ok((report, Vec::new()));
+    }
+
+    // Deribit can stamp a trade before its order's creation time
+    let start = report.ts_accepted.saturating_sub(FILL_LOOKUP_MARGIN);
+
+    // The local clock can be behind the trades that the report counts
+    let end = report.ts_last.saturating_add(FILL_LOOKUP_MARGIN);
+
+    let cmd = GenerateFillReports::new(
+        UUID4::new(),
+        report.ts_init,
+        Some(report.instrument_id),
+        Some(report.venue_order_id),
+        Some(start),
+        Some(end),
+        None,
+        None,
+        None,
+    );
+
+    let fills = collect_fill_reports(http_client, account_id, cmd, scope).await?;
+    let filled_qty: Decimal = fills.iter().map(|fill| fill.last_qty.as_decimal()).sum();
+    anyhow::ensure!(
+        (report.filled_qty.as_decimal()..=report.quantity.as_decimal()).contains(&filled_qty),
+        "fills cover {filled_qty}, expected [{}, {}] for {}",
+        report.filled_qty,
+        report.quantity,
+        report.venue_order_id
+    );
+
+    Ok((report, fills))
 }
 
 async fn collect_order_status_reports(
@@ -2981,14 +3081,20 @@ mod tests {
     #[rstest]
     #[case(true)]
     #[case(false)]
-    fn all_spot_rejects_gtd(#[case] routed: bool) {
+    fn all_spot_rejects_gtd(
+        #[case] routed: bool,
+        #[values(OrderType::Limit, OrderType::StopMarket, OrderType::MarketIfTouched)]
+        order_type: OrderType,
+    ) {
         let (client, _, _) = submission_test_rig(TimeInForce::Gtc);
         let instrument = spot_instrument(routed);
         client.http_client.cache_instruments(&[instrument]);
-        let order = OrderTestBuilder::new(OrderType::Limit)
+        let order = OrderTestBuilder::new(order_type)
             .instrument_id(InstrumentId::from("BTC_USDC.DERIBIT"))
             .quantity(Quantity::from("0.0042"))
             .price(Price::from("45000.25"))
+            .trigger_price(Price::from("46000.50"))
+            .trigger_type(TriggerType::LastPrice)
             .time_in_force(TimeInForce::Gtd)
             .expire_time(UnixNanos::from(1_800_000_000_000_000_000))
             .build();
@@ -3173,6 +3279,27 @@ mod tests {
         false,
         "UNSUPPORTED_TIME_IN_FORCE: FOK"
     )]
+    #[case::ordinary_market_at_the_open(
+        spot_instrument(false),
+        OrderType::Market,
+        TimeInForce::AtTheOpen,
+        false,
+        "UNSUPPORTED_TIME_IN_FORCE: AT_THE_OPEN"
+    )]
+    #[case::ordinary_stop_market_at_the_close(
+        spot_instrument(false),
+        OrderType::StopMarket,
+        TimeInForce::AtTheClose,
+        false,
+        "UNSUPPORTED_TIME_IN_FORCE: AT_THE_CLOSE"
+    )]
+    #[case::ordinary_market_if_touched_day(
+        spot_instrument(false),
+        OrderType::MarketIfTouched,
+        TimeInForce::Day,
+        false,
+        "UNSUPPORTED_TIME_IN_FORCE: DAY"
+    )]
     #[case::routed_market_fok(
         spot_instrument(true),
         OrderType::Market,
@@ -3186,6 +3313,27 @@ mod tests {
         TimeInForce::Gtc,
         true,
         "UNSUPPORTED_REDUCE_ONLY"
+    )]
+    #[case::ordinary_market_reduce_only(
+        spot_instrument(false),
+        OrderType::Market,
+        TimeInForce::Gtc,
+        true,
+        "UNSUPPORTED_REDUCE_ONLY"
+    )]
+    #[case::ordinary_market_ioc_reduce_only(
+        spot_instrument(false),
+        OrderType::Market,
+        TimeInForce::Ioc,
+        true,
+        "UNSUPPORTED_REDUCE_ONLY"
+    )]
+    #[case::ordinary_market_day_reduce_only(
+        spot_instrument(false),
+        OrderType::Market,
+        TimeInForce::Day,
+        true,
+        "UNSUPPORTED_TIME_IN_FORCE: DAY"
     )]
     #[case::routed_reduce_only(
         spot_instrument(true),

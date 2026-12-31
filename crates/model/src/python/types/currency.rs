@@ -125,9 +125,15 @@ impl Currency {
         Self::is_crypto(code).map_err(currency_lookup_error_to_pyvalue_err)
     }
 
+    /// Checks if the currency identified by the given `code` is a commodity (such as a precious
+    /// metal).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a currency with the given `code` does not exist.
     #[staticmethod]
     #[pyo3(name = "is_commodity_backed")]
-    fn py_is_commodidity_backed(code: &str) -> PyResult<bool> {
+    fn py_is_commodity_backed(code: &str) -> PyResult<bool> {
         Self::is_commodity_backed(code).map_err(currency_lookup_error_to_pyvalue_err)
     }
 

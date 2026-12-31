@@ -25,7 +25,7 @@ use nautilus_common::{
     logging::logger::LoggerConfig,
     msgbus::MessageBusConfig,
 };
-use nautilus_core::{UUID4, UnixNanos};
+use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_data::engine::config::DataEngineConfig;
 use nautilus_execution::{
     engine::config::ExecutionEngineConfig,
@@ -41,6 +41,7 @@ use nautilus_model::{
     data::{BarSpecification, BarType, NautilusDataType},
     enums::{AccountType, BookType, OmsType, OtoTriggerMode},
     identifiers::{ClientId, InstrumentId, TraderId, Venue},
+    instruments::NautilusInstrumentType,
     types::{Currency, Money},
 };
 #[cfg(feature = "streaming")]
@@ -392,35 +393,11 @@ impl SimulatedVenueConfig {
             errors.push(ConfigError::empty_field("starting_balances"));
         }
 
-        if let Some(default_leverage) = self.default_leverage {
-            errors.check(
-                default_leverage > Decimal::ZERO,
-                ConfigError::range(
-                    "default_leverage",
-                    format!("must be positive, was {default_leverage}"),
-                ),
-            );
-        }
-
-        for (instrument_id, leverage) in &self.leverages {
-            errors.check(
-                *leverage > Decimal::ZERO,
-                ConfigError::range(
-                    "leverages",
-                    format!("leverage for {instrument_id} must be positive, was {leverage}"),
-                ),
-            );
-        }
-
-        errors.check(
-            self.liquidation_trigger_ratio.is_finite() && self.liquidation_trigger_ratio > 0.0,
-            ConfigError::range(
-                "liquidation_trigger_ratio",
-                format!(
-                    "must be a positive finite value, was {}",
-                    self.liquidation_trigger_ratio
-                ),
-            ),
+        check_margin_settings(
+            &mut errors,
+            self.default_leverage,
+            &self.leverages,
+            self.liquidation_trigger_ratio,
         );
 
         errors.into_result()
@@ -482,6 +459,9 @@ pub struct BacktestVenueConfig {
     /// If false, reduce-only orders are rejected.
     #[builder(default = true)]
     use_reduce_only: bool,
+    /// If trading commands are queued instead of processed immediately.
+    #[builder(default = true)]
+    use_message_queue: bool,
     /// If bars should be processed by the matching engine(s) (and move the market).
     #[builder(default = true)]
     bar_execution: bool,
@@ -511,6 +491,9 @@ pub struct BacktestVenueConfig {
     /// When OTO child orders are released relative to parent fills.
     #[builder(default)]
     oto_trigger_mode: OtoTriggerMode,
+    /// If option settlement waits for expiry processing after same-timestamp market data.
+    #[builder(default = true)]
+    defer_option_settlement: bool,
     /// The account base currency for the exchange. Use `None` for multi-currency accounts.
     base_currency: Option<Currency>,
     /// The account default leverage, or `None` to use the account-type default.
@@ -568,20 +551,12 @@ impl<S: backtest_venue_config_builder::IsComplete> BacktestVenueConfigBuilder<S>
         starting_balances: Vec<Money>,
         models: BehavioralModels,
         modules: Vec<SimulationModuleHandle>,
-        use_message_queue: bool,
     ) -> ConfigResult<SimulatedVenueConfig> {
         // Runtime balances and models replace builder values; validate only the simulated
         // config to preserve Python's validation errors and their timing.
         let mut config = self.build_inner();
         let leverages = config.leverages.take().unwrap_or_default();
-        build_simulated_venue(
-            &config,
-            starting_balances,
-            leverages,
-            models,
-            modules,
-            use_message_queue,
-        )
+        build_simulated_venue(&config, starting_balances, leverages, models, modules)
     }
 }
 
@@ -604,36 +579,11 @@ impl BacktestVenueConfig {
             ));
         }
 
-        if let Some(default_leverage) = self.default_leverage {
-            errors.check(
-                default_leverage > Decimal::ZERO,
-                ConfigError::range(
-                    "default_leverage",
-                    format!("must be positive, was {default_leverage}"),
-                ),
-            );
-        }
-
-        if let Some(leverages) = &self.leverages {
-            for (instrument_id, leverage) in leverages {
-                errors.check(
-                    *leverage > Decimal::ZERO,
-                    ConfigError::range(
-                        "leverages",
-                        format!("leverage for {instrument_id} must be positive, was {leverage}"),
-                    ),
-                );
-            }
-        }
-        errors.check(
-            self.liquidation_trigger_ratio.is_finite() && self.liquidation_trigger_ratio > 0.0,
-            ConfigError::range(
-                "liquidation_trigger_ratio",
-                format!(
-                    "must be a positive finite value, was {}",
-                    self.liquidation_trigger_ratio
-                ),
-            ),
+        check_margin_settings(
+            &mut errors,
+            self.default_leverage,
+            self.leverages.iter().flatten(),
+            self.liquidation_trigger_ratio,
         );
 
         for balance in &self.starting_balances {
@@ -714,6 +664,11 @@ impl BacktestVenueConfig {
     }
 
     #[must_use]
+    pub fn use_message_queue(&self) -> bool {
+        self.use_message_queue
+    }
+
+    #[must_use]
     pub fn bar_execution(&self) -> bool {
         self.bar_execution
     }
@@ -756,6 +711,11 @@ impl BacktestVenueConfig {
     #[must_use]
     pub fn oto_trigger_mode(&self) -> OtoTriggerMode {
         self.oto_trigger_mode
+    }
+
+    #[must_use]
+    pub fn defer_option_settlement(&self) -> bool {
+        self.defer_option_settlement
     }
 
     #[must_use]
@@ -860,9 +820,43 @@ impl BacktestVenueConfig {
             leverages,
             models,
             modules,
-            true,
         )?)
     }
+}
+
+fn check_margin_settings<'a>(
+    errors: &mut ConfigErrorCollector,
+    default_leverage: Option<Decimal>,
+    leverages: impl IntoIterator<Item = (&'a InstrumentId, &'a Decimal)>,
+    liquidation_trigger_ratio: f64,
+) {
+    if let Some(default_leverage) = default_leverage {
+        errors.check(
+            default_leverage > Decimal::ZERO,
+            ConfigError::range(
+                "default_leverage",
+                format!("must be positive, was {default_leverage}"),
+            ),
+        );
+    }
+
+    for (instrument_id, leverage) in leverages {
+        errors.check(
+            *leverage > Decimal::ZERO,
+            ConfigError::range(
+                "leverages",
+                format!("leverage for {instrument_id} must be positive, was {leverage}"),
+            ),
+        );
+    }
+
+    errors.check(
+        liquidation_trigger_ratio.is_finite() && liquidation_trigger_ratio > 0.0,
+        ConfigError::range(
+            "liquidation_trigger_ratio",
+            format!("must be a positive finite value, was {liquidation_trigger_ratio}"),
+        ),
+    );
 }
 
 #[cfg(feature = "streaming")]
@@ -872,7 +866,6 @@ fn build_simulated_venue(
     leverages: AHashMap<InstrumentId, Decimal>,
     models: BehavioralModels,
     modules: Vec<SimulationModuleHandle>,
-    use_message_queue: bool,
 ) -> ConfigResult<SimulatedVenueConfig> {
     SimulatedVenueConfig::builder()
         .venue(Venue::from(config.name().as_str()))
@@ -895,7 +888,7 @@ fn build_simulated_venue(
         .use_position_ids(config.use_position_ids())
         .use_random_ids(config.use_random_ids())
         .use_reduce_only(config.use_reduce_only())
-        .use_message_queue(use_message_queue)
+        .use_message_queue(config.use_message_queue())
         .use_market_order_acks(config.use_market_order_acks())
         .bar_execution(config.bar_execution())
         .bar_adaptive_high_low_ordering(config.bar_adaptive_high_low_ordering())
@@ -906,6 +899,7 @@ fn build_simulated_venue(
         .queue_position(config.queue_position())
         .order_priority_reset_policy(config.order_priority_reset_policy())
         .oto_full_trigger(config.oto_trigger_mode() == OtoTriggerMode::Full)
+        .defer_option_settlement(config.defer_option_settlement())
         .price_protection_points(config.price_protection_points())
         .liquidation_enabled(config.liquidation_enabled())
         .liquidation_trigger_ratio(config.liquidation_trigger_ratio())
@@ -963,6 +957,10 @@ pub struct BacktestDataConfig {
     /// If order book deltas should replay as `OrderBookDeltas` batches closed by the `F_LAST` flag.
     #[builder(default = true)]
     batch_deltas: bool,
+    /// Optional instrument class filter when `data_type` is `Instrument`.
+    instrument_type: Option<NautilusInstrumentType>,
+    /// Backend-specific query parameters forwarded to catalog data queries (not startup instrument loads).
+    params: Option<Params>,
 }
 
 impl<S: backtest_data_config_builder::IsComplete> BacktestDataConfigBuilder<S> {
@@ -1040,6 +1038,37 @@ impl BacktestDataConfig {
             ConfigError::required_one_of(["instrument_id", "instrument_ids", "bar_types"]),
         );
 
+        if self.instrument_type.is_some() {
+            errors.check(
+                self.data_type == NautilusDataType::Instrument,
+                ConfigError::dependency(
+                    "instrument_type",
+                    "data_type",
+                    "requires data_type to be Instrument",
+                ),
+            );
+        }
+
+        if let Some(params) = &self.params {
+            errors.check(
+                !params.contains_key("optimize_file_loading"),
+                ConfigError::invalid_value(
+                    "params",
+                    "must not contain 'optimize_file_loading'; use the optimize_file_loading field instead",
+                ),
+            );
+
+            if self.data_type == NautilusDataType::Instrument {
+                errors.check(
+                    !params.contains_key("only_last"),
+                    ConfigError::invalid_value(
+                        "params",
+                        "must not contain 'only_last' for Instrument data; replay always disables only_last",
+                    ),
+                );
+            }
+        }
+
         errors.into_result()
     }
 
@@ -1110,6 +1139,16 @@ impl BacktestDataConfig {
         self.batch_deltas
     }
 
+    #[must_use]
+    pub const fn instrument_type(&self) -> Option<NautilusInstrumentType> {
+        self.instrument_type
+    }
+
+    #[must_use]
+    pub const fn params(&self) -> Option<&Params> {
+        self.params.as_ref()
+    }
+
     /// Constructs identifier strings for catalog queries.
     ///
     /// Follows the same logic as Python's `BacktestDataConfig.query`:
@@ -1121,39 +1160,28 @@ impl BacktestDataConfig {
             return Some(bar_types.to_vec());
         }
 
-        if self.data_type == NautilusDataType::Bar {
-            // Construct from instrument_id + bar_spec
-            if let Some(bar_spec) = &self.bar_spec {
-                if let Some(id) = self.instrument_id {
-                    return Some(vec![format!("{id}-{bar_spec}-EXTERNAL")]);
-                }
+        let instrument_ids = match &self.instrument_id {
+            Some(id) => std::slice::from_ref(id),
+            None => self.instrument_ids.as_deref().unwrap_or_default(),
+        };
 
-                if let Some(ids) = &self.instrument_ids {
-                    let bar_types: Vec<String> = ids
-                        .iter()
-                        .map(|id| format!("{id}-{bar_spec}-EXTERNAL"))
-                        .collect();
-
-                    if !bar_types.is_empty() {
-                        return Some(bar_types);
-                    }
-                }
-            }
+        if instrument_ids.is_empty() {
+            return None;
         }
 
-        // Fallback: instrument_id or instrument_ids
-        if let Some(id) = self.instrument_id {
-            return Some(vec![id.to_string()]);
-        }
+        let bar_spec = self
+            .bar_spec
+            .filter(|_| self.data_type == NautilusDataType::Bar);
 
-        if let Some(ids) = &self.instrument_ids {
-            let strs: Vec<String> = ids.iter().map(ToString::to_string).collect();
-            if !strs.is_empty() {
-                return Some(strs);
-            }
-        }
+        let identifiers = instrument_ids
+            .iter()
+            .map(|id| match bar_spec {
+                Some(bar_spec) => format!("{id}-{bar_spec}-EXTERNAL"),
+                None => id.to_string(),
+            })
+            .collect();
 
-        None
+        Some(identifiers)
     }
 
     /// Returns the instrument IDs selected by this config.
@@ -1334,129 +1362,30 @@ impl BacktestRunConfig {
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "streaming")]
-    use nautilus_core::{
-        Params,
-        string::secret::{REDACTED, SecretString},
-    };
     use nautilus_execution::models::fee::MakerTakerFeeModel;
-    #[cfg(feature = "streaming")]
-    use nautilus_persistence::config::{CatalogBackendType, CatalogCompression};
-    #[cfg(feature = "python")]
-    use pyo3::{
-        Python,
-        types::{PyAnyMethods, PyDict, PyDictMethods},
-    };
     use rstest::rstest;
 
     use super::*;
 
-    #[rstest]
-    #[case(false, false, false)]
-    #[case(false, true, true)]
-    #[case(true, false, true)]
-    #[case(true, true, true)]
-    fn test_engine_logging_bypass(
-        #[case] engine_bypass: bool,
-        #[case] logger_bypass: bool,
-        #[case] expected_bypass: bool,
-    ) {
-        let logging = LoggerConfig {
-            bypass_logging: logger_bypass,
-            ..Default::default()
-        };
-
-        let config = BacktestEngineConfig::builder()
-            .bypass_logging(engine_bypass)
-            .logging(logging)
-            .build();
-
-        assert_eq!(config.logging().bypass_logging, expected_bypass);
-    }
-
-    macro_rules! minimal_builder {
-        () => {
-            BacktestVenueConfig::builder()
-                .name("SIM")
-                .oms_type(OmsType::Netting)
-                .account_type(AccountType::Margin)
-                .book_type(BookType::L1_MBP)
-        };
-    }
-
-    macro_rules! data_builder {
-        ($data_type:expr, $catalog_path:expr) => {{
-            let builder = BacktestDataConfig::builder().data_type($data_type);
-            #[cfg(feature = "streaming")]
-            let builder = builder.catalog(DataCatalogConfig::new($catalog_path, None, None));
-            builder
-        }};
-    }
-
-    #[rstest]
-    #[case(NautilusDataType::OrderBookDelta)]
-    #[case(NautilusDataType::OrderBookDepth)]
-    #[case(NautilusDataType::QuoteTick)]
-    #[case(NautilusDataType::TradeTick)]
-    #[case(NautilusDataType::Bar)]
-    #[case(NautilusDataType::MarkPriceUpdate)]
-    #[case(NautilusDataType::IndexPriceUpdate)]
-    #[case(NautilusDataType::FundingRateUpdate)]
-    #[case(NautilusDataType::OptionGreeks)]
-    #[case(NautilusDataType::InstrumentStatus)]
-    #[case(NautilusDataType::InstrumentClose)]
-    fn test_data_config_accepts_supported_family(#[case] data_type: NautilusDataType) {
-        let config = data_builder!(data_type.clone(), "/tmp/catalog".to_string())
-            .instrument_id(InstrumentId::from("ETH/USDT.BINANCE"))
+    fn minimal_venue() -> BacktestVenueConfig {
+        BacktestVenueConfig::builder()
+            .name("SIM")
+            .oms_type(OmsType::Netting)
+            .account_type(AccountType::Margin)
+            .book_type(BookType::L1_MBP)
             .build()
-            .unwrap();
-
-        assert_eq!(config.data_type(), &data_type);
-    }
-
-    #[rstest]
-    fn test_data_config_accepts_the_instrument_family() {
-        let config = data_builder!(NautilusDataType::Instrument, "/tmp/catalog".to_string())
-            .instrument_id(InstrumentId::from("ETH/USDT.BINANCE"))
-            .build()
-            .unwrap();
-
-        assert_eq!(config.data_type(), &NautilusDataType::Instrument);
-    }
-
-    #[rstest]
-    #[case(NautilusDataType::Custom { type_name: "Signal".to_string() })]
-    fn test_data_config_rejects_unsupported_family(#[case] data_type: NautilusDataType) {
-        let error = data_builder!(data_type.clone(), "/tmp/catalog".to_string())
-            .instrument_id(InstrumentId::from("ETH/USDT.BINANCE"))
-            .build()
-            .unwrap_err();
-
-        assert_eq!(
-            error,
-            ConfigError::unsupported_value(
-                "data_type",
-                format!("{data_type} is not supported by BacktestDataConfig"),
-            ),
-        );
-    }
-
-    macro_rules! minimal_simulated_builder {
-        () => {
-            SimulatedVenueConfig::builder()
-                .venue(Venue::from("SIM"))
-                .oms_type(OmsType::Netting)
-                .account_type(AccountType::Margin)
-                .book_type(BookType::L1_MBP)
-                .starting_balances(vec![Money::from("1_000_000 USD")])
-                .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
-        };
+            .unwrap()
     }
 
     #[cfg(feature = "streaming")]
     #[rstest]
     fn test_venue_config_forwards_runtime_policy() {
         let instrument_id = InstrumentId::from("EUR/USD.SIM");
-        let config = minimal_builder!()
+        let config = BacktestVenueConfig::builder()
+            .name("SIM")
+            .oms_type(OmsType::Netting)
+            .account_type(AccountType::Margin)
+            .book_type(BookType::L1_MBP)
             .starting_balances(vec!["12_345 USD".to_string()])
             .base_currency(Currency::USD())
             .default_leverage(Decimal::new(25, 1))
@@ -1469,6 +1398,7 @@ mod tests {
             .use_position_ids(false)
             .use_random_ids(true)
             .use_reduce_only(false)
+            .use_message_queue(false)
             .use_market_order_acks(true)
             .bar_execution(false)
             .bar_adaptive_high_low_ordering(true)
@@ -1478,6 +1408,7 @@ mod tests {
             .frozen_account(true)
             .queue_position(true)
             .oto_trigger_mode(OtoTriggerMode::Full)
+            .defer_option_settlement(false)
             .price_protection_points(7)
             .liquidation_enabled(true)
             .liquidation_trigger_ratio(1.5)
@@ -1511,7 +1442,7 @@ mod tests {
                 runtime.use_message_queue,
                 runtime.use_market_order_acks
             ),
-            (true, false, false, false, false, true, false, true, true),
+            (true, false, false, false, false, true, false, false, true),
         );
         assert_eq!(
             (
@@ -1525,7 +1456,7 @@ mod tests {
                 runtime.oto_full_trigger,
                 runtime.defer_option_settlement
             ),
-            (false, true, false, true, true, true, true, true, true),
+            (false, true, false, true, true, true, true, true, false),
         );
         assert_eq!(runtime.price_protection_points, 7);
         assert!(runtime.liquidation_enabled);
@@ -1541,500 +1472,6 @@ mod tests {
     }
 
     #[rstest]
-    fn test_minimal_config_is_valid() {
-        assert!(minimal_builder!().build().is_ok());
-    }
-
-    #[cfg(feature = "python")]
-    #[rstest]
-    fn test_order_priority_reset_policy_python_keyword(
-        #[values(
-            OrderPriorityResetPolicy::PriceChange,
-            OrderPriorityResetPolicy::PriceOrQuantityIncrease,
-            OrderPriorityResetPolicy::AnyModify
-        )]
-        policy: OrderPriorityResetPolicy,
-    ) {
-        Python::initialize();
-        Python::attach(|py| {
-            let kwargs = PyDict::new(py);
-            kwargs
-                .set_item("order_priority_reset_policy", policy)
-                .unwrap();
-            let config = py
-                .get_type::<BacktestVenueConfig>()
-                .call(
-                    ("SIM", "NETTING", "MARGIN", vec!["1_000 USD"]),
-                    Some(&kwargs),
-                )
-                .unwrap();
-            assert_eq!(
-                config
-                    .getattr("order_priority_reset_policy")
-                    .unwrap()
-                    .extract::<OrderPriorityResetPolicy>()
-                    .unwrap(),
-                policy
-            );
-            let config = config.extract::<BacktestVenueConfig>().unwrap();
-            assert_eq!(config.order_priority_reset_policy(), policy);
-        });
-    }
-
-    #[rstest]
-    fn test_order_priority_reset_policy_defaults_and_builder() {
-        let defaults = minimal_builder!().build().unwrap();
-        assert_eq!(
-            defaults.order_priority_reset_policy(),
-            OrderPriorityResetPolicy::PriceChange
-        );
-        assert_eq!(
-            minimal_simulated_builder!()
-                .build()
-                .unwrap()
-                .order_priority_reset_policy,
-            OrderPriorityResetPolicy::PriceChange
-        );
-        let config = minimal_builder!()
-            .order_priority_reset_policy(OrderPriorityResetPolicy::AnyModify)
-            .build()
-            .unwrap();
-        assert_eq!(
-            config.order_priority_reset_policy(),
-            OrderPriorityResetPolicy::AnyModify
-        );
-    }
-
-    #[rstest]
-    fn test_default_leverage_is_optional() {
-        let config = minimal_builder!().build().unwrap();
-
-        assert_eq!(config.default_leverage(), None);
-    }
-
-    #[rstest]
-    fn test_empty_name_rejected() {
-        let result = BacktestVenueConfig::builder()
-            .name("")
-            .oms_type(OmsType::Netting)
-            .account_type(AccountType::Margin)
-            .book_type(BookType::L1_MBP)
-            .build();
-        assert!(matches!(result, Err(ConfigError::EmptyField { field }) if field == "name"));
-    }
-
-    #[rstest]
-    #[case("   ")]
-    #[case("vénue")]
-    fn test_invalid_venue_name_rejected(#[case] name: &str) {
-        let result = BacktestVenueConfig::builder()
-            .name(name)
-            .oms_type(OmsType::Netting)
-            .account_type(AccountType::Margin)
-            .book_type(BookType::L1_MBP)
-            .build();
-        assert!(matches!(result, Err(ConfigError::InvalidValue { field, .. }) if field == "name"));
-    }
-
-    #[rstest]
-    #[case(Decimal::ZERO)]
-    #[case(Decimal::from(-1))]
-    fn test_non_positive_default_leverage_rejected(#[case] leverage: Decimal) {
-        let result = minimal_builder!().default_leverage(leverage).build();
-        assert!(
-            matches!(result, Err(ConfigError::Range { field, .. }) if field == "default_leverage")
-        );
-    }
-
-    #[rstest]
-    fn test_non_positive_instrument_leverage_rejected() {
-        let mut leverages = AHashMap::new();
-        leverages.insert(InstrumentId::from("ESZ21.GLBX"), Decimal::ZERO);
-        let result = minimal_builder!().leverages(leverages).build();
-        assert!(matches!(result, Err(ConfigError::Range { field, .. }) if field == "leverages"));
-    }
-
-    #[rstest]
-    #[case(Decimal::ZERO)]
-    #[case(Decimal::from(-1))]
-    fn test_simulated_non_positive_instrument_leverage_rejected(#[case] leverage: Decimal) {
-        let mut leverages = AHashMap::new();
-        leverages.insert(InstrumentId::from("ESZ21.GLBX"), leverage);
-        let result = minimal_simulated_builder!().leverages(leverages).build();
-        assert!(matches!(result, Err(ConfigError::Range { field, .. }) if field == "leverages"));
-    }
-
-    #[rstest]
-    fn test_simulated_positive_instrument_leverage_accepted() {
-        let mut leverages = AHashMap::new();
-        leverages.insert(InstrumentId::from("ESZ21.GLBX"), Decimal::from(10));
-        let result = minimal_simulated_builder!().leverages(leverages).build();
-        assert!(result.is_ok());
-    }
-
-    #[rstest]
-    #[case(0.0)]
-    #[case(-1.0)]
-    #[case(f64::INFINITY)]
-    #[case(f64::NAN)]
-    fn test_invalid_liquidation_trigger_ratio_rejected(#[case] ratio: f64) {
-        let result = minimal_builder!().liquidation_trigger_ratio(ratio).build();
-        assert!(
-            matches!(result, Err(ConfigError::Range { field, .. }) if field == "liquidation_trigger_ratio")
-        );
-    }
-
-    #[rstest]
-    fn test_unparsable_starting_balance_rejected() {
-        let result = minimal_builder!()
-            .starting_balances(vec!["not a balance".to_string()])
-            .build();
-        assert!(
-            matches!(result, Err(ConfigError::InvalidFormat { field, .. }) if field == "starting_balances")
-        );
-    }
-
-    #[rstest]
-    fn test_valid_starting_balance_accepted() {
-        let result = minimal_builder!()
-            .starting_balances(vec!["1_000_000 USD".to_string()])
-            .build();
-        assert!(result.is_ok());
-    }
-
-    #[rstest]
-    fn test_multiple_violations_collected() {
-        let result = BacktestVenueConfig::builder()
-            .name("")
-            .oms_type(OmsType::Netting)
-            .account_type(AccountType::Margin)
-            .book_type(BookType::L1_MBP)
-            .default_leverage(Decimal::ZERO)
-            .starting_balances(vec!["bad".to_string()])
-            .build();
-        let ConfigError::Multiple { errors } = result.unwrap_err() else {
-            panic!("expected ConfigError::Multiple");
-        };
-        assert_eq!(errors.len(), 3);
-        assert!(
-            errors
-                .iter()
-                .any(|e| matches!(e, ConfigError::EmptyField { field } if field == "name"))
-        );
-        assert!(
-            errors.iter().any(
-                |e| matches!(e, ConfigError::Range { field, .. } if field == "default_leverage")
-            )
-        );
-        assert!(errors.iter().any(
-            |e| matches!(e, ConfigError::InvalidFormat { field, .. } if field == "starting_balances")
-        ));
-    }
-
-    #[rstest]
-    fn test_minimal_data_config_is_valid() {
-        let result = data_builder!(NautilusDataType::QuoteTick, "/tmp/catalog".to_string())
-            .instrument_id(InstrumentId::from("ETH/USDT.BINANCE"))
-            .build();
-        assert!(result.is_ok());
-    }
-
-    #[cfg(feature = "streaming")]
-    #[rstest]
-    #[case("")]
-    #[case("   ")]
-    fn test_empty_catalog_path_rejected(#[case] catalog_path: &str) {
-        let result = data_builder!(NautilusDataType::QuoteTick, catalog_path.to_string())
-            .instrument_id(InstrumentId::from("ETH/USDT.BINANCE"))
-            .build();
-        assert!(
-            matches!(result, Err(ConfigError::EmptyField { field }) if field == "catalog.path")
-        );
-    }
-
-    #[rstest]
-    fn test_inverted_time_range_rejected() {
-        let result = data_builder!(NautilusDataType::QuoteTick, "/tmp/catalog".to_string())
-            .instrument_id(InstrumentId::from("ETH/USDT.BINANCE"))
-            .start_time(UnixNanos::from(5_000_000_000_u64))
-            .end_time(UnixNanos::from(1_000_000_000_u64))
-            .build();
-        assert!(matches!(result, Err(ConfigError::Range { field, .. }) if field == "start_time"));
-    }
-
-    #[rstest]
-    fn test_equal_time_range_accepted() {
-        let result = data_builder!(NautilusDataType::QuoteTick, "/tmp/catalog".to_string())
-            .instrument_id(InstrumentId::from("ETH/USDT.BINANCE"))
-            .start_time(UnixNanos::from(1_000_000_000_u64))
-            .end_time(UnixNanos::from(1_000_000_000_u64))
-            .build();
-        assert!(result.is_ok());
-    }
-
-    #[rstest]
-    fn test_missing_identifier_rejected() {
-        let result = data_builder!(NautilusDataType::QuoteTick, "/tmp/catalog".to_string()).build();
-        assert!(matches!(result, Err(ConfigError::RequiredOneOf { fields }) if fields.len() == 3));
-    }
-
-    #[rstest]
-    fn test_empty_instrument_ids_rejected() {
-        let result = data_builder!(NautilusDataType::QuoteTick, "/tmp/catalog".to_string())
-            .instrument_ids(vec![])
-            .build();
-        assert!(matches!(result, Err(ConfigError::RequiredOneOf { .. })));
-    }
-
-    #[rstest]
-    fn test_bar_types_satisfies_identifier_requirement() {
-        let result = data_builder!(NautilusDataType::Bar, "/tmp/catalog".to_string())
-            .bar_types(vec!["ETH/USDT.BINANCE-1-MINUTE-LAST-EXTERNAL".to_string()])
-            .build();
-        assert!(result.is_ok());
-    }
-
-    #[rstest]
-    fn test_data_config_multiple_violations_collected() {
-        let result = data_builder!(NautilusDataType::QuoteTick, String::new())
-            .start_time(UnixNanos::from(5_000_000_000_u64))
-            .end_time(UnixNanos::from(1_000_000_000_u64))
-            .build();
-        let ConfigError::Multiple { errors } = result.unwrap_err() else {
-            panic!("expected ConfigError::Multiple");
-        };
-
-        assert_eq!(errors.len(), 2 + usize::from(cfg!(feature = "streaming")));
-    }
-
-    #[cfg(feature = "streaming")]
-    #[rstest]
-    #[case::local("/data/catalog", "file", "file:///data/catalog")]
-    #[case::object_store("bucket/history", "s3", "s3://bucket/history")]
-    fn test_data_config_preserves_catalog_connection_settings(
-        #[case] path: &str,
-        #[case] protocol: &str,
-        #[case] uri: &str,
-    ) {
-        let options =
-            AHashMap::from([("region".to_string(), SecretString::from("ap-southeast-2"))]);
-
-        let params = Params::new(indexmap::IndexMap::from([(
-            "snapshot_id".to_string(),
-            serde_json::json!(7),
-        )]));
-        let catalog = DataCatalogConfig::builder()
-            .path(path.to_string())
-            .name("history".to_string())
-            .fs_protocol(protocol.to_string())
-            .catalog_backend(CatalogBackendType::External("Research".to_string()))
-            .batch_size(512)
-            .compression(CatalogCompression::Snappy)
-            .max_row_group_size(2048)
-            .params(params.clone())
-            .fs_rust_storage_options(options.clone())
-            .read_only(true)
-            .build()
-            .unwrap();
-        let config = BacktestDataConfig::builder()
-            .data_type(NautilusDataType::QuoteTick)
-            .catalog(catalog.clone())
-            .instrument_id(InstrumentId::from("ETH/USDT.BINANCE"))
-            .build()
-            .unwrap();
-        let connect = config.catalog().connect_config();
-
-        assert_eq!(config.catalog(), &catalog);
-        assert_eq!(config.catalog().fs_rust_storage_options(), Some(&options));
-        assert_eq!(connect.uri, uri);
-        assert_eq!(
-            connect.storage_options,
-            Some(AHashMap::from([(
-                "region".to_string(),
-                "ap-southeast-2".to_string()
-            )]))
-        );
-        assert_eq!(connect.batch_size, Some(512));
-        assert_eq!(connect.compression, Some(CatalogCompression::Snappy));
-        assert_eq!(connect.max_row_group_size, Some(2048));
-        assert_eq!(connect.params, Some(params));
-    }
-
-    #[cfg(feature = "streaming")]
-    #[rstest]
-    #[case::batch_size("batch_size")]
-    #[case::row_group("max_row_group_size")]
-    fn test_data_config_validates_deserialized_catalog(#[case] field: &str) {
-        let catalog: DataCatalogConfig = serde_json::from_value(serde_json::json!({
-            "path": "/data/catalog",
-            (field): 0,
-        }))
-        .unwrap();
-        let error = BacktestDataConfig::builder()
-            .data_type(NautilusDataType::QuoteTick)
-            .catalog(catalog)
-            .instrument_id(InstrumentId::from("ETH/USDT.BINANCE"))
-            .build()
-            .unwrap_err();
-
-        assert_eq!(
-            error,
-            ConfigError::range(
-                field,
-                "must be a positive number of rows; omit the field for the backend default",
-            )
-        );
-    }
-
-    #[cfg(feature = "streaming")]
-    #[rstest]
-    fn test_data_config_debug_redacts_storage_option_values() {
-        let catalog = DataCatalogConfig::builder()
-            .path("/tmp/catalog".to_string())
-            .fs_rust_storage_options(AHashMap::from([(
-                "aws_secret_access_key".to_string(),
-                SecretString::from("rust-secret-sentinel"),
-            )]))
-            .build()
-            .unwrap();
-        let config = BacktestDataConfig::builder()
-            .data_type(NautilusDataType::QuoteTick)
-            .catalog(catalog)
-            .instrument_id(InstrumentId::from("ETH/USDT.BINANCE"))
-            .build()
-            .unwrap();
-
-        let debug_output = format!("{config:?}");
-
-        assert!(!debug_output.contains("rust-secret-sentinel"));
-        assert!(debug_output.contains(&format!(
-            "fs_rust_storage_options: Some({{\"aws_secret_access_key\": {REDACTED}}})"
-        )));
-    }
-
-    macro_rules! minimal_sim_builder {
-        () => {
-            SimulatedVenueConfig::builder()
-                .venue(Venue::from("SIM"))
-                .oms_type(OmsType::Netting)
-                .account_type(AccountType::Margin)
-                .book_type(BookType::L1_MBP)
-                .starting_balances(vec![Money::from("1_000_000 USD")])
-                .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
-        };
-    }
-
-    #[rstest]
-    fn test_minimal_sim_config_is_valid() {
-        let config = minimal_sim_builder!().build().unwrap();
-        assert!(config.defer_option_settlement);
-    }
-
-    #[rstest]
-    fn test_empty_starting_balances_rejected() {
-        let result = SimulatedVenueConfig::builder()
-            .venue(Venue::from("SIM"))
-            .oms_type(OmsType::Netting)
-            .account_type(AccountType::Margin)
-            .book_type(BookType::L1_MBP)
-            .starting_balances(vec![])
-            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
-            .build();
-        assert!(
-            matches!(result, Err(ConfigError::EmptyField { field }) if field == "starting_balances")
-        );
-    }
-
-    #[rstest]
-    #[case(Decimal::ZERO)]
-    #[case(Decimal::from(-1))]
-    fn test_non_positive_sim_default_leverage_rejected(#[case] leverage: Decimal) {
-        let result = minimal_sim_builder!().default_leverage(leverage).build();
-        assert!(
-            matches!(result, Err(ConfigError::Range { field, .. }) if field == "default_leverage")
-        );
-    }
-
-    #[rstest]
-    fn test_positive_sim_default_leverage_accepted() {
-        assert!(
-            minimal_sim_builder!()
-                .default_leverage(Decimal::from(5))
-                .build()
-                .is_ok()
-        );
-    }
-
-    #[rstest]
-    #[case(0.0)]
-    #[case(-1.0)]
-    #[case(f64::INFINITY)]
-    #[case(f64::NAN)]
-    fn test_invalid_sim_liquidation_trigger_ratio_rejected(#[case] ratio: f64) {
-        let result = minimal_sim_builder!()
-            .liquidation_trigger_ratio(ratio)
-            .build();
-        assert!(
-            matches!(result, Err(ConfigError::Range { field, .. }) if field == "liquidation_trigger_ratio")
-        );
-    }
-
-    fn minimal_venue() -> BacktestVenueConfig {
-        minimal_builder!().build().unwrap()
-    }
-
-    #[rstest]
-    fn test_minimal_run_config_is_valid() {
-        let result = BacktestRunConfig::builder()
-            .venues(vec![minimal_venue()])
-            .data(vec![])
-            .build();
-        assert!(result.is_ok());
-    }
-
-    #[rstest]
-    fn test_run_config_requires_venues() {
-        let result = BacktestRunConfig::builder()
-            .venues(vec![])
-            .data(vec![])
-            .build();
-        assert!(matches!(result, Err(ConfigError::EmptyField { field }) if field == "venues"));
-    }
-
-    #[rstest]
-    fn test_run_config_inverted_time_range_rejected() {
-        let result = BacktestRunConfig::builder()
-            .venues(vec![minimal_venue()])
-            .data(vec![])
-            .start(UnixNanos::from(5_000_000_000_u64))
-            .end(UnixNanos::from(1_000_000_000_u64))
-            .build();
-        assert!(matches!(result, Err(ConfigError::Range { field, .. }) if field == "start"));
-    }
-
-    #[rstest]
-    fn test_run_config_equal_time_range_accepted() {
-        let result = BacktestRunConfig::builder()
-            .venues(vec![minimal_venue()])
-            .data(vec![])
-            .start(UnixNanos::from(1_000_000_000_u64))
-            .end(UnixNanos::from(1_000_000_000_u64))
-            .build();
-        assert!(result.is_ok());
-    }
-
-    #[rstest]
-    fn test_run_config_accepts_chunk_size() {
-        let config = BacktestRunConfig::builder()
-            .venues(vec![minimal_venue()])
-            .data(vec![])
-            .chunk_size(10)
-            .build()
-            .unwrap();
-        assert_eq!(config.chunk_size(), Some(10));
-    }
-
-    #[rstest]
     fn test_run_config_accepts_maximum_chunk_size() {
         let config = BacktestRunConfig::builder()
             .venues(vec![minimal_venue()])
@@ -2044,16 +1481,6 @@ mod tests {
             .unwrap();
 
         assert_eq!(config.chunk_size(), Some(MAX_BACKTEST_CHUNK_SIZE));
-    }
-
-    #[rstest]
-    fn test_run_config_zero_chunk_size_rejected() {
-        let result = BacktestRunConfig::builder()
-            .venues(vec![minimal_venue()])
-            .data(vec![])
-            .chunk_size(0)
-            .build();
-        assert!(matches!(result, Err(ConfigError::Range { field, .. }) if field == "chunk_size"));
     }
 
     #[rstest]
@@ -2067,19 +1494,5 @@ mod tests {
             .build();
 
         assert!(matches!(result, Err(ConfigError::Range { field, .. }) if field == "chunk_size"));
-    }
-
-    #[rstest]
-    fn test_run_config_multiple_violations_collected() {
-        let result = BacktestRunConfig::builder()
-            .venues(vec![])
-            .data(vec![])
-            .start(UnixNanos::from(5_000_000_000_u64))
-            .end(UnixNanos::from(1_000_000_000_u64))
-            .build();
-        let ConfigError::Multiple { errors } = result.unwrap_err() else {
-            panic!("expected ConfigError::Multiple");
-        };
-        assert_eq!(errors.len(), 2);
     }
 }

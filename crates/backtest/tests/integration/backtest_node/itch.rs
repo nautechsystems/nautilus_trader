@@ -18,8 +18,6 @@
 //! Requires both `streaming` (for `BacktestNode`) and `high-precision`
 //! (for 128-bit ITCH parquet encoding) features.
 
-#![cfg(all(feature = "streaming", feature = "high-precision"))]
-
 use std::fmt::Debug;
 
 use nautilus_backtest::{

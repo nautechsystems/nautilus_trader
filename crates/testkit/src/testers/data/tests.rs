@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::{cell::RefCell, num::NonZeroUsize, rc::Rc};
+use std::{cell::RefCell, fmt::Debug, num::NonZeroUsize, rc::Rc};
 
 use jiff::Timestamp;
 use nautilus_common::{
@@ -33,7 +33,7 @@ use nautilus_model::{
         Bar, BarType, FundingRateUpdate, IndexPriceUpdate, InstrumentClose, InstrumentStatus,
         MarkPriceUpdate, OrderBookDelta, OrderBookDeltas, QuoteTick, TradeTick,
     },
-    enums::{InstrumentCloseType, MarketStatusAction},
+    enums::{BookType, InstrumentCloseType, MarketStatusAction},
     identifiers::{ClientId, InstrumentId, Symbol, TraderId},
     instruments::{CurrencyPair, InstrumentAny},
     types::{Currency, Price, Quantity},
@@ -170,6 +170,7 @@ fn test_on_start_historical_request_bounds(
     let bounds: Vec<_> = saver
         .get_messages()
         .into_iter()
+        .inspect(|command| assert!(carries_params(command, &request_params)))
         .map(|command| match command {
             DataCommand::Request(RequestCommand::Quotes(request)) => {
                 assert_eq!(request.instrument_ids, vec![instrument_id]);
@@ -256,6 +257,208 @@ fn test_on_start_historical_request_bounds(
             ("bars", expected_start, end, limit, Some(client_id)),
         ],
     );
+}
+
+#[rstest]
+fn test_start_and_stop_cover_configured_subscriptions_in_order() {
+    let instrument_ids = vec![
+        InstrumentId::from("BTC-USDT.TEST"),
+        InstrumentId::from("ETH-USDT.TEST"),
+    ];
+    let bar_type = BarType::from("BTC-USDT.TEST-1-MINUTE-LAST-EXTERNAL");
+    let client_id = ClientId::new("LIVE");
+    let params = Params::new([("channel".to_string(), serde_json::json!("raw"))].into());
+    let config = DataTesterConfig::builder()
+        .client_id(client_id)
+        .instrument_ids(instrument_ids.clone())
+        .bar_types(vec![bar_type])
+        .subscribe_instrument(true)
+        .subscribe_book_deltas(true)
+        .subscribe_book_at_interval(true)
+        .subscribe_book_depth(true)
+        .subscribe_quotes(true)
+        .subscribe_trades(true)
+        .subscribe_mark_prices(true)
+        .subscribe_index_prices(true)
+        .subscribe_funding_rates(true)
+        .subscribe_instrument_status(true)
+        .subscribe_instrument_close(true)
+        .subscribe_option_greeks(true)
+        .subscribe_bars(true)
+        .subscribe_params(params.clone())
+        .book_type(BookType::L3_MBO)
+        .book_depth(7)
+        .book_interval_ms(250)
+        .stats_interval_secs(0)
+        .build()
+        .unwrap();
+    let mut actor = DataTester::new(config);
+    actor
+        .core
+        .register(
+            TraderId::from("TESTER-001"),
+            Rc::new(RefCell::new(VirtualClock::new())),
+            Rc::new(RefCell::new(Cache::default())),
+        )
+        .unwrap();
+    let (handler, saver) = get_typed_into_message_saving_handler::<DataCommand>(None);
+    msgbus::register_data_command_endpoint(
+        MessagingSwitchboard::data_engine_queue_execute(),
+        handler,
+    );
+
+    actor.on_start().unwrap();
+    let started = saver.get_messages();
+    actor.on_stop().unwrap();
+    let stopped = saver.get_messages().split_off(started.len());
+
+    let subscriptions: Vec<_> = started
+        .iter()
+        .map(|command| match command {
+            DataCommand::Subscribe(command) => {
+                assert_eq!(command.client_id(), Some(&client_id));
+                assert_eq!(command.params(), Some(&params));
+                (variant_name(command), command.instrument_ids())
+            }
+            other => panic!("Unexpected data command: {other:?}"),
+        })
+        .collect();
+
+    let unsubscriptions: Vec<_> = stopped
+        .iter()
+        .map(|command| match command {
+            DataCommand::Unsubscribe(command) => {
+                assert_eq!(command.client_id(), Some(&client_id));
+                (variant_name(command), command.instrument_ids())
+            }
+            other => panic!("Unexpected data command: {other:?}"),
+        })
+        .collect();
+
+    let mut expected: Vec<_> = instrument_ids
+        .iter()
+        .flat_map(|instrument_id| {
+            [
+                "Instrument",
+                "BookDeltas",
+                "BookSnapshots",
+                "BookDepth",
+                "Quotes",
+                "Trades",
+                "MarkPrices",
+                "IndexPrices",
+                "FundingRates",
+                "InstrumentStatus",
+                "InstrumentClose",
+                "OptionGreeks",
+            ]
+            .map(|kind| (kind.to_string(), Some(std::slice::from_ref(instrument_id))))
+        })
+        .collect();
+
+    expected.push(("Bars".to_string(), None));
+    assert_eq!(subscriptions, expected);
+    assert_eq!(unsubscriptions, expected);
+
+    let depth = NonZeroUsize::new(7);
+
+    for command in &started {
+        match command {
+            DataCommand::Subscribe(SubscribeCommand::BookDeltas(command)) => {
+                assert_eq!(
+                    (command.book_type, command.depth, command.managed),
+                    (BookType::L3_MBO, depth, true)
+                );
+            }
+            DataCommand::Subscribe(SubscribeCommand::BookSnapshots(command)) => {
+                assert_eq!(
+                    (command.book_type, command.depth, command.interval_ms.get()),
+                    (BookType::L3_MBO, depth, 250)
+                );
+            }
+            DataCommand::Subscribe(SubscribeCommand::BookDepth(command)) => {
+                assert_eq!(
+                    (command.book_type, command.depth, command.managed),
+                    (BookType::L3_MBO, depth, false)
+                );
+            }
+            DataCommand::Subscribe(SubscribeCommand::Bars(command)) => {
+                assert_eq!(command.bar_types, vec![bar_type]);
+            }
+            _ => {}
+        }
+    }
+
+    let mut books: Vec<_> = actor
+        .books
+        .values()
+        .map(|book| (book.instrument_id, book.book_type))
+        .collect();
+    books.sort_by_key(|(instrument_id, _)| *instrument_id);
+    assert_eq!(
+        books,
+        instrument_ids
+            .into_iter()
+            .map(|instrument_id| (instrument_id, BookType::L3_MBO))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[rstest]
+#[case::depth_only(false, false, true)]
+#[case::with_deltas(true, false, false)]
+#[case::with_interval(false, true, false)]
+fn test_book_depth_is_managed_only_as_sole_book_source(
+    #[case] deltas: bool,
+    #[case] at_interval: bool,
+    #[case] expected_managed: bool,
+) {
+    let config = DataTesterConfig::builder()
+        .client_id(ClientId::new("LIVE"))
+        .instrument_ids(vec![InstrumentId::from("BTC-USDT.TEST")])
+        .manage_book(true)
+        .subscribe_book_depth(true)
+        .subscribe_book_deltas(deltas)
+        .subscribe_book_at_interval(at_interval)
+        .stats_interval_secs(0)
+        .build()
+        .unwrap();
+    let mut actor = DataTester::new(config);
+    actor
+        .core
+        .register(
+            TraderId::from("TESTER-001"),
+            Rc::new(RefCell::new(VirtualClock::new())),
+            Rc::new(RefCell::new(Cache::default())),
+        )
+        .unwrap();
+    let (handler, saver) = get_typed_into_message_saving_handler::<DataCommand>(None);
+    msgbus::register_data_command_endpoint(
+        MessagingSwitchboard::data_engine_queue_execute(),
+        handler,
+    );
+
+    actor.on_start().unwrap();
+
+    let managed: Vec<_> = saver
+        .get_messages()
+        .iter()
+        .filter_map(|command| match command {
+            DataCommand::Subscribe(SubscribeCommand::BookDepth(command)) => Some(command.managed),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(managed, vec![expected_managed]);
+}
+
+fn variant_name(command: &impl Debug) -> String {
+    let debug = format!("{command:?}");
+    debug.split_once('(').expect("tuple variant").0.to_string()
+}
+
+fn carries_params(command: &impl Debug, params: &Params) -> bool {
+    format!("{command:?}").contains(&format!("params: {:?}", Some(params)))
 }
 
 #[rstest]
@@ -453,27 +656,6 @@ fn test_config_request_funding_rates() {
 fn test_historical_book_deltas_log_without_updating_managed_book(
     #[values(false, true)] request: bool,
 ) {
-    thread_local! {
-        static HISTORY_LOGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-    }
-
-    struct BookHistoryLogs;
-
-    impl log::Log for BookHistoryLogs {
-        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-            metadata.target() == "nautilus_testkit::testers::data::actor"
-                && metadata.level() == log::Level::Info
-        }
-
-        fn log(&self, record: &log::Record<'_>) {
-            if self.enabled(record.metadata()) {
-                HISTORY_LOGS.with_borrow_mut(|logs| logs.push(record.args().to_string()));
-            }
-        }
-
-        fn flush(&self) {}
-    }
-
     let client_id = ClientId::new("TEST");
     let instrument_id = InstrumentId::from("BTC-USDT.TEST");
     let now = UnixNanos::from("2026-11-01T00:00:00Z".parse::<Timestamp>().unwrap());
@@ -539,19 +721,18 @@ fn test_historical_book_deltas_log_without_updating_managed_book(
         now,
         None,
     ));
-    log::set_logger(&BookHistoryLogs).unwrap();
-    log::set_max_level(log::LevelFilter::Info);
-    actor.handle_response(&DataResponseEnvelope::new(response, true, None));
 
-    HISTORY_LOGS.with_borrow(|logs| {
-        assert_eq!(
-            logs.as_slice(),
-            [
-                "Received 1 historical book deltas".to_string(),
-                format!("  {historical_delta:?}")
-            ],
-        );
+    let logs = capture_info_logs(|| {
+        actor.handle_response(&DataResponseEnvelope::new(response, true, None));
     });
+
+    assert_eq!(
+        logs,
+        [
+            "Received 1 historical book deltas".to_string(),
+            format!("  {historical_delta:?}")
+        ],
+    );
 
     let book = &actor.books[&instrument_id];
     assert_eq!(
@@ -559,6 +740,126 @@ fn test_historical_book_deltas_log_without_updating_managed_book(
         (8, now, 1)
     );
     assert!(actor.core.pending_requests().is_empty());
+}
+
+#[rstest]
+#[case::within_preview(5)]
+#[case::beyond_preview(7)]
+fn test_historical_records_log_preview_and_remainder(
+    config: DataTesterConfig,
+    #[case] count: u64,
+    #[values("trades", "quotes", "funding rates", "bars")] kind: &str,
+) {
+    let mut actor = DataTester::new(config);
+    let timestamps = (0..count).map(|i| UnixNanos::from(1_770_000_000_000_000_000 + i));
+
+    let (logs, previews) = match kind {
+        "trades" => {
+            let trades: Vec<_> = timestamps
+                .map(|ts_init| TradeTick {
+                    ts_init,
+                    ..TradeTick::default()
+                })
+                .collect();
+
+            (
+                capture_info_logs(|| actor.on_historical_trades(&trades).unwrap()),
+                preview_lines(&trades),
+            )
+        }
+        "quotes" => {
+            let quotes: Vec<_> = timestamps
+                .map(|ts_init| QuoteTick {
+                    ts_init,
+                    ..QuoteTick::default()
+                })
+                .collect();
+
+            (
+                capture_info_logs(|| actor.on_historical_quotes(&quotes).unwrap()),
+                preview_lines(&quotes),
+            )
+        }
+        "funding rates" => {
+            let rates: Vec<_> = timestamps
+                .map(|ts_init| {
+                    FundingRateUpdate::new(
+                        InstrumentId::from("BTC-USDT.TEST"),
+                        Decimal::new(1, 4),
+                        None,
+                        None,
+                        ts_init,
+                        ts_init,
+                    )
+                })
+                .collect();
+
+            (
+                capture_info_logs(|| actor.on_historical_funding_rates(&rates).unwrap()),
+                preview_lines(&rates),
+            )
+        }
+        "bars" => {
+            let bars: Vec<_> = timestamps
+                .map(|ts_init| Bar {
+                    ts_init,
+                    ..Bar::default()
+                })
+                .collect();
+
+            (
+                capture_info_logs(|| actor.on_historical_bars(&bars).unwrap()),
+                preview_lines(&bars),
+            )
+        }
+        _ => unreachable!(),
+    };
+
+    let mut expected = vec![format!("Received {count} historical {kind}")];
+    expected.extend(previews);
+
+    if count == 7 {
+        expected.push(format!("  ... and 2 more {kind}"));
+    }
+
+    assert_eq!(logs, expected);
+}
+
+fn preview_lines(records: &[impl Debug]) -> Vec<String> {
+    records[..5]
+        .iter()
+        .map(|record| format!("  {record:?}"))
+        .collect()
+}
+
+fn capture_info_logs(run: impl FnOnce()) -> Vec<String> {
+    thread_local! {
+        static INFO_LOGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    struct InfoLogs;
+
+    impl log::Log for InfoLogs {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.target() == "nautilus_testkit::testers::data::actor"
+                && metadata.level() == log::Level::Info
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) {
+                INFO_LOGS.with_borrow_mut(|logs| logs.push(record.args().to_string()));
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    // Another test installs the same logger first when tests share a process
+    let _ = log::set_logger(&InfoLogs);
+    log::set_max_level(log::LevelFilter::Info);
+    INFO_LOGS.take();
+    run();
+    INFO_LOGS.take()
 }
 
 #[rstest]

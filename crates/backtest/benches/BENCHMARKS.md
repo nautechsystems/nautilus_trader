@@ -1609,7 +1609,7 @@ SHA-256 `34f46c756af0b430426ae8587153ca41230cc60e661cfcb550d84c76ec5a2b52`.
 
 ### Workload and collection
 
-`tests/account_retention.rs` runs a margin account with 1,000,000 USDT, market buys at 100 USDT,
+`tests/integration/account_retention.rs` runs a margin account with 1,000,000 USDT, market buys at 100 USDT,
 market sells at 102 USDT, quantity 1, and a 0.1% fee on each fill. Day indices congruent to 1 modulo
 3 stay flat. Other days submit 100 or 1,000 round trips, beginning at 00:01 UTC at one fill per
 second. Each day also has opening and closing quotes. Every round trip earns exactly 1.798 USDT
@@ -1690,7 +1690,7 @@ the `fingerprint` field across configurations and modes for each duration and fi
     set -e
     retention_dir=$(mktemp -d)
     CARGO_BUILD_JOBS=8 cargo test --locked --profile bench-lto -p nautilus-backtest \
-        --test account_retention --no-run --message-format=json > "$retention_dir/build.jsonl"
+        --test integration --no-run --message-format=json > "$retention_dir/build.jsonl"
     retention_binary=$(python3 - "$retention_dir/build.jsonl" <<'PY'
 import json
 import sys
@@ -1698,7 +1698,7 @@ import sys
 with open(sys.argv[1], encoding="utf-8") as source:
     for line in source:
         item = json.loads(line)
-        if item.get("target", {}).get("name") == "account_retention" and item.get("executable"):
+        if item.get("target", {}).get("name") == "integration" and item.get("executable"):
             print(item["executable"])
             break
 PY
@@ -1715,7 +1715,7 @@ PY
                             if [ "$mode" = memory ]; then export RETENTION_MEMORY=1; fi
                             if [ "$policy" = purged ]; then export RETENTION_LOOKBACK_MINS=60; fi
                             RETENTION_DAYS=$days RETENTION_PAIRS=$pairs "$retention_binary" \
-                                --ignored --exact measure_account_retention --nocapture
+                                --ignored --exact account_retention::measure_account_retention --nocapture
                         ) > "$retention_dir/$mode-$days-$pairs-$round-$policy.log"
                     done
                 done

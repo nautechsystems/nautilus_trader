@@ -100,11 +100,7 @@ pub fn get_worst_px_for_quantity(
         }
     }
 
-    if cumulative_size_raw == 0 {
-        None
-    } else {
-        worst_price
-    }
+    worst_price
 }
 
 /// Calculates the estimated average price for a specified exposure from a set of

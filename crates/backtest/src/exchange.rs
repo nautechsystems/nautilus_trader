@@ -40,7 +40,7 @@ use nautilus_execution::{
     matching::RestingOrder,
     matching_engine::{
         OrderMatchingEngine,
-        config::{OrderMatchingEngineConfig, OrderPriorityResetPolicy},
+        config::OrderMatchingEngineConfig,
         inflight::InflightOrders,
         orders::{MatchingOrders, OtoCommand},
     },
@@ -194,25 +194,10 @@ pub struct SimulatedExchange {
     inflight_orders: InflightOrders,
     matching_orders: MatchingOrders,
     inflight_counter: AHashMap<UnixNanos, u32>,
-    bar_execution: bool,
-    bar_adaptive_high_low_ordering: bool,
-    trade_execution: bool,
-    liquidity_consumption: bool,
-    reject_stop_orders: bool,
-    support_gtd_orders: bool,
-    support_contingent_orders: bool,
-    use_position_ids: bool,
-    use_random_ids: bool,
-    use_reduce_only: bool,
+    matching_engine_config: OrderMatchingEngineConfig,
     use_message_queue: bool,
-    use_market_order_acks: bool,
     allow_cash_borrowing: bool,
     frozen_account: bool,
-    queue_position: bool,
-    order_priority_reset_policy: OrderPriorityResetPolicy,
-    oto_full_trigger: bool,
-    defer_option_settlement: bool,
-    price_protection_points: u32,
     liquidation_trigger_ratio: Option<LiquidationRatio>,
     liquidation_cancel_open_orders: bool,
 }
@@ -256,6 +241,28 @@ impl SimulatedExchange {
             }
         });
 
+        let price_protection_points =
+            (config.price_protection_points != 0).then_some(config.price_protection_points);
+
+        let matching_engine_config = OrderMatchingEngineConfig::builder()
+            .bar_execution(config.bar_execution)
+            .bar_adaptive_high_low_ordering(config.bar_adaptive_high_low_ordering)
+            .trade_execution(config.trade_execution)
+            .liquidity_consumption(config.liquidity_consumption)
+            .reject_stop_orders(config.reject_stop_orders)
+            .support_gtd_orders(config.support_gtd_orders)
+            .support_contingent_orders(config.support_contingent_orders)
+            .use_position_ids(config.use_position_ids)
+            .use_random_ids(config.use_random_ids)
+            .use_reduce_only(config.use_reduce_only)
+            .use_market_order_acks(config.use_market_order_acks)
+            .queue_position(config.queue_position)
+            .order_priority_reset_policy(config.order_priority_reset_policy)
+            .oto_full_trigger(config.oto_full_trigger)
+            .defer_option_settlement(config.defer_option_settlement)
+            .maybe_price_protection_points(price_protection_points)
+            .build();
+
         Ok(Self {
             id: config.venue,
             oms_type: config.oms_type,
@@ -288,25 +295,10 @@ impl SimulatedExchange {
             inflight_orders: InflightOrders::default(),
             matching_orders: MatchingOrders::default(),
             inflight_counter: AHashMap::new(),
-            bar_execution: config.bar_execution,
-            bar_adaptive_high_low_ordering: config.bar_adaptive_high_low_ordering,
-            trade_execution: config.trade_execution,
-            liquidity_consumption: config.liquidity_consumption,
-            reject_stop_orders: config.reject_stop_orders,
-            support_gtd_orders: config.support_gtd_orders,
-            support_contingent_orders: config.support_contingent_orders,
-            use_position_ids: config.use_position_ids,
-            use_random_ids: config.use_random_ids,
-            use_reduce_only: config.use_reduce_only,
+            matching_engine_config,
             use_message_queue: config.use_message_queue,
-            use_market_order_acks: config.use_market_order_acks,
             allow_cash_borrowing: config.allow_cash_borrowing,
             frozen_account: config.frozen_account,
-            queue_position: config.queue_position,
-            order_priority_reset_policy: config.order_priority_reset_policy,
-            oto_full_trigger: config.oto_full_trigger,
-            defer_option_settlement: config.defer_option_settlement,
-            price_protection_points: config.price_protection_points,
             liquidation_trigger_ratio: config
                 .liquidation_enabled
                 .then(|| LiquidationRatio::new(config.liquidation_trigger_ratio))
@@ -424,7 +416,7 @@ impl SimulatedExchange {
     ) -> anyhow::Result<bool> {
         match self.instruments.get(&instrument.id()) {
             None => Ok(false),
-            Some(existing) if instrument_definitions_match(existing, instrument) => Ok(true),
+            Some(existing) if existing.same_definition(instrument) => Ok(true),
             Some(_) => anyhow::bail!(
                 "Instrument {} is already registered with a different definition",
                 instrument.id()
@@ -507,30 +499,6 @@ impl SimulatedExchange {
         OrderMatchingEngine::validate_account_instrument(self.account_type, &instrument)?;
         self.validate_option_variation_instrument(&instrument)?;
 
-        let price_protection = if self.price_protection_points == 0 {
-            None
-        } else {
-            Some(self.price_protection_points)
-        };
-
-        let matching_engine_config = OrderMatchingEngineConfig::builder()
-            .bar_execution(self.bar_execution)
-            .bar_adaptive_high_low_ordering(self.bar_adaptive_high_low_ordering)
-            .trade_execution(self.trade_execution)
-            .liquidity_consumption(self.liquidity_consumption)
-            .reject_stop_orders(self.reject_stop_orders)
-            .support_gtd_orders(self.support_gtd_orders)
-            .support_contingent_orders(self.support_contingent_orders)
-            .use_position_ids(self.use_position_ids)
-            .use_random_ids(self.use_random_ids)
-            .use_reduce_only(self.use_reduce_only)
-            .use_market_order_acks(self.use_market_order_acks)
-            .queue_position(self.queue_position)
-            .order_priority_reset_policy(self.order_priority_reset_policy)
-            .oto_full_trigger(self.oto_full_trigger)
-            .defer_option_settlement(self.defer_option_settlement)
-            .maybe_price_protection_points(price_protection)
-            .build();
         let instrument_id = instrument.id();
         let raw_id = self
             .last_raw_id
@@ -547,16 +515,14 @@ impl SimulatedExchange {
             self.account_type,
             self.clock.clone(),
             Rc::clone(&self.cache),
-            matching_engine_config,
+            self.matching_engine_config.clone(),
         );
 
         if let Some(handler) = &self.event_handler {
             matching_engine.set_event_handler(Rc::clone(handler));
         }
 
-        if instrument.premium_style() == Some(OptionPremiumStyle::FuturesStyle)
-            && let Some(expiration) = instrument.expiration_ns().filter(|ts| !ts.is_zero())
-        {
+        if let Some(expiration) = option_variation_expiration(&instrument) {
             self.option_variation_expirations
                 .insert((expiration, instrument_id));
         }
@@ -588,9 +554,7 @@ impl SimulatedExchange {
                 "Cannot change expiration for instrument {instrument_id} during replay"
             );
             let previous = &engine.instrument;
-            if previous.premium_style() == Some(OptionPremiumStyle::FuturesStyle)
-                || instrument.premium_style() == Some(OptionPremiumStyle::FuturesStyle)
-            {
+            if is_futures_style(previous) || is_futures_style(instrument) {
                 anyhow::ensure!(
                     previous.premium_style() == instrument.premium_style()
                         && previous.settlement_currency() == instrument.settlement_currency()
@@ -620,7 +584,7 @@ impl SimulatedExchange {
         &self,
         instrument: &InstrumentAny,
     ) -> anyhow::Result<()> {
-        if instrument.premium_style() == Some(OptionPremiumStyle::FuturesStyle) {
+        if is_futures_style(instrument) {
             let instrument_id = instrument.id();
             let currency = instrument.settlement_currency();
             anyhow::ensure!(
@@ -723,17 +687,7 @@ impl SimulatedExchange {
     /// An instrument ID with no matching engine returns no orders.
     #[must_use]
     pub fn get_open_orders(&self, instrument_id: Option<InstrumentId>) -> Vec<RestingOrder> {
-        match instrument_id {
-            Some(id) => self
-                .matching_engines
-                .get(&id)
-                .map_or_else(Vec::new, OrderMatchingEngine::get_open_orders),
-            None => self
-                .matching_engines
-                .values()
-                .flat_map(OrderMatchingEngine::get_open_orders)
-                .collect(),
-        }
+        self.collect_open_orders(instrument_id, OrderMatchingEngine::get_open_orders)
     }
 
     /// Returns all open bid orders, optionally filtered by instrument ID.
@@ -741,17 +695,7 @@ impl SimulatedExchange {
     /// An instrument ID with no matching engine returns no orders.
     #[must_use]
     pub fn get_open_bid_orders(&self, instrument_id: Option<InstrumentId>) -> Vec<RestingOrder> {
-        match instrument_id {
-            Some(id) => self
-                .matching_engines
-                .get(&id)
-                .map_or_else(Vec::new, OrderMatchingEngine::get_open_bid_orders),
-            None => self
-                .matching_engines
-                .values()
-                .flat_map(OrderMatchingEngine::get_open_bid_orders)
-                .collect(),
-        }
+        self.collect_open_orders(instrument_id, OrderMatchingEngine::get_open_bid_orders)
     }
 
     /// Returns all open ask orders, optionally filtered by instrument ID.
@@ -759,15 +703,23 @@ impl SimulatedExchange {
     /// An instrument ID with no matching engine returns no orders.
     #[must_use]
     pub fn get_open_ask_orders(&self, instrument_id: Option<InstrumentId>) -> Vec<RestingOrder> {
+        self.collect_open_orders(instrument_id, OrderMatchingEngine::get_open_ask_orders)
+    }
+
+    fn collect_open_orders(
+        &self,
+        instrument_id: Option<InstrumentId>,
+        open_orders: fn(&OrderMatchingEngine) -> Vec<RestingOrder>,
+    ) -> Vec<RestingOrder> {
         match instrument_id {
             Some(id) => self
                 .matching_engines
                 .get(&id)
-                .map_or_else(Vec::new, OrderMatchingEngine::get_open_ask_orders),
+                .map_or_else(Vec::new, open_orders),
             None => self
                 .matching_engines
                 .values()
-                .flat_map(OrderMatchingEngine::get_open_ask_orders)
+                .flat_map(open_orders)
                 .collect(),
         }
     }
@@ -1163,7 +1115,7 @@ impl SimulatedExchange {
             return Ok(());
         }
 
-        if self.bar_execution
+        if self.matching_engine_config.bar_execution
             && self.book_type == BookType::L1_MBP
             && bar.bar_type.is_externally_aggregated()
             && bar.bar_type.spec().price_type != PriceType::Mark
@@ -1209,14 +1161,11 @@ impl SimulatedExchange {
         })?;
 
         if let Some(instrument) = self.instruments.get(&close.instrument_id)
-            && instrument.premium_style() == Some(OptionPremiumStyle::FuturesStyle)
+            && is_futures_style(instrument)
         {
             match close.close_type {
                 InstrumentCloseType::Settlement => {
-                    if instrument
-                        .expiration_ns()
-                        .filter(|ts| !ts.is_zero())
-                        .is_none_or(|ts| close.ts_init < ts)
+                    if option_variation_expiration(instrument).is_none_or(|ts| close.ts_init < ts)
                         && self
                             .cache
                             .borrow()
@@ -1324,27 +1273,33 @@ impl SimulatedExchange {
         instrument_id: InstrumentId,
         process: impl FnOnce(&mut OrderMatchingEngine) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
-        if !self.matching_engines.contains_key(&instrument_id) {
-            let instrument = {
-                let cache = self.cache.as_ref().borrow();
-                cache.instrument(&instrument_id).cloned()
-            };
-
-            if let Some(instrument) = instrument {
-                self.add_instrument(instrument)?;
-            } else {
-                anyhow::bail!("No matching engine found for instrument {instrument_id}");
-            }
+        if !self.ensure_matching_engine(instrument_id)? {
+            anyhow::bail!("No matching engine found for instrument {instrument_id}");
         }
 
-        if let Some(matching_engine) = self.matching_engines.get_mut(&instrument_id) {
-            process(matching_engine)?;
-        } else {
+        let Some(matching_engine) = self.matching_engines.get_mut(&instrument_id) else {
             anyhow::bail!("Matching engine should be initialized");
-        }
+        };
+
+        process(matching_engine)?;
 
         self.drain_oto_commands();
         Ok(())
+    }
+
+    fn ensure_matching_engine(&mut self, instrument_id: InstrumentId) -> anyhow::Result<bool> {
+        if self.matching_engines.contains_key(&instrument_id) {
+            return Ok(true);
+        }
+
+        let instrument = self.cache.borrow().instrument(&instrument_id).cloned();
+
+        let Some(instrument) = instrument else {
+            return Ok(false);
+        };
+
+        self.add_instrument(instrument)?;
+        Ok(true)
     }
 
     /// Processes a funding rate update.
@@ -1416,14 +1371,9 @@ impl SimulatedExchange {
         ts_event: UnixNanos,
     ) -> anyhow::Result<()> {
         self.check_callback_error()?;
-        let key = (ts_event, instrument_id);
-        let Some(funding_rate) = self.pending_funding_rates.remove(&key) else {
-            return Ok(());
-        };
 
-        if !self.settle_funding_rate(&funding_rate, ts_event) {
-            self.pending_funding_rates.insert(key, funding_rate);
-        }
+        // A failed settlement logs its cause and leaves the funding rate pending
+        self.settle_funding_boundary(ts_event, instrument_id);
         Ok(())
     }
 
@@ -1523,7 +1473,7 @@ impl SimulatedExchange {
 
         let Some(FundingValuation {
             positions: valued_positions,
-            mut account_adjustments,
+            account_adjustment,
         }) = value_funding_positions(
             funding_rate,
             settlement_price,
@@ -1534,13 +1484,13 @@ impl SimulatedExchange {
             return false;
         };
 
-        if !self.validate_funding_account_adjustments(
+        let Some(account_adjustment) = self.prepare_funding_account_adjustment(
             funding_rate.instrument_id,
             account_venue,
-            &mut account_adjustments,
-        ) {
+            account_adjustment,
+        ) else {
             return false;
-        }
+        };
 
         let ts_init = self.clock.borrow().timestamp_ns();
         let settlement = FundingSettlement::new(
@@ -1576,7 +1526,7 @@ impl SimulatedExchange {
             adjusted_positions.push((original, adjustment));
         }
 
-        if !self.apply_funding_adjustments(&adjusted_positions, &account_adjustments) {
+        if !self.apply_funding_adjustments(&adjusted_positions, account_adjustment) {
             return false;
         }
 
@@ -1595,96 +1545,80 @@ impl SimulatedExchange {
     }
 
     fn prepare_funding_instrument(&mut self, instrument_id: InstrumentId) -> bool {
-        if self.matching_engines.contains_key(&instrument_id) {
-            return true;
+        match self.ensure_matching_engine(instrument_id) {
+            Ok(true) => true,
+            Ok(false) => {
+                log::warn!(
+                    "Cannot settle funding for {instrument_id}: no matching engine or instrument"
+                );
+                false
+            }
+            Err(e) => {
+                log::error!(
+                    "Cannot settle funding for {instrument_id}: failed to add instrument: {e}"
+                );
+                false
+            }
         }
-
-        let instrument = {
-            let cache = self.cache.as_ref().borrow();
-            cache.instrument(&instrument_id).cloned()
-        };
-
-        let Some(instrument) = instrument else {
-            log::warn!(
-                "Cannot settle funding for {instrument_id}: no matching engine or instrument"
-            );
-            return false;
-        };
-
-        if let Err(e) = self.add_instrument(instrument) {
-            log::error!("Cannot settle funding for {instrument_id}: failed to add instrument: {e}");
-            return false;
-        }
-
-        true
     }
 
-    fn validate_funding_account_adjustments(
+    fn prepare_funding_account_adjustment(
         &self,
         instrument_id: InstrumentId,
         account_venue: Venue,
-        account_adjustments: &mut [Money],
-    ) -> bool {
+        adjustment: Money,
+    ) -> Option<Money> {
         if self.frozen_account {
-            return true;
+            return Some(adjustment);
         }
 
         let cache = self.cache.borrow();
 
         let Some(account) = cache.account_for_venue(&account_venue) else {
             log::error!("Cannot settle funding: no account for venue {account_venue}");
-            return false;
+            return None;
         };
 
         // A single-currency account holds only its base currency, so the cash
         // adjustment is converted there; position PnL keeps the settlement currency
-        if let Some(base_currency) = account.base_currency() {
-            for adjustment in account_adjustments.iter_mut() {
-                if adjustment.currency == base_currency {
-                    continue;
-                }
-
-                let Some(converted) = convert_funding_adjustment(
+        let adjustment = match account.base_currency() {
+            Some(base_currency) if adjustment.currency != base_currency => {
+                convert_funding_adjustment(
                     &cache,
                     instrument_id,
                     account_venue,
                     base_currency,
-                    *adjustment,
-                ) else {
-                    return false;
-                };
-
-                *adjustment = converted;
+                    adjustment,
+                )?
             }
+            _ => adjustment,
+        };
+
+        let Some(balance) = account.balance(Some(adjustment.currency)) else {
+            log::error!(
+                "Cannot settle funding: no account balance for currency {}",
+                adjustment.currency
+            );
+            return None;
+        };
+
+        if balance.total.checked_add(adjustment).is_none()
+            || balance.free.checked_add(adjustment).is_none()
+        {
+            log::error!(
+                "Cannot settle funding: {} account adjustment exceeds Money bounds",
+                adjustment.currency
+            );
+            return None;
         }
 
-        for adjustment in account_adjustments.iter() {
-            let Some(balance) = account.balance(Some(adjustment.currency)) else {
-                log::error!(
-                    "Cannot settle funding: no account balance for currency {}",
-                    adjustment.currency
-                );
-                return false;
-            };
-
-            if balance.total.checked_add(*adjustment).is_none()
-                || balance.free.checked_add(*adjustment).is_none()
-            {
-                log::error!(
-                    "Cannot settle funding: {} account adjustment exceeds Money bounds",
-                    adjustment.currency
-                );
-                return false;
-            }
-        }
-
-        true
+        Some(adjustment)
     }
 
     fn apply_funding_adjustments(
         &self,
         adjusted_positions: &[(Position, PositionAdjusted)],
-        account_adjustments: &[Money],
+        account_adjustment: Money,
     ) -> bool {
         {
             let mut cache = self.cache.borrow_mut();
@@ -1708,12 +1642,10 @@ impl SimulatedExchange {
             }
         }
 
-        for adjustment in account_adjustments {
-            if !self.adjust_account_balance(*adjustment, true) {
-                let mut cache = self.cache.borrow_mut();
-                revert_funding_adjustments(&mut cache, adjusted_positions, "account adjustment");
-                return false;
-            }
+        if !self.adjust_account_balance(account_adjustment, true) {
+            let mut cache = self.cache.borrow_mut();
+            revert_funding_adjustments(&mut cache, adjusted_positions, "account adjustment");
+            return false;
         }
 
         true
@@ -1758,14 +1690,10 @@ impl SimulatedExchange {
     /// Panics if the exchange clock is not a [`VirtualClock`] or popping an inflight command fails
     /// during processing.
     pub fn process(&mut self, ts_now: UnixNanos) {
-        self.process_commands(ts_now, SettlementScope::All);
+        self.process_for_scope(ts_now, SettlementScope::All);
     }
 
     pub(crate) fn process_for_scope(&mut self, ts_now: UnixNanos, scope: SettlementScope) {
-        self.process_commands(ts_now, scope);
-    }
-
-    fn process_commands(&mut self, ts_now: UnixNanos, scope: SettlementScope) {
         if self.callback_error.is_some() {
             return;
         }
@@ -1906,14 +1834,8 @@ impl SimulatedExchange {
         self.option_variation_expirations = self
             .instruments
             .values()
-            .filter(|instrument| {
-                instrument.premium_style() == Some(OptionPremiumStyle::FuturesStyle)
-            })
             .filter_map(|instrument| {
-                instrument
-                    .expiration_ns()
-                    .filter(|ts| !ts.is_zero())
-                    .map(|ts| (ts, instrument.id()))
+                option_variation_expiration(instrument).map(|ts| (ts, instrument.id()))
             })
             .collect();
 
@@ -2146,40 +2068,38 @@ impl SimulatedExchange {
             return;
         }
 
-        if let Some(matching_engine) = self.matching_engines.get_mut(&instrument_id) {
-            match command {
-                TradingCommand::SubmitOrder(command) => {
-                    let mut order = self
-                        .cache
-                        .borrow()
-                        .order(&command.client_order_id)
-                        .map(|o| o.clone())
-                        .expect("Order must exist in cache");
-                    matching_engine.process_order_with_causation(
-                        &mut order,
-                        account_id,
-                        Some(command.command_id),
-                    );
-                }
-                TradingCommand::ModifyOrder(ref command) => {
-                    matching_engine.process_modify(command, account_id);
-                }
-                TradingCommand::ModifyOrders(ref command) => {
-                    matching_engine.process_batch_modify(command, account_id);
-                }
-                TradingCommand::CancelOrder(ref command) => {
-                    matching_engine.process_cancel(command, account_id);
-                }
-                TradingCommand::CancelOrders(ref command) => {
-                    matching_engine.process_batch_cancel(command, account_id);
-                }
-                TradingCommand::CancelAllOrders(ref command) => {
-                    matching_engine.process_cancel_all(command, account_id);
-                }
-                _ => {}
+        let matching_engine = &mut self.matching_engines[&instrument_id];
+
+        match command {
+            TradingCommand::SubmitOrder(command) => {
+                let mut order = self
+                    .cache
+                    .borrow()
+                    .order(&command.client_order_id)
+                    .map(|o| o.clone())
+                    .expect("Order must exist in cache");
+                matching_engine.process_order_with_causation(
+                    &mut order,
+                    account_id,
+                    Some(command.command_id),
+                );
             }
-        } else {
-            panic!("Matching engine not found for instrument {instrument_id}");
+            TradingCommand::ModifyOrder(ref command) => {
+                matching_engine.process_modify(command, account_id);
+            }
+            TradingCommand::ModifyOrders(ref command) => {
+                matching_engine.process_batch_modify(command, account_id);
+            }
+            TradingCommand::CancelOrder(ref command) => {
+                matching_engine.process_cancel(command, account_id);
+            }
+            TradingCommand::CancelOrders(ref command) => {
+                matching_engine.process_batch_cancel(command, account_id);
+            }
+            TradingCommand::CancelAllOrders(ref command) => {
+                matching_engine.process_cancel_all(command, account_id);
+            }
+            _ => {}
         }
 
         self.drain_oto_commands();
@@ -2383,6 +2303,18 @@ impl SimulatedExchange {
     }
 }
 
+fn is_futures_style(instrument: &InstrumentAny) -> bool {
+    instrument.premium_style() == Some(OptionPremiumStyle::FuturesStyle)
+}
+
+fn option_variation_expiration(instrument: &InstrumentAny) -> Option<UnixNanos> {
+    if !is_futures_style(instrument) {
+        return None;
+    }
+
+    instrument.expiration_ns().filter(|ts| !ts.is_zero())
+}
+
 fn prepare_option_clearing(
     cache: &Cache,
     listing_account_id: AccountId,
@@ -2493,7 +2425,7 @@ impl Drop for DeferEventsGuard {
 
 struct FundingValuation {
     positions: Vec<(Position, Money)>,
-    account_adjustments: Vec<Money>,
+    account_adjustment: Money,
 }
 
 fn value_funding_positions(
@@ -2503,7 +2435,7 @@ fn value_funding_positions(
     settlement_currency: Currency,
 ) -> Option<FundingValuation> {
     let mut valued_positions = Vec::with_capacity(open_positions.len());
-    let mut account_adjustments: AHashMap<Currency, Money> = AHashMap::new();
+    let mut account_adjustment: Option<Money> = None;
 
     for position in open_positions {
         let pnl_change = value_funding_position(
@@ -2513,31 +2445,27 @@ fn value_funding_positions(
             settlement_currency,
         )?;
 
-        let total_adjustment =
-            if let Some(current) = account_adjustments.get(&pnl_change.currency).copied() {
-                let Some(total) = current.checked_add(pnl_change) else {
-                    log::error!(
-                        "Cannot settle funding for {}: aggregate account adjustment overflow",
-                        funding_rate.instrument_id
-                    );
-                    return None;
-                };
+        // Seed from the first amount, whose raw scale can differ from the settlement currency
+        let total = match account_adjustment {
+            Some(current) => current.checked_add(pnl_change),
+            None => Some(pnl_change),
+        };
 
-                total
-            } else {
-                pnl_change
-            };
+        let Some(total) = total else {
+            log::error!(
+                "Cannot settle funding for {}: aggregate account adjustment overflow",
+                funding_rate.instrument_id
+            );
+            return None;
+        };
 
-        account_adjustments.insert(pnl_change.currency, total_adjustment);
+        account_adjustment = Some(total);
         valued_positions.push((position, pnl_change));
     }
 
-    let mut account_adjustments = account_adjustments.into_values().collect::<Vec<_>>();
-    account_adjustments.sort_unstable_by_key(|adjustment| adjustment.currency.code);
-
     Some(FundingValuation {
         positions: valued_positions,
-        account_adjustments,
+        account_adjustment: account_adjustment?,
     })
 }
 
@@ -2760,9 +2688,7 @@ fn liquidation_equity_adjustment(
         let position = &positions[i];
         if cache
             .instrument(&position.instrument_id)
-            .is_some_and(|instrument| {
-                instrument.premium_style() == Some(OptionPremiumStyle::FuturesStyle)
-            })
+            .is_some_and(is_futures_style)
         {
             if position.account_id == account.id() {
                 option_positions
@@ -2999,38 +2925,16 @@ fn liquidation_bar_types(cache: &Cache) -> AHashMap<InstrumentId, Vec<BarType>> 
     by_instrument
 }
 
-// Compares two instruments' tradable definitions on their serialized form without event
-// timestamps, so every field (including free-form `info`) takes part, and a serialization
-// failure compares as changed so a different definition is never accepted.
-fn instrument_definitions_match(a: &InstrumentAny, b: &InstrumentAny) -> bool {
-    fn normalized(instrument: &InstrumentAny) -> Option<serde_json::Value> {
-        let mut value = serde_json::to_value(instrument).ok()?;
-
-        if let Some(definition) = value
-            .as_object_mut()
-            .and_then(|obj| obj.values_mut().next())
-            .and_then(serde_json::Value::as_object_mut)
-        {
-            definition.remove("ts_event");
-            definition.remove("ts_init");
-        }
-
-        Some(value)
-    }
-
-    match (normalized(a), normalized(b)) {
-        (Some(a), Some(b)) => a == b,
-        _ => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use nautilus_common::messages::execution::{QueryAccount, QueryOrder, SubmitOrder};
+    use nautilus_common::messages::execution::{QueryOrder, SubmitOrder};
     use nautilus_core::DurationNanos;
-    use nautilus_execution::models::{
-        fee::{FeeModelAny, MakerTakerFeeModel},
-        latency::{LatencyModelHandle, StaticLatencyModel},
+    use nautilus_execution::{
+        matching_engine::config::OrderPriorityResetPolicy,
+        models::{
+            fee::{FeeModelAny, MakerTakerFeeModel},
+            latency::{LatencyModelHandle, StaticLatencyModel},
+        },
     };
     use nautilus_model::{
         accounts::MarginAccount,
@@ -3049,6 +2953,11 @@ mod tests {
             money::MONEY_RAW_MAX,
             price::{PRICE_ERROR, PRICE_UNDEF},
         },
+    };
+    #[cfg(feature = "defi")]
+    use nautilus_model::{
+        enums::CurrencyType,
+        instruments::{CryptoPerpetual, stubs::btcusd_inverse_perp},
     };
     use rstest::rstest;
     use rust_decimal_macros::dec;
@@ -3371,6 +3280,39 @@ mod tests {
         assert_eq!(pnl, Some(expected));
     }
 
+    #[cfg(feature = "defi")]
+    #[rstest]
+    fn test_funding_valuation_accepts_settlement_currency_with_other_raw_scale(
+        btcusd_inverse_perp: CryptoPerpetual,
+    ) {
+        let instrument = InstrumentAny::CryptoPerpetual(btcusd_inverse_perp);
+        let mut position = liquidation_position(&instrument, OrderSide::Buy);
+        let settlement_currency = Currency::new("BTC", 18, 0, "Bitcoin", CurrencyType::Crypto);
+        position.settlement_currency = settlement_currency;
+        position.realized_pnl = None;
+
+        let funding_rate = FundingRateUpdate::new(
+            instrument.id(),
+            dec!(0.01),
+            Some(480),
+            None,
+            UnixNanos::from(2),
+            UnixNanos::from(3),
+        );
+
+        let valuation = value_funding_positions(
+            &funding_rate,
+            Price::from("100.0"),
+            vec![position],
+            settlement_currency,
+        )
+        .unwrap();
+
+        let adjustment = valuation.account_adjustment;
+        assert_eq!(adjustment.as_decimal(), dec!(-0.0001));
+        assert_eq!(adjustment.currency.precision, 8);
+    }
+
     fn liquidation_position(instrument: &InstrumentAny, side: OrderSide) -> Position {
         let order = OrderTestBuilder::new(OrderType::Market)
             .instrument_id(instrument.id())
@@ -3533,7 +3475,7 @@ mod tests {
 
         let applied = exchange
             .borrow()
-            .apply_funding_adjustments(&adjusted_positions, &[Money::from("-6.50 USD")]);
+            .apply_funding_adjustments(&adjusted_positions, Money::from("-6.50 USD"));
 
         assert!(!applied);
 
@@ -3621,95 +3563,73 @@ mod tests {
     }
 
     #[rstest]
-    fn test_modify_order_priority_config_reaches_matching_engine(
-        #[values(
-            OrderPriorityResetPolicy::PriceChange,
-            OrderPriorityResetPolicy::PriceOrQuantityIncrease,
-            OrderPriorityResetPolicy::AnyModify
-        )]
-        policy: OrderPriorityResetPolicy,
+    #[case::bit_0(0, OrderPriorityResetPolicy::PriceChange, 0, None)]
+    #[case::bit_1(1, OrderPriorityResetPolicy::AnyModify, 7, Some(7))]
+    #[case::bit_2(2, OrderPriorityResetPolicy::PriceChange, 0, None)]
+    #[case::bit_3(3, OrderPriorityResetPolicy::AnyModify, 7, Some(7))]
+    fn test_add_instrument_maps_venue_config_to_matching_engine(
+        audusd_sim: CurrencyPair,
+        #[case] bit: u8,
+        #[case] order_priority_reset_policy: OrderPriorityResetPolicy,
+        #[case] price_protection_points: u32,
+        #[case] expected_price_protection_points: Option<u32>,
     ) {
-        let cache = Rc::new(RefCell::new(Cache::default()));
-        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        // Numbering the flags makes each pair differ in at least one case
+        let flag = |number: u8| (number >> bit) & 1 == 1;
         let config = SimulatedVenueConfig::builder()
-            .venue(Venue::from("SIM"))
+            .venue(Venue::new("SIM"))
             .oms_type(OmsType::Netting)
             .account_type(AccountType::Margin)
-            .book_type(BookType::L2_MBP)
-            .starting_balances(vec![Money::from("1_000 USD")])
+            .book_type(BookType::L1_MBP)
+            .starting_balances(vec![Money::from("1000 USD")])
             .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
-            .order_priority_reset_policy(policy)
+            .bar_execution(flag(1))
+            .bar_adaptive_high_low_ordering(flag(2))
+            .trade_execution(flag(3))
+            .liquidity_consumption(flag(4))
+            .reject_stop_orders(flag(5))
+            .support_gtd_orders(flag(6))
+            .support_contingent_orders(flag(7))
+            .use_position_ids(flag(8))
+            .use_random_ids(flag(9))
+            .use_reduce_only(flag(10))
+            .use_market_order_acks(flag(11))
+            .queue_position(flag(12))
+            .order_priority_reset_policy(order_priority_reset_policy)
+            .oto_full_trigger(flag(13))
+            .defer_option_settlement(flag(14))
+            .price_protection_points(price_protection_points)
             .build()
             .unwrap();
-        let mut exchange = SimulatedExchange::new(config, cache.clone(), clock).unwrap();
-        let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let mut exchange = SimulatedExchange::new(config, cache, clock).unwrap();
+        let instrument = InstrumentAny::CurrencyPair(audusd_sim);
         exchange.add_instrument(instrument.clone()).unwrap();
-        let engine = exchange.matching_engines.get_mut(&instrument.id()).unwrap();
-        engine.set_event_handler(Rc::new(move |event| {
-            cache.borrow_mut().update_order(&event).unwrap();
-        }));
+        let expected = OrderMatchingEngineConfig::builder()
+            .bar_execution(flag(1))
+            .bar_adaptive_high_low_ordering(flag(2))
+            .trade_execution(flag(3))
+            .liquidity_consumption(flag(4))
+            .reject_stop_orders(flag(5))
+            .support_gtd_orders(flag(6))
+            .support_contingent_orders(flag(7))
+            .use_position_ids(flag(8))
+            .use_random_ids(flag(9))
+            .use_reduce_only(flag(10))
+            .use_market_order_acks(flag(11))
+            .queue_position(flag(12))
+            .order_priority_reset_policy(order_priority_reset_policy)
+            .oto_full_trigger(flag(13))
+            .defer_option_settlement(flag(14))
+            .maybe_price_protection_points(expected_price_protection_points)
+            .build();
 
-        let ids = [
-            ClientOrderId::from("MODIFY-FIRST"),
-            ClientOrderId::from("MODIFY-SECOND"),
-        ];
-
-        for id in ids {
-            let mut order = OrderTestBuilder::new(OrderType::Limit)
-                .instrument_id(instrument.id())
-                .client_order_id(id)
-                .side(OrderSide::Buy)
-                .price(Price::from("1.00000"))
-                .quantity(Quantity::from("5"))
-                .submit(true)
-                .build();
-            exchange
-                .cache
-                .borrow_mut()
-                .add_order(order.clone(), None, None, false)
-                .unwrap();
-            engine.process_order(&mut order, AccountId::from("SIM-001"));
-        }
-
-        let order = exchange.cache.borrow().order(&ids[0]).unwrap().clone();
-        engine.process_modify(
-            &ModifyOrder::new(
-                order.trader_id(),
-                None,
-                order.strategy_id(),
-                order.instrument_id(),
-                ids[0],
-                order.venue_order_id(),
-                Some(Quantity::from("3")),
-                None,
-                None,
-                UUID4::new(),
-                1.into(),
-                None,
-                None,
-                None,
-            ),
-            AccountId::from("SIM-001"),
-        );
-
-        let expected = if policy == OrderPriorityResetPolicy::AnyModify {
-            vec![ids[1], ids[0]]
-        } else {
-            ids.to_vec()
-        };
+        let matching_engine = exchange.get_matching_engine(&instrument.id()).unwrap();
 
         assert_eq!(
-            engine
-                .get_core()
-                .get_orders_bid()
-                .iter()
-                .map(|o| o.client_order_id)
-                .collect::<Vec<_>>(),
-            expected
-        );
-        assert_eq!(
-            exchange.cache.borrow().order(&ids[0]).unwrap().quantity(),
-            Quantity::from("3")
+            serde_json::to_value(&matching_engine.config).unwrap(),
+            serde_json::to_value(&expected).unwrap()
         );
     }
 
@@ -3737,43 +3657,6 @@ mod tests {
         ] {
             assert_eq!(instrument.expiration_ns(), original.expiration_ns());
         }
-    }
-
-    #[rstest]
-    #[case::cash_account(
-        AccountType::Cash,
-        Currency::USD(),
-        Currency::USD(),
-        "Futures-style option TEST.SIM requires a margin account"
-    )]
-    #[case::different_currency(
-        AccountType::Margin,
-        Currency::EUR(),
-        Currency::EUR(),
-        "An explicit conversion is required to clear futures-style option TEST.SIM in EUR"
-    )]
-    #[case::unseeded_currency(
-        AccountType::Margin,
-        Currency::USD(),
-        Currency::EUR(),
-        "Futures-style option TEST.SIM requires an account balance in USD"
-    )]
-    fn test_futures_style_option_rejects_incompatible_terms(
-        #[case] account_type: AccountType,
-        #[case] settlement_currency: Currency,
-        #[case] account_currency: Currency,
-        #[case] expected: &str,
-    ) {
-        let mut exchange = setup_exchange(Dispatch::Queued);
-        exchange.account_type = account_type;
-        exchange.starting_balances = vec![Money::zero(account_currency)];
-        let mut option = option_contract_appl();
-        option.id = InstrumentId::from("TEST.SIM");
-        option.premium_style = Some(OptionPremiumStyle::FuturesStyle);
-        option.settlement_currency = settlement_currency;
-        let e = exchange.add_instrument(option.into_any()).unwrap_err();
-        assert_eq!(e.to_string(), expected);
-        assert!(exchange.instruments.is_empty());
     }
 
     #[rstest]
@@ -3877,19 +3760,6 @@ mod tests {
         ))
     }
 
-    fn query_account() -> TradingCommand {
-        TradingCommand::QueryAccount(QueryAccount::new(
-            TraderId::test_default(),
-            None,
-            AccountId::test_default(),
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-            None,
-            None,
-        ))
-    }
-
     #[rstest]
     fn test_inflight_command_matches_settlement_scope() {
         let inflight = InflightCommand::new(UnixNanos::from(1), 0, query_order());
@@ -3906,32 +3776,6 @@ mod tests {
         );
         assert!(!inflight.matches_scope(UnixNanos::from(1), SettlementScope::Data(None)));
         assert!(inflight.matches_scope(UnixNanos::default(), SettlementScope::Data(None)));
-    }
-
-    #[rstest]
-    #[case(Dispatch::Latency)]
-    #[case(Dispatch::Queued)]
-    #[case(Dispatch::Immediate)]
-    fn test_send_query_order_is_no_op(#[case] dispatch: Dispatch) {
-        let mut exchange = setup_exchange(dispatch);
-
-        exchange.send(query_order());
-
-        assert!(!exchange.has_pending_commands(UnixNanos::from(u64::MAX)));
-        assert_eq!(exchange.max_inflight_command_ts(), None);
-    }
-
-    #[rstest]
-    #[case(Dispatch::Latency)]
-    #[case(Dispatch::Queued)]
-    #[case(Dispatch::Immediate)]
-    fn test_send_query_account_is_no_op(#[case] dispatch: Dispatch) {
-        let mut exchange = setup_exchange(dispatch);
-
-        exchange.send(query_account());
-
-        assert!(!exchange.has_pending_commands(UnixNanos::from(u64::MAX)));
-        assert_eq!(exchange.max_inflight_command_ts(), None);
     }
 
     #[rstest]

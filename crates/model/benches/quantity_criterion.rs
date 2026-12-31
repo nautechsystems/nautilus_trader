@@ -41,7 +41,7 @@ pub fn bench_quantity_from_decimal_high_scale(c: &mut Criterion) {
 }
 
 pub fn bench_quantity_from_raw(c: &mut Criterion) {
-    let raw: QuantityRaw = 123_450_000_000;
+    let raw: QuantityRaw = Quantity::from("123.45").raw();
     c.bench_function("Quantity::from_raw", |b| {
         b.iter(|| Quantity::from_raw(black_box(raw), black_box(2)));
     });

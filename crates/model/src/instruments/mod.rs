@@ -712,18 +712,16 @@ pub trait Instrument: Any + Send {
         } else {
             let value = Decimal::from_str(&value.to_string()).ok()?;
             let increment = self.price_increment().as_decimal();
-            if increment.is_zero() {
-                return None;
-            }
-
-            let base = (value / increment).floor() * increment;
-            let result = base - Decimal::from(n) * increment;
+            let base = value
+                .checked_div(increment)?
+                .floor()
+                .checked_mul(increment)?;
+            let offset = Decimal::from(n).checked_mul(increment)?;
+            let result = base.checked_sub(offset)?;
             Price::from_decimal_dp(result, self.price_precision()).ok()?
         };
 
-        if self.min_price().is_some_and(|min| price < min)
-            || self.max_price().is_some_and(|max| price > max)
-        {
+        if is_outside_price_limits(self, price) {
             return None;
         }
 
@@ -741,18 +739,16 @@ pub trait Instrument: Any + Send {
         } else {
             let value = Decimal::from_str(&value.to_string()).ok()?;
             let increment = self.price_increment().as_decimal();
-            if increment.is_zero() {
-                return None;
-            }
-
-            let base = (value / increment).ceil() * increment;
-            let result = base + Decimal::from(n) * increment;
+            let base = value
+                .checked_div(increment)?
+                .ceil()
+                .checked_mul(increment)?;
+            let offset = Decimal::from(n).checked_mul(increment)?;
+            let result = base.checked_add(offset)?;
             Price::from_decimal_dp(result, self.price_precision()).ok()?
         };
 
-        if self.min_price().is_some_and(|min| price < min)
-            || self.max_price().is_some_and(|max| price > max)
-        {
+        if is_outside_price_limits(self, price) {
             return None;
         }
 
@@ -774,9 +770,7 @@ pub trait Instrument: Any + Send {
             )?,
         };
 
-        if self.min_price().is_some_and(|min| price < min)
-            || self.max_price().is_some_and(|max| price > max)
-        {
+        if is_outside_price_limits(self, price) {
             return None;
         }
 
@@ -816,6 +810,12 @@ pub trait Instrument: Any + Send {
 
         prices
     }
+}
+
+#[inline(always)]
+fn is_outside_price_limits(instrument: &(impl Instrument + ?Sized), price: Price) -> bool {
+    instrument.min_price().is_some_and(|min| price < min)
+        || instrument.max_price().is_some_and(|max| price > max)
 }
 
 pub(crate) fn try_notional_value(
@@ -2410,5 +2410,45 @@ mod tests {
         crypto_option_btc_deribit.is_inverse = true;
 
         assert!(crypto_option_btc_deribit.allows_negative_price());
+    }
+
+    #[rstest]
+    #[case::large_positive(1e27, 0)]
+    #[case::large_positive_step(1e27, 1)]
+    #[case::large_negative(-1e27, 0)]
+    fn test_next_bid_and_ask_price_returns_none_on_decimal_overflow(
+        currency_pair_btcusdt: CurrencyPair,
+        #[case] value: f64,
+        #[case] n: i32,
+    ) {
+        assert_eq!(currency_pair_btcusdt.next_bid_price(value, n), None);
+        assert_eq!(currency_pair_btcusdt.next_ask_price(value, n), None);
+    }
+
+    #[rstest]
+    fn test_next_bid_and_ask_price_returns_none_on_step_add_sub_overflow() {
+        let instrument = CurrencyPair::builder()
+            .instrument_id(InstrumentId::from("TEST.VENUE"))
+            .raw_symbol(Symbol::from("TEST"))
+            .base_currency(Currency::from("BTC"))
+            .quote_currency(Currency::from("USD"))
+            .price_precision(0)
+            .size_precision(0)
+            .price_increment(Price::from("10000"))
+            .size_increment(Quantity::from("1"))
+            .ts_event(UnixNanos::default())
+            .ts_init(UnixNanos::default())
+            .build()
+            .unwrap();
+
+        // Division by 10000 succeeds, then stepping by i32::MAX * 10000 overflows Decimal bounds
+        assert_eq!(
+            instrument.next_bid_price(-7.922816251426433e28, i32::MAX),
+            None
+        );
+        assert_eq!(
+            instrument.next_ask_price(7.922816251426433e28, i32::MAX),
+            None
+        );
     }
 }

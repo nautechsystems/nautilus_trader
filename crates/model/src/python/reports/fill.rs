@@ -222,23 +222,18 @@ impl FillReport {
         dict.set_item("last_px", self.last_px.to_string())?;
         dict.set_item("commission", self.commission.to_string())?;
         dict.set_item("liquidity_side", self.liquidity_side.to_string())?;
-        match &self.avg_px {
-            Some(avg_px) => dict.set_item("avg_px", avg_px.to_string())?,
-            None => dict.set_item("avg_px", py.None())?,
-        }
-
+        dict.set_item("avg_px", self.avg_px.map(|x| x.to_string()))?;
         dict.set_item("report_id", self.report_id.to_string())?;
         dict.set_item("ts_event", self.ts_event.as_u64())?;
         dict.set_item("ts_init", self.ts_init.as_u64())?;
-        match &self.client_order_id {
-            Some(id) => dict.set_item("client_order_id", id.to_string())?,
-            None => dict.set_item("client_order_id", py.None())?,
-        }
-
-        match &self.venue_position_id {
-            Some(id) => dict.set_item("venue_position_id", id.to_string())?,
-            None => dict.set_item("venue_position_id", py.None())?,
-        }
+        dict.set_item(
+            "client_order_id",
+            self.client_order_id.map(|x| x.to_string()),
+        )?;
+        dict.set_item(
+            "venue_position_id",
+            self.venue_position_id.map(|x| x.to_string()),
+        )?;
 
         if self.is_settlement {
             dict.set_item("is_settlement", true)?;
