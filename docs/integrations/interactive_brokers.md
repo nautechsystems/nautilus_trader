@@ -897,8 +897,8 @@ Set `batch_quotes=False` to prefer tick-by-tick bid/ask subscriptions. The clien
 `reqMktData` when tick-by-tick quotes are unavailable, such as at IB's limit of tick-by-tick requests
 (error 10190), and BAG spread quotes always use
 `reqMktData`. `ignore_quote_tick_size_updates=True` filters quote events whose only change is size.
-A quote subscription can override `batch_quotes` with `params={"batch_quotes": "False"}`. The value must be
-a string: the adapter ignores a boolean.
+A quote subscription can override `batch_quotes` with `params={"batch_quotes": False}`, as a boolean or a
+boolean string.
 
 The 10190 limit counts instruments rather than requests. IB serves a second data type on an instrument
 that already holds a tick-by-tick request, and the instrument's slot frees only when all of its
@@ -909,7 +909,8 @@ Book delta subscriptions support `L1_MBP` and `L2_MBP`; IB publishes no order-by
 `L3_MBO` is rejected. An `L2_MBP` book holds one level per price: rows that IB depth reports for
 different market makers at the same price add up into that level. An `L1_MBP` subscription requests
 only the top depth row of each side.
-Book subscriptions use SMART depth unless `params={"is_smart_depth": "False"}`, with a string value.
+Book subscriptions use SMART depth unless `params={"is_smart_depth": False}`, as a boolean or a boolean
+string.
 
 IB can remove a level with an insert or update of size 0, which the client treats as a delete of
 that row. A row with a negative or non-finite size is ignored with a warning.

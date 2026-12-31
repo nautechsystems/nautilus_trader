@@ -223,14 +223,18 @@ fn parse_bool_param_value(value: &str) -> bool {
     matches!(value, "true" | "True" | "1")
 }
 
-/// Returns whether `params` ask to refresh cached instruments from TWS, given as a boolean or as a
-/// boolean string.
-fn force_instrument_update_param(params: Option<&Params>) -> bool {
-    match params.and_then(|params| params.get("force_instrument_update")) {
-        Some(serde_json::Value::Bool(force)) => *force,
-        Some(serde_json::Value::String(value)) => parse_bool_param_value(value),
-        _ => false,
+/// Returns the `key` parameter given as a boolean or as a boolean string.
+fn bool_param(params: Option<&Params>, key: &str) -> Option<bool> {
+    match params?.get(key)? {
+        serde_json::Value::Bool(value) => Some(*value),
+        serde_json::Value::String(value) => Some(parse_bool_param_value(value)),
+        _ => None,
     }
+}
+
+/// Returns whether `params` ask to refresh cached instruments from TWS.
+fn force_instrument_update_param(params: Option<&Params>) -> bool {
+    bool_param(params, "force_instrument_update").unwrap_or(false)
 }
 
 fn params_to_string_filters(params: Option<&Params>) -> Option<HashMap<String, String>> {
@@ -871,11 +875,7 @@ impl DataClient for InteractiveBrokersDataClient {
             let resolved = self.resolve_instrument(instrument_id)?;
             let contract = resolved.contract;
             let depth_rows = depth_row_count(cmd.book_type, cmd.depth);
-            let is_smart_depth = cmd
-                .params
-                .as_ref()
-                .and_then(|params| params.get_str("is_smart_depth"))
-                .is_none_or(parse_bool_param_value);
+            let is_smart_depth = bool_param(cmd.params.as_ref(), "is_smart_depth").unwrap_or(true);
 
             self.start_subscription(
                 (instrument_id, SubscriptionType::BookDeltas),
@@ -1944,11 +1944,8 @@ impl InteractiveBrokersDataClient {
             contract.security_type,
             Some(ibapi::contracts::SecurityType::Spread)
         ) || !contract.combo_legs.is_empty();
-        let batch_quotes = cmd
-            .params
-            .as_ref()
-            .and_then(|params| params.get_str("batch_quotes"))
-            .map_or(self.config.batch_quotes, parse_bool_param_value);
+        let batch_quotes =
+            bool_param(cmd.params.as_ref(), "batch_quotes").unwrap_or(self.config.batch_quotes);
 
         let use_market_data = is_bag || batch_quotes;
         let quote_cache = Arc::clone(&self.quote_cache);
@@ -3980,6 +3977,135 @@ mod tests {
                 (instrument_id, BookAction::Add, last + 2),
             ]))
         );
+    }
+
+    // Sends the first market data, market depth, or tick-by-tick request of a connection, then
+    // reads until the client closes it
+    async fn serve_first_data_request(
+        listener: tokio::net::TcpListener,
+        request: tokio::sync::oneshot::Sender<Vec<u8>>,
+    ) {
+        let mut socket = accept_fake_tws(&listener).await;
+        let mut request = Some(request);
+
+        while let Some(frame) = read_ib_frame(&mut socket).await {
+            if matches!(frame_message_id(&frame), 201 | 210 | 297)
+                && let Some(request) = request.take()
+            {
+                request.send(frame).unwrap();
+            }
+        }
+    }
+
+    // Returns the request a data client of EUR/USD sends for `subscribe`
+    fn first_data_request(
+        batch_quotes: bool,
+        subscribe: impl FnOnce(&mut InteractiveBrokersDataClient, InstrumentId),
+    ) -> Vec<u8> {
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        nautilus_common::live::runner::replace_data_event_sender(sender);
+        let listener = get_runtime()
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let config = InteractiveBrokersDataClientConfig {
+            port: listener.local_addr().unwrap().port(),
+            client_id: 922,
+            connection_timeout: 5,
+            request_timeout: 1,
+            max_reconnect_attempts: Some(0),
+            batch_quotes,
+            ..Default::default()
+        };
+        let (request_tx, request_rx) = tokio::sync::oneshot::channel();
+        let server = get_runtime().spawn(serve_first_data_request(listener, request_tx));
+        let provider = Arc::new(
+            InteractiveBrokersInstrumentProvider::new(config.instrument_provider.clone()).unwrap(),
+        );
+        let pair = currency_pair("EUR", "USD", 5, "0.00005");
+        let instrument_id = pair.id();
+        provider.insert_test_instrument(pair, 12_087_792, 1);
+        provider.insert_test_contract(
+            instrument_id,
+            Contract {
+                contract_id: 12_087_792,
+                security_type: Some(SecurityType::ForexPair),
+                ..Default::default()
+            },
+        );
+        let mut client =
+            InteractiveBrokersDataClient::new(*IB_CLIENT_ID, config, provider).unwrap();
+        get_runtime().block_on(client.connect()).unwrap();
+
+        subscribe(&mut client, instrument_id);
+        let request = get_runtime().block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), request_rx)
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        get_runtime().block_on(client.disconnect()).unwrap();
+        get_runtime().block_on(server).unwrap();
+        request
+    }
+
+    // A depth request ends with its row count, then `is_smart_depth` only when it is set
+    #[rstest]
+    #[case::absent(None, &[0x18, 5, 0x20, 1])]
+    #[case::bool_false(Some(serde_json::json!({ "is_smart_depth": false })), &[0x18, 5])]
+    fn test_book_subscription_reads_is_smart_depth_param(
+        #[case] params: Option<serde_json::Value>,
+        #[case] expected_tail: &[u8],
+    ) {
+        let params = params.map(|value| serde_json::from_value::<Params>(value).unwrap());
+
+        let request = first_data_request(false, |client, instrument_id| {
+            client
+                .subscribe_book_deltas(SubscribeBookDeltas::new(
+                    instrument_id,
+                    BookType::L2_MBP,
+                    Some(*IB_CLIENT_ID),
+                    None,
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    NonZeroUsize::new(5),
+                    true,
+                    None,
+                    params,
+                ))
+                .unwrap();
+        });
+
+        assert_eq!(frame_message_id(&request), 210);
+        assert!(request.ends_with(expected_tail), "{request:?}");
+    }
+
+    #[rstest]
+    #[case::absent_config_off(false, None, 297)]
+    #[case::absent_config_on(true, None, 201)]
+    #[case::bool_true(false, Some(serde_json::json!({ "batch_quotes": true })), 201)]
+    #[case::bool_false(true, Some(serde_json::json!({ "batch_quotes": false })), 297)]
+    fn test_quote_subscription_reads_batch_quotes_param(
+        #[case] config_batch_quotes: bool,
+        #[case] params: Option<serde_json::Value>,
+        #[case] expected_message_id: i32,
+    ) {
+        let params = params.map(|value| serde_json::from_value::<Params>(value).unwrap());
+
+        let request = first_data_request(config_batch_quotes, |client, instrument_id| {
+            client
+                .subscribe_quotes(SubscribeQuotes::new(
+                    instrument_id,
+                    Some(*IB_CLIENT_ID),
+                    None,
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    None,
+                    params,
+                ))
+                .unwrap();
+        });
+
+        assert_eq!(frame_message_id(&request), expected_message_id);
     }
 
     // An option greeks stream IB ends with an error releases its registration, so subscribing
@@ -6448,6 +6574,20 @@ mod tests {
                     .to_string()
             ]
         );
+    }
+
+    #[rstest]
+    #[case::bool_true(Some(serde_json::json!({ "flag": true })), Some(true))]
+    #[case::bool_false(Some(serde_json::json!({ "flag": false })), Some(false))]
+    #[case::string_true(Some(serde_json::json!({ "flag": "True" })), Some(true))]
+    #[case::string_false(Some(serde_json::json!({ "flag": "false" })), Some(false))]
+    #[case::number(Some(serde_json::json!({ "flag": 1 })), None)]
+    #[case::other_key(Some(serde_json::json!({ "other": true })), None)]
+    #[case::absent(None, None)]
+    fn test_bool_param(#[case] params: Option<serde_json::Value>, #[case] expected: Option<bool>) {
+        let params = params.map(|value| serde_json::from_value::<Params>(value).unwrap());
+
+        assert_eq!(bool_param(params.as_ref(), "flag"), expected);
     }
 
     #[rstest]
