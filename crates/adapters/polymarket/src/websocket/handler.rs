@@ -24,7 +24,7 @@ use std::{
     time::Duration,
 };
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use nautilus_core::string::secret::SecretString;
 use nautilus_live::book::snapshot::SnapshotGate;
 use nautilus_network::{
@@ -50,6 +50,7 @@ use super::{
 use crate::{common::credential::Credential, http::error::sanitize_error_text};
 
 const INITIAL_DUMP: bool = true;
+const CYCLE_COALESCE_WINDOW: Duration = Duration::from_millis(50);
 
 /// Commands sent from the outer client to the inner message handler.
 #[derive(Debug)]
@@ -89,6 +90,13 @@ pub enum CycleMarketOutcome {
     SendFailed(SendError),
 }
 
+struct PendingCycle {
+    asset_ids: Vec<String>,
+    cancel: CancellationToken,
+    responder: tokio::sync::oneshot::Sender<CycleMarketOutcome>,
+    gate: SnapshotGate,
+}
+
 pub(super) struct FeedHandler {
     signal: Arc<AtomicBool>,
     channel: WsChannel,
@@ -104,6 +112,8 @@ pub(super) struct FeedHandler {
     // True once SubscribeUser has been explicitly requested by the caller
     user_subscribed: bool,
     market_heartbeat_next: Option<(tokio::time::Instant, u64)>,
+    pending_cycles: Vec<PendingCycle>,
+    pending_cycle_flush: Option<(tokio::time::Instant, u64)>,
     // Assets awaiting first authoritative data, keyed by the connection that wrote the subscribe.
     market_subscription_epochs: AHashMap<String, u64>,
     // Overflow buffer for batched frames, drained before reading the next raw message
@@ -143,6 +153,8 @@ impl FeedHandler {
             auth_tracker,
             user_subscribed,
             market_heartbeat_next: None,
+            pending_cycles: Vec::new(),
+            pending_cycle_flush: None,
             market_subscription_epochs: AHashMap::new(),
             message_buffer: VecDeque::new(),
             subscribe_new_markets,
@@ -285,71 +297,306 @@ impl FeedHandler {
             .await
     }
 
-    async fn cycle_market_subscription(
-        &mut self,
-        asset_ids: &[String],
-        cancel: &CancellationToken,
-        gate: &SnapshotGate,
-    ) -> CycleMarketOutcome {
-        if cancel.is_cancelled() {
-            return CycleMarketOutcome::Cancelled;
+    fn enqueue_cycle(&mut self, cycle: PendingCycle) {
+        if cycle.cancel.is_cancelled() {
+            let _ = cycle.responder.send(CycleMarketOutcome::Cancelled);
+            return;
         }
 
-        let Some(epoch) = self.client.as_ref().map(|client| client.connection_epoch()) else {
-            return CycleMarketOutcome::SendFailed(SendError::Closed);
+        let Some(epoch) = self.client.as_ref().map(WebSocketClient::connection_epoch) else {
+            let _ = cycle
+                .responder
+                .send(CycleMarketOutcome::SendFailed(SendError::Closed));
+            return;
         };
 
-        if asset_ids
-            .iter()
-            .any(|id| !self.market_subscription_desired(id))
-        {
-            return CycleMarketOutcome::NotDesired;
+        if !self.cycle_assets_desired(&cycle.asset_ids) {
+            let _ = cycle.responder.send(CycleMarketOutcome::NotDesired);
+            return;
         }
+
+        if cycle.asset_ids.is_empty() {
+            cycle.gate.open();
+            let _ = cycle.responder.send(CycleMarketOutcome::Completed);
+            return;
+        }
+
+        if self
+            .pending_cycle_flush
+            .is_some_and(|(_, pending_epoch)| pending_epoch != epoch)
+        {
+            self.clear_pending_cycles(&CycleMarketOutcome::ConnectionChanged);
+        }
+
+        if self.pending_cycles.is_empty() {
+            self.pending_cycle_flush =
+                Some((tokio::time::Instant::now() + CYCLE_COALESCE_WINDOW, epoch));
+        }
+
+        self.pending_cycles.push(cycle);
+    }
+
+    async fn flush_due_cycles(&mut self) -> Option<HandlerCommand> {
+        let (_, epoch) = self.pending_cycle_flush?;
+        let trailing = if self.client.as_ref().map(WebSocketClient::connection_epoch) == Some(epoch)
+        {
+            loop {
+                match self.cmd_rx.try_recv() {
+                    Ok(HandlerCommand::CycleMarketSubscription {
+                        asset_ids,
+                        cancel,
+                        responder,
+                        gate,
+                    }) => self.pending_cycles.push(PendingCycle {
+                        asset_ids,
+                        cancel,
+                        responder,
+                        gate,
+                    }),
+                    Ok(other) => break Some(other),
+                    Err(_) => break None,
+                }
+            }
+        } else {
+            None
+        };
+
+        if matches!(trailing, Some(HandlerCommand::Disconnect)) {
+            self.clear_pending_cycles(&CycleMarketOutcome::SendFailed(SendError::Closed));
+        } else {
+            self.flush_pending_cycles().await;
+        }
+
+        trailing
+    }
+
+    fn clear_pending_cycles(&mut self, fallback: &CycleMarketOutcome) {
+        self.pending_cycle_flush = None;
+        let batch = std::mem::take(&mut self.pending_cycles);
+        self.resolve_cycles(batch, fallback);
+    }
+
+    async fn flush_pending_cycles(&mut self) {
+        let Some((_, epoch)) = self.pending_cycle_flush.take() else {
+            return;
+        };
+        let batch = std::mem::take(&mut self.pending_cycles);
+        if batch.is_empty() {
+            return;
+        }
+
+        let Some(current_epoch) = self.client.as_ref().map(WebSocketClient::connection_epoch)
+        else {
+            self.resolve_cycles(batch, &CycleMarketOutcome::SendFailed(SendError::Closed));
+            return;
+        };
+
+        if current_epoch != epoch {
+            self.resolve_cycles(batch, &CycleMarketOutcome::ConnectionChanged);
+            return;
+        }
+
+        let mut active = Vec::with_capacity(batch.len());
+
+        for cycle in batch {
+            if cycle.cancel.is_cancelled() {
+                let _ = cycle.responder.send(CycleMarketOutcome::Cancelled);
+            } else if !self.cycle_assets_desired(&cycle.asset_ids) {
+                let _ = cycle.responder.send(CycleMarketOutcome::NotDesired);
+            } else if cycle.asset_ids.is_empty() {
+                cycle.gate.open();
+                let _ = cycle.responder.send(CycleMarketOutcome::Completed);
+            } else {
+                active.push(cycle);
+            }
+        }
+
+        if active.is_empty() {
+            return;
+        }
+
+        let mut seen = AHashSet::new();
+        let unsubscribe_ids: Vec<String> = active
+            .iter()
+            .flat_map(|cycle| &cycle.asset_ids)
+            .filter(|id| seen.insert(id.as_str()))
+            .cloned()
+            .collect();
 
         // Leg 1: venue-side unsubscribe. Desired state is untouched: the pool
         // retains ownership throughout the cycle.
-        match self.try_send_unsubscribe_market(asset_ids, epoch).await {
+        match self
+            .try_send_unsubscribe_market(&unsubscribe_ids, epoch)
+            .await
+        {
             Ok(()) | Err(SendError::WriteTimeout) => {}
             Err(SendError::ConnectionChanged) => {
-                return CycleMarketOutcome::ConnectionChanged;
+                self.resolve_cycles(active, &CycleMarketOutcome::ConnectionChanged);
+                return;
             }
-            Err(e) => return CycleMarketOutcome::SendFailed(e),
+            Err(e) => {
+                self.resolve_cycles(active, &CycleMarketOutcome::SendFailed(e));
+                return;
+            }
         }
 
-        if cancel.is_cancelled() {
-            self.restore_market_subscription(asset_ids, epoch).await;
-            return CycleMarketOutcome::Cancelled;
-        }
-
-        if asset_ids
-            .iter()
-            .any(|id| !self.market_subscription_desired(id))
-        {
-            // A genuine unsubscribe won after the first leg: the venue state
-            // already matches desire, so no restore is needed.
-            return CycleMarketOutcome::NotDesired;
-        }
-
-        let current = self.client.as_ref().map(|client| client.connection_epoch());
-        if current != Some(epoch) {
+        if self.client.as_ref().map(WebSocketClient::connection_epoch) != Some(epoch) {
             // Reconnect replay owns restoration on the new connection.
-            return CycleMarketOutcome::ConnectionChanged;
+            self.resolve_cycles(active, &CycleMarketOutcome::ConnectionChanged);
+            return;
+        }
+
+        // Snapshot desired state once so Leg 2 payloads and per-cycle outcomes stay consistent
+        let subscribe_ids: Vec<String> = unsubscribe_ids
+            .into_iter()
+            .filter(|id| self.market_subscription_desired(id))
+            .collect();
+        let subscribe_set: AHashSet<&str> = subscribe_ids.iter().map(String::as_str).collect();
+
+        let mut live = Vec::with_capacity(active.len());
+        let mut cancelled = Vec::new();
+
+        for cycle in active {
+            if cycle.cancel.is_cancelled() {
+                cancelled.push(cycle);
+            } else if !cycle
+                .asset_ids
+                .iter()
+                .all(|id| subscribe_set.contains(id.as_str()))
+            {
+                // Undesired assets are excluded from subscribe_ids, so they are not restored
+                let _ = cycle.responder.send(CycleMarketOutcome::NotDesired);
+            } else {
+                live.push(cycle);
+            }
+        }
+
+        if subscribe_ids.is_empty() {
+            self.resolve_cycles(cancelled, &CycleMarketOutcome::Cancelled);
+            return;
+        }
+
+        if live.is_empty() {
+            self.restore_market_subscription(&subscribe_ids, epoch)
+                .await;
+            self.resolve_cycles(cancelled, &CycleMarketOutcome::Cancelled);
+            return;
         }
 
         // Leg 2: fresh subscribe on the same connection.
-        match self.try_send_subscribe_market(asset_ids, Some(epoch)).await {
+        match self
+            .try_send_subscribe_market(&subscribe_ids, Some(epoch))
+            .await
+        {
             Ok(()) => {
                 // Open before returning so the gate precedes every later raw
                 // read on this task; a queued fresh snapshot cannot miss it.
-                gate.open();
-                CycleMarketOutcome::Completed
+                for cycle in live {
+                    if cycle.cancel.is_cancelled() {
+                        let _ = cycle.responder.send(CycleMarketOutcome::Cancelled);
+                    } else {
+                        cycle.gate.open();
+                        let _ = cycle.responder.send(CycleMarketOutcome::Completed);
+                    }
+                }
             }
-            Err(SendError::ConnectionChanged) => CycleMarketOutcome::ConnectionChanged,
+            Err(SendError::ConnectionChanged) => {
+                self.resolve_cycles(live, &CycleMarketOutcome::ConnectionChanged);
+            }
             Err(e) => {
-                self.restore_market_subscription(asset_ids, epoch).await;
-                CycleMarketOutcome::SendFailed(e)
+                self.restore_market_subscription(&subscribe_ids, epoch)
+                    .await;
+                self.resolve_cycles(live, &CycleMarketOutcome::SendFailed(e));
             }
         }
+
+        self.resolve_cycles(cancelled, &CycleMarketOutcome::Cancelled);
+    }
+
+    fn resolve_cycles(
+        &self,
+        cycles: impl IntoIterator<Item = PendingCycle>,
+        fallback: &CycleMarketOutcome,
+    ) {
+        for cycle in cycles {
+            let outcome = if cycle.cancel.is_cancelled() {
+                CycleMarketOutcome::Cancelled
+            } else if matches!(fallback, CycleMarketOutcome::ConnectionChanged)
+                && !self.cycle_assets_desired(&cycle.asset_ids)
+            {
+                CycleMarketOutcome::NotDesired
+            } else {
+                fallback.clone()
+            };
+            let _ = cycle.responder.send(outcome);
+        }
+    }
+
+    fn cycle_assets_desired(&self, asset_ids: &[String]) -> bool {
+        asset_ids
+            .iter()
+            .all(|id| self.market_subscription_desired(id))
+    }
+
+    async fn handle_command(&mut self, cmd: HandlerCommand) -> bool {
+        if !matches!(
+            cmd,
+            HandlerCommand::CycleMarketSubscription { .. } | HandlerCommand::Disconnect
+        ) {
+            self.flush_pending_cycles().await;
+        }
+
+        match cmd {
+            HandlerCommand::SetClient(client) => {
+                log::debug!("Setting WebSocket client in handler");
+                self.client = Some(client);
+            }
+            HandlerCommand::Disconnect => {
+                log::debug!("Handler received disconnect command");
+                self.clear_pending_cycles(&CycleMarketOutcome::SendFailed(SendError::Closed));
+
+                if let Some(ref client) = self.client {
+                    client.disconnect().await;
+                }
+                self.signal.store(true, Ordering::SeqCst);
+                return false;
+            }
+            HandlerCommand::SubscribeMarket(ids) => {
+                if self.subscribe_new_markets && ids.is_empty() {
+                    self.discovery_subscribed.store(true, Ordering::Relaxed);
+                }
+                self.send_subscribe_market(&ids, None).await;
+            }
+            HandlerCommand::UnsubscribeMarket(ids) => {
+                for id in &ids {
+                    self.market_subscription_epochs.remove(id);
+                    self.subscriptions.mark_unsubscribe(id);
+                }
+                self.send_unsubscribe_market(&ids).await;
+                for id in &ids {
+                    self.subscriptions.confirm_unsubscribe(id);
+                }
+            }
+            HandlerCommand::CycleMarketSubscription {
+                asset_ids,
+                cancel,
+                responder,
+                gate,
+            } => {
+                self.enqueue_cycle(PendingCycle {
+                    asset_ids,
+                    cancel,
+                    responder,
+                    gate,
+                });
+            }
+            HandlerCommand::SubscribeUser => {
+                self.user_subscribed = true;
+                self.send_subscribe_user().await;
+            }
+        }
+
+        true
     }
 
     async fn restore_market_subscription(&mut self, asset_ids: &[String], epoch: u64) {
@@ -508,6 +755,7 @@ impl FeedHandler {
 
         loop {
             let market_heartbeat_next = self.market_heartbeat_next;
+            let pending_cycle_flush = self.pending_cycle_flush;
 
             tokio::select! {
                 connection_epoch = async move {
@@ -521,52 +769,20 @@ impl FeedHandler {
                     self.send_market_heartbeat(connection_epoch).await;
                     self.schedule_market_heartbeat(connection_epoch);
                 }
+                () = async {
+                    if let Some((deadline, _)) = pending_cycle_flush {
+                        tokio::time::sleep_until(deadline).await;
+                    }
+                }, if pending_cycle_flush.is_some() => {
+                    if let Some(cmd) = self.flush_due_cycles().await
+                        && !self.handle_command(cmd).await
+                    {
+                        return None;
+                    }
+                }
                 Some(cmd) = self.cmd_rx.recv() => {
-                    match cmd {
-                        HandlerCommand::SetClient(client) => {
-                            log::debug!("Setting WebSocket client in handler");
-                            self.client = Some(client);
-                        }
-                        HandlerCommand::Disconnect => {
-                            log::debug!("Handler received disconnect command");
-
-                            if let Some(ref client) = self.client {
-                                client.disconnect().await;
-                            }
-                            self.signal.store(true, Ordering::SeqCst);
-                            return None;
-                        }
-                        HandlerCommand::SubscribeMarket(ids) => {
-                            if self.subscribe_new_markets && ids.is_empty() {
-                                self.discovery_subscribed.store(true, Ordering::Relaxed);
-                            }
-                            self.send_subscribe_market(&ids, None).await;
-                        }
-                        HandlerCommand::UnsubscribeMarket(ids) => {
-                            for id in &ids {
-                                self.market_subscription_epochs.remove(id);
-                                self.subscriptions.mark_unsubscribe(id);
-                            }
-                            self.send_unsubscribe_market(&ids).await;
-                            for id in &ids {
-                                self.subscriptions.confirm_unsubscribe(id);
-                            }
-                        }
-                        HandlerCommand::CycleMarketSubscription {
-                            asset_ids,
-                            cancel,
-                            responder,
-                            gate,
-                        } => {
-                            let outcome = self
-                                .cycle_market_subscription(&asset_ids, &cancel, &gate)
-                                .await;
-                            let _ = responder.send(outcome);
-                        }
-                        HandlerCommand::SubscribeUser => {
-                            self.user_subscribed = true;
-                            self.send_subscribe_user().await;
-                        }
+                    if !self.handle_command(cmd).await {
+                        return None;
                     }
                 }
                 Some((connection_epoch, raw)) = self.raw_rx.recv() => {
@@ -574,6 +790,7 @@ impl FeedHandler {
                         Message::Text(text) => {
                             if text == RECONNECTED {
                                 self.market_heartbeat_next = None;
+                                self.clear_pending_cycles(&CycleMarketOutcome::ConnectionChanged);
                                 self.resubscribe_all(connection_epoch).await;
                                 return Some(PolymarketWsMessage::Reconnected { shard_id: None });
                             }
@@ -605,6 +822,9 @@ impl FeedHandler {
                         }
                         Message::Close(_) => {
                             log::debug!("WebSocket close frame received");
+                            self.clear_pending_cycles(&CycleMarketOutcome::SendFailed(
+                                SendError::Closed,
+                            ));
                             return None;
                         }
                         _ => {}
@@ -1502,6 +1722,23 @@ mod tests {
         vec![MARKET_ASSET_ID.to_string()]
     }
 
+    async fn run_single_cycle(
+        handler: &mut FeedHandler,
+        asset_ids: &[String],
+        cancel: &CancellationToken,
+        gate: &SnapshotGate,
+    ) -> CycleMarketOutcome {
+        let (responder, response) = tokio::sync::oneshot::channel();
+        handler.enqueue_cycle(PendingCycle {
+            asset_ids: asset_ids.to_vec(),
+            cancel: cancel.clone(),
+            responder,
+            gate: gate.clone(),
+        });
+        handler.flush_pending_cycles().await;
+        response.await.expect("cycle responder open")
+    }
+
     fn assert_desired(handler: &FeedHandler, subscriptions: &SubscriptionState) {
         assert!(
             handler.market_subscription_desired(MARKET_ASSET_ID),
@@ -1556,9 +1793,13 @@ mod tests {
         let gate = SnapshotGate::default();
         gate.lock().close();
 
-        let outcome = handler
-            .cycle_market_subscription(&cycle_asset_ids(), &CancellationToken::new(), &gate)
-            .await;
+        let outcome = run_single_cycle(
+            &mut handler,
+            &cycle_asset_ids(),
+            &CancellationToken::new(),
+            &gate,
+        )
+        .await;
         assert!(matches!(outcome, CycleMarketOutcome::Completed));
         assert!(!gate.lock().is_closed());
 
@@ -1591,9 +1832,13 @@ mod tests {
 
         let cancel = CancellationToken::new();
         cancel.cancel();
-        let outcome = handler
-            .cycle_market_subscription(&cycle_asset_ids(), &cancel, &SnapshotGate::default())
-            .await;
+        let outcome = run_single_cycle(
+            &mut handler,
+            &cycle_asset_ids(),
+            &cancel,
+            &SnapshotGate::default(),
+        )
+        .await;
         assert!(matches!(outcome, CycleMarketOutcome::Cancelled));
 
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1615,13 +1860,13 @@ mod tests {
     ) {
         let subscriptions = market_handler.subscriptions.clone();
         subscriptions.mark_subscribe(MARKET_ASSET_ID);
-        let outcome = market_handler
-            .cycle_market_subscription(
-                &cycle_asset_ids(),
-                &CancellationToken::new(),
-                &SnapshotGate::default(),
-            )
-            .await;
+        let outcome = run_single_cycle(
+            &mut market_handler,
+            &cycle_asset_ids(),
+            &CancellationToken::new(),
+            &SnapshotGate::default(),
+        )
+        .await;
         assert!(matches!(
             outcome,
             CycleMarketOutcome::SendFailed(SendError::Closed)
@@ -1636,13 +1881,13 @@ mod tests {
         let client = recording_client(url).await;
         let (mut handler, _raw_tx, _subscriptions) = market_handler_with(client);
 
-        let outcome = handler
-            .cycle_market_subscription(
-                &cycle_asset_ids(),
-                &CancellationToken::new(),
-                &SnapshotGate::default(),
-            )
-            .await;
+        let outcome = run_single_cycle(
+            &mut handler,
+            &cycle_asset_ids(),
+            &CancellationToken::new(),
+            &SnapshotGate::default(),
+        )
+        .await;
         assert!(matches!(outcome, CycleMarketOutcome::NotDesired));
 
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1671,13 +1916,13 @@ mod tests {
             .disconnect()
             .await;
 
-        let outcome = handler
-            .cycle_market_subscription(
-                &cycle_asset_ids(),
-                &CancellationToken::new(),
-                &SnapshotGate::default(),
-            )
-            .await;
+        let outcome = run_single_cycle(
+            &mut handler,
+            &cycle_asset_ids(),
+            &CancellationToken::new(),
+            &SnapshotGate::default(),
+        )
+        .await;
         assert!(matches!(
             outcome,
             CycleMarketOutcome::SendFailed(SendError::Closed)
@@ -1749,6 +1994,452 @@ mod tests {
         assert_eq!(frame_kind(&frames[2]), "unsubscribe");
 
         assert!(!handler.market_subscription_desired(MARKET_ASSET_ID));
+
+        handler
+            .client
+            .as_ref()
+            .expect("websocket client")
+            .disconnect()
+            .await;
+    }
+
+    fn make_cycle(
+        asset_ids: Vec<String>,
+    ) -> (
+        PendingCycle,
+        CancellationToken,
+        SnapshotGate,
+        tokio::sync::oneshot::Receiver<CycleMarketOutcome>,
+    ) {
+        let cancel = CancellationToken::new();
+        let gate = SnapshotGate::default();
+        gate.lock().close();
+        let (responder, response) = tokio::sync::oneshot::channel();
+        let cycle = PendingCycle {
+            asset_ids,
+            cancel: cancel.clone(),
+            responder,
+            gate: gate.clone(),
+        };
+        (cycle, cancel, gate, response)
+    }
+
+    fn enqueue_test_cycle(
+        handler: &mut FeedHandler,
+        asset_id: &str,
+    ) -> (
+        CancellationToken,
+        SnapshotGate,
+        tokio::sync::oneshot::Receiver<CycleMarketOutcome>,
+    ) {
+        let (cycle, cancel, gate, response) = make_cycle(vec![asset_id.to_string()]);
+        handler.enqueue_cycle(cycle);
+        (cancel, gate, response)
+    }
+
+    fn queue_cycle(
+        cmd_tx: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
+        asset_ids: Vec<String>,
+    ) -> (
+        CancellationToken,
+        SnapshotGate,
+        tokio::sync::oneshot::Receiver<CycleMarketOutcome>,
+    ) {
+        let (cycle, cancel, gate, response) = make_cycle(asset_ids);
+        cmd_tx
+            .send(HandlerCommand::CycleMarketSubscription {
+                asset_ids: cycle.asset_ids,
+                cancel: cycle.cancel,
+                responder: cycle.responder,
+                gate: cycle.gate,
+            })
+            .expect("queue cycle command");
+        (cancel, gate, response)
+    }
+
+    async fn drive_until_resolved(
+        handler: &mut FeedHandler,
+        rxs: Vec<tokio::sync::oneshot::Receiver<CycleMarketOutcome>>,
+    ) -> Vec<CycleMarketOutcome> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                biased;
+                results = futures_util::future::try_join_all(rxs) => {
+                    results.expect("cycle responders open")
+                }
+                _ = handler.next() => panic!("handler stream ended unexpectedly"),
+            }
+        })
+        .await
+        .expect("cycles should resolve")
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn concurrent_cycles_coalesce_without_stalling_inbound_reads() {
+        let (url, messages) = recording_server().await;
+        let client = recording_client(url).await;
+        tokio::time::pause();
+        let (mut handler, cmd_tx, raw_tx, subscriptions) = market_handler_with_cmd_tx(client);
+
+        for asset in ["asset-a", "asset-b", "asset-c", "asset-dropped"] {
+            subscriptions.mark_subscribe(asset);
+        }
+
+        let (_cancel_a1, gate_a1, rx_a1) = queue_cycle(&cmd_tx, vec!["asset-a".to_string()]);
+        let (_cancel_b, gate_b, rx_b) = queue_cycle(&cmd_tx, vec!["asset-b".to_string()]);
+        let (_cancel_a2, gate_a2, rx_a2) = queue_cycle(&cmd_tx, vec!["asset-a".to_string()]);
+        let (cancel_c, gate_c, rx_c) = queue_cycle(&cmd_tx, vec!["asset-c".to_string()]);
+        let (_cancel_drop, gate_drop, rx_drop) =
+            queue_cycle(&cmd_tx, vec!["asset-dropped".to_string()]);
+        let (_cancel_empty, gate_empty, rx_empty) = queue_cycle(&cmd_tx, vec![]);
+        let (_cancel_d, gate_d, rx_d) = queue_cycle(&cmd_tx, vec!["asset-undesired".to_string()]);
+
+        // Drain cmd_rx until the final undesired command resolves so earlier cycles are buffered
+        let immediate = drive_until_resolved(&mut handler, vec![rx_empty, rx_d]).await;
+        assert!(matches!(immediate[0], CycleMarketOutcome::Completed));
+        assert!(!gate_empty.lock().is_closed());
+        assert!(matches!(immediate[1], CycleMarketOutcome::NotDesired));
+        assert!(gate_d.lock().is_closed());
+        assert_eq!(handler.pending_cycles.len(), 5);
+
+        // Inbound reads must continue flowing while cycles wait in the coalesce window
+        raw_tx
+            .send((
+                0,
+                Message::Text(include_str!("../../test_data/ws_market_last_trade_msg.json").into()),
+            ))
+            .expect("queue inbound trade");
+
+        let inbound = tokio::time::timeout(Duration::from_secs(5), handler.next())
+            .await
+            .expect("inbound message should not stall");
+        assert!(matches!(
+            inbound,
+            Some(PolymarketWsMessage::Market(
+                MarketWsMessage::LastTradePrice(_)
+            ))
+        ));
+        assert!(
+            messages.lock().is_empty(),
+            "cycle batch should not flush before the coalesce window"
+        );
+
+        // Mutate buffered cycle states before the coalesce window fires
+        cancel_c.cancel();
+        subscriptions.mark_unsubscribe("asset-dropped");
+        subscriptions.confirm_unsubscribe("asset-dropped");
+
+        tokio::time::advance(CYCLE_COALESCE_WINDOW).await;
+
+        let outcomes =
+            drive_until_resolved(&mut handler, vec![rx_a1, rx_b, rx_a2, rx_c, rx_drop]).await;
+        assert!(matches!(outcomes[0], CycleMarketOutcome::Completed));
+        assert!(matches!(outcomes[1], CycleMarketOutcome::Completed));
+        assert!(matches!(outcomes[2], CycleMarketOutcome::Completed));
+        assert!(matches!(outcomes[3], CycleMarketOutcome::Cancelled));
+        assert!(matches!(outcomes[4], CycleMarketOutcome::NotDesired));
+
+        assert!(!gate_a1.lock().is_closed());
+        assert!(!gate_b.lock().is_closed());
+        assert!(!gate_a2.lock().is_closed());
+        assert!(gate_c.lock().is_closed());
+        assert!(gate_drop.lock().is_closed());
+
+        wait_for_recorded_messages(&messages, 2).await;
+        let frames = messages.lock().clone();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frame_kind(&frames[0]), "unsubscribe");
+        assert_eq!(frame_kind(&frames[1]), "subscribe");
+        assert_eq!(frame_assets(&frames[0]), vec!["asset-a", "asset-b"]);
+        assert_eq!(frame_assets(&frames[1]), vec!["asset-a", "asset-b"]);
+
+        for asset in ["asset-a", "asset-b", "asset-c"] {
+            assert!(handler.market_subscription_desired(asset));
+        }
+
+        tokio::time::resume();
+        handler
+            .client
+            .as_ref()
+            .expect("websocket client")
+            .disconnect()
+            .await;
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn pending_cycles_fail_with_connection_changed_on_reconnect() {
+        let (url, messages) = recording_server().await;
+        let client = recording_client(url).await;
+        tokio::time::pause();
+        let epoch = client.connection_epoch();
+        let (mut handler, _cmd_tx, raw_tx, subscriptions) = market_handler_with_cmd_tx(client);
+        subscriptions.mark_subscribe("asset-a");
+        subscriptions.mark_subscribe("asset-b");
+        subscriptions.mark_subscribe("asset-c");
+
+        let (_cancel_a, gate_a, rx_a) = enqueue_test_cycle(&mut handler, "asset-a");
+        let (cancel_b, gate_b, rx_b) = enqueue_test_cycle(&mut handler, "asset-b");
+        let (_cancel_c, gate_c, rx_c) = enqueue_test_cycle(&mut handler, "asset-c");
+        cancel_b.cancel();
+        subscriptions.mark_unsubscribe("asset-c");
+        subscriptions.confirm_unsubscribe("asset-c");
+
+        raw_tx
+            .send((epoch, Message::Text(RECONNECTED.into())))
+            .expect("queue reconnect");
+
+        assert!(matches!(
+            handler.next().await,
+            Some(PolymarketWsMessage::Reconnected { .. })
+        ));
+        assert!(matches!(
+            rx_a.await.expect("asset-a responder"),
+            CycleMarketOutcome::ConnectionChanged
+        ));
+        assert!(matches!(
+            rx_b.await.expect("asset-b responder"),
+            CycleMarketOutcome::Cancelled
+        ));
+        assert!(matches!(
+            rx_c.await.expect("asset-c responder"),
+            CycleMarketOutcome::NotDesired
+        ));
+        assert!(gate_a.lock().is_closed());
+        assert!(gate_b.lock().is_closed());
+        assert!(gate_c.lock().is_closed());
+
+        wait_for_recorded_messages(&messages, 1).await;
+        let frames = messages.lock().clone();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frame_kind(&frames[0]), "subscribe");
+
+        tokio::time::resume();
+        handler
+            .client
+            .as_ref()
+            .expect("websocket client")
+            .disconnect()
+            .await;
+    }
+
+    #[rstest]
+    #[case::disconnect(true)]
+    #[case::close_frame(false)]
+    #[tokio::test]
+    async fn pending_cycles_fail_closed_on_shutdown_without_sending(#[case] via_disconnect: bool) {
+        let (url, messages) = recording_server().await;
+        let client = recording_client(url).await;
+        tokio::time::pause();
+        let epoch = client.connection_epoch();
+        let (mut handler, cmd_tx, raw_tx, subscriptions) = market_handler_with_cmd_tx(client);
+        subscriptions.mark_subscribe("asset-a");
+        subscriptions.mark_subscribe("asset-b");
+
+        let (_cancel_a, gate_a, rx_a) = enqueue_test_cycle(&mut handler, "asset-a");
+        let (cancel_b, gate_b, rx_b) = enqueue_test_cycle(&mut handler, "asset-b");
+        cancel_b.cancel();
+
+        if via_disconnect {
+            cmd_tx
+                .send(HandlerCommand::Disconnect)
+                .expect("queue disconnect");
+        } else {
+            raw_tx
+                .send((epoch, Message::Close(None)))
+                .expect("queue close frame");
+        }
+
+        assert!(handler.next().await.is_none());
+        assert!(matches!(
+            rx_a.await.expect("asset-a responder"),
+            CycleMarketOutcome::SendFailed(SendError::Closed)
+        ));
+        assert!(matches!(
+            rx_b.await.expect("asset-b responder"),
+            CycleMarketOutcome::Cancelled
+        ));
+        assert!(gate_a.lock().is_closed());
+        assert!(gate_b.lock().is_closed());
+        assert!(messages.lock().is_empty());
+
+        if !via_disconnect {
+            tokio::time::resume();
+            handler
+                .client
+                .as_ref()
+                .expect("websocket client")
+                .disconnect()
+                .await;
+        }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn deadline_flush_drains_queued_cycles_and_preserves_trailing_command() {
+        let (url, messages) = recording_server().await;
+        let client = recording_client(url).await;
+        tokio::time::pause();
+        let epoch = client.connection_epoch();
+        let (mut handler, cmd_tx, _raw_tx, subscriptions) = market_handler_with_cmd_tx(client);
+        subscriptions.mark_subscribe("asset-a");
+        subscriptions.mark_subscribe("asset-b");
+
+        // Stale-epoch deadline flush resolves old cycles without draining newer queued ones
+        let (_cancel_stale_due, gate_stale_due, rx_stale_due) =
+            enqueue_test_cycle(&mut handler, "asset-a");
+        handler.pending_cycle_flush = Some((tokio::time::Instant::now(), epoch + 1));
+        let (_cancel_new, _gate_new, _rx_new) = queue_cycle(&cmd_tx, vec!["asset-b".to_string()]);
+        assert!(handler.flush_due_cycles().await.is_none());
+        assert!(matches!(
+            rx_stale_due.await.expect("stale deadline responder"),
+            CycleMarketOutcome::ConnectionChanged
+        ));
+        assert!(gate_stale_due.lock().is_closed());
+        assert!(matches!(
+            handler.cmd_rx.try_recv(),
+            Ok(HandlerCommand::CycleMarketSubscription { asset_ids, .. })
+                if asset_ids == vec!["asset-b".to_string()]
+        ));
+
+        // Stale-epoch pending cycle clears with ConnectionChanged when a newer-epoch cycle arrives
+        let (_cancel_stale, gate_stale, rx_stale) = enqueue_test_cycle(&mut handler, "asset-a");
+        handler.pending_cycle_flush = Some((tokio::time::Instant::now(), epoch + 1));
+
+        let (_cancel_a, gate_a, rx_a) = enqueue_test_cycle(&mut handler, "asset-a");
+        assert!(matches!(
+            rx_stale.await.expect("stale responder"),
+            CycleMarketOutcome::ConnectionChanged
+        ));
+        assert!(gate_stale.lock().is_closed());
+
+        // Deadline flush drains queued cycles and returns the trailing non-cycle command
+        let (_cancel_b, gate_b, rx_b) = queue_cycle(&cmd_tx, vec!["asset-b".to_string()]);
+        cmd_tx
+            .send(HandlerCommand::UnsubscribeMarket(vec![
+                "asset-a".to_string(),
+            ]))
+            .expect("queue trailing unsubscribe");
+
+        let trailing = handler.flush_due_cycles().await;
+        assert!(matches!(
+            trailing,
+            Some(HandlerCommand::UnsubscribeMarket(_))
+        ));
+        assert!(matches!(
+            rx_a.await.expect("asset-a responder"),
+            CycleMarketOutcome::Completed
+        ));
+        assert!(matches!(
+            rx_b.await.expect("asset-b responder"),
+            CycleMarketOutcome::Completed
+        ));
+        assert!(!gate_a.lock().is_closed());
+        assert!(!gate_b.lock().is_closed());
+
+        wait_for_recorded_messages(&messages, 2).await;
+        let frames = messages.lock().clone();
+        assert_eq!(frame_assets(&frames[0]), vec!["asset-a", "asset-b"]);
+        assert_eq!(frame_assets(&frames[1]), vec!["asset-a", "asset-b"]);
+
+        // Trailing Disconnect fails buffered and drained cycles closed without sending wire frames
+        let (_cancel_d1, gate_d1, rx_d1) = enqueue_test_cycle(&mut handler, "asset-b");
+        let (_cancel_d2, gate_d2, rx_d2) = queue_cycle(&cmd_tx, vec!["asset-a".to_string()]);
+        cmd_tx
+            .send(HandlerCommand::Disconnect)
+            .expect("queue trailing disconnect");
+        assert!(matches!(
+            handler.flush_due_cycles().await,
+            Some(HandlerCommand::Disconnect)
+        ));
+        assert!(matches!(
+            rx_d1.await.expect("buffered disconnect cycle responder"),
+            CycleMarketOutcome::SendFailed(SendError::Closed)
+        ));
+        assert!(matches!(
+            rx_d2.await.expect("drained disconnect cycle responder"),
+            CycleMarketOutcome::SendFailed(SendError::Closed)
+        ));
+        assert!(gate_d1.lock().is_closed());
+        assert!(gate_d2.lock().is_closed());
+        assert_eq!(messages.lock().len(), 2);
+
+        tokio::time::resume();
+        handler
+            .client
+            .as_ref()
+            .expect("websocket client")
+            .disconnect()
+            .await;
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn cycle_batch_mid_flight_cancellation_and_unsubscribe_preserve_invariants() {
+        let (url, messages) = recording_server().await;
+        let client = recording_client(url).await;
+        let (mut handler, _raw_tx, subscriptions) = market_handler_with(client);
+
+        for asset in ["asset-a", "asset-b", "asset-c"] {
+            subscriptions.mark_subscribe(asset);
+        }
+
+        let (cancel_a, gate_a, rx_a) = enqueue_test_cycle(&mut handler, "asset-a");
+        let (cancel_b, gate_b, rx_b) = enqueue_test_cycle(&mut handler, "asset-b");
+        let (_cancel_c, gate_c, rx_c) = enqueue_test_cycle(&mut handler, "asset-c");
+
+        {
+            let mut flush = std::pin::pin!(handler.flush_pending_cycles());
+
+            // Poll 1 queues Leg 1 unsubscribe and suspends waiting for the writer task
+            assert!(futures_util::poll!(flush.as_mut()).is_pending());
+
+            // Mutate state while Leg 1 is in flight: cancel asset-b and drop desire for asset-c
+            cancel_b.cancel();
+            subscriptions.mark_unsubscribe("asset-c");
+            subscriptions.confirm_unsubscribe("asset-c");
+
+            // Waiting for rx_c advances past Leg 1 and parks flush on Leg 2's subscribe write
+            let outcome_c = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::select! {
+                    biased;
+                    res = rx_c => res.expect("asset-c responder"),
+                    () = &mut flush => panic!("flush completed before Leg 2 suspended"),
+                }
+            })
+            .await
+            .expect("asset-c should resolve after Leg 1");
+            assert!(matches!(outcome_c, CycleMarketOutcome::NotDesired));
+
+            // Cancel asset-a while Leg 2 is in flight so its gate must stay closed
+            cancel_a.cancel();
+
+            flush.await;
+        }
+
+        assert!(matches!(
+            rx_a.await.expect("asset-a responder"),
+            CycleMarketOutcome::Cancelled
+        ));
+        assert!(matches!(
+            rx_b.await.expect("asset-b responder"),
+            CycleMarketOutcome::Cancelled
+        ));
+        assert!(gate_a.lock().is_closed());
+        assert!(gate_b.lock().is_closed());
+        assert!(gate_c.lock().is_closed());
+
+        wait_for_recorded_messages(&messages, 2).await;
+        let frames = messages.lock().clone();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frame_kind(&frames[0]), "unsubscribe");
+        assert_eq!(frame_kind(&frames[1]), "subscribe");
+        assert_eq!(
+            frame_assets(&frames[0]),
+            vec!["asset-a", "asset-b", "asset-c"]
+        );
+        assert_eq!(frame_assets(&frames[1]), vec!["asset-a", "asset-b"]);
 
         handler
             .client
