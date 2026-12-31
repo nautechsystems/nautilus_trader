@@ -1104,7 +1104,7 @@ pub struct DeribitPosition {
     pub instrument_name: Ustr,
     /// Position direction: "buy" (long), "sell" (short), or "zero" (flat)
     pub direction: String,
-    /// Position size in contracts (positive = long, negative = short)
+    /// Signed position size in quote currency for futures and in base currency for options.
     #[serde(
         serialize_with = "decimal::serialize",
         deserialize_with = "deserialize_decimal_token_or_zero_borrowed"
@@ -1168,7 +1168,7 @@ pub struct DeribitPosition {
     pub total_profit_loss: Decimal,
     /// Product type: future, option, spot, etc.
     pub kind: DeribitProductType,
-    /// Position size in currency units (for currency-quoted positions)
+    /// Position size in base currency for futures.
     #[serde(
         default,
         serialize_with = "decimal::serialize_optional",

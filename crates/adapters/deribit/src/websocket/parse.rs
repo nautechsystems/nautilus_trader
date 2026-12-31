@@ -1045,15 +1045,20 @@ pub fn parse_user_trade_msg(
 
 /// Parses a Deribit position into a Nautilus [`PositionStatusReport`].
 ///
-/// The size is rounded to the instrument size precision. `direction` selects the side: `buy` is
-/// long, `sell` is short, and `zero` with a zero size is flat. The venue average price is passed
-/// through unrounded.
+/// For a nonzero `size` on a linear perpetual or dated future, the report uses the magnitude of
+/// `size_currency` at instrument size precision. Other reports use the magnitude of `size`,
+/// rounded to that precision. The `direction` field selects long for `buy`, short for `sell`, or
+/// flat for `zero` with a zero `size`. The report retains the unrounded venue average price.
 ///
 /// # Errors
 ///
-/// Returns an error if the size exceeds the `Quantity` range, if a non-zero size rounds to
-/// zero, if `direction` is `zero` with a non-zero size, or if `direction` is not `buy`,
-/// `sell`, or `zero`.
+/// Returns an error if:
+/// - An open linear perpetual or dated future lacks a nonzero `size_currency` that fits the
+///   instrument size precision exactly.
+/// - The report uses `size` and its magnitude exceeds the `Quantity` range or a nonzero value
+///   rounds to zero.
+/// - `direction` is `zero` with a nonzero `size`.
+/// - `direction` is not `buy`, `sell`, or `zero`.
 pub fn parse_position_status_report(
     position: &DeribitPosition,
     instrument: &InstrumentAny,
@@ -1062,19 +1067,51 @@ pub fn parse_position_status_report(
 ) -> anyhow::Result<PositionStatusReport> {
     let instrument_id = instrument.id();
     let size_precision = instrument.size_precision();
+    let is_open = !position.size.is_zero();
 
-    let signed_qty =
-        Quantity::from_decimal_dp(position.size.abs(), size_precision).with_context(|| {
-            format!(
-                "position size {} for {} is not representable at precision {size_precision}",
-                position.size, position.instrument_name
-            )
-        })?;
+    // Inverse futures quote USD and settle in the base coin even without instrument_type
+    let uses_base_size = is_open
+        && matches!(
+            instrument,
+            InstrumentAny::CryptoPerpetual(_) | InstrumentAny::CryptoFuture(_)
+        )
+        && !instrument.is_inverse()
+        && !(instrument.quote_currency() == Currency::USD()
+            && instrument.base_currency() == Some(instrument.settlement_currency()));
 
-    if !position.size.is_zero() && signed_qty.is_zero() {
+    let size = if uses_base_size {
+        position
+            .size_currency
+            .filter(|size| !size.is_zero())
+            .with_context(|| {
+                format!(
+                    "position size_currency is missing or zero for {}",
+                    position.instrument_name
+                )
+            })?
+    } else {
+        position.size
+    };
+
+    let size_abs = size.abs();
+
+    let quantity = Quantity::from_decimal_dp(size_abs, size_precision).with_context(|| {
+        format!(
+            "position size {size} for {} is not representable at precision {size_precision}",
+            position.instrument_name
+        )
+    })?;
+
+    if is_open && quantity.is_zero() {
         anyhow::bail!(
-            "position size {} for {} rounds to zero at precision {size_precision}",
-            position.size,
+            "position size {size} for {} rounds to zero at precision {size_precision}",
+            position.instrument_name
+        );
+    }
+
+    if uses_base_size && quantity.as_decimal() != size_abs {
+        anyhow::bail!(
+            "position size_currency {size} for {} is not exact at precision {size_precision}",
             position.instrument_name
         );
     }
@@ -1082,7 +1119,7 @@ pub fn parse_position_status_report(
     let position_side = match position.direction.as_str() {
         "buy" => PositionSide::Long,
         "sell" => PositionSide::Short,
-        "zero" if position.size.is_zero() => PositionSide::Flat,
+        "zero" if !is_open => PositionSide::Flat,
         "zero" => anyhow::bail!(
             "position direction zero for {} has non-zero size",
             position.instrument_name
@@ -1099,7 +1136,7 @@ pub fn parse_position_status_report(
         account_id,
         instrument_id,
         position_side,
-        signed_qty,
+        quantity,
         ts_init,
         ts_init,
         Some(UUID4::new()),
@@ -1465,6 +1502,76 @@ mod tests {
         parse_deribit_instrument_any(instrument, UnixNanos::default(), UnixNanos::default())
             .unwrap()
             .unwrap()
+    }
+
+    #[rstest]
+    fn test_parse_inverse_position_status_report_without_instrument_type() {
+        let json = load_test_json("http_get_instrument.json");
+        let response: DeribitJsonRpcResponse<DeribitInstrument> =
+            serde_json::from_str(&json).unwrap();
+        let mut definition = response.result.unwrap();
+        definition.instrument_type = None;
+        let instrument =
+            parse_deribit_instrument_any(&definition, UnixNanos::default(), UnixNanos::default())
+                .unwrap()
+                .unwrap();
+        assert!(!instrument.is_inverse());
+
+        let json = load_test_json("http_get_positions.json");
+        let response: DeribitJsonRpcResponse<Vec<DeribitPosition>> =
+            serde_json::from_str(&json).unwrap();
+        let position = response.result.unwrap().remove(0);
+
+        let report = parse_position_status_report(
+            &position,
+            &instrument,
+            AccountId::from("DERIBIT-001"),
+            UnixNanos::default(),
+        )
+        .unwrap();
+
+        assert_eq!(report.quantity.as_decimal(), dec!(50));
+        assert_eq!(report.position_side, PositionSide::Long);
+        assert_eq!(report.avg_px_open, Some(dec!(7440.18)));
+    }
+
+    #[rstest]
+    fn test_parse_flat_linear_position_status_report_without_base_size() {
+        let json = load_test_json("http_get_instrument.json");
+        let response: DeribitJsonRpcResponse<DeribitInstrument> =
+            serde_json::from_str(&json).unwrap();
+        let mut definition = response.result.unwrap();
+        definition.instrument_name = "BTC_USDC-PERPETUAL".into();
+        definition.instrument_type = Some("linear".to_string());
+        definition.quote_currency = "USDC".into();
+        definition.settlement_currency = Some("USDC".into());
+        definition.min_trade_amount = dec!(0.0001);
+        let instrument =
+            parse_deribit_instrument_any(&definition, UnixNanos::default(), UnixNanos::default())
+                .unwrap()
+                .unwrap();
+
+        let json = load_test_json("http_get_positions.json");
+        let response: DeribitJsonRpcResponse<Vec<DeribitPosition>> =
+            serde_json::from_str(&json).unwrap();
+        let mut position = response.result.unwrap().remove(0);
+        position.instrument_name = definition.instrument_name;
+        position.direction = "zero".to_string();
+        position.size = Decimal::ZERO;
+        position.size_currency = None;
+
+        let report = parse_position_status_report(
+            &position,
+            &instrument,
+            AccountId::from("DERIBIT-001"),
+            UnixNanos::default(),
+        )
+        .unwrap();
+
+        assert_eq!(report.position_side, PositionSide::Flat);
+        assert_eq!(report.quantity, Quantity::zero(4));
+        assert_eq!(report.quantity.precision, 4);
+        assert_eq!(report.signed_decimal_qty, Decimal::ZERO);
     }
 
     #[rstest]

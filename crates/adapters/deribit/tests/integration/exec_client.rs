@@ -356,6 +356,31 @@ async fn handle_get_instrument(
         .and_then(Value::as_str);
 
     let mut data = match name {
+        Some("BTC_USDC-PERPETUAL" | "BTC_USDC-1JAN27") => {
+            let mut data = load_json("http_get_instrument.json");
+            let instrument = &mut data["result"];
+            instrument["price_index"] = json!("btc_usdc");
+            instrument["instrument_type"] = json!("linear");
+            instrument["future_type"] = json!("linear");
+            instrument["quote_currency"] = json!("USDC");
+            instrument["counter_currency"] = json!("USDC");
+            instrument["settlement_currency"] = json!("USDC");
+            instrument["min_trade_amount"] = json!(dec!(0.0001));
+            instrument["contract_size"] = json!(dec!(0.0001));
+
+            if name == Some("BTC_USDC-1JAN27") {
+                instrument["settlement_period"] = json!("month");
+                instrument["expiration_timestamp"] = json!(1_798_790_400_000_u64);
+            }
+
+            data
+        }
+        Some("BTC_USDC-29JAN27-48000-C") => {
+            let mut data = load_json("http_get_instrument_option_linear.json");
+            let expiration = now_millis() + DurationNanos::from_mins(60).as_millis();
+            data["result"]["expiration_timestamp"] = json!(expiration);
+            data
+        }
         Some("BTC_USDC") => {
             let mut spot = load_json("http_get_instrument_routed_spot.json");
             if let Some(tick) = state.spot_tick_size.lock().await.clone() {
@@ -6415,6 +6440,143 @@ async fn test_unreadable_position_fails_the_report_request() {
         "failed to parse position BTC-PERPETUAL.DERIBIT"
     );
     assert!(source.contains("has non-zero size"), "source was {source}");
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_linear_futures_position_reports_use_base_size() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let perpetual = InstrumentId::from("BTC_USDC-PERPETUAL.DERIBIT");
+    let future = InstrumentId::from("BTC_USDC-1JAN27.DERIBIT");
+    let inverse = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+    let option = InstrumentId::from("BTC_USDC-29JAN27-48000-C.DERIBIT");
+
+    let mut long = reconciliation_position("BTC_USDC-PERPETUAL", 0);
+    long["size"] = serde_json::from_str("5.108286").unwrap();
+    long["size_currency"] = serde_json::from_str("0.00010000").unwrap();
+    long["average_price"] = json!("51017.912345678123456789");
+    let mut short = reconciliation_position("BTC_USDC-1JAN27", 0);
+    short["direction"] = json!("sell");
+    short["size"] = serde_json::from_str("-10.221898").unwrap();
+    short["size_currency"] = serde_json::from_str("-0.0002").unwrap();
+    short["average_price"] = serde_json::from_str("51108.8891").unwrap();
+    let mut option_position = reconciliation_position("BTC_USDC-29JAN27-48000-C", 0);
+    option_position["kind"] = json!("option");
+    option_position["size"] = serde_json::from_str("0.25").unwrap();
+    let mut flat = reconciliation_position("BTC_USDC-PERPETUAL", 0);
+    flat["direction"] = json!("zero");
+    flat["size_currency"] = Value::Null;
+
+    *state.positions_result.lock().await = Some(json!([
+        long,
+        short,
+        reconciliation_position("BTC-PERPETUAL", 50),
+        option_position,
+        flat,
+    ]));
+    let mut client =
+        connect_scoped_client(addr, Some(vec![perpetual, future, inverse, option])).await;
+    let direct = client
+        .generate_position_status_reports(&position_reports_command(None))
+        .await
+        .unwrap();
+    let mass = client
+        .generate_mass_status(Some(15))
+        .await
+        .unwrap()
+        .unwrap();
+    client.disconnect().await.unwrap();
+
+    let mass_positions = mass.position_reports();
+    assert_eq!(direct.len(), 4);
+    assert_eq!(mass_positions.len(), 4);
+
+    for (id, side, signed_qty, precision, avg_px) in [
+        (
+            perpetual,
+            PositionSide::Long,
+            dec!(0.0001),
+            4,
+            dec!(51017.912345678123456789),
+        ),
+        (
+            future,
+            PositionSide::Short,
+            dec!(-0.0002),
+            4,
+            dec!(51108.8891),
+        ),
+        (inverse, PositionSide::Long, dec!(50), 0, dec!(7440.18)),
+        (option, PositionSide::Long, dec!(0.25), 2, dec!(7440.18)),
+    ] {
+        let direct_report = direct
+            .iter()
+            .find(|report| report.instrument_id == id)
+            .unwrap();
+        assert_eq!(mass_positions[&id].len(), 1);
+
+        for report in [direct_report, &mass_positions[&id][0]] {
+            assert_eq!(report.account_id, client.account_id());
+            assert_eq!(report.instrument_id, id);
+            assert_eq!(report.position_side, side);
+            assert_eq!(report.quantity.as_decimal(), signed_qty.abs());
+            assert_eq!(report.quantity.precision, precision);
+            assert_eq!(report.signed_decimal_qty, signed_qty);
+            assert_eq!(report.avg_px_open, Some(avg_px));
+        }
+    }
+}
+
+#[rstest]
+#[case::missing(None, "size_currency is missing or zero")]
+#[case::zero(Some("0"), "size_currency is missing or zero")]
+#[case::rounds_to_zero(Some("0.00001"), "rounds to zero")]
+#[case::rounds_to_nonzero(Some("0.00015"), "is not exact")]
+#[case::out_of_range(Some("10000000000000000000000000"), "is not representable")]
+#[tokio::test]
+async fn test_unusable_linear_base_size_fails_the_position_report_read(
+    #[case] size_currency: Option<&str>,
+    #[case] expected_cause: &str,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let inverse = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+    let linear = InstrumentId::from("BTC_USDC-PERPETUAL.DERIBIT");
+    let mut position = reconciliation_position("BTC_USDC-PERPETUAL", 6);
+    if let Some(size_currency) = size_currency {
+        position["size_currency"] = serde_json::from_str(size_currency).unwrap();
+    } else {
+        position.as_object_mut().unwrap().remove("size_currency");
+    }
+
+    *state.positions_result.lock().await = Some(json!([
+        reconciliation_position("BTC-PERPETUAL", 50),
+        position,
+    ]));
+    let mut client = connect_scoped_client(addr, Some(vec![inverse, linear])).await;
+
+    let direct = client
+        .generate_position_status_reports(&position_reports_command(None))
+        .await
+        .unwrap_err();
+    let mass = client.generate_mass_status(Some(15)).await.unwrap_err();
+    let targeted = client
+        .generate_position_status_reports(&position_reports_command(Some(inverse)))
+        .await
+        .unwrap();
+    client.disconnect().await.unwrap();
+
+    for error in [direct, mass] {
+        assert_eq!(
+            error.to_string(),
+            "failed to parse position BTC_USDC-PERPETUAL.DERIBIT"
+        );
+        let cause = error.source().map_or_default(ToString::to_string);
+        assert!(cause.contains(expected_cause), "cause was {cause}");
+    }
+
+    assert_eq!(targeted.len(), 1);
+    assert_eq!(targeted[0].instrument_id, inverse);
+    assert_eq!(targeted[0].quantity.as_decimal(), dec!(50));
 }
 
 #[rstest]
