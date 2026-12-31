@@ -848,9 +848,9 @@ See the tested scope for [OKX](../integrations/okx.md#deterministic-simulation-t
 WebSocket paths include subscribe bytes and authentication frames.
 
 FinFeed and Kalshi run all simulation-compatible library and integration tests with default features
-disabled. FinFeed covers requests, polling, and lifecycle events. Its bar tests reset the process-wide
-atomic clock before each simulated runtime starts its tasks, so sequential in-process seed repetitions
-remain isolated.
+disabled. FinFeed covers requests, WebSocket streams, polling, and lifecycle events. Its bar tests
+reset the process-wide atomic clock before each simulated runtime starts its tasks, so sequential
+in-process seed repetitions remain isolated.
 Its [conformance reference](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/finfeed/tests/README.md) maps exact HTTP request
 bytes, authentication and attribution headers, and domain output to the tested capabilities.
 

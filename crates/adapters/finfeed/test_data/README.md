@@ -52,7 +52,7 @@ Venue names and wire field names identify the protocol being tested.
   FinFeed and public Kalshi metadata scenarios. They test USD units, lifecycle, per-market grids,
   identity checks, and metadata transport separation. The public responses omit quote, fee,
   and execution routing fields.
-  `kalshi-book.json` and `kalshi-activity.json` test FinFeed routing with exact two-decimal sizes.
+  `kalshi-book.json` tests FinFeed routing with exact two-decimal sizes.
 - `polymarket-market.json` and listing pages supply checked binary definitions, distinct outcome
   tokens, descriptions, tags, ticks, expiries, and pagination cursors. Extra token `price` and `winner`
   fields check that instrument conversion ignores unrecognized token fields. Other venue listings
@@ -71,6 +71,9 @@ Venue names and wire field names identify the protocol being tested.
   response. Exact positional comparisons check response order within each group.
 - `client-*`, `poll-*`, `book-replay.json`, and the exact, malformed, overflow, underflow, null, and
   normalization cases retain their boundary purposes. Replay checks exact ladders, not venue history.
+- `ws-hello.json`, `ws-quote.json`, `ws-trade.json`, `ws-heartbeat.json`, `ws-reconnect.json`, and
+  `ws-error.json` exercise FinFeed WebSocket handshake serialization, exact decimal quote/trade
+  decoding, liveness frames, planned reconnect notices, and error classification.
 
 These scenarios preserve behavioral regression checks for decoding, checked conversion, ordering,
 deduplication, request limits, polling, cancellation, reconnects, and replay. They do not prove that

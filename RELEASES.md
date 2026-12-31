@@ -14,6 +14,7 @@ Released on TBD (UTC).
 - Added risk `initial_trading_state` and `LiveNodeHandle.set_trading_state` (#5556), thanks for reporting @raphaelnz
 - Added optional `max_quote_age_ns` for aggregated spread leg quotes (#6004), thanks @faysou
 - Added support for Binance Global Spot order book snapshots up to 7,500 levels per side
+- Added FinFeed WebSocket streaming for live Polymarket and Kalshi quotes and trades
 
 ### Breaking Changes
 
@@ -30,6 +31,7 @@ Released on TBD (UTC).
 - Changed Python `FillReport` and `OrderStatusReport` `to_dict()["avg_px"]` to `str | None`. Parse `str` with `Decimal`
 - Changed Python `ExecutionMassStatus.to_dict()` to encode nested `avg_px` values as strings when set
 - Changed Python `@customdataclass` `to_dict()` to encode set `Decimal` fields as `str`; parse `str` with `Decimal`
+- Changed exhaustive `FinFeedDataClientConfig` literals to require `ws` (use `..Default::default()`)
 
 ### Security
 

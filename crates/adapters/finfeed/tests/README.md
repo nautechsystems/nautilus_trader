@@ -25,6 +25,8 @@ CARGO_BUILD_JOBS=8 NEXTEST_TEST_THREADS=8 cargo nextest run --locked \
 CARGO_BUILD_JOBS=8 NEXTEST_TEST_THREADS=8 cargo nextest run --locked \
   -p nautilus-finfeed --lib --test integration --features python \
   --cargo-profile nextest --profile ci
+CARGO_BUILD_JOBS=8 NEXTEST_TEST_THREADS=1 cargo nextest run --locked \
+  -p nautilus-finfeed --test ws_logging --cargo-profile nextest --profile ci
 CARGO_BUILD_JOBS=8 NEXTEST_TEST_THREADS=4 cargo nextest run --locked \
   -p nautilus-system --lib --cargo-profile nextest --profile ci \
   -E 'test(/trader::tests::test_.*(retir|dispos)/)'
@@ -41,8 +43,9 @@ Local peers verify `Authorization` and `X-Referrer` on every request.
 
 `test_discovery_replay_subscriptions_and_fresh_node_restart` reuses the discovery function and
 historical-book actor from the examples. It checks definitions apart from construction timestamps,
-final book ladders, every quote field, stopped caches, and all twelve request paths. It disposes and
-drops the first node before building another on the same thread; this tests a fresh node, not client reconnect.
+final book ladders, every quote field, stopped caches, ten REST request paths, and two WebSocket `hello`
+messages. It disposes and drops the first node before building another on the same thread; this tests a
+fresh node, not client reconnect.
 
 ### Simulation
 
@@ -66,14 +69,11 @@ CARGO_BUILD_JOBS=8 NEXTEST_TEST_THREADS=8 MADSIM_TEST_SEED=7 \
 
 Each test repeats five times with consecutive seeds, matching the nightly gate. Repetitions run
 sequentially within a process; nextest runs processes concurrently. Bar tests reset the global clock
-before tasks start. Madsim controls scheduling, time, and local HTTP transport; tests use synthetic
-credentials and control delays, retries, admission, and refreshes without production test controls.
+before tasks start. Madsim controls scheduling, time, and local HTTP and WebSocket transport; tests use
+synthetic credentials and control delays, retries, admission, and refreshes without production test controls.
 
-For fresh-process reproducibility, run either test twice with `MADSIM_TEST_SEED=7` and `--no-capture`:
-
-- `dst::all_endpoint_paths_queries_and_models`: Compare its `wire:` and `model:` records.
-- `polling::shared_latest_poll_preserves_every_field_ties_duplicates_and_older_events`: Compare its
-  `wire:` and `domain:` records, including exact fields and request order.
+For fresh-process reproducibility, run `dst::all_endpoint_paths_queries_and_models` twice with
+`MADSIM_TEST_SEED=7` and `--no-capture` and compare its `wire:` and `model:` records.
 
 ### Live checks
 
@@ -192,9 +192,10 @@ The committed live runners below target Polymarket.
 
 ### Runnable Polymarket checks
 
-Local [Rust node tests](integration/node.rs) route quotes and managed books through `DataTester`, checking
-exact values, headers, and four requests. Python's `test_builtin_data_tester_shares_activity_and_stops`
-checks every quote/trade field and releases a held response after stop to verify quiet shutdown.
+Local [Rust node tests](integration/node.rs) route WebSocket quotes and REST-polled managed books through
+`DataTester`, checking exact values, headers, and requests. Python's
+`test_builtin_data_tester_streams_quotes_and_trades_over_ws_and_stops` checks every WebSocket quote and
+trade field and verifies clean shutdown.
 
 For an authorized live Rust run with `FINFEED_API_KEY` or `COINAPI_API_KEY`:
 
@@ -244,7 +245,7 @@ explicit proxies and disabled ambient proxies.
 | Listings and active IDs      | `cursor_and_active_pagination_terminate_only_at_terminal_page` | `dst::paginated_discovery_loads_only_the_explicit_outcome`                                |
 | Outcome metadata             | Exact route/model tests                                        | `data::fresh_instrument_requests_and_empty_windows_preserve_every_field`                  |
 | Public Kalshi metadata       | [Kalshi tests](integration/kalshi.rs)                          | Market/event identity, archive fallback, retry pacing, and credential/allowance isolation |
-| Current/latest activity      | Exact route/model tests                                        | Exact quote/trade polling and deduplication                                               |
+| Current/latest activity      | Exact route/model tests                                        | REST `get_current`/`get_latest` raw models (live quotes/trades use WebSocket)             |
 | Current book                 | Exact route/model tests                                        | Atomic L2 MBP snapshots, delta batches, and depth                                         |
 | Historical book events       | [Book history tests](integration/book_history.rs)              | [Bounded replay](book_history.md#bounded-replay-contract)                                 |
 | OHLCV periods/latest/history | Exact route/model tests                                        | Catalog matching, closed-bar polling, and historical bars                                 |
@@ -270,10 +271,10 @@ Python cases run through the [node suite](../../../../python/tests/unit/adapters
 | TC-D02         | Subscribe instrument               | Unsupported; fresh requests publish definition updates                                               |
 | TC-D03         | Load specific instrument           | `dst::instrument_startup_and_fresh_requests_return_exact_selections`                                 |
 | TC-D10, TC-D14 | Book deltas and managed book       | `book_polling::shared_snapshot_polls_replace_consumers_and_reject_invalid_duplicate_stale_books`     |
-| TC-D11         | Interval book callbacks            | Python `test_polling_actor_stop_releases_rest_demand[book]`; shared interval cadence test            |
+| TC-D11         | Interval book callbacks            | Python `test_polling_actor_stop_releases_rest_demand`; shared interval cadence test                  |
 | TC-D12         | Book depth                         | `book_polling` depth-limit, duplicate-command, and above-inline-capacity cases                       |
 | TC-D13, TC-D41 | Book snapshots and historical bars | `data::books_and_closed_bars_preserve_complete_envelopes`; future-closing bars excluded              |
-| TC-D20, TC-D30 | Quote/trade polling                | `polling::shared_latest_poll_preserves_every_field_ties_duplicates_and_older_events`                 |
+| TC-D20, TC-D30 | Quote/trade streaming              | `websocket::ws_upgrade_headers_hello_and_quote_trade_streaming` and per-venue WS suite               |
 | TC-D21, TC-D31 | Quote/trade history                | `data::quotes_and_trades_preserve_envelopes_boundaries_order_and_exact_limits`; empty hours and ties |
 | TC-D40         | Bar polling                        | `bar_polling::public_bars_start_at_subscribe_and_restore_without_duplicates`                         |
 | TC-D50, TC-D51 | Mark/index prices                  | Unsupported subscriptions                                                                            |
@@ -303,20 +304,28 @@ For TC-D72, `data::historical_books_preserve_correlation_bounds_and_reconnect_re
 `end`; `missing_instruments_invalid_windows_and_historical_books_fail_before_io` rejects L3 and time
 aliases. The quote/trade and book/bar envelope tests preserve opaque params.
 
-[Activity](integration/polling.rs), [book](integration/book_polling.rs), and [bar](integration/bar_polling.rs)
-polling tests cover shared consumers, due times, retry recovery, suspension, idempotence, cancellation,
-budgets, reconnect, and late-response suppression. [Lifecycle tests](integration/lifecycle.rs) cover
-open/suspended refresh, terminal outcomes, in-flight cancellation, stale generations, and retained history.
-In-flight cancellation checks are `polling::unsubscribe_or_disconnect_cancels_inflight_without_late_ticks`,
-`book_polling::unsubscribe_or_disconnect_cancels_inflight_book_without_late_publication`, and
-`bar_polling::bar_unsubscribe_and_disconnect_cancel_delayed_latest`.
+Subscription and lifecycle coverage splits by transport:
+
+- **WebSocket streaming** ([websocket.rs](integration/websocket.rs)): Per-venue upgrade headers, `hello`
+  handshakes, in-place updates, local feed filtering, multi-venue isolation, planned and abrupt
+  reconnects, `hello` ack timeout, transient and permanent errors, HTTP 401 suspension, terminal
+  deactivation, and hybrid WS+REST operation.
+- **Book and bar polling** ([book_polling.rs](integration/book_polling.rs),
+  [bar_polling.rs](integration/bar_polling.rs)): Shared consumers, due times, retry recovery, suspension,
+  idempotence, budgets, reconnect, late-response suppression, and in-flight cancellation
+  (`book_polling::unsubscribe_or_disconnect_cancels_inflight_book_without_late_publication`,
+  `bar_polling::bar_unsubscribe_and_disconnect_cancel_delayed_latest`).
+
+[Lifecycle tests](integration/lifecycle.rs) cover open/suspended refresh, terminal outcomes, in-flight
+cancellation, stale generations, and retained history.
 Historical replay checks apply exact ladders to Rust and Python `OrderBook` consumers under the source assumptions.
 
 Shared [trader tests](../../../system/src/trader.rs), including
 `test_retirement_removes_component_subscriptions` and
 `test_retirement_releases_bar_aggregator_after_final_subscriber`, cover handler removal and shared
 aggregator retention until final retirement. Failed stop/fault/disposal hooks preserve registration
-and subscriptions until retry. The Python retirement test verifies the factory-to-peer boundary and final polling stop.
+and subscriptions until retry. The Python retirement test verifies the factory-to-peer WebSocket boundary
+and socket closure after the final subscriber retires.
 The [data-engine interval test](../../../data/tests/integration/engine/book.rs)
 `test_process_book_snapshot_publish_for_multiple_intervals_same_instrument` checks exact counts at
 successive virtual-clock boundaries, separately from Python snapshot delivery and cancellation.
@@ -358,7 +367,8 @@ Scale inputs repeat fixture rows or construct book ladders; they do not establis
 history continuity. Book `convert` throughput counts all input levels because validation precedes truncation.
 Fixture preparation and semantic checks stay outside timing. The cases exclude network I/O, scheduling,
 deduplication, and publication. The local-peer workload below checks request I/O and scheduling;
-[polling integration tests](integration/polling.rs) separately check deduplication and publication.
+[book](integration/book_polling.rs) and [bar](integration/bar_polling.rs) polling tests separately check
+deduplication and publication.
 
 Smoke-run all 66 cases before measuring:
 
@@ -376,9 +386,10 @@ Pass a name filter after `--`, such as `history/quotes` or `book/convert/levels_
 For published results, use `bench-lto` and the controls in the
 [benchmarking policy](../../../../BENCHMARKING.md).
 
-The local-peer workload tests 1, 16, and 128 markets with quotes, trades, both book feeds, and a bar type
-per market. It checks two rounds, shared requests, period lookups, and five-second endpoint intervals
-with 1 ms request pacing. Simulation also checks admission spacing under controlled network latency.
+The local-peer workload tests 1, 16, and 128 markets with both book feeds and a bar type per market. It
+checks two rounds, shared requests, period lookups, and five-second endpoint intervals with 1 ms request
+pacing; its reported managed call count also includes one canceled setup request per market. Simulation
+also checks admission spacing under controlled network latency.
 Use `--no-capture` for sequential cases with printed call counts and elapsed times:
 
 ```bash
@@ -387,31 +398,29 @@ CARGO_BUILD_JOBS=8 cargo nextest run --locked \
   -E 'test(workload::)' --no-capture
 ```
 
-For `N` Polymarket outcomes without retries, bootstrap costs `1 + N` calls, the first round costs `4N`, and later
-rounds cost `3N`. Each bar scope loads its period catalog once per connection generation.
+Excluding canceled setup calls and retries, `N` Polymarket outcomes use `1 + N` bootstrap calls, `3N`
+calls in the first polling round, and `2N` calls in later rounds (live quotes and trades stream over
+WebSocket without consuming REST polling slots). Each bar scope loads its period catalog once per
+connection generation.
 At default ten-second pacing, saturated steady cycles have these minimum start-to-start intervals,
 excluding response time and retries:
 
 | Markets | Bootstrap calls | First poll calls | Later poll calls | Steady cycle spacing |
 | ------- | --------------- | ---------------- | ---------------- | -------------------- |
-| 1       | 2               | 4                | 3                | 30 seconds           |
-| 16      | 17              | 64               | 48               | 480 seconds          |
-| 128     | 129             | 512              | 384              | 3840 seconds         |
+| 1       | 2               | 3                | 2                | 20 seconds           |
+| 16      | 17              | 48               | 32               | 320 seconds          |
+| 128     | 129             | 384              | 256              | 2560 seconds         |
 
 The default 100-attempt allowance cannot bootstrap 128 markets. Sixteen Polymarket outcomes need at least 160
-seconds of pacing, beyond the default 120-second bootstrap deadline. Budget at least
-`1 + N + 4N + 3N * R` attempts for `R` later rounds, plus explicit requests and retries, and size deadlines
-for response times. These local measurements do not prove provider throughput or billing; reconnect
+seconds of pacing, beyond the default 120-second bootstrap deadline. Excluding canceled setup calls, budget
+at least `1 + N + 3N + 2N * R` attempts for `R` later rounds, plus explicit requests and retries, and size
+deadlines for response times. These local measurements do not prove provider throughput or billing; reconnect
 does not reset provider quota.
 
-Retention tests cover 128-instrument/bar-type bounds, per-subscribed-list allocation and release,
-2048-entry caches through `poll_limit=1024`, and 20000-entry caches above it. They exercise full
-10000-record batches, repeats, FIFO eviction, and late-record retention in sliding windows.
-Book scopes retain one full valid snapshot per instrument; memory depends on supplied depth.
-
-Large-batch tests cover limits 1000, 1001, and 10000, independent quote/trade caps, exact wire limits,
-serial scheduling, pacing, and in-flight disconnect. Saturation checks pin the per-list and OHLCV
-flags and the transition from `WARN` to `DEBUG` for sustained saturation. Two short lists are
-within their limits even when their combined count exceeds one list's cap. Bars reserve an extra running-period slot at limits 1, 1000, 1001, and 10000.
-The ignored `live::bounded_activity_publication_and_reconnect::case_2` tests `poll_limit=10000`, retained
-IDs after reconnect, and quiet shutdown with the same bounded allowance as its default-limit case.
+Retention and limit tests cover 128-instrument/bar-type bounds and single-poll OHLCV limit checks
+(`bar_polling::bar_poll_limit_leaves_a_slot_for_the_closed_period` across limits 1, 1000, 1001, and 10000,
+verifying the `poll_limit + 1` wire limit and single-poll `WARN`/`DEBUG` log levels). Book scopes retain
+one full valid snapshot per instrument; memory depends on supplied depth.
+The ignored `live::bounded_ws_quote_trade_streaming_and_reconnect` check requires at least one initial
+quote or trade, reconnects cleanly (allowing zero ticks if the reconnect window is quiet), and verifies
+quiet shutdown.
